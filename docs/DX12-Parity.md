@@ -54,6 +54,16 @@
 
 以上脚本语义已通过本地回归，游戏内 Mod 的组合行为仍需目标环境复测。
 
+## 2026-12-14 合并 PR #25 与审核修复（独立 Present `ps-tN` 引用捕获与 `NativePaletteViews` 未声明高槽位回退）
+
+合并 PR #25（`650691f3`，贡献者 `@lsCoding666`），解决与 F8 通用池的合并冲突并修复 5 项审核与测试中发现的边界缺陷：
+
+- **独立 `[Present]` `ResourceSaved = ref ps-tN` 支持与准入收紧**（`DX12PresentCommandLists.cpp`）：保留 F8 通用池准入条件，允许含自定义着色器元素的独立 `[Present]` 直接保存/恢复像素纹理槽位视图；同时修复 3 项漏洞：（1）拒绝动态槽表达式（如 `ref ps-t[$slot]`）与未支持的复制修饰符（仅允许 `ref`/`unless_null`/`mono`），避免静默退化读取槽 0；（2）当 `[Present]` 无自定义着色器元素时拒绝接管 `ref ps-tN`，保持回退至游戏命令列表以捕获游戏纹理；（3）在 `DX12PresentProgram` 保存 `iniParamsRegister` 并在执行期复用统一的 `ParsePresentPixelTextureSlotReference` 校验。
+- **`NativePaletteViews=1` 未声明高位 UI SRV 回退与无堆/空闲观测修复**（`DX12DirectDrawSrv.cpp`、`DX12CommandListExecutor.h`）：当宿主 3D 根签名未声明高位 UI 槽位（如 `ps-t100`/`ps-t127`）时通过 `outSlotAbsentInRoot` 回退至普通逻辑记录路径；同时修复 2 项漏洞：（1）先于描述符堆/保留堆检查判定 `slotDeclared`，使无描述符堆或未保留堆的 3D 绘制同样保留未声明高槽位 UI 纹理，而对根签名已声明的槽位仍保持原有拒绝语义；（2）在无 `TextureOverride` 贴图替换（`srvPropertyEpoch[0]` 为偶数、图形 SRV 观测未启用）时跳过直绑路径，避免回退 `[Present]` 自定义 UI 纹理被误拒。
+- **验证结果**：
+  - 定向 WARP + D3D12 调试层回归（`--present-command-lists`、`--native-palette-views`、`--ordered-graphics-srv`、`--sparse-draw-scene`）全部通过，补充了 `unless_null`/空槽覆盖、动态槽回退、非受支持选项回退、无元素 `[Present]` 回退、真实激活 `ModDrawSrvLegacy + srvPropertyEpoch[0]` 下的有堆/无堆/空闲观测 UI 槽回退及已声明 `ps-t0` 拒绝断言。
+  - DX12 x64 Release 全量 CTest **61/61 通过**（135.36 秒），DX11 x64 Release C++17 全量 CTest **20/20 通过**（19 项 + 补配 VS CMake PATH 后 `dx11_version_generator_regression` 通过），VitePress 文档构建通过（2.53 秒）。真实游戏内实机复测待目标环境进行。
+
 ## 2026-12-13 DX11→DX12 全量功能对齐（F1–F15，`d8406dd0`–`3156e902`）
 
 基于 `1a5d1b92` 完成全部 15 项跨 API 功能模块对齐（排除 3D Vision `[Stereo]`/`[ConvergenceMap]`/`[Profile]`、DX11 延迟上下文与 `proxy_d3d11` 等 DX11 专有项），每一项均经 WARP GPU + D3D12 调试层（`debugErrorCount == 0`）专项回归验证并逐提交推送至 `main`：

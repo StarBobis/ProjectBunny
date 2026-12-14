@@ -970,8 +970,10 @@ bool DX12GraphicsSrvStageDenied(ID3D12GraphicsCommandList *list, Bunny::CommandL
 
 bool DX12QueueDirectDrawTexture(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	const Bunny::CommandListTarget &target, const std::wstring &resourceName, UINT64 generation,
-	std::shared_ptr<DX12DirectDrawPatchList> &patches)
+	std::shared_ptr<DX12DirectDrawPatchList> &patches, bool *outSlotAbsentInRoot)
 {
+	if (outSlotAbsentInRoot)
+		*outSlotAbsentInRoot = false;
 	const bool repeatWork = DX12RecordingVariants::Enabled(DX12RecordingVariants::Option::RepeatRecordingWork);
 	// A failed first assignment still creates an empty ordered snapshot,
 	// which is distinct from using shared replacement bindings.
@@ -987,25 +989,24 @@ bool DX12QueueDirectDrawTexture(ID3D12Device *device, ID3D12GraphicsCommandList 
 		TraceDirectTexturePass(state, target.slot, stage, reason);
 		return false;
 	};
-	if (!state || !state->graphicsRootSignature || !state->cbvSrvUavHeap)
+	if (!state || !state->graphicsRootSignature)
 		return reject("root_or_heap_unbound");
 	const auto epoch = DX12HotPathState::srvPropertyEpoch[0].load(std::memory_order_relaxed);
 	const auto &observed = state->srvObservations[0];
-	if (!observed.HasSignature(epoch) || !observed.heap)
+	if (!observed.HasSignature(epoch))
 		return reject("root_or_heap_unobserved");
-	const auto reservedLogicalCount = DX12DirectDraw::GetLogicalHeapCount(state->cbvSrvUavHeap);
-	const UINT logicalCount = reservedLogicalCount ? reservedLogicalCount :
-		(DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvLegacy) ?
-			state->cbvSrvUavHeap->GetDesc().NumDescriptors : 0);
-	if (!logicalCount)
-		return reject("heap_not_reserved");
 	const auto *layout = GraphicsSrvLayout(state->graphicsRootSignature);
 	if (!layout)
 		return reject("root_layout_unavailable");
 	if (layout->flags & denied)
 		return reject("stage_access_denied");
-	const UINT stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-	const UINT64 heapStart = state->cbvSrvUavHeap->GetGPUDescriptorHandleForHeapStart().ptr;
+	const bool hasHeap = state->cbvSrvUavHeap && observed.heap;
+	const UINT reservedLogicalCount = hasHeap ? DX12DirectDraw::GetLogicalHeapCount(state->cbvSrvUavHeap) : 0;
+	const UINT logicalCount = reservedLogicalCount ? reservedLogicalCount :
+		(hasHeap && DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvLegacy) ?
+			state->cbvSrvUavHeap->GetDesc().NumDescriptors : 0);
+	const UINT stride = logicalCount ? device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) : 0;
+	const UINT64 heapStart = logicalCount ? state->cbvSrvUavHeap->GetGPUDescriptorHandleForHeapStart().ptr : 0;
 	DX12CurrentShaderResourceBinding binding;
 	bool slotDeclared = false;
 	for (const auto &parameter : layout->parameters) {
@@ -1020,7 +1021,7 @@ bool DX12QueueDirectDrawTexture(ID3D12Device *device, ID3D12GraphicsCommandList 
 				target.slot < range.baseShaderRegister || target.slot - range.baseShaderRegister >= range.numDescriptors)
 				continue;
 			slotDeclared = true;
-			if (!observed.CanRead(epoch, parameter.rootParameterIndex, false) ||
+			if (!logicalCount || !observed.CanRead(epoch, parameter.rootParameterIndex, false) ||
 				!table.valid || table.baseDescriptor.ptr < heapStart || !stride ||
 				(table.baseDescriptor.ptr - heapStart) % stride != 0)
 				continue;
@@ -1038,8 +1039,19 @@ bool DX12QueueDirectDrawTexture(ID3D12Device *device, ID3D12GraphicsCommandList 
 			binding.tableHeap = state->cbvSrvUavHeap;
 		}
 	}
+	if (!slotDeclared) {
+		if (outSlotAbsentInRoot)
+			*outSlotAbsentInRoot = true;
+		return reject("slot_not_declared");
+	}
+	if (!state->cbvSrvUavHeap)
+		return reject("root_or_heap_unbound");
+	if (!observed.heap)
+		return reject("root_or_heap_unobserved");
+	if (!logicalCount)
+		return reject("heap_not_reserved");
 	if (!binding.tableHeap)
-		return reject(slotDeclared ? "slot_table_unbound" : "slot_not_declared");
+		return reject("slot_table_unbound");
 	const auto view = !_wcsicmp(resourceName.c_str(), L"null") ?
 		DX12DrawTextureCaptureUtils::NullView(device, list, target, nullptr, generation) :
 		DX12DdsTextureLoadUtils::LoadDrawTextureView(device, list, resourceName, nullptr, true);
