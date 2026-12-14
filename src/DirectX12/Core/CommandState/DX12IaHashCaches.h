@@ -858,6 +858,7 @@ class DX12BoundDrawResultCache
 public:
 	bool valid = false;
 	bool hasOverride = false;
+	bool drawArgsSensitive = false;
 	UINT64 iaEpoch = 0;
 	UINT64 iaContentEpoch = 0;
 	// Global buffer-content generation (gBufferContentGeneration): the
@@ -887,6 +888,7 @@ public:
 	{
 		valid = false;
 		hasOverride = false;
+		drawArgsSensitive = false;
 	}
 
 	// First comparison that rejected the cached result. Reported to the TIMING
@@ -978,9 +980,10 @@ public:
 			if (graphicsRootSignature != currentRootSig)
 				return reject(MissReason::RootSignature);
 		}
-		if (compareDrawArgs &&
-			(indexed != draw.indexed ||
-			 vertexCount != draw.vertexCount ||
+		if (indexed != draw.indexed)
+			return reject(MissReason::DrawArgs);
+		if ((compareDrawArgs || drawArgsSensitive) &&
+			(vertexCount != draw.vertexCount ||
 			 indexCount != draw.indexCount ||
 			 instanceCount != draw.instanceCount ||
 			 firstVertex != draw.firstVertex ||
@@ -1003,10 +1006,12 @@ public:
 		UINT64 currentHeapVersion,
 		ID3D12RootSignature *currentRootSig,
 		const DX12IaDrawInvocation &draw,
-		bool overrideResult)
+		bool overrideResult,
+		bool argsSensitive = true)
 	{
 		valid = true;
 		hasOverride = overrideResult;
+		drawArgsSensitive = argsSensitive;
 		iaEpoch = currentIaEpoch;
 		iaContentEpoch = currentIaContentEpoch;
 		bufferContentGeneration = currentBufferContentGeneration;

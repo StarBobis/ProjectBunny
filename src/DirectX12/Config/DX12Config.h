@@ -3083,6 +3083,13 @@ struct StaticShaderDrawCommands {
 	bool skip = false;
 };
 
+enum class ShaderDepthFilter : uint8_t
+{
+	None = 0,
+	DepthActive = 1,
+	DepthInactive = 2
+};
+
 class ShaderOverrideConfig
 {
 public:
@@ -3094,6 +3101,7 @@ public:
 	uint64_t hash = 0;
 	std::string model;
 	float filterIndex = migoto::UnsetShaderFilterIndex;
+	ShaderDepthFilter depthFilter = ShaderDepthFilter::None;
 	bool handlingSkip = false;
 	CommandListLinks commandLists;
 	std::vector<CommandListAction> actions;
@@ -3175,6 +3183,9 @@ inline void MigotoShaderOverrideParser::ParseSections(
 		config.iniNamespace = section.iniNamespace;
 		bool hasHash = false;
 		bool readFilterIndex = false;
+		bool hasDisableScissor = false;
+		bool disableScissor = false;
+		IniEntry disableScissorEntry;
 		int branchDepth = 0;
 
 			for (const IniEntry &entry : section.entries) {
@@ -3219,6 +3230,38 @@ inline void MigotoShaderOverrideParser::ParseSections(
 				continue;
 			}
 
+			if (key == L"allow_duplicate_hash")
+				continue;
+
+			if (key == L"depth_filter") {
+				const std::wstring value = IniDocumentText::ToLower(IniDocumentText::Trim(entry.value));
+				if (value == L"none" || value.empty()) {
+					config.depthFilter = ShaderDepthFilter::None;
+				} else if (value == L"depth_active") {
+					config.depthFilter = ShaderDepthFilter::DepthActive;
+				} else if (value == L"depth_inactive") {
+					config.depthFilter = ShaderDepthFilter::DepthInactive;
+				} else if (warnings) {
+					warnings->push_back(entry.sourcePath + L":" + std::to_wstring(entry.lineNumber) +
+						L" invalid depth_filter=" + entry.value);
+				}
+				continue;
+			}
+
+			if (key == L"disable_scissor") {
+				bool parsed = false;
+				const std::wstring value = IniDocumentText::ToLower(IniDocumentText::Trim(entry.value));
+				if (migoto::ReadIniBooleanAlias(value, parsed)) {
+					hasDisableScissor = true;
+					disableScissor = parsed;
+					disableScissorEntry = entry;
+				} else if (warnings) {
+					warnings->push_back(entry.sourcePath + L":" + std::to_wstring(entry.lineNumber) +
+						L" invalid disable_scissor=" + entry.value);
+				}
+				continue;
+			}
+
 			if (key == L"handling") {
 				std::wstring value = IniDocumentText::ToLower(IniDocumentText::Trim(entry.value));
 				if (value == L"skip" || value == L"abort") {
@@ -3242,6 +3285,18 @@ inline void MigotoShaderOverrideParser::ParseSections(
 			}
 
 			MigotoCommandListParser::ParseLinksFromEntry(key, entry.value, &config.commandLists);
+		}
+
+		if (hasDisableScissor) {
+			CommandListAction scissorAction;
+			const wchar_t *builtIn = disableScissor ?
+				L"BuiltInCustomShaderDisableScissorClipping" :
+				L"BuiltInCustomShaderEnableScissorClipping";
+			if (MigotoCommandListParser::ParseActionFromEntry(
+				    L"run", builtIn, &scissorAction, &disableScissorEntry, section.name, &ini)) {
+				MigotoCommandListParser::ResolveActionReferences(&scissorAction, L"");
+				config.actions.push_back(std::move(scissorAction));
+			}
 		}
 
 		MigotoCommandListParser::ResolveLinks(&config.commandLists, section.iniNamespace);

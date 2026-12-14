@@ -2965,7 +2965,8 @@ void BuildCompiledShaderOverridePlanFromParts(
 	const Bunny::CommandListLinks &commandLists,
 	const std::vector<Bunny::CommandListAction> &actions,
 	const std::unordered_map<std::wstring, DX12CompiledCommandListPlan> &compiledCommandListPlans,
-	DX12CompiledShaderOverridePlan *plan);
+	DX12CompiledShaderOverridePlan *plan,
+	Bunny::ShaderDepthFilter depthFilter = Bunny::ShaderDepthFilter::None);
 
 
 bool CompileCommandListPlanRecursive(
@@ -3718,7 +3719,8 @@ BuildCompiledShaderOverridePlanSnapshot(
 			config.commandLists,
 			config.actions,
 			gCompiledCommandListPlans,
-			&plan);
+			&plan,
+			config.depthFilter);
 		if (plan.unsupported)
 			return nullptr;
 		compiledPlans->push_back(std::move(plan));

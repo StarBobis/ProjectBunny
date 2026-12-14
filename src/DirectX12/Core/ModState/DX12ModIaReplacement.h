@@ -72,7 +72,7 @@ class DX12ModIaReplacement
 public:
 	DX12ModIaReplacement() = default;
 	DX12ModIaReplacement(const DX12ModIaReplacement &other)
-		: drawHasOverride(other.drawHasOverride), skip(other.skip), hasBeforeDraws(other.hasBeforeDraws),
+		: drawHasOverride(other.drawHasOverride), skip(other.skip), useOriginalPipeline(other.useOriginalPipeline), hasBeforeDraws(other.hasBeforeDraws),
 		  gpuDrawGate(other.gpuDrawGate), geometryOnSrvFailure(other.geometryOnSrvFailure),
 		  indirectDrawPreparationFailed(other.indirectDrawPreparationFailed),
 		  hasIndexBuffer(other.hasIndexBuffer),
@@ -103,7 +103,7 @@ public:
 		}
 	}
 	DX12ModIaReplacement(DX12ModIaReplacement &&other) noexcept
-		: drawHasOverride(other.drawHasOverride), skip(other.skip), hasBeforeDraws(other.hasBeforeDraws),
+		: drawHasOverride(other.drawHasOverride), skip(other.skip), useOriginalPipeline(other.useOriginalPipeline), hasBeforeDraws(other.hasBeforeDraws),
 		  gpuDrawGate(std::move(other.gpuDrawGate)), geometryOnSrvFailure(other.geometryOnSrvFailure),
 		  indirectDrawPreparationFailed(other.indirectDrawPreparationFailed),
 		  hasIndexBuffer(other.hasIndexBuffer),
@@ -140,6 +140,7 @@ public:
 		ClearRetainedResources();
 		drawHasOverride = other.drawHasOverride;
 		skip = other.skip;
+		useOriginalPipeline = other.useOriginalPipeline;
 		hasBeforeDraws = other.hasBeforeDraws;
 		gpuDrawGate = other.gpuDrawGate;
 		geometryOnSrvFailure = other.geometryOnSrvFailure;
@@ -179,6 +180,7 @@ public:
 		ClearRetainedResources();
 		drawHasOverride = other.drawHasOverride;
 		skip = other.skip;
+		useOriginalPipeline = other.useOriginalPipeline;
 		hasBeforeDraws = other.hasBeforeDraws;
 		gpuDrawGate = std::move(other.gpuDrawGate);
 		geometryOnSrvFailure = other.geometryOnSrvFailure;
@@ -294,6 +296,7 @@ public:
 		ClearRetainedResources();
 		drawHasOverride.reset();
 		skip = false;
+		useOriginalPipeline = false;
 		hasBeforeDraws = false;
 		gpuDrawGate.reset();
 		geometryOnSrvFailure = false;
@@ -363,6 +366,7 @@ public:
 
 	std::optional<bool> drawHasOverride;
 	bool skip = false;
+	bool useOriginalPipeline = false;
 	bool hasBeforeDraws = false;
 	std::optional<DX12GpuDrawGate> gpuDrawGate;
 	bool geometryOnSrvFailure = false;

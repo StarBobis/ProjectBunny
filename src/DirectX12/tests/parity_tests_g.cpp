@@ -17,6 +17,8 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -435,7 +437,7 @@ HWND CreateHiddenParityWindow(UINT width, UINT height)
 void TestG2DeviceControlsParity(IDXGIFactory4 *factory, ID3D12Device *device)
 {
 	GapGpuContext ctx(device);
-	const auto dir = std::filesystem::current_path() /
+	const auto dir = std::filesystem::temp_directory_path() /
 		(L"dx12-g2-device-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
 	std::error_code ec;
 	std::filesystem::create_directories(dir, ec);
@@ -681,6 +683,424 @@ void TestG2DeviceControlsParity(IDXGIFactory4 *factory, ID3D12Device *device)
 	std::puts("PASS DX12 G2 [Device] swapchain/window/resolution/upscaling controls parity");
 }
 
+struct GapPosVertex2D
+{
+	float x;
+	float y;
+};
+
+std::string HexHash16Gap(uint64_t hash)
+{
+	std::ostringstream oss;
+	oss << std::hex << std::setfill('0') << std::setw(16) << hash;
+	return oss.str();
+}
+
+std::string HexHash8Gap(uint32_t hash)
+{
+	std::ostringstream oss;
+	oss << std::hex << std::setfill('0') << std::setw(8) << hash;
+	return oss.str();
+}
+
+ComPtr<ID3DBlob> CompileGapHlsl(const char *source, const char *entry, const char *target)
+{
+	ComPtr<ID3DBlob> blob;
+	ComPtr<ID3DBlob> err;
+	const HRESULT hr = D3DCompile(
+		source, std::strlen(source), nullptr, nullptr, nullptr,
+		entry, target, 0, 0, &blob, &err);
+	if (FAILED(hr)) {
+		if (err) {
+			std::fprintf(stderr, "HLSL compile error (%s): %.*s\n",
+				target, static_cast<int>(err->GetBufferSize()),
+				static_cast<const char *>(err->GetBufferPointer()));
+		}
+		GapCheckHr(hr, "CompileGapHlsl");
+	}
+	return blob;
+}
+
+ComPtr<ID3D12Resource> CreateGapRenderTarget(
+	ID3D12Device *dev, UINT width, UINT height, D3D12_CPU_DESCRIPTOR_HANDLE rtv)
+{
+	D3D12_HEAP_PROPERTIES hp{ D3D12_HEAP_TYPE_DEFAULT };
+	D3D12_RESOURCE_DESC rd{};
+	rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+	rd.Width = width;
+	rd.Height = height;
+	rd.DepthOrArraySize = 1;
+	rd.MipLevels = 1;
+	rd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	rd.SampleDesc.Count = 1;
+	rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+	ComPtr<ID3D12Resource> tex;
+	GapCheckHr(dev->CreateCommittedResource(
+		&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_RENDER_TARGET,
+		nullptr, IID_PPV_ARGS(&tex)), "CreateGapRenderTarget");
+	dev->CreateRenderTargetView(tex.Get(), nullptr, rtv);
+	return tex;
+}
+
+ComPtr<ID3D12Resource> CreateGapDepthStencil(
+	ID3D12Device *dev, UINT width, UINT height, D3D12_CPU_DESCRIPTOR_HANDLE dsv)
+{
+	D3D12_HEAP_PROPERTIES hp{ D3D12_HEAP_TYPE_DEFAULT };
+	D3D12_RESOURCE_DESC rd{};
+	rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+	rd.Width = width;
+	rd.Height = height;
+	rd.DepthOrArraySize = 1;
+	rd.MipLevels = 1;
+	rd.Format = DXGI_FORMAT_D32_FLOAT;
+	rd.SampleDesc.Count = 1;
+	rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+	ComPtr<ID3D12Resource> tex;
+	GapCheckHr(dev->CreateCommittedResource(
+		&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_DEPTH_WRITE,
+		nullptr, IID_PPV_ARGS(&tex)), "CreateGapDepthStencil");
+	dev->CreateDepthStencilView(tex.Get(), nullptr, dsv);
+	return tex;
+}
+
+ComPtr<ID3D12Resource> CreateGapUploadBuffer(
+	ID3D12Device *dev, const void *data, UINT64 size)
+{
+	D3D12_HEAP_PROPERTIES hp{ D3D12_HEAP_TYPE_UPLOAD };
+	D3D12_RESOURCE_DESC rd{};
+	rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+	rd.Width = size;
+	rd.Height = 1;
+	rd.DepthOrArraySize = 1;
+	rd.MipLevels = 1;
+	rd.SampleDesc.Count = 1;
+	rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+	ComPtr<ID3D12Resource> buf;
+	GapCheckHr(dev->CreateCommittedResource(
+		&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_GENERIC_READ,
+		nullptr, IID_PPV_ARGS(&buf)), "CreateGapUploadBuffer");
+	void *mapped = nullptr;
+	GapCheckHr(buf->Map(0, nullptr, &mapped), "map upload buffer");
+	std::memcpy(mapped, data, static_cast<size_t>(size));
+	buf->Unmap(0, nullptr);
+	return buf;
+}
+
+void TestG3ShaderOverrideAndRenderingParity(IDXGIFactory4 *factory, ID3D12Device *device)
+{
+	(void)factory;
+	GapGpuContext ctx(device);
+	const auto dir = std::filesystem::temp_directory_path() /
+		(L"dx12-g3-so-rend-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
+	const auto fixesDir = dir / L"ShaderFixes";
+	std::error_code ec;
+	std::filesystem::create_directories(fixesDir, ec);
+	GapRequire(!ec, "G3 create temp dir");
+	const auto iniPath = dir / L"d3dx.ini";
+
+	auto reloadIni = [&](const std::string &content, bool *outWarnings = nullptr, bool *outErrors = nullptr) {
+		std::ofstream(iniPath) << content;
+		GapRequire(DX12ModRuntimeLoad(iniPath.c_str(), nullptr, outWarnings, outErrors, DX12ModLoadReason::UserReload),
+			"G3 reload d3dx.ini");
+		DX12ModRefreshRuntimeStateAfterReload();
+	};
+
+	// Empty root signature for simple fullscreen / indexed draws.
+	D3D12_ROOT_SIGNATURE_DESC rsDesc{};
+	rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+	ComPtr<ID3DBlob> rsBlob, rsErr;
+	GapCheckHr(D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, &rsErr),
+		"G3 serialize empty RS");
+	ComPtr<ID3D12RootSignature> emptyRs;
+	GapCheckHr(ctx.wrappedDevice->CreateRootSignature(
+		0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(), IID_PPV_ARGS(&emptyRs)),
+		"G3 create empty RS");
+
+	const char *kVsFull =
+		"float4 main(uint id : SV_VertexID) : SV_Position {\n"
+		"  float2 p = float2((id == 1) ? 3.0 : -1.0, (id == 2) ? 3.0 : -1.0);\n"
+		"  return float4(p, 0.5, 1.0);\n"
+		"}\n";
+	const char *kPsRed = "float4 main() : SV_Target { return float4(1.0, 0.0, 0.0, 1.0); }\n";
+	const char *kPsBlue = "float4 main() : SV_Target { return float4(0.0, 0.0, 1.0, 1.0); }\n";
+	const char *kPsGreenFix = "float4 main() : SV_Target { return float4(0.0, 1.0, 0.0, 1.0); }\n";
+
+	ComPtr<ID3DBlob> vsFull = CompileGapHlsl(kVsFull, "main", "vs_5_0");
+	ComPtr<ID3DBlob> psRed = CompileGapHlsl(kPsRed, "main", "ps_5_0");
+	ComPtr<ID3DBlob> psBlue = CompileGapHlsl(kPsBlue, "main", "ps_5_0");
+	const uint64_t psRedHash = DX12ModHashShaderBytecode(psRed->GetBufferPointer(), psRed->GetBufferSize());
+	const uint64_t psBlueHash = DX12ModHashShaderBytecode(psBlue->GetBufferPointer(), psBlue->GetBufferSize());
+
+	D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	ComPtr<ID3D12DescriptorHeap> rtvHeap;
+	GapCheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHeapDesc, IID_PPV_ARGS(&rtvHeap)), "G3 RTV heap");
+	const UINT rtvInc = ctx.wrappedDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+	D3D12_CPU_DESCRIPTOR_HANDLE rtv0 = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+	D3D12_CPU_DESCRIPTOR_HANDLE rtv1{ rtv0.ptr + rtvInc };
+	ComPtr<ID3D12Resource> rt0 = CreateGapRenderTarget(ctx.wrappedDevice.Get(), 16, 16, rtv0);
+	ComPtr<ID3D12Resource> rt1 = CreateGapRenderTarget(ctx.wrappedDevice.Get(), 16, 16, rtv1);
+
+	D3D12_DESCRIPTOR_HEAP_DESC dsvHeapDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	ComPtr<ID3D12DescriptorHeap> dsvHeap;
+	GapCheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&dsvHeapDesc, IID_PPV_ARGS(&dsvHeap)), "G3 DSV heap");
+	D3D12_CPU_DESCRIPTOR_HANDLE dsv0 = dsvHeap->GetCPUDescriptorHandleForHeapStart();
+	ComPtr<ID3D12Resource> dsTex = CreateGapDepthStencil(ctx.wrappedDevice.Get(), 16, 16, dsv0);
+
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC psoDesc{};
+	psoDesc.pRootSignature = emptyRs.Get();
+	psoDesc.VS = { vsFull->GetBufferPointer(), vsFull->GetBufferSize() };
+	psoDesc.PS = { psRed->GetBufferPointer(), psRed->GetBufferSize() };
+	psoDesc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+	psoDesc.SampleMask = UINT_MAX;
+	psoDesc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+	psoDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+	psoDesc.DepthStencilState.DepthEnable = FALSE;
+	psoDesc.DepthStencilState.StencilEnable = FALSE;
+	psoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+	psoDesc.NumRenderTargets = 1;
+	psoDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+	psoDesc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+	psoDesc.SampleDesc.Count = 1;
+	ComPtr<ID3D12PipelineState> psoRed, psoBlue;
+	GapCheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&psoRed)), "G3 create psoRed");
+	psoDesc.PS = { psBlue->GetBufferPointer(), psBlue->GetBufferSize() };
+	GapCheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&psoBlue)), "G3 create psoBlue");
+
+	const D3D12_VIEWPORT vp16{ 0.0f, 0.0f, 16.0f, 16.0f, 0.0f, 1.0f };
+	const D3D12_RECT sc16{ 0, 0, 16, 16 };
+	const D3D12_RECT sc4{ 0, 0, 4, 4 };
+	const float black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+
+	// 1. [ShaderOverride] depth_filter = depth_active / depth_inactive
+	{
+		std::ofstream(fixesDir / (HexHash16Gap(psRedHash) + "-ps_replace.txt")) << kPsGreenFix;
+		std::ostringstream ini;
+		ini << "[Rendering]\n"
+			<< "override_directory = " << fixesDir.string() << "\n"
+			<< "[ShaderOverrideDepthActive]\n"
+			<< "hash = " << HexHash16Gap(psRedHash) << "\n"
+			<< "depth_filter = depth_active\n";
+		reloadIni(ini.str());
+
+		// Same PSO, same command list: draw to rt0 WITH DSV (fixed green), then rt1 WITHOUT DSV (original red)!
+		ctx.Reset();
+		ctx.list->ClearRenderTargetView(rtv0, black, 0, nullptr);
+		ctx.list->ClearRenderTargetView(rtv1, black, 0, nullptr);
+		ctx.list->RSSetViewports(1, &vp16);
+		ctx.list->RSSetScissorRects(1, &sc16);
+		ctx.list->SetGraphicsRootSignature(emptyRs.Get());
+		ctx.list->SetPipelineState(psoRed.Get());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+		ctx.list->OMSetRenderTargets(1, &rtv0, FALSE, &dsv0);
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+
+		ctx.list->OMSetRenderTargets(1, &rtv1, FALSE, nullptr);
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.SubmitAndWait();
+
+		const auto pxWithDsv = ReadRgba8Pixel(ctx, rt0.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 8, 8);
+		const auto pxNoDsv = ReadRgba8Pixel(ctx, rt1.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 8, 8);
+		GapRequire(pxWithDsv[0] == 0 && pxWithDsv[1] == 255 && pxWithDsv[2] == 0,
+			"G3 depth_filter=depth_active kept ShaderFix (green) when DSV bound");
+		GapRequire(pxNoDsv[0] == 255 && pxNoDsv[1] == 0 && pxNoDsv[2] == 0,
+			"G3 depth_filter=depth_active reverted to original shader (red) when no DSV bound");
+
+		// Flip to depth_filter = depth_inactive
+		std::ostringstream iniInactive;
+		iniInactive << "[Rendering]\n"
+			<< "override_directory = " << fixesDir.string() << "\n"
+			<< "[ShaderOverrideDepthInactive]\n"
+			<< "hash = " << HexHash16Gap(psRedHash) << "\n"
+			<< "depth_filter = depth_inactive\n";
+		reloadIni(iniInactive.str());
+
+		ctx.Reset();
+		ctx.list->ClearRenderTargetView(rtv0, black, 0, nullptr);
+		ctx.list->ClearRenderTargetView(rtv1, black, 0, nullptr);
+		ctx.list->RSSetViewports(1, &vp16);
+		ctx.list->RSSetScissorRects(1, &sc16);
+		ctx.list->SetGraphicsRootSignature(emptyRs.Get());
+		ctx.list->SetPipelineState(psoRed.Get());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+		ctx.list->OMSetRenderTargets(1, &rtv0, FALSE, &dsv0);
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+
+		ctx.list->OMSetRenderTargets(1, &rtv1, FALSE, nullptr);
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.SubmitAndWait();
+
+		const auto pxInactWithDsv = ReadRgba8Pixel(ctx, rt0.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 8, 8);
+		const auto pxInactNoDsv = ReadRgba8Pixel(ctx, rt1.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 8, 8);
+		GapRequire(pxInactWithDsv[0] == 255 && pxInactWithDsv[1] == 0 && pxInactWithDsv[2] == 0,
+			"G3 depth_filter=depth_inactive reverted to original shader (red) when DSV bound");
+		GapRequire(pxInactNoDsv[0] == 0 && pxInactNoDsv[1] == 255 && pxInactNoDsv[2] == 0,
+			"G3 depth_filter=depth_inactive kept ShaderFix (green) when no DSV bound");
+		std::filesystem::remove(fixesDir / (HexHash16Gap(psRedHash) + "-ps_replace.txt"), ec);
+	}
+
+	// 2. [ShaderOverride] disable_scissor = 1 (including phased post path)
+	{
+		std::ostringstream ini;
+		ini << "[Constants]\nglobal $post_ran = 0\n"
+			<< "[ShaderOverrideDisableScissor]\n"
+			<< "hash = " << HexHash16Gap(psRedHash) << "\n"
+			<< "disable_scissor = 1\n"
+			<< "post $post_ran = 7\n";
+		reloadIni(ini.str());
+
+		ctx.Reset();
+		ctx.list->ClearRenderTargetView(rtv0, black, 0, nullptr);
+		ctx.list->ClearRenderTargetView(rtv1, black, 0, nullptr);
+		ctx.list->RSSetViewports(1, &vp16);
+		ctx.list->RSSetScissorRects(1, &sc4);
+		ctx.list->SetGraphicsRootSignature(emptyRs.Get());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+		// Draw 1: psoRed (disable_scissor=1) -> fills rt0 even at (12, 12) outside {0,0,4,4}!
+		ctx.list->OMSetRenderTargets(1, &rtv0, FALSE, nullptr);
+		ctx.list->SetPipelineState(psoRed.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+
+		// Draw 2: psoBlue (no override) -> scissor {0,0,4,4} restored -> (2,2) blue, (12,12) black!
+		ctx.list->OMSetRenderTargets(1, &rtv1, FALSE, nullptr);
+		ctx.list->SetPipelineState(psoBlue.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.SubmitAndWait();
+
+		const auto pxRedOut = ReadRgba8Pixel(ctx, rt0.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 12, 12);
+		const auto pxBlueIn = ReadRgba8Pixel(ctx, rt1.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 2, 2);
+		const auto pxBlueOut = ReadRgba8Pixel(ctx, rt1.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 12, 12);
+		GapRequire(pxRedOut[0] == 255 && pxRedOut[1] == 0 && pxRedOut[2] == 0,
+			"G3 [ShaderOverride] disable_scissor=1 disabled scissor clipping for overridden draw");
+		GapRequire(pxBlueIn[2] == 255 && pxBlueOut[0] == 0 && pxBlueOut[1] == 0 && pxBlueOut[2] == 0,
+			"G3 [ShaderOverride] disable_scissor=1 restored scissor clipping after overridden draw");
+		std::unordered_map<std::wstring, double> globals;
+		MigotoCommandVmUtils::CopyGlobals(&globals);
+		GapRequire(globals.contains(L"$post_ran") && globals[L"$post_ran"] == 7.0,
+			"G3 [ShaderOverride] disable_scissor=1 also works in phased (post) ShaderOverride path");
+	}
+
+	// 3. [Rendering] rasterizer_disable_scissor = 1 + per-shader disable_scissor = 0 override + [Logging] debug_locks
+	{
+		bool hasWarnings = false;
+		bool hasErrors = false;
+		std::ostringstream ini;
+		ini << "[Logging]\ndebug_locks = 1\n"
+			<< "[Rendering]\nrasterizer_disable_scissor = 1\ntrack_implicit_index_buffers = 1\n"
+			<< "[ShaderOverrideReenableScissor]\n"
+			<< "hash = " << HexHash16Gap(psBlueHash) << "\n"
+			<< "disable_scissor = 0\n";
+		reloadIni(ini.str(), &hasWarnings, &hasErrors);
+		GapRequire(DX12HotPathState::rasterizerDisableScissor.load(std::memory_order_relaxed),
+			"G3 [Rendering] rasterizer_disable_scissor=1 published");
+		GapRequire(DX12HotPathState::trackImplicitIndexBuffers.load(std::memory_order_relaxed),
+			"G3 [Rendering] track_implicit_index_buffers=1 published");
+		GapRequire(DX12HotPathState::debugLocks.load(std::memory_order_relaxed),
+			"G3 [Logging] debug_locks=1 published");
+		GapRequire(!hasWarnings && !hasErrors, "G3 [Logging] debug_locks and [Rendering] keys produced zero warnings/errors");
+
+		ctx.Reset();
+		ctx.list->ClearRenderTargetView(rtv0, black, 0, nullptr);
+		ctx.list->ClearRenderTargetView(rtv1, black, 0, nullptr);
+		ctx.list->RSSetViewports(1, &vp16);
+		ctx.list->RSSetScissorRects(1, &sc4);
+		ctx.list->SetGraphicsRootSignature(emptyRs.Get());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+		// Draw 1: psoBlue (disable_scissor=0) -> explicitly re-enables caller's {0,0,4,4} scissor!
+		ctx.list->OMSetRenderTargets(1, &rtv1, FALSE, nullptr);
+		ctx.list->SetPipelineState(psoBlue.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+
+		// Draw 2: psoRed (no override) -> global rasterizer_disable_scissor=1 restored -> paints (12,12)!
+		ctx.list->OMSetRenderTargets(1, &rtv0, FALSE, nullptr);
+		ctx.list->SetPipelineState(psoRed.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.SubmitAndWait();
+
+		const auto pxBlueOut = ReadRgba8Pixel(ctx, rt1.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 12, 12);
+		const auto pxBlueIn = ReadRgba8Pixel(ctx, rt1.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 2, 2);
+		const auto pxRedOut = ReadRgba8Pixel(ctx, rt0.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 12, 12);
+		GapRequire(pxBlueIn[2] == 255 && pxBlueOut[0] == 0 && pxBlueOut[2] == 0,
+			"G3 disable_scissor=0 re-enabled caller scissor even under global rasterizer_disable_scissor=1");
+		GapRequire(pxRedOut[0] == 255 && pxRedOut[1] == 0 && pxRedOut[2] == 0,
+			"G3 [Rendering] rasterizer_disable_scissor=1 disabled scissor clipping globally and restored after disable_scissor=0");
+	}
+
+	// 4. [Rendering] track_implicit_index_buffers = 1: single IASetIndexBuffer reused across 2 DrawIndexedInstanced calls
+	{
+		const char *kVsVb = "float4 main(float2 pos : POSITION) : SV_Position { return float4(pos, 0.5, 1.0); }\n";
+		ComPtr<ID3DBlob> vsVb = CompileGapHlsl(kVsVb, "main", "vs_5_0");
+		const D3D12_INPUT_ELEMENT_DESC ie{ "POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 };
+		D3D12_GRAPHICS_PIPELINE_STATE_DESC vbPsoDesc = psoDesc;
+		vbPsoDesc.VS = { vsVb->GetBufferPointer(), vsVb->GetBufferSize() };
+		vbPsoDesc.PS = { psRed->GetBufferPointer(), psRed->GetBufferSize() };
+		vbPsoDesc.InputLayout = { &ie, 1 };
+		ComPtr<ID3D12PipelineState> psoIndexed;
+		GapCheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&vbPsoDesc, IID_PPV_ARGS(&psoIndexed)),
+			"G3 create indexed PSO");
+
+		// Two non-overlapping triangles: left half (indices 0,1,2) and right half (indices 3,4,5).
+		const GapPosVertex2D verts[6] = {
+			{ -1.0f, -1.0f }, { -1.0f,  1.0f }, {  0.0f,  1.0f },
+			{  0.0f, -1.0f }, {  1.0f,  1.0f }, {  1.0f, -1.0f },
+		};
+		const uint16_t indices[6] = { 0, 1, 2, 3, 4, 5 };
+		ComPtr<ID3D12Resource> vb = CreateGapUploadBuffer(ctx.wrappedDevice.Get(), verts, sizeof(verts));
+		ComPtr<ID3D12Resource> ib = CreateGapUploadBuffer(ctx.wrappedDevice.Get(), indices, sizeof(indices));
+		const D3D12_VERTEX_BUFFER_VIEW vbv{ vb->GetGPUVirtualAddress(), sizeof(verts), sizeof(GapPosVertex2D) };
+		const D3D12_INDEX_BUFFER_VIEW ibv{ ib->GetGPUVirtualAddress(), sizeof(indices), DXGI_FORMAT_R16_UINT };
+
+		const uint32_t ibHash = DX12HashIaBufferContentView(
+			ibv.BufferLocation, ibv.SizeInBytes, 0, static_cast<UINT>(ibv.Format), 0);
+		GapRequire(ibHash != 0, "G3 compute IB hash");
+
+		std::ostringstream ini;
+		ini << "[Rendering]\ntrack_implicit_index_buffers = 1\n"
+			<< "[ShaderOverrideIndexed]\nhash = " << HexHash16Gap(psRedHash) << "\n"
+			<< "checktextureoverride = ib\n"
+			<< "[TextureOverrideSkipRightHalf]\nhash = " << HexHash8Gap(ibHash) << "\n"
+			<< "match_first_index = 3\nhandling = skip\n";
+		reloadIni(ini.str());
+
+		ctx.Reset();
+		ctx.list->ClearRenderTargetView(rtv0, black, 0, nullptr);
+		ctx.list->OMSetRenderTargets(1, &rtv0, FALSE, nullptr);
+		ctx.list->RSSetViewports(1, &vp16);
+		ctx.list->RSSetScissorRects(1, &sc16);
+		ctx.list->SetGraphicsRootSignature(emptyRs.Get());
+		ctx.list->SetPipelineState(psoIndexed.Get());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->IASetVertexBuffers(0, 1, &vbv);
+		ctx.list->IASetIndexBuffer(&ibv);
+		// Draw 1: first_index=0 -> draws left half red
+		ctx.list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+		// Draw 2: implicit IB reuse (no second IASetIndexBuffer!), first_index=3 -> skipped by TextureOverride!
+		ctx.list->DrawIndexedInstanced(3, 1, 3, 0, 0);
+		ctx.SubmitAndWait();
+
+		const auto pxLeft = ReadRgba8Pixel(ctx, rt0.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 2, 4);
+		const auto pxRight = ReadRgba8Pixel(ctx, rt0.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 14, 12);
+		GapRequire(pxLeft[0] == 255 && pxLeft[1] == 0 && pxLeft[2] == 0,
+			"G3 first indexed draw painted left triangle");
+		GapRequire(pxRight[0] == 0 && pxRight[1] == 0 && pxRight[2] == 0,
+			"G3 second indexed draw reusing implicit IB matched TextureOverride and skipped right triangle");
+	}
+
+	reloadIni("[Constants]\n");
+	GapRequire(!DX12HotPathState::rasterizerDisableScissor.load(std::memory_order_relaxed) &&
+		!DX12HotPathState::trackImplicitIndexBuffers.load(std::memory_order_relaxed) &&
+		!DX12HotPathState::debugLocks.load(std::memory_order_relaxed),
+		"G3 reload cleared [Rendering] and [Logging] toggles cleanly");
+
+	ctx.DumpDebugMessages();
+	GapRequire(ctx.debugErrorCount == 0, "G3 zero D3D12 Debug Layer errors across [ShaderOverride]/[Rendering] tests");
+	std::filesystem::remove_all(dir, ec);
+	std::puts("PASS DX12 G3 [ShaderOverride] depth_filter/disable_scissor and [Rendering]/[Logging] global keys parity");
+}
+
 } // namespace
 
 bool RunDx12ParityGapAuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -691,6 +1111,10 @@ bool RunDx12ParityGapAuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--device-controls-parity") == 0) {
 		TestG2DeviceControlsParity(factory, device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--shader-override-rendering-parity") == 0) {
+		TestG3ShaderOverrideAndRenderingParity(factory, device);
 		return true;
 	}
 	return false;

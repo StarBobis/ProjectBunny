@@ -3029,6 +3029,7 @@ bool DX12ModRuntimeLoad(
 	}
 	bool showWarnings = true;
 	bool unbufferedLog = false;
+	bool debugLocks = false;
 	if (const auto *logging = iniLoad.document.FindSection(L"Logging")) {
 		if (const auto *entry = logging->FindGlobalSetting(L"unbuffered")) {
 			const auto parsed = Vm::ReadEarlyIniBoolean(entry->value);
@@ -3042,7 +3043,14 @@ bool DX12ModRuntimeLoad(
 			if (!parsed)
 				iniLoad.warnings.push_back(L"Invalid [Logging] show_warnings: " + entry->value);
 		}
+		if (const auto *entry = logging->FindGlobalSetting(L"debug_locks")) {
+			const auto parsed = Vm::ReadEarlyIniBoolean(entry->value);
+			debugLocks = parsed.value_or(false);
+			if (!parsed)
+				iniLoad.warnings.push_back(L"Invalid [Logging] debug_locks: " + entry->value);
+		}
 	}
+	DX12HotPathState::debugLocks.store(debugLocks, std::memory_order_relaxed);
 	huntingKeys.ReadForegroundSettings(iniLoad.document, iniLoad.warnings);
 	int autoSaveInterval = 60;
 	int fallbackScreenWidth = 0;
@@ -3108,6 +3116,24 @@ bool DX12ModRuntimeLoad(
 		else
 			iniLoad.warnings.push_back(L"Invalid [Rendering] allow_buffer_resize: " + option);
 	}
+	bool rasterizerDisableScissor = false;
+	if (iniLoad.document.GetString(L"Rendering", L"rasterizer_disable_scissor", &option)) {
+		const auto parsed = Vm::ReadEarlyIniBoolean(option);
+		if (parsed)
+			rasterizerDisableScissor = *parsed;
+		else
+			iniLoad.warnings.push_back(L"Invalid [Rendering] rasterizer_disable_scissor: " + option);
+	}
+	DX12HotPathState::rasterizerDisableScissor.store(rasterizerDisableScissor, std::memory_order_relaxed);
+	bool trackImplicitIndexBuffers = false;
+	if (iniLoad.document.GetString(L"Rendering", L"track_implicit_index_buffers", &option)) {
+		const auto parsed = Vm::ReadEarlyIniBoolean(option);
+		if (parsed)
+			trackImplicitIndexBuffers = *parsed;
+		else
+			iniLoad.warnings.push_back(L"Invalid [Rendering] track_implicit_index_buffers: " + option);
+	}
+	DX12HotPathState::trackImplicitIndexBuffers.store(trackImplicitIndexBuffers, std::memory_order_relaxed);
 	huntingKeys.ReadHuntingSettings(iniLoad.document, iniLoad.warnings);
 	huntingKeys.ReadDeviceSettings(iniLoad.document, iniLoad.warnings);
 	const auto configuredHunting = huntingKeys.configuredMode;
@@ -4649,11 +4675,13 @@ void BuildCompiledShaderOverridePlanFromParts(
 	const Bunny::CommandListLinks &commandLists,
 	const std::vector<Bunny::CommandListAction> &actions,
 	const std::unordered_map<std::wstring, DX12CompiledCommandListPlan> &compiledCommandListPlans,
-	DX12CompiledShaderOverridePlan *plan)
+	DX12CompiledShaderOverridePlan *plan,
+	Bunny::ShaderDepthFilter depthFilter)
 {
 	if (!plan)
 		return;
 	*plan = DX12CompiledShaderOverridePlan();
+	plan->depthFilter = depthFilter;
 	plan->mainPlan.handlingSkip = handlingSkip;
 	if (!commandLists.pre.empty() &&
 	    !AppendCompiledCommandListLinksPlan(
@@ -5047,7 +5075,8 @@ void BuildDx12CompiledShaderOverridePlans(
 			item.second.commandLists,
 			item.second.actions,
 			compiledCommandListPlans,
-			&plan);
+			&plan,
+			item.second.depthFilter);
 		(*compiledPlans)[item.second.section] = std::move(plan);
 	}
 	for (const auto &item : shaderRegexes) {

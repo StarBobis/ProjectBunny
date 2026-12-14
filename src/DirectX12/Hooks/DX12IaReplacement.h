@@ -215,9 +215,13 @@ public:
 				for (UINT i = 0; i < count; ++i)
 					wide[i] = { 0, 0, D3D12_VIEWPORT_BOUNDS_MAX, D3D12_VIEWPORT_BOUNDS_MAX };
 				list->RSSetScissorRects(count, wide.data());
-				restoreScissors = true;
+				restoreScissors = !DX12HotPathState::rasterizerDisableScissor.load(std::memory_order_relaxed);
 			} else if (originalScissorCount > 0) {
 				list->RSSetScissorRects(originalScissorCount, originalScissors.data());
+				if (DX12HotPathState::rasterizerDisableScissor.load(std::memory_order_relaxed)) {
+					restoreScissors = true;
+					restoreWideScissors = true;
+				}
 			}
 		}
 		if (draw && (draw->unbindRenderTargets || (draw->outputOverride && draw->outputOverride->Any()))) {
@@ -334,8 +338,16 @@ public:
 			commandList->SetGraphicsRootConstantBufferView(rootParam, origVa);
 		if (restoreViewports && originalViewportCount > 0)
 			commandList->RSSetViewports(originalViewportCount, originalViewports.data());
-		if (restoreScissors && originalScissorCount > 0)
-			commandList->RSSetScissorRects(originalScissorCount, originalScissors.data());
+		if (restoreScissors && originalScissorCount > 0) {
+			if (restoreWideScissors) {
+				std::array<D3D12_RECT, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> wide{};
+				for (UINT i = 0; i < originalScissorCount; ++i)
+					wide[i] = { 0, 0, D3D12_VIEWPORT_BOUNDS_MAX, D3D12_VIEWPORT_BOUNDS_MAX };
+				commandList->RSSetScissorRects(originalScissorCount, wide.data());
+			} else {
+				commandList->RSSetScissorRects(originalScissorCount, originalScissors.data());
+			}
+		}
 		if (originalFactor)
 			commandList->OMSetBlendFactor(originalFactor->data());
 		if (originalTopology != D3D_PRIMITIVE_TOPOLOGY_UNDEFINED)
@@ -357,6 +369,7 @@ private:
 	UINT originalScissorCount = 0;
 	std::array<D3D12_RECT, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> originalScissors{};
 	bool restoreScissors = false;
+	bool restoreWideScissors = false;
 	UINT originalViewportCount = 0;
 	std::array<D3D12_VIEWPORT, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> originalViewports{};
 	bool restoreViewports = false;
@@ -2009,7 +2022,20 @@ public:
 				}
 			}
 			const DX12CallerPipelineScope layoutScope(commandList, original);
-			drawExecutor.ExecuteOriginalDraw(draw);
+			if (replacement->useOriginalPipeline && !original.callerPipeline &&
+				runtimeState.boundReplacement && runtimeState.boundGamePipeline) {
+				{
+					DX12InternalReplayScope replay;
+					commandList->SetPipelineState(runtimeState.boundGamePipeline);
+				}
+				drawExecutor.ExecuteOriginalDraw(draw, false);
+				{
+					DX12InternalReplayScope replay;
+					commandList->SetPipelineState(runtimeState.BoundPipeline());
+				}
+			} else {
+				drawExecutor.ExecuteOriginalDraw(draw);
+			}
 			if (originalDirectBatch)
 				DX12ModRestoreOrderedDrawBatch(commandList, *originalDirectBatch);
 			else if (originalSrvs)
@@ -2744,7 +2770,7 @@ public:
 				return false;
 			}
 		}
-		auto StoreBoundDrawNegative = [&]() {
+		auto StoreBoundDrawNegative = [&](bool drawArgsSensitive = true) {
 			DX12_DIAG_QPC(storeBegin);
 			boundDrawCache.Capture(
 				runtimeState.iaEpoch,
@@ -2758,7 +2784,8 @@ public:
 				boundHeapVersion,
 				runtimeState.graphicsRootSignature,
 				draw,
-				false);
+				false,
+				drawArgsSensitive);
 			DX12_PROF_CPU_STAGE(
 				"IaReplacement",
 				"store_bound_negative",
@@ -2826,7 +2853,7 @@ public:
 			// hashes with candidates retain the section-sensitive exact cache.
 			if (DX12ModIaSnapshotDefinitelyAbsent(iaNegHashes)) {
 				DX12_PROF_COUNT("Rm.IaDictionaryReject");
-				StoreBoundDrawNegative();
+				StoreBoundDrawNegative(false);
 				DX12_PROF_STAGE_END(DrawOverride);
 				return false;
 			}
@@ -2846,7 +2873,7 @@ public:
 				// "no candidate" answer may end the draw here; a candidate
 				// verdict still has to run the authoritative match path.
 				if (iaNegHit->noCandidate) {
-					StoreBoundDrawNegative();
+					StoreBoundDrawNegative(false);
 					DX12_PROF_STAGE_END(DrawOverride);
 					return false;
 				}
@@ -2870,7 +2897,7 @@ public:
 				DX12IaStateNegativeCache::Store(
 					&iaNeg, iaNegSignature, iaNegInputs, noCandidate);
 				if (noCandidate) {
-					StoreBoundDrawNegative();
+					StoreBoundDrawNegative(false);
 					DX12_PROF_STAGE_END(DrawOverride);
 					return false;
 				}
@@ -2923,7 +2950,7 @@ public:
 				1,
 				0);
 			DX12_PROF_COUNT("IaHashStateMiss");
-			StoreBoundDrawNegative();
+			StoreBoundDrawNegative(false);
 			DX12_PROF_STAGE_END(DrawOverride);
 			return false;
 		}

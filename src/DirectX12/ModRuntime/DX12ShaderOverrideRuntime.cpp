@@ -1118,7 +1118,7 @@ void ClearCompiledPsoPlans()
 
 bool ReplacementHasAnyEffect(const DX12ModIaReplacement &replacement)
 {
-	return replacement.skip || !replacement.gameShaders.empty() || replacement.originalDraw.callerPipeline ||
+	return replacement.skip || replacement.useOriginalPipeline || !replacement.gameShaders.empty() || replacement.originalDraw.callerPipeline ||
 		replacement.originalDraw.orderedSrvPatches || replacement.originalDraw.unbindRenderTargets ||
 		replacement.originalDraw.scissorEnable.has_value() ||
 		!replacement.draws.empty() ||
@@ -1136,6 +1136,7 @@ bool ReplacementIsStaticTemplateCandidate(
 {
 	if (executor.observedDescriptorTarget ||
 	    executor.observedDynamicCommandState ||
+	    replacement.useOriginalPipeline ||
 	    !pendingResourceViews.empty() ||
 	    !replacement.drawSrvPatches.empty() ||
 	    replacement.HasPostDrawCommands() ||
@@ -1182,7 +1183,7 @@ bool CompiledCommandListPlanIsStaticTemplateCandidate(
 bool CompiledShaderOverridePlanIsStaticTemplateCandidate(
 	const DX12CompiledShaderOverridePlan &plan)
 {
-	if (plan.unsupported)
+	if (plan.unsupported || plan.depthFilter != Bunny::ShaderDepthFilter::None)
 		return false;
 	if (plan.hasPostCommandListPlan || !plan.postCommandLists.empty())
 		return false;
@@ -2305,6 +2306,25 @@ bool DX12ModPrepareShaderOverrideReplacement(
 		DX12_PROF_STAGE_SCOPE(DrawPrepareRunFallbackPlans);
 		for (const Bunny::ShaderOverrideConfig &config : configSnapshot)
 			executor.RunShaderOverride(config);
+	}
+	bool hasDepthFilter = false;
+	for (const Bunny::ShaderOverrideConfig &config : configSnapshot) {
+		if (config.depthFilter != Bunny::ShaderDepthFilter::None) {
+			hasDepthFilter = true;
+			break;
+		}
+	}
+	if (hasDepthFilter) {
+		executor.observedDynamicCommandState = true;
+		const auto *runtimeState = DX12CommandListRuntime::GetStatePtrFast(commandList);
+		const bool depthActive = runtimeState && runtimeState->hasDepthStencilBound;
+		for (const Bunny::ShaderOverrideConfig &config : configSnapshot) {
+			if ((config.depthFilter == Bunny::ShaderDepthFilter::DepthActive && !depthActive) ||
+				(config.depthFilter == Bunny::ShaderDepthFilter::DepthInactive && depthActive)) {
+				replacement->useOriginalPipeline = true;
+				break;
+			}
+		}
 	}
 	executor.PrepareOriginalDraw();
 	if (!pendingResourceViews.empty() && !DX12StageGates::Enabled(DX12StageGates::Gate::ModResourceViews)) {

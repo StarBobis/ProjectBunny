@@ -140,8 +140,9 @@ public:
 		bool includePostLinks,
 		bool *hasDirectNonTextureEffect)
 	{
-		// A queued post list is itself a draw-time effect, even with no pre targets.
-		if (hasDirectNonTextureEffect && !config.commandLists.post.empty())
+		// A queued post list or depth_filter is itself a draw-time effect, even with no pre targets.
+		if (hasDirectNonTextureEffect &&
+			(!config.commandLists.post.empty() || config.depthFilter != Bunny::ShaderDepthFilter::None))
 			*hasDirectNonTextureEffect = true;
 		CollectCommandListLinksLocked(
 			config.commandLists, includePostLinks, 0, commandListStack, targetPlan,

@@ -441,6 +441,7 @@ static void DX12RuntimeResetStateForRecording(DX12SimulateContext *state)
 	state->storeCbv.reset();
 	state->recordingBufferSnapshots.reset();
 	state->callerOutputs.Invalidate();
+	state->hasDepthStencilBound = false;
 	state->computeBufferStateGeneration = 0;
 	state->pipelineState = nullptr;
 	state->blendFactor.fill(1.f);

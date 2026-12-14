@@ -1082,12 +1082,21 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		{
 			DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::Rasterizer);
 		DX12_PROF_STAGE_BEGIN(RSSetScissorRects);
-			mCommandList->RSSetScissorRects(NumRects, pRects);
 			if (mCommandListType == D3D12_COMMAND_LIST_TYPE_DIRECT &&
 					NumRects <= std::size(mRuntimeState.scissorRects) && (!NumRects || pRects)) {
 				if (NumRects)
 					std::copy_n(pRects, NumRects, mRuntimeState.scissorRects);
 				mRuntimeState.scissorRectCount = NumRects;
+			}
+			if (!DX12InternalReplayState::IsActive() &&
+				DX12HotPathState::rasterizerDisableScissor.load(std::memory_order_relaxed) &&
+				NumRects > 0 && NumRects <= D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE && pRects) {
+				std::array<D3D12_RECT, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> wide{};
+				for (UINT i = 0; i < NumRects; ++i)
+					wide[i] = { 0, 0, D3D12_VIEWPORT_BOUNDS_MAX, D3D12_VIEWPORT_BOUNDS_MAX };
+				mCommandList->RSSetScissorRects(NumRects, wide.data());
+			} else {
+				mCommandList->RSSetScissorRects(NumRects, pRects);
 			}
 		DX12_PROF_STAGE_END(RSSetScissorRects);
 		}
@@ -1560,6 +1569,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		{
 			DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::OutputMerger);
 			if (!DX12InternalReplayState::IsActive()) {
+				mRuntimeState.hasDepthStencilBound = (pDepthStencilDescriptor != nullptr && pDepthStencilDescriptor->ptr != 0);
 				const UINT64 generation = gDX12CallerOutputGeneration.load(std::memory_order_acquire);
 				const bool capture = DX12FrameAnalysisState::CapturesDraws();
 				const bool huntRt = DX12HuntTracksRenderTargets();
@@ -1891,6 +1901,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				mPassSuspends = (Flags & D3D12_RENDER_PASS_FLAG_SUSPENDING_PASS) != 0;
 				mRuntimeState.inRenderPass = true;
 				mRuntimeState.renderPassSuspends = mPassSuspends;
+				mRuntimeState.hasDepthStencilBound = (pDepthStencil != nullptr && pDepthStencil->cpuDescriptor.ptr != 0);
 				mRuntimeState.independentComputeAllowed = false;
 				mRuntimeState.callerOutputs.Invalidate();
 				if ((DX12FrameAnalysisState::CapturesDraws() || DX12HuntTracksRenderTargets()) &&
@@ -1917,6 +1928,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				mPassBlocksCopy = mPassSuspends;
 				mRuntimeState.inRenderPass = false;
 				mRuntimeState.renderPassSuspends = mPassSuspends;
+				mRuntimeState.hasDepthStencilBound = false;
 				mRuntimeState.independentComputeAllowed = CanReadback();
 				if (!mPassSuspends) {
 					DX12InternalReplayScope replay;

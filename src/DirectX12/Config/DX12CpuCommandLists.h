@@ -232,9 +232,21 @@ Lists CompilePhasedCommandLists(const IniDocument &ini, std::vector<std::wstring
 			}
 			CommandListAction action;
 			if (entry.hasEquals && IniDocumentText::ToLower(entry.key) == L"handling" &&
-				IniDocumentText::ToLower(IniDocumentText::Trim(entry.value)) == L"abort")
+				IniDocumentText::ToLower(IniDocumentText::Trim(entry.value)) == L"abort") {
 				action.kind = Kind::HandlingAbort;
-			else if (!MigotoCommandListParser::ParseSectionAction(entry, action, section->name, &ini)) {
+			} else if (!explicitPhase && entry.hasEquals && name.starts_with(L"shaderoverride") &&
+				IniDocumentText::ToLower(entry.key) == L"disable_scissor") {
+				bool parsedDisable = false;
+				const std::wstring valLower = IniDocumentText::ToLower(IniDocumentText::Trim(entry.value));
+				if (!migoto::ReadIniBooleanAlias(valLower, parsedDisable))
+					continue;
+				const wchar_t *builtIn = parsedDisable ?
+					L"BuiltInCustomShaderDisableScissorClipping" :
+					L"BuiltInCustomShaderEnableScissorClipping";
+				if (!MigotoCommandListParser::ParseActionFromEntry(L"run", builtIn, &action, &entry, section->name, &ini))
+					continue;
+				MigotoCommandListParser::ResolveActionReferences(&action, L"");
+			} else if (!MigotoCommandListParser::ParseSectionAction(entry, action, section->name, &ini)) {
 				if constexpr (!std::is_same_v<Inspect, std::nullptr_t>)
 					inspect(body, key, nullptr);
 				continue;

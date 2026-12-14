@@ -49,6 +49,9 @@ public:
 	inline static std::atomic<LONG> stateMask{ -1 };
 	inline static std::atomic<UINT64> loggedHookWorkFlags{ UINT64_MAX };
 	inline static std::atomic<bool> augmentedRootActive{ false };
+	inline static std::atomic<bool> rasterizerDisableScissor{ false };
+	inline static std::atomic<bool> trackImplicitIndexBuffers{ false };
+	inline static std::atomic<bool> debugLocks{ false };
 
 	// Hook entry points read their work flags from this shared word.
 	// Update publishes it from Present-time frame actions and state transitions.
