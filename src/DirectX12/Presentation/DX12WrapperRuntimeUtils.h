@@ -644,6 +644,7 @@ public:
 			}
 			DX12_DIAG_QPC_RESET(sliceBegin);
 			DX12RuntimeState::IncrementPresentCount(frameTicks, SUCCEEDED(skipHr) ? renderedAtEntry : 0);
+			DX12DeviceConfig::ResetBbIsUpscalingBbForFrame();
 			DXGIHookRuntime::RunPostPresentRuntime(swapChain);
 			if (SUCCEEDED(skipHr))
 				if (!keysProcessed)
@@ -705,6 +706,7 @@ public:
 		}
 		DX12_DIAG_QPC_RESET(sliceBegin);
 		DX12RuntimeState::IncrementPresentCount(frameTicks, renderedAtEntry);
+		DX12DeviceConfig::ResetBbIsUpscalingBbForFrame();
 		DXGIHookRuntime::RunPostPresentRuntime(swapChain);
 		DX12_PROF_ADD_US("Present.post_original_runtime", DX12_DIAG_ELAPSED_US(sliceBegin));
 

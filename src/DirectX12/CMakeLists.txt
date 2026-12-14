@@ -138,6 +138,7 @@ add_library(DirectX12 SHARED
     Proxy/D3D12Proxy.cpp
     Presentation/DX12WrapperApi.cpp
     Presentation/DXGIHooks.cpp
+    Presentation/DX12DeviceWindowHooks.cpp
     Presentation/DX12WaitHooks.cpp
     Presentation/DX12DbgHelpHooks.cpp
     Runtime/DX12SubmitWakeTrace.cpp
@@ -246,6 +247,7 @@ target_link_libraries(DirectX12 PRIVATE
     BinaryDecompiler
     DirectXTex
     Nektra::NktHookLib
+    minhook
     pcre2-8-static
     crc32c
     dxgi.lib
@@ -286,7 +288,6 @@ target_compile_definitions(DirectX12 PRIVATE
 )
 
 if(DX12_RELEASE_TIMING)
-    target_link_libraries(DirectX12 PRIVATE minhook)
     target_compile_definitions(DirectX12 PRIVATE
         DX12_RELEASE_TIMING
     )
@@ -453,12 +454,13 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
 	add_test(NAME dx12_hunting_full_parity COMMAND dx12_runtime_audit --hunting-full-parity)
 	add_test(NAME dx12_frame_analysis_full_parity COMMAND dx12_runtime_audit --frame-analysis-full-parity)
 	add_test(NAME dx12_d3d11on12_interop COMMAND dx12_runtime_audit --d3d11on12-interop)
+	add_test(NAME dx12_device_controls_parity COMMAND dx12_runtime_audit --device-controls-parity)
     set_tests_properties(dx12_runtime_audit dx12_game_graphics_shaders dx12_static_draw_abort dx12_graphics_preset_signals dx12_gpu_timeline_reload dx12_present_command_lists dx12_gpu_draw_arguments dx12_gpu_indexed_draw_arguments dx12_early_configuration dx12_declared_mod_buffer_arrays
         dx12_gpu_index_gate dx12_gpu_index_gate_typed dx12_legacy_barrier_resources dx12_direct_srv_slot_lifetime
         dx12_named_compute_buffer_views dx12_custom_compute_commands dx12_bound_srv_formats dx12_physical_descriptor_shadow
         dx12_logical_views_without_cbv
         dx12_hunting_descriptor_current dx12_hunting_focus dx12_shader_regex_runtime
         dx12_native_palette_uploads dx12_gpu_native_palette_uploads dx12_cached_compute_pipeline dx12_async_barrier_collect
-        dx12_skin_probe dx12_persistent_rw_texture dx12_clear_builtin_overlay dx12_post_restore_and_abort dx12_stages_dynamic_slots_ranges dx12_copy_options_region_resource dx12_clear_and_gpu_store dx12_general_pools dx12_identity_getters_reflection_hashes dx12_dhash_filters_snapshots dx12_texture_override_creation_fuzzy dx12_shaderfixes_dxil_decompile_decls dx12_customshader_indirect_parity dx12_hunting_full_parity dx12_frame_analysis_full_parity dx12_d3d11on12_interop
+        dx12_skin_probe dx12_persistent_rw_texture dx12_clear_builtin_overlay dx12_post_restore_and_abort dx12_stages_dynamic_slots_ranges dx12_copy_options_region_resource dx12_clear_and_gpu_store dx12_general_pools dx12_identity_getters_reflection_hashes dx12_dhash_filters_snapshots dx12_texture_override_creation_fuzzy dx12_shaderfixes_dxil_decompile_decls dx12_customshader_indirect_parity dx12_hunting_full_parity dx12_frame_analysis_full_parity dx12_d3d11on12_interop dx12_device_controls_parity
         dx12_sparse_draw_scene dx12_graphics_stream dx12_library_graphics_stream dx12_pipeline_lifetime PROPERTIES TIMEOUT 60)
 endif()

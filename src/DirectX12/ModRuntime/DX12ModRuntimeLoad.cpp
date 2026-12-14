@@ -18,6 +18,7 @@
 #include "DX12ShaderRegexCache.h"
 #include "Config/DX12ShaderDirectory.h"
 #include "Core/DX12RecordingVariants.h"
+#include "Presentation/DX12DeviceWindowHooks.h"
 #include "ShaderDirectory.h"
 
 namespace {
@@ -2103,6 +2104,7 @@ bool TextureOverrideActionsHaveRuntimeEffect(
 		case Bunny::CommandListActionKind::SnapshotOriginalTextures:
 		case Bunny::CommandListActionKind::RestoreOriginalTextures:
 		case Bunny::CommandListActionKind::DrawOverlay:
+		case Bunny::CommandListActionKind::UpscalingSwitchBb:
 		case Bunny::CommandListActionKind::HandlingAbort:
 		case Bunny::CommandListActionKind::PostVariableAssignment:
 			return true;
@@ -2342,6 +2344,7 @@ bool CommandListActionHasPhaseRuntimeEffect(
 	case Bunny::CommandListActionKind::SetDepthStencil:
 	case Bunny::CommandListActionKind::SetStreamOutput:
 	case Bunny::CommandListActionKind::DrawOverlay:
+	case Bunny::CommandListActionKind::UpscalingSwitchBb:
 	case Bunny::CommandListActionKind::HandlingAbort:
 		return true;
 	case Bunny::CommandListActionKind::SetRenderState:
@@ -3106,6 +3109,7 @@ bool DX12ModRuntimeLoad(
 			iniLoad.warnings.push_back(L"Invalid [Rendering] allow_buffer_resize: " + option);
 	}
 	huntingKeys.ReadHuntingSettings(iniLoad.document, iniLoad.warnings);
+	huntingKeys.ReadDeviceSettings(iniLoad.document, iniLoad.warnings);
 	const auto configuredHunting = huntingKeys.configuredMode;
 	const bool hasIniErrors = !iniLoad.errors.empty();
 	auto presets = Bunny::BindPresetCommands(iniLoad.document, iniLoad.warnings);
@@ -4023,9 +4027,44 @@ bool DX12ModRuntimeLoad(
 		item.second.callerPipelineGeneration = 0;
 		item.second.skipGeneration = 0;
 	}
+	const DX12DeviceSettings deviceSettings = Bunny::ParseDeviceSettings(iniLoad.document, &iniLoad.warnings);
+	const auto hasActionKind = [](const std::vector<Bunny::CommandListAction> &actions, Bunny::CommandListActionKind kind) {
+		return std::any_of(actions.begin(), actions.end(), [kind](const auto &a) { return a.kind == kind; });
+	};
+	bool hasExplicitUpscalingBbFlip = false;
+	for (const auto &entry : gCommandLists) {
+		if (hasActionKind(entry.second.actions, Bunny::CommandListActionKind::UpscalingSwitchBb)) {
+			hasExplicitUpscalingBbFlip = true;
+			break;
+		}
+	}
+	if (!hasExplicitUpscalingBbFlip) {
+		for (const auto &entry : gShaderOverrides) {
+			if (hasActionKind(entry.second.actions, Bunny::CommandListActionKind::UpscalingSwitchBb)) {
+				hasExplicitUpscalingBbFlip = true;
+				break;
+			}
+		}
+	}
+	if (!hasExplicitUpscalingBbFlip) {
+		for (const auto &bucket : gTextureOverrides) {
+			for (const auto &entry : bucket.second) {
+				if (hasActionKind(entry.actions, Bunny::CommandListActionKind::UpscalingSwitchBb)) {
+					hasExplicitUpscalingBbFlip = true;
+					break;
+				}
+			}
+			if (hasExplicitUpscalingBbFlip)
+				break;
+		}
+	}
 	ReleaseSRWLockExclusive(&gModLock);
 	computeBindings.unlock();
 	discardedSrvViews.clear();
+	DX12DeviceConfig::Apply(deviceSettings);
+	DX12DeviceConfig::SetExplicitBbFlipUsed(hasExplicitUpscalingBbFlip);
+	DX12DeviceConfig::ResetBbIsUpscalingBbForFrame();
+	DX12DeviceWindowHooks::ApplyForCurrentConfig();
 	DX12UserConfigSave::AutoSaveIntervalSeconds = autoSaveInterval;
 	DX12VmFrameVariablesUtils::SetFallbackScreenSize(fallbackScreenWidth, fallbackScreenHeight);
 	DX12OverlayStatusState::SetShowWarnings(showWarnings);

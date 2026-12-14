@@ -93,6 +93,7 @@ bool SupportsClearAction(const Bunny::CommandListAction &action)
 	case Kind::AnalyseOptions:
 	case Kind::ResetPerFrameLimit:
 	case Kind::DrawOverlay:
+	case Kind::UpscalingSwitchBb:
 	case Kind::SetConstantBuffer:
 	case Kind::SetShaderResource:
 	case Kind::SetUnorderedAccessView:
@@ -301,6 +302,9 @@ void RunClearEventPhase(DX12ClearEventInvocation &inv, bool post, bool &skip)
 			break;
 		case Kind::DrawOverlay:
 			DX12SuppressAutoOverlayForCurrentPresent();
+			break;
+		case Kind::UpscalingSwitchBb:
+			DX12DeviceConfig::SwitchBbToReal();
 			break;
 		case Kind::DumpResource:
 			if (DX12FrameAnalysisState::IsCapturing()) {

@@ -12,6 +12,7 @@
 #include "../Core/DX12DirectDrawConfig.h"
 #include "../Core/DX12RecordingVariants.h"
 #include "../Core/Diag/DX12CrashReport.h"
+#include "../Presentation/DX12DeviceWindowHooks.h"
 
 // Defined in ShaderTools/DX12NativeOverlay.cpp; the declaration also lives in
 // DX12Resources.h, but this header must stay self-contained because it is
@@ -191,6 +192,8 @@ public:
 		DX12SetShaderDumpDirectory(Config.Ini(), ConfigLoaded ? Config.Path().c_str() : nullptr,
 			!DX12StageGates::Enabled(DX12StageGates::Gate::ModLoad));
 		if (ConfigLoaded) {
+			DX12DeviceConfig::Apply(Bunny::ParseDeviceSettings(Config.Ini()));
+			DX12DeviceWindowHooks::ApplyForCurrentConfig();
 			bool mcp = false;
 			bool backgroundTimings = false;
 			int traceFrames = 0;
@@ -337,6 +340,22 @@ public:
 			DX12HuntSetShowOriginal(false);
 		if (HasAction(actions, DX12UiActionBits::ReloadFixes))
 			DX12ModReloadShaderFixesOnly();
+		if (HasAction(actions, DX12UiActionBits::ToggleFullScreen)) {
+			const int nextMode = DX12DeviceConfig::ToggleFullScreen();
+			DX12_LOG("DX12Device", "\"event\":\"toggle_full_screen\",\"full_screen\":%d", nextMode);
+			DX12OverlayStatusState::SetTemporary(
+				nextMode > 0 ? L"Forced fullscreen enabled (next mode switch)" : L"Forced fullscreen disabled", 2000);
+		}
+		if (HasAction(actions, DX12UiActionBits::ForceFullScreen)) {
+			IDXGISwapChain *activeSwapChain = nullptr;
+			if (DX12RuntimeState::AcquireActiveSwapChain(&activeSwapChain) && activeSwapChain) {
+				activeSwapChain->SetFullscreenState(TRUE, nullptr);
+				activeSwapChain->ResizeBuffers(0, 0, 0, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH);
+				activeSwapChain->Release();
+			} else {
+				DX12_LOG("DX12Device", "\"event\":\"force_full_screen_on_key\",\"status\":\"no_swapchain\"");
+			}
+		}
 
 		const bool huntToggleRequested = HasAction(actions, DX12UiActionBits::HuntToggle);
 

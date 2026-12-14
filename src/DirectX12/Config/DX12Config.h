@@ -646,6 +646,7 @@ enum class CommandListActionKind
 	GpuDrawGate,
 	SetCommandListProxy,
 	DrawOverlay,
+	UpscalingSwitchBb,
 	SetFilterReference,
 	MatchTextures,
 	SnapshotOriginalTextures,
@@ -1387,6 +1388,12 @@ inline bool MigotoCommandListParser::ParseTarget(
 	if (allowSourceOnly) {
 		if (value == L"bb" || value == L"r_bb" || value == L"f_bb") {
 			target->kind = CommandListTargetKind::BackBuffer;
+			if (value == L"r_bb")
+				target->slot = static_cast<uint32_t>(DX12BackBufferSelect::Real);
+			else if (value == L"f_bb")
+				target->slot = static_cast<uint32_t>(DX12BackBufferSelect::Fake);
+			else
+				target->slot = static_cast<uint32_t>(DX12BackBufferSelect::Active);
 			return true;
 		}
 		if (value == L"iniparams") {
@@ -2409,6 +2416,11 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 	if (key == L"special" &&
 		MigotoCommandListParserText::EqualsI(value, L"draw_3dmigoto_overlay")) {
 		action->kind = CommandListActionKind::DrawOverlay;
+		return true;
+	}
+	if (key == L"special" &&
+		MigotoCommandListParserText::EqualsI(value, L"upscaling_switch_bb")) {
+		action->kind = CommandListActionKind::UpscalingSwitchBb;
 		return true;
 	}
 	if (MigotoCommandListParserText::StartsWithI(key, L"CommandList"))
@@ -5997,5 +6009,71 @@ inline void MigotoShaderRegexParser::ParseSections(
 	}
 }
 
+
+inline DX12DeviceSettings ParseDeviceSettings(const IniDocument &ini, std::vector<std::wstring> *warnings = nullptr)
+{
+	DX12DeviceSettings out{};
+	const IniSection *device = ini.FindSection(L"Device");
+	if (!device)
+		return out;
+
+	auto readInt = [&](const wchar_t *key, int &dst) {
+		if (const IniEntry *entry = device->FindGlobalSetting(key)) {
+			if (const auto parsed = MigotoCommandVmUtils::ReadEarlyIniInteger(entry->value))
+				dst = *parsed;
+			else if (warnings)
+				warnings->push_back(std::wstring(L"Invalid [Device] ") + key + L": " + entry->value);
+		}
+	};
+	auto readBool = [&](const wchar_t *key, bool &dst) {
+		if (const IniEntry *entry = device->FindGlobalSetting(key)) {
+			if (const auto parsed = MigotoCommandVmUtils::ReadEarlyIniBoolean(entry->value))
+				dst = *parsed;
+			else if (warnings)
+				warnings->push_back(std::wstring(L"Invalid [Device] ") + key + L": " + entry->value);
+		}
+	};
+
+	readInt(L"width", out.width);
+	readInt(L"height", out.height);
+	readInt(L"refresh_rate", out.refreshRate);
+	readInt(L"full_screen", out.fullScreen);
+	readInt(L"upscaling", out.upscaling);
+	readInt(L"upscale_mode", out.upscaleMode);
+	readBool(L"allow_windowcommands", out.allowWindowCommands);
+	readBool(L"hide_cursor", out.hideCursor);
+	readBool(L"cursor_upscaling_bypass", out.cursorUpscalingBypass);
+
+	if (const IniEntry *entry = device->FindGlobalSetting(L"get_resolution_from")) {
+		const std::wstring lowered = IniDocumentText::ToLower(IniDocumentText::Trim(entry->value));
+		if (lowered == L"swap_chain")
+			out.getResolutionFrom = DX12GetResolutionFrom::SwapChain;
+		else if (lowered == L"depth_stencil")
+			out.getResolutionFrom = DX12GetResolutionFrom::DepthStencil;
+		else if (!lowered.empty() && warnings)
+			warnings->push_back(L"Invalid [Device] get_resolution_from: " + entry->value);
+	}
+
+	if (const IniEntry *entry = device->FindGlobalSetting(L"filter_refresh_rate")) {
+		size_t pos = 0;
+		const std::wstring &raw = entry->value;
+		while (pos < raw.size() && out.filterRefreshRateCount < out.filterRefreshRates.size()) {
+			size_t comma = raw.find(L',', pos);
+			std::wstring token = IniDocumentText::Trim(
+				comma == std::wstring::npos ? raw.substr(pos) : raw.substr(pos, comma - pos));
+			if (!token.empty()) {
+				if (const auto parsed = MigotoCommandVmUtils::ReadEarlyIniInteger(token); parsed && *parsed > 0)
+					out.filterRefreshRates[out.filterRefreshRateCount++] = *parsed;
+				else if (warnings)
+					warnings->push_back(L"Invalid [Device] filter_refresh_rate token: " + token);
+			}
+			if (comma == std::wstring::npos)
+				break;
+			pos = comma + 1;
+		}
+	}
+
+	return out;
+}
 
 } // namespace Bunny

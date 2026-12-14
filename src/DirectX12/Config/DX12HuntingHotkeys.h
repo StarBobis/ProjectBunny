@@ -67,6 +67,8 @@ enum class DX12UiActionBits : LONG64
 	ReloadFixes = 1ll << 47,
 	ShowOriginalDown = 1ll << 48,
 	ShowOriginalUp = 1ll << 49,
+	ToggleFullScreen = 1ll << 50,
+	ForceFullScreen = 1ll << 51,
 };
 
 // Present polls these bindings even when hunting is off. Input edges survive
@@ -176,6 +178,10 @@ public:
 		std::wstring toggleInputText;
 		std::wstring showOriginalText;
 		migoto::InputCombination showOriginal;
+		std::wstring toggleFullScreenText;
+		Chord toggleFullScreen;
+		std::wstring forceFullScreenText;
+		Chord forceFullScreen;
 		std::optional<int> repeatRate;
 		unsigned ports = 0;
 		bool usesGuide = false;
@@ -227,6 +233,29 @@ public:
 				if (!toggleInput.Parse(toggleInputText))
 					warnings.push_back(L"Invalid [Input] toggle_input: " + setting->value);
 				IncludeDevices(toggleInput);
+			}
+		}
+
+		void ReadDeviceSettings(const Bunny::IniDocument &ini, std::vector<std::wstring> &warnings)
+		{
+			const auto *section = ini.FindSection(L"Device");
+			if (!section)
+				return;
+			if (const auto *setting = section->FindGlobalSetting(L"toggle_full_screen")) {
+				toggleFullScreenText = setting->value.substr(0, MAX_PATH - 1);
+				if (!toggleFullScreenText.empty()) {
+					if (!toggleFullScreen.combination.Parse(toggleFullScreenText))
+						warnings.push_back(L"Invalid [Device] toggle_full_screen: " + setting->value);
+					IncludeDevices(toggleFullScreen.combination);
+				}
+			}
+			if (const auto *setting = section->FindGlobalSetting(L"force_full_screen_on_key")) {
+				forceFullScreenText = setting->value.substr(0, MAX_PATH - 1);
+				if (!forceFullScreenText.empty()) {
+					if (!forceFullScreen.combination.Parse(forceFullScreenText))
+						warnings.push_back(L"Invalid [Device] force_full_screen_on_key: " + setting->value);
+					IncludeDevices(forceFullScreen.combination);
+				}
 			}
 		}
 
@@ -377,6 +406,7 @@ public:
 	{
 		Bindings bindings;
 		bindings.ReadHuntingSettings(ini, warnings);
+		bindings.ReadDeviceSettings(ini, warnings);
 		return bindings;
 	}
 
@@ -404,6 +434,14 @@ public:
 			else
 				updated.waitForRelease = updated.combination.Active(down, controllers.snapshot);
 		}
+		if (bindings.toggleFullScreen.combination == current.toggleFullScreen.combination)
+			bindings.toggleFullScreen = std::move(current.toggleFullScreen);
+		else
+			bindings.toggleFullScreen.waitForRelease = bindings.toggleFullScreen.combination.Active(down, controllers.snapshot);
+		if (bindings.forceFullScreen.combination == current.forceFullScreen.combination)
+			bindings.forceFullScreen = std::move(current.forceFullScreen);
+		else
+			bindings.forceFullScreen.waitForRelease = bindings.forceFullScreen.combination.Active(down, controllers.snapshot);
 		// DX11 reload retains the last nonempty additional window title.
 		if (bindings.additionalTitle.empty())
 			bindings.additionalTitle = std::move(current.additionalTitle);
@@ -467,6 +505,10 @@ public:
 			if (specs[i].action == Action::FrameAnalysis)
 				DX12FrameAnalysisState::SetAnalyseFrameHeld(current.chords[i].down);
 		}
+		if (current.toggleFullScreen.Pressed(down, controllers.snapshot, now, false, std::nullopt))
+			actions |= static_cast<LONG64>(Action::ToggleFullScreen);
+		if (current.forceFullScreen.Pressed(down, controllers.snapshot, now, false, std::nullopt))
+			actions |= static_cast<LONG64>(Action::ForceFullScreen);
 		return actions;
 	}
 
@@ -499,6 +541,8 @@ public:
 		}
 		if (!_wcsicmp(key.c_str(), L"toggle_input")) return static_cast<LONG64>(Action::InputToggled);
 		if (!_wcsicmp(key.c_str(), L"show_original")) return static_cast<LONG64>(Action::ShowOriginalDown);
+		if (!_wcsicmp(key.c_str(), L"toggle_full_screen")) return static_cast<LONG64>(Action::ToggleFullScreen);
+		if (!_wcsicmp(key.c_str(), L"force_full_screen_on_key")) return static_cast<LONG64>(Action::ForceFullScreen);
 		if (!_wcsicmp(key.c_str(), L"F8")) return static_cast<LONG64>(Action::FrameAnalysis);
 		if (!_wcsicmp(key.c_str(), L"F9")) return static_cast<LONG64>(Action::ShaderDump);
 		if (!_wcsicmp(key.c_str(), L"F10")) return static_cast<LONG64>(Action::ModReload);

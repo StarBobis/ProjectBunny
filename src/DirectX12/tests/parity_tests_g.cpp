@@ -5,6 +5,7 @@
 #include "DX12Resources.h"
 #include "DX12Presentation.h"
 #include "ModRuntime/DX12ModRuntimeInternal.h"
+#include "Presentation/DX12DeviceWindowHooks.h"
 
 #include <d3dcompiler.h>
 #include <d3d11on12.h>
@@ -415,12 +416,281 @@ void TestG1D3D11On12Interop(IDXGIFactory4 *factory, ID3D12Device *device)
 	std::puts("PASS DX12 G1 D3D11On12 interop (base-IID wrapping, ID3D12CompatibilityDevice, D3D11On12CreateDevice + GPU readback)");
 }
 
+HWND CreateHiddenParityWindow(UINT width, UINT height)
+{
+	WNDCLASSEXW wc{};
+	wc.cbSize = sizeof(wc);
+	wc.lpfnWndProc = DefWindowProcW;
+	wc.hInstance = GetModuleHandleW(nullptr);
+	wc.lpszClassName = L"DX12ParityDeviceTestWnd";
+	RegisterClassExW(&wc);
+	HWND hwnd = CreateWindowExW(
+		0, wc.lpszClassName, L"DX12ParityDeviceTest", WS_OVERLAPPEDWINDOW,
+		0, 0, static_cast<int>(width), static_cast<int>(height),
+		nullptr, nullptr, wc.hInstance, nullptr);
+	GapRequire(hwnd != nullptr, "G2 create hidden test window");
+	return hwnd;
+}
+
+void TestG2DeviceControlsParity(IDXGIFactory4 *factory, ID3D12Device *device)
+{
+	GapGpuContext ctx(device);
+	const auto dir = std::filesystem::current_path() /
+		(L"dx12-g2-device-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
+	std::error_code ec;
+	std::filesystem::create_directories(dir, ec);
+	GapRequire(!ec, "G2 create temp dir");
+	const auto iniPath = dir / L"d3dx.ini";
+
+	auto reloadIni = [&](const std::string &content) {
+		std::ofstream(iniPath) << content;
+		GapRequire(DX12ModRuntimeLoad(iniPath.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload),
+			"G2 reload d3dx.ini");
+		DX12ModRefreshRuntimeStateAfterReload();
+	};
+
+	// Wrap factory so CreateSwapChainForHwnd / MakeWindowAssociation go through FactoryWrapper.
+	ComPtr<IDXGIFactory4> wrappedFactory;
+	{
+		ComPtr<IDXGIFactory4> raw = factory;
+		void *ptr = raw.Detach();
+		GapRequire(DX12Wrapper::WrapDXGIFactoryResult(__uuidof(IDXGIFactory4), &ptr), "G2 wrap DXGI factory");
+		wrappedFactory.Attach(static_cast<IDXGIFactory4 *>(ptr));
+	}
+
+	HWND hwnd = CreateHiddenParityWindow(128, 96);
+
+	// 1. Parse [Device] settings + filter_refresh_rate + toggle_full_screen hotkey + depth_stencil resolution.
+	reloadIni(
+		"[Device]\n"
+		"width = 96\n"
+		"height = 72\n"
+		"refresh_rate = 120\n"
+		"filter_refresh_rate = 60, 120\n"
+		"full_screen = 1\n"
+		"allow_windowcommands = 1\n"
+		"get_resolution_from = depth_stencil\n"
+		"hide_cursor = 0\n"
+		"upscaling = 0\n"
+		"upscale_mode = 1\n"
+		"cursor_upscaling_bypass = 0\n"
+		"toggle_full_screen = VK_F21\n"
+		"force_full_screen_on_key = VK_F22\n"
+	);
+
+	{
+		const DX12DeviceSettings snap = DX12DeviceConfig::Snapshot();
+		GapRequire(snap.width == 96 && snap.height == 72 && snap.refreshRate == 120,
+			"G2 [Device] width/height/refresh_rate parsed");
+		GapRequire(snap.fullScreen == 1 && snap.allowWindowCommands && snap.upscaleMode == 1 && !snap.cursorUpscalingBypass,
+			"G2 [Device] full_screen/allow_windowcommands/upscale_mode/cursor_upscaling_bypass parsed");
+		GapRequire(snap.getResolutionFrom == DX12GetResolutionFrom::DepthStencil,
+			"G2 [Device] get_resolution_from = depth_stencil parsed");
+		GapRequire(!DX12DeviceConfig::ShouldFilterRefreshRate(60) &&
+			!DX12DeviceConfig::ShouldFilterRefreshRate(120) &&
+			DX12DeviceConfig::ShouldFilterRefreshRate(75),
+			"G2 [Device] filter_refresh_rate allows 60/120 and filters 75");
+
+		// toggle_full_screen hotkey negates full_screen cleanly (1 -> -1 -> 1).
+		InterlockedExchange64(&DX12UiActions::PendingActions, 0);
+		DX12UiActions::PollKeyboard([](int vk) { return vk == VK_F21; }, 10000);
+		GapRequire(DX12UiActions::Consume() && DX12DeviceConfig::FullScreen() == -1,
+			"G2 toggle_full_screen hotkey flipped full_screen 1 -> -1");
+		DX12UiActions::PollKeyboard([](int) { return false; }, 10100);
+		DX12UiActions::PollKeyboard([](int vk) { return vk == VK_F21; }, 10200);
+		GapRequire(DX12UiActions::Consume() && DX12DeviceConfig::FullScreen() == 1,
+			"G2 toggle_full_screen hotkey flipped full_screen -1 -> 1");
+		DX12UiActions::PollKeyboard([](int) { return false; }, 10300);
+
+		// get_resolution_from = depth_stencil updates resolution on CreateDepthStencilView.
+		D3D12_HEAP_PROPERTIES hp{ D3D12_HEAP_TYPE_DEFAULT };
+		D3D12_RESOURCE_DESC dsDesc{};
+		dsDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+		dsDesc.Width = 80;
+		dsDesc.Height = 60;
+		dsDesc.DepthOrArraySize = 1;
+		dsDesc.MipLevels = 1;
+		dsDesc.Format = DXGI_FORMAT_D32_FLOAT;
+		dsDesc.SampleDesc.Count = 1;
+		dsDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+		ComPtr<ID3D12Resource> dsTex;
+		GapCheckHr(ctx.wrappedDevice->CreateCommittedResource(
+			&hp, D3D12_HEAP_FLAG_NONE, &dsDesc, D3D12_RESOURCE_STATE_DEPTH_WRITE,
+			nullptr, IID_PPV_ARGS(&dsTex)), "G2 create depth texture");
+		D3D12_DESCRIPTOR_HEAP_DESC dsvHeapDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+		ComPtr<ID3D12DescriptorHeap> dsvHeap;
+		GapCheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&dsvHeapDesc, IID_PPV_ARGS(&dsvHeap)), "G2 create DSV heap");
+		ctx.wrappedDevice->CreateDepthStencilView(dsTex.Get(), nullptr, dsvHeap->GetCPUDescriptorHandleForHeapStart());
+		UINT ovW = 0, ovH = 0;
+		GapRequire(DX12DeviceConfig::TryGetOverrideResolution(&ovW, &ovH) && ovW == 80 && ovH == 60,
+			"G2 CreateDepthStencilView published 80x60 override resolution");
+	}
+
+	// 2. Forced width/height + allow_windowcommands + get_resolution_from = swap_chain on CreateSwapChainForHwnd.
+	reloadIni(
+		"[Device]\n"
+		"width = 96\n"
+		"height = 72\n"
+		"allow_windowcommands = 1\n"
+		"get_resolution_from = swap_chain\n"
+		"upscaling = 0\n"
+	);
+	{
+		DXGI_SWAP_CHAIN_DESC1 scDesc{};
+		scDesc.Width = 64;
+		scDesc.Height = 48;
+		scDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		scDesc.SampleDesc.Count = 1;
+		scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+		scDesc.BufferCount = 2;
+		scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+
+		ComPtr<IDXGISwapChain1> sc1;
+		GapCheckHr(wrappedFactory->CreateSwapChainForHwnd(
+			ctx.queue.Get(), hwnd, &scDesc, nullptr, nullptr, &sc1),
+			"G2 CreateSwapChainForHwnd with forced 96x72");
+		GapCheckHr(wrappedFactory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES),
+			"G2 MakeWindowAssociation with allow_windowcommands = 1");
+
+		DXGI_SWAP_CHAIN_DESC1 actual{};
+		GapCheckHr(sc1->GetDesc1(&actual), "G2 GetDesc1 on forced-size swapchain");
+		GapRequire(actual.Width == 96 && actual.Height == 72,
+			"G2 CreateSwapChainForHwnd forced real swapchain dimensions to 96x72");
+
+		UINT ovW = 0, ovH = 0;
+		GapRequire(DX12DeviceConfig::TryGetOverrideResolution(&ovW, &ovH) && ovW == 64 && ovH == 48,
+			"G2 get_resolution_from = swap_chain captured game's requested 64x48");
+
+		DX12VmFrameVariablesUtils::FrameSnapshot frame;
+		auto *nativeSc = reinterpret_cast<IDXGISwapChain *>(DX12Wrapper::Unwrap(sc1.Get()));
+		GapRequire(DX12VmFrameVariablesUtils::CollectFrameSnapshot(nativeSc, &frame) &&
+			frame.resWidth == 64.0 && frame.resHeight == 48.0,
+			"G2 CollectFrameSnapshot applied get_resolution_from override to res_width/res_height");
+
+		GapCheckHr(sc1->ResizeBuffers(2, 80, 60, DXGI_FORMAT_R8G8B8A8_UNORM, 0), "G2 ResizeBuffers 80x60");
+		GapRequire(DX12DeviceConfig::TryGetOverrideResolution(&ovW, &ovH) && ovW == 80 && ovH == 60,
+			"G2 ResizeBuffers updated get_resolution_from resolution to 80x60");
+	}
+
+	// 3. Upscaling swapchain (fake 64x48 vs real 128x96) + f_bb / r_bb / bb + special = upscaling_switch_bb + hide_cursor.
+	reloadIni(
+		"[Device]\n"
+		"width = 128\n"
+		"height = 96\n"
+		"upscaling = 1\n"
+		"upscale_mode = 0\n"
+		"hide_cursor = 1\n"
+		"cursor_upscaling_bypass = 1\n"
+		"[Present]\n"
+		"special = upscaling_switch_bb\n"
+	);
+	{
+		GapRequire(DX12DeviceConfig::ExplicitBbFlipUsed() && DX12DeviceConfig::BbIsUpscalingBb(),
+			"G2 special = upscaling_switch_bb armed explicit BB flip for upscaling");
+		GapRequire(DX12DeviceWindowHooks::IsSetWindowPosHooked() && DX12DeviceWindowHooks::AreMouseHooksInstalled(),
+			"G2 upscaling + hide_cursor installed SetWindowPos and cursor hooks on demand");
+
+		HCURSOR arrow = LoadCursorW(nullptr, IDC_ARROW);
+		::SetCursor(arrow);
+		GapRequire(::GetCursor() == arrow,
+			"G2 hide_cursor preserves logical cursor returned by GetCursor");
+
+		DXGI_SWAP_CHAIN_DESC1 scDesc{};
+		scDesc.Width = 64;
+		scDesc.Height = 48;
+		scDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		scDesc.SampleDesc.Count = 1;
+		scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+		scDesc.BufferCount = 2;
+		scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+
+		ComPtr<IDXGISwapChain1> sc1;
+		GapCheckHr(wrappedFactory->CreateSwapChainForHwnd(
+			ctx.queue.Get(), hwnd, &scDesc, nullptr, nullptr, &sc1),
+			"G2 CreateSwapChainForHwnd with upscaling = 1");
+
+		DXGI_SWAP_CHAIN_DESC1 reported{};
+		GapCheckHr(sc1->GetDesc1(&reported), "G2 GetDesc1 on upscaling swapchain");
+		GapRequire(reported.Width == 64 && reported.Height == 48,
+			"G2 upscaling swapchain GetDesc1 reports game internal 64x48");
+
+		ComPtr<ID3D12Resource> gameBb0;
+		GapCheckHr(sc1->GetBuffer(0, IID_PPV_ARGS(&gameBb0)), "G2 GetBuffer(0) on upscaling swapchain");
+		const D3D12_RESOURCE_DESC gameBbDesc = gameBb0->GetDesc();
+		GapRequire(gameBbDesc.Width == 64 && gameBbDesc.Height == 48,
+			"G2 upscaling swapchain GetBuffer(0) returns fake 64x48 texture");
+
+		auto *nativeSc = reinterpret_cast<IDXGISwapChain *>(DX12Wrapper::Unwrap(sc1.Get()));
+		DX12RuntimeState::SetActiveSwapChain(nativeSc);
+
+		ComPtr<ID3D12Resource> realBb, fakeBb, activeBefore, activeAfter;
+		GapRequire(DX12RuntimeState::AcquireCurrentBackBuffer(&realBb, DX12BackBufferSelect::Real) &&
+			realBb->GetDesc().Width == 128 && realBb->GetDesc().Height == 96,
+			"G2 r_bb selects real 128x96 backbuffer");
+		GapRequire(DX12RuntimeState::AcquireCurrentBackBuffer(&fakeBb, DX12BackBufferSelect::Fake) &&
+			fakeBb->GetDesc().Width == 64 && fakeBb->GetDesc().Height == 48,
+			"G2 f_bb selects fake 64x48 backbuffer");
+		GapRequire(DX12RuntimeState::AcquireCurrentBackBuffer(&activeBefore, DX12BackBufferSelect::Active) &&
+			activeBefore->GetDesc().Width == 64 && activeBefore->GetDesc().Height == 48,
+			"G2 bb resolves to f_bb (64x48) before special = upscaling_switch_bb");
+
+		// Execute Present (runs [Present] containing special = upscaling_switch_bb, then resets for next frame).
+		DX12PresentCall presentCall;
+		DX12ModRunPresentPhase(nativeSc, presentCall, false);
+		GapRequire(!DX12DeviceConfig::BbIsUpscalingBb(),
+			"G2 [Present] special = upscaling_switch_bb flipped bb to real backbuffer");
+		GapRequire(DX12RuntimeState::AcquireCurrentBackBuffer(&activeAfter, DX12BackBufferSelect::Active) &&
+			activeAfter->GetDesc().Width == 128 && activeAfter->GetDesc().Height == 96,
+			"G2 bb resolves to r_bb (128x96) after special = upscaling_switch_bb");
+
+		// Present resets bbIsUpscalingBb back to true for the next frame.
+		GapCheckHr(sc1->Present(0, 0), "G2 Present on upscaling swapchain");
+		ctx.WaitQueueIdle();
+		GapRequire(DX12DeviceConfig::BbIsUpscalingBb(),
+			"G2 Present reset bbIsUpscalingBb for next frame");
+
+		// ResizeBuffers resizes fake backbuffer to 48x32 while keeping real swapchain at 128x96.
+		gameBb0.Reset();
+		realBb.Reset();
+		fakeBb.Reset();
+		activeBefore.Reset();
+		activeAfter.Reset();
+		GapCheckHr(sc1->ResizeBuffers(2, 48, 32, DXGI_FORMAT_R8G8B8A8_UNORM, 0),
+			"G2 ResizeBuffers on upscaling swapchain");
+		ComPtr<ID3D12Resource> resizedGameBb, stillRealBb;
+		GapCheckHr(sc1->GetBuffer(0, IID_PPV_ARGS(&resizedGameBb)), "G2 GetBuffer(0) after resize");
+		GapRequire(resizedGameBb->GetDesc().Width == 48 && resizedGameBb->GetDesc().Height == 32,
+			"G2 upscaling ResizeBuffers recreated fake backbuffer at 48x32");
+		GapRequire(DX12RuntimeState::AcquireCurrentBackBuffer(&stillRealBb, DX12BackBufferSelect::Real) &&
+			stillRealBb->GetDesc().Width == 128 && stillRealBb->GetDesc().Height == 96,
+			"G2 upscaling ResizeBuffers kept real swapchain at 128x96");
+
+		DX12RuntimeState::ClearActiveSwapChain(nativeSc);
+		resizedGameBb.Reset();
+		stillRealBb.Reset();
+		ctx.WaitQueueIdle();
+	}
+
+	// Clean up
+	reloadIni("[Constants]\n");
+	DX12DeviceConfig::Reset();
+	DestroyWindow(hwnd);
+	ctx.DumpDebugMessages();
+	GapRequire(ctx.debugErrorCount == 0, "G2 zero D3D12 Debug Layer errors across [Device] controls tests");
+	std::filesystem::remove_all(dir, ec);
+	std::puts("PASS DX12 G2 [Device] swapchain/window/resolution/upscaling controls parity");
+}
+
 } // namespace
 
 bool RunDx12ParityGapAuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
 {
 	if (argc == 2 && std::strcmp(argv[1], "--d3d11on12-interop") == 0) {
 		TestG1D3D11On12Interop(factory, device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--device-controls-parity") == 0) {
+		TestG2DeviceControlsParity(factory, device);
 		return true;
 	}
 	return false;

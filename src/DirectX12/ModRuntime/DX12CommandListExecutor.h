@@ -3235,7 +3235,8 @@ public:
 			return static_cast<bool>(view);
 		}
 		if (resolved.kind == Bunny::CommandListTargetKind::BackBuffer) {
-			view = DX12DrawTextureCaptureUtils::ReadBackBuffer(mDevice, mCommandList, mReloadGeneration, copySpecial);
+			view = DX12DrawTextureCaptureUtils::ReadBackBuffer(mDevice, mCommandList, mReloadGeneration, copySpecial,
+				static_cast<DX12BackBufferSelect>(resolved.slot));
 			return static_cast<bool>(view);
 		}
 		if (resolved.kind == Bunny::CommandListTargetKind::RenderTarget ||
@@ -4175,6 +4176,7 @@ public:
 		case Bunny::CommandListActionKind::SetCommandListProxy:
 		case Bunny::CommandListActionKind::SetFilterReference:
 		case Bunny::CommandListActionKind::DrawOverlay:
+		case Bunny::CommandListActionKind::UpscalingSwitchBb:
 			break;
 		}
 		return true;
@@ -4747,6 +4749,12 @@ public:
 					MarkChanged();
 				}
 			}
+			return true;
+		}
+		if (action.kind == Bunny::CommandListActionKind::UpscalingSwitchBb) {
+			observedDynamicCommandState = true;
+			if (mExecuteCommands && mVm.Active())
+				DX12DeviceConfig::SwitchBbToReal();
 			return true;
 		}
 		if (action.kind == Bunny::CommandListActionKind::DumpResource) {

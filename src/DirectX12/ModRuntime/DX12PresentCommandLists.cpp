@@ -149,6 +149,7 @@ bool CanRunAtPresent(const Bunny::CommandListAction &action, bool element, int i
 	case Kind::SetCommandListProxy:
 	case Kind::SetFilterReference:
 	case Kind::DrawOverlay:
+	case Kind::UpscalingSwitchBb:
 		return true;
 	case Kind::Run:
 		return !action.batchDraws;
@@ -545,11 +546,20 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 				elementSignals->push_back(action.presetCommand);
 		} else if (action.kind == Kind::SetShaderResource) {
 			const auto source = Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(action.resource);
-			const auto name = gResourceAliases.Resolve(source);
+			const auto loweredSource = Bunny::IniDocumentText::ToLower(source);
 			std::shared_ptr<const DX12TextureView> view;
-			if (!name.empty() && DX12DrawTextureCaptureUtils::ReadNamedView(inputs.Device(), nullptr, nullptr, name, view)
-				!= DX12NamedTextureResult::Resolved)
-				view.reset();
+			if (loweredSource == L"bb" || loweredSource == L"r_bb" || loweredSource == L"f_bb") {
+				const DX12BackBufferSelect select =
+					loweredSource == L"r_bb" ? DX12BackBufferSelect::Real :
+					loweredSource == L"f_bb" ? DX12BackBufferSelect::Fake :
+					DX12BackBufferSelect::Active;
+				view = DX12DrawTextureCaptureUtils::ReadBackBuffer(inputs.Device(), nullptr, generation, false, select);
+			} else {
+				const auto name = gResourceAliases.Resolve(source);
+				if (!name.empty() && DX12DrawTextureCaptureUtils::ReadNamedView(inputs.Device(), nullptr, nullptr, name, view)
+					!= DX12NamedTextureResult::Resolved)
+					view.reset();
+			}
 			if (view || !action.preserveSrvOnNull || !_wcsicmp(source.c_str(), L"null"))
 				BindPresentSlot(call.pixelTextures, action.target.slot, std::move(view));
 		} else if (action.kind == Kind::SetConstantBuffer) {
@@ -564,9 +574,14 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 		} else if (action.kind == Kind::SetRenderTarget) {
 			if (action.target.slot < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT) {
 				const auto lowered = Bunny::IniDocumentText::ToLower(action.value);
-				if (lowered == L"bb" || lowered == L"set_viewport bb") {
+				if (lowered == L"r_bb" || lowered == L"set_viewport r_bb" ||
+					((lowered == L"bb" || lowered == L"set_viewport bb") && !DX12DeviceConfig::BbIsUpscalingBb())) {
 					call.renderTargets[action.target.slot].clear();
 					call.renderTargetMask &= ~(1u << action.target.slot);
+				} else if (lowered == L"f_bb" || lowered == L"set_viewport f_bb" ||
+					((lowered == L"bb" || lowered == L"set_viewport bb") && DX12DeviceConfig::BbIsUpscalingBb())) {
+					call.renderTargets[action.target.slot] = L"__dx12_fake_bb__";
+					call.renderTargetMask |= (1u << action.target.slot);
 				} else {
 					call.renderTargets[action.target.slot] = ResolvePresentBinding(action.resource);
 					call.renderTargetMask |= (1u << action.target.slot);
@@ -599,6 +614,8 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 			record.drawOverlayHere = true;
 			call.overlayDrawn = true;
 			DX12SuppressAutoOverlayForCurrentPresent();
+		} else if (action.kind == Kind::UpscalingSwitchBb) {
+			DX12DeviceConfig::SwitchBbToReal();
 		} else if (IsPresentDraw(action.kind) && shader) {
 			DX12ModIaReplacement::DrawCall draw;
 			std::wstring argumentBuffer;
@@ -666,8 +683,27 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 					D3D12_CPU_DESCRIPTOR_HANDLE rtv{};
 					Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
 					D3D12_RESOURCE_STATES restoreState = DX12ModTextureReadState;
-					if (DX12EnsureNamedRenderTargetView(inputs.Device(), call.renderTargets[s],
-							res, rtv, heap, restoreState) && res && rtv.ptr) {
+					bool bound = false;
+					if (call.renderTargets[s] == L"__dx12_fake_bb__") {
+						if (DX12RuntimeState::AcquireCurrentBackBuffer(&res, DX12BackBufferSelect::Fake) && res) {
+							D3D12_DESCRIPTOR_HEAP_DESC hd{};
+							hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+							hd.NumDescriptors = 1;
+							if (SUCCEEDED(inputs.Device()->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap))) && heap) {
+								rtv = heap->GetCPUDescriptorHandleForHeapStart();
+								D3D12_RENDER_TARGET_VIEW_DESC rtvDesc{};
+								rtvDesc.Format = Bunny::DX12CustomShaderSurfaceCache::MakeTypedRtvFormat(res->GetDesc().Format);
+								rtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+								inputs.Device()->CreateRenderTargetView(res.Get(), &rtvDesc, rtv);
+								restoreState = D3D12_RESOURCE_STATE_PRESENT;
+								bound = true;
+							}
+						}
+					} else {
+						bound = DX12EnsureNamedRenderTargetView(inputs.Device(), call.renderTargets[s],
+							res, rtv, heap, restoreState) && res && rtv.ptr;
+					}
+					if (bound) {
 						outState->rts[s] = rtv;
 						outState->rtFormats[s] = Bunny::DX12CustomShaderSurfaceCache::MakeTypedRtvFormat(res->GetDesc().Format);
 						outState->rtResources[s] = std::move(res);

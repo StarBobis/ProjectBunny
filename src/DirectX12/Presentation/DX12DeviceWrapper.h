@@ -805,6 +805,13 @@ class DeviceWrapper
 				DX12_PROF_CREATE_SCOPE(DescriptorDsvWrapper, Original);
 				mDevice->CreateDepthStencilView(resource, pDesc, DestDescriptor);
 			}
+			if (resource && DX12DeviceConfig::GetResolutionFrom() == DX12GetResolutionFrom::DepthStencil) {
+				const D3D12_RESOURCE_DESC rd = resource->GetDesc();
+				if (rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && rd.Width > 0 && rd.Height > 0) {
+					DX12DeviceConfig::RecordDepthStencilResolution(static_cast<UINT>(rd.Width), rd.Height);
+					DX12SetTextureMatchResolution(static_cast<UINT>(rd.Width), rd.Height);
+				}
+			}
 			if (DX12StageGates::Enabled(DX12StageGates::Gate::DescriptorDsv)) {
 				DX12_PROF_CREATE_SCOPE(DescriptorDsvWrapper, Record);
 				DX12ResourceTrackerHookRuntime::RecordCreatedDepthStencilView(resource, pDesc, DestDescriptor);

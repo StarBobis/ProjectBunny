@@ -184,6 +184,7 @@ bool IsIndirectComputeValid(const std::wstring &key, const Bunny::CommandListAct
 	case Kind::SetCommandListProxy:
 	case Kind::SetFilterReference:
 	case Kind::DrawOverlay:
+	case Kind::UpscalingSwitchBb:
 		return true;
 	default:
 		return false;
@@ -302,6 +303,7 @@ bool SupportsDispatchAction(const Bunny::CommandListAction &action)
 	case Kind::SetFilterReference:
 	case Kind::CheckTextureOverride:
 	case Kind::DrawOverlay:
+	case Kind::UpscalingSwitchBb:
 		return true;
 	default:
 		return false;
@@ -881,6 +883,9 @@ static void RunDispatchCommandsInternal(const DX12DispatchCommandPlan &plan, ID3
 		}
 		case Kind::DrawOverlay:
 			DX12SuppressAutoOverlayForCurrentPresent();
+			break;
+		case Kind::UpscalingSwitchBb:
+			DX12DeviceConfig::SwitchBbToReal();
 			break;
 		case Kind::SetConstantBuffer:
 		case Kind::SetShaderResource:
