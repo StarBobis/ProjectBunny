@@ -29,10 +29,16 @@ $releaseRepoUrl = "https://github.com/$releaseRepo"
 if (-not $Token) { $Token = $env:GITHUB_TOKEN }
 if (-not $Token) { $Token = $env:GH_TOKEN }
 if (-not $Token -and -not $PackageOnly) {
-    $credential = "protocol=https`nhost=github.com`n`n" | git credential fill
-    if ($LASTEXITCODE -eq 0) {
-        $password = $credential | Where-Object { $_ -like 'password=*' } | Select-Object -First 1
-        if ($password) { $Token = $password.Substring(9) }
+    $credInput = Join-Path $env:TEMP ("gitcred_" + [guid]::NewGuid().ToString('N') + ".txt")
+    try {
+        [IO.File]::WriteAllText($credInput, "protocol=https`nhost=github.com`n`n", (New-Object System.Text.ASCIIEncoding))
+        $credential = cmd /c "git credential fill < `"$credInput`""
+        if ($LASTEXITCODE -eq 0) {
+            $password = $credential | Where-Object { $_ -like 'password=*' } | Select-Object -First 1
+            if ($password) { $Token = $password.Substring(9) }
+        }
+    } finally {
+        Remove-Item $credInput -Force -ErrorAction SilentlyContinue
     }
 }
 if (-not $Token -and -not $PackageOnly) {
@@ -67,7 +73,13 @@ function Invoke-GitHubApi {
             if ($Body -is [byte[]]) {
                 $params.Body = $Body
             } else {
-                $params.Body = ($Body | ConvertTo-Json -Depth 10)
+                # Windows PowerShell 5.1 encodes string -Body as ISO-8859-1, turning
+                # UTF-8 text (such as Chinese release notes) into '?'. Always send
+                # explicit UTF-8 bytes so PS 5.1 and PS 7+ behave identically.
+                $params.Body = [System.Text.Encoding]::UTF8.GetBytes(($Body | ConvertTo-Json -Depth 10))
+                if ($ContentType -eq 'application/json') {
+                    $params.ContentType = 'application/json; charset=utf-8'
+                }
             }
         }
         return Invoke-RestMethod @params
@@ -254,7 +266,8 @@ foreach ($file in Get-ChildItem $stage -File | Sort-Object Name) {
     $hashes[$file.Name] = (Get-FileHash $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
 }
 $manifestPath = Join-Path $root 'build/Manifest.json'
-@{ version = $newVersion; configuration = 'Release'; architecture = 'x64'; sha256 = $hashes; source_commit = (git -C $root rev-parse HEAD).Trim() } | ConvertTo-Json -Depth 5 | Set-Content $manifestPath -Encoding UTF8
+$manifestJson = @{ version = $newVersion; configuration = 'Release'; architecture = 'x64'; sha256 = $hashes; source_commit = (git -C $root rev-parse HEAD).Trim() } | ConvertTo-Json -Depth 5
+[IO.File]::WriteAllText($manifestPath, $manifestJson + "`n", (New-Object System.Text.UTF8Encoding($false)))
 Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -CompressionLevel Optimal -Force
 Write-Host "Packaged: $zipPath" -ForegroundColor Green
 

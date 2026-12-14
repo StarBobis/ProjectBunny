@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param([switch]$BuildCandidate, [switch]$BuildBusiness, [switch]$BuildDx12Compatibility, [ValidateRange(1, 32)][int]$Parallel = 6)
 $ErrorActionPreference = 'Stop'
 if($BuildDx12Compatibility -and -not $BuildBusiness){throw 'DX12 compatibility building requires BuildBusiness.'}
