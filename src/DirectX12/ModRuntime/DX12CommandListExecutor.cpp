@@ -119,27 +119,35 @@ static const D3D12_INDEX_BUFFER_VIEW *ObservedIndexView(const DX12ActiveIaState 
 	return ia && (ia->observedPropertySlots & DX12ActiveIaState::IndexPropertyBit) && ia->hasIndexBuffer ? &ia->indexBuffer : nullptr;
 }
 
-const D3D12_INDEX_BUFFER_VIEW *DX12CommandListExecutor::IndexViewForRegion(ID3D12Resource *&allocation) const
+const D3D12_INDEX_BUFFER_VIEW *DX12CommandListExecutor::IndexViewForRegion(
+	ID3D12Resource *&allocation, D3D12_RESOURCE_STATES *allocationState) const
 {
 	for (const auto &[slot, source] : mAssignedIa) {
 		if (!slot) {
 			allocation = source.bound.Get();
+			if (allocationState)
+				*allocationState = source.readState;
 			return mCurrentIaState.hasIndexBuffer ? &mCurrentIaState.indexView : nullptr;
 		}
 	}
 	return ObservedIndexView(ObservedGameIa(mCommandList));
 }
 
-const D3D12_VERTEX_BUFFER_VIEW *DX12CommandListExecutor::VertexViewForRegion(unsigned slot, ID3D12Resource *&allocation) const
+const D3D12_VERTEX_BUFFER_VIEW *DX12CommandListExecutor::VertexViewForRegion(
+	unsigned slot, ID3D12Resource *&allocation, D3D12_RESOURCE_STATES *allocationState) const
 {
 	const auto local = std::ranges::find(mGameVertexBuffers, slot, &DX12ModIaReplacement::GameVertexBinding::slot);
 	if (local != mGameVertexBuffers.end()) {
 		allocation = local->resource.Get();
+		if (allocationState)
+			*allocationState = local->readState;
 		return &local->view;
 	}
 	for (const auto &entry : mAssignedIa)
 		if (entry.first == slot) {
 			allocation = entry.second.bound.Get();
+			if (allocationState)
+				*allocationState = entry.second.readState;
 			const auto *vertex = FindIaVertexSlot(mCurrentIaState, slot);
 			return vertex ? &vertex->vertexView : nullptr;
 		}
@@ -1607,13 +1615,15 @@ static ID3D12Resource *SelectIaAllocation(const DX12LoadedResource &resource)
 	return resource.resource;
 }
 
-void DX12CommandListExecutor::RememberIaAllocation(std::optional<unsigned> vertexSlot, const std::wstring &name, ID3D12Resource *written)
+void DX12CommandListExecutor::RememberIaAllocation(std::optional<unsigned> vertexSlot, const std::wstring &name,
+	ID3D12Resource *written, D3D12_RESOURCE_STATES writtenState)
 {
 	if (!(DX12HotPathState::iaPropertyEpoch.load(std::memory_order_relaxed) & 1))
 		return;
 	DX12AssignedIaAllocation assigned;
 	if (written) {
 		assigned.size = written->GetDesc().Width;
+		assigned.readState = writtenState;
 		if (gHasNativeIaRegions)
 			assigned.bound = written;
 	} else {
@@ -1622,6 +1632,7 @@ void DX12CommandListExecutor::RememberIaAllocation(std::optional<unsigned> verte
 		if (it != gLoadedResources.end()) {
 			if (auto *resource = SelectIaAllocation(it->second))
 				assigned.size = resource->GetDesc().Width;
+			assigned.readState = D3D12_RESOURCE_STATE_GENERIC_READ;
 			if (gHasNativeIaRegions)
 				assigned.bound = it->second.resource;
 		}
@@ -3043,6 +3054,7 @@ void DX12ModCaptureFrameKeyboard(std::optional<DX12FrameInput> &input, bool (*re
 
 void DX12ModProcessIdleFrameKeys(IDXGISwapChain *swapChain, const std::optional<DX12FrameInput> &input)
 {
+	DX12UploadChannelDrainCompleted();
 	if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModKeys))
 		return;
 	if (gHasKeyBindings.load(std::memory_order_acquire) || DX12ModHasPresets())
@@ -3054,6 +3066,7 @@ void DX12ModProcessIdleFrameKeys(IDXGISwapChain *swapChain, const std::optional<
 
 void ProcessDx12KeyBindingsForFrame(IDXGISwapChain *swapChain, const std::optional<DX12FrameInput> &input)
 {
+	DX12UploadChannelDrainCompleted();
 	if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModKeys))
 		return;
 #if DX12_TIMING_BUILD

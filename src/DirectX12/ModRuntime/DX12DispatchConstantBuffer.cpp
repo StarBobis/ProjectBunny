@@ -54,14 +54,14 @@ D3D12_RESOURCE_BARRIER BufferTransition(ID3D12Resource *resource, D3D12_RESOURCE
 
 std::map<std::pair<ID3D12Device *, std::wstring>, InlineWords> inlineUploads;
 
-ComPtr<ID3D12Resource> CreatePaddedUpload(ID3D12Device *device, ID3D12Resource *source, UINT64 offset, UINT bytes)
+ComPtr<ID3D12Resource> CreatePaddedUpload(ID3D12Device *device, const DX12ComputeBufferSnapshot *source, UINT64 offset, UINT bytes)
 {
 	auto buffer = CreateBuffer(device, maxBytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
 	const D3D12_RANGE noRead{0, 0};
 	void *dst = nullptr;
 	if (!buffer || FAILED(buffer->Map(0, &noRead, &dst)))
 		return {};
-	if (source && !DX12ReadUploadBytes(source, offset, bytes, dst)) {
+	if (source && bytes && !DX12ReadImmutableBufferBytes(*source, offset, bytes, dst)) {
 		buffer->Unmap(0, &noRead);
 		return {};
 	}
@@ -72,7 +72,7 @@ ComPtr<ID3D12Resource> CreatePaddedUpload(ID3D12Device *device, ID3D12Resource *
 
 // Only immutable, whole named uploads enter this cache. The empty key holds the
 // device's zero buffer. Command lists retain their own references across F10.
-ComPtr<ID3D12Resource> PaddedUpload(ID3D12Device *device, const std::wstring &name, ID3D12Resource *source, UINT bytes)
+ComPtr<ID3D12Resource> PaddedUpload(ID3D12Device *device, const std::wstring &name, const DX12ComputeBufferSnapshot *source, UINT bytes)
 {
 	const auto key = std::make_pair(device, name);
 	if (auto found = uploads.find(key); found != uploads.end())
@@ -100,6 +100,37 @@ bool DX12ReadUploadBytes(ID3D12Resource *source, UINT64 offset, UINT bytes, void
 	return true;
 }
 
+bool DX12CanReadImmutableBufferBytes(const DX12ComputeBufferSnapshot &view)
+{
+	if (view.immutableCpuBytes)
+		return true;
+	if (!view.resource)
+		return false;
+	D3D12_HEAP_PROPERTIES props{};
+	D3D12_HEAP_FLAGS flags{};
+	return SUCCEEDED(view.resource->GetHeapProperties(&props, &flags)) &&
+		(props.Type == D3D12_HEAP_TYPE_UPLOAD || props.Type == D3D12_HEAP_TYPE_GPU_UPLOAD ||
+		 props.Type == D3D12_HEAP_TYPE_READBACK);
+}
+
+bool DX12ReadImmutableBufferBytes(const DX12ComputeBufferSnapshot &view, UINT64 offset, UINT bytes, void *destination)
+{
+	if (!destination)
+		return false;
+	if (!bytes)
+		return true;
+	if (view.immutableCpuBytes) {
+		const size_t total = view.immutableCpuBytes->size();
+		if (offset > total || bytes > total - static_cast<size_t>(offset))
+			return false;
+		std::memcpy(destination, view.immutableCpuBytes->data() + static_cast<size_t>(offset), bytes);
+		return true;
+	}
+	if (!view.resource || !DX12CanReadImmutableBufferBytes(view))
+		return false;
+	return DX12ReadUploadBytes(view.resource.Get(), offset, bytes, destination);
+}
+
 void DX12ClearDispatchConstantBuffers()
 {
 	uploads.clear();
@@ -115,16 +146,16 @@ bool DX12ReadDispatchInlineConstants(ID3D12Device *device, const std::wstring &n
 	const auto &view = source.view;
 	if (!view.resource || !count || count > maxInlineWords || (!source.residentUpload && !view.immutableUpload))
 		return false;
-	if (!source.residentUpload) {
+	if (!source.residentUpload || name.empty()) {
 		const auto bytes = static_cast<UINT>((std::min)(view.byteWidth, UINT64{sizeof(UINT)} * count));
-		return DX12ReadUploadBytes(view.resource.Get(), view.resourceOffset, bytes, words);
+		return DX12ReadImmutableBufferBytes(view, view.resourceOffset, bytes, words);
 	}
 	const auto key = std::make_pair(device, name);
 	auto it = inlineUploads.find(key);
 	if (it == inlineUploads.end()) {
 		InlineWords data{};
 		const auto bytes = static_cast<UINT>((std::min)(view.byteWidth, UINT64{sizeof(data)}));
-		if (!DX12ReadUploadBytes(view.resource.Get(), view.resourceOffset, bytes, data.data()))
+		if (!DX12ReadImmutableBufferBytes(view, view.resourceOffset, bytes, data.data()))
 			return false;
 		it = inlineUploads.emplace(key, data).first;
 	}
@@ -165,10 +196,13 @@ bool DX12DispatchBuffer::PrepareConstant(ID3D12Device *device, const std::wstrin
 		state = source.state;
 		descriptor.BufferLocation = buffer->GetGPUVirtualAddress() + view.resourceOffset;
 	} else {
-		if (!view.resource || (source.residentUpload && view.resourceOffset == 0 && bytes == view.resource->GetDesc().Width)) {
-			buffer = PaddedUpload(device, name, view.resource.Get(), bytes);
-		} else if (source.residentUpload || view.immutableUpload || staticData) {
-			buffer = CreatePaddedUpload(device, view.resource.Get(), view.resourceOffset, bytes);
+		const bool cpuReadable = !view.resource || DX12CanReadImmutableBufferBytes(view);
+		if (!view.resource || (source.residentUpload && cpuReadable && view.resourceOffset == 0 && bytes == view.resource->GetDesc().Width)) {
+			buffer = PaddedUpload(device, name, view.resource ? &view : nullptr, bytes);
+		} else if (cpuReadable && (source.residentUpload || view.immutableUpload || staticData)) {
+			buffer = CreatePaddedUpload(device, &view, view.resourceOffset, bytes);
+		} else if (staticData) {
+			return false;
 		} else {
 			buffer = CreateBuffer(device, descriptor.SizeInBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
 			if (bytes < descriptor.SizeInBytes) {

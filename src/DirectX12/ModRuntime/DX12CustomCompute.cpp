@@ -2426,8 +2426,11 @@ static DX12ComputeBufferSnapshot ResolveNamedReadOnlyUploadLocked(ID3D12Device *
 		loaded != gLoadedResources.end() && !loaded->second.uavResource) {
 		if (texture && view && view == loaded->second.primaryTextureView)
 			*texture = std::move(view);
-		else if (!view && !loaded->second.primaryTextureView)
+		else if (!view && !loaded->second.primaryTextureView) {
 			upload = {loaded->second.resource, loaded->second.byteWidth, loaded->second.stride, loaded->second.format};
+			upload.immutableUpload = true;
+			upload.immutableCpuBytes = loaded->second.immutableCpuBytes;
+		}
 	}
 	ReleaseSRWLockShared(&gModLock);
 	ComPtr<ID3D12Device> owner;
@@ -2546,7 +2549,7 @@ static void DumpResolvedBufferTarget(ID3D12Device *device, ID3D12GraphicsCommand
 	const wchar_t *directory, UINT64 number, UINT64 captureId, UINT64 generation,
 	const std::wstring &label, unsigned formats, ID3D12Resource *resource,
 	UINT64 baseOffset, UINT64 byteWidth, UINT stride, bool isUpload, D3D12_RESOURCE_STATES state,
-	const migoto::BufferRegion *region)
+	const migoto::BufferRegion *region, const std::vector<unsigned char> *immutableCpuBytes = nullptr)
 {
 	if (!ResourceBelongsToDevice(device, resource)) {
 		DX12FrameAnalysis::LogCommandDumpSkip(directory, number, label, "resource_not_found", captureId);
@@ -2581,6 +2584,14 @@ static void DumpResolvedBufferTarget(ID3D12Device *device, ID3D12GraphicsCommand
 	}
 	if (!(formats & DX12AnalysisOptions::BothFormats))
 		return;
+	if (immutableCpuBytes && dumpOffset <= immutableCpuBytes->size() &&
+		dumpBytes <= immutableCpuBytes->size() - static_cast<size_t>(dumpOffset)) {
+		const auto *src = immutableCpuBytes->data() + static_cast<size_t>(dumpOffset);
+		if (!DX12FrameAnalysis::WriteCommandBuffer(directory, number, label,
+				formats, src, dumpBytes, stride, captureId, generation))
+			DX12FrameAnalysis::LogCommandDumpSkip(directory, number, label, "buffer_write_failed", captureId);
+		return;
+	}
 	if (isUpload) {
 		const D3D12_RANGE readRange{ static_cast<SIZE_T>(dumpOffset), static_cast<SIZE_T>(dumpOffset + dumpBytes) };
 		const D3D12_RANGE noWrite{};
@@ -2745,10 +2756,13 @@ static void DumpNamedTargetExtended(ID3D12Device *device, ID3D12GraphicsCommandL
 		DX12FrameAnalysis::LogCommandDumpSkip(directory, number, label, "no_immutable_upload", captureId);
 		return;
 	}
+	const bool cpuReadableUpload = !gpuWritten && !buffer.immutableCpuBytes && DX12CanReadImmutableBufferBytes(buffer);
+	if (!gpuWritten && !buffer.immutableCpuBytes && !cpuReadableUpload)
+		resourceState = D3D12_RESOURCE_STATE_GENERIC_READ;
 	DumpResolvedBufferTarget(device, rawList, directory, number, captureId, generation,
 		label, formats, buffer.resource.Get(), buffer.resourceOffset, buffer.byteWidth,
 		gpuWritten ? (buffer.structureStride ? buffer.structureStride : buffer.stride) : buffer.stride,
-		!gpuWritten, resourceState, region);
+		cpuReadableUpload, resourceState, region, buffer.immutableCpuBytes.get());
 }
 
 static bool EvaluateSlotIndexExpr(MigotoCommandVmUtils::State &vm, const std::wstring &iniNamespace,
@@ -3113,6 +3127,11 @@ void DX12DumpNamedResource(ID3D12Device *device, ID3D12GraphicsCommandList *comm
 		const auto desc = resource->GetDesc();
 		const char *pixelSkip = nullptr;
 		if (texture) {
+			if (texture->isFileTexture && !texture->fileUpload) {
+				DumpResolvedTextureTarget(device, rawList, directory, number, captureId, generation,
+					dump.label, formats, texture->resource.Get(), DX12ModTextureReadState, nullptr, false);
+				return;
+			}
 			// Named GPU copies have neither a game allocation ID nor a file upload.
 			// Their pinned 2D allocation still supplies the complete description.
 			const bool describe2D = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && (formats & DX12AnalysisOptions::Description);
@@ -3141,6 +3160,17 @@ void DX12DumpNamedResource(ID3D12Device *device, ID3D12GraphicsCommandList *comm
 		}
 		if (!(formats & DX12AnalysisOptions::BothFormats))
 			return;
+		if (!gpuWritten && buffer.immutableCpuBytes && buffer.byteWidth <= buffer.immutableCpuBytes->size()) {
+			const bool written = DX12FrameAnalysis::WriteCommandBuffer(directory, number, dump.label,
+				formats, buffer.immutableCpuBytes->data(), buffer.byteWidth, buffer.stride, captureId, generation);
+			if (!written)
+				DX12_LOG("DX12CommandDump", "event=write_failed directory=%S occurrence=%llu", directory, number);
+			return;
+		}
+		if (!gpuWritten && !DX12CanReadImmutableBufferBytes(buffer)) {
+			gpuWritten = true;
+			resourceState = D3D12_RESOURCE_STATE_GENERIC_READ;
+		}
 		if (gpuWritten) {
 			auto job = std::make_shared<DX12CommandBufferReadback>();
 			job->label = dump.label;
@@ -3427,13 +3457,15 @@ static bool ResolveComputeBufferSource(ID3D12Device *device, const std::wstring 
 			inputState = loaded->uavState;
 		} else {
 			input = {loaded->resource, loaded->byteWidth, UploadBufferElementSize(*loaded), loaded->format};
+			input.immutableUpload = true;
+			input.immutableCpuBytes = loaded->immutableCpuBytes;
 			D3D12_HEAP_PROPERTIES properties{};
 			D3D12_HEAP_FLAGS flags{};
 			if (!input.resource || FAILED(input.resource->GetHeapProperties(&properties, &flags)) ||
-				!IsUploadHeap(properties.Type))
+				(properties.Type != D3D12_HEAP_TYPE_DEFAULT && !IsUploadHeap(properties.Type)))
 				return false;
 			inputState = D3D12_RESOURCE_STATE_GENERIC_READ;
-			result.residentUpload = true;
+			result.residentUpload = (loaded->immutableCpuBytes != nullptr) || IsUploadHeap(properties.Type);
 		}
 		input.structureStride = loaded->structureStride;
 	}
@@ -3521,6 +3553,7 @@ static bool DX12SyncReadDefaultBufferBytes(ID3D12Device *device, ID3D12Resource 
 			return false;
 		}
 		ID3D12CommandList *lists[] = { copyList.Get() };
+		DX12UploadChannelWaitOnQueue(queue.Get());
 		queue->ExecuteCommandLists(1, lists);
 		if (FAILED(queue->Signal(fence.Get(), 1))) {
 			CloseHandle(ev);
@@ -3622,10 +3655,16 @@ void DX12StoreBufferFloat(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 
 	auto *list = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(commandList));
 	ComPtr<ID3D12Resource> srcBuffer;
+	std::shared_ptr<const std::vector<unsigned char>> srcCpuBytes;
 	UINT64 baseOffset = 0;
 	UINT64 bytes = 0;
 	D3D12_RESOURCE_STATES srcState = D3D12_RESOURCE_STATE_COMMON;
 	bool isUpload = false;
+	const auto isResourceUploadHeap = [](ID3D12Resource *res) -> bool {
+		D3D12_HEAP_PROPERTIES props{};
+		D3D12_HEAP_FLAGS flags{};
+		return res && SUCCEEDED(res->GetHeapProperties(&props, &flags)) && IsUploadHeap(props.Type);
+	};
 
 	{
 		std::lock_guard bindings(gDX12ComputeBindingMutex);
@@ -3666,9 +3705,11 @@ void DX12StoreBufferFloat(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 				if (snap->resource && snap->byteWidth && !snap->ownsCopy) {
 					if (snap->immutableUpload) {
 						srcBuffer = snap->resource;
+						srcCpuBytes = snap->immutableCpuBytes;
 						baseOffset = snap->resourceOffset;
 						bytes = snap->byteWidth;
-						isUpload = true;
+						isUpload = !srcCpuBytes && isResourceUploadHeap(srcBuffer.Get());
+						srcState = D3D12_RESOURCE_STATE_GENERIC_READ;
 					} else if (snap->writableRegionRef) {
 						auto *rawSnap = DX12WrapperRuntimeUtils::UnwrapResource(snap->resource.Get());
 						bool submittedClean = false;
@@ -3693,9 +3734,11 @@ void DX12StoreBufferFloat(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 				auto named = ResolveNamedReadOnlyUploadLocked(device, commandList, session, generation, reference);
 				if (named.resource) {
 					srcBuffer = std::move(named.resource);
+					srcCpuBytes = std::move(named.immutableCpuBytes);
 					baseOffset = named.resourceOffset;
 					bytes = named.byteWidth;
-					isUpload = true;
+					isUpload = !srcCpuBytes && isResourceUploadHeap(srcBuffer.Get());
+					srcState = D3D12_RESOURCE_STATE_GENERIC_READ;
 				} else if (const auto loaded = EnsureLoadedResourceForPreSkin(device, resolved)) {
 					if (loaded->uavResource && loaded->uavByteWidth &&
 						loaded->uavState == D3D12_RESOURCE_STATE_UNORDERED_ACCESS &&
@@ -3810,9 +3853,16 @@ void DX12StoreBufferFloat(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 	float value = 0.0f;
 	if (*offset + sizeof(value) <= bytes) {
 		const UINT64 readOffset = baseOffset + *offset;
-		const bool ok = isUpload ?
-			DX12ReadUploadBytes(srcBuffer.Get(), readOffset, sizeof(value), &value) :
-			DX12SyncReadDefaultBufferBytes(device, srcBuffer.Get(), readOffset, sizeof(value), srcState, &value);
+		bool ok = false;
+		if (srcCpuBytes && readOffset <= srcCpuBytes->size() &&
+			sizeof(value) <= srcCpuBytes->size() - static_cast<size_t>(readOffset)) {
+			std::memcpy(&value, srcCpuBytes->data() + static_cast<size_t>(readOffset), sizeof(value));
+			ok = true;
+		} else {
+			ok = isUpload ?
+				DX12ReadUploadBytes(srcBuffer.Get(), readOffset, sizeof(value), &value) :
+				DX12SyncReadDefaultBufferBytes(device, srcBuffer.Get(), readOffset, sizeof(value), srcState, &value);
+		}
 		if (!ok)
 			return;
 	}
@@ -4013,7 +4063,8 @@ void DX12InvalidateRecordingIaSamplesForBarriers(DX12SimulateContext &state, UIN
 static bool CopyIaBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const std::wstring &destination, D3D12_GPU_VIRTUAL_ADDRESS address, UINT viewBytes, ComputeBufferLayout layout,
 	D3D12_RESOURCE_STATES required, DX12CustomComputeSession &session, Bunny::ResourceCopyAdmission *admission,
-	const migoto::BufferRegion *region, ID3D12Resource *boundAllocation, bool copyDesc = false)
+	const migoto::BufferRegion *region, ID3D12Resource *boundAllocation, bool copyDesc = false,
+	D3D12_RESOURCE_STATES boundState = D3D12_RESOURCE_STATE_GENERIC_READ)
 {
 	auto *list = FindBufferCopyList(commandList);
 	if (!device || !list || destination.empty() || !address || !viewBytes)
@@ -4036,8 +4087,13 @@ static bool CopyIaBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *comman
 		return false;
 	}
 	D3D12_RESOURCE_STATES sourceState{};
-	if (!copyDesc && !GetBufferCopyState(list, source, sourceState, required))
-		return false;
+	if (!copyDesc) {
+		if (boundAllocation) {
+			sourceState = boundState;
+		} else if (!GetBufferCopyState(list, source, sourceState, required)) {
+			return false;
+		}
+	}
 	DX12ComputeBufferSnapshot input{source.resource, viewBytes, layout.stride, layout.format};
 	if (region) {
 		input.byteWidth = source.hasResourceDesc ? source.resourceDesc.Width : source.resource->GetDesc().Width;
@@ -4049,27 +4105,30 @@ static bool CopyIaBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *comman
 bool DX12CopyCustomComputeVertexBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const std::wstring &destination, const D3D12_VERTEX_BUFFER_VIEW &view,
 	DX12CustomComputeSession &session, Bunny::ResourceCopyAdmission *admission, const migoto::BufferRegion *region,
-	ID3D12Resource *boundAllocation, bool copyDesc)
+	ID3D12Resource *boundAllocation, bool copyDesc, D3D12_RESOURCE_STATES boundState)
 {
 	return CopyIaBuffer(device, commandList, destination, view.BufferLocation, view.SizeInBytes,
-		{DXGI_FORMAT_UNKNOWN, view.StrideInBytes}, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, session, admission, region, boundAllocation, copyDesc);
+		{DXGI_FORMAT_UNKNOWN, view.StrideInBytes}, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, session, admission,
+		region, boundAllocation, copyDesc, boundState);
 }
 
 bool DX12CopyCustomComputeIndexRegion(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const std::wstring &destination, const D3D12_INDEX_BUFFER_VIEW &view, const migoto::BufferRegion &region,
-	DX12CustomComputeSession &session, Bunny::ResourceCopyAdmission *admission, ID3D12Resource *boundAllocation, bool copyDesc)
+	DX12CustomComputeSession &session, Bunny::ResourceCopyAdmission *admission, ID3D12Resource *boundAllocation,
+	bool copyDesc, D3D12_RESOURCE_STATES boundState)
 {
 	if (view.Format != DXGI_FORMAT_R16_UINT && view.Format != DXGI_FORMAT_R32_UINT)
 		return false;
 	return CopyIaBuffer(device, commandList, destination, view.BufferLocation, view.SizeInBytes,
-		{view.Format, migoto::DxgiFormatSize(view.Format)}, D3D12_RESOURCE_STATE_INDEX_BUFFER, session, admission, &region, boundAllocation, copyDesc);
+		{view.Format, migoto::DxgiFormatSize(view.Format)}, D3D12_RESOURCE_STATE_INDEX_BUFFER, session, admission,
+		&region, boundAllocation, copyDesc, boundState);
 }
 
 bool DX12ResolveBufferRegionRef(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const std::wstring &sourceName, const Bunny::CommandListTarget &sourceTarget, const migoto::BufferRegion &region,
 	bool requireCbvAlignment, bool rawView, DX12CustomComputeSession &session,
 	DX12ComputeBufferSnapshot &outSnapshot, const D3D12_VERTEX_BUFFER_VIEW *vbView,
-	const D3D12_INDEX_BUFFER_VIEW *ibView, ID3D12Resource *boundAllocation)
+	const D3D12_INDEX_BUFFER_VIEW *ibView, ID3D12Resource *boundAllocation, D3D12_RESOURCE_STATES boundState)
 {
 	outSnapshot = {};
 	auto *list = FindBufferCopyList(commandList);
@@ -4089,6 +4148,7 @@ bool DX12ResolveBufferRegionRef(ID3D12Device *device, ID3D12GraphicsCommandList 
 	bool writableUav = false;
 	bool srcRaw = rawView;
 	std::optional<uint32_t> matchFormat;
+	std::shared_ptr<const std::vector<unsigned char>> immutableCpuBytes;
 
 	if (!sourceName.empty()) {
 		const auto resolved = gResourceAliases.HasAny() ? gResourceAliases.Resolve(sourceName) : sourceName;
@@ -4128,6 +4188,7 @@ bool DX12ResolveBufferRegionRef(ID3D12Device *device, ID3D12GraphicsCommandList 
 		format = bufSrc.view.format;
 		readState = bufSrc.state;
 		immutableUpload = bufSrc.residentUpload || bufSrc.view.immutableUpload;
+		immutableCpuBytes = bufSrc.view.immutableCpuBytes;
 		writableUav = !immutableUpload && (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
 		srcRaw = rawView || bufSrc.view.rawView;
 		matchFormat = DX12NamedMatchFormat(device, list, &session, sourceName);
@@ -4145,8 +4206,11 @@ bool DX12ResolveBufferRegionRef(ID3D12Device *device, ID3D12GraphicsCommandList 
 		}
 		if (!summary.resource)
 			return false;
-		if (!GetBufferCopyState(list, summary, readState, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER))
+		if (boundAllocation) {
+			readState = boundState;
+		} else if (!GetBufferCopyState(list, summary, readState, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER)) {
 			return false;
+		}
 		srcResource = summary.resource;
 		totalWidth = summary.hasResourceDesc ? summary.resourceDesc.Width : srcResource->GetDesc().Width;
 		stride = vbView->StrideInBytes ? vbView->StrideInBytes : 4;
@@ -4165,8 +4229,11 @@ bool DX12ResolveBufferRegionRef(ID3D12Device *device, ID3D12GraphicsCommandList 
 		}
 		if (!summary.resource)
 			return false;
-		if (!GetBufferCopyState(list, summary, readState, D3D12_RESOURCE_STATE_INDEX_BUFFER))
+		if (boundAllocation) {
+			readState = boundState;
+		} else if (!GetBufferCopyState(list, summary, readState, D3D12_RESOURCE_STATE_INDEX_BUFFER)) {
 			return false;
+		}
 		srcResource = summary.resource;
 		totalWidth = summary.hasResourceDesc ? summary.resourceDesc.Width : srcResource->GetDesc().Width;
 		format = ibView->Format;
@@ -4255,6 +4322,7 @@ bool DX12ResolveBufferRegionRef(ID3D12Device *device, ID3D12GraphicsCommandList 
 	outSnapshot.writableRegionRef = writableUav;
 	outSnapshot.rawView = srcRaw;
 	outSnapshot.matchFormat = matchFormat;
+	outSnapshot.immutableCpuBytes = std::move(immutableCpuBytes);
 	Retain(list, session, srcResource.Get());
 	return true;
 }
@@ -5513,10 +5581,16 @@ float DX12EvaluateTargetIdentity(ID3D12Device *device, ID3D12GraphicsCommandList
 }
 
 static bool ReadBufferBytesForHash(ID3D12Device *device, ID3D12Resource *resource,
-	UINT64 offset, size_t size, D3D12_RESOURCE_STATES restingState, bool isUpload, void *outData)
+	UINT64 offset, size_t size, D3D12_RESOURCE_STATES restingState, bool isUpload, void *outData,
+	const std::vector<unsigned char> *immutableCpuBytes = nullptr)
 {
 	if (!resource || !size || !outData)
 		return false;
+	if (immutableCpuBytes && offset <= immutableCpuBytes->size() &&
+		size <= immutableCpuBytes->size() - static_cast<size_t>(offset)) {
+		std::memcpy(outData, immutableCpuBytes->data() + static_cast<size_t>(offset), size);
+		return true;
+	}
 	auto *rawRes = DX12WrapperRuntimeUtils::UnwrapResource(resource);
 	if (DX12ReadCachedBufferBytes(rawRes, offset, size, outData))
 		return true;
@@ -5559,6 +5633,7 @@ float DX12EvaluateBufferRegionOrSpatialHash(ID3D12Device *device, ID3D12Graphics
 		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
 
 	ComPtr<ID3D12Resource> buffer;
+	std::shared_ptr<const std::vector<unsigned char>> cpuBytes;
 	UINT64 baseOffset = 0;
 	UINT64 availableBytes = 0;
 	D3D12_RESOURCE_STATES restingState = D3D12_RESOURCE_STATE_COMMON;
@@ -5595,10 +5670,11 @@ float DX12EvaluateBufferRegionOrSpatialHash(ID3D12Device *device, ID3D12Graphics
 			if (!snap->resource || !snap->byteWidth)
 				return ResourcePropertyResult::RESOURCE_NOT_FOUND;
 			buffer = snap->resource;
+			cpuBytes = snap->immutableCpuBytes;
 			baseOffset = snap->resourceOffset;
 			availableBytes = snap->byteWidth;
 			restingState = snap->immutableUpload ? D3D12_RESOURCE_STATE_GENERIC_READ : snap->readState;
-			isUpload = snap->immutableUpload || inspectHeap(buffer.Get());
+			isUpload = !cpuBytes && inspectHeap(buffer.Get());
 		} else if (session && session->writtenBuffers.contains(snapKey)) {
 			const auto &wb = session->writtenBuffers.at(snapKey);
 			if (wb && wb->view.resource) {
@@ -5623,9 +5699,10 @@ float DX12EvaluateBufferRegionOrSpatialHash(ID3D12Device *device, ID3D12Graphics
 				isUpload = inspectHeap(buffer.Get());
 			} else if (loaded->resource && loaded->byteWidth) {
 				buffer = loaded->resource;
+				cpuBytes = loaded->immutableCpuBytes;
 				availableBytes = loaded->byteWidth;
 				restingState = D3D12_RESOURCE_STATE_GENERIC_READ;
-				isUpload = inspectHeap(buffer.Get());
+				isUpload = !cpuBytes && inspectHeap(buffer.Get());
 			}
 		}
 	} else if (key == L"ib" || (key.size() > 2 && key.starts_with(L"vb"))) {
@@ -5777,7 +5854,7 @@ float DX12EvaluateBufferRegionOrSpatialHash(ID3D12Device *device, ID3D12Graphics
 		if (!clampedSize || clampedSize > 64ull * 1024ull * 1024ull)
 			return ResourcePropertyResult::UNKNOWN;
 		std::vector<uint8_t> bytes(static_cast<size_t>(clampedSize));
-		if (!ReadBufferBytesForHash(device, buffer.Get(), baseOffset + uRel, bytes.size(), restingState, isUpload, bytes.data()))
+		if (!ReadBufferBytesForHash(device, buffer.Get(), baseOffset + uRel, bytes.size(), restingState, isUpload, bytes.data(), cpuBytes.get()))
 			return ResourcePropertyResult::UNKNOWN;
 		const uint32_t crc = crc32c_hw(0, bytes.data(), static_cast<size_t>(bytes.size()));
 		return crc ? migoto::EncodeFloat30(migoto::HashUnsigned32(crc)) : ResourcePropertyResult::UNKNOWN;
@@ -5808,15 +5885,15 @@ float DX12EvaluateBufferRegionOrSpatialHash(ID3D12Device *device, ID3D12Graphics
 	float fx = 0.0f, fy = 0.0f, fz = 0.0f;
 	if (maxEnd - minOff <= 4096) {
 		std::vector<uint8_t> span(static_cast<size_t>(maxEnd - minOff));
-		if (!ReadBufferBytesForHash(device, buffer.Get(), baseOffset + minOff, span.size(), restingState, isUpload, span.data()))
+		if (!ReadBufferBytesForHash(device, buffer.Get(), baseOffset + minOff, span.size(), restingState, isUpload, span.data(), cpuBytes.get()))
 			return ResourcePropertyResult::UNKNOWN;
 		std::memcpy(&fx, span.data() + static_cast<size_t>(ox - minOff), sizeof(fx));
 		std::memcpy(&fy, span.data() + static_cast<size_t>(oy - minOff), sizeof(fy));
 		std::memcpy(&fz, span.data() + static_cast<size_t>(oz - minOff), sizeof(fz));
 	} else {
-		if (!ReadBufferBytesForHash(device, buffer.Get(), baseOffset + ox, sizeof(fx), restingState, isUpload, &fx) ||
-			!ReadBufferBytesForHash(device, buffer.Get(), baseOffset + oy, sizeof(fy), restingState, isUpload, &fy) ||
-			!ReadBufferBytesForHash(device, buffer.Get(), baseOffset + oz, sizeof(fz), restingState, isUpload, &fz))
+		if (!ReadBufferBytesForHash(device, buffer.Get(), baseOffset + ox, sizeof(fx), restingState, isUpload, &fx, cpuBytes.get()) ||
+			!ReadBufferBytesForHash(device, buffer.Get(), baseOffset + oy, sizeof(fy), restingState, isUpload, &fy, cpuBytes.get()) ||
+			!ReadBufferBytesForHash(device, buffer.Get(), baseOffset + oz, sizeof(fz), restingState, isUpload, &fz, cpuBytes.get()))
 			return ResourcePropertyResult::UNKNOWN;
 	}
 	if (!std::isfinite(fx) || !std::isfinite(fy) || !std::isfinite(fz))
@@ -7013,7 +7090,7 @@ bool DX12DispatchWithResourceBindings(ID3D12Device *device, ID3D12GraphicsComman
 		} else if (!ResolveComputeBufferSource(device, reference.name, recording.get(), session, source))
 			return false;
 		const UINT count = static_cast<UINT>(patch.replacement.size());
-		if (source.residentUpload || source.view.immutableUpload) {
+		if ((source.residentUpload || source.view.immutableUpload) && DX12CanReadImmutableBufferBytes(source.view)) {
 			if (!DX12ReadDispatchInlineConstants(device, reference.directRegion ? std::wstring{} : reference.name, source, patch.replacement.data(), count))
 				return false;
 		} else {

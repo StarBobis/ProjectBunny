@@ -1300,6 +1300,7 @@ public:
 	// all submissions of this generation retire, including across a configuration reload.
 	struct InputBuffer {
 		Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+		std::shared_ptr<const std::vector<unsigned char>> immutableCpuBytes;
 		D3D12_INDEX_BUFFER_VIEW index{};
 		D3D12_VERTEX_BUFFER_VIEW vertex{};
 		std::wstring argumentSource;
@@ -1471,6 +1472,7 @@ public:
 			mQueue = queue;
 		}
 		ID3D12CommandList *lists[] = { slot.list };
+		DX12UploadChannelWaitOnQueue(queue);
 		queue->ExecuteCommandLists(1, lists);
 		const UINT64 fenceValue = mNextFenceValue++;
 		if (FAILED(queue->Signal(mFence, fenceValue))) {

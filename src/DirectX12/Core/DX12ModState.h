@@ -564,6 +564,7 @@ void DX12DHashForgetResource(ID3D12Resource *resource);
 // instead of the caller blocking on WaitForSingleObject per upload.
 bool DX12UploadChannelHasPendingWork();
 void DX12UploadChannelWaitOnQueue(ID3D12CommandQueue *queue);
+void DX12UploadChannelDrainCompleted();
 
 // Resource state query for the readback pipeline: returns the tracked current
 // state of a resource (from creation initialState and recorded transitions).

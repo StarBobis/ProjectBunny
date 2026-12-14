@@ -3103,6 +3103,9 @@ void TestStaticIaBindings(ID3D12Device *device)
 	load("", true);
 	Require(!DX12HasStaticIaReplacements(), "a third section cannot revive an ambiguous IB or VB replacement");
 	Check(recording.list->Close());
+	const auto uploadDrainQueue = Queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	DX12UploadChannelWaitOnQueue(uploadDrainQueue.Get());
+	Drain(device, uploadDrainQueue.Get());
 	for (LONG frame = 0; frame <= RetiredLoadedResourcePresentDelay; ++frame)
 		DX12RuntimeState::IncrementPresentCount(DX12RuntimeState::BeginPresent());
 	RetireExpiredLoadedResources();
@@ -8746,17 +8749,33 @@ void TestDeclaredModBufferArrays(ID3D12Device *device)
 	Require(loaded, "load declared cloth resources");
 	Require(EnsureLoadedResourceForCommandList(device, L"ResourceClothDecision"),
 		"allocate the zero-initialized array through the command-list entry point");
-	const auto verify = [device](const wchar_t *name, UINT64 size, DXGI_FORMAT format) {
+	const auto queue = Queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	const auto verify = [&](const wchar_t *name, UINT64 size, DXGI_FORMAT format) {
 		auto resource = EnsureLoadedResourceForPreSkin(device, name);
 		Require(resource && resource->byteWidth == size && resource->format == format,
 			"allocate the declared array size and format");
+		D3D12_HEAP_PROPERTIES heapProps{};
+		Check(resource->resource->GetHeapProperties(&heapProps, nullptr));
+		Require(heapProps.Type == D3D12_HEAP_TYPE_DEFAULT,
+			"declared static buffer resides in default VRAM heap");
+		if (size > 65536) {
+			Require(!resource->immutableCpuBytes,
+				"large static buffer does not retain a redundant CPU byte shadow");
+		}
+		const auto readback = Buffer(device, D3D12_HEAP_TYPE_READBACK, size);
+		List copy(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+		copy.list->CopyBufferRegion(readback.Get(), 0, resource->resource, 0, size);
+		Check(copy.list->Close());
+		DX12UploadChannelWaitOnQueue(queue.Get());
+		copy.Submit(queue.Get());
+		Drain(device, queue.Get());
 		const D3D12_RANGE read{0, static_cast<SIZE_T>(size)};
 		void *mapped = nullptr;
-		Check(resource->resource->Map(0, &read, &mapped));
+		Check(readback->Map(0, &read, &mapped));
 		const auto *bytes = static_cast<const unsigned char *>(mapped);
 		const bool zero = std::all_of(bytes, bytes + size, [](unsigned char value) { return value == 0; });
 		const D3D12_RANGE noWrite{};
-		resource->resource->Unmap(0, &noWrite);
+		readback->Unmap(0, &noWrite);
 		Require(zero, "declared array storage starts clear");
 	};
 	verify(L"ResourceClothParticles", 2450 * 32, DXGI_FORMAT_UNKNOWN);
@@ -8775,7 +8794,6 @@ void TestDeclaredModBufferArrays(ID3D12Device *device)
 		L"ResourceUntypedEmpty", L"ResourceQuotedWide", L"ResourceQuotedUnknown"})
 		Require(!EnsureLoadedResourceForCommandList(device, name), "invalid typed initializer cannot become a zero buffer");
 
-	const auto queue = Queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
 	const auto verifyInitialData = [&](const wchar_t *name, UINT stride, std::initializer_list<unsigned char> expected) {
 		DX12BufferProperties properties{};
 		Require(EnsureLoadedResourceForCommandList(device, name, &properties) &&
@@ -8786,6 +8804,7 @@ void TestDeclaredModBufferArrays(ID3D12Device *device)
 		List copy(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
 		copy.list->CopyBufferRegion(readback.Get(), 0, resource->resource, 0, expected.size());
 		Check(copy.list->Close());
+		DX12UploadChannelWaitOnQueue(queue.Get());
 		copy.Submit(queue.Get());
 		Drain(device, queue.Get());
 		const D3D12_RANGE range{0, expected.size()}, noWrite{};
@@ -8839,6 +8858,65 @@ void TestDeclaredModBufferArrays(ID3D12Device *device)
 	verifyInitialData(L"ResourceExplicitBytes", 0, {1, 2, 3, 4, 0, 0});
 	verifyInitialData(L"ResourceQuotedWide", 0, {'n', 'e', 'w'});
 	verifyInitialData(L"ResourceInvalidInline", 0, {0xff, 0xff, 0xff, 0x7f, 0, 0});
+
+	// Verify widened SRV backing lands in DEFAULT VRAM with leading bytes + zero tail,
+	// file-loaded DDS does not permanently pin upload staging, and DrainCompleted releases staging.
+	{
+		auto cut = EnsureLoadedResourceForPreSkin(device, L"ResourceFileCut");
+		Require(cut && cut->resource, "load static buffer before SRV widening");
+		DX12LoadedSrvView widenedView{};
+		AcquireSRWLockExclusive(&gModLock);
+		auto it = gLoadedResources.find(L"ResourceFileCut");
+		const bool widened = it != gLoadedResources.end() &&
+			EnsureResourceSrvLocked(device, &it->second, 4, 81920, DXGI_FORMAT_UNKNOWN, &widenedView, true);
+		Microsoft::WRL::ComPtr<ID3D12Resource> srvRes = widened ? it->second.srvResource : nullptr;
+		ReleaseSRWLockExclusive(&gModLock);
+		Require(widened && srvRes && srvRes->GetDesc().Width == 81920,
+			"widened static SRV backing allocates requested byte width");
+		D3D12_HEAP_PROPERTIES srvHeap{};
+		Check(srvRes->GetHeapProperties(&srvHeap, nullptr));
+		Require(srvHeap.Type == D3D12_HEAP_TYPE_DEFAULT,
+			"widened static SRV backing resides in default VRAM heap");
+		const auto readback = Buffer(device, D3D12_HEAP_TYPE_READBACK, 81920);
+		List copy(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+		copy.list->CopyBufferRegion(readback.Get(), 0, srvRes.Get(), 0, 81920);
+		Check(copy.list->Close());
+		DX12UploadChannelWaitOnQueue(queue.Get());
+		copy.Submit(queue.Get());
+		Drain(device, queue.Get());
+		const D3D12_RANGE range{0, 81920}, noWrite{};
+		void *mapped = nullptr;
+		Check(readback->Map(0, &range, &mapped));
+		const auto *bytes = static_cast<const unsigned char *>(mapped);
+		const bool prefixOk = bytes[0] == 'A' && bytes[1] == 'B' && bytes[2] == 'C' && bytes[3] == 'D';
+		const bool tailZero = std::all_of(bytes + 4, bytes + 81920, [](unsigned char v) { return v == 0; });
+		readback->Unmap(0, &noWrite);
+		Require(prefixOk && tailZero, "widened DEFAULT SRV preserves leading bytes and zeroes tail");
+	}
+	{
+		auto ddsPath = path;
+		ddsPath.replace_extension(L".dds");
+		WriteSinglePixelDds(ddsPath, 0xff112233u);
+		{
+			std::ofstream ini(path);
+			ini << "[ResourceStagingTex]\nfilename=" << ddsPath.filename().string() << "\n";
+		}
+		Require(DX12ModRuntimeReload(DX12ModLoadReason::UserReload, path.c_str()), "load DDS staging test");
+		std::filesystem::remove(path);
+		std::shared_ptr<const DX12TextureView> texView;
+		auto *tex = DX12DdsTextureLoadUtils::EnsureResidentTexture(device, L"ResourceStagingTex", true, &texView);
+		Require(tex && texView && texView->resource,
+			"load DDS texture into default VRAM");
+		Require(!tex->drawSrvUploadResource && !texView->fileUpload &&
+			texView->isFileTexture,
+			"file DDS texture does not permanently pin upload staging buffer");
+		DX12UploadChannelWaitOnQueue(queue.Get());
+		Drain(device, queue.Get());
+		DX12UploadChannelDrainCompleted();
+		Require(!DX12DdsTextureLoadUtils::s_uploadHasInFlightResources.load(std::memory_order_acquire),
+			"upload channel releases in-flight staging buffers once fence completes");
+		std::filesystem::remove(ddsPath);
+	}
 	std::filesystem::remove(file);
 }
 

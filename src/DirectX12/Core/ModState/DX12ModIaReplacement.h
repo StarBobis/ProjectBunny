@@ -457,6 +457,7 @@ public:
 		UINT slot = 0;
 		Microsoft::WRL::ComPtr<ID3D12Resource> resource;
 		D3D12_VERTEX_BUFFER_VIEW view{};
+		D3D12_RESOURCE_STATES readState = D3D12_RESOURCE_STATE_GENERIC_READ;
 	};
 	struct GameShaderDraw : DrawCall {
 		Microsoft::WRL::ComPtr<ID3D12Resource> indexResource;

@@ -352,7 +352,7 @@ void TestBoundSrvProperties(ID3D12Device *device)
 		reload("ps-t3", DX12_MOD_HOT_GRAPHICS_SRV_PROPERTY,
 			"[ResourceImage]\nfilename=" + file.filename().string() +
 			"\n[TextureOverrideImage]\nmatch_width=1\nfilter_index=11\n"
-			"[TextureOverrideBuffer]\nmatch_usage=dynamic\nmatch_byte_width=512\nfilter_index=52\n");
+			"[TextureOverrideBuffer]\nmatch_usage=default\nmatch_byte_width=512\nfilter_index=52\n");
 		list->SetDescriptorHeaps(1, heap.GetAddressOf());
 		list->SetGraphicsRootSignature(denyPixel.Get());
 		list->SetGraphicsRootDescriptorTable(0, gpu);

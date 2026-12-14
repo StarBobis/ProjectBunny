@@ -2686,6 +2686,7 @@ void DX12CommandListExecutor::SetGameVertexBuffer(UINT slot, std::optional<DX12C
 	if (snapshot->resource) {
 		binding.resource = std::move(snapshot->resource);
 		binding.view = { binding.resource->GetGPUVirtualAddress(), static_cast<UINT>(snapshot->byteWidth), snapshot->stride };
+		binding.readState = snapshot->immutableUpload ? D3D12_RESOURCE_STATE_GENERIC_READ : snapshot->readState;
 	}
 }
 

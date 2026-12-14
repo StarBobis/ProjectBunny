@@ -40,8 +40,11 @@ void DX12UploadChannelWaitOnQueue(ID3D12CommandQueue *queue)
 	if (hasPending && pendingValue &&
 	    DX12DdsTextureLoadUtils::s_uploadFence &&
 	    DX12DdsTextureLoadUtils::s_uploadDevice == deviceIdentity) {
-		if (DX12DdsTextureLoadUtils::s_uploadFence->GetCompletedValue() >=
-		    pendingValue) {
+		const UINT64 completedValue =
+			DX12DdsTextureLoadUtils::s_uploadFence->GetCompletedValue();
+		if (completedValue != UINT64_MAX)
+			DX12DdsTextureLoadUtils::ReleaseCompletedSlotResourcesLocked(completedValue);
+		if (completedValue != UINT64_MAX && completedValue >= pendingValue) {
 			// Upload landed; stop paying the Wait on later submits.
 			DX12DdsTextureLoadUtils::s_uploadHasPending.store(
 				false, std::memory_order_release);
@@ -65,6 +68,12 @@ void DX12UploadChannelWaitOnQueue(ID3D12CommandQueue *queue)
 		}
 	}
 	ReleaseSRWLockExclusive(&DX12DdsTextureLoadUtils::s_uploadLock);
+}
+
+
+void DX12UploadChannelDrainCompleted()
+{
+	DX12DdsTextureLoadUtils::DrainCompletedUploads();
 }
 
 
@@ -133,12 +142,12 @@ void BuildLoadedBufferResource(
 		return;
 	}
 
-	D3D12_HEAP_PROPERTIES heap = {};
-	heap.Type = D3D12_HEAP_TYPE_UPLOAD;
-	heap.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
-	heap.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
-	heap.CreationNodeMask = 1;
-	heap.VisibleNodeMask = 1;
+	D3D12_HEAP_PROPERTIES uploadHeap = {};
+	uploadHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
+	uploadHeap.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
+	uploadHeap.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
+	uploadHeap.CreationNodeMask = 1;
+	uploadHeap.VisibleNodeMask = 1;
 
 	D3D12_RESOURCE_DESC desc = {};
 	desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
@@ -150,11 +159,11 @@ void BuildLoadedBufferResource(
 	desc.SampleDesc.Count = 1;
 	desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
 
-	ID3D12Resource *resource = nullptr;
+	ID3D12Resource *stagingUpload = nullptr;
 	HRESULT hr = device->CreateCommittedResource(
-		&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ,
-		nullptr, IID_PPV_ARGS(&resource));
-	if (FAILED(hr) || !resource) {
+		&uploadHeap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ,
+		nullptr, IID_PPV_ARGS(&stagingUpload));
+	if (FAILED(hr) || !stagingUpload) {
 		result->resource.failed = true;
 		result->resource.path = path;
 		DX12_LOG("DX12ResourceLoad",
@@ -167,18 +176,18 @@ void BuildLoadedBufferResource(
 		return;
 	}
 
+	const size_t copied = (std::min)(bytes.size(), static_cast<size_t>(byteWidth));
 	void *mapped = nullptr;
 	D3D12_RANGE readRange = {};
-	hr = resource->Map(0, &readRange, &mapped);
+	hr = stagingUpload->Map(0, &readRange, &mapped);
 	if (SUCCEEDED(hr) && mapped) {
-		const size_t copied = (std::min)(bytes.size(), static_cast<size_t>(byteWidth));
 		if (copied)
 			memcpy(mapped, bytes.data(), copied);
 		if (byteWidth > copied)
 			memset(static_cast<unsigned char*>(mapped) + copied, 0, static_cast<size_t>(byteWidth) - copied);
-		resource->Unmap(0, nullptr);
+		stagingUpload->Unmap(0, nullptr);
 	} else {
-		resource->Release();
+		stagingUpload->Release();
 		result->resource.failed = true;
 		result->resource.path = path;
 		DX12_LOG("DX12ResourceLoad",
@@ -189,6 +198,39 @@ void BuildLoadedBufferResource(
 			config.section.c_str(), hr);
 		DX12OverlayStatusState::SetError(status);
 		return;
+	}
+
+	// Keep a CPU copy only for small static buffers (<= 64 KiB, max CBV window)
+	// so inline root constants, CBV padding, and record-time dumps avoid stalls
+	// while high-vertex mesh buffers use zero persistent CPU/UPLOAD memory.
+	static constexpr UINT64 kImmutableCpuShadowLimit = 65536;
+	if (byteWidth <= kImmutableCpuShadowLimit) {
+		auto shadow = std::make_shared<std::vector<unsigned char>>(static_cast<size_t>(byteWidth), 0u);
+		if (copied)
+			memcpy(shadow->data(), bytes.data(), copied);
+		result->resource.immutableCpuBytes = std::move(shadow);
+	}
+
+	// Upload static Mod buffers into GPU-local DEFAULT heap (VRAM) in
+	// GENERIC_READ so PreSkin/IA/CS reads run at VRAM bandwidth instead of PCIe.
+	// Fall back to keeping stagingUpload only if the upload channel rejects a
+	// foreign device or allocation fails.
+	ID3D12Resource *resource = stagingUpload;
+	D3D12_HEAP_PROPERTIES defaultHeap = {};
+	defaultHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
+	defaultHeap.CreationNodeMask = 1;
+	defaultHeap.VisibleNodeMask = 1;
+	ID3D12Resource *defaultBuffer = nullptr;
+	if (SUCCEEDED(device->CreateCommittedResource(
+			&defaultHeap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
+			nullptr, IID_PPV_ARGS(&defaultBuffer))) && defaultBuffer) {
+		if (DX12DdsTextureLoadUtils::ExecuteBufferUpload(
+				device, defaultBuffer, stagingUpload, byteWidth, D3D12_RESOURCE_STATE_GENERIC_READ)) {
+			stagingUpload->Release();
+			resource = defaultBuffer;
+		} else {
+			defaultBuffer->Release();
+		}
 	}
 
 	const auto lowerType = Bunny::IniDocumentText::ToLower(Bunny::IniDocumentText::Trim(config.type));
@@ -524,11 +566,6 @@ bool EnsureResourceSrvLocked(
 
 	ID3D12Resource *srvBacking = resource->resource;
 	if (srvByteWidth > resource->byteWidth) {
-		D3D12_HEAP_PROPERTIES heapProps = {};
-		heapProps.Type = D3D12_HEAP_TYPE_UPLOAD;
-		heapProps.CreationNodeMask = 1;
-		heapProps.VisibleNodeMask = 1;
-
 		D3D12_RESOURCE_DESC desc = {};
 		desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
 		desc.Width = srvByteWidth;
@@ -539,36 +576,68 @@ bool EnsureResourceSrvLocked(
 		desc.SampleDesc.Count = 1;
 		desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
 
-		hr = device->CreateCommittedResource(
-			&heapProps, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ,
-			nullptr, IID_PPV_ARGS(&srvBacking));
-		if (FAILED(hr) || !srvBacking) {
-			heap->Release();
-			return false;
+		// Widen on GPU into a zero-initialized DEFAULT-heap buffer to avoid
+		// both UPLOAD-heap PCIe reads and CPU readback from write-combined memory.
+		D3D12_HEAP_PROPERTIES defaultHeap = {};
+		defaultHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
+		defaultHeap.CreationNodeMask = 1;
+		defaultHeap.VisibleNodeMask = 1;
+		ID3D12Resource *widenedDefault = nullptr;
+		bool widenedReady = false;
+		if (SUCCEEDED(device->CreateCommittedResource(
+				&defaultHeap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
+				nullptr, IID_PPV_ARGS(&widenedDefault))) && widenedDefault) {
+			if (DX12DdsTextureLoadUtils::ExecuteBufferUpload(
+					device, widenedDefault, resource->resource, resource->byteWidth,
+					D3D12_RESOURCE_STATE_GENERIC_READ)) {
+				srvBacking = widenedDefault;
+				widenedReady = true;
+			} else {
+				widenedDefault->Release();
+			}
 		}
 
-		void *dst = nullptr;
-		D3D12_RANGE dstReadRange = {};
-		hr = srvBacking->Map(0, &dstReadRange, &dst);
-		if (FAILED(hr) || !dst) {
-			srvBacking->Release();
-			heap->Release();
-			return false;
-		}
-		memset(dst, 0, static_cast<size_t>(srvByteWidth));
-		void *src = nullptr;
-		D3D12_RANGE srcReadRange = { 0, static_cast<SIZE_T>(resource->byteWidth) };
-		hr = resource->resource->Map(0, &srcReadRange, &src);
-		if (SUCCEEDED(hr) && src) {
-			memcpy(dst, src, static_cast<size_t>(resource->byteWidth));
-			D3D12_RANGE srcWrittenRange = {};
-			resource->resource->Unmap(0, &srcWrittenRange);
-		}
-		srvBacking->Unmap(0, nullptr);
-		if (FAILED(hr) || !src) {
-			srvBacking->Release();
-			heap->Release();
-			return false;
+		if (!widenedReady) {
+			D3D12_HEAP_PROPERTIES uploadHeap = {};
+			uploadHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
+			uploadHeap.CreationNodeMask = 1;
+			uploadHeap.VisibleNodeMask = 1;
+			hr = device->CreateCommittedResource(
+				&uploadHeap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ,
+				nullptr, IID_PPV_ARGS(&srvBacking));
+			if (FAILED(hr) || !srvBacking) {
+				heap->Release();
+				return false;
+			}
+			void *dst = nullptr;
+			D3D12_RANGE dstReadRange = {};
+			hr = srvBacking->Map(0, &dstReadRange, &dst);
+			if (FAILED(hr) || !dst) {
+				srvBacking->Release();
+				heap->Release();
+				return false;
+			}
+			memset(dst, 0, static_cast<size_t>(srvByteWidth));
+			bool copiedSource = false;
+			if (resource->immutableCpuBytes && resource->immutableCpuBytes->size() >= resource->byteWidth) {
+				memcpy(dst, resource->immutableCpuBytes->data(), static_cast<size_t>(resource->byteWidth));
+				copiedSource = true;
+			} else {
+				void *src = nullptr;
+				D3D12_RANGE srcReadRange = { 0, static_cast<SIZE_T>(resource->byteWidth) };
+				if (SUCCEEDED(resource->resource->Map(0, &srcReadRange, &src)) && src) {
+					memcpy(dst, src, static_cast<size_t>(resource->byteWidth));
+					D3D12_RANGE srcWrittenRange = {};
+					resource->resource->Unmap(0, &srcWrittenRange);
+					copiedSource = true;
+				}
+			}
+			srvBacking->Unmap(0, nullptr);
+			if (!copiedSource) {
+				srvBacking->Release();
+				heap->Release();
+				return false;
+			}
 		}
 		resource->srvResource = srvBacking;
 	}
@@ -1352,6 +1421,7 @@ Bunny::DX12PresentOverlayChannel::InputBuffer &Bunny::DX12PresentOverlayChannel:
 	const auto found = gLoadedResources.find(config->first);
 	if (found != gLoadedResources.end()) {
 		buffer.resource = found->second.resource;
+		buffer.immutableCpuBytes = found->second.immutableCpuBytes;
 		elementStride = found->second.stride;
 		view = found->second.IndexView();
 		byteWidth = found->second.byteWidth;
@@ -1370,6 +1440,7 @@ Bunny::DX12PresentOverlayChannel::InputBuffer &Bunny::DX12PresentOverlayChannel:
 		if (!local.available)
 			return buffer;
 		buffer.resource.Attach(local.resource.resource);
+		buffer.immutableCpuBytes = std::move(local.resource.immutableCpuBytes);
 		elementStride = local.resource.stride;
 		view = local.resource.IndexView();
 		byteWidth = local.resource.byteWidth;
@@ -1439,12 +1510,12 @@ bool Bunny::DX12PresentOverlayChannel::PrepareIndirectDraw(const std::wstring &n
 	const auto readArguments = [&](auto &args, UINT64 &cachedOffset) {
 		if (cachedOffset == offset)
 			return true;
-		void *data = nullptr;
-		const D3D12_RANGE read{offset, SIZE_T(offset) + sizeof(args)}, noWrite{};
-		if (FAILED(input.resource->Map(0, &read, &data)))
+		DX12ComputeBufferSnapshot view{};
+		view.resource = input.resource;
+		view.byteWidth = input.argumentBytes;
+		view.immutableCpuBytes = input.immutableCpuBytes;
+		if (!DX12ReadImmutableBufferBytes(view, offset, static_cast<UINT>(sizeof(args)), &args))
 			return false;
-		std::memcpy(&args, static_cast<const BYTE *>(data) + offset, sizeof(args));
-		input.resource->Unmap(0, &noWrite);
 		cachedOffset = offset;
 		return true;
 	};
@@ -1547,6 +1618,7 @@ void ReleaseLoadedResourcesLocked()
 
 void RetireExpiredLoadedResources()
 {
+	DX12UploadChannelDrainCompleted();
 	CollectRetiredStaticViews();
 	if (!sHasRetiredLoadedResources.load(std::memory_order_relaxed) || !TryAcquireSRWLockExclusive(&gModLock))
 		return;
@@ -1636,6 +1708,7 @@ void ReleaseLoadedResourceObjects(DX12LoadedResource *resource)
 	resource->drawSrvCompatibleCpus.clear();
 	RetireStaticViews(*resource);
 	resource->primaryTextureView.reset();
+	resource->immutableCpuBytes.reset();
 	resource->drawSrvCpu = {};
 }
 

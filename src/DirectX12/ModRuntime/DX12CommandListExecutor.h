@@ -259,6 +259,7 @@ inline std::vector<float> SnapshotDx12ElementIniParams()
 struct DX12AssignedIaAllocation {
 	UINT64 size = 0;
 	Microsoft::WRL::ComPtr<ID3D12Resource> bound;
+	D3D12_RESOURCE_STATES readState = D3D12_RESOURCE_STATE_GENERIC_READ;
 };
 
 class DX12CommandListExecutorScratch
@@ -1090,7 +1091,8 @@ public:
 				mCurrentIaState.vertexBuffers.push_back(created);
 				existing = &mCurrentIaState.vertexBuffers.back();
 			}
-			RememberIaAllocation(item.slot, item.resource, written ? written->view.resource.Get() : nullptr);
+			RememberIaAllocation(item.slot, item.resource, written ? written->view.resource.Get() : nullptr,
+				written ? written->state : D3D12_RESOURCE_STATE_GENERIC_READ);
 			existing->slot = item.slot;
 			existing->vertexView.BufferLocation = buffer->GetGPUVirtualAddress() + (written ? written->view.resourceOffset : 0);
 			existing->vertexView.SizeInBytes = static_cast<UINT>(
@@ -1212,9 +1214,32 @@ public:
 				return false;
 			std::memset(dst, 0, alignedSize);
 			const UINT copyBytes = static_cast<UINT>((std::min)(snap.byteWidth, desc.Width - snap.resourceOffset));
-			if (snap.immutableUpload)
-				DX12ReadUploadBytes(snap.resource.Get(), snap.resourceOffset, copyBytes, dst);
-			padded->Unmap(0, nullptr);
+			if (snap.immutableUpload) {
+				if (!DX12ReadImmutableBufferBytes(snap, snap.resourceOffset, copyBytes, dst)) {
+					padded->Unmap(0, nullptr);
+					// Large DEFAULT-heap static buffer sliced at the tail: copy on GPU.
+					D3D12_HEAP_PROPERTIES defProps{ D3D12_HEAP_TYPE_DEFAULT };
+					defProps.CreationNodeMask = defProps.VisibleNodeMask = 1;
+					Microsoft::WRL::ComPtr<ID3D12Resource> defPadded;
+					if (FAILED(mDevice->CreateCommittedResource(&defProps, D3D12_HEAP_FLAG_NONE, &upDesc,
+							D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&defPadded))))
+						return false;
+					auto *nativeList = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(mCommandList));
+					DX12InternalReplayScope replay;
+					nativeList->CopyBufferRegion(defPadded.Get(), 0,
+						DX12WrapperRuntimeUtils::UnwrapResource(snap.resource.Get()), snap.resourceOffset, copyBytes);
+					D3D12_RESOURCE_BARRIER toCbv{};
+					toCbv.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+					toCbv.Transition = { defPadded.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+						D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER };
+					nativeList->ResourceBarrier(1, &toCbv);
+					padded = std::move(defPadded);
+				} else {
+					padded->Unmap(0, nullptr);
+				}
+			} else {
+				padded->Unmap(0, nullptr);
+			}
 			backing = std::move(padded);
 			cbOffset = 0;
 		}
@@ -1338,6 +1363,7 @@ public:
 						snap.resource = loaded->uavResource ? loaded->uavResource : loaded->resource;
 						snap.byteWidth = loaded->uavResource ? loaded->uavByteWidth : loaded->byteWidth;
 						snap.immutableUpload = loaded->uavResource == nullptr;
+						snap.immutableCpuBytes = loaded->uavResource ? nullptr : loaded->immutableCpuBytes;
 						haveSnap = true;
 					}
 				}
@@ -1438,6 +1464,7 @@ public:
 						snap.byteWidth = loaded->uavResource ? loaded->uavByteWidth : loaded->byteWidth;
 						snap.stride = 4;
 						snap.immutableUpload = loaded->uavResource == nullptr;
+						snap.immutableCpuBytes = loaded->uavResource ? nullptr : loaded->immutableCpuBytes;
 						haveSnap = true;
 					}
 				}
@@ -2820,8 +2847,10 @@ public:
 			patch.layoutOnlyStage != D3D12_SHADER_VISIBILITY_ALL) && OrderedPatchMatches(patch, target);
 	}
 
-	const D3D12_VERTEX_BUFFER_VIEW *VertexViewForRegion(unsigned slot, ID3D12Resource *&allocation) const;
-	const D3D12_INDEX_BUFFER_VIEW *IndexViewForRegion(ID3D12Resource *&allocation) const;
+	const D3D12_VERTEX_BUFFER_VIEW *VertexViewForRegion(unsigned slot, ID3D12Resource *&allocation,
+		D3D12_RESOURCE_STATES *allocationState = nullptr) const;
+	const D3D12_INDEX_BUFFER_VIEW *IndexViewForRegion(ID3D12Resource *&allocation,
+		D3D12_RESOURCE_STATES *allocationState = nullptr) const;
 	float ReadIaProperty(std::optional<unsigned> vertexSlot, migoto::ResourceProperty property, const DrawCallParameters &call) const;
 	static float ReadGameScissor(ID3D12GraphicsCommandList *list, unsigned slot, ParamOverrideType edge);
 	static float ReadGameIaProperty(ID3D12GraphicsCommandList *list, std::optional<unsigned> vertexSlot,
@@ -3463,24 +3492,25 @@ public:
 			const D3D12_VERTEX_BUFFER_VIEW *vbView = nullptr;
 			const D3D12_INDEX_BUFFER_VIEW *ibView = nullptr;
 			ID3D12Resource *allocation = nullptr;
+			D3D12_RESOURCE_STATES allocationState = D3D12_RESOURCE_STATE_GENERIC_READ;
 			if (srcTarget.kind == Bunny::CommandListTargetKind::VertexBuffer)
-				vbView = VertexViewForRegion(srcTarget.slot, allocation);
+				vbView = VertexViewForRegion(srcTarget.slot, allocation, &allocationState);
 			else if (srcTarget.kind == Bunny::CommandListTargetKind::IndexBuffer)
-				ibView = IndexViewForRegion(allocation);
+				ibView = IndexViewForRegion(allocation, &allocationState);
 			if (copy.IsReference()) {
 				DX12ComputeBufferSnapshot snap;
 				if (DX12ResolveBufferRegionRef(mDevice, mCommandList, copy.source, srcTarget, *region,
-						false, copy.IsRaw(), *mComputeSession, snap, vbView, ibView, allocation)) {
+						false, copy.IsRaw(), *mComputeSession, snap, vbView, ibView, allocation, allocationState)) {
 					mChanged |= DX12StoreBufferRegionRef(mDevice, mCommandList, action.resource, snap, *mComputeSession, &admission);
 				}
 			} else if (srcTarget.kind == Bunny::CommandListTargetKind::VertexBuffer) {
 				if (vbView)
 					mChanged |= DX12CopyCustomComputeVertexBuffer(mDevice, mCommandList, action.resource,
-						*vbView, *mComputeSession, &admission, &*region, allocation, copy.IsCopyDesc());
+						*vbView, *mComputeSession, &admission, &*region, allocation, copy.IsCopyDesc(), allocationState);
 			} else if (srcTarget.kind == Bunny::CommandListTargetKind::IndexBuffer) {
 				if (ibView)
 					mChanged |= DX12CopyCustomComputeIndexRegion(mDevice, mCommandList, action.resource,
-						*ibView, *region, *mComputeSession, &admission, allocation, copy.IsCopyDesc());
+						*ibView, *region, *mComputeSession, &admission, allocation, copy.IsCopyDesc(), allocationState);
 			} else if (srcTarget.kind == Bunny::CommandListTargetKind::ConstantBuffer) {
 				mChanged |= DX12CopyCustomComputeConstantBuffer(mDevice, mCommandList, action.resource,
 					srcTarget.stage, srcTarget.slot, *mComputeSession, false, &admission, &*region, copy.IsCopyDesc());
@@ -4299,6 +4329,7 @@ public:
 		const D3D12_VERTEX_BUFFER_VIEW *vbView = nullptr;
 		const D3D12_INDEX_BUFFER_VIEW *ibView = nullptr;
 		ID3D12Resource *allocation = nullptr;
+		D3D12_RESOURCE_STATES allocationState = D3D12_RESOURCE_STATE_GENERIC_READ;
 		Bunny::CommandListTarget srcTarget = copy.sourceTarget;
 		if (srcTarget.IsDynamicSlot()) {
 			uint32_t dynSlot = 0;
@@ -4308,12 +4339,12 @@ public:
 			srcTarget.slotExpression.clear();
 		}
 		if (srcTarget.kind == Bunny::CommandListTargetKind::VertexBuffer)
-			vbView = VertexViewForRegion(srcTarget.slot, allocation);
+			vbView = VertexViewForRegion(srcTarget.slot, allocation, &allocationState);
 		else if (srcTarget.kind == Bunny::CommandListTargetKind::IndexBuffer)
-			ibView = IndexViewForRegion(allocation);
+			ibView = IndexViewForRegion(allocation, &allocationState);
 		DX12ComputeBufferSnapshot snap;
 		if (!DX12ResolveBufferRegionRef(mDevice, mCommandList, copy.source, srcTarget, *region,
-				false, copy.IsRaw(), *mComputeSession, snap, vbView, ibView, allocation) || !snap.resource)
+				false, copy.IsRaw(), *mComputeSession, snap, vbView, ibView, allocation, allocationState) || !snap.resource)
 			return;
 		if (!vbSlot) {
 			const auto fallback = mCurrentIaState.hasIndexBuffer && mCurrentIaState.indexView.Format != DXGI_FORMAT_UNKNOWN ?
@@ -4410,15 +4441,16 @@ public:
 			const D3D12_VERTEX_BUFFER_VIEW *vbView = nullptr;
 			const D3D12_INDEX_BUFFER_VIEW *ibView = nullptr;
 			ID3D12Resource *allocation = nullptr;
+			D3D12_RESOURCE_STATES allocationState = D3D12_RESOURCE_STATE_GENERIC_READ;
 			if (srcTarget.kind == Bunny::CommandListTargetKind::VertexBuffer)
-				vbView = VertexViewForRegion(srcTarget.slot, allocation);
+				vbView = VertexViewForRegion(srcTarget.slot, allocation, &allocationState);
 			else if (srcTarget.kind == Bunny::CommandListTargetKind::IndexBuffer)
-				ibView = IndexViewForRegion(allocation);
+				ibView = IndexViewForRegion(allocation, &allocationState);
 			const bool rawView = Bunny::HasCopyOption(action.copyOptions, Bunny::ResourceCopyOptionFlags::RawView) || copy.IsRaw();
 			const bool cbvAlign = target.kind == Bunny::CommandListTargetKind::ConstantBuffer;
 			DX12ComputeBufferSnapshot snap;
 			if (!DX12ResolveBufferRegionRef(mDevice, mCommandList, copy.source, srcTarget, *region,
-					cbvAlign, rawView, *mComputeSession, snap, vbView, ibView, allocation))
+					cbvAlign, rawView, *mComputeSession, snap, vbView, ibView, allocation, allocationState))
 				return;
 			if (target.stage == Bunny::CommandListShaderStage::Compute) {
 				RememberCustomComputeResource(target, {}, action.preserveSrvOnNull, rawView, std::move(snap));
@@ -4875,7 +4907,8 @@ public:
 	std::vector<std::pair<std::optional<unsigned>, DX12AssignedIaAllocation>> mAssignedIa;
 	std::vector<DX12ModIaReplacement::GameVertexBinding> mGameVertexBuffers;
 	void SetGameVertexBuffer(UINT slot, std::optional<DX12ComputeBufferSnapshot> snapshot, UINT &invalidSlots);
-	void RememberIaAllocation(std::optional<unsigned> vertexSlot, const std::wstring &name, ID3D12Resource *written);
+	void RememberIaAllocation(std::optional<unsigned> vertexSlot, const std::wstring &name, ID3D12Resource *written,
+		D3D12_RESOURCE_STATES writtenState = D3D12_RESOURCE_STATE_GENERIC_READ);
 	DX12IaHashState mCurrentIaState;
 	DX12ModIaReplacement *mReplacement = nullptr;
 	std::vector<DX12PendingResourceViewRequest> *mPendingResourceViews = nullptr;

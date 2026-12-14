@@ -10,6 +10,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 #include "ResourcePropertyResult.h"
 #include "DrawCallParameters.h"
 #include "IniBufferRegion.h"
@@ -53,7 +54,11 @@ struct DX12ComputeBufferSnapshot
 	bool writableRegionRef = false;
 	bool rawView = false;
 	std::optional<uint32_t> matchFormat;
+	std::shared_ptr<const std::vector<unsigned char>> immutableCpuBytes;
 };
+
+bool DX12CanReadImmutableBufferBytes(const DX12ComputeBufferSnapshot &view);
+bool DX12ReadImmutableBufferBytes(const DX12ComputeBufferSnapshot &view, UINT64 offset, UINT bytes, void *destination);
 
 struct DX12ComputeResourceRef {
 	std::wstring view, name;
@@ -133,16 +138,18 @@ bool DX12CopyCustomComputeBuffer(ID3D12Device *device, ID3D12GraphicsCommandList
 bool DX12CopyCustomComputeVertexBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const std::wstring &destination, const D3D12_VERTEX_BUFFER_VIEW &view,
 	DX12CustomComputeSession &session, Bunny::ResourceCopyAdmission *admission = nullptr,
-	const migoto::BufferRegion *region = nullptr, ID3D12Resource *boundAllocation = nullptr, bool copyDesc = false);
+	const migoto::BufferRegion *region = nullptr, ID3D12Resource *boundAllocation = nullptr, bool copyDesc = false,
+	D3D12_RESOURCE_STATES boundState = D3D12_RESOURCE_STATE_GENERIC_READ);
 bool DX12CopyCustomComputeIndexRegion(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const std::wstring &destination, const D3D12_INDEX_BUFFER_VIEW &view, const migoto::BufferRegion &region,
 	DX12CustomComputeSession &session, Bunny::ResourceCopyAdmission *admission, ID3D12Resource *boundAllocation = nullptr,
-	bool copyDesc = false);
+	bool copyDesc = false, D3D12_RESOURCE_STATES boundState = D3D12_RESOURCE_STATE_GENERIC_READ);
 bool DX12ResolveBufferRegionRef(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const std::wstring &sourceName, const Bunny::CommandListTarget &sourceTarget, const migoto::BufferRegion &region,
 	bool requireCbvAlignment, bool rawView, DX12CustomComputeSession &session,
 	DX12ComputeBufferSnapshot &outSnapshot, const D3D12_VERTEX_BUFFER_VIEW *vbView = nullptr,
-	const D3D12_INDEX_BUFFER_VIEW *ibView = nullptr, ID3D12Resource *boundAllocation = nullptr);
+	const D3D12_INDEX_BUFFER_VIEW *ibView = nullptr, ID3D12Resource *boundAllocation = nullptr,
+	D3D12_RESOURCE_STATES boundState = D3D12_RESOURCE_STATE_GENERIC_READ);
 bool DX12StoreBufferRegionRef(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const std::wstring &destination, const DX12ComputeBufferSnapshot &snapshot,
 	DX12CustomComputeSession &session, Bunny::ResourceCopyAdmission *admission = nullptr);
