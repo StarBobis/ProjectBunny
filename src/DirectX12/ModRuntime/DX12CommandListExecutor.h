@@ -425,7 +425,7 @@ public:
 		mVm.resourceDeclared = DX12NamedResourceDeclared;
 		mVm.resourceProperty = [](const void *context, const std::wstring &name, std::wstring_view ns, migoto::ResourceProperty property) {
 			const auto &executor = *static_cast<const DX12CommandListExecutor *>(context);
-			return DX12ReadNamedResourceProperty(executor.mDevice, executor.mCommandList, executor.mComputeSession.get(), name, ns, property);
+			return executor.ReadNamedResourceProperty(name, ns, property);
 		};
 		if (!mVm.call.PixelShaderHash && mCommandList &&
 			call.type != DrawCall::Dispatch && call.type != DrawCall::DispatchIndirect) {
@@ -1255,7 +1255,20 @@ public:
 		// Reuse the CS slot captured above. An alias can be rebound by a concurrent command list.
 		const bool slotUav = uav && mExecuteCommands && target.stage == Bunny::CommandListShaderStage::Compute;
 		const bool resolveName = graphicsSrv || (uav && !slotUav);
-		const auto reference = resolveName ? DX12ComputeResourceRef::Capture(resourceName) : DX12ComputeResourceRef{};
+		DX12ComputeResourceRef reference{};
+		if (resolveName) {
+			const auto stripped = Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(resourceName);
+			bool wasDrawLocal = false;
+			const auto localResolved = ResolveLocalResourceAlias(stripped, &wasDrawLocal);
+			if (wasDrawLocal) {
+				reference.view = stripped;
+				reference.name = !_wcsicmp(localResolved.c_str(), L"null")
+					? L"null"
+					: DX12ComputeResourceRef::Capture(localResolved).name;
+			} else {
+				reference = DX12ComputeResourceRef::Capture(resourceName);
+			}
+		}
 		const auto &source = slotUav ? mComputeResources.at({D3D12_DESCRIPTOR_RANGE_TYPE_UAV, target.slot}).name :
 			resolveName ? reference.name : resourceName;
 		// Match ResolveBuffer: a copy is read-only and must not promote the hidden upload to a UAV.
@@ -3007,7 +3020,8 @@ public:
 			}
 			return;
 		}
-		if (AssignNamedReference(action, mDevice, mCommandList, mComputeSession.get(), mReloadGeneration, &admission, &vm) ||
+		if (TryAssignDrawLocalAlias(action) ||
+			AssignNamedReference(action, mDevice, mCommandList, mComputeSession.get(), mReloadGeneration, &admission, &vm) ||
 			TryAssignTexture(action, admission))
 			return;
 		const auto value = Bunny::IniDocumentText::Trim(action.value);
@@ -4155,6 +4169,82 @@ public:
 			mCommandListStack.pop_back();
 		}
 	}
+
+	bool IsDrawLocalAliasResource(const std::wstring &normalizedName) const
+	{
+		const auto config = CommandExecutionRuntimeSnapshotTlsRef();
+		return config && config->IsDrawLocalAlias(normalizedName);
+	}
+
+	std::wstring ResolveLocalResourceAlias(const std::wstring &name, bool *wasDrawLocal = nullptr) const
+	{
+		if (wasDrawLocal)
+			*wasDrawLocal = false;
+		if (name.empty() || !_wcsicmp(name.c_str(), L"null"))
+			return name;
+		const auto config = CommandExecutionRuntimeSnapshotTlsRef();
+		if (!config)
+			return name;
+		std::wstring current = name;
+		for (int depth = 0; depth < 8; ++depth) {
+			const auto key = Bunny::IniDocumentText::ToLower(current);
+			if (!config->IsDrawLocalAlias(key))
+				return current;
+			if (wasDrawLocal)
+				*wasDrawLocal = true;
+			const auto it = mLocalResourceAliases.find(key);
+			if (it == mLocalResourceAliases.end() || it->second.empty())
+				return L"null";
+			current = it->second;
+			if (!_wcsicmp(current.c_str(), L"null"))
+				return L"null";
+		}
+		return current;
+	}
+
+	bool TryAssignDrawLocalAlias(const Bunny::CommandListAction &action)
+	{
+		if (action.poolReference)
+			return false;
+		const auto reference = action.preparedResourceReference ? action.preparedResourceReference :
+			Bunny::MigotoCommandListParserText::PrepareNamedReference(action.resource, action.value, action.iniNamespace);
+		if (!reference || !IsDrawLocalAliasResource(reference->normalizedName))
+			return false;
+		if (reference->target.empty()) {
+			mLocalResourceAliases.erase(reference->normalizedName);
+			return true;
+		}
+		auto resolved = ResolveLocalResourceAlias(reference->target);
+		if (resolved.empty() || !_wcsicmp(resolved.c_str(), L"null")) {
+			if (!reference->unlessNull)
+				mLocalResourceAliases.erase(reference->normalizedName);
+			return true;
+		}
+		if (reference->unlessNull && gResourceAliases.HasAny()) {
+			const auto globalResolved = gResourceAliases.Resolve(resolved);
+			if (globalResolved.empty() || !_wcsicmp(globalResolved.c_str(), L"null"))
+				return true;
+		}
+		if (!_wcsicmp(resolved.c_str(), action.resource.c_str()))
+			return true;
+		mLocalResourceAliases[reference->normalizedName] = std::move(resolved);
+		return true;
+	}
+
+	std::optional<float> ReadNamedResourceProperty(const std::wstring &name, std::wstring_view ns, migoto::ResourceProperty property) const
+	{
+		const auto scoped = Bunny::MigotoCommandListParserText::ResolveResourceReference(name, std::wstring(ns));
+		bool wasDrawLocal = false;
+		const auto resolved = ResolveLocalResourceAlias(scoped, &wasDrawLocal);
+		if (wasDrawLocal) {
+			if (resolved.empty() || !_wcsicmp(resolved.c_str(), L"null"))
+				return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+			return DX12ReadNamedResourceProperty(mDevice, mCommandList, mComputeSession.get(), resolved, {}, property);
+		}
+		return DX12ReadNamedResourceProperty(mDevice, mCommandList, mComputeSession.get(), name, ns, property);
+	}
+
+	std::unordered_map<std::wstring, std::wstring> mLocalResourceAliases;
 
 	ID3D12Device *mDevice = nullptr;
 	ID3D12GraphicsCommandList *mCommandList = nullptr;

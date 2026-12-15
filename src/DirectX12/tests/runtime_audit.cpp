@@ -10107,11 +10107,40 @@ void TestNamedResourceExtents(ID3D12Device *device, ID3D12Device *wrapped, const
 	const std::wstring levels = L"ResourceLocalOnly->array + ResourceLocalOnly->mips + random(1)";
 	Require(vm.Evaluate(levels, L"MissingScope") == 0 && GetExpressionRandomSampleCount() == samples + 1,
 		"undeclared array and mip getters fail before taking a sample");
-	std::ofstream(child, std::ios::app) << "array=3\nmips=9\n";
+	std::ofstream(child, std::ios::app) << "array=3\nmips=9\n"
+		<< "[ResourceDrawSlot]\nalias_scope=draw\n"
+		<< "[CommandListBindDrawSlot]\nResourceDrawSlot = ref ResourceLocalOnly\n"
+		<< "[CommandListClearDrawSlot]\nResourceDrawSlot = null\n";
 	check(file.filename().string(), true);
 	const double rebound = vm.Evaluate(levels, L"Extent-Mod");
 	Require(rebound >= 12 && rebound <= 13 && GetExpressionRandomSampleCount() == samples + 2,
 		"cached array and mip getters use the reloaded declaration in its own scope");
+	{
+		DX12ModIaReplacement resA, resB;
+		DX12CommandListExecutor execA(device, native, ia, {}, &resA);
+		DX12CommandListExecutor execB(device, native, ia, {}, &resB);
+		execA.SetExecutionMode(true, true);
+		execB.SetExecutionMode(true, true);
+		const auto snap = CommandExecutionRuntimeSnapshotTlsRef();
+		Require(snap != nullptr, "runtime snapshot loaded for draw-scoped alias test");
+		const auto bindIt = snap->commandLists.find(L"CommandList\\Extent-Mod\\BindDrawSlot");
+		const auto clearIt = snap->commandLists.find(L"CommandList\\Extent-Mod\\ClearDrawSlot");
+		Require(bindIt != snap->commandLists.end() && clearIt != snap->commandLists.end(),
+			"draw-scoped alias test command lists exist in snapshot");
+		Require(execA.mVm.Evaluate(L"ResourceDrawSlot->width", L"Extent-Mod") == ResourcePropertyResult::RESOURCE_NOT_FOUND,
+			"unset draw-scoped alias reports RESOURCE_NOT_FOUND");
+		Require(execA.RunCommandList(*bindIt->second, 0, false, nullptr, false),
+			"draw-scoped alias bind command list runs");
+		Require(execA.mVm.Evaluate(L"ResourceDrawSlot->width", L"Extent-Mod") == 7,
+			"draw-scoped alias resolves target property within the same executor");
+		Require(execB.mVm.Evaluate(L"ResourceDrawSlot->width", L"Extent-Mod") == ResourcePropertyResult::RESOURCE_NOT_FOUND,
+			"draw-scoped alias stays isolated from concurrent or subsequent executors");
+		Require(gResourceAliases.Resolve(L"Resource\\Extent-Mod\\DrawSlot") == L"Resource\\Extent-Mod\\DrawSlot",
+			"draw-scoped alias never mutates global gResourceAliases");
+		Require(execA.RunCommandList(*clearIt->second, 0, false, nullptr, false) &&
+			execA.mVm.Evaluate(L"ResourceDrawSlot->width", L"Extent-Mod") == ResourcePropertyResult::RESOURCE_NOT_FOUND,
+			"clearing a draw-scoped alias resets it back to RESOURCE_NOT_FOUND");
+	}
 	const std::wstring format = L"ResourceFormatFresh->format + random(1)";
 	const auto beforeFormat = GetExpressionRandomSampleCount();
 	Require(vm.Evaluate(L"random(1) + ResourceUnboundMatch->getmatchformat", L"Extent-Mod") == 0 &&

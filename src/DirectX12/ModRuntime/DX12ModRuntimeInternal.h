@@ -2058,7 +2058,8 @@ BuildDx12CommandExecutionRuntimeSnapshot(
 		snapshot->resourceProperties.emplace(Bunny::IniDocumentText::ToLower(name),
 			DX12NamedResourcePropertyConfig{name, config.textureWidth, config.textureHeight,
 				config.hasArraySize ? config.arraySize : UINT32_MAX, config.textureMipLevels,
-				config.hasStride ? config.stride : UINT32_MAX, ParseDx12ResourceFormat(config.format), config.matchFormat});
+				config.hasStride ? config.stride : UINT32_MAX, ParseDx12ResourceFormat(config.format), config.matchFormat,
+				config.drawLocalAlias});
 	}
 	snapshot->anyTextureOverridePreRuntimeEffect =
 		AnyRuntimeEffectInMap(textureOverridePreRuntimeEffect);
