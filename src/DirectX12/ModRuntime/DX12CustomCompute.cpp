@@ -2890,14 +2890,12 @@ static float BufferViewProperty(const DX12BufferProperties &buffer, migoto::Reso
 	}
 }
 
-float DX12ViewProperty(ID3D12Resource *resource, DXGI_FORMAT viewFormat, migoto::ResourceProperty property, UINT structureStride)
+static float DX12ResourceDescProperty(const D3D12_RESOURCE_DESC &desc, DXGI_FORMAT viewFormat,
+	migoto::ResourceProperty property, UINT structureStride = 0)
 {
-	if (!resource)
-		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
 	// A typed view can interpret a typeless allocation. Dimensions always describe the allocation.
 	if (property == migoto::ResourceProperty::Format && viewFormat != DXGI_FORMAT_UNKNOWN)
 		return ResourceFormatResult(viewFormat);
-	const auto desc = resource->GetDesc();
 	if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
 		return BufferViewProperty({viewFormat, desc.Width, structureStride}, property);
 	switch (property) {
@@ -2912,6 +2910,16 @@ float DX12ViewProperty(ID3D12Resource *resource, DXGI_FORMAT viewFormat, migoto:
 	case migoto::ResourceProperty::Stride: return ResourcePropertyResult::NOT_A_BUFFER;
 	}
 	return ResourcePropertyResult::UNKNOWN;
+}
+
+float DX12ViewProperty(ID3D12Resource *resource, DXGI_FORMAT viewFormat, migoto::ResourceProperty property, UINT structureStride)
+{
+	if (!resource)
+		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+	// A typed view can interpret a typeless allocation. Dimensions always describe the allocation.
+	if (property == migoto::ResourceProperty::Format && viewFormat != DXGI_FORMAT_UNKNOWN)
+		return ResourceFormatResult(viewFormat);
+	return DX12ResourceDescProperty(resource->GetDesc(), viewFormat, property, structureStride);
 }
 
 static UINT64 RootBufferRemainingBytes(const DX12BufferResourceSummary &allocation)
@@ -2991,8 +2999,28 @@ static float CurrentSrvProperty(ID3D12GraphicsCommandList *list, Bunny::CommandL
 	if (binding.rootDescriptor)
 		return GpuAddressSrvProperty(binding.gpuVirtualAddress, property, assignedBuffer, list);
 	DescriptorRecord record;
-	if (!binding.hasDescriptor || !DX12DescriptorHeapShadowUtils::FindLatestDescriptor(binding.descriptor.cpuHandle, &record))
+	if (!binding.hasDescriptor)
 		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+	if (!DX12DescriptorHeapShadowUtils::FindLatestDescriptor(binding.descriptor.cpuHandle, &record)) {
+		if (DX12StageGates::Enabled(DX12StageGates::Gate::NativePaletteViews)) {
+			if (binding.descriptor.hasResourceDesc &&
+				binding.descriptor.viewDimension == D3D12_SRV_DIMENSION_TEXTURE2D) {
+				const DXGI_FORMAT fmt = binding.descriptor.viewFormat != 0
+					? static_cast<DXGI_FORMAT>(binding.descriptor.viewFormat)
+					: binding.descriptor.resourceDesc.Format;
+				return DX12ResourceDescProperty(binding.descriptor.resourceDesc, fmt, property);
+			}
+			DX12DescriptorSummary nativeDesc{};
+			if (DX12FindNativeTexture2DSrv(binding.descriptor.cpuHandle, &nativeDesc) &&
+				nativeDesc.hasResourceDesc) {
+				const DXGI_FORMAT fmt = nativeDesc.viewFormat != 0
+					? static_cast<DXGI_FORMAT>(nativeDesc.viewFormat)
+					: nativeDesc.resourceDesc.Format;
+				return DX12ResourceDescProperty(nativeDesc.resourceDesc, fmt, property);
+			}
+		}
+		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+	}
 	// The physical replacement and its SRV must come from the same descriptor write.
 	float result = ResourcePropertyResult::RESOURCE_NOT_FOUND;
 	if (record.kindId == DescriptorKind::SRV_ID) {

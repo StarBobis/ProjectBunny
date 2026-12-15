@@ -1395,9 +1395,14 @@ public:
 					const SIZE_T cpuHandle =
 						heap.cpuStart + static_cast<SIZE_T>(descriptorIndex) * heap.increment;
 					DX12DescriptorSummary descriptor = {};
-					const bool foundDescriptor = completeDescriptorResourceInfo ?
+					bool foundDescriptor = completeDescriptorResourceInfo ?
 						DX12FindDescriptorSummaryByCpuHandle(cpuHandle, &descriptor) :
 						DX12FindDescriptorSummaryByCpuHandleLight(cpuHandle, &descriptor);
+					if (!foundDescriptor &&
+						rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV &&
+						DX12StageGates::Enabled(DX12StageGates::Gate::NativePaletteViews)) {
+						foundDescriptor = DX12FindNativeTexture2DSrv(cpuHandle, &descriptor);
+					}
 					if (!foundDescriptor || descriptor.kind != descriptorKind)
 						continue;
 					DX12CurrentComputeUavBinding binding;
