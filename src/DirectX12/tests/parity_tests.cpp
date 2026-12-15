@@ -304,7 +304,7 @@ void TestClearEventsBuiltInsAndOverlay(ID3D12Device *device)
 
 	D3D12_RESOURCE_DESC uavBufDesc{};
 	uavBufDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-	uavBufDesc.Width = 256;
+	uavBufDesc.Width = 512; // Views cover 64 R32 elements, only half of the buffer.
 	uavBufDesc.Height = 1;
 	uavBufDesc.DepthOrArraySize = 1;
 	uavBufDesc.MipLevels = 1;
@@ -458,7 +458,17 @@ void TestClearEventsBuiltInsAndOverlay(ID3D12Device *device)
 	ParityRequire(ReadBufferUint(ctx, uavUintBuf.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS) == 0x11223344u,
 		"handling=skip in ClearUnorderedAccessViewUint preserved 0x11223344");
 
-	// Record when each matched list runs. The higher priority section comes second by name.
+	// DX11 checks exact hashes before fuzzy rules even when the latter have
+	// lower priorities. Each group is ordered by increasing priority.
+	DX12DescriptorSummary clearView{};
+	ParityRequire(DX12FindDescriptorSummaryByCpuHandle(rtvHandle.ptr, &clearView) && clearView.hasResourceDesc,
+		"resolve the live RTV for exact and fuzzy Clear checks");
+	uint32_t clearHash = clearView.huntHash;
+	if (!clearHash)
+		clearHash = DX12TextureHashUtils::DescriptorHuntHash(device, clearView);
+	if (!clearHash)
+		clearHash = DX12TextureHashUtils::Dx11StyleTexture2DDescHash(clearView.resourceDesc, 0);
+	ParityRequire(clearHash != 0, "resolve the exact Clear hash");
 	std::ofstream(root) <<
 		"[Constants]\n"
 		"global $phase_mode = 0\n"
@@ -466,27 +476,34 @@ void TestClearEventsBuiltInsAndOverlay(ID3D12Device *device)
 		"global $phase_trace = 0\n"
 		"global $before_clear = 0\n"
 		"global $after_clear = 0\n"
+		"global $draw_only_hit = 0\n"
+		"[TextureOverrideHashB]\nhash=" << std::hex << clearHash << "\nmatch_priority=4\n"
+		"$phase_trace=$phase_trace*10+1\npost $phase_trace=$phase_trace*10+5\n"
+		"[TextureOverrideHashA]\nhash=" << clearHash << "\nmatch_priority=8\n"
+		"$phase_trace=$phase_trace*10+2\npost $phase_trace=$phase_trace*10+6\n"
+		"[TextureOverrideHashDrawOnly]\nhash=" << clearHash << "\nmatch_first_instance=0\n"
+		"$draw_only_hit=1\npost $draw_only_hit=2\n"
 		"[TextureOverrideClearB]\n"
 		"match_type = Texture2D\n"
 		"match_width = 16\n"
-		"match_priority = 2\n"
-		"$phase_trace = $phase_trace * 10 + 1\n"
+		"match_priority = 1\n"
+		"$phase_trace = $phase_trace * 10 + 3\n"
 		"if $phase_mode != 0\n"
 		"  handling = skip\n"
 		"endif\n"
-		"post $phase_trace = $phase_trace * 10 + 3\n"
+		"post $phase_trace = $phase_trace * 10 + 7\n"
 		"if $phase_abort == 2\n"
 		"  post handling = abort\n"
 		"endif\n"
 		"[TextureOverrideClearA]\n"
 		"match_type = Texture2D\n"
 		"match_height = 16\n"
-		"match_priority = 1\n"
-		"$phase_trace = $phase_trace * 10 + 2\n"
+		"match_priority = 2\n"
+		"$phase_trace = $phase_trace * 10 + 4\n"
 		"if $phase_abort == 1\n"
 		"  pre handling = abort\n"
 		"endif\n"
-		"post $phase_trace = $phase_trace * 10 + 4\n"
+		"post $phase_trace = $phase_trace * 10 + 8\n"
 		"[ClearRenderTargetView]\n"
 		"$phase_trace = 0\n"
 		"$before_clear = -1\n"
@@ -510,19 +527,77 @@ void TestClearEventsBuiltInsAndOverlay(ID3D12Device *device)
 		ctx.list->ClearRenderTargetView(rtvHandle, color, 0, nullptr);
 		ctx.SubmitAndWait();
 		ParityRequire(vm.Evaluate(L"$before_clear") == before && vm.Evaluate(L"$after_clear") == after, message);
+		ParityRequire(vm.Evaluate(L"$draw_only_hit") == 0, "Clear rejects exact hash matches requiring a draw");
 	};
-	checkClear(0, 0, red, 12, 1234, "implicit check splits the two phases around the clear");
-	checkClear(1, 0, blue, 1234, 1234, "explicit pre runs all pre lists then all post lists before the clear");
+	checkClear(0, 0, red, 1234, 12345678, "implicit check splits the two phases around the clear");
+	checkClear(1, 0, blue, 12345678, 12345678, "explicit pre runs all pre lists then all post lists before the clear");
 	const auto skippedBlue = ReadTexturePixel(ctx, rtTex.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 8, 8);
 	ParityRequire(skippedBlue[0] == 255 && skippedBlue[2] == 0, "explicit pre propagates skip from a matched override");
-	checkClear(2, 0, blue, 0, 1234, "explicit post runs both phases only after the clear");
+	checkClear(2, 0, blue, 0, 12345678, "explicit post runs both phases only after the clear");
 	const auto clearedBlue = ReadTexturePixel(ctx, rtTex.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 8, 8);
 	ParityRequire(clearedBlue[0] == 0 && clearedBlue[2] == 255, "post check cannot skip the completed clear");
-	checkClear(1, 1, red, -1, 12, "abort in explicit pre stops the check before any post list and aborts the caller phase");
+	checkClear(1, 1, red, -1, 1234, "abort in explicit pre stops the check before any post list and aborts the caller phase");
 	const auto skippedRed = ReadTexturePixel(ctx, rtTex.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 8, 8);
 	ParityRequire(skippedRed[0] == 0 && skippedRed[2] == 255, "pre abort preserves skip from the previous match");
-	checkClear(2, 2, red, 0, -1, "abort in explicit post stops the caller phase");
-	ParityRequire(vm.Evaluate(L"$phase_trace") == 123, "aborted post list prevents the next match from running");
+	const float postAbortColor[4] = { 0.f, 1.f, 0.f, 1.f };
+	checkClear(2, 2, postAbortColor, 0, -1, "abort in explicit post stops the caller phase");
+	ParityRequire(vm.Evaluate(L"$phase_trace") == 1234567, "aborted post list prevents the next match from running");
+	const auto clearedGreen = ReadTexturePixel(ctx, rtTex.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 8, 8);
+	ParityRequire(clearedGreen[1] == 255 && clearedGreen[2] == 0, "post abort leaves the completed clear intact");
+	checkClear(0, 1, red, -1, 12345678, "implicit pre abort does not suppress the independent post phase");
+	const auto clearedRed = ReadTexturePixel(ctx, rtTex.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 8, 8);
+	ParityRequire(clearedRed[0] == 255 && clearedRed[2] == 0, "abort without skip allows the native clear");
+
+	// Reload matching rules without recreating the views. A Clear event has no
+	// draw context, even for a predicate that compares a draw argument to zero.
+	DX12DescriptorSummary uintView{};
+	ParityRequire(DX12FindDescriptorSummaryByCpuHandle(uavUintCpu.ptr, &uintView) && uintView.hasResourceDesc,
+		"resolve the live buffer UAV for exact Clear checks");
+	const uint32_t uintHash = uintView.huntHash ? uintView.huntHash : DX12TextureHashUtils::DescriptorHuntHash(device, uintView);
+	ParityRequire(uintHash != 0, "resolve the exact UAV hash");
+	std::ofstream(root) <<
+		"[Constants]\nglobal $clear_trace=0\nglobal $clear_miss=0\nglobal $rtv_end=-1\n"
+		"global $depth_end=-1\nglobal $uint_end=-1\nglobal $float_end=-1\n"
+		"global $uint_exact=0\n"
+		"[TextureOverrideRtvHasNoUav]\nhash=" << std::hex << clearHash << "\nmatch_uav_bytes=0\n$clear_miss=5\n"
+		"[TextureOverrideUavResourceSize]\nhash=" << uintHash << "\nmatch_uav_bytes=512\n$clear_miss=6\n"
+		"[TextureOverrideUavViewSize]\nhash=" << uintHash << "\nmatch_uav_bytes=256\n$uint_exact=1\n"
+		"[TextureOverrideDrawOnly]\nmatch_width=16\nmatch_index_count=0\n"
+		"$clear_miss=1\npost $clear_miss=2\n"
+		"[TextureOverrideOtherUav]\nmatch_uav_bytes=128\n"
+		"$clear_miss=3\npost $clear_miss=4\n"
+		"[TextureOverrideDepthB]\nmatch_type=Texture2D\nmatch_bind_flags=+depth_stencil\n"
+		"$clear_trace=$clear_trace*10+2\npost $clear_trace=$clear_trace*10+4\n"
+		"[TextureOverrideDepthA]\nmatch_type=Texture2D\nmatch_bind_flags=+depth_stencil\n"
+		"$clear_trace=$clear_trace*10+1\npost $clear_trace=$clear_trace*10+3\n"
+		"[TextureOverrideUav]\nmatch_type=Buffer\nmatch_uav_bytes=256\n"
+		"$clear_trace=$clear_trace*10+3\nhandling=skip\npost $clear_trace=$clear_trace*10+4\n"
+		"[ClearRenderTargetView]\npre CheckTextureOverride=this\n$rtv_end=$clear_trace\n"
+		"[ClearDepthStencilView]\npre CheckTextureOverride=this\n$depth_end=$clear_trace\n"
+		"[ClearUnorderedAccessViewUint]\n$clear_trace=0\npost CheckTextureOverride=this\npost $uint_end=$clear_trace\n"
+		"[ClearUnorderedAccessViewFloat]\n$clear_trace=0\npre CheckTextureOverride=this\n$float_end=$clear_trace\n";
+	ParityRequire(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload),
+		"reload Clear event rules for all four views");
+	DX12HotPathState::Update();
+	const float overwriteFloat[4] = { 9.f, 0.f, 0.f, 0.f };
+	ctx.Reset();
+	ctx.list->SetDescriptorHeaps(1, gpuHeaps);
+	ctx.list->ClearRenderTargetView(rtvHandle, blue, 0, nullptr);
+	ctx.list->ClearDepthStencilView(dsvHandle, D3D12_CLEAR_FLAG_DEPTH, 0.25f, 0, 0, nullptr);
+	ctx.list->ClearUnorderedAccessViewUint(uavUintGpu, uavUintCpu, uavUintBuf.Get(), overwriteUint, 0, nullptr);
+	ParityRequire(vm.Evaluate(L"$uint_exact") == 1, "exact hash observes the 256-byte UAV view on a 512-byte buffer");
+	ctx.list->ClearUnorderedAccessViewFloat(uavFloatGpu, uavFloatCpu, uavFloatBuf.Get(), overwriteFloat, 0, nullptr);
+	ctx.SubmitAndWait();
+	ParityRequire(vm.Evaluate(L"$clear_miss") == 0 && vm.Evaluate(L"$rtv_end") == 0,
+		"Clear excludes draw-only and wrong-size views and continues a check with no matches");
+	const auto unfilteredBlue = ReadTexturePixel(ctx, rtTex.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 8, 8);
+	ParityRequire(unfilteredBlue[0] == 0 && unfilteredBlue[2] == 255, "no eligible match leaves the RTV clear intact");
+	ParityRequire(vm.Evaluate(L"$depth_end") == 1234 && vm.Evaluate(L"$uint_end") == 34 &&
+		vm.Evaluate(L"$float_end") == 34, "DSV and both UAV checks execute both lists at the explicit phase");
+	ParityRequire(ReadBufferUint(ctx, uavUintBuf.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS) == overwriteUint[0] &&
+		ReadBufferUint(ctx, uavFloatBuf.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS) == floatBits,
+		"UAV skip preserves the float buffer before Clear and cannot undo the uint buffer after Clear");
+	ParityRequire(ctx.debugErrorCount == 0, "Clear events produced zero D3D12 debug errors");
 
 	// --- Part 2: Built-in sections (DisableScissorClipping, EnableScissorClipping, UnbindAllRenderTargets) ---
 	const char *vsSrc =
@@ -2341,6 +2416,14 @@ void TestCopyOptionsRegionAndResourceOptions(ID3D12Device *rawDevice)
 			L"misc_flags = buffer_allow_raw_views\n"
 			L"original_dhash = 0123456789abcdef\n"
 			L"match_confidence = 0.8\n"
+			L"[PoolLegacyHash]\n"
+			L"original_dhash = fedcba9876543210\n"
+			L"MATCH_DHASH = \n"
+			L"[PoolFirstHash]\n"
+			L"original_dhash = 1\n"
+			L"match_dhash =\n"
+			L"MATCH_DHASH = 0\n"
+			L"match_dhash = 2\n"
 			L"[ResourceEmptyHash]\n"
 			L"original_dhash = 1\n"
 			L"MATCH_DHASH = \n"
@@ -2392,6 +2475,12 @@ void TestCopyOptionsRegionAndResourceOptions(ID3D12Device *rawDevice)
 			rawBuf.hasMatchDhash && rawBuf.matchDhash == 0x0123456789abcdefULL &&
 			std::fabs(rawBuf.matchConfidence - 0.8f) < 1e-5f,
 			"RWByteAddressBuffer respected bind_flags, misc_flags, original_dhash, match_confidence");
+		const auto &legacyHash = pools.at(L"poollegacyhash")->resource;
+		ParityRequire(legacyHash.hasMatchDhash && legacyHash.matchDhash == 0xfedcba9876543210ULL,
+			"pool templates skip empty match_dhash and fall back to original_dhash");
+		const auto &firstHash = pools.at(L"poolfirsthash")->resource;
+		ParityRequire(firstHash.hasMatchDhash && firstHash.matchDhash == 0,
+			"pool templates use the first nonempty match_dhash even when zero, ahead of the alias and later duplicates");
 		ParityRequire(!resources.at(L"ResourceEmptyHash").hasMatchDhash &&
 			!resources.at(L"ResourceInvalidHash").hasMatchDhash,
 			"empty or invalid match_dhash masks original_dhash and later duplicates");

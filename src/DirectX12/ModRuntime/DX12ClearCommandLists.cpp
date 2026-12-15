@@ -143,12 +143,24 @@ bool RunClearThisTextureOverrides(
 		return true;
 	std::vector<const Bunny::TextureOverrideConfig *> matched;
 	std::unordered_set<std::wstring> seenSections;
+	Bunny::TextureMatchViewContext viewCtx{};
+	const auto &view = inv.viewSummary;
+	if (view.kind == DescriptorKind::UAV && view.hasResourceDesc &&
+		view.resourceDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+		viewCtx.uavByteWidth = view.bufferViewBytes ? view.bufferViewBytes : view.viewSize;
+		viewCtx.hasUavByteWidth = viewCtx.uavByteWidth != 0;
+	}
 	if (inv.viewSummary.huntHash != 0) {
 		const auto bucket = inv.snapshot->textureOverridesByHash.find(inv.viewSummary.huntHash);
 		if (bucket != inv.snapshot->textureOverridesByHash.end()) {
 			for (const auto &triggered : bucket->second) {
-				if (triggered.config && seenSections.insert(triggered.config->section).second)
-					matched.push_back(triggered.config);
+				const auto *config = triggered.config;
+				if (!config || TextureOverrideHasDrawContextMatch(*config))
+					continue;
+				if (config->hasMatchUavBytes && (!viewCtx.hasUavByteWidth || !config->MatchesUavBytes(viewCtx.uavByteWidth)))
+					continue;
+				if (seenSections.insert(config->section).second)
+					matched.push_back(config);
 			}
 		}
 	}
@@ -159,7 +171,6 @@ bool RunClearThisTextureOverrides(
 		const size_t usageCount = Bunny::TextureDimensionMatch::UsagesForResource(
 			heapType, inv.viewSummary.resourceDesc, usages);
 		if (usageCount > 0) {
-			Bunny::TextureMatchViewContext viewCtx{};
 			if (inv.viewSummary.kind == DescriptorKind::RTV)
 				viewCtx.extraBindFlags |= static_cast<uint32_t>(CustomResourceBindFlags::RENDER_TARGET);
 			else if (inv.viewSummary.kind == DescriptorKind::DSV)
@@ -173,18 +184,14 @@ bool RunClearThisTextureOverrides(
 						viewCtx.structureByteStride = inv.viewSummary.structureByteStride;
 						viewCtx.extraMiscFlags |= static_cast<uint32_t>(Bunny::ResourceMiscFlags::BufferStructured);
 					}
-					const UINT64 bytes = inv.viewSummary.bufferViewBytes ? inv.viewSummary.bufferViewBytes : inv.viewSummary.viewSize;
-					if (bytes > 0) {
-						viewCtx.hasUavByteWidth = true;
-						viewCtx.uavByteWidth = bytes;
-					}
 				}
 			}
 			const uint64_t resolution = DX12GetTextureMatchResolution();
 			for (size_t u = 0; u < usageCount; ++u) {
 				const auto &candidates = inv.snapshot->textureOverridesByUsage[usages[u]];
 				for (const auto &triggered : candidates) {
-					if (!triggered.config || !triggered.config->dimensions)
+					if (!triggered.config || !triggered.config->dimensions ||
+						TextureOverrideHasDrawContextMatch(*triggered.config))
 						continue;
 					if (!triggered.config->dimensions->Matches(inv.viewSummary.resourceDesc, resolution, heapType, viewCtx))
 						continue;
@@ -196,9 +203,13 @@ bool RunClearThisTextureOverrides(
 	}
 	if (matched.empty())
 		return true;
+	// DX11 checks a bound view by appending fuzzy candidates after the
+	// exact hash matches. Higher priorities run last within each group.
 	std::stable_sort(matched.begin(), matched.end(), [](const auto *a, const auto *b) {
+		if (bool(a->dimensions) != bool(b->dimensions))
+			return !a->dimensions;
 		if (a->matchPriority != b->matchPriority)
-			return a->matchPriority > b->matchPriority;
+			return a->matchPriority < b->matchPriority;
 		return a->section < b->section;
 	});
 	auto &executor = inv.EnsureExecutor({});

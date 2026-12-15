@@ -7859,6 +7859,8 @@ void TestOrderedGraphicsSrv(ID3D12Device *device, bool dimensionMatch = false)
 	Check(commands.list->Close());
 	auto queue = Queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
 	ID3D12CommandList *batch[]{native};
+	// The raw queue bypasses the wrapper's wait for asynchronously uploaded DDS views.
+	DX12UploadChannelWaitOnQueue(queue.Get());
 	queue->ExecuteCommandLists(1, batch);
 	Drain(device, queue.Get());
 	void *mapped = nullptr;
