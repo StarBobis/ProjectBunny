@@ -46,7 +46,7 @@ filename = diffuse.dds
 | `color_space` | 文件纹理的 RGB 取样方式。可填 `sRGB` 或 `Linear`，忽略大小写。省略时按文件判断 |
 | `format` | DXGI 格式名或十进制编号，例如 `R32G32_FLOAT`、`DXGI_FORMAT_R32G32_FLOAT` 或 `16`。名称忽略大小写。`->format` 可读取声明的具体格式 |
 | `match_format`、`original_format` | 资源匹配格式声明，供 `->getmatchformat` / `->originalformat` 读取；同节内 `match_format` 优先于旧键 `original_format` |
-| `match_dhash`、`original_dhash`、`match_confidence` | 64 位十六进制感知哈希与匹配置信度阈值（`match_confidence` 钳位到 `[0, 1]`，无效或缺失时回退 `0.75`）；`match_dhash` 优先于 `original_dhash` |
+| `match_dhash`、`original_dhash`、`match_confidence` | 64 位十六进制感知哈希与匹配置信度阈值（`match_confidence` 钳位到 `[0, 1]`，无效或缺失时回退 `0.75`）。在 `[Resource*]` 中只在缺少 `match_dhash` 时读取 `original_dhash`。首条 `match_dhash` 为空或无效时不设置哈希，显式 `0` 是有效值 |
 | `data` | 内联初始数据。支持十六进制字节、带格式的数值和双引号文本 |
 | `stride` | 缓冲区步长，以字节计，支持静态整数表达式 |
 | `byte_width` | 缓冲区的创建大小，以字节计，支持静态整数表达式 |
@@ -472,7 +472,7 @@ PoolSaved[0:2] = ref PoolPaint[-1:1] unless_null
 
 - **变量池读写**：支持 `$PoolName[expr] = val`、`pre $PoolName[expr] = val`、`post $PoolName[expr] = val`、`store = $PoolName[expr], src, idx` 及在任意表达式中读取 `$PoolName[expr]`。
 - **最后更新帧号**：`PoolName[expr]->LastFrame` 返回该槽最后活跃帧号；Ring 未写入或已淘汰返回 `-1`，FIFO/Spatial 缺失键且不分配时返回 `0`。
-- **整池代理与元数据复制**：支持 `[Constants]`、`[Present]` 及命令列表中的 `PoolA = ref PoolB`（代理转发全部读写与容量查询 `#PoolA`，成环引用会被拒绝）、`PoolA = copy_desc PoolB`（复制池元配置并重置槽状态）与 `PoolA = null`（解除代理并重置自身而不清空被代理目标）。
+- **整池代理与元数据复制**　`[Constants]`、`[Present]` 及命令列表中的 `PoolA = PoolB` 等同于 `PoolA = ref PoolB`。代理转发全部读写与容量查询 `#PoolA`，成环引用会被拒绝。`PoolA = copy_desc PoolB` 复制池元配置并重置槽状态，整池不支持深复制 `copy`。`PoolA = null` 解除代理并重置自身，保留被代理目标的内容。
 
 ## 保存纹理副本
 

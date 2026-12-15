@@ -11,7 +11,7 @@ exclude_recursive = desktop.ini
 user_config = d3dx_user.ini
 ```
 
-`include` 加载指定文件；`include_recursive` 递归加载目录。两者可重复，排除规则用于递归加载。用户设置最后加载，覆盖持久变量默认值。
+`include` 加载指定文件，`include_recursive` 递归加载目录。两者都可重复。根配置 `[Include]` 的 `exclude_recursive` 对所有递归扫描生效，包括由子文件发起的扫描。子文件还能为自己发起的扫描追加排除规则。显式 `include` 不受这些规则影响。F10 重载时重新读取规则。用户设置最后加载，覆盖持久变量默认值。
 
 ### 按条件加载整个文件
 

@@ -2241,6 +2241,16 @@ void TestCopyOptionsRegionAndResourceOptions(ID3D12Device *rawDevice)
 			L"misc_flags = buffer_allow_raw_views\n"
 			L"original_dhash = 0123456789abcdef\n"
 			L"match_confidence = 0.8\n"
+			L"[ResourceEmptyHash]\n"
+			L"original_dhash = 1\n"
+			L"MATCH_DHASH = \n"
+			L"match_dhash = 2\n"
+			L"[ResourceInvalidHash]\n"
+			L"match_dhash = invalid\n"
+			L"original_dhash = 3\n"
+			L"[ResourceZeroHash]\n"
+			L"original_dhash = 4\n"
+			L"match_dhash = 0\n"
 			L"[CommandListOps]\n"
 			L"ResourceA = copy_desc o0\n"
 			L"ResourceB = copy_description ps-t0 mono no_view_cache\n"
@@ -2282,6 +2292,12 @@ void TestCopyOptionsRegionAndResourceOptions(ID3D12Device *rawDevice)
 			rawBuf.hasMatchDhash && rawBuf.matchDhash == 0x0123456789abcdefULL &&
 			std::fabs(rawBuf.matchConfidence - 0.8f) < 1e-5f,
 			"RWByteAddressBuffer respected bind_flags, misc_flags, original_dhash, match_confidence");
+		ParityRequire(!resources.at(L"ResourceEmptyHash").hasMatchDhash &&
+			!resources.at(L"ResourceInvalidHash").hasMatchDhash,
+			"empty or invalid match_dhash masks original_dhash and later duplicates");
+		ParityRequire(resources.at(L"ResourceZeroHash").hasMatchDhash &&
+			resources.at(L"ResourceZeroHash").matchDhash == 0,
+			"explicit zero match_dhash overrides original_dhash");
 
 		CommandListMap lists;
 		MigotoCommandListParser::ParseSections(doc, &lists);
@@ -4368,6 +4384,8 @@ void TestGeneralPoolsSpatialExpirationPersistence(ID3D12Device *device)
 		std::ofstream(root) <<
 			"[Constants]\n"
 			"global $sz_proxied = 0\n"
+			"global $sz_after_copy = 0\n"
+			"global $sz_explicit_ref = 0\n"
 			"global $val_target = 0\n"
 			"global $sz_after_cycle = 0\n"
 			"global $sz_clone = 0\n"
@@ -4396,7 +4414,9 @@ void TestGeneralPoolsSpatialExpirationPersistence(ID3D12Device *device)
 			"max_copies_per_frame = 1\n"
 			"filename = red.dds\n"
 			"[Present]\n"
-			"PoolProxy = ref PoolTarget\n"
+			"PoolProxy = copy PoolTarget\n"
+			"$sz_after_copy = #PoolProxy\n"
+			"PoolProxy = PoolTarget\n"
 			"$sz_proxied = #PoolProxy\n"
 			"$PoolProxy[2] = 321.0\n"
 			"$val_target = $PoolTarget[2]\n"
@@ -4407,6 +4427,9 @@ void TestGeneralPoolsSpatialExpirationPersistence(ID3D12Device *device)
 			"PoolProxy = null\n"
 			"$sz_detached = #PoolProxy\n"
 			"$val_target_after_detach = $PoolTarget[2]\n"
+			"PoolProxy = ref PoolTarget\n"
+			"$sz_explicit_ref = #PoolProxy\n"
+			"PoolProxy = null\n"
 			"[ShaderOverrideLimStep1]\n"
 			"hash = " << HexHash16(psTriggerAHash) << "\n"
 			"PoolLim[0] = ref ResourceRedTex\n"
@@ -4431,7 +4454,9 @@ void TestGeneralPoolsSpatialExpirationPersistence(ID3D12Device *device)
 		DX12PresentCall presentCall;
 		DX12ModRunPresentPhase(nullptr, presentCall, false);
 		Vm::State vm;
-		ParityRequire(std::fabs(vm.Evaluate(L"$sz_proxied") - 4.0) < 1e-4, "#PoolProxy == 4 while proxying PoolTarget");
+		ParityRequire(vm.Evaluate(L"$sz_after_copy") == 1.0, "whole-pool deep copy rejected");
+		ParityRequire(vm.Evaluate(L"$sz_proxied") == 4.0 && vm.Evaluate(L"$sz_explicit_ref") == 4.0,
+			"implicit and explicit pool references both forward capacity");
 		ParityRequire(std::fabs(vm.Evaluate(L"$val_target") - 321.0) < 1e-4, "$PoolProxy[2] wrote through to $PoolTarget[2]");
 		ParityRequire(std::fabs(vm.Evaluate(L"$sz_after_cycle") - 4.0) < 1e-4, "cycle PoolTarget = ref PoolProxy rejected safely");
 		ParityRequire(std::fabs(vm.Evaluate(L"$sz_clone") - 4.0) < 1e-4, "PoolClone = copy_desc PoolTarget copied pool_size 4");

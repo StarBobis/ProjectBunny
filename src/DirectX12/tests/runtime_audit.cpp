@@ -1194,10 +1194,23 @@ void TestIncludeGlobsAndGlobalSettings()
 	std::ofstream(skippedDir / L"nested.ini") << "[Constants]\nglobal $skipped_dir_loaded = 1\n";
 	std::ofstream(keptDir / L"inside.ini") << "[Constants]\nglobal $kept_dir_loaded = 1\n";
 
+	const auto nested = dir / L"Nested";
+	std::filesystem::create_directories(nested / L"skip_me_folder");
+	std::ofstream(dir / L"child.ini") << "[Include]\ninclude = branch.ini\n";
+	std::ofstream(dir / L"branch.ini") << "[Include]\ninclude_recursive = Nested\n"
+		"exclude_recursive = local.ini\ninclude = explicit.disabled.ini\n";
+	std::ofstream(dir / L"explicit.disabled.ini") << "[Constants]\nglobal $explicit_loaded = 1\n";
+	std::ofstream(nested / L"kept.ini") << "[Constants]\nglobal $kept = 1\n";
+	std::ofstream(nested / L"mod7.ini") << "[Constants]\nglobal $filtered = 1\n";
+	std::ofstream(nested / L"skip_me_folder" / L"inside.ini") << "[Constants]\nglobal $inside = 1\n";
+	std::ofstream(nested / L"local.ini") << "[Constants]\nglobal $local_excluded = 1\n";
+	std::ofstream(nested / L"disabled_test.ini") << "[Constants]\nglobal $disabled_file = 1\n";
+
 	const auto root = dir / L"d3dx.ini";
 	std::ofstream(root)
 		<< "[Include]\n"
 		<< "include_recursive = Mods\n"
+		<< "include = child.ini\n"
 		<< "exclude_recursive = alpha*beta.ini\n"
 		<< "exclude_recursive = *.disabled.ini\n"
 		<< "exclude_recursive = mod?.ini\n"
@@ -1236,6 +1249,15 @@ void TestIncludeGlobsAndGlobalSettings()
 	Require(vm.Evaluate(L"$\\mods\\foo.disabled.ini\\suffix_glob_loaded") == 0.0f, "suffix wildcard glob excludes *.disabled.ini");
 	Require(vm.Evaluate(L"$\\mods\\mod7.ini\\qmark_glob_loaded") == 0.0f, "question-mark glob excludes mod7.ini");
 	Require(vm.Evaluate(L"$\\mods\\skip_me_folder\\nested.ini\\skipped_dir_loaded") == 0.0f, "directory glob excludes *skip_me*");
+	Require(vm.Evaluate(L"$\\nested\\kept.ini\\kept") == 1.0f &&
+		vm.Evaluate(L"$\\explicit.disabled.ini\\explicit_loaded") == 1.0f,
+		"nested recursive scans load unmatched files and explicit includes bypass root globs");
+	Require(vm.Evaluate(L"$\\nested\\mod7.ini\\filtered") == 0.0f &&
+		vm.Evaluate(L"$\\nested\\skip_me_folder\\inside.ini\\inside") == 0.0f,
+		"root file and directory globs apply across include generations");
+	Require(vm.Evaluate(L"$\\nested\\local.ini\\local_excluded") == 0.0f &&
+		vm.Evaluate(L"$\\nested\\disabled_test.ini\\disabled_file") == 0.0f,
+		"nested scans retain local exclusions and the disabled prefix");
 
 	// Verify [System] settings_auto_save_interval & screen_width/height fallback.
 	Require(DX12UserConfigSave::AutoSaveIntervalSeconds == 15, "settings_auto_save_interval applied");
@@ -1281,6 +1303,9 @@ void TestIncludeGlobsAndGlobalSettings()
 
 	// Verify boundary & negative/clamped cases on reload.
 	std::ofstream(root)
+		<< "[Include]\n"
+		<< "include = child.ini\n"
+		<< "exclude_recursive = kept.ini\n"
 		<< "[System]\n"
 		<< "settings_auto_save_interval = -5\n"
 		<< "screen_width = 100\n"
@@ -1293,6 +1318,12 @@ void TestIncludeGlobsAndGlobalSettings()
 		<< "monitor_performance_interval = 0.01\n";
 	Require(DX12ModRuntimeLoad(root.c_str(), nullptr, &warnings, &errors, DX12ModLoadReason::UserReload) && !errors && !warnings,
 		"reload boundary F1 settings");
+	Vm::State reloaded;
+	Require(reloaded.Evaluate(L"$\\nested\\mod7.ini\\filtered") == 1.0f &&
+		reloaded.Evaluate(L"$\\nested\\skip_me_folder\\inside.ini\\inside") == 1.0f &&
+		reloaded.Evaluate(L"$\\nested\\kept.ini\\kept") == 0.0f &&
+		reloaded.Evaluate(L"$\\nested\\local.ini\\local_excluded") == 0.0f,
+		"reload replaces inherited globs while preserving nested file exclusions");
 	Require(DX12UserConfigSave::AutoSaveIntervalSeconds == -5, "negative autosave interval preserved to disable periodic save");
 	Require(DX12VmFrameVariablesUtils::FallbackScreenWidth() == 1920 &&
 		DX12VmFrameVariablesUtils::FallbackScreenHeight() == 1080,
@@ -4479,6 +4510,9 @@ void TestVertexSlotData(ID3D12Device *device, ID3D12CommandQueue *queue, IDXGISw
 	std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
 	list->ResourceBarrier(1, &barrier);
 	Check(list->Close());
+	// BindVertexBuffers may have just queued the first DEFAULT-buffer uploads.
+	// This raw queue bypasses the Present channel's normal wait before submission.
+	DX12UploadChannelWaitOnQueue(queue);
 	commands.Submit(queue);
 	Drain(device, queue);
 	Require(ReadPresentPixels(device, queue, chain) == std::array<UINT, 2>{0xff0000ff, 0xffff0000},

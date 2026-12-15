@@ -54,10 +54,10 @@ draw = 3, 0
 | `depth_bias` | 有符号整数深度偏移。实际偏移量依赖深度缓冲格式 |
 | `slope_scaled_depth_bias` | 乘以三角形最大深度斜率的浮点系数 |
 | `depth_bias_clamp` | 限制常量及斜率偏移之和。正值指定上限，负值指定下限，零表示不限幅 |
-| `topology` | point_list、line_list/strip、triangle_list/strip 及支持的邻接/patch 形式 |
+| `topology` | point_list、line_list/strip、triangle_list/strip 及支持的邻接/patch 形式，可加 `D3D11_PRIMITIVE_TOPOLOGY_` 前缀，例如 `D3D11_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST` |
 | `o0`–`o7` / `oD` / `so0`–`so3` | 渲染目标、深度模板与流输出槽（值含 `bb` 时使用后备缓冲；支持命名 RTV/DSV/SO 资源与 `null`） |
 
-混合操作支持 add、subtract、rev_subtract、min、max；常用因子为 zero、one、src_alpha、inv_src_alpha、src_color、dest_color 及对应逆值。
+混合操作支持 add、subtract、rev_subtract、min、max。常用因子为 zero、one、src_alpha、inv_src_alpha、src_color、dest_color 及对应逆值。`blend` 和 `alpha` 中的操作和因子可分别加 `D3D11_BLEND_OP_` 和 `D3D11_BLEND_` 前缀，大小写不限。例如 `blend = D3D11_BLEND_OP_ADD D3D11_BLEND_SRC_ALPHA inv_src_alpha` 与上面的短写等效。
 
 独立 Present 绘制使用单采样后备缓冲，只有 `sample_mask` 的最低一位决定该采样是否可写。光栅化默认使用实心填充，正面按顺时针判断。
 

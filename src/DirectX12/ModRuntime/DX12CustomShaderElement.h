@@ -334,10 +334,7 @@ public:
 			const auto line = firstSetting(key);
 			if (line == out->stateLines.end())
 				return std::wstring{};
-			auto name = MigotoIniCommandListUtils::ToLower(line->second);
-			if (!prefix.empty() && name.starts_with(prefix))
-				name.erase(0, prefix.size());
-			return name;
+			return NormalizeEnumToken(line->second, prefix);
 		};
 		const auto fill = enumSetting(L"fill", L"d3d11_fill_");
 		out->hasFill = fill == L"solid" || fill == L"wireframe";
@@ -516,8 +513,7 @@ public:
 	}
 
 	// -------------------------------------------------------------------
-	// State text parsing (token names are case insensitive, no D3D11_/D3D12_
-	// prefixes; matches the DX11 IniHandler token tables exactly).
+	// State text parsing. DX11 enum names accept their optional type prefix.
 	// -------------------------------------------------------------------
 
 	static std::optional<uint32_t> ParseCompileFlags(
@@ -649,8 +645,7 @@ public:
 	{
 		if (!out)
 			return false;
-		std::wstring t = MigotoIniCommandListUtils::ToLower(
-			MigotoIniCommandListUtils::Trim(token));
+		const auto t = NormalizeEnumToken(token, L"d3d11_blend_op_");
 		if (t == L"add") { *out = DX12CustomShaderBlendOp::Add; return true; }
 		if (t == L"subtract") { *out = DX12CustomShaderBlendOp::Subtract; return true; }
 		if (t == L"rev_subtract") { *out = DX12CustomShaderBlendOp::RevSubtract; return true; }
@@ -663,8 +658,7 @@ public:
 	{
 		if (!out)
 			return false;
-		std::wstring t = MigotoIniCommandListUtils::ToLower(
-			MigotoIniCommandListUtils::Trim(token));
+		const auto t = NormalizeEnumToken(token, L"d3d11_blend_");
 		if (t == L"zero") { *out = DX12CustomShaderBlendFactor::Zero; return true; }
 		if (t == L"one") { *out = DX12CustomShaderBlendFactor::One; return true; }
 		if (t == L"src_color") { *out = DX12CustomShaderBlendFactor::SrcColor; return true; }
@@ -729,8 +723,7 @@ public:
 	{
 		if (!out)
 			return false;
-		std::wstring t = MigotoIniCommandListUtils::ToLower(
-			MigotoIniCommandListUtils::Trim(token));
+		const auto t = NormalizeEnumToken(token, L"d3d11_primitive_topology_");
 		if (patchControlPoints)
 			*patchControlPoints = 0;
 		if (t == L"point_list") { *out = DX12CustomShaderTopology::PointList; return true; }
@@ -809,6 +802,14 @@ public:
 	}
 
 private:
+	static std::wstring NormalizeEnumToken(const std::wstring &token, std::wstring_view prefix)
+	{
+		auto name = MigotoIniCommandListUtils::ToLower(MigotoIniCommandListUtils::Trim(token));
+		if (!prefix.empty() && name.starts_with(prefix))
+			name.erase(0, prefix.size());
+		return name;
+	}
+
 	static constexpr std::wstring_view ComparisonNames[]{L"never", L"less", L"equal", L"less_equal",
 		L"greater", L"not_equal", L"greater_equal", L"always"};
 

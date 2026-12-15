@@ -2088,24 +2088,25 @@ inline bool ParseTexturePoolReference(const std::wstring &key, const ResourceRef
 	const bool hasCopyOpt = HasCopyOption(copyFlags, ResourceCopyOptionFlags::Copy) || (!hasRefOpt && !hasCopyDescOpt);
 	const bool unlessNull = options.unlessNull || HasCopyOption(copyFlags, ResourceCopyOptionFlags::UnlessNull);
 
-	// Whole-pool directives: PoolA = ref PoolB, PoolA = copy_desc PoolB, PoolA = null
+	// DX11 defaults whole-pool assignments to a proxy, unlike indexed slot copies.
 	if (Text::StartsWithI(key, L"Pool") && key.find(L'[') == std::wstring::npos) {
 		TexturePoolReference reference;
 		if (!ParseWholePoolName(key, iniNamespace, reference.destination))
 			return false;
 		if (Text::EqualsI(strippedSource, L"null")) {
 			reference.directive = PoolDirectiveKind::ResetPool;
-		} else if (hasCopyDescOpt) {
-			if (!ParseWholePoolName(strippedSource, iniNamespace, reference.source))
-				return false;
-			reference.directive = PoolDirectiveKind::CopyMetadata;
-			reference.isCopyDesc = true;
-		} else if (hasRefOpt) {
-			if (!ParseWholePoolName(strippedSource, iniNamespace, reference.source))
-				return false;
-			reference.directive = PoolDirectiveKind::SetProxy;
 		} else {
-			return false;
+			if (HasCopyOption(copyFlags, ResourceCopyOptionFlags::Copy | ResourceCopyOptionFlags::ResolveMsaa |
+					ResourceCopyOptionFlags::ReuseUnchanged) ||
+				!ParseWholePoolName(strippedSource, iniNamespace, reference.source))
+				return false;
+			if (hasCopyDescOpt) {
+				reference.directive = PoolDirectiveKind::CopyMetadata;
+				reference.isCopyDesc = true;
+			} else {
+				copyFlags |= ResourceCopyOptionFlags::Reference;
+				reference.directive = PoolDirectiveKind::SetProxy;
+			}
 		}
 		action.kind = CommandListActionKind::ResourceAssignment;
 		action.resource = key;
@@ -5270,16 +5271,16 @@ inline NamedFrameLimits MigotoResourceParser::ParseSections(IniDocument &ini, Re
 		config.sourcePath = section.sourcePath;
 		config.sourceDir = section.sourceDir;
 		config.iniNamespace = section.iniNamespace;
-		const IniEntry *matchFormat = nullptr;
-		for (const auto &entry : section.entries) {
-			if (entry.hasEquals && (!pool || !entry.value.empty()) && !_wcsicmp(entry.key.c_str(), L"match_format")) {
-				matchFormat = &entry;
-				break;
+		// An explicit empty match key in [Resource*] masks its legacy alias
+		// and later duplicates. Pools continue to skip empty settings.
+		const auto findMatch = [&](const wchar_t *key, const wchar_t *legacy) -> const IniEntry * {
+			for (const auto &entry : section.entries) {
+				if (entry.hasEquals && (!pool || !entry.value.empty()) && !_wcsicmp(entry.key.c_str(), key))
+					return &entry;
 			}
-		}
-		if (!matchFormat)
-			matchFormat = section.FindFirstSetting(L"original_format");
-		if (matchFormat) {
+			return section.FindFirstSetting(legacy);
+		};
+		if (const auto *matchFormat = findMatch(L"match_format", L"original_format")) {
 			config.matchFormat = ParseFormatString(IniDocumentText::Trim(matchFormat->value).c_str(), true);
 			if (config.matchFormat == UINT32_MAX) {
 				config.matchFormatValid = false;
@@ -5306,10 +5307,7 @@ inline NamedFrameLimits MigotoResourceParser::ParseSections(IniDocument &ini, Re
 		};
 		config.widthMultiply = readFloat(section.FindFirstSetting(L"width_multiply"), 1.0f);
 		config.heightMultiply = readFloat(section.FindFirstSetting(L"height_multiply"), 1.0f);
-		const IniEntry *matchDhash = section.FindFirstSetting(L"match_dhash");
-		if (!matchDhash)
-			matchDhash = section.FindFirstSetting(L"original_dhash");
-		if (matchDhash) {
+		if (const auto *matchDhash = findMatch(L"match_dhash", L"original_dhash")) {
 			const auto trimmed = IniDocumentText::Trim(matchDhash->value);
 			wchar_t *end = nullptr;
 			errno = 0;

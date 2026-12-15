@@ -1,11 +1,39 @@
 #include "game_line_rasterization.inc"
 
+void TestCustomShaderEnumPrefixes()
+{
+	using Parser = Bunny::DX12CustomShaderElementParser;
+	Bunny::DX12CustomShaderBlendSlot slot;
+	bool disabled = false;
+	Require(Parser::ParseBlendLine(L"disable", &slot, &disabled) && disabled && !slot.enabled,
+		"disable remains a standalone blend setting");
+	Require(Parser::ParseBlendLine(L"add one zero D3D11_BLEND_OP_MAX D3D11_BLEND_SRC_ALPHA zero", &slot, &disabled) &&
+		!disabled && slot.enabled && slot.alphaOp == Bunny::DX12CustomShaderBlendOp::Max &&
+		slot.alphaSrc == Bunny::DX12CustomShaderBlendFactor::SrcAlpha,
+		"the optional alpha tuple also accepts mixed short and DX11 names");
+	for (const auto *value : {L"D3D11_BLEND_ADD ONE ZERO", L"add D3D11_BLEND_OP_ONE zero",
+		L"add ONE D3D11_BLEND_D3D11_BLEND_ZERO", L"D3D11_BLEND_DISABLE"})
+		Require(!Parser::ParseBlendLine(value, &slot, &disabled), "reject invalid blend enum prefixes");
+
+	Bunny::DX12CustomShaderTopology topology{};
+	unsigned points = 0;
+	Require(Parser::ParseTopologyToken(L"1_control_point_patch_list", &topology, &points) && points == 1 &&
+		Parser::ParseTopologyToken(L"D3D11_PRIMITIVE_TOPOLOGY_32_CONTROL_POINT_PATCH_LIST", &topology, &points) &&
+		topology == Bunny::DX12CustomShaderTopology::PatchList && points == 32,
+		"short and DX11 topology names accept the patch list boundaries");
+	for (const auto *value : {L"D3D11_TOPOLOGY_LINE_LIST", L"D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED",
+		L"D3D11_PRIMITIVE_TOPOLOGY_D3D11_PRIMITIVE_TOPOLOGY_POINT_LIST", L"D3D11_PRIMITIVE_TOPOLOGY_"})
+		Require(!Parser::ParseTopologyToken(value, &topology, &points) && points == 0,
+			"reject unknown topology names and invalid prefixes");
+}
+
 // An ordinary game command list renders a one-row offscreen target. Its own root
 // constants, viewport and scissor stay bound across both injected stages.
 void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 	ID3D12CommandQueue *wrappedQueue, IDXGISwapChain *chain)
 {
 	using Vm = MigotoCommandVmUtils;
+	TestCustomShaderEnumPrefixes();
 	ComPtr<ID3D12Device> wrapped = device;
 	void *ptr = wrapped.Detach();
 	Require(DX12Wrapper::WrapD3D12DeviceResult(__uuidof(ID3D12Device), &ptr), "wrap game graphics device");
@@ -235,7 +263,7 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 		<< DX12ModHashShaderBytecode(desc.PS.pShaderBytecode, desc.PS.BytecodeLength)
 		<< "\nrun=CustomShaderLine\npost run=CustomShaderPoint\nrun=CustomShaderStrip\n"
 		"post run=CustomShaderPatch\npost run=CustomShaderInvalid\n"
-		"[CustomShaderLine]\nvs=line.hlsl\nps=pre.hlsl\ntopology=line_strip\nif $x == 1\ndraw=3,0\nendif\n"
+		"[CustomShaderLine]\nvs=line.hlsl\nps=pre.hlsl\ntopology=D3D11_PRIMITIVE_TOPOLOGY_LINE_STRIP\nif $x == 1\ndraw=3,0\nendif\n"
 		"[CustomShaderPoint]\nvs=point.hlsl\nps=post.hlsl\ntopology=point_list\nif $x == 0 || $x == 2 || $x >= 6\n"
 		"local $visible=1\nif $visible\npost draw=1,0\nendif\nendif\n"
 		"[CustomShaderStrip]\nvs=strip.hlsl\nps=pre.hlsl\ntopology=triangle_strip\nif $x == 5\ndraw=4,0\nendif\n"
@@ -378,6 +406,11 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 		== std::array<UINT,2>{0xff00ff00, 0xff00ff00}, "wireframe leaves both interior pixels green");
 	Require(rasterEnums("fill=D3D11_FILL_SOLID\ncull=none\nfront=Clockwise\n", D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_NONE, FALSE)
 		== std::array<UINT,2>{0xff0000ff, 0xff0000ff}, "reloading solid fill covers both pixels in red");
+	for (const auto *settings : {"cull=none\nblend=add one one\nalpha=subtract one one\n",
+		"cull=none\nblend=D3D11_BLEND_OP_Add D3D11_BLEND_ONE one\nalpha[0]=D3D11_BLEND_OP_SUBTRACT one d3d11_blend_ONE\n"})
+		Require(rasterEnums(settings, D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_NONE, FALSE) ==
+			std::array<UINT,2>{0x0000ffff, 0x0000ffff},
+			"both enum spellings add red over green and subtract the destination alpha");
 	const auto rasterDefaults = rasterEnums("", D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_BACK, FALSE);
 	Require(rasterEnums("fill=unknown\nfill=wireframe\ncull=D3D11_CULL_INVALID\ncull=none\nfront=unknown\nfront=CounterClockwise\n",
 		D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_BACK, FALSE) == rasterDefaults, "invalid first enums retain Present defaults");
