@@ -281,6 +281,20 @@ Write-Host "===== Publishing $tag to $releaseRepoUrl =====" -ForegroundColor Cya
 # the version never requires touching this switch.
 $releaseBody = "ProjectBunny $tag - DirectX 11 + DirectX 12, Release x64."
 switch ($tag) {
+    'v1.3.42' {
+        $releaseBody = @'
+## DX12 配置兼容和资源池修复
+
+- 递归加载子配置时继承根配置的 `exclude_recursive`。自定义着色器可直接使用 DX11 的拓扑、混合操作和混合因子枚举名。资源匹配兼容旧版哈希字段。
+- 修正 Clear 事件中 `CheckTextureOverride = this` 的执行顺序、显式 `pre` 和 `post` 的行为，以及缓冲区 UAV 视图的字节数匹配。
+- 支持用 `PoolA = PoolB` 引用整池。首次读取缓冲池和查询未分配的键时使用当前模板。写入额度用尽或复制布局不兼容时保留原引用。修复整池 `copy_desc` 和 F10 重载期间，尚在执行的复制操作可能访问已释放额度对象的问题。
+
+## 性能和验证
+
+- 优化 IniParams 快照，省去整张变量表的复制和逐个寄存器名称查找。写满 2048 个寄存器分量时，两轮 CPU 微基准的单次中位耗时分别从 510.43 降到 24.69 微秒、从 543.47 降到 24.15 微秒。详见[测量记录](https://github.com/StarBobis/ProjectBunny/blob/v1.3.42/docs/DX12-IniParams-Snapshot.md)。
+- 最后一轮 13 项相关回归均已跑通，其中 3 项在 CTest 超时后单独运行通过。WARP 验证覆盖资源池重载、Present 命令列表和描述符跟踪。尚未在目标游戏中测量帧率和帧时间。
+'@
+    }
     'v1.3.41' {
         $releaseBody = @'
 DX12 高顶点数模型性能优化与 ShapeKey/PreSkin 修复：

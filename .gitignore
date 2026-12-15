@@ -19,6 +19,7 @@ CopyToGamesLocal.bat
 
 # Build results
 
+/scripts/__pycache__/*.pyc
 [Dd]ebug/
 [Rr]elease/
 x64/
