@@ -15,6 +15,8 @@
 #include "DX12DirectDrawSrv.h"
 #include "DX12UploadPageAllocator.h"
 #include "Resources/Dump/DX12PsoInputLayoutUtils.h"
+#include <algorithm>
+#include <bit>
 #include <compare>
 #include <shared_mutex>
 
@@ -2904,7 +2906,13 @@ static float DX12ResourceDescProperty(const D3D12_RESOURCE_DESC &desc, DXGI_FORM
 	case migoto::ResourceProperty::ArraySize:
 		return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
 			? ResourcePropertyResult::NOT_A_TEXTURE : static_cast<float>(desc.DepthOrArraySize);
-	case migoto::ResourceProperty::MipLevels: return static_cast<float>(desc.MipLevels);
+	case migoto::ResourceProperty::MipLevels: {
+		if (desc.MipLevels)
+			return static_cast<float>(desc.MipLevels);
+		const unsigned volumeDepth = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? desc.DepthOrArraySize : 1;
+		const auto largest = (std::max)({static_cast<unsigned>(desc.Width), desc.Height, volumeDepth});
+		return static_cast<float>(std::bit_width(largest));
+	}
 	case migoto::ResourceProperty::Format: return ResourceFormatResult(desc.Format);
 	case migoto::ResourceProperty::ByteSize:
 	case migoto::ResourceProperty::Stride: return ResourcePropertyResult::NOT_A_BUFFER;

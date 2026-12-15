@@ -23,6 +23,8 @@
 #include "DX12DrawTextureCaptureUtils.h"
 #include "DX12TextureOverrideMatching.h"
 
+#include <algorithm>
+#include <bit>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -2010,7 +2012,9 @@ public:
 					entry.format = descriptor.viewFormat ? descriptor.viewFormat : static_cast<UINT>(texture.Format);
 					entry.width = texture.Width;
 					entry.height = texture.Height;
-					entry.mips = texture.MipLevels;
+					entry.mips = texture.MipLevels
+						? texture.MipLevels
+						: static_cast<UINT>(std::bit_width((std::max)(static_cast<unsigned>(texture.Width), texture.Height)));
 					break;
 				}
 			}
