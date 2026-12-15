@@ -397,6 +397,19 @@ public:
 			HandleProfilingHudCycle();
 		if (HasAction(actions, DX12UiActionBits::ProfHudFreeze))
 			HandleProfilingHudFreeze();
+		if (HasAction(actions, DX12UiActionBits::ModsToggle))
+			HandleModsToggle();
+	}
+
+	static void HandleModsToggle()
+	{
+		const bool enabled = DX12RuntimeState::ToggleModsMasterEnabled();
+		DX12ModRefreshRuntimeStateAfterReload();
+		DX12NativeOverlayRequestInit();
+		DX12OverlayStatusState::SetTemporary(
+			enabled ? L"Mods: ON (F6)" : L"Mods: OFF (F6)", 2000);
+		DX12_LOG("DX12UiAction", "\"action\":\"ModsToggle\",\"enabled\":%s",
+			enabled ? "true" : "false");
 	}
 
 	static void HandleProfilingHudCycle()

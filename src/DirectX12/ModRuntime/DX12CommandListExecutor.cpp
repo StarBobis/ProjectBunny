@@ -295,7 +295,8 @@ bool DX12ModHasPresets()
 
 void DX12ModBeginFrame(IDXGISwapChain *swapChain, const std::optional<DX12FrameInput> &input, bool keysProcessed)
 {
-	if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModExecute))
+	if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModExecute) ||
+		!DX12RuntimeState::IsModsMasterEnabled())
 		return;
 	DX12PrewarmNativeGpuPalettePool(swapChain);
 #if DX12_TIMING_BUILD
@@ -2388,7 +2389,8 @@ void DX12ModCaptureFrameKeyboard(std::optional<DX12FrameInput> &input, bool (*re
 
 void DX12ModProcessIdleFrameKeys(IDXGISwapChain *swapChain, const std::optional<DX12FrameInput> &input)
 {
-	if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModKeys))
+	if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModKeys) ||
+		!DX12RuntimeState::IsModsMasterEnabled())
 		return;
 	if (gHasKeyBindings.load(std::memory_order_acquire) || DX12ModHasPresets())
 		DX12VmFrameVariablesUtils::UpdateForSwapChain(swapChain);
@@ -2399,7 +2401,8 @@ void DX12ModProcessIdleFrameKeys(IDXGISwapChain *swapChain, const std::optional<
 
 void ProcessDx12KeyBindingsForFrame(IDXGISwapChain *swapChain, const std::optional<DX12FrameInput> &input)
 {
-	if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModKeys))
+	if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModKeys) ||
+		!DX12RuntimeState::IsModsMasterEnabled())
 		return;
 #if DX12_TIMING_BUILD
 	// Register the key diagnostics sink lazily on the first frame so it is

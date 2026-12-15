@@ -23,10 +23,33 @@ public:
 	// Selected at startup. Shader/IA observation remains available without a
 	// descriptor ledger or a loaded Mod runtime.
 	inline static std::atomic<bool> huntingHudOnly{false};
+	// Global runtime master switch toggled via F6 (toggle_mods). Keeps loaded
+	// mod definitions and descriptor history intact while suspending all mod
+	// execution, PreSkin redirects, and mod hotkeys.
+	inline static std::atomic<bool> modsMasterEnabled{true};
 
 	static bool IsHuntingHudOnly()
 	{
 		return huntingHudOnly.load(std::memory_order_relaxed);
+	}
+
+	static bool IsModsMasterEnabled()
+	{
+		return modsMasterEnabled.load(std::memory_order_relaxed);
+	}
+
+	static void SetModsMasterEnabled(bool enabled)
+	{
+		modsMasterEnabled.store(enabled, std::memory_order_relaxed);
+	}
+
+	static bool ToggleModsMasterEnabled()
+	{
+		bool expected = modsMasterEnabled.load(std::memory_order_relaxed);
+		while (!modsMasterEnabled.compare_exchange_weak(
+			expected, !expected, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+		}
+		return !expected;
 	}
 
 	// Per-frame draw/dispatch counters feed diagnostics logs only. Sharded by

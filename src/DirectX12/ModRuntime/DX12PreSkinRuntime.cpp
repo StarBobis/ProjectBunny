@@ -569,7 +569,7 @@ bool DX12ModFindActivePreSkinProducerForOutput(
 {
 	if (summary)
 		*summary = DX12ModPreSkinProducerSummary();
-	if (!outputResource || !summary)
+	if (!outputResource || !summary || !DX12RuntimeState::IsModsMasterEnabled())
 		return false;
 
 	bool found = false;
@@ -1362,7 +1362,7 @@ bool DX12ModResolvePreSkinOutputResizeCacheByGpuVa(
 	ID3D12GraphicsCommandList *commandList,
 	UINT64 viewGpuVa, DX12PreSkinOutputResizeBinding *binding)
 {
-	if (!viewGpuVa || !binding)
+	if (!viewGpuVa || !binding || !DX12RuntimeState::IsModsMasterEnabled())
 		return false;
 	binding->Clear();
 
@@ -2361,7 +2361,7 @@ bool DX12ModResolveExpandedPreSkinBufferWidth(
 {
 	if (outputByteWidth)
 		*outputByteWidth = 0;
-	if (!resource || !outputByteWidth)
+	if (!resource || !outputByteWidth || !DX12RuntimeState::IsModsMasterEnabled())
 		return false;
 
 	DX12ExpandedPreSkinBufferPrivateData info;
@@ -6638,7 +6638,7 @@ bool DX12ModResolvePreSkinOutputResizeByGpuVa(
 	ID3D12GraphicsCommandList *commandList,
 	UINT64 viewGpuVa, DX12PreSkinOutputResizeBinding *binding)
 {
-	if (!viewGpuVa || !binding)
+	if (!viewGpuVa || !binding || !DX12RuntimeState::IsModsMasterEnabled())
 		return false;
 	binding->Clear();
 	IUnknown *commandListIdentity =
@@ -6686,7 +6686,8 @@ bool DX12ModResolvePreSkinOutputResizeByGpuVa(
 
 UINT64 DX12ModGetPreSkinOutputResizeGeneration()
 {
-	return gPreSkinOutputResizeGeneration.load(std::memory_order_acquire);
+	const UINT64 gen = gPreSkinOutputResizeGeneration.load(std::memory_order_acquire);
+	return DX12RuntimeState::IsModsMasterEnabled() ? gen : (gen ^ 0x5555555555555555ull);
 }
 
 
@@ -6759,6 +6760,8 @@ void ClearPreSkinOutputResizeCacheRangesLocked()
 // false without losing a redirect.
 bool DX12ModHasPreSkinIaRedirectTargets()
 {
+	if (!DX12RuntimeState::IsModsMasterEnabled())
+		return false;
 	if (DX12ModHasUnenumerablePreSkinRedirectTargets())
 		return true;
 	if (gHasPreSkinOutputResizeBindings.load(std::memory_order_acquire) ||
@@ -6813,6 +6816,8 @@ static void AppendPreSkinSnapshotRange(
 bool DX12ModMayNeedPreSkinIaRedirectForViews(
 	const D3D12_VERTEX_BUFFER_VIEW *views, UINT count)
 {
+	if (!DX12RuntimeState::IsModsMasterEnabled())
+		return false;
 	if (DX12ModHasUnenumerablePreSkinRedirectTargets())
 		return true;
 	if (!views || !count)

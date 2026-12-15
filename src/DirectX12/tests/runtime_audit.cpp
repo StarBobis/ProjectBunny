@@ -1932,8 +1932,9 @@ void TestHuntingKeyBindings()
 		"fresh presses stay immediate in legacy files");
 	Require(poll(1170, {VK_NUMPAD2, VK_DECIMAL}) == mask(A::HuntNextCS) &&
 		!poll(1171, {VK_NUMPAD2, VK_DECIMAL, VK_LWIN}), "Decimal selects CS and Win suppresses defaults");
-	Require(poll(1200, {VK_F9, VK_F11, VK_F12}) ==
-		(mask(A::ShaderDump) | mask(A::ProfHudCycle) | mask(A::ProfHudFreeze)), "legacy diagnostic keys");
+	Require(poll(1200, {VK_F6, VK_F9, VK_F11, VK_F12}) ==
+		(mask(A::ModsToggle) | mask(A::ShaderDump) | mask(A::ProfHudCycle) | mask(A::ProfHudFreeze)),
+		"legacy diagnostic and master toggle keys");
 	poll(1300, {});
 
 	const std::wstring custom = L"next_pixelshader=R\nmark_pixelshader=R\nprevious_vertexshader=\n"
@@ -1978,6 +1979,7 @@ void TestHuntingKeyBindings()
 		{L"mark_vertexshader", A::HuntMarkVS}, {L"toggle_hunting", A::HuntToggle},
 		{L"done_hunting", A::HuntReset}, {L"analyse_frame", A::FrameAnalysis},
 		{L"monitor_performance", A::ProfHudCycle}, {L"freeze_performance_monitor", A::ProfHudFreeze},
+		{L"toggle_mods", A::ModsToggle},
 	};
 	std::wstring body = L"repeat_rate=0\n";
 	for (size_t i = 0; i < std::size(actions); ++i) {
@@ -2009,7 +2011,7 @@ void TestHuntingModes()
 	const auto root = directory / L"main.ini";
 	auto configure = [&](const char *mode) {
 		std::ofstream(root) << "[Hunting]\nhunting=" << mode << "\ntoggle_hunting=F16\n"
-			"reload_config=F15\nmonitor_performance=F14\nrepeat_rate=random(7)\n[Constants]\nglobal $at_load = hunting\n";
+			"reload_config=F15\nmonitor_performance=F14\ntoggle_mods=F13\nrepeat_rate=random(7)\n[Constants]\nglobal $at_load = hunting\n";
 	};
 	auto poll = [](int key) {
 		return DX12HuntingHotkeys::Instance().Poll([=](int vk) { return vk == key; }, GetTickCount64());
@@ -2027,8 +2029,10 @@ void TestHuntingModes()
 			DX12HuntIsEnabled() == (test.loaded == 1) && DX12HuntNeedsHotPath() == DX12HuntIsEnabled(),
 			"early Constants and active tracking agree with the installed mode");
 		poll(0);
-		Require(poll(VK_F15) == static_cast<LONG64>(Action::ModReload) && poll(VK_F14) == static_cast<LONG64>(Action::ProfHudCycle),
-			"reload and performance controls survive hard-disable");
+		Require(poll(VK_F15) == static_cast<LONG64>(Action::ModReload) &&
+			poll(VK_F14) == static_cast<LONG64>(Action::ProfHudCycle) &&
+			poll(VK_F13) == static_cast<LONG64>(Action::ModsToggle),
+			"reload, performance, and mods toggle controls survive hard-disable");
 		Require(poll(VK_F16) == (test.keys ? static_cast<LONG64>(Action::HuntToggle) : 0),
 			"only a registered Hunting toggle reaches dispatch");
 		// A toggle already queued before reload must also respect hard-disable.
@@ -2076,10 +2080,18 @@ void TestHuntingKeyDispatch(ID3D12PipelineState *pipeline, UINT64 csHash)
 	Require(poll({VK_F4}), "rebound done_hunting dispatched");
 	DX12HuntComposeOverlayText(overlay, std::size(overlay));
 	Require(wcsstr(overlay, expected) == nullptr && wcsstr(overlay, L"CS:0/0"), "reset ends the focused search");
-	std::ofstream(root, std::ios::app) << "toggle_hunting=F6\n";
+	// Default toggle_mods=F6 works while hunting is on/off without touching hunting state.
+	poll({});
+	Require(poll({VK_F6}) && !DX12RuntimeState::IsModsMasterEnabled() && DX12ModGetHotPathFlags() == 0,
+		"default F6 master toggle suspends mod hot-path flags");
+	poll({});
+	Require(poll({VK_F6}) && DX12RuntimeState::IsModsMasterEnabled(),
+		"second F6 press restores modsMasterEnabled");
+	std::ofstream(root, std::ios::app) << "toggle_hunting=F6\ntoggle_mods=F7\n";
 	Require(DX12ModRuntimeReload(), "publish rebound key on reload");
 	poll({});
-	Require(!poll({VK_F2}) && poll({VK_F6}) && !DX12HuntIsEnabled(), "new binding replaces the old one");
+	Require(!poll({VK_F2}) && poll({VK_F6}) && !DX12HuntIsEnabled() && DX12RuntimeState::IsModsMasterEnabled(),
+		"new binding replaces the old one");
 	std::filesystem::remove(root);
 	std::filesystem::remove(dir);
 }
@@ -2093,7 +2105,7 @@ void TestWipeUserConfig()
 	const auto second = dir / L"second.ini";
 	auto configure = [&](const char *owner, const char *include = "") {
 		std::ofstream(root) << "[Include]\nuser_config=" << owner << "\n" << include <<
-			"[Hunting]\nreload_config=no_modifiers F6\nwipe_user_config=ctrl alt no_shift F7\n"
+			"[Hunting]\nreload_config=no_modifiers F6\ntoggle_mods=\nwipe_user_config=ctrl alt no_shift F7\n"
 			"[Constants]\nglobal persist $choice=3\nglobal locked $fixed=7\n";
 	};
 	auto press = [](std::initializer_list<int> keys) {

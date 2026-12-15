@@ -154,7 +154,8 @@ uint64_t DX12ModHashShaderBytecode(const void *data, size_t size)
 
 bool DX12ModHasShaderFixes()
 {
-	return gHasShaderFixCandidates.load(std::memory_order_acquire) &&
+	return DX12RuntimeState::IsModsMasterEnabled() &&
+		gHasShaderFixCandidates.load(std::memory_order_acquire) &&
 		DX12StageGates::Enabled(DX12StageGates::Gate::ModShaderPso);
 }
 
@@ -173,7 +174,8 @@ bool DX12ModNeedsShaderDescriptorTracking()
 
 bool DX12ModHasActiveTextureOverrides()
 {
-	return DX12StageGates::Enabled(DX12StageGates::Gate::ModExecute) &&
+	return DX12RuntimeState::IsModsMasterEnabled() &&
+		   DX12StageGates::Enabled(DX12StageGates::Gate::ModExecute) &&
 		   gHasTextureOverrides != 0 &&
 		   gHasShaderTriggeredTextureOverrides != 0;
 }
@@ -181,7 +183,9 @@ bool DX12ModHasActiveTextureOverrides()
 
 bool DX12ModHasConfiguredTextureOverrides()
 {
-	return gHasTextureOverrides != 0 && DX12StageGates::Enabled(DX12StageGates::Gate::ModExecute);
+	return DX12RuntimeState::IsModsMasterEnabled() &&
+		   gHasTextureOverrides != 0 &&
+		   DX12StageGates::Enabled(DX12StageGates::Gate::ModExecute);
 }
 
 
@@ -195,7 +199,7 @@ bool DX12ModNeedsPresentReplacement()
 UINT32 DX12ModGetHotPathFlags()
 {
 	using namespace DX12StageGates;
-	if (!Enabled(Gate::ModExecute))
+	if (!Enabled(Gate::ModExecute) || !DX12RuntimeState::IsModsMasterEnabled())
 		return 0;
 	UINT32 flags = 0;
 	const bool hasShaderOverrides =
