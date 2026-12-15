@@ -273,6 +273,8 @@ public:
 		indexBuffer = D3D12_INDEX_BUFFER_VIEW();
 		vertexBufferStartSlot = 0;
 		vertexBuffers.clear();
+		hasPerDrawIaOverride = false;
+		uavIaBarriers.clear();
 		queuedPostTextureOverrides.clear();
 		postCommandLists.clear();
 		dynamicDrawPost.reset();
@@ -334,10 +336,45 @@ public:
 	std::optional<DX12GpuDrawGate> gpuDrawGate;
 	bool geometryOnSrvFailure = false;
 	bool indirectDrawPreparationFailed = false;
+	struct UavIaBarrier
+	{
+		Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+		D3D12_RESOURCE_STATES restingState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+		D3D12_RESOURCE_STATES iaState = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+	};
+
+	struct IaOverrideState
+	{
+		bool hasIndexBuffer = false;
+		D3D12_INDEX_BUFFER_VIEW indexBuffer = {};
+		UINT vertexBufferStartSlot = 0;
+		std::vector<D3D12_VERTEX_BUFFER_VIEW> vertexBuffers;
+		std::vector<UavIaBarrier> uavIaBarriers;
+	};
+
+	void AddUavIaBarrier(ID3D12Resource *resource, D3D12_RESOURCE_STATES restingState, D3D12_RESOURCE_STATES iaState)
+	{
+		if (!resource || restingState == iaState)
+			return;
+		for (auto &existing : uavIaBarriers) {
+			if (existing.resource.Get() == resource) {
+				existing.iaState |= iaState;
+				return;
+			}
+		}
+		UavIaBarrier entry;
+		entry.resource = resource;
+		entry.restingState = restingState;
+		entry.iaState = iaState;
+		uavIaBarriers.push_back(std::move(entry));
+	}
+
 	bool hasIndexBuffer = false;
 	D3D12_INDEX_BUFFER_VIEW indexBuffer = {};
 	UINT vertexBufferStartSlot = 0;
 	std::vector<D3D12_VERTEX_BUFFER_VIEW> vertexBuffers;
+	bool hasPerDrawIaOverride = false;
+	std::vector<UavIaBarrier> uavIaBarriers;
 	std::vector<QueuedTextureOverridePost> queuedPostTextureOverrides;
 	std::vector<std::wstring> postCommandLists;
 	std::shared_ptr<const Bunny::DynamicShaderDrawMatch> dynamicDrawPost;
@@ -370,6 +407,7 @@ public:
 		bool unbindRenderTargets = false;
 		std::shared_ptr<const OutputOverrideState> outputOverride;
 		std::shared_ptr<const StreamOutputOverrideState> streamOutputOverride;
+		std::shared_ptr<const IaOverrideState> iaOverride;
 		std::optional<D3D12_VIEWPORT> viewportOverride;
 		std::vector<GraphicsRootCbvPatch> graphicsRootCbvPatches;
 		bool beforeOriginal = false;

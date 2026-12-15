@@ -789,11 +789,70 @@ public:
 		}
 	}
 
+	std::shared_ptr<const DX12ModIaReplacement::IaOverrideState> SnapshotCurrentIaOverride() const
+	{
+		auto state = std::make_shared<DX12ModIaReplacement::IaOverrideState>();
+		if (!mReplacement)
+			return state;
+		state->hasIndexBuffer = mReplacement->hasIndexBuffer;
+		state->indexBuffer = mReplacement->indexBuffer;
+		state->vertexBufferStartSlot = mReplacement->vertexBufferStartSlot;
+		state->vertexBuffers = mReplacement->vertexBuffers;
+		for (const auto &barrier : mReplacement->uavIaBarriers) {
+			if (!barrier.resource)
+				continue;
+			const UINT64 baseVa = barrier.resource->GetGPUVirtualAddress();
+			const UINT64 endVa = baseVa + barrier.resource->GetDesc().Width;
+			bool referenced = state->hasIndexBuffer &&
+				state->indexBuffer.BufferLocation >= baseVa &&
+				state->indexBuffer.BufferLocation < endVa;
+			if (!referenced) {
+				for (const auto &vb : state->vertexBuffers) {
+					if (vb.BufferLocation >= baseVa && vb.BufferLocation < endVa) {
+						referenced = true;
+						break;
+					}
+				}
+			}
+			if (referenced)
+				state->uavIaBarriers.push_back(barrier);
+		}
+		return state;
+	}
+
+	void PrepareForIaMutation()
+	{
+		if (!mReplacement || mReplacement->draws.empty()) {
+			mCurrentIaOverride.reset();
+			return;
+		}
+		observedDynamicCommandState = true;
+		if (!mReplacement->hasPerDrawIaOverride) {
+			if (mPendingResourceViews && !mPendingResourceViews->empty()) {
+				mChanged |= ApplyPendingResourceViewsForCommandList(mDevice, mCommandList, mCurrentIaState,
+					*mPendingResourceViews, mReplacement);
+				mPendingResourceViews->clear();
+			}
+			const auto preSplit = SnapshotCurrentIaOverride();
+			for (auto &existingDraw : mReplacement->draws) {
+				if (!existingDraw.iaOverride)
+					existingDraw.iaOverride = preSplit;
+			}
+			mReplacement->hasPerDrawIaOverride = true;
+		}
+		mCurrentIaOverride.reset();
+	}
+
 	void AppendOrderedDraw(DX12ModIaReplacement::DrawCall draw)
 	{
 		FlushInputLayout();
 		draw.callerPipeline = mActiveLayoutPipeline;
 		draw.unbindRenderTargets = mUnbindRenderTargets;
+		if (mReplacement && mReplacement->hasPerDrawIaOverride) {
+			if (!mCurrentIaOverride)
+				mCurrentIaOverride = SnapshotCurrentIaOverride();
+			draw.iaOverride = mCurrentIaOverride;
+		}
 		if (mOutputOverride.Any())
 			draw.outputOverride = std::make_shared<const DX12ModIaReplacement::OutputOverrideState>(mOutputOverride);
 		if (mStreamOutputOverride.Any())
@@ -853,10 +912,12 @@ public:
 		const std::wstring &indexResource,
 		const std::vector<DX12CompiledVertexResourceBinding> &vertexResources)
 	{
-		if (!indexResource.empty() || !vertexResources.empty())
+		if (!indexResource.empty() || !vertexResources.empty()) {
 			InvalidateTargetCaches();
+			PrepareForIaMutation();
+		}
 		ApplyIaStateResourceOverrides(indexResource, vertexResources);
-		if (mPendingResourceViews) {
+		if (mPendingResourceViews && (!mReplacement || !mReplacement->hasPerDrawIaOverride)) {
 			const bool scoped = std::any_of(vertexResources.begin(), vertexResources.end(), [this](const auto &binding) {
 				return DX12FindComputeVertexBuffer(mCommandList, mComputeSession.get(), binding.resource);
 			});
@@ -870,6 +931,8 @@ public:
 		}
 		mChanged |= AppendResourceViewsForCommandList(
 			mDevice, mCommandList, mCurrentIaState, indexResource, vertexResources, mReplacement, mComputeSession.get());
+		if (mReplacement && !mReplacement->uavIaBarriers.empty())
+			observedDynamicCommandState = true;
 	}
 
 	void ApplyIaStateResourceOverrides(
@@ -3608,6 +3671,7 @@ public:
 		if (!DX12ResolveBufferRegionRef(mDevice, mCommandList, copy.source, srcTarget, *region,
 				false, copy.IsRaw(), *mComputeSession, snap, vbView, ibView, allocation) || !snap.resource)
 			return;
+		PrepareForIaMutation();
 		if (!vbSlot) {
 			const auto fallback = mCurrentIaState.hasIndexBuffer && mCurrentIaState.indexView.Format != DXGI_FORMAT_UNKNOWN ?
 				mCurrentIaState.indexView.Format : DXGI_FORMAT_R32_UINT;
@@ -4115,6 +4179,7 @@ public:
 	uint32_t mNullOutputMask = 0;
 	DX12ModIaReplacement::OutputOverrideState mOutputOverride;
 	DX12ModIaReplacement::StreamOutputOverrideState mStreamOutputOverride;
+	std::shared_ptr<const DX12ModIaReplacement::IaOverrideState> mCurrentIaOverride;
 	std::optional<D3D12_VIEWPORT> mViewportOverride;
 	std::vector<DX12ModIaReplacement::GraphicsRootCbvPatch> mGraphicsRootCbvPatches;
 	bool mDescriptorTextureOverrideCachePrebuilt = false;

@@ -1358,9 +1358,13 @@ void AddRefIaResourceViewSnapshot(DX12IaResourceViewSnapshot *snapshot)
 
 static ID3D12Resource *SelectIaAllocation(const DX12LoadedResource &resource)
 {
+	if (resource.uavResource && resource.uavByteWidth)
+		return resource.uavResource;
 	if (resource.srvResource && resource.srvByteWidth > resource.byteWidth)
 		return resource.srvResource;
-	return resource.resource;
+	if (resource.resource)
+		return resource.resource;
+	return nullptr;
 }
 
 void DX12CommandListExecutor::RememberIaAllocation(std::optional<unsigned> vertexSlot, const std::wstring &name, ID3D12Resource *written)
@@ -1400,8 +1404,17 @@ static void SnapshotIaResourceViewMetadata(
 	// Resolve the selected resource's width under the same lock as its pointer.
 	// Keep the existing UAV/SRV alias precedence and UINT saturation rules.
 	snapshot->byteWidth = IaViewByteWidthForResource(resource, snapshot->resource);
-	snapshot->stride = resource.stride;
-	snapshot->format = resource.format;
+	if (resource.uavResource && snapshot->resource == resource.uavResource) {
+		snapshot->stride = resource.uavStride ? resource.uavStride : resource.stride;
+		snapshot->format = resource.uavFormat != DXGI_FORMAT_UNKNOWN ? resource.uavFormat : resource.format;
+		snapshot->isPersistentUav = true;
+		snapshot->stateBefore = resource.uavState;
+		snapshot->transitionToIa = false;
+	} else {
+		snapshot->stride = resource.stride;
+		snapshot->format = resource.format;
+		snapshot->isPersistentUav = false;
+	}
 }
 
 
@@ -1620,7 +1633,12 @@ bool AppendResourceViewsForCommandList(
 			AddRefIaResourceViewSnapshot(&snapshot);
 		}
 		if (snapshot.resource) {
-			ApplyIaResourceBarriers(commandList, snapshot, true);
+			if (snapshot.isPersistentUav) {
+				replacement->AddUavIaBarrier(
+					snapshot.resource, snapshot.stateBefore, D3D12_RESOURCE_STATE_INDEX_BUFFER);
+			} else {
+				ApplyIaResourceBarriers(commandList, snapshot, true);
+			}
 			replacement->indexBuffer.BufferLocation = snapshot.resource->GetGPUVirtualAddress() + byteOffset;
 			replacement->indexBuffer.SizeInBytes =
 				snapshot.byteWidth;
@@ -1702,7 +1720,12 @@ bool AppendResourceViewsForCommandList(
 					ReleaseIaResourceViewSnapshot(&snapshot);
 					continue;
 				}
-				ApplyIaResourceBarriers(commandList, snapshot, false);
+				if (snapshot.isPersistentUav) {
+					replacement->AddUavIaBarrier(
+						snapshot.resource, snapshot.stateBefore, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+				} else {
+					ApplyIaResourceBarriers(commandList, snapshot, false);
+				}
 				D3D12_VERTEX_BUFFER_VIEW &view =
 					replacement->vertexBuffers[item.slot - replacement->vertexBufferStartSlot];
 				view.BufferLocation = snapshot.resource->GetGPUVirtualAddress() + byteOffset;

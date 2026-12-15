@@ -3277,6 +3277,7 @@ public:
 	UINT stride = 0;
 	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
 	bool transitionToIa = false;
+	bool isPersistentUav = false;
 	D3D12_RESOURCE_STATES stateBefore = D3D12_RESOURCE_STATE_COMMON;
 	bool retained = false;
 };

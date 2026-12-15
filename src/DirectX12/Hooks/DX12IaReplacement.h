@@ -402,19 +402,115 @@ public:
 		return view && view->BufferLocation ? migoto::IndexCount(view->SizeInBytes, 0, view->Format) : 0;
 	}
 
+	static void ApplyUavIaBarriers(
+		ID3D12GraphicsCommandList *commandList,
+		const std::vector<DX12ModIaReplacement::UavIaBarrier> &barriers,
+		bool toIa)
+	{
+		if (!commandList || barriers.empty())
+			return;
+		std::vector<D3D12_RESOURCE_BARRIER> transitions;
+		transitions.reserve(barriers.size());
+		for (const auto &entry : barriers) {
+			if (!entry.resource || entry.restingState == entry.iaState)
+				continue;
+			D3D12_RESOURCE_BARRIER b = {};
+			b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+			b.Transition.pResource = entry.resource.Get();
+			b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+			b.Transition.StateBefore = toIa ? entry.restingState : entry.iaState;
+			b.Transition.StateAfter = toIa ? entry.iaState : entry.restingState;
+			transitions.push_back(b);
+		}
+		if (!transitions.empty())
+			commandList->ResourceBarrier(static_cast<UINT>(transitions.size()), transitions.data());
+	}
+
+	static void ApplyIaOverrideViews(
+		ID3D12GraphicsCommandList *commandList,
+		const DX12IaReplacementExecutorCallbacks *callbacks,
+		const DX12ModIaReplacement::IaOverrideState &state)
+	{
+		if (!commandList || !callbacks)
+			return;
+		ApplyUavIaBarriers(commandList, state.uavIaBarriers, true);
+		if (state.hasIndexBuffer && callbacks->setIndexBuffer) {
+			DX12CommandListRuntime::RememberIndexBuffer(commandList, &state.indexBuffer);
+			callbacks->setIndexBuffer(commandList, &state.indexBuffer);
+		}
+		if (!state.vertexBuffers.empty() && callbacks->setVertexBuffers) {
+			const UINT count = static_cast<UINT>(state.vertexBuffers.size());
+			UINT runStart = 0;
+			while (runStart < count) {
+				while (runStart < count &&
+				       !DX12IaBufferViewUtils::IsVertexBufferBound(state.vertexBuffers[runStart]))
+					++runStart;
+				if (runStart >= count)
+					break;
+				UINT runEnd = runStart + 1;
+				while (runEnd < count &&
+				       DX12IaBufferViewUtils::IsVertexBufferBound(state.vertexBuffers[runEnd]))
+					++runEnd;
+				const UINT slot = state.vertexBufferStartSlot + runStart;
+				const UINT runCount = runEnd - runStart;
+				const D3D12_VERTEX_BUFFER_VIEW *views = state.vertexBuffers.data() + runStart;
+				DX12CommandListRuntime::RememberVertexBuffers(commandList, slot, runCount, views);
+				callbacks->setVertexBuffers(commandList, slot, runCount, views);
+				runStart = runEnd;
+			}
+		}
+	}
+
+	static void RestoreIaOverrideViews(
+		ID3D12GraphicsCommandList *commandList,
+		const DX12IaReplacementExecutorCallbacks *callbacks,
+		const DX12ModIaReplacement::IaOverrideState &state,
+		const DX12ActiveIaState &originalState)
+	{
+		if (!commandList || !callbacks)
+			return;
+		if (state.hasIndexBuffer && callbacks->setIndexBuffer) {
+			DX12CommandListRuntime::RememberIndexBuffer(commandList,
+				originalState.hasIndexBuffer ? &originalState.indexBuffer : nullptr);
+			callbacks->setIndexBuffer(commandList,
+				originalState.hasIndexBuffer ? &originalState.indexBuffer : nullptr);
+		}
+		if (!state.vertexBuffers.empty() && callbacks->setVertexBuffers) {
+			D3D12_VERTEX_BUFFER_VIEW restore[32] = {};
+			const UINT start = state.vertexBufferStartSlot;
+			const UINT count = static_cast<UINT>(state.vertexBuffers.size());
+			for (UINT i = 0; i < count && start + i < ARRAYSIZE(originalState.vertexBuffers); ++i)
+				restore[i] = originalState.hasVertexBuffer[start + i] ?
+					originalState.vertexBuffers[start + i] : D3D12_VERTEX_BUFFER_VIEW();
+			DX12CommandListRuntime::RememberVertexBuffers(commandList, start, count, restore);
+			callbacks->setVertexBuffers(commandList, start, count, restore);
+		}
+		ApplyUavIaBarriers(commandList, state.uavIaBarriers, false);
+	}
+
 	UINT AutomaticDrawCount(bool indexed, const DX12ModIaReplacement &replacement,
-		const DX12ActiveIaState &activeIa) const
+		const DX12ActiveIaState &activeIa,
+		const DX12ModIaReplacement::IaOverrideState *iaOverride = nullptr) const
 	{
 		if (indexed) {
 			const D3D12_INDEX_BUFFER_VIEW *view = activeIa.hasIndexBuffer ? &activeIa.indexBuffer : nullptr;
-			if (replacement.hasIndexBuffer && callbacks->setIndexBuffer)
+			if (iaOverride) {
+				if (iaOverride->hasIndexBuffer && callbacks->setIndexBuffer)
+					view = &iaOverride->indexBuffer;
+			} else if (replacement.hasIndexBuffer && callbacks->setIndexBuffer) {
 				view = &replacement.indexBuffer;
+			}
 			return IndexCount(view);
 		}
 		const D3D12_VERTEX_BUFFER_VIEW *view = activeIa.hasVertexBuffer[0] ? &activeIa.vertexBuffers[0] : nullptr;
-		if (replacement.vertexBufferStartSlot == 0 && !replacement.vertexBuffers.empty() &&
-			callbacks->setVertexBuffers && DX12IaBufferViewUtils::IsVertexBufferBound(replacement.vertexBuffers.front()))
+		if (iaOverride) {
+			if (iaOverride->vertexBufferStartSlot == 0 && !iaOverride->vertexBuffers.empty() &&
+				callbacks->setVertexBuffers && DX12IaBufferViewUtils::IsVertexBufferBound(iaOverride->vertexBuffers.front()))
+				view = &iaOverride->vertexBuffers.front();
+		} else if (replacement.vertexBufferStartSlot == 0 && !replacement.vertexBuffers.empty() &&
+			callbacks->setVertexBuffers && DX12IaBufferViewUtils::IsVertexBufferBound(replacement.vertexBuffers.front())) {
 			view = &replacement.vertexBuffers.front();
+		}
 		return VertexCount(view);
 	}
 
@@ -553,6 +649,7 @@ public:
 		std::optional<DX12OrderedDrawBatch> batch;
 		size_t batchFirst = 0;
 		size_t batchLast = 0;
+		const DX12ModIaReplacement::IaOverrideState *activeIaOverride = nullptr;
 		const size_t last = (std::min)(end, replacement.draws.size());
 		const DX12GpuTimeline::Scope gpu(commandList, DX12GpuTimeline::Kind::ModDraw, L"replacement draws",
 			originalDraw ? originalDraw->indexCount : 0, first < last ? last - first : 0);
@@ -561,7 +658,7 @@ public:
 			if (draw.beforeOriginal != beforeOriginal)
 				continue;
 			if (draw.indirect && draw.indexed &&
-				!draw.indirect->ValidateIndexRange(commandList, AutomaticDrawCount(true, replacement, activeIa)))
+				!draw.indirect->ValidateIndexRange(commandList, AutomaticDrawCount(true, replacement, activeIa, draw.iaOverride.get())))
 				continue;
 			UINT count = draw.count;
 			UINT start = draw.start;
@@ -583,12 +680,20 @@ public:
 			} else if (draw.autoCount) {
 				if (!draw.explicitInstances && !originalDraw)
 					continue;
-				count = AutomaticDrawCount(draw.indexed, replacement, activeIa);
+				count = AutomaticDrawCount(draw.indexed, replacement, activeIa, draw.iaOverride.get());
 				if (!count)
 					continue;
 			} else {
 				if (!draw.count && !draw.explicitInstances && !draw.indirect)
 					continue;
+			}
+
+			if (replacement.hasPerDrawIaOverride && draw.iaOverride.get() != activeIaOverride) {
+				if (activeIaOverride)
+					RestoreIaOverrideViews(commandList, callbacks, *activeIaOverride, activeIa);
+				activeIaOverride = draw.iaOverride.get();
+				if (activeIaOverride)
+					ApplyIaOverrideViews(commandList, callbacks, *activeIaOverride);
 			}
 
 			std::optional<DX12ModIaReplacement> drawSrvState;
@@ -628,6 +733,7 @@ public:
 				while (runEnd < runCap) {
 					const auto &next = replacement.draws[runEnd];
 					if (next.beforeOriginal != beforeOriginal || next.directBatchDrawCount || next.batchWithNext ||
+						next.iaOverride != draw.iaOverride ||
 						next.requiresCallerPipeline || next.callerPipeline || next.blendFactorMask ||
 						next.scissorEnable.has_value() || next.unbindRenderTargets ||
 						next.indirect || next.fromCaller || next.autoCount || !next.count ||
@@ -687,6 +793,8 @@ public:
 				batch.reset();
 			}
 		}
+		if (activeIaOverride)
+			RestoreIaOverrideViews(commandList, callbacks, *activeIaOverride, activeIa);
 	}
 };
 
@@ -719,8 +827,10 @@ public:
 
 	void Apply(const DX12ModIaReplacement &replacement) const
 	{
-		if (!commandList || !callbacks)
+		if (!commandList || !callbacks || replacement.hasPerDrawIaOverride)
 			return;
+
+		DX12IaReplacementDrawExecutor::ApplyUavIaBarriers(commandList, replacement.uavIaBarriers, true);
 
 		if (replacement.hasIndexBuffer && callbacks->setIndexBuffer) {
 			DX12CommandListRuntime::RememberIndexBuffer(commandList, &replacement.indexBuffer);
@@ -759,7 +869,7 @@ public:
 		const DX12ModIaReplacement &replacement,
 		const DX12ActiveIaState &originalState) const
 	{
-		if (!commandList || !callbacks)
+		if (!commandList || !callbacks || replacement.hasPerDrawIaOverride)
 			return;
 
 		if (replacement.hasIndexBuffer && callbacks->setIndexBuffer) {
@@ -779,6 +889,8 @@ public:
 			DX12CommandListRuntime::RememberVertexBuffers(commandList, start, count, restore);
 			callbacks->setVertexBuffers(commandList, start, count, restore);
 		}
+
+		DX12IaReplacementDrawExecutor::ApplyUavIaBarriers(commandList, replacement.uavIaBarriers, false);
 	}
 };
 
