@@ -14,16 +14,22 @@ spec.loader.exec_module(mcp)
 
 
 def recorded_stages(call):
+    # Let the workload advance through another Present before the fixed trace window.
+    frame = call("status")["present"]
+    mcp.until(lambda: call("status")["present"], lambda current: current > frame)
     call("submit_wake_trace", thread="WakeProbeSemaphore", duration_ms=850,
          cpu_stages=True, descriptor_details=True)
     trace = mcp.until(lambda: call("submit_wake_status"), lambda reply: reply["state"] == "complete")
     stages = set()
+    submits = 0
     offset = 0
     while offset < trace["events"]:
         page = call("submit_wake_events", trace_id=trace["trace_id"], offset=offset)
         mcp.require(page["next_offset"] > offset, page)
         offset = page["next_offset"]
+        submits += sum(row["call"] == "ExecuteCommandLists" for row in page["events"])
         stages.update(s["stage"] for row in page["events"] for s in row.get("cpu_stages", []) if s["calls"])
+    print(json.dumps({"trace": trace["trace_id"], "events": trace["events"], "submits": submits}), flush=True)
     return stages
 
 

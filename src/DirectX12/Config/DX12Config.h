@@ -4956,14 +4956,15 @@ struct FileTexturePool {
 		return indexTable[*slot].lastUpdateFrame;
 	}
 
-	CommandFrameLimit *SlotFrameLimit(size_t slot)
+	// A metadata replacement can clear slotLimits after the caller releases gModLock.
+	std::shared_ptr<CommandFrameLimit> SlotFrameLimit(size_t slot)
 	{
 		if (maxCopiesPerFrame <= 0)
 			return nullptr;
 		auto &entry = slotLimits[slot];
 		if (!entry)
 			entry = std::make_shared<CommandFrameLimit>(maxCopiesPerFrame);
-		return entry.get();
+		return entry;
 	}
 
 	void ResetAllSlotLimits()

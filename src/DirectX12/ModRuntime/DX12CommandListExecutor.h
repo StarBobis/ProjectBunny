@@ -69,7 +69,7 @@ bool DX12IsGeneralResourcePool(const Bunny::TexturePoolOperand &operand, UINT64 
 
 bool DX12ResolveGeneralPoolSlotName(const Bunny::TexturePoolOperand &operand, const std::wstring &iniNamespace,
 	MigotoCommandVmUtils::State &vm, UINT64 generation, bool write, bool useRingIndex,
-	std::wstring &outSlotResourceName, Bunny::CommandFrameLimit **outSlotLimit = nullptr);
+	std::wstring &outSlotResourceName, std::shared_ptr<Bunny::CommandFrameLimit> *outSlotLimit = nullptr);
 
 bool AppendResourceViewsForCommandList(
 	ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
@@ -3595,11 +3595,11 @@ public:
 					srcTarget.kind == Bunny::CommandListTargetKind::StreamOutput;
 				if (generalDest) {
 					std::wstring dstSlotName;
-					Bunny::CommandFrameLimit *slotLim = nullptr;
+					std::shared_ptr<Bunny::CommandFrameLimit> slotLimit;
 					if (!DX12ResolveGeneralPoolSlotName(ref.destination, action.iniNamespace, vm,
-							mReloadGeneration, true, false, dstSlotName, &slotLim))
+							mReloadGeneration, true, false, dstSlotName, &slotLimit))
 						return;
-					Bunny::ResourceCopyAdmission slotAdm(slotLim);
+					Bunny::ResourceCopyAdmission slotAdm(slotLimit.get());
 					const bool isCopyDesc = Bunny::HasCopyOption(action.copyOptions, Bunny::ResourceCopyOptionFlags::CopyDesc);
 					if (srcTarget.kind == Bunny::CommandListTargetKind::VertexBuffer ||
 						srcTarget.kind == Bunny::CommandListTargetKind::IndexBuffer ||

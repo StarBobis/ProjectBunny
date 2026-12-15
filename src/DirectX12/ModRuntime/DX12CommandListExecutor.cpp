@@ -2309,11 +2309,11 @@ bool DX12IsGeneralResourcePool(const Bunny::TexturePoolOperand &operand, UINT64 
 
 bool DX12ResolveGeneralPoolSlotName(const Bunny::TexturePoolOperand &operand, const std::wstring &iniNamespace,
 	MigotoCommandVmUtils::State &vm, UINT64 generation, bool write, bool physical,
-	std::wstring &outResourceName, Bunny::CommandFrameLimit **outSlotLimit)
+	std::wstring &outResourceName, std::shared_ptr<Bunny::CommandFrameLimit> *outSlotLimit)
 {
 	outResourceName.clear();
 	if (outSlotLimit)
-		*outSlotLimit = nullptr;
+		outSlotLimit->reset();
 	if (operand.scopedPool.empty()) {
 		outResourceName = operand.name;
 		return !outResourceName.empty();
@@ -2441,7 +2441,7 @@ static std::optional<std::wstring> AccessTexturePoolSlot(const std::wstring &poo
 			ReleaseSRWLockExclusive(&gModLock);
 			return {};
 		}
-		if (auto *slotLim = pool.SlotFrameLimit(*slot); slotLim && !slotLim->Enter()) {
+		if (auto limit = pool.SlotFrameLimit(*slot); limit && !limit->Enter()) {
 			ReleaseSRWLockExclusive(&gModLock);
 			return {};
 		}
@@ -2683,7 +2683,7 @@ static void CopyTexturePoolRange(const Bunny::CommandListAction &action, MigotoC
 			const size_t srcSlot = source->PhysicalSlot(idx);
 			const size_t dstSlot = destination->PhysicalSlot(idx);
 			std::wstring srcResName, dstResName;
-			Bunny::CommandFrameLimit *slotLim = nullptr;
+			std::shared_ptr<Bunny::CommandFrameLimit> slotLimit;
 			AcquireSRWLockExclusive(&gModLock);
 			auto *srcPool = FindPoolRootLocked(source->name, source->name, generation);
 			auto *dstPool = FindPoolRootLocked(destination->name, destination->name, generation);
@@ -2697,12 +2697,12 @@ static void CopyTexturePoolRange(const Bunny::CommandListAction &action, MigotoC
 				dstResName = L"\x1f" + destination->name + L"[" + std::to_wstring(dstSlot) + L"]";
 				RegisterTexturePoolDefaultLocked(srcResName, srcPool->resource);
 				RegisterTexturePoolDefaultLocked(dstResName, dstPool->resource);
-				slotLim = dstPool->SlotFrameLimit(dstSlot);
+				slotLimit = dstPool->SlotFrameLimit(dstSlot);
 			}
 			ReleaseSRWLockExclusive(&gModLock);
 			if (srcResName.empty() || dstResName.empty())
 				continue;
-			Bunny::ResourceCopyAdmission slotAdm(slotLim);
+			Bunny::ResourceCopyAdmission slotAdm(slotLimit.get());
 			CopyGeneralPoolSlot(dstResName, srcResName, ref.isCopy, ref.isCopyDesc, ref.unlessNull,
 				device, list, session, generation, &slotAdm);
 		}
@@ -2833,10 +2833,10 @@ static void ApplyTexturePoolReference(const Bunny::CommandListAction &action, Mi
 				return;
 		}
 		std::wstring dstName;
-		Bunny::CommandFrameLimit *slotLim = nullptr;
-		if (!DX12ResolveGeneralPoolSlotName(ref.destination, action.iniNamespace, vm, generation, true, false, dstName, &slotLim))
+		std::shared_ptr<Bunny::CommandFrameLimit> slotLimit;
+		if (!DX12ResolveGeneralPoolSlotName(ref.destination, action.iniNamespace, vm, generation, true, false, dstName, &slotLimit))
 			return;
-		Bunny::ResourceCopyAdmission slotAdm(slotLim);
+		Bunny::ResourceCopyAdmission slotAdm(slotLimit.get());
 		Bunny::ResourceCopyAdmission *effectiveAdm = !ref.destination.scopedPool.empty() ? &slotAdm : admission;
 		CopyGeneralPoolSlot(dstName, srcName, ref.isCopy, ref.isCopyDesc, ref.unlessNull,
 			device, list, session, generation, effectiveAdm);

@@ -5108,6 +5108,66 @@ void TestPresetsOnPresent(ID3D12Device *device, IDXGISwapChain1 *chain, IDXGISwa
 		"the following Present can admit the scalar shader again");
 }
 
+void TestPoolSlotLimitLifetime(const std::filesystem::path &root)
+{
+	LoadPresentFixture(root,
+		"[PoolPinned]\ntype=Buffer\nstride=4\npool_size=1\npool_index_type=ring\nmax_copies_per_frame=1\n"
+		"[PoolReplacement]\ntype=Buffer\nstride=4\npool_size=2\npool_index_type=ring\nmax_copies_per_frame=1\n");
+	Bunny::TexturePoolOperand slot;
+	Bunny::CommandListAction replace;
+	Require(Bunny::ParseTexturePoolOperand(L"PoolPinned[1]", L"", slot, nullptr, true) &&
+		Bunny::MigotoCommandListParser::ParseActionFromEntry(L"poolpinned", L"copy_desc PoolReplacement", &replace) &&
+		replace.poolReference && replace.poolReference->directive == Bunny::PoolDirectiveKind::CopyMetadata,
+		"parse a limited slot and a whole-pool metadata replacement");
+	MigotoCommandVmUtils::State vm;
+	std::wstring name;
+	const auto generation = DX12ModGetReloadGenerationFast();
+	const auto resolve = [&](UINT64 expected, std::shared_ptr<Bunny::CommandFrameLimit> &owner) {
+		return DX12ResolveGeneralPoolSlotName(slot, L"", vm, expected, true, false, name, &owner);
+	};
+	std::shared_ptr<Bunny::CommandFrameLimit> current;
+	{
+		std::shared_ptr<Bunny::CommandFrameLimit> owner;
+		Require(resolve(generation, owner) && owner && name.ends_with(L"[0]"),
+			"index one wraps to the only physical slot");
+		Bunny::ResourceCopyAdmission pending(owner.get());
+		// Force the metadata change between resolving the slot and admitting the copy.
+		bool applied = false;
+		std::jthread writer([&replace, generation, &applied] {
+			MigotoCommandVmUtils::State writerVm;
+			applied = DX12CommandListExecutor::AssignNamedReference(replace, nullptr, nullptr, nullptr,
+				generation, nullptr, &writerVm);
+		});
+		writer.join();
+		Require(applied && resolve(generation, current) && current && name.ends_with(L"[1]"),
+			"the larger ring exposes physical slot one after copy_desc");
+		Require(pending.Enter() && !owner->Enter(),
+			"an admission already in progress remains valid across the metadata change");
+	}
+
+	const std::weak_ptr<Bunny::CommandFrameLimit> retired = current;
+	{
+		std::shared_ptr<Bunny::CommandFrameLimit> owner;
+		Require(resolve(generation, owner) && owner == current, "repeat resolution shares the slot quota");
+		Bunny::ResourceCopyAdmission pending(owner.get());
+		LoadPresentFixture(root,
+			"[PoolPinned]\ntype=Buffer\nstride=4\npool_size=2\npool_index_type=ring\nmax_copies_per_frame=2\n"
+			"[PoolUnlimited]\ntype=Buffer\nstride=4\npool_size=1\npool_index_type=ring\n",
+			DX12ModLoadReason::UserReload);
+		Require(!resolve(generation, current) && !current, "stale resolution drops the previous owner");
+		Require(resolve(DX12ModGetReloadGenerationFast(), current) && current && current != owner,
+			"reload publishes a new quota for the same physical slot");
+		Require(pending.Enter() && !owner->Enter(), "a delayed admission still uses its pre-reload quota");
+	}
+	Require(retired.expired(), "the previous quota is released after the delayed copy finishes");
+	Require(current->Enter() && current->Enter() && !current->Enter(),
+		"the reloaded slot has an independent two-copy allowance");
+	Bunny::TexturePoolOperand unlimited;
+	Require(Bunny::ParseTexturePoolOperand(L"PoolUnlimited[0]", L"", unlimited, nullptr, true) &&
+		DX12ResolveGeneralPoolSlotName(unlimited, L"", vm, DX12ModGetReloadGenerationFast(), true, false, name, &current) &&
+		!current, "an unlimited slot clears the previous owner");
+}
+
 void TestCustomShaderLimitConfiguration()
 {
 	Bunny::IniDocument ini;
@@ -5298,6 +5358,7 @@ void TestPresentCommandLists(ID3D12Device *device, ID3D12CommandQueue *queue, ID
 	Require(vm.Evaluate(L"$present_gate") == 1, "a standalone Present has no graphics draw to filter");
 
 	TestCustomShaderLimitConfiguration();
+	TestPoolSlotLimitLifetime(root);
 	const std::string limitFixture =
 		"global $ceiling=2\nglobal $entries=0\nglobal $posts=0\nglobal $other=0\n"
 		"[Present]\nrun=CommandListRepeat\nif 0\nreset_per_frame_limits=CustomShaderLimited\nendif\n"
