@@ -470,6 +470,8 @@ PoolSaved[0:2] = ref PoolPaint[-1:1] unless_null
 
 向缓冲池槽复制数据时，`ref`、`copy` 和 `copy_desc` 共用该槽的写入额度。额度用尽后，后续复制会保留该槽原有的引用。例如，额度为 2 时，连续两次成功的 `ref` 后再执行 `copy`，该槽仍指向第二次引用的资源。若非空缓冲已占用一次额度，随后因目标步长与源数据长度不兼容而复制失败，原引用也会保留，已用的额度不退还。
 
+缓冲池默认按需初始化。在绘制命令中首次读取 `PoolData[0]->size` 或 `PoolData[0]->HashRegion(0, 16)` 时，可以直接使用该池声明的缓冲数据，无需先写入槽位。FIFO 或空间池设置 `pool_allocate_slot_on_missing = 0` 时，未命中的键读取池模板，不占用物理槽，`->LastFrame` 返回 `0`。
+
 常用运行时语法：
 
 - **变量池读写**：支持 `$PoolName[expr] = val`、`pre $PoolName[expr] = val`、`post $PoolName[expr] = val`、`store = $PoolName[expr], src, idx` 及在任意表达式中读取 `$PoolName[expr]`。

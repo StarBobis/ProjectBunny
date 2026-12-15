@@ -7,6 +7,7 @@
 #include "DxgiFormatNames.h"
 #include "IniResourceData.h"
 #include "DX12ModRuntimeInternal.h"
+#include "DX12PoolResources.h"
 #include "DX12DHashGpu.h"
 #include "bounded_path_format.h"
 #include "DX12ShaderFixIndex.h"
@@ -3299,14 +3300,8 @@ bool DX12ModRuntimeLoad(
 					const uint32_t frameNo = timing.frameNumber >= 0.0f ? static_cast<uint32_t>(timing.frameNumber) : 0u;
 					AcquireSRWLockExclusive(&gModLock);
 					std::optional<std::wstring> slotName;
-					if (generation == gReloadGeneration || generation == gReloadGeneration + 1) {
-						auto *root = current->ResolveRoot();
-						const auto slot = root->SelectSlot(index, false, false, frameNo, timing.frameTime);
-						if (slot && !root->IsFileTextureTemplate()) {
-							const std::wstring candidate = L"\x1f" + root->name + L"[" + std::to_wstring(*slot) + L"]";
-							slotName = candidate;
-						}
-					}
+					if (generation == gReloadGeneration || generation == gReloadGeneration + 1)
+						slotName = ResolvePoolQueryNameLocked(*current, index, frameNo, timing.frameTime, generation == gReloadGeneration);
 					ReleaseSRWLockExclusive(&gModLock);
 					return slotName;
 				};

@@ -1,4 +1,5 @@
 #include "DX12Core.h"
+#include "ResourcePropertyResult.h"
 #include "DX12Hooks.h"
 #include "DX12Tracking.h"
 #include "DX12Runtime.h"
@@ -5273,6 +5274,9 @@ void TestIdentityGettersReflectionHashesAndDrawGate(ID3D12Device *device)
 		const float expectedSpatial = migoto::UInt32BitsToFloat(migoto::PackSpatialCellCoords(10.5f, 20.5f, 30.5f, 1.0f));
 		const float namedData[4] = { 1.0f, 2.0f, 3.0f, 4.0f };
 		const float expectedNamedHash = migoto::EncodeFloat30(migoto::HashUnsigned32(crc32c_hw(0, namedData, 16)));
+		const unsigned char zeroCrc[] = { 0xab, 0x9b, 0xe0, 0x9b };
+		ParityRequire(!crc32c_hw(0, zeroCrc, sizeof(zeroCrc)), "F9 zero CRC32C fixture");
+		WriteRawBufferFile(dir / L"zero_crc.buf", zeroCrc, sizeof(zeroCrc));
 
 		// 2a. cache_resource_data = constant_buffer (CB allowed, VB blocked) + SpatialHash -> Spatial Pool
 		{
@@ -5337,6 +5341,11 @@ void TestIdentityGettersReflectionHashesAndDrawGate(ID3D12Device *device)
 				L"global $h_vb = 0\n"
 				L"global $h_named = 0\n"
 				L"global $h_pool = 0\n"
+				L"global $h_zero_crc = 0\n"
+				L"[ResourceZeroCrc]\n"
+				L"type = Buffer\n"
+				L"format = R32_UINT\n"
+				L"filename = zero_crc.buf\n"
 				L"[ResourceNamedBuf]\n"
 				L"type = Buffer\n"
 				L"format = R32_FLOAT\n"
@@ -5352,6 +5361,7 @@ void TestIdentityGettersReflectionHashesAndDrawGate(ID3D12Device *device)
 				L"hash = " << psHex << L"\n"
 				L"$h_vb = vb0->HashRegion(0, 16)\n"
 				L"$h_named = ResourceNamedBuf->HashRegion(0, 16)\n"
+				L"$h_zero_crc = ResourceZeroCrc->HashRegion(0, 4)\n"
 				L"$h_pool = PoolData[0]->HashRegion(0, 16)\n";
 			out.close();
 
@@ -5367,8 +5377,114 @@ void TestIdentityGettersReflectionHashesAndDrawGate(ID3D12Device *device)
 				"vb0->HashRegion(0, 16) matches exact CRC32C float30");
 			ParityRequire(migoto::FloatToUInt32Bits(static_cast<float>(g[L"$h_named"])) == migoto::FloatToUInt32Bits(expectedNamedHash),
 				"ResourceNamedBuf->HashRegion(0, 16) matches exact CRC32C float30");
+			ParityRequire(g.at(L"$h_zero_crc") == ResourcePropertyResult::UNKNOWN, "HashRegion preserves zero CRC sentinel");
 			ParityRequire(migoto::FloatToUInt32Bits(static_cast<float>(g[L"$h_pool"])) == migoto::FloatToUInt32Bits(expectedNamedHash),
 				"PoolData[0]->HashRegion(0, 16) matches exact CRC32C float30");
+		}
+
+		// Reuse the same names across F10 with different bytes and a previously cleared alias.
+		const float replacementData[4] = { 5.0f, 6.0f, 7.0f, 8.0f };
+		const float aliasData[2] = { 9.0f, 10.0f };
+		std::vector<unsigned char> largeBuffer(65536);
+		for (size_t i = 0; i < largeBuffer.size(); ++i)
+			largeBuffer[i] = static_cast<unsigned char>(i * 37 + (i >> 8));
+		const auto expectedBits = [](const void *data, size_t offset, size_t count) {
+			const auto crc = crc32c_hw(0, static_cast<const unsigned char *>(data) + offset, count);
+			ParityRequire(crc != 0, "nonzero reference CRC for HashRegion");
+			return migoto::FloatToUInt32Bits(migoto::EncodeFloat30(migoto::HashUnsigned32(crc)));
+		};
+		for (const bool changed : {false, true}) {
+			const auto *named = changed ? replacementData : namedData;
+			const auto *pooled = changed ? namedData : replacementData;
+			largeBuffer[19] = changed ? 31 : 7;
+			WriteRawBufferFile(dir / L"region.buf", largeBuffer.data(), largeBuffer.size());
+			std::wofstream out(root);
+			out << L"[Rendering]\ncache_resource_data = none\n"
+				L"[Constants]\nglobal $h_initial = 0\nglobal $h_named_tail = 0\nglobal $h_alias = 0\n"
+				L"global $h_pool_tail = 0\nglobal $h_pool_alias = 0\nglobal $h_view = 0\n"
+				L"global $h_slice = 0\nglobal $h_zero = 0\nglobal $h_end = 0\nglobal $h_null = 0\n"
+				L"global $h_lazy = 0\nglobal $lazy_bytes = 0\nglobal $h_missing = 0\nglobal $missing_frame = -1\n"
+				L"global $format_before = 0\nglobal $format_after = 0\nglobal $missing_index = 0\nglobal $h_retained = 0\n"
+				L"global $h_short = 0\nglobal $h_direct = 0\nglobal $h_full = 0\n"
+				L"[ResourceRegionBytes]\ntype = Buffer\nformat = R32_UINT\nfilename = region.buf\n"
+				L"[ResourceNamedBuf]\ntype = Buffer\nformat = R32_FLOAT\ndata = "
+				<< (changed ? L"5.0 6.0 7.0 8.0" : L"1.0 2.0 3.0 4.0") << L"\n"
+				L"[ResourceHashAlias]\ntype = Buffer\nformat = R32_FLOAT\ndata = 9.0 10.0\n"
+				L"[ResourceHashWindow]\n"
+				L"[PoolData]\npool_size = 2\npool_index_type = ring\npool_lazy_initialization = 0\n"
+				L"type = Buffer\nformat = R32_FLOAT\ndata = "
+				<< (changed ? L"1.0 2.0 3.0 4.0" : L"5.0 6.0 7.0 8.0") << L"\n"
+				L"[PoolLazy]\npool_size = 3\ntype = Buffer\nformat = R32_FLOAT\ndata = "
+				<< (changed ? L"1.0 2.0 3.0 4.0" : L"5.0 6.0 7.0 8.0") << L"\n"
+				L"[PoolMissing]\npool_size = 2\npool_index_type = fifo\npool_allocate_slot_on_missing = 0\n"
+				L"type = Buffer\nformat = R32_FLOAT\ndata = 1.0 2.0 3.0 4.0\n"
+				L"[PoolNewTemplate]\npool_size = 2\npool_index_type = fifo\ntype = Buffer\nformat = R32_UINT\n"
+				L"[ShaderOverrideGfx]\nhash = " << psHex << L"\n"
+				L"$h_short = ResourceRegionBytes->HashRegion(1, 16383)\n"
+				L"$h_direct = ResourceRegionBytes->HashRegion(1, 16384)\n"
+				L"$h_full = ResourceRegionBytes->HashRegion(0, 65536)\n"
+				L"$h_lazy = PoolLazy[0]->HashRegion(1, 99)\n"
+				L"$lazy_bytes = PoolLazy[1]->size\n"
+				L"$h_missing = PoolMissing[93]->HashRegion(0, 16)\n"
+				L"$format_before = PoolMissing[93]->format\n"
+				L"$missing_index = PoolMissing[93]->Index\n"
+				L"PoolMissing = copy_desc PoolNewTemplate\n"
+				L"$format_after = PoolMissing[93]->format\n"
+				L"$h_retained = PoolMissing[93]->HashRegion(0, 16)\n"
+				L"$missing_frame = PoolMissing[93]->LastFrame\n"
+				L"$h_initial = ResourceHashAlias->HashRegion(0, 8)\n"
+				L"$h_named_tail = ResourceNamedBuf->HashRegion(1, 99)\n"
+				L"$h_pool_tail = PoolData[0]->HashRegion(1, 99)\n"
+				L"PoolData[1] = ref ResourceNamedBuf\n"
+				L"$h_pool_alias = PoolData[1]->HashRegion(1, 99)\n"
+				L"ResourceHashAlias = ref ResourceNamedBuf\n"
+				L"$h_alias = ResourceHashAlias->HashRegion(1, 99)\n"
+				L"ResourceHashWindow = ref ResourceHashAlias->Region(4, 8)\n"
+				L"ResourceHashAlias = null\n"
+				L"$h_view = ResourceHashWindow->size == 8 && @ResourceNamedBuf !== 0 && @ResourceHashWindow === @ResourceNamedBuf\n"
+				L"$h_slice = ResourceHashWindow->HashRegion(1, 99)\n"
+				L"$h_zero = ResourceNamedBuf->HashRegion(0, 0)\n"
+				L"$h_end = ResourceHashWindow->HashRegion(8, 1)\n"
+				L"$h_null = ResourceHashAlias->HashRegion(0, 8)\n";
+			out.close();
+			ParityRequire(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload),
+				"reload named HashRegion buffers, pool and Region reference");
+			DX12ModRefreshRuntimeStateAfterReload();
+			runGfxAndCs(cbA.Get());
+			std::unordered_map<std::wstring, double> values;
+			Vm::CopyGlobals(&values);
+			const auto bits = [&](const wchar_t *name) {
+				return migoto::FloatToUInt32Bits(static_cast<float>(values.at(name)));
+			};
+			ParityRequire(bits(L"$h_initial") == expectedBits(aliasData, 0, 8),
+				"F10 restores the alias's declared bytes after null");
+			ParityRequire(bits(L"$h_short") == expectedBits(largeBuffer.data(), 1, 16383) &&
+				bits(L"$h_direct") == expectedBits(largeBuffer.data(), 1, 16384) &&
+				bits(L"$h_full") == expectedBits(largeBuffer.data(), 0, largeBuffer.size()),
+				"unaligned and full resident HashRegion reads use current file bytes after reload");
+			const auto tail = expectedBits(named, 1, 15);
+			ParityRequire(bits(L"$h_named_tail") == tail && bits(L"$h_alias") == tail &&
+				bits(L"$h_pool_alias") == tail && bits(L"$h_pool_tail") == expectedBits(pooled, 1, 15),
+				"HashRegion clips unaligned named, aliased and pooled reads to the current buffer");
+			ParityRequire(values.at(L"$h_view") == 1 && bits(L"$h_slice") == expectedBits(named, 5, 7),
+				"Region keeps the original allocation and hashes only parent bytes 5 through 11 after alias clear");
+			ParityRequire(values.at(L"$h_zero") == -1 && values.at(L"$h_end") == -1 && values.at(L"$h_null") == -2,
+				"HashRegion distinguishes empty or out-of-window queries from an unbound alias");
+			ParityRequire(bits(L"$h_lazy") == expectedBits(pooled, 1, 15) && values.at(L"$lazy_bytes") == 16,
+				"first reads of different lazy pool slots resolve hash and byte size from the current template");
+			ParityRequire(bits(L"$h_missing") == migoto::FloatToUInt32Bits(expectedNamedHash) &&
+				values.at(L"$missing_index") == -1 && values.at(L"$missing_frame") == 0,
+				"missing FIFO reads hash the default template without marking a slot active");
+			ParityRequire(values.at(L"$format_before") == static_cast<double>(DXGI_FORMAT_R32_FLOAT) &&
+				values.at(L"$format_after") == static_cast<double>(DXGI_FORMAT_R32_UINT) &&
+				bits(L"$h_retained") == bits(L"$h_missing"), "copy_desc updates the declaration and retains instantiated data");
+			AcquireSRWLockShared(&gModLock);
+			const auto missing = gFileTexturePools.find(L"poolmissing");
+			const bool untouched = !gModResources.contains(L"\x1fpoollazy[2]") && missing != gFileTexturePools.end() &&
+				missing->second->fifo && !missing->second->fifo->Find(93.0f);
+			ReleaseSRWLockShared(&gModLock);
+			ParityRequire(untouched, "lazy reads leave other slots and the FIFO index unallocated");
+			ParityRequire(ctx.debugErrorCount == 0, "HashRegion queries produced zero debug layer errors");
 		}
 
 		// 2c. Invalid cache_resource_data flag does NOT retain old policy

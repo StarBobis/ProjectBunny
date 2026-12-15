@@ -237,7 +237,16 @@ endif
   - `o0`–`o7`、`oD`、`so0`–`so3` 与 `Pool[i]` 支持 `->width`/`height`/`array`/`mips`/`format`/`size`/`stride`/`bindflags`/`sourcestride` 等全部属性查询。
   - `vb0`–`vb31->ElementFormat(SEMANTIC, index)` 与 `vb0`–`vb31->ElementOffset(SEMANTIC, index)` 读取当前 PSO 输入布局（叠加命令列表内尚未提交的 `vbN->ElementFormat/ElementOffset` 覆写，自动展开 `D3D12_APPEND_ALIGNED_ELEMENT`）；未找到语义返回 `-1`。
 - **6 阶段着色器静态反射**：`vs`/`hs`/`ds`/`gs`/`ps`/`cs` 支持 `->cb_mask`（固定返回 `0`）、`->cb_slot_count`、`->cb_first_slot`、`->cb_last_slot`、`->cb_type(N)`（`0`=未声明，`1`=立即索引，`2`=动态索引，越界返回 `-1`）、`->cb_size(N)`（以 `float4` 计，未声明或越界返回 `-1`），以及 `->srv_mask`（固定返回 `0`）、`->srv_slot_count`、`->srv_first_slot`、`->srv_last_slot`、`->srv_type(N)`（`0`=未声明，`1`=Typed，`2`=Structured，`3`=Raw）、`->srv_stride(N)` 与 `->srv_dimension(N)`（`D3D_SRV_DIMENSION` 枚举）。未绑定该着色阶段时在检查槽越界之前即返回 `-0.0`（可用 `=== -0` 区分）。
-- **缓冲区区域哈希与空间哈希**：`->HashRegion(offset, size)` 对命名缓冲、`Pool[i]` 或绑定槽的指定字节范围计算 CRC32C 并编码为 float30（越界、空槽或被缓存策略屏蔽时返回 `-1`）；`->SpatialHash(x_idx, y_idx, z_idx, cell_size)` 读取三个 float32 坐标并按 12/8/12 位打包为空间池键，可直接作为 `[Pool*]`（`pool_index_type = spatial`）下标使用。默认需通过 `[Rendering] cache_resource_data`（`none`/`vertex_buffer`/`index_buffer`/`constant_buffer`/`all`）或 `track_region_hashes = 1`（等效 `all`）开启相应缓冲类型的数据访问；无效策略会告警并重置为 `none`。
+
+## 缓冲区区域哈希与空间哈希
+
+在绘制、派发或 Clear 命令列表中，可用 `->HashRegion(offset, size)` 对命名缓冲、缓冲池槽或已绑定的缓冲区计算 CRC32C，结果编码为 float30。独立执行的 Key 和 Present 没有区域哈希查询上下文。要在这些位置使用结果，可以先在绘制时把哈希保存到全局变量。
+
+- 偏移和长度以字节为单位，相对于当前视图。若起点有效、长度超过视图末尾，只计算剩余字节。例如，`ResourceWindow = ref ResourceSource->Region(4, 8)` 后，`ResourceWindow->HashRegion(1, 99)` 读取源缓冲的第 5 到第 11 字节，从 0 开始计数。
+- 起点越界、长度为零、CRC32C 为零或缓存策略禁止访问时返回 `-1`。资源不存在或已解绑时返回 `-2`，目标不是缓冲区时返回 `-3`。
+- 管线槽受 `[Rendering] cache_resource_data` 控制，可选 `none`、`vertex_buffer`、`index_buffer`、`constant_buffer`、`all`。`track_region_hashes = 1` 等效于 `all`。无效策略会告警并重置为 `none`。命名缓冲和缓冲池槽可直接查询。
+
+`->SpatialHash(x_idx, y_idx, z_idx, cell_size)` 读取三个 float32 坐标，按 12/8/12 位打包为空间池键。结果可以直接用作 `pool_index_type = spatial` 的池下标。
 
 ## 检查当前绘制是否可能命中纹理覆盖
 

@@ -125,6 +125,7 @@ add_library(DirectX12 SHARED
     Resources/Dump/DX12ResourceDumpIndexWriter.h
     Resources/Dump/DX12ResourceDump.h
     ModRuntime/DX12ModRuntimeInternal.h
+    ModRuntime/DX12PoolResources.h
     ModRuntime/DX12DrawTextureSrvViewUtils.h
     ModRuntime/DX12DdsTextureLoadUtils.h
     ModRuntime/DX12DrawSrvReplacementUtils.h

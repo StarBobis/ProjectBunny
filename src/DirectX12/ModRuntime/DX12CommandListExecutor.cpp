@@ -1,6 +1,7 @@
 // DX12CommandListExecutor.cpp: command list execution entry points, frame begin and present replacement.
 // Split from DX12ModRuntime.cpp; implementation unit for its module.
 #include "DX12ModRuntimeInternal.h"
+#include "DX12PoolResources.h"
 #include <tlhelp32.h>
 #include "IaBufferElementCount.h"
 #include "IniSpatialPool.h"
@@ -2259,13 +2260,6 @@ DX12IaHashState EmptyIaHashState()
 }
 
 
-static void RegisterTexturePoolDefaultLocked(const std::wstring &name, const Bunny::ResourceConfig &resource)
-{
-	auto [config, inserted] = gModResources.try_emplace(name, resource);
-	if (inserted)
-		config->second.name = config->second.section = name;
-}
-
 static void CurrentPoolFrameTiming(uint32_t &frameNo, float &frameTime)
 {
 	const auto timing = MigotoCommandVmUtils::frameTiming.load(std::memory_order_acquire);
@@ -2398,8 +2392,16 @@ static void ApplyPoolDirective(const Bunny::TexturePoolReference &ref, UINT64 ge
 			if (auto src = findDirect(ref.source))
 				dst->SetSourcePool(src);
 		} else if (ref.directive == Bunny::PoolDirectiveKind::CopyMetadata) {
-			if (auto src = findDirect(ref.source))
+			if (auto src = findDirect(ref.source); src && src->ResolveRoot() != dst.get()) {
 				dst->CopyMetadataFrom(*src);
+				// Refresh a previously queried fallback declaration. DX11 keeps
+				// instantiated resources and physical slots across metadata copies.
+				const auto fallback = gModResources.find(L"\x1f" + dst->name + L"[template]");
+				if (fallback != gModResources.end()) {
+					fallback->second = dst->resource;
+					fallback->second.name = fallback->second.section = fallback->first;
+				}
+			}
 		}
 	}
 	ReleaseSRWLockExclusive(&gModLock);
