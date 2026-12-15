@@ -66,6 +66,7 @@ run = CommandListApply
 ### Clear 事件与内置命令列表
 
 - 支持 `[ClearRenderTargetView]`、`[ClearDepthStencilView]`、`[ClearUnorderedAccessViewUint]` 和 `[ClearUnorderedAccessViewFloat]` 四个事件段，支持 `pre`/`post`、局部变量、`handling = skip`（跳过原生清除）、`handling = abort`、`CheckTextureOverride = this`、命令列表调用与计算/资源操作。
+- `CheckTextureOverride = this` 检查正在清除的视图。默认在清除前运行匹配段的 `pre`，清除后运行它们的 `post`。显式写 `pre CheckTextureOverride = this` 时，清除前就会依次运行所有匹配段的 `pre`，再运行所有匹配段的 `post`。显式写 `post CheckTextureOverride = this` 时，两轮都在清除后执行，此时 `skip` 无法撤销已完成的清除。`abort` 会停止后续匹配和调用方当前阶段的剩余命令。
 - 加载配置时自动注入三个 DX11 内置段（未在用户 INI 中重定义时生效）：`[BuiltInCustomShaderDisableScissorClipping]`（临时禁用裁剪并恢复）、`[BuiltInCustomShaderEnableScissorClipping]` 与 `[BuiltInCommandListUnbindAllRenderTargets]`（临时解绑 `o0`–`o7`/`oD` 并在绘制后恢复）。
 
 命令能被解析与能在所有钩子执行是两回事。绘制、纹理捕获、计算和自定义元素各自需要相应资源上下文。

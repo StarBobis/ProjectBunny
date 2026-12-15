@@ -246,14 +246,12 @@ inline bool ResolveDx12Dispatch(MigotoCommandVmUtils::State &vm, const Bunny::Co
 
 inline std::vector<float> SnapshotDx12ElementIniParams()
 {
-	std::unordered_map<std::wstring, double> globals;
-	MigotoCommandVmUtils::CopyGlobals(&globals);
-	return Bunny::DX12CustomShaderRegisters::PackFloat4(
-		Bunny::DX12CustomShaderRegisters::kIniParamsFloat4Count,
-		[&](const std::wstring &name) {
-			const auto found = globals.find(name);
-			return found == globals.end() ? 0.0 : found->second;
-		});
+	using Registers = Bunny::DX12CustomShaderRegisters;
+	using Store = MigotoCommandVmUtils::VariableStore;
+	std::vector<float> values(Registers::kIniParamsFloat4Count * 4, 0.0f);
+	std::lock_guard lock(Store::globalsMutex);
+	Registers::WriteGlobals(Store::current.values, values);
+	return values;
 }
 
 struct DX12AssignedIaAllocation {
@@ -4019,10 +4017,7 @@ public:
 						}
 					}
 				}
-				// Ini params snapshot at the moment of the element run. The
-				// globals are copied under one lock; the pack then resolves
-				// each register name against the snapshot instead of taking
-				// the VM globals mutex 2048 times per element.
+				// Each deferred draw owns the register values at the time it ran.
 				if (spec->iniParamsRegister >= 0)
 					record.iniParams = SnapshotDx12ElementIniParams();
 				mReplacement->AddCustomElementRecord(record);

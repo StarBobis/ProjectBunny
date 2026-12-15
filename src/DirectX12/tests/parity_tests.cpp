@@ -25,6 +25,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -456,6 +457,72 @@ void TestClearEventsBuiltInsAndOverlay(ID3D12Device *device)
 		"handling=skip in ClearRenderTargetView prevented red clear");
 	ParityRequire(ReadBufferUint(ctx, uavUintBuf.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS) == 0x11223344u,
 		"handling=skip in ClearUnorderedAccessViewUint preserved 0x11223344");
+
+	// Record when each matched list runs. The higher priority section comes second by name.
+	std::ofstream(root) <<
+		"[Constants]\n"
+		"global $phase_mode = 0\n"
+		"global $phase_abort = 0\n"
+		"global $phase_trace = 0\n"
+		"global $before_clear = 0\n"
+		"global $after_clear = 0\n"
+		"[TextureOverrideClearB]\n"
+		"match_type = Texture2D\n"
+		"match_width = 16\n"
+		"match_priority = 2\n"
+		"$phase_trace = $phase_trace * 10 + 1\n"
+		"if $phase_mode != 0\n"
+		"  handling = skip\n"
+		"endif\n"
+		"post $phase_trace = $phase_trace * 10 + 3\n"
+		"if $phase_abort == 2\n"
+		"  post handling = abort\n"
+		"endif\n"
+		"[TextureOverrideClearA]\n"
+		"match_type = Texture2D\n"
+		"match_height = 16\n"
+		"match_priority = 1\n"
+		"$phase_trace = $phase_trace * 10 + 2\n"
+		"if $phase_abort == 1\n"
+		"  pre handling = abort\n"
+		"endif\n"
+		"post $phase_trace = $phase_trace * 10 + 4\n"
+		"[ClearRenderTargetView]\n"
+		"$phase_trace = 0\n"
+		"$before_clear = -1\n"
+		"$after_clear = -1\n"
+		"if $phase_mode == 1\n"
+		"  pre CheckTextureOverride = this\n"
+		"elif $phase_mode == 2\n"
+		"  post CheckTextureOverride = this\n"
+		"else\n"
+		"  CheckTextureOverride = this\n"
+		"endif\n"
+		"$before_clear = $phase_trace\n"
+		"post $after_clear = $phase_trace\n";
+	ParityRequire(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload),
+		"load Clear event CheckTextureOverride phase INI");
+	DX12HotPathState::Update();
+	const auto checkClear = [&](int mode, int abortPhase, const float *color, int before, int after, const char *message) {
+		Vm::SetGlobal(L"$phase_mode", mode);
+		Vm::SetGlobal(L"$phase_abort", abortPhase);
+		ctx.Reset();
+		ctx.list->ClearRenderTargetView(rtvHandle, color, 0, nullptr);
+		ctx.SubmitAndWait();
+		ParityRequire(vm.Evaluate(L"$before_clear") == before && vm.Evaluate(L"$after_clear") == after, message);
+	};
+	checkClear(0, 0, red, 12, 1234, "implicit check splits the two phases around the clear");
+	checkClear(1, 0, blue, 1234, 1234, "explicit pre runs all pre lists then all post lists before the clear");
+	const auto skippedBlue = ReadTexturePixel(ctx, rtTex.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 8, 8);
+	ParityRequire(skippedBlue[0] == 255 && skippedBlue[2] == 0, "explicit pre propagates skip from a matched override");
+	checkClear(2, 0, blue, 0, 1234, "explicit post runs both phases only after the clear");
+	const auto clearedBlue = ReadTexturePixel(ctx, rtTex.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 8, 8);
+	ParityRequire(clearedBlue[0] == 0 && clearedBlue[2] == 255, "post check cannot skip the completed clear");
+	checkClear(1, 1, red, -1, 12, "abort in explicit pre stops the check before any post list and aborts the caller phase");
+	const auto skippedRed = ReadTexturePixel(ctx, rtTex.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 8, 8);
+	ParityRequire(skippedRed[0] == 0 && skippedRed[2] == 255, "pre abort preserves skip from the previous match");
+	checkClear(2, 2, red, 0, -1, "abort in explicit post stops the caller phase");
+	ParityRequire(vm.Evaluate(L"$phase_trace") == 123, "aborted post list prevents the next match from running");
 
 	// --- Part 2: Built-in sections (DisableScissorClipping, EnableScissorClipping, UnbindAllRenderTargets) ---
 	const char *vsSrc =
@@ -1368,9 +1435,42 @@ void TestPostRestoreAndAbort(ID3D12Device *device)
 	std::puts("PASS DX12 F4 pre/post binding restore and dynamic abort propagation");
 }
 
+static void TestIniParamsSnapshotPacking()
+{
+	using Registers = Bunny::DX12CustomShaderRegisters;
+	std::unordered_map<std::wstring, double> globals;
+	const auto check = [&] {
+		const auto expected = Registers::PackFloat4(Registers::kIniParamsFloat4Count, [&](const std::wstring &name) {
+			const auto it = globals.find(name);
+			return it == globals.end() ? 0.0 : it->second;
+		});
+		std::vector<float> actual(Registers::kIniParamsFloat4Count * 4, 0.0f);
+		Registers::WriteGlobals(globals, actual);
+		ParityRequire(actual.size() == expected.size() &&
+			std::memcmp(actual.data(), expected.data(), expected.size() * sizeof(float)) == 0,
+			"IniParams snapshot matches exact register lookup bit for bit");
+	};
+	check();
+	for (const auto *name : {L"", L"x", L"X1", L"w01", L"z00", L"q1", L"$x1", L"y-1", L"z+1",
+		L"x512", L"w999", L"y0 ", L"x1a", L"x1000", L"z\uFF11"})
+		globals.emplace(name, 97.0);
+	globals.emplace(std::wstring(L"x1\0", 3), 93.0);
+	check();
+	globals[L"x0"] = -0.0;
+	globals[L"w511"] = std::numeric_limits<double>::infinity();
+	globals[L"z10"] = std::numeric_limits<double>::quiet_NaN();
+	globals[L"y1"] = 16777217.0;
+	check();
+	for (unsigned slot = 0; slot < Registers::kIniParamsFloat4Count; ++slot)
+		for (unsigned component = 0; component < 4; ++component)
+			globals[Registers::RegisterName(slot, component)] = slot * 4 + component + 0.25;
+	check();
+}
+
 void TestStagesDynamicSlotsAndRanges(ID3D12Device *device)
 {
 	using Vm = MigotoCommandVmUtils;
+	TestIniParamsSnapshotPacking();
 	ParityGpuContext ctx(device);
 	const auto dir = CreateParityTempDir(L"f5-stages-ranges-");
 	const auto root = dir / L"d3dx.ini";
