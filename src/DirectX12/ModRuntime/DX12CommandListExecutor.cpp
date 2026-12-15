@@ -2644,7 +2644,7 @@ static void CopyGeneralPoolSlot(const std::wstring &dstName, const std::wstring 
 		return;
 	}
 	if ((isCopy || isCopyDesc) && device && list && session) {
-		gResourceAliases.Remove(dstName);
+		// RecordBufferSnapshot removes the alias only after the copy succeeds.
 		DX12CopyCustomComputeBuffer(device, list, dstName, resolvedSrc, *session, admission, nullptr, false, isCopyDesc);
 		return;
 	}

@@ -5154,12 +5154,18 @@ void TestNamedResourceFrameLimits(ID3D12Device *device, ID3D12CommandQueue *queu
 		"global $budget=2\nglobal $step=0\n[ResourceDest]\nmax_copies_per_frame=$budget\n"
 		"[ResourceFailed]\nstride=8\nmax_copies_per_frame=1\n[ResourceEmpty]\n[ResourceA]\ntype=Buffer\nformat=R32_UINT\ndata=07000000\n"
 		"[ResourceB]\ntype=Buffer\nformat=R32_UINT\ndata=09000000\n"
+		"[PoolGuard]\ntype=Buffer\nstride=4\npool_index_type=ring\npool_size=3\nmax_copies_per_frame=2\n"
+		"[PoolStride]\ntype=Buffer\nstride=8\npool_index_type=ring\npool_size=1\nmax_copies_per_frame=2\n"
 		"[Present]\nif $step==1\nResourceDest=ref ResourceA\nResourceDest=ref ResourceA\nResourceDest=ref ResourceB\n"
 		"else if $step==2\nResourceDest=ref ResourceEmpty unless_null\nelse if $step==3\nResourceDest=null unless_null\n"
 		"else if $step==4\nreset_per_frame_limits=ResourceDest\nResourceDest=ref ResourceEmpty unless_null\nResourceDest=ref ResourceEmpty\nResourceDest=ref ResourceB\n"
 		"else if $step==5\nResourceDest=ref ResourceA\nendif\n"
 		"[CommandListCopyTwice]\nResourceDest=copy ResourceA\nResourceDest=copy ResourceB\n"
-		"ResourceFailed=null\nResourceFailed=copy ResourceA\nResourceFailed=ref ResourceB\n";
+		"ResourceFailed=null\nResourceFailed=copy ResourceA\nResourceFailed=ref ResourceB\n"
+		"PoolGuard[0]=ref ResourceB\nPoolGuard[0]=ref ResourceA\nPoolGuard[0]=copy ResourceB\n"
+		"PoolGuard[1]=ref ResourceA\nPoolGuard[1]=ref ResourceB\nPoolGuard[1]=copy_desc ResourceA\n"
+		"PoolGuard[2]=ref ResourceA\nPoolGuard[2]=copy ResourceB\nPoolGuard[2]=ref ResourceA\n"
+		"PoolStride[0]=ref ResourceA\nPoolStride[0]=copy ResourceB\nPoolStride[0]=ref ResourceB\n";
 	load(fixture);
 	DX12PresentCall present;
 	const auto run = [&](unsigned step) {
@@ -5185,6 +5191,17 @@ void TestNamedResourceFrameLimits(ID3D12Device *device, ID3D12CommandQueue *queu
 	Require(gResourceAliases.Resolve(L"ResourceFailed") == L"null",
 		"a nonnull copy consumes its allowance before incompatible destination stride fails");
 	const auto &copies = executor.mComputeSession->snapshots;
+	const std::wstring slot0 = L"\x1fpoolguard[0]", slot1 = L"\x1fpoolguard[1]", slot2 = L"\x1fpoolguard[2]";
+	Require(gResourceAliases.Resolve(slot0) == L"ResourceA" && gResourceAliases.Resolve(slot1) == L"ResourceB" &&
+		!copies.contains(slot0) && !copies.contains(slot1),
+		"rejected pool copy and copy_desc preserve their previous aliases");
+	const std::wstring strideSlot = L"\x1fpoolstride[0]";
+	Require(gResourceAliases.Resolve(strideSlot) == L"ResourceA" && !copies.contains(strideSlot),
+		"a copy rejected by destination stride preserves the alias and consumes the second allowance");
+	const auto committed = copies.find(slot2);
+	Require(gResourceAliases.Resolve(slot2) == slot2 && committed != copies.end() &&
+		committed->second.resource && committed->second.byteWidth == sizeof(UINT),
+		"successful pool copy replaces only its own alias with a buffer snapshot");
 	const auto first = copies.find(L"resourcedest");
 	Require(first != copies.end() && first->second.resource && first->second.byteWidth == sizeof(UINT),
 		"an exhausted copy preserves the preceding snapshot");
@@ -5197,20 +5214,33 @@ void TestNamedResourceFrameLimits(ID3D12Device *device, ID3D12CommandQueue *queu
 	native->CopyBufferRegion(readback.Get(), 0, source, first->second.resourceOffset, sizeof(UINT));
 	std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
 	native->ResourceBarrier(1, &barrier);
+	barrier.Transition.pResource = DX12WrapperRuntimeUtils::UnwrapResource(committed->second.resource.Get());
+	std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+	native->ResourceBarrier(1, &barrier);
+	native->CopyBufferRegion(readback.Get(), sizeof(UINT), barrier.Transition.pResource, committed->second.resourceOffset, sizeof(UINT));
+	std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+	native->ResourceBarrier(1, &barrier);
 	Check(commands.list->Close());
 	ID3D12CommandList *batch[]{native};
+	// This raw queue bypasses the wrapper's wait for asynchronous DEFAULT-buffer uploads.
+	DX12UploadChannelWaitOnQueue(queue);
 	queue->ExecuteCommandLists(1, batch);
 	Drain(device, queue);
-	const D3D12_RANGE bytes{0, sizeof(UINT)}, noWrite{};
+	const D3D12_RANGE bytes{0, 2 * sizeof(UINT)}, noWrite{};
 	void *mapped = nullptr;
 	Check(readback->Map(0, &bytes, &mapped));
 	const auto value = *static_cast<const UINT *>(mapped);
+	const auto poolValue = static_cast<const UINT *>(mapped)[1];
 	readback->Unmap(0, &noWrite);
+	Require(poolValue == 9, "the admitted pool copy stores the new source bytes");
 	Require(value == 7, "Present reference and GPU copies share one destination allowance");
 	MigotoCommandVmUtils::SetGlobal(L"$step", 0);
 	Check(chain->Present(0, 0));
 	Require(run(5) == L"ResourceA", "native Present renews the destination allowance");
 	load(fixture);
+	Require(gResourceAliases.Resolve(slot0) == slot0 && gResourceAliases.Resolve(slot1) == slot1 &&
+		gResourceAliases.Resolve(strideSlot) == strideSlot,
+		"reload clears retained pool aliases");
 	Require(run(1) == L"ResourceA", "reload creates a fresh resource allowance in the same frame");
 }
 
