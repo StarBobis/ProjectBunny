@@ -712,6 +712,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		DX12_PROF_STAGE_BEGIN(ClearState);
 			ClearDeferredOmPassTracking();
 			mRuntimeState.deferredRenderPassDraws.clear();
+			mRuntimeState.callerOutputs.Invalidate();
 			ID3D12PipelineState *state = DX12WrapperRuntimeUtils::UnwrapPipelineState(pPipelineState);
 			mCommandList->ClearState(state);
 			ResetStencilRefs();

@@ -1326,6 +1326,10 @@ public:
 			DX12_PROF_STAGE_SCOPE(ClosePublishRecordingState);
 			runtimeState.recordingClosed = true;
 			runtimeState.storeCbv.reset();
+			// Release retained RTV/DSV COM references (including swap-chain back buffers)
+			// on Close so pooled closed command lists never pin an old flip-model swap
+			// chain to its HWND during DLSS/FSR Frame Generation recreation.
+			runtimeState.callerOutputs.Invalidate();
 		}
 		return result;
 	}
