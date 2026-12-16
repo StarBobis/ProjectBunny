@@ -281,6 +281,27 @@ Write-Host "===== Publishing $tag to $releaseRepoUrl =====" -ForegroundColor Cya
 # the version never requires touching this switch.
 $releaseBody = "ProjectBunny $tag - DirectX 11 + DirectX 12, Release x64."
 switch ($tag) {
+    'v1.3.43' {
+        $releaseBody = @'
+## DX12 新特性（PR #26）
+
+- **通用通道末延迟绘制与内联自定义着色器**：支持 `[CustomShader*]` 的 `defer = end_render_pass`（兼容 `OMSetRenderTargets` 通道与原生 `BeginRenderPass`/`EndRenderPass` 通道，在切换目标、清屏、屏障离开写状态、`ClearState` 或命令列表 `Close` 前自动刷出），以及 `scope = inline` 内联绘制与 `root_const[0..3]` 运行时根常量。
+- **逐绘制 IA 拆分、持久 UAV IA 绑定与无锁 Draw 局部别名**：支持同一命令列表内多次改绑 `ib`/`vbN` 的逐绘制拆分与持久 UAV 缓冲区自动状态转换；支持 `[Resource*]` `alias_scope = draw`，将单次 Draw/Dispatch 内的临时别名限定在当前执行栈，消除多线程录制的全局锁竞争。
+- **图形状态与资源查询增强**：支持每绘制运行时 `blend_factor[0..3]` 表达式、`write_mask[0..7]` 别名、整数/未绑定 MRT 槽位自动混合保护、`o0..o7`/`oD`/`so0..so3 = caller|default` 恢复调用者绑定，以及 `NativePaletteViews` 模式下的轻量 Texture2D SRV 属性查询（含 `MipLevels=0` 完整链、`@ps-tN` 与 `->BindFlags`）。
+- **F6 全局 Mod 总开关**：新增 `[Hunting] toggle_mods`（默认 `F6`，支持 `hunting = 0` 下生效并显示 `MODS: ON/OFF` 屏幕提示），一键暂停全部 Mod 替换、热键与 `[Present]` 命令列表，同时保留 F8 帧分析、F10 重载与狩猎功能。
+
+## 审核修复与加固
+
+- 轻量输出视图改为不朽注册表 + COM `SetPrivateDataInterface` 销毁哨兵，在资源/堆失效及 `ID3D12Resource` 销毁时自动清理条目，并在重叠 `CopyDescriptors*` 拷贝前快照源槽位。
+- 补齐原生 `BeginRenderPass` 内联绘制的 `DSVFormat` 匹配（默认保持深度测试关闭，消除 D3D12 Debug Layer `[1170]` 格式冲突）、8-MRT 延迟追踪、`ClearState`/Enhanced `Barrier`/`DiscardResource` 延迟刷出与非对称前后模板参考值恢复。
+- 将 F6 总开关完整接入 `[Present]`、Draw/Dispatch/ExecuteIndirect 钩子及替换 PSO 路径；为继承计算描述符页分配与自定义着色器默认堆延迟初始化补齐并发互斥保护；修复计算派发下 `clear` 误入图形延迟队列、命名 RTV 视图格式/设备归属检查及 `PipelineKey` 常量根签名碰撞问题。
+
+## 验证
+
+- DX12 Release x64 全量 CTest **65/65** 通过（含 WARP + D3D12 Debug Layer 零报错专项回归与本次新增回归），DX11 Release x64 C++17 全量 CTest **20/20** 通过，VitePress 2 文档构建通过。
+- 目标游戏实机运行与多 Mod 复杂组合表现尚待目标环境复测；DX11 保持现有实现未作功能改动。
+'@
+    }
     'v1.3.42' {
         $releaseBody = @'
 ## DX12 配置兼容和资源池修复
