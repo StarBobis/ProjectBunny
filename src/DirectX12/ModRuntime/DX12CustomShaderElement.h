@@ -160,16 +160,29 @@ public:
 	DX12CustomShaderTopology topology = DX12CustomShaderTopology::TriangleList;
 	unsigned patchControlPoints = 0;
 
+	struct RtBlendOverride {
+		bool hasBlend = false;
+		bool blendDisabled = false;
+		bool hasAlphaBlend = false;
+		DX12CustomShaderBlendSlot slot;
+	};
 	std::vector<DX12CustomShaderBlendSlot> blendSlots; // index 0 = all-RT default
 	bool hasBlend = false;
 	bool blendDisabled = false; // "blend = disable"
 	bool hasAlphaBlend = false;
+	std::array<RtBlendOverride, 8> rtBlendOverrides{};
+	bool hasRtBlendOverride = false;
+	std::array<uint8_t, 8> rtWriteMasks{ 0xF, 0xF, 0xF, 0xF, 0xF, 0xF, 0xF, 0xF };
+	uint8_t rtWriteMaskOverrideMask = 0;
 	std::optional<bool> alphaToCoverage;
 	bool callerGraphics = false;
+	bool inlineGraphics = false;
 	bool localComputeIniParams = false;
 	int iniParamsRegister = migoto::DefaultIniParamsRegister;
 	unsigned blendFactorMask = 0;
 	std::array<float, 4> blendFactor{1.f, 1.f, 1.f, 1.f};
+	uint8_t rootConstMask = 0;
+	std::array<std::wstring, 4> rootConstExpressions{};
 	std::optional<unsigned> sampleMask;
 
 	// Every render-state line in key order (blend/cull/topology/depth/...),
@@ -603,8 +616,40 @@ private:
 		if (k == L"fill" || k == L"cull" || k == L"front" || k == L"alpha_to_coverage")
 			return false; // BuildSpec reads the first nonempty entry.
 		if (k == L"scope") {
-			out->callerGraphics = !_wcsicmp(out->stateLines.back().second.c_str(), L"caller");
-			return out->callerGraphics;
+			const auto &val = out->stateLines.back().second;
+			out->callerGraphics = !_wcsicmp(val.c_str(), L"caller");
+			out->inlineGraphics = !_wcsicmp(val.c_str(), L"inline");
+			return out->callerGraphics || out->inlineGraphics;
+		}
+		if (k.starts_with(L"write_mask[") && k.size() == 13 && k[12] == L']' &&
+			k[11] >= L'0' && k[11] <= L'7') {
+			const unsigned rt = k[11] - L'0';
+			const auto &text = out->stateLines.back().second;
+			uint8_t mask = 0;
+			if (!_wcsicmp(text.c_str(), L"all")) {
+				mask = 0xFu;
+			} else if (!_wcsicmp(text.c_str(), L"none") || text == L"0") {
+				mask = 0u;
+			} else {
+				wchar_t *end = nullptr;
+				const unsigned long parsed = std::wcstoul(text.c_str(), &end, 0);
+				if (end == text.c_str() || *end || parsed > 0xFu)
+					return false;
+				mask = static_cast<uint8_t>(parsed);
+			}
+			out->rtWriteMasks[rt] = mask;
+			out->rtWriteMaskOverrideMask |= static_cast<uint8_t>(1u << rt);
+			return true;
+		}
+		if (k.starts_with(L"root_const[") && k.size() == 13 && k[12] == L']' &&
+			k[11] >= L'0' && k[11] <= L'3') {
+			const unsigned idx = k[11] - L'0';
+			const auto &text = out->stateLines.back().second;
+			if (text.empty())
+				return false;
+			out->rootConstExpressions[idx] = text;
+			out->rootConstMask |= static_cast<uint8_t>(1u << idx);
+			return true;
 		}
 		if (k == L"compute_ini_params") {
 			out->localComputeIniParams = !_wcsicmp(out->stateLines.back().second.c_str(), L"local");
@@ -617,11 +662,44 @@ private:
 			const auto &text = out->stateLines.back().second;
 			wchar_t *end = nullptr;
 			const float factor = std::wcstof(text.c_str(), &end);
-			if (end == text.c_str() || *end || !std::isfinite(factor))
+			if (end != text.c_str() && !*end && std::isfinite(factor)) {
+				const unsigned component = k[13] - L'0';
+				out->blendFactor[component] = factor;
+				out->blendFactorMask |= 1u << component;
+			}
+			// Dynamic expressions (e.g. blend_factor[0] = $ttl_alpha) are evaluated
+			// at draw time by DX12CommandListExecutor::ApplyDynamicBlendFactorRenderState.
+			return !text.empty();
+		}
+
+		if (k.starts_with(L"blend[") && k.size() == 8 && k[7] == L']' &&
+			k[6] >= L'0' && k[6] <= L'7') {
+			DX12CustomShaderBlendSlot slot;
+			bool disabled = false;
+			if (!ParseBlendLine(value, &slot, &disabled))
 				return false;
-			const unsigned component = k[13] - L'0';
-			out->blendFactor[component] = factor;
-			out->blendFactorMask |= 1u << component;
+			const unsigned rt = k[6] - L'0';
+			auto &ov = out->rtBlendOverrides[rt];
+			ov.slot = slot;
+			ov.blendDisabled = disabled;
+			ov.hasBlend = true;
+			out->hasRtBlendOverride = true;
+			return true;
+		}
+		if (k.starts_with(L"alpha[") && k.size() == 8 && k[7] == L']' &&
+			k[6] >= L'0' && k[6] <= L'7') {
+			const unsigned rt = k[6] - L'0';
+			auto &ov = out->rtBlendOverrides[rt];
+			if (!ov.hasBlend)
+				return false;
+			DX12CustomShaderBlendSlot slot;
+			bool disabled = false;
+			if (!ParseBlendLine(value, &slot, &disabled))
+				return false;
+			ov.slot.alphaOp = slot.op;
+			ov.slot.alphaSrc = slot.src;
+			ov.slot.alphaDst = slot.dst;
+			ov.hasAlphaBlend = true;
 			return true;
 		}
 

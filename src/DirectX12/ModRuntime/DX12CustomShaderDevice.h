@@ -348,6 +348,14 @@ public:
 		return EnsureRootSignatureLocked(device);
 	}
 
+	static ID3D12RootSignature *EnsureRootSignatureWithConstants(ID3D12Device *device)
+	{
+		if (!device)
+			return nullptr;
+		std::lock_guard<std::mutex> lock(Mutex());
+		return EnsureRootSignatureWithConstantsLocked(device);
+	}
+
 	// Cache-owned pipeline for an element draw; compiles the stage files on
 	// first use. An empty state indicates an unusable element (missing
 	// stages, compile failure, unsupported state) - the caller logs.
@@ -368,9 +376,12 @@ public:
 		if (existing != set->pipelines.end())
 			return existing->second;
 
-		ID3D12RootSignature *rootSignature = set->rootSignature;
+		const bool needsConstants = spec.inlineGraphics || spec.rootConstMask != 0;
+		ID3D12RootSignature *rootSignature = needsConstants ? set->rootSignatureWithConstants : set->rootSignature;
 		if (!rootSignature) {
-			rootSignature = EnsureRootSignatureLocked(device);
+			rootSignature = needsConstants
+				? EnsureRootSignatureWithConstantsLocked(device)
+				: EnsureRootSignatureLocked(device);
 			if (!rootSignature)
 				return {};
 		}
@@ -466,12 +477,15 @@ private:
 	{
 	public:
 		ID3D12RootSignature *rootSignature = nullptr;
+        ID3D12RootSignature *rootSignatureWithConstants = nullptr;
 		std::unordered_map<PipelineKey, Pipeline, PipelineKeyHash> pipelines;
 
 		~DeviceSet()
 		{
 			if (rootSignature)
 				rootSignature->Release();
+			if (rootSignatureWithConstants)
+				rootSignatureWithConstants->Release();
 			for (auto &pipeline : pipelines)
 				pipeline.second.state->Release();
 		}
@@ -508,6 +522,31 @@ private:
 		if (FAILED(hr))
 			return nullptr;
 		return set->rootSignature;
+	}
+
+	static ID3D12RootSignature *EnsureRootSignatureWithConstantsLocked(ID3D12Device *device)
+	{
+		DeviceSet *set = DeviceSetLocked(device);
+		if (set->rootSignatureWithConstants)
+			return set->rootSignatureWithConstants;
+		ID3DBlob *signatureBlob = nullptr;
+		ID3DBlob *errorBlob = nullptr;
+		if (FAILED(DX12CustomShaderPipelineAssembler::SerializeRootSignatureWithConstants(
+				&signatureBlob, &errorBlob)) ||
+		    !signatureBlob) {
+			if (errorBlob)
+				errorBlob->Release();
+			return nullptr;
+		}
+		const HRESULT hr = device->CreateRootSignature(
+			0, signatureBlob->GetBufferPointer(), signatureBlob->GetBufferSize(),
+			IID_PPV_ARGS(&set->rootSignatureWithConstants));
+		signatureBlob->Release();
+		if (errorBlob)
+			errorBlob->Release();
+		if (FAILED(hr))
+			return nullptr;
+		return set->rootSignatureWithConstants;
 	}
 
 	static std::wstring ResolveStageFile(
@@ -713,6 +752,11 @@ public:
 	ID3D12DescriptorHeap *Heap() const
 	{
 		return mHeaps[mActiveSlot];
+	}
+
+	D3D12_CPU_DESCRIPTOR_HANDLE Default2DSrv()
+	{
+		return EnsureHeap() ? mDefaultSrv : D3D12_CPU_DESCRIPTOR_HANDLE{};
 	}
 
 	// GPU handle of the current element region's table base.

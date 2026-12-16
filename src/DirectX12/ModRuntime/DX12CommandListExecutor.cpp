@@ -1,6 +1,7 @@
 // DX12CommandListExecutor.cpp: command list execution entry points, frame begin and present replacement.
 // Split from DX12ModRuntime.cpp; implementation unit for its module.
 #include "DX12ModRuntimeInternal.h"
+#include "DX12InheritedComputeViews.h"
 #include <tlhelp32.h>
 #include "IaBufferElementCount.h"
 #include "../Presentation/DX12SwapChainQueues.h"
@@ -2490,4 +2491,166 @@ void AppendShaderOverrideForHashLocked(
 	if (!seen->insert(it->second.section).second)
 		return;
 	configs->push_back(&it->second);
+}
+
+bool DX12ModExecuteInlineCustomDraw(
+	ID3D12GraphicsCommandList *commandList,
+	const DX12ModIaReplacement::DrawCall::InlineCustomDrawOp &op)
+{
+	if (!commandList || !op.drawCount || !op.instanceCount)
+		return false;
+	auto *state = DX12CommandListRuntime::GetStatePtrFast(commandList);
+	if (!state)
+		return false;
+	Microsoft::WRL::ComPtr<ID3D12Device> device;
+	if (FAILED(commandList->GetDevice(IID_PPV_ARGS(&device))) || !device)
+		return false;
+
+	const UINT64 generation = gDX12CallerOutputGeneration.load(std::memory_order_acquire);
+	const DX12OutputViews *callerViews = generation ? state->callerOutputs.RestorableViews(generation) : nullptr;
+	if (!callerViews || callerViews->colorCount == 0 || !callerViews->colors[0].ptr)
+		return false;
+
+	DXGI_FORMAT o0Format = DXGI_FORMAT_UNKNOWN;
+	UINT o0Width = 0;
+	UINT o0Height = 0;
+	if (const auto meta = state->callerOutputs.Metadata(); meta && !meta->empty() && (*meta)[0].tracked) {
+		if ((*meta)[0].descriptor.viewFormat)
+			o0Format = static_cast<DXGI_FORMAT>((*meta)[0].descriptor.viewFormat);
+		if ((*meta)[0].retainedResource) {
+			const auto desc = (*meta)[0].retainedResource->GetDesc();
+			if (o0Format == DXGI_FORMAT_UNKNOWN)
+				o0Format = desc.Format;
+			o0Width = static_cast<UINT>(desc.Width);
+			o0Height = desc.Height;
+		}
+	}
+	if (o0Format == DXGI_FORMAT_UNKNOWN) {
+		if (ID3D12PipelineState *pso = state->GamePipeline()) {
+			DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+			auto found = gPsoRecords.find(pso);
+			if (found != gPsoRecords.end() && found->second.kind == DX12PsoKind::Graphics &&
+				found->second.graphicsDesc.NumRenderTargets > 0) {
+				o0Format = found->second.graphicsDesc.RTVFormats[0];
+			}
+			ReleaseSRWLockShared(&gModLock);
+		}
+	}
+	if (o0Format == DXGI_FORMAT_UNKNOWN)
+		o0Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+
+	ID3D12RootSignature *rootSignature = Bunny::DX12CustomShaderPipelineCache::EnsureRootSignatureWithConstants(device.Get());
+	const auto pipeline = Bunny::DX12CustomShaderPipelineCache::EnsurePipeline(device.Get(), op.spec, o0Format);
+	auto *tableHeap = Bunny::DX12CustomShaderTableHeap::ForDevice(device.Get());
+	if (!rootSignature || !pipeline.state || !tableHeap) {
+		DX12_LOG_FLUSH("DX12InlineCustomDraw",
+			"status=pipeline_unavailable section=%S format=%d",
+			op.spec.section.c_str(), static_cast<int>(o0Format));
+		return false;
+	}
+	const D3D12_CPU_DESCRIPTOR_HANDLE defaultSrv = tableHeap->Default2DSrv();
+	if (!defaultSrv.ptr)
+		return false;
+
+	constexpr UINT kSlots = Bunny::DX12CustomShaderPipelineAssembler::kTableRegisterCount;
+	D3D12_CPU_DESCRIPTOR_HANDLE visibleCpu{};
+	D3D12_GPU_DESCRIPTOR_HANDLE visibleGpu{};
+	ID3D12DescriptorHeap *visibleHeap = nullptr;
+	UINT increment = 0;
+	if (!DX12AllocateInheritedComputeTable(
+			device.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kSlots,
+			visibleCpu, visibleGpu, increment, visibleHeap) || !visibleHeap) {
+		return false;
+	}
+
+	D3D12_CPU_DESCRIPTOR_HANDLE sources[kSlots];
+	for (UINT i = 0; i < kSlots; ++i)
+		sources[i] = defaultSrv;
+	for (const auto &[slot, view] : op.textureSlots) {
+		if (!view || !view->cpu.ptr || slot >= kSlots)
+			continue;
+		sources[slot] = view->cpu;
+		if (view->resource)
+			DX12RetainRecordedPipelineObject(commandList, state, view->resource.Get());
+		if (view->heap)
+			DX12RetainRecordedPipelineObject(commandList, state, view->heap.Get());
+	}
+	device->CopyDescriptors(1, &visibleCpu, &kSlots, kSlots, sources, nullptr,
+		D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+	DX12RetainRecordedPipelineObject(commandList, state, visibleHeap);
+	DX12RetainRecordedPipelineObject(commandList, state, pipeline.state);
+	DX12RetainRecordedPipelineObject(commandList, state, rootSignature);
+
+	DX12InternalReplayScope replay;
+	ID3D12DescriptorHeap *bindHeaps[1] = { visibleHeap };
+	commandList->SetDescriptorHeaps(1, bindHeaps);
+	commandList->SetGraphicsRootSignature(rootSignature);
+	commandList->SetGraphicsRootDescriptorTable(0, visibleGpu);
+	commandList->SetGraphicsRoot32BitConstants(1, 4, op.rootConstants, 0);
+	commandList->SetPipelineState(pipeline.state);
+	const D3D12_PRIMITIVE_TOPOLOGY topology =
+		Bunny::DX12CustomShaderPipelineAssembler::TopologyForBind(
+			op.spec.topology, op.spec.patchControlPoints);
+	commandList->IASetPrimitiveTopology(topology);
+	commandList->OMSetRenderTargets(1, &callerViews->colors[0], FALSE, nullptr);
+
+	const bool setFallbackVp = (state->viewportCount == 0 && o0Width > 0 && o0Height > 0);
+	if (setFallbackVp) {
+		D3D12_VIEWPORT vp{ 0.0f, 0.0f, static_cast<float>(o0Width), static_cast<float>(o0Height), 0.0f, 1.0f };
+		D3D12_RECT sc{ 0, 0, static_cast<LONG>(o0Width), static_cast<LONG>(o0Height) };
+		commandList->RSSetViewports(1, &vp);
+		commandList->RSSetScissorRects(1, &sc);
+	}
+
+	commandList->DrawInstanced(op.drawCount, op.instanceCount, op.drawStart, op.firstInstance);
+
+	// Restore caller render targets, pipeline, topology, descriptor heaps, and graphics root bindings.
+	callerViews->Bind(commandList);
+	if (ID3D12PipelineState *boundPso = state->BoundPipeline())
+		commandList->SetPipelineState(boundPso);
+	if (state->ia.primitiveTopology != D3D_PRIMITIVE_TOPOLOGY_UNDEFINED)
+		commandList->IASetPrimitiveTopology(state->ia.primitiveTopology);
+	if (state->cbvSrvUavHeap || state->samplerHeap) {
+		ID3D12DescriptorHeap *origHeaps[2]{};
+		UINT heapCount = 0;
+		if (state->cbvSrvUavHeap)
+			origHeaps[heapCount++] = state->cbvSrvUavHeap;
+		if (state->samplerHeap)
+			origHeaps[heapCount++] = state->samplerHeap;
+		commandList->SetDescriptorHeaps(heapCount, origHeaps);
+	}
+	if (state->graphicsRootSignature) {
+		commandList->SetGraphicsRootSignature(state->graphicsRootSignature);
+		for (const auto &table : state->graphicsRootTables) {
+			if (table.valid)
+				commandList->SetGraphicsRootDescriptorTable(table.rootParameterIndex, table.baseDescriptor);
+		}
+		for (const auto &descriptor : state->graphicsRootDescriptors) {
+			if (!descriptor.valid)
+				continue;
+			if (descriptor.type == D3D12_ROOT_PARAMETER_TYPE_CBV)
+				commandList->SetGraphicsRootConstantBufferView(descriptor.rootParameterIndex, descriptor.address);
+			else if (descriptor.type == D3D12_ROOT_PARAMETER_TYPE_SRV)
+				commandList->SetGraphicsRootShaderResourceView(descriptor.rootParameterIndex, descriptor.address);
+			else if (descriptor.type == D3D12_ROOT_PARAMETER_TYPE_UAV)
+				commandList->SetGraphicsRootUnorderedAccessView(descriptor.rootParameterIndex, descriptor.address);
+		}
+		for (const auto &constants : state->graphicsRootConstants) {
+			if (!constants.valid)
+				continue;
+			for (UINT begin = 0; begin < constants.maxSet;) {
+				if (!constants.valueValid[begin]) {
+					++begin;
+					continue;
+				}
+				UINT end = begin + 1;
+				while (end < constants.maxSet && constants.valueValid[end])
+					++end;
+				commandList->SetGraphicsRoot32BitConstants(constants.rootParameterIndex, end - begin,
+					constants.values + begin, begin);
+				begin = end;
+			}
+		}
+	}
+	return true;
 }

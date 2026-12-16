@@ -657,6 +657,33 @@ public:
 			const auto &draw = replacement.draws[index];
 			if (draw.beforeOriginal != beforeOriginal)
 				continue;
+			if (draw.clearRenderTarget) {
+				const auto &op = *draw.clearRenderTarget;
+				if (op.resource && op.rtv.ptr) {
+					if (auto *st = DX12CommandListRuntime::GetStatePtrFast(commandList)) {
+						DX12RetainRecordedPipelineObject(commandList, st, op.resource.Get());
+						if (op.heap)
+							DX12RetainRecordedPipelineObject(commandList, st, op.heap.Get());
+					}
+					DX12InternalReplayScope replay;
+					D3D12_RESOURCE_BARRIER b{};
+					b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+					b.Transition = { op.resource.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+						op.restoreState, D3D12_RESOURCE_STATE_RENDER_TARGET };
+					if (op.restoreState != D3D12_RESOURCE_STATE_RENDER_TARGET)
+						commandList->ResourceBarrier(1, &b);
+					commandList->ClearRenderTargetView(op.rtv, op.color, 0, nullptr);
+					if (op.restoreState != D3D12_RESOURCE_STATE_RENDER_TARGET) {
+						std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+						commandList->ResourceBarrier(1, &b);
+					}
+				}
+				continue;
+			}
+			if (draw.inlineCustomDraw) {
+				DX12ModExecuteInlineCustomDraw(commandList, *draw.inlineCustomDraw);
+				continue;
+			}
 			if (draw.indirect && draw.indexed &&
 				!draw.indirect->ValidateIndexRange(commandList, AutomaticDrawCount(true, replacement, activeIa, draw.iaOverride.get())))
 				continue;
@@ -736,6 +763,7 @@ public:
 						next.iaOverride != draw.iaOverride ||
 						next.requiresCallerPipeline || next.callerPipeline || next.blendFactorMask ||
 						next.scissorEnable.has_value() || next.unbindRenderTargets ||
+						next.clearRenderTarget || next.inlineCustomDraw ||
 						next.indirect || next.fromCaller || next.autoCount || !next.count ||
 						((!next.orderedSrvPatches || next.orderedSrvPatches->empty()) && replacement.drawSrvPatches.empty()))
 						break;
@@ -2026,7 +2054,8 @@ public:
 				std::none_of(replacement->draws.begin(), replacement->draws.end(),
 					[](const auto &d) { return d.requiresCallerPipeline || d.callerPipeline || d.blendFactorMask ||
 						d.scissorEnable.has_value() || d.unbindRenderTargets || d.outputOverride || d.streamOutputOverride ||
-						d.viewportOverride.has_value() || !d.graphicsRootCbvPatches.empty(); });
+						d.viewportOverride.has_value() || !d.graphicsRootCbvPatches.empty() ||
+						d.clearRenderTarget || d.inlineCustomDraw; });
 			if (canUseSharedDirect) {
 				sharedDirectBatch.emplace();
 				if (DX12ModPrepareDirectSinglePatchSet(commandList, replacement->drawSrvPatches, *sharedDirectBatch)) {

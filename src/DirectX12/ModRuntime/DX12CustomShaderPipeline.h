@@ -79,11 +79,17 @@ public:
 		range.RegisterSpace = 0;
 		range.OffsetInDescriptorsFromTableStart = 0;
 
-		D3D12_ROOT_PARAMETER parameter = {};
-		parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-		parameter.DescriptorTable.NumDescriptorRanges = 1;
-		parameter.DescriptorTable.pDescriptorRanges = &range;
-		parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+		D3D12_ROOT_PARAMETER parameters[2] = {};
+		parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+		parameters[0].DescriptorTable.NumDescriptorRanges = 1;
+		parameters[0].DescriptorTable.pDescriptorRanges = &range;
+		parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+		parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+		parameters[1].Constants.ShaderRegister = 0;
+		parameters[1].Constants.RegisterSpace = 0;
+		parameters[1].Constants.Num32BitValues = 4;
+		parameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
 		D3D12_STATIC_SAMPLER_DESC sampler = {};
 		sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
@@ -102,7 +108,76 @@ public:
 
 		D3D12_ROOT_SIGNATURE_DESC desc = {};
 		desc.NumParameters = 1;
-		desc.pParameters = &parameter;
+		desc.pParameters = parameters;
+		desc.NumStaticSamplers = 1;
+		desc.pStaticSamplers = &sampler;
+		desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+
+		return sSerialize(&desc, D3D_ROOT_SIGNATURE_VERSION_1, signature, errorBlob);
+	}
+
+	static HRESULT SerializeRootSignatureWithConstants(ID3DBlob **signature, ID3DBlob **errorBlob)
+	{
+		if (!signature)
+			return E_INVALIDARG;
+		*signature = nullptr;
+		if (errorBlob)
+			*errorBlob = nullptr;
+
+		// Resolved lazily: the runtime never imports d3d12.dll (the loader
+		// resolves its exports dynamically), so exported helpers are fetched
+		// the same way here.
+		static HMODULE sD3D12Module = LoadLibraryW(L"d3d12.dll");
+		using SerializeRootSignatureFn = HRESULT(WINAPI *)(
+			const D3D12_ROOT_SIGNATURE_DESC *,
+			D3D_ROOT_SIGNATURE_VERSION,
+			ID3DBlob **,
+			ID3DBlob **);
+		static SerializeRootSignatureFn sSerialize =
+			sD3D12Module ?
+				reinterpret_cast<SerializeRootSignatureFn>(
+					GetProcAddress(sD3D12Module, "D3D12SerializeRootSignature")) :
+				nullptr;
+		if (!sSerialize)
+			return E_NOINTERFACE;
+
+		D3D12_DESCRIPTOR_RANGE range = {};
+		range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+		range.NumDescriptors = kTableRegisterCount;
+		range.BaseShaderRegister = kTableBaseRegister;
+		range.RegisterSpace = 0;
+		range.OffsetInDescriptorsFromTableStart = 0;
+
+		D3D12_ROOT_PARAMETER parameters[2] = {};
+		parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+		parameters[0].DescriptorTable.NumDescriptorRanges = 1;
+		parameters[0].DescriptorTable.pDescriptorRanges = &range;
+		parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+		parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+		parameters[1].Constants.ShaderRegister = 0;
+		parameters[1].Constants.RegisterSpace = 0;
+		parameters[1].Constants.Num32BitValues = 4;
+		parameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+		D3D12_STATIC_SAMPLER_DESC sampler = {};
+		sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+		sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+		sampler.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+		sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+		sampler.MipLODBias = 0.0f;
+		sampler.MaxAnisotropy = 16;
+		sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+		sampler.BorderColor = D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK;
+		sampler.MinLOD = 0.0f;
+		sampler.MaxLOD = D3D12_FLOAT32_MAX;
+		sampler.ShaderRegister = kStaticSamplerRegister;
+		sampler.RegisterSpace = 0;
+		sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+		D3D12_ROOT_SIGNATURE_DESC desc = {};
+		desc.NumParameters = 2;
+		desc.pParameters = parameters;
 		desc.NumStaticSamplers = 1;
 		desc.pStaticSamplers = &sampler;
 		desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
@@ -280,23 +355,97 @@ public:
 			desc.BlendState.AlphaToCoverageEnable = *spec.alphaToCoverage;
 		if (spec.sampleMask)
 			desc.SampleMask = *spec.sampleMask;
+		const auto isBlendableFormat = [](DXGI_FORMAT fmt) {
+			switch (fmt) {
+			case DXGI_FORMAT_UNKNOWN:
+			case DXGI_FORMAT_R32G32B32A32_UINT:
+			case DXGI_FORMAT_R32G32B32A32_SINT:
+			case DXGI_FORMAT_R32G32B32_UINT:
+			case DXGI_FORMAT_R32G32B32_SINT:
+			case DXGI_FORMAT_R16G16B16A16_UINT:
+			case DXGI_FORMAT_R16G16B16A16_SINT:
+			case DXGI_FORMAT_R32G32_UINT:
+			case DXGI_FORMAT_R32G32_SINT:
+			case DXGI_FORMAT_R10G10B10A2_UINT:
+			case DXGI_FORMAT_R8G8B8A8_UINT:
+			case DXGI_FORMAT_R8G8B8A8_SINT:
+			case DXGI_FORMAT_R16G16_UINT:
+			case DXGI_FORMAT_R16G16_SINT:
+			case DXGI_FORMAT_R32_UINT:
+			case DXGI_FORMAT_R32_SINT:
+			case DXGI_FORMAT_R8G8_UINT:
+			case DXGI_FORMAT_R8G8_SINT:
+			case DXGI_FORMAT_R16_UINT:
+			case DXGI_FORMAT_R16_SINT:
+			case DXGI_FORMAT_R8_UINT:
+			case DXGI_FORMAT_R8_SINT:
+				return false;
+			default:
+				return true;
+			}
+		};
+		const auto applyBlendSlot = [&](D3D12_RENDER_TARGET_BLEND_DESC &target, const DX12CustomShaderBlendSlot &slot,
+			bool disabled, bool hasAlpha, DXGI_FORMAT rtvFormat) {
+			const bool wantEnable = slot.enabled && !disabled;
+			if (wantEnable && !isBlendableFormat(rtvFormat)) {
+				target.BlendEnable = FALSE;
+				return;
+			}
+			target.BlendEnable = wantEnable;
+			if (target.BlendEnable) {
+				target.LogicOpEnable = FALSE;
+				target.SrcBlend = MapBlendFactor(slot.src);
+				target.DestBlend = MapBlendFactor(slot.dst);
+				target.BlendOp = MapBlendOp(slot.op);
+				if (hasAlpha || target.BlendOpAlpha == 0) {
+					target.SrcBlendAlpha = MapBlendFactor(slot.alphaSrc);
+					target.DestBlendAlpha = MapBlendFactor(slot.alphaDst);
+					target.BlendOpAlpha = MapBlendOp(slot.alphaOp);
+				}
+			}
+		};
 		if (spec.hasBlend && !spec.blendSlots.empty()) {
 			const auto &slot = spec.blendSlots.front();
-			const UINT count = desc.BlendState.IndependentBlendEnable ? desc.NumRenderTargets : 1;
-			for (UINT i = 0; i < count; ++i) {
-				auto &target = desc.BlendState.RenderTarget[i];
-				target.BlendEnable = slot.enabled && !spec.blendDisabled;
-				if (target.BlendEnable) {
-					target.LogicOpEnable = FALSE;
-					target.SrcBlend = MapBlendFactor(slot.src);
-					target.DestBlend = MapBlendFactor(slot.dst);
-					target.BlendOp = MapBlendOp(slot.op);
-					if (spec.hasAlphaBlend || target.BlendOpAlpha == 0) {
-						target.SrcBlendAlpha = MapBlendFactor(slot.alphaSrc);
-						target.DestBlendAlpha = MapBlendFactor(slot.alphaDst);
-						target.BlendOpAlpha = MapBlendOp(slot.alphaOp);
+			const bool wantEnable = slot.enabled && !spec.blendDisabled;
+			if (wantEnable && !desc.BlendState.IndependentBlendEnable && desc.NumRenderTargets > 1) {
+				for (UINT i = 1; i < desc.NumRenderTargets && i < 8; ++i) {
+					if (!isBlendableFormat(desc.RTVFormats[i])) {
+						for (UINT j = 1; j < 8; ++j)
+							desc.BlendState.RenderTarget[j] = desc.BlendState.RenderTarget[0];
+						desc.BlendState.IndependentBlendEnable = TRUE;
+						break;
 					}
 				}
+			}
+			const UINT count = desc.BlendState.IndependentBlendEnable ? (std::min<UINT>)(desc.NumRenderTargets, 8u) : 1u;
+			for (UINT i = 0; i < count; ++i) {
+				const DXGI_FORMAT fmt = i < desc.NumRenderTargets ? desc.RTVFormats[i] : DXGI_FORMAT_R8G8B8A8_UNORM;
+				applyBlendSlot(desc.BlendState.RenderTarget[i], slot, spec.blendDisabled, spec.hasAlphaBlend, fmt);
+			}
+		}
+		if (spec.hasRtBlendOverride) {
+			if (!desc.BlendState.IndependentBlendEnable) {
+				for (UINT j = 1; j < 8; ++j)
+					desc.BlendState.RenderTarget[j] = desc.BlendState.RenderTarget[0];
+				desc.BlendState.IndependentBlendEnable = TRUE;
+			}
+			for (UINT i = 0; i < 8; ++i) {
+				const auto &ov = spec.rtBlendOverrides[i];
+				if (!ov.hasBlend)
+					continue;
+				const DXGI_FORMAT fmt = i < desc.NumRenderTargets ? desc.RTVFormats[i] : DXGI_FORMAT_R8G8B8A8_UNORM;
+				applyBlendSlot(desc.BlendState.RenderTarget[i], ov.slot, ov.blendDisabled, ov.hasAlphaBlend, fmt);
+			}
+		}
+		if (spec.rtWriteMaskOverrideMask) {
+			if (!desc.BlendState.IndependentBlendEnable) {
+				for (UINT j = 1; j < 8; ++j)
+					desc.BlendState.RenderTarget[j] = desc.BlendState.RenderTarget[0];
+				desc.BlendState.IndependentBlendEnable = TRUE;
+			}
+			for (UINT i = 0; i < 8; ++i) {
+				if (spec.rtWriteMaskOverrideMask & (1u << i))
+					desc.BlendState.RenderTarget[i].RenderTargetWriteMask = spec.rtWriteMasks[i];
 			}
 		}
 		for (const auto &line : spec.stateLines) {
@@ -313,7 +462,8 @@ public:
 				key != L"blend" && key != L"alpha" && key != L"alpha_to_coverage" && key != L"sample_mask" && key != L"depth_clip_enable" &&
 				key != L"depth_bias" && key != L"depth_bias_clamp" && key != L"slope_scaled_depth_bias" &&
 				key != L"multisample_enable" && key != L"antialiased_line_enable" &&
-				!key.starts_with(L"blend_factor[")) {
+				!key.starts_with(L"blend_factor[") && !key.starts_with(L"blend[") && !key.starts_with(L"alpha[") &&
+				!key.starts_with(L"write_mask[") && !key.starts_with(L"root_const[")) {
 				return false;
 			}
 		}
@@ -334,7 +484,9 @@ public:
 		blend->IndependentBlendEnable = FALSE;
 
 		const DX12CustomShaderBlendSlot *slot = nullptr;
-		if (!spec.blendDisabled && !spec.blendSlots.empty())
+		if (spec.hasRtBlendOverride && spec.rtBlendOverrides[0].hasBlend && !spec.rtBlendOverrides[0].blendDisabled)
+			slot = &spec.rtBlendOverrides[0].slot;
+		else if (!spec.blendDisabled && !spec.blendSlots.empty())
 			slot = &spec.blendSlots[0];
 		if (!slot || !slot->enabled)
 			return; // blending disabled

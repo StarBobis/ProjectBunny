@@ -405,11 +405,32 @@ public:
 		std::optional<UINT> stencilRef;
 		std::optional<bool> scissorEnable;
 		bool unbindRenderTargets = false;
+		struct ClearRenderTargetOp
+		{
+			Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+			D3D12_CPU_DESCRIPTOR_HANDLE rtv{};
+			Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
+			D3D12_RESOURCE_STATES restoreState = D3D12_RESOURCE_STATE_COMMON;
+			float color[4] = {};
+		};
+		struct InlineCustomDrawOp
+		{
+			Bunny::DX12CustomShaderElementSpec spec;
+			std::vector<std::pair<UINT, std::shared_ptr<const DX12TextureView>>> textureSlots;
+			float rootConstants[4] = {};
+			UINT drawCount = 3;
+			UINT drawStart = 0;
+			UINT instanceCount = 1;
+			UINT firstInstance = 0;
+		};
+
 		std::shared_ptr<const OutputOverrideState> outputOverride;
 		std::shared_ptr<const StreamOutputOverrideState> streamOutputOverride;
 		std::shared_ptr<const IaOverrideState> iaOverride;
 		std::optional<D3D12_VIEWPORT> viewportOverride;
 		std::vector<GraphicsRootCbvPatch> graphicsRootCbvPatches;
+		std::shared_ptr<const ClearRenderTargetOp> clearRenderTarget;
+		std::shared_ptr<const InlineCustomDrawOp> inlineCustomDraw;
 		bool beforeOriginal = false;
 
 		static DrawCall FromAction(const Bunny::CommandListAction &action, const uint32_t *args)

@@ -349,8 +349,15 @@ public:
 	{
 	public:
 		CallerGraphicsScope(std::vector<const Bunny::DX12CustomShaderElementSpec *> &active,
+			std::array<float, 4> &dynamicBlendFactor,
+			unsigned &dynamicBlendFactorMask,
 			const std::wstring &section)
-			: states(active), previousSize(active.size())
+			: states(active),
+			  previousSize(active.size()),
+			  blendFactor(dynamicBlendFactor),
+			  blendFactorMask(dynamicBlendFactorMask),
+			  previousBlendFactor(dynamicBlendFactor),
+			  previousBlendFactorMask(dynamicBlendFactorMask)
 		{
 			if (!Bunny::DX12CustomShaderElementParser::IsCustomShaderSectionName(section))
 				return;
@@ -362,11 +369,20 @@ public:
 				states.push_back(&found->second);
 		}
 
-		~CallerGraphicsScope() { states.resize(previousSize); }
+		~CallerGraphicsScope()
+		{
+			states.resize(previousSize);
+			blendFactor = previousBlendFactor;
+			blendFactorMask = previousBlendFactorMask;
+		}
 
 	private:
 		std::vector<const Bunny::DX12CustomShaderElementSpec *> &states;
 		size_t previousSize;
+		std::array<float, 4> &blendFactor;
+		unsigned &blendFactorMask;
+		std::array<float, 4> previousBlendFactor;
+		unsigned previousBlendFactorMask;
 		std::shared_ptr<const DX12CustomShaderElementMap> snapshot;
 	};
 
@@ -885,6 +901,13 @@ public:
 						draw.blendFactorMask |= state->blendFactorMask;
 						if (state->stencilRef)
 							draw.stencilRef = state->stencilRef;
+					}
+					if (mDynamicBlendFactorMask) {
+						for (unsigned i = 0; i < draw.blendFactor.size(); ++i) {
+							if (mDynamicBlendFactorMask & (1u << i))
+								draw.blendFactor[i] = mDynamicBlendFactor[i];
+						}
+						draw.blendFactorMask |= mDynamicBlendFactorMask;
 					}
 				} else if (!draw.requiresCallerPipeline) {
 					draw.callerPipeline = mActiveLayoutPipeline;
@@ -2414,7 +2437,7 @@ public:
 		if (found == snapshot->end())
 			return false;
 		const Bunny::DX12CustomShaderElementSpec &spec = found->second;
-		return !spec.callerGraphics && spec.hasStage[0] && spec.hasStage[4];
+		return !spec.callerGraphics && !spec.inlineGraphics && spec.hasStage[0] && spec.hasStage[4];
 	}
 
 	const std::vector<DX12ResolvedGraphicsSrvBinding> *GetResolvedGraphicsSrvBindings()
@@ -2870,8 +2893,32 @@ public:
 			return;
 		if (!mComputeSession)
 			mComputeSession = std::make_unique<DX12CustomComputeSession>();
-		if (DX12ClearNamedComputeBuffer(mDevice, mCommandList, action.resource, *action.clearValues, *mComputeSession, generation))
+		if (DX12ClearNamedComputeBuffer(mDevice, mCommandList, action.resource, *action.clearValues, *mComputeSession, generation)) {
 			mChanged = true;
+			return;
+		}
+		if (!mReplacement)
+			return;
+		const std::wstring stripped = Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(action.resource);
+		Microsoft::WRL::ComPtr<ID3D12Resource> res;
+		D3D12_CPU_DESCRIPTOR_HANDLE rtv{};
+		Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
+		D3D12_RESOURCE_STATES restoreState = DX12ModTextureReadState;
+		if (DX12EnsureNamedRenderTargetView(mDevice, stripped, res, rtv, heap, restoreState, true)) {
+			auto op = std::make_shared<DX12ModIaReplacement::DrawCall::ClearRenderTargetOp>();
+			op->resource = std::move(res);
+			op->rtv = rtv;
+			op->heap = std::move(heap);
+			op->restoreState = restoreState;
+			for (int i = 0; i < 4; ++i)
+				op->color[i] = action.clearValues->floating[i];
+			DX12ModIaReplacement::DrawCall draw;
+			draw.explicitInstances = true;
+			draw.instanceCount = 1;
+			draw.clearRenderTarget = std::move(op);
+			mReplacement->draws.push_back(std::move(draw));
+			MarkChanged();
+		}
 	}
 
 	void ApplyResourceAssignment(const Bunny::CommandListAction &action)
@@ -3236,7 +3283,77 @@ public:
 		bool computeCompleted = true;
 		if (RunCustomCompute(commandList, includePost, &computeCompleted))
 			return computeCompleted;
-		const CallerGraphicsScope graphicsScope(mCallerGraphicsStates, commandList.section);
+		if (mReplacement && mExecuteCommands && mExecuteDrawActions) {
+			const auto elemSnapshot = gCustomShaderElementSnapshot.load(std::memory_order_acquire);
+			if (elemSnapshot) {
+				auto elemFound = elemSnapshot->find(commandList.section);
+				if (elemFound != elemSnapshot->end() &&
+				    elemFound->second.inlineGraphics &&
+				    elemFound->second.hasStage[0] &&
+				    elemFound->second.hasStage[4]) {
+					observedDynamicCommandState = true;
+					const Bunny::DX12CustomShaderElementSpec &spec = elemFound->second;
+					auto op = std::make_shared<DX12ModIaReplacement::DrawCall::InlineCustomDrawOp>();
+					op->spec = spec;
+					auto addSlot = [&](UINT slot, const std::wstring &resource, bool caller) {
+						if (resource.empty())
+							return;
+						for (const auto &existing : op->textureSlots) {
+							if (existing.first == slot)
+								return;
+						}
+						std::shared_ptr<const DX12TextureView> view;
+						Bunny::CommandListTarget target;
+						target.kind = Bunny::CommandListTargetKind::ShaderResource;
+						target.stage = Bunny::CommandListShaderStage::Pixel;
+						target.slot = slot;
+						if (!caller || !ReadGraphicsTexture(target, view))
+							view = DX12DdsTextureLoadUtils::LoadDrawTextureView(mDevice, mCommandList, resource);
+						if (view)
+							op->textureSlots.emplace_back(slot, std::move(view));
+					};
+					for (const Bunny::CommandListAction &action : commandList.actions) {
+						if (action.kind != Bunny::CommandListActionKind::SetShaderResource ||
+						    action.target.stage != Bunny::CommandListShaderStage::Pixel)
+							continue;
+						addSlot(action.target.slot, action.resource, false);
+					}
+					for (const auto &entry : mPixelShaderResourceNames)
+						addSlot(entry.first, entry.second, true);
+					for (unsigned i = 0; i < 4; ++i) {
+						if (!(spec.rootConstMask & (1u << i)))
+							continue;
+						auto ctx = mVm.Context(spec.iniNamespace);
+						MigotoCommandVmUtils::ExpressionParser parser(spec.rootConstExpressions[i], ctx,
+							MigotoCommandVmUtils::ExpressionParser::Mode::Validated);
+						const float val = parser.Parse();
+						if (parser.ok && std::isfinite(val))
+							op->rootConstants[i] = val;
+					}
+					for (const Bunny::CommandListAction &action : commandList.actions) {
+						if (action.kind == Bunny::CommandListActionKind::Draw && action.argCount >= 2) {
+							DX12ModIaReplacement::DrawCall resolved;
+							if (ResolveDraw(action, resolved)) {
+								op->drawCount = resolved.count;
+								op->drawStart = resolved.start;
+								op->instanceCount = resolved.explicitInstances ? resolved.instanceCount : 1;
+								op->firstInstance = resolved.firstInstance;
+							}
+							break;
+						}
+					}
+					DX12ModIaReplacement::DrawCall draw;
+					draw.explicitInstances = true;
+					draw.instanceCount = op->instanceCount;
+					draw.inlineCustomDraw = std::move(op);
+					mReplacement->draws.push_back(std::move(draw));
+					MarkChanged();
+					return true;
+				}
+			}
+		}
+		const CallerGraphicsScope graphicsScope(
+			mCallerGraphicsStates, mDynamicBlendFactor, mDynamicBlendFactorMask, commandList.section);
 #if DX12_TIMING_BUILD
 		static thread_local LONG nextProfileLog = 0;
 		const LONG present = DX12RuntimeState::GetPresentCount();
@@ -3539,6 +3656,7 @@ public:
 			break;
 		case Bunny::CommandListActionKind::SetRenderState:
 			ApplyOutputNullRenderState(action);
+			ApplyDynamicBlendFactorRenderState(action);
 			break;
 		case Bunny::CommandListActionKind::ControlFlow:
 		case Bunny::CommandListActionKind::VariableAssignment:
@@ -3583,6 +3701,23 @@ public:
 			mUnbindRenderTargets = true;
 			MarkChanged();
 		}
+	}
+
+	void ApplyDynamicBlendFactorRenderState(const Bunny::CommandListAction &action)
+	{
+		const auto &k = action.key;
+		if (!k.starts_with(L"blend_factor[") || k.size() != 15 || k[14] != L']' ||
+			k[13] < L'0' || k[13] > L'3')
+			return;
+		using Parser = MigotoCommandVmUtils::ExpressionParser;
+		Parser parser(action.value, mVm.Context(action.iniNamespace), Parser::Mode::Validated);
+		const double value = parser.Parse();
+		if (!parser.ok || !std::isfinite(value))
+			return;
+		const unsigned component = static_cast<unsigned>(k[13] - L'0');
+		mDynamicBlendFactor[component] = static_cast<float>(value);
+		mDynamicBlendFactorMask |= 1u << component;
+		observedDynamicCommandState = true;
 	}
 
 	bool RunCheckTextureOverrideAction(
@@ -3919,6 +4054,16 @@ public:
 		if (slot >= D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT)
 			return;
 		const std::wstring stripped = Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(action.resource);
+		if (MigotoIniCommandListUtils::EqualsI(stripped, L"caller") ||
+		    MigotoIniCommandListUtils::EqualsI(stripped, L"default")) {
+			mNullOutputMask &= ~(1u << slot);
+			mOutputOverride.rtMask &= ~(1u << slot);
+			mOutputOverride.rts[slot] = {};
+			mOutputOverride.rtResources[slot].Reset();
+			mUnbindRenderTargets = false;
+			MarkChanged();
+			return;
+		}
 		if (MigotoIniCommandListUtils::EqualsI(stripped, L"null")) {
 			mNullOutputMask |= (1u << slot);
 			mOutputOverride.rtMask |= (1u << slot);
@@ -4316,6 +4461,8 @@ public:
 	DX12CallerInputLayout mActiveLayout;
 	Microsoft::WRL::ComPtr<ID3D12PipelineState> mActiveLayoutPipeline;
 	std::vector<const Bunny::DX12CustomShaderElementSpec *> mCallerGraphicsStates;
+	std::array<float, 4> mDynamicBlendFactor{1.f, 1.f, 1.f, 1.f};
+	unsigned mDynamicBlendFactorMask = 0;
 	std::shared_ptr<std::vector<DX12ModIaReplacement::DrawSrvTablePatch>> mOrderedGraphicsSrvPatches;
 	MigotoCommandVmUtils::State mVm;
 };

@@ -33,7 +33,8 @@ bool DX12ResolveSlotRange(MigotoCommandVmUtils::State &vm, const Bunny::CommandL
 
 bool DX12EnsureNamedRenderTargetView(ID3D12Device *device, const std::wstring &name,
 	Microsoft::WRL::ComPtr<ID3D12Resource> &outResource, D3D12_CPU_DESCRIPTOR_HANDLE &outRtv,
-	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> &outHeap, D3D12_RESOURCE_STATES &outRestoreState);
+	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> &outHeap, D3D12_RESOURCE_STATES &outRestoreState,
+	bool requireRenderTargetFlag = false);
 bool DX12EnsureNamedDepthStencilView(ID3D12Device *device, const std::wstring &name,
 	Microsoft::WRL::ComPtr<ID3D12Resource> &outResource, D3D12_CPU_DESCRIPTOR_HANDLE &outDsv,
 	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> &outHeap, D3D12_RESOURCE_STATES &outRestoreState);

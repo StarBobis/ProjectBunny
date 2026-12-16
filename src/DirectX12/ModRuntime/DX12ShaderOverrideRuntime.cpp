@@ -2532,7 +2532,8 @@ void DX12CommandListExecutor::RunDynamicDrawPhase(const Bunny::DynamicShaderDraw
 				}
 			}
 		}
-		const CallerGraphicsScope scope(mCallerGraphicsStates, config->section);
+		const CallerGraphicsScope scope(
+			mCallerGraphicsStates, mDynamicBlendFactor, mDynamicBlendFactorMask, config->section);
 		return run(false) && run(true);
 	};
 	unsigned stopped = 0;
@@ -2771,7 +2772,11 @@ Microsoft::WRL::ComPtr<ID3D12PipelineState> DX12ResolveCallerGraphicsPipeline(
 		const auto path = Bunny::DX12CustomShaderCompile::ResolveStageFilePath(file, state->sourceDir, L"");
 		if (std::filesystem::path(path).extension() == L".hlsl") {
 			std::wstring error;
-			compiled[slot] = Bunny::DX12CustomShaderCompile::CompileStage(path, stage, &error);
+			const bool peerIsDxbc = (stage == 4 && desc.VS.pShaderBytecode && desc.VS.BytecodeLength &&
+				!Bunny::DX12CustomShaderCompile::IsDxilBytecode(desc.VS.pShaderBytecode, desc.VS.BytecodeLength));
+			compiled[slot] = peerIsDxbc ?
+				Bunny::DX12CustomShaderCompile::CompileStageSm5(path, stage, &error) :
+				Bunny::DX12CustomShaderCompile::CompileStage(path, stage, &error);
 			if (compiled[slot])
 				bytecode = {compiled[slot].data, compiled[slot].size};
 		} else if (!path.empty() && ReadFileBytes(path.c_str(), &bytes[slot])) {

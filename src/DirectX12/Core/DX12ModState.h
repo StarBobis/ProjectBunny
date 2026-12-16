@@ -316,6 +316,9 @@ inline bool DX12IsAutoOverlaySuppressedForCurrentPresent()
 bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bool post);
 bool DX12PresentOverlayCompose(IDXGISwapChain *swapChain,
 	std::vector<DX12ModIaReplacement::CustomElementRecord> records = {}, bool includeHud = true);
+bool DX12ModExecuteInlineCustomDraw(
+	ID3D12GraphicsCommandList *commandList,
+	const DX12ModIaReplacement::DrawCall::InlineCustomDrawOp &op);
 // Tracks the game's direct command queue from the ExecuteCommandLists
 // wrapper so the overlay submit lands on the same queue the game renders to.
 void DX12ModOnQueueSubmit();

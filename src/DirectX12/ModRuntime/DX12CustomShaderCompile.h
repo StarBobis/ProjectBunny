@@ -144,6 +144,76 @@ public:
 		return stage < 6 ? kProfiles[stage] : "";
 	}
 
+	static const char *ProfileForStageSm5(size_t stage)
+	{
+		static const char *const kProfiles[] = {
+			"vs_5_0", "hs_5_0", "ds_5_0", "gs_5_0", "ps_5_0", "cs_5_0"
+		};
+		return stage < 6 ? kProfiles[stage] : "";
+	}
+
+	// Returns true when a DXBC container carries a DXIL (SM6) part.
+	static bool IsDxilBytecode(const void *bytes, size_t size)
+	{
+		if (!bytes || size < 32)
+			return false;
+		const auto *p = static_cast<const unsigned char *>(bytes);
+		if (p[0] != 'D' || p[1] != 'X' || p[2] != 'B' || p[3] != 'C')
+			return false;
+		uint32_t chunkCount = 0;
+		memcpy(&chunkCount, p + 28, sizeof(chunkCount));
+		if (chunkCount > 64 || 32u + size_t(chunkCount) * 4u > size)
+			return false;
+		for (uint32_t i = 0; i < chunkCount; ++i) {
+			uint32_t offset = 0;
+			memcpy(&offset, p + 32 + i * 4, sizeof(offset));
+			if (size_t(offset) + 4u <= size &&
+				p[offset] == 'D' && p[offset + 1] == 'X' && p[offset + 2] == 'I' && p[offset + 3] == 'L')
+				return true;
+		}
+		return false;
+	}
+
+	// Compiles an HLSL stage to SM5 DXBC via d3dcompiler (for caller PSOs whose
+	// other stages are DXBC, since D3D12 forbids mixing DXBC and DXIL in one PSO).
+	static DX12CustomShaderBytecode CompileStageSm5(
+		const std::wstring &absolutePath,
+		size_t stage,
+		std::wstring *errorText)
+	{
+		if (absolutePath.empty() || stage >= 6) {
+			SetError(errorText, L"empty shader path or invalid stage");
+			return DX12CustomShaderBytecode();
+		}
+		const char *profile = ProfileForStageSm5(stage);
+		const char *define = DefineForStage(stage);
+		{
+			std::lock_guard<std::mutex> lock(gCacheMutex);
+			CacheEntry *entry = LookupCacheLocked(absolutePath, profile);
+			if (entry) {
+				if (entry->bytecode && *entry->bytecode)
+					return entry->bytecode->Duplicate();
+				SetError(errorText, L"cached SM5 compile failure for " + absolutePath);
+				return DX12CustomShaderBytecode();
+			}
+		}
+		std::string source;
+		if (!ReadUtf8File(absolutePath, &source)) {
+			SetError(errorText, L"unable to read shader file: " + absolutePath);
+			std::lock_guard<std::mutex> lock(gCacheMutex);
+			StoreCacheLocked(absolutePath, profile, DX12CustomShaderBytecode());
+			return DX12CustomShaderBytecode();
+		}
+		DX12CustomShaderBytecode bytecode = CompileWithD3DCompiler(source, define, profile);
+		if (!bytecode)
+			SetError(errorText, L"SM5 compile failed for " + WideFromAscii(profile));
+		{
+			std::lock_guard<std::mutex> lock(gCacheMutex);
+			StoreCacheLocked(absolutePath, profile, bytecode ? bytecode.Duplicate() : DX12CustomShaderBytecode());
+		}
+		return bytecode;
+	}
+
 	static HRESULT Reflect(const void *bytes, SIZE_T size, ID3D12ShaderReflection **result)
 	{
 		if (!bytes || !size || !result)

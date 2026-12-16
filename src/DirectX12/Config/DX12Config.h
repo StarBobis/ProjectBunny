@@ -1234,7 +1234,8 @@ static bool IsRenderStateKey(const std::wstring &value)
 		value == L"depth_bias" || value == L"depth_bias_clamp" || value == L"slope_scaled_depth_bias" ||
 		value == L"multisample_enable" || value == L"antialiased_line_enable" ||
 		value == L"scissor_enable" || value == L"rasterizer_state_merge" ||
-		value.starts_with(L"blend_factor[");
+		value.starts_with(L"blend_factor[") || value.starts_with(L"blend[") || value.starts_with(L"alpha[") ||
+		value.starts_with(L"write_mask[") || value.starts_with(L"root_const[");
 }
 
 static void AppendRunList(const std::wstring &value, std::vector<std::wstring> *lists);

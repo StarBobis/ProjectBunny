@@ -14110,6 +14110,90 @@ static void TestRecordingConditions()
 	puts("PASS compiled recording conditions");
 }
 
+static void TestPerRtBlendAndDynamicBlendFactor()
+{
+	// 1. Per-RT blend[0] promotes IndependentBlendEnable and leaves RT1 untouched.
+	Bunny::CommandListConfig cfg;
+	cfg.section = L"CustomShaderTTLBlend";
+	Bunny::CommandListAction a1;
+	a1.kind = Bunny::CommandListActionKind::SetRenderState;
+	a1.key = L"scope";
+	a1.value = L"caller";
+	Bunny::CommandListAction a2;
+	a2.kind = Bunny::CommandListActionKind::SetRenderState;
+	a2.key = L"blend[0]";
+	a2.value = L"ADD BLEND_FACTOR INV_BLEND_FACTOR";
+	Bunny::CommandListAction a3;
+	a3.kind = Bunny::CommandListActionKind::SetRenderState;
+	a3.key = L"depth_write_mask";
+	a3.value = L"zero";
+	Bunny::CommandListAction a4;
+	a4.kind = Bunny::CommandListActionKind::SetRenderState;
+	a4.key = L"blend_factor[0]";
+	a4.value = L"$ttl_alpha";
+	cfg.actions = {a1, a2, a3, a4};
+
+	Bunny::DX12CustomShaderElementSpec spec;
+	Bunny::IniNumericParseContext ctx{};
+	Require(Bunny::DX12CustomShaderElementParser::BuildSpec(cfg, &spec, ctx),
+		"blend[0] + dynamic blend_factor[0] spec should parse cleanly");
+	Require(spec.callerGraphics && spec.hasRtBlendOverride && spec.rtBlendOverrides[0].hasBlend,
+		"rtBlendOverrides[0] should be populated");
+	Require(spec.blendFactorMask == 0u,
+		"dynamic blend_factor[0] expression must not bake a static blendFactorMask");
+
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
+	desc.NumRenderTargets = 3;
+	desc.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+	desc.RTVFormats[1] = DXGI_FORMAT_R8G8B8A8_UNORM;
+	desc.RTVFormats[2] = DXGI_FORMAT_R32_UINT;
+	desc.BlendState.IndependentBlendEnable = FALSE;
+	desc.BlendState.RenderTarget[0].BlendEnable = FALSE;
+	desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+	desc.DepthStencilState.DepthEnable = TRUE;
+	desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+
+	Require(Bunny::DX12CustomShaderPipelineAssembler::MergeCallerDrawState(spec, desc),
+		"MergeCallerDrawState should accept blend[0] + dynamic blend_factor");
+	Require(desc.BlendState.IndependentBlendEnable == TRUE,
+		"blend[0] must promote IndependentBlendEnable");
+	Require(desc.BlendState.RenderTarget[0].BlendEnable == TRUE &&
+		desc.BlendState.RenderTarget[0].SrcBlend == D3D12_BLEND_BLEND_FACTOR &&
+		desc.BlendState.RenderTarget[0].DestBlend == D3D12_BLEND_INV_BLEND_FACTOR,
+		"RT0 should use BLEND_FACTOR / INV_BLEND_FACTOR");
+	Require(desc.BlendState.RenderTarget[1].BlendEnable == FALSE &&
+		desc.BlendState.RenderTarget[2].BlendEnable == FALSE,
+		"RT1 and RT2 must remain unblended");
+	Require(desc.DepthStencilState.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ZERO,
+		"depth_write_mask=zero must disable depth writes");
+
+	// 2. All-RT blend on mixed float + integer MRT must guard integer RT2.
+	Bunny::CommandListConfig allRtCfg;
+	allRtCfg.section = L"CustomShaderAllRtBlend";
+	Bunny::CommandListAction b2;
+	b2.kind = Bunny::CommandListActionKind::SetRenderState;
+	b2.key = L"blend";
+	b2.value = L"ADD SRC_ALPHA INV_SRC_ALPHA";
+	allRtCfg.actions = {a1, b2};
+	Bunny::DX12CustomShaderElementSpec allRtSpec;
+	Require(Bunny::DX12CustomShaderElementParser::BuildSpec(allRtCfg, &allRtSpec, ctx),
+		"all-RT blend spec should parse");
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC mrtDesc{};
+	mrtDesc.NumRenderTargets = 3;
+	mrtDesc.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+	mrtDesc.RTVFormats[1] = DXGI_FORMAT_R8G8B8A8_UNORM;
+	mrtDesc.RTVFormats[2] = DXGI_FORMAT_R32_UINT;
+	mrtDesc.BlendState.IndependentBlendEnable = FALSE;
+	Require(Bunny::DX12CustomShaderPipelineAssembler::MergeCallerDrawState(allRtSpec, mrtDesc),
+		"MergeCallerDrawState should succeed on mixed float + integer MRT");
+	Require(mrtDesc.BlendState.IndependentBlendEnable == TRUE &&
+		mrtDesc.BlendState.RenderTarget[0].BlendEnable == TRUE &&
+		mrtDesc.BlendState.RenderTarget[1].BlendEnable == TRUE &&
+		mrtDesc.BlendState.RenderTarget[2].BlendEnable == FALSE,
+		"integer RT2 must stay BlendEnable=FALSE to prevent CreateGraphicsPipelineState failure");
+	puts("PASS per-RT blend[N] and integer MRT guard");
+}
+
 int main(int argc, char **argv)
 {
 	try {
@@ -14569,6 +14653,7 @@ int main(int argc, char **argv)
 		TestNamedScalarWrites();
 		TestFlatPostBranchLocals();
 		TestUnaryMath();
+		TestPerRtBlendAndDynamicBlendFactor();
 		DpiProbe::Test();
 		TestFrameTiming();
 		TestRandomExpression();
