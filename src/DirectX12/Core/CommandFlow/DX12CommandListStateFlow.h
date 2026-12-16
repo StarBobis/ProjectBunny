@@ -26,6 +26,7 @@ public:
 		if (rs && rs->pipelineState == pipelineState &&
 			rs->pipelineBindingGeneration == DX12ModGetReloadGenerationFast() &&
 			rs->pipelineRetirementVersion == DX12PipelineRetirementVersion() &&
+			!DX12HuntIsShowingOriginal() &&
 			(!rs->boundReplacement || DX12ModHasShaderFixes())) {
 			DX12_PROF_COUNT("FastForward");
 			return rs->BoundPipeline();

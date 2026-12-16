@@ -31,7 +31,9 @@ void TestBoundSrvProperties(ID3D12Device *device)
 	reload("ds-t3->stride", DX12_MOD_HOT_GRAPHICS_SRV_PROPERTY);
 	reload("cs-u0->format", DX12_MOD_HOT_COMPUTE_SRV_PROPERTY);
 	reload("CS-U63->size", DX12_MOD_HOT_COMPUTE_SRV_PROPERTY);
-	for (const auto *getter : {"cs-u64->format", "ps-u0->size", "vs-u0->width", "cs-u0->offset", "cs-u1->tocandidate", "cs-u0"})
+	reload("ps-u0->size", DX12_MOD_HOT_GRAPHICS_SRV_PROPERTY);
+	reload("PS-U63->format", DX12_MOD_HOT_GRAPHICS_SRV_PROPERTY);
+	for (const auto *getter : {"cs-u64->format", "ps-u64->size", "vs-u0->width", "cs-u0->offset", "cs-u1->tocandidate", "cs-u0"})
 		reload(getter, 0);
 	reload("cs-u0->originalformat || ps-u63->getmatchformat", 0);
 	reload("cs-cb13->stride", 0);
@@ -350,7 +352,7 @@ void TestBoundSrvProperties(ID3D12Device *device)
 		reload("ps-t3", DX12_MOD_HOT_GRAPHICS_SRV_PROPERTY,
 			"[ResourceImage]\nfilename=" + file.filename().string() +
 			"\n[TextureOverrideImage]\nmatch_width=1\nfilter_index=11\n"
-			"[TextureOverrideBuffer]\nmatch_usage=dynamic\nmatch_byte_width=512\nfilter_index=52\n");
+			"[TextureOverrideBuffer]\nmatch_usage=default\nmatch_byte_width=512\nfilter_index=52\n");
 		list->SetDescriptorHeaps(1, heap.GetAddressOf());
 		list->SetGraphicsRootSignature(denyPixel.Get());
 		list->SetGraphicsRootDescriptorTable(0, gpu);

@@ -139,7 +139,8 @@ extern "C" HRESULT WINAPI D3D12CreateDevice(
 	DX12_LOG_FLUSH("D3D12CreateDevice",
 		"event=enter,threadId=%lu,adapter=%p,minFeature=0x%x,outputRequested=%s",
 		GetCurrentThreadId(), adapter, minimumFeatureLevel, device ? "true" : "false");
-	HRESULT hr = D3D12ProxyState::OrigCreateDevice(adapter, minimumFeatureLevel, riid, device);
+	HRESULT hr = D3D12ProxyState::OrigCreateDevice(
+		DX12Wrapper::Unwrap(adapter), minimumFeatureLevel, riid, device);
 	void *nativeDevice = SUCCEEDED(hr) && device ? *device : nullptr;
 	const bool wrapped = SUCCEEDED(hr) && !DX12Runtime::NativePassthrough &&
 		DX12Wrapper::WrapD3D12DeviceResult(riid, device);

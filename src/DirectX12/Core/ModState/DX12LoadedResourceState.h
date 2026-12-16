@@ -19,6 +19,7 @@
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 struct DX12BufferProperties
 {
@@ -74,7 +75,12 @@ public:
 	UINT drawSrvMipLevels = 0;
 	DX12CapturedTextureRange capturedTexture;
 	std::shared_ptr<const DX12TextureView> primaryTextureView;
+	// Small static buffers (<= 64 KiB) keep an immutable CPU copy so CBV padding,
+	// inline root constants, and record-time dumps never stall on or map VRAM.
+	std::shared_ptr<const std::vector<unsigned char>> immutableCpuBytes;
 	D3D12_RESOURCE_STATES uavState = D3D12_RESOURCE_STATE_COPY_DEST;
+	uint32_t uavGpuSubmitted = 0;
+	const void *uavDirtyOnList = nullptr;
 	std::wstring name;
 	std::wstring path;
 

@@ -14,6 +14,7 @@ struct DX12TextureView {
 	// Only a file loader's full, immutable view can supply command-dump pixels.
 	// References keep the exact upload alive across reassignment of the source name.
 	Microsoft::WRL::ComPtr<ID3D12Resource> fileUpload;
+	bool isFileTexture = false;
 	D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
 	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
 	D3D12_CPU_DESCRIPTOR_HANDLE cpu{};

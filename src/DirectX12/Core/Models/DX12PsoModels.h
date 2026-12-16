@@ -182,6 +182,7 @@ public:
 	UINT64 firstElement = 0;
 	UINT numElements = 0;
 	UINT structureByteStride = 0;
+	bool bufferViewRaw = false;
 	UINT64 bufferViewOffset = 0;
 	UINT64 bufferViewBytes = 0;
 };

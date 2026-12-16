@@ -114,11 +114,23 @@ struct Capture
 	ComPtr<ID3D12Resource> liveResource;
 };
 
+struct DeferredCommandReadback
+{
+	ComPtr<ID3D12Resource> resource;
+	D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+	UINT64 offset = 0;
+	UINT64 bytes = 0;
+	bool isTexture = false;
+	UINT subresource = 0;
+	std::shared_ptr<DX12CommandBufferReadback> job;
+};
+
 struct Recording
 {
 	ComPtr<ID3D12Device> device;
 	ComPtr<ID3D12CommandAllocator> liveAllocator;
 	std::vector<Capture> captures;
+	std::vector<DeferredCommandReadback> deferredRenderPassReads;
 	std::vector<std::shared_ptr<const Bunny::PresetCommand>> presets;
 	std::shared_ptr<Page> currentPage;
 	UINT64 nextOffset = 0;
@@ -738,10 +750,20 @@ static bool RecordReadbackCopy(ID3D12GraphicsCommandList *list, const DX12Mcp::L
 	if (texture) {
 		D3D12_FEATURE_DATA_FORMAT_INFO info{capture.desc.Format};
 		if (FAILED(record->device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, &info, sizeof(info))) ||
-			info.PlaneCount != 1)
+			(info.PlaneCount != 1 && (!job || source.subresource != 0)))
 			return false;
 		record->device->GetCopyableFootprints(&capture.desc, source.subresource, 1, 0,
 			&capture.footprint, &capture.rows, &capture.rowBytes, &capture.size);
+		if (!capture.size || capture.size == UINT64_MAX)
+			return false;
+		if (job) {
+			job->isTexture = true;
+			job->textureDesc = capture.desc;
+			job->textureFootprint = capture.footprint;
+			job->textureFootprint.Offset = 0;
+			job->textureRows = capture.rows;
+			job->textureRowBytes = capture.rowBytes;
+		}
 	} else {
 		if (capture.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || !source.bytes ||
 			source.offset >= capture.desc.Width || source.bytes > capture.desc.Width - source.offset)
@@ -754,7 +776,15 @@ static bool RecordReadbackCopy(ID3D12GraphicsCommandList *list, const DX12Mcp::L
 	if (allocator)
 		record->liveAllocator = allocator;
 	record->captures.push_back(capture);
-	const bool transition = source.state != D3D12_RESOURCE_STATE_COMMON &&
+	bool heapForbidsBarrier = false;
+	D3D12_HEAP_PROPERTIES heapProps{};
+	D3D12_HEAP_FLAGS heapFlags{};
+	if (SUCCEEDED(source.resource->GetHeapProperties(&heapProps, &heapFlags)) &&
+		(heapProps.Type == D3D12_HEAP_TYPE_UPLOAD || heapProps.Type == D3D12_HEAP_TYPE_READBACK)) {
+		heapForbidsBarrier = true;
+	}
+	const bool transition = !heapForbidsBarrier &&
+		source.state != D3D12_RESOURCE_STATE_COMMON &&
 		!(source.state & D3D12_RESOURCE_STATE_COPY_SOURCE);
 	D3D12_RESOURCE_BARRIER barrier{};
 	if (transition) {
@@ -789,22 +819,162 @@ bool DX12Mcp::RecordLiveCopy(ID3D12GraphicsCommandList *list, const LiveSource &
 }
 
 void DX12RecordCommandBufferReadback(ID3D12GraphicsCommandList *list, ID3D12Resource *resource,
-	D3D12_RESOURCE_STATES state, UINT64 bytes, const std::shared_ptr<DX12CommandBufferReadback> &job)
+	D3D12_RESOURCE_STATES state, UINT64 offset, UINT64 bytes, const std::shared_ptr<DX12CommandBufferReadback> &job)
 {
 	std::lock_guard lock(job->lock);
 	if (job->phase != CommandPhase::Recorded)
 		return;
 	const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(list);
-	if (list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT || !runtime || !runtime->independentComputeAllowed) {
+	if (!list || !resource || list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT || !runtime) {
+		SkipCommandLocked(*job, "unsafe_copy_scope");
+		return;
+	}
+	if (runtime->inRenderPass) {
+		if (runtime->renderPassSuspends) {
+			SkipCommandLocked(*job, "unsafe_copy_scope");
+			return;
+		}
+		auto record = GetRecording(list);
+		DeferredCommandReadback deferred;
+		deferred.resource = resource;
+		deferred.state = state;
+		deferred.offset = offset;
+		deferred.bytes = bytes;
+		deferred.isTexture = false;
+		deferred.job = job;
+		record->deferredRenderPassReads.push_back(std::move(deferred));
+		DX12FrameAnalysis::LogJsonFunc("RenderPassReadbackDeferred",
+			"\"occurrence\":%llu,\"kind\":\"buffer\",\"offset\":%llu,\"bytes\":%llu",
+			static_cast<unsigned long long>(job->occurrence),
+			static_cast<unsigned long long>(offset),
+			static_cast<unsigned long long>(bytes));
+		return;
+	}
+	if (!runtime->independentComputeAllowed) {
 		SkipCommandLocked(*job, "unsafe_copy_scope");
 		return;
 	}
 	DX12Mcp::LiveSource source;
 	source.resource = resource;
 	source.state = state;
+	source.offset = offset;
 	source.bytes = bytes;
 	if (!RecordReadbackCopy(list, source, {}, nullptr, job))
 		SkipCommandLocked(*job, "readback_budget");
+}
+
+void DX12RecordCommandTextureReadback(ID3D12GraphicsCommandList *list, ID3D12Resource *resource,
+	D3D12_RESOURCE_STATES state, UINT subresource, const std::shared_ptr<DX12CommandBufferReadback> &job)
+{
+	std::lock_guard lock(job->lock);
+	if (job->phase != CommandPhase::Recorded)
+		return;
+	const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(list);
+	if (!list || !resource || list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT || !runtime) {
+		SkipCommandLocked(*job, "unsafe_copy_scope");
+		return;
+	}
+	const D3D12_RESOURCE_DESC desc = resource->GetDesc();
+	if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+		desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE1D) {
+		SkipCommandLocked(*job, "unsupported_texture_dimension");
+		return;
+	}
+	if (desc.SampleDesc.Count > 1) {
+		SkipCommandLocked(*job, "unsupported_texture_dimension");
+		return;
+	}
+	if (runtime->inRenderPass) {
+		if (runtime->renderPassSuspends) {
+			SkipCommandLocked(*job, "unsafe_copy_scope");
+			return;
+		}
+		auto record = GetRecording(list);
+		DeferredCommandReadback deferred;
+		deferred.resource = resource;
+		deferred.state = state;
+		deferred.isTexture = true;
+		deferred.subresource = subresource;
+		deferred.job = job;
+		record->deferredRenderPassReads.push_back(std::move(deferred));
+		DX12FrameAnalysis::LogJsonFunc("RenderPassReadbackDeferred",
+			"\"occurrence\":%llu,\"kind\":\"texture\",\"subresource\":%u",
+			static_cast<unsigned long long>(job->occurrence), subresource);
+		return;
+	}
+	if (!runtime->independentComputeAllowed) {
+		SkipCommandLocked(*job, "unsafe_copy_scope");
+		return;
+	}
+	DX12Mcp::LiveSource source;
+	source.resource = resource;
+	source.state = state;
+	source.subresource = subresource;
+	source.sampleFormat = desc.Format != DXGI_FORMAT_UNKNOWN ? desc.Format : DXGI_FORMAT_R8G8B8A8_UNORM;
+	if (!RecordReadbackCopy(list, source, {}, nullptr, job))
+		SkipCommandLocked(*job, "readback_budget");
+}
+
+void DX12FlushDeferredRenderPassReadbacks(ID3D12GraphicsCommandList *list)
+{
+	if (!list || !recordingCount.load(std::memory_order_acquire))
+		return;
+	std::shared_ptr<Recording> record;
+	{
+		std::lock_guard lock(recordsLock);
+		const auto it = recordings.find(list);
+		if (it == recordings.end())
+			return;
+		record = it->second;
+	}
+	if (record->deferredRenderPassReads.empty())
+		return;
+	std::vector<DeferredCommandReadback> items;
+	items.swap(record->deferredRenderPassReads);
+	for (auto &item : items) {
+		if (!item.job || !item.resource)
+			continue;
+		std::lock_guard lock(item.job->lock);
+		if (item.job->phase != CommandPhase::Recorded)
+			continue;
+		DX12Mcp::LiveSource source;
+		source.resource = item.resource;
+		source.state = item.state;
+		source.offset = item.offset;
+		source.bytes = item.bytes;
+		source.subresource = item.subresource;
+		if (item.isTexture) {
+			const D3D12_RESOURCE_DESC desc = item.resource->GetDesc();
+			source.sampleFormat = desc.Format != DXGI_FORMAT_UNKNOWN ? desc.Format : DXGI_FORMAT_R8G8B8A8_UNORM;
+		}
+		if (!RecordReadbackCopy(list, source, {}, nullptr, item.job))
+			SkipCommandLocked(*item.job, "readback_budget");
+	}
+}
+
+void DX12DiscardDeferredRenderPassReadbacks(ID3D12GraphicsCommandList *list, const char *reason)
+{
+	if (!list || !recordingCount.load(std::memory_order_acquire))
+		return;
+	std::shared_ptr<Recording> record;
+	{
+		std::lock_guard lock(recordsLock);
+		const auto it = recordings.find(list);
+		if (it == recordings.end())
+			return;
+		record = it->second;
+	}
+	if (record->deferredRenderPassReads.empty())
+		return;
+	std::vector<DeferredCommandReadback> items;
+	items.swap(record->deferredRenderPassReads);
+	for (auto &item : items) {
+		if (!item.job)
+			continue;
+		std::lock_guard lock(item.job->lock);
+		if (item.job->phase == CommandPhase::Recorded)
+			SkipCommandLocked(*item.job, reason ? reason : "unsafe_copy_scope");
+	}
 }
 
 void DX12FrameAnalysis::FinishCommandReadbacks(const wchar_t *directory, UINT64 captureId)
@@ -817,14 +987,31 @@ void DX12FrameAnalysis::FinishCommandReadbacks(const wchar_t *directory, UINT64 
 		else if (job->phase == CommandPhase::Submitted &&
 			!job->changed.wait_until(lock, deadline, [&] { return job->phase != CommandPhase::Submitted; }))
 			SkipCommandLocked(*job, "readback_timeout");
-		if (job->generation != DX12ModGetReloadGenerationFast())
+		if (!job->ignoreReloadGeneration && job->generation != DX12ModGetReloadGenerationFast())
 			SkipCommandLocked(*job, "configuration_reloaded");
 		const auto *reason = job->reason;
 		auto bytes = std::move(job->bytes);
+		const bool isTexture = job->isTexture;
+		const auto texDesc = job->textureDesc;
+		const auto texFootprint = job->textureFootprint;
+		const UINT texRows = job->textureRows;
+		const UINT64 texRowBytes = job->textureRowBytes;
+		const std::wstring prefix = job->filePrefix;
+		const UINT64 publishGen = job->ignoreReloadGeneration ? 0 : job->generation;
 		lock.unlock();
-		if (!reason && !WriteCommandBuffer(directory, job->occurrence, job->label, job->formats,
-			bytes.data(), bytes.size(), job->stride, captureId, job->generation))
-			reason = job->generation == DX12ModGetReloadGenerationFast() ? "buffer_write_failed" : "configuration_reloaded";
+		if (!reason) {
+			const wchar_t *prefixPtr = prefix.empty() ? nullptr : prefix.c_str();
+			const bool ok = isTexture ?
+				WriteCommandTextureReadback(directory, job->occurrence, job->label, job->formats,
+					texDesc, texFootprint, texRows, texRowBytes, bytes.data(), bytes.size(),
+					captureId, publishGen, prefixPtr) :
+				WriteCommandBuffer(directory, job->occurrence, job->label, job->formats,
+					bytes.data(), bytes.size(), job->stride, captureId, publishGen, prefixPtr);
+			if (!ok) {
+				reason = (!job->ignoreReloadGeneration && job->generation != DX12ModGetReloadGenerationFast()) ?
+					"configuration_reloaded" : (isTexture ? "texture_write_failed" : "buffer_write_failed");
+			}
+		}
 		if (reason)
 			LogCommandDumpSkip(directory, job->occurrence, job->label, reason, captureId);
 	}
@@ -863,6 +1050,13 @@ void DX12ReadbackForgetRecording(ID3D12CommandList *list)
 				if (job->phase == CommandPhase::Recorded)
 					SkipCommandLocked(*job, "recording_discarded");
 			}
+		}
+	}
+	for (const auto &deferred : retired->deferredRenderPassReads) {
+		if (deferred.job) {
+			std::lock_guard lock(deferred.job->lock);
+			if (deferred.job->phase == CommandPhase::Recorded)
+				SkipCommandLocked(*deferred.job, "recording_discarded");
 		}
 	}
 }

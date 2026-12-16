@@ -20,16 +20,29 @@ class DeviceWrapper
 		// in the heap; adjusting allocation alone leaves the resource undersized.
 		// Keeping both sides paired mirrors DX11's CreateBuffer-time ByteWidth
 		// override and preserves one resource identity for UAV and IA use.
+		static void ReadPlacedHeapInfo(
+			ID3D12Heap *heap, UINT *heapType, D3D12_HEAP_FLAGS *heapFlags)
+		{
+			*heapType = 0;
+			*heapFlags = D3D12_HEAP_FLAG_NONE;
+			if (heap && DX12HasCreationResourceOverrides()) {
+				const D3D12_HEAP_DESC heapDesc = heap->GetDesc();
+				*heapType = static_cast<UINT>(heapDesc.Properties.Type);
+				*heapFlags = heapDesc.Flags;
+			}
+		}
+
 		static const D3D12_RESOURCE_DESC *PrepareResourceDescArray(
 			const D3D12_RESOURCE_DESC *descs, UINT count,
 			std::vector<D3D12_RESOURCE_DESC> *storage, const char *source)
 		{
-			if (!descs || !count || !storage)
+			if (!descs || !count || !storage || !DX12HasCreationResourceOverrides())
 				return descs;
 			storage->assign(descs, descs + count);
 			bool adjusted = false;
 			for (D3D12_RESOURCE_DESC &desc : *storage)
-				adjusted |= DX12ModAdjustBufferResourceDesc(&desc, source);
+				adjusted |= DX12ModAdjustResourceDesc(
+					&desc, 0, D3D12_HEAP_FLAG_NONE, nullptr, nullptr, false, source);
 			return adjusted ? storage->data() : descs;
 		}
 
@@ -37,12 +50,13 @@ class DeviceWrapper
 			const D3D12_RESOURCE_DESC1 *descs, UINT count,
 			std::vector<D3D12_RESOURCE_DESC1> *storage, const char *source)
 		{
-			if (!descs || !count || !storage)
+			if (!descs || !count || !storage || !DX12HasCreationResourceOverrides())
 				return descs;
 			storage->assign(descs, descs + count);
 			bool adjusted = false;
 			for (D3D12_RESOURCE_DESC1 &desc : *storage)
-				adjusted |= DX12ModAdjustBufferResourceDesc1(&desc, source);
+				adjusted |= DX12ModAdjustResourceDesc1(
+					&desc, 0, D3D12_HEAP_FLAG_NONE, nullptr, nullptr, false, source);
 			return adjusted ? storage->data() : descs;
 		}
 
@@ -54,18 +68,18 @@ class DeviceWrapper
 
 		static bool TryWrapCommandAllocator(REFIID riid, void **object)
 		{
-			if (!IsD3D12CommandAllocatorIid(riid))
+			if (!IsEqualIID(riid, __uuidof(IUnknown)) && !IsD3D12CommandAllocatorWrapperIid(riid))
 				return false;
 			return TryWrapDeviceChild<CommandAllocatorWrapper, ID3D12CommandAllocator>(
 				riid, object,
-				[](CommandAllocatorWrapper *wrapper, REFIID) {
-					return static_cast<ID3D12CommandAllocator*>(wrapper);
+				[](CommandAllocatorWrapper *wrapper, REFIID interfaceIid) {
+					return wrapper->GetCommandAllocatorWrapperInterface(interfaceIid);
 				});
 		}
 
 		static bool TryWrapFence(REFIID riid, void **object)
 		{
-			if (!IsD3D12FenceIid(riid))
+			if (!IsEqualIID(riid, __uuidof(IUnknown)) && !IsD3D12FenceWrapperIid(riid))
 				return false;
 			return TryWrapDeviceChild<FenceWrapper, ID3D12Fence>(
 				riid, object,
@@ -76,7 +90,7 @@ class DeviceWrapper
 
 		static bool TryWrapDescriptorHeap(REFIID riid, void **object)
 		{
-			if (!IsD3D12DescriptorHeapIid(riid))
+			if (!IsEqualIID(riid, __uuidof(IUnknown)) && !IsD3D12DescriptorHeapWrapperIid(riid))
 				return false;
 			return TryWrapDeviceChild<DescriptorHeapWrapper, ID3D12DescriptorHeap>(
 				riid, object,
@@ -87,7 +101,7 @@ class DeviceWrapper
 
 		static bool TryWrapResource(REFIID riid, void **object)
 		{
-			if (!IsD3D12ResourceIid(riid))
+			if (!IsEqualIID(riid, __uuidof(IUnknown)) && !IsD3D12ResourceWrapperIid(riid))
 				return false;
 			return TryWrapDeviceChild<ResourceWrapper, ID3D12Resource>(
 				riid, object,
@@ -98,18 +112,18 @@ class DeviceWrapper
 
 		static bool TryWrapCommandQueue(REFIID riid, void **object)
 		{
-			if (!IsD3D12CommandQueueIid(riid))
+			if (!IsEqualIID(riid, __uuidof(IUnknown)) && !IsD3D12CommandQueueWrapperIid(riid))
 				return false;
 			return TryWrapDeviceChild<CommandQueueWrapper, ID3D12CommandQueue>(
 				riid, object,
-				[](CommandQueueWrapper *wrapper, REFIID) {
-					return static_cast<ID3D12CommandQueue*>(wrapper);
+				[](CommandQueueWrapper *wrapper, REFIID interfaceIid) {
+					return wrapper->GetCommandQueueWrapperInterface(interfaceIid);
 				});
 		}
 
 		static bool TryWrapGraphicsCommandList(REFIID riid, void **object)
 		{
-			if (!IsD3D12GraphicsCommandListIid(riid))
+			if (!IsEqualIID(riid, __uuidof(IUnknown)) && !IsD3D12GraphicsCommandListWrapperIid(riid))
 				return false;
 			return TryWrapDeviceChild<GraphicsCommandListWrapper, ID3D12GraphicsCommandList>(
 				riid, object,
@@ -120,7 +134,7 @@ class DeviceWrapper
 
 		static bool TryWrapHeap(REFIID riid, void **object)
 		{
-			if (!IsD3D12HeapIid(riid))
+			if (!IsEqualIID(riid, __uuidof(IUnknown)) && !IsD3D12HeapWrapperIid(riid))
 				return false;
 			return TryWrapDeviceChild<HeapWrapper, ID3D12Heap>(
 				riid, object,
@@ -131,7 +145,7 @@ class DeviceWrapper
 
 		static bool TryWrapPipelineState(REFIID riid, void **object)
 		{
-			if (!IsD3D12PipelineStateIid(riid))
+			if (!IsEqualIID(riid, __uuidof(IUnknown)) && !IsD3D12PipelineStateWrapperIid(riid))
 				return false;
 			return TryWrapDeviceChild<PipelineStateWrapper, ID3D12PipelineState>(
 				riid, object,
@@ -142,7 +156,7 @@ class DeviceWrapper
 
 		static bool TryWrapRootSignature(REFIID riid, void **object)
 		{
-			if (!IsD3D12RootSignatureIid(riid))
+			if (!IsEqualIID(riid, __uuidof(IUnknown)) && !IsD3D12RootSignatureWrapperIid(riid))
 				return false;
 			return TryWrapDeviceChild<RootSignatureWrapper, ID3D12RootSignature>(
 				riid, object,
@@ -153,7 +167,7 @@ class DeviceWrapper
 
 		static bool TryWrapQueryHeap(REFIID riid, void **object)
 		{
-			if (!IsD3D12QueryHeapIid(riid))
+			if (!IsEqualIID(riid, __uuidof(IUnknown)) && !IsD3D12QueryHeapWrapperIid(riid))
 				return false;
 			return TryWrapDeviceChild<QueryHeapWrapper, ID3D12QueryHeap>(
 				riid, object,
@@ -164,7 +178,7 @@ class DeviceWrapper
 
 		static bool TryWrapCommandSignature(REFIID riid, void **object)
 		{
-			if (!IsD3D12CommandSignatureIid(riid))
+			if (!IsEqualIID(riid, __uuidof(IUnknown)) && !IsD3D12CommandSignatureWrapperIid(riid))
 				return false;
 			return TryWrapDeviceChild<CommandSignatureWrapper, ID3D12CommandSignature>(
 				riid, object,
@@ -175,7 +189,7 @@ class DeviceWrapper
 
 		static bool TryWrapLifetimeTracker(REFIID riid, void **object)
 		{
-			if (!IsD3D12LifetimeTrackerIid(riid))
+			if (!IsEqualIID(riid, __uuidof(IUnknown)) && !IsD3D12LifetimeTrackerWrapperIid(riid))
 				return false;
 			return TryWrapDeviceChild<LifetimeTrackerWrapper, ID3D12LifetimeTracker>(
 				riid, object,
@@ -186,7 +200,7 @@ class DeviceWrapper
 
 		static bool TryWrapProtectedResourceSession(REFIID riid, void **object)
 		{
-			if (!IsD3D12ProtectedResourceSessionIid(riid))
+			if (!IsEqualIID(riid, __uuidof(IUnknown)) && !IsD3D12ProtectedResourceSessionWrapperIid(riid))
 				return false;
 			return TryWrapDeviceChild<ProtectedResourceSessionWrapper, ID3D12ProtectedResourceSession>(
 				riid, object,
@@ -197,7 +211,7 @@ class DeviceWrapper
 
 		static bool TryWrapMetaCommand(REFIID riid, void **object)
 		{
-			if (!IsD3D12MetaCommandIid(riid))
+			if (!IsEqualIID(riid, __uuidof(IUnknown)) && !IsD3D12MetaCommandWrapperIid(riid))
 				return false;
 			return TryWrapDeviceChild<MetaCommandWrapper, ID3D12MetaCommand>(
 				riid, object,
@@ -208,7 +222,7 @@ class DeviceWrapper
 
 		static bool TryWrapStateObject(REFIID riid, void **object)
 		{
-			if (!IsD3D12StateObjectIid(riid))
+			if (!IsEqualIID(riid, __uuidof(IUnknown)) && !IsD3D12StateObjectWrapperIid(riid))
 				return false;
 			return TryWrapDeviceChild<StateObjectWrapper, ID3D12StateObject>(
 				riid, object,
@@ -219,7 +233,7 @@ class DeviceWrapper
 
 		static bool TryWrapPipelineLibrary(REFIID riid, void **object)
 		{
-			if (!IsD3D12PipelineLibraryIid(riid))
+			if (!IsEqualIID(riid, __uuidof(IUnknown)) && !IsD3D12PipelineLibraryWrapperIid(riid))
 				return false;
 			return TryWrapDeviceChild<PipelineLibraryWrapper, ID3D12PipelineLibrary>(
 				riid, object,
@@ -230,7 +244,7 @@ class DeviceWrapper
 
 		static bool TryWrapShaderCacheSession(REFIID riid, void **object)
 		{
-			if (!IsD3D12ShaderCacheSessionIid(riid))
+			if (!IsEqualIID(riid, __uuidof(IUnknown)) && !IsD3D12ShaderCacheSessionWrapperIid(riid))
 				return false;
 			return TryWrapDeviceChild<ShaderCacheSessionWrapper, ID3D12ShaderCacheSession>(
 				riid, object,
@@ -392,7 +406,7 @@ class DeviceWrapper
 
 			HRESULT hr = mDevice->QueryInterface(riid, ppvObject);
 			if (SUCCEEDED(hr))
-				DX12Wrapper::WrapD3D12DeviceResult(riid, ppvObject);
+				TryWrapKnownD3D12Result(riid, ppvObject);
 			return hr;
 		}
 
@@ -791,6 +805,13 @@ class DeviceWrapper
 				DX12_PROF_CREATE_SCOPE(DescriptorDsvWrapper, Original);
 				mDevice->CreateDepthStencilView(resource, pDesc, DestDescriptor);
 			}
+			if (resource && DX12DeviceConfig::GetResolutionFrom() == DX12GetResolutionFrom::DepthStencil) {
+				const D3D12_RESOURCE_DESC rd = resource->GetDesc();
+				if (rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && rd.Width > 0 && rd.Height > 0) {
+					DX12DeviceConfig::RecordDepthStencilResolution(static_cast<UINT>(rd.Width), rd.Height);
+					DX12SetTextureMatchResolution(static_cast<UINT>(rd.Width), rd.Height);
+				}
+			}
 			if (DX12StageGates::Enabled(DX12StageGates::Gate::DescriptorDsv)) {
 				DX12_PROF_CREATE_SCOPE(DescriptorDsvWrapper, Record);
 				DX12ResourceTrackerHookRuntime::RecordCreatedDepthStencilView(resource, pDesc, DestDescriptor);
@@ -893,23 +914,34 @@ class DeviceWrapper
 					pHeapProperties, HeapFlags, pDesc, InitialResourceState,
 					pOptimizedClearValue, riidResource, ppvResource);
 			D3D12_RESOURCE_DESC adjustedDesc = {};
+			D3D12_CLEAR_VALUE adjustedClearValue = {};
 			const D3D12_RESOURCE_DESC *descToUse = pDesc;
+			const D3D12_CLEAR_VALUE *clearValueToUse = pOptimizedClearValue;
+			DX12PreparedResourceCreation prepared{};
 			{
 				DX12_PROF_CREATE_SCOPE(ResourceCommittedWrapper, Prepare);
-				descToUse = DX12ResourceTrackerHookRuntime::PrepareResourceDesc(
-					pDesc, &adjustedDesc, "CreateCommittedResource");
+				descToUse = DX12ResourceTrackerHookRuntime::PrepareResourceDescForCreation(
+					pDesc, &adjustedDesc,
+					pHeapProperties ? static_cast<UINT>(pHeapProperties->Type) : 0u,
+					HeapFlags, pOptimizedClearValue, &adjustedClearValue,
+					&clearValueToUse, "CreateCommittedResource", &prepared);
 			}
 			HRESULT hr = E_FAIL;
 			{
 				DX12_PROF_CREATE_SCOPE(ResourceCommittedWrapper, Original);
 				hr = mDevice->CreateCommittedResource(
 					pHeapProperties, HeapFlags, descToUse, InitialResourceState,
-					pOptimizedClearValue, riidResource, ppvResource);
+					clearValueToUse, riidResource, ppvResource);
 			}
 			{
 				DX12_PROF_CREATE_SCOPE(ResourceCommittedWrapper, Record);
 				DX12ResourceTrackerHookRuntime::RecordCreatedResource(
 					hr, ppvResource, descToUse, pHeapProperties, nullptr, InitialResourceState);
+				if (SUCCEEDED(hr) && ppvResource && *ppvResource &&
+					(prepared.denyCpuRead || prepared.expandRegionCopy))
+					DX12ModRecordCreatedResourceBehavior(
+						static_cast<ID3D12Resource *>(*ppvResource),
+						prepared.denyCpuRead, prepared.expandRegionCopy);
 			}
 			{
 				DX12_PROF_CREATE_SCOPE(ResourceCommittedWrapper, Wrap);
@@ -942,20 +974,28 @@ class DeviceWrapper
 		{
 			ID3D12Heap *heap = nullptr;
 			D3D12_RESOURCE_DESC adjustedDesc = {};
+			D3D12_CLEAR_VALUE adjustedClearValue = {};
 			const D3D12_RESOURCE_DESC *descToUse = pDesc;
+			const D3D12_CLEAR_VALUE *clearValueToUse = pOptimizedClearValue;
+			DX12PreparedResourceCreation prepared{};
 			{
 				DX12_PROF_CREATE_SCOPE(ResourcePlacedWrapper, Prepare);
 				heap = DX12WrapperRuntimeUtils::UnwrapHeap(pHeap);
+				UINT heapType = 0;
+				D3D12_HEAP_FLAGS heapFlags = D3D12_HEAP_FLAG_NONE;
+				DeviceWrapper::ReadPlacedHeapInfo(heap, &heapType, &heapFlags);
 				// Must remain paired with GetResourceAllocationInfo above.
-				descToUse = DX12ResourceTrackerHookRuntime::PrepareResourceDesc(
-					pDesc, &adjustedDesc, "CreatePlacedResource");
+				descToUse = DX12ResourceTrackerHookRuntime::PrepareResourceDescForCreation(
+					pDesc, &adjustedDesc, heapType, heapFlags,
+					pOptimizedClearValue, &adjustedClearValue, &clearValueToUse,
+					"CreatePlacedResource", &prepared);
 			}
 			HRESULT hr = E_FAIL;
 			{
 				DX12_PROF_CREATE_SCOPE(ResourcePlacedWrapper, Original);
 				hr = mDevice->CreatePlacedResource(
 					heap, HeapOffset, descToUse, InitialState,
-					pOptimizedClearValue, riid, ppvResource);
+					clearValueToUse, riid, ppvResource);
 			}
 			{
 				DX12_PROF_CREATE_SCOPE(ResourcePlacedWrapper, Record);
@@ -963,6 +1003,11 @@ class DeviceWrapper
 					DX12ResourceTrackerHookRuntime::MakePlacedResourceInfo(heap, HeapOffset);
 				DX12ResourceTrackerHookRuntime::RecordCreatedResource(
 					hr, ppvResource, descToUse, nullptr, &placedInfo, InitialState);
+				if (SUCCEEDED(hr) && ppvResource && *ppvResource &&
+					(prepared.denyCpuRead || prepared.expandRegionCopy))
+					DX12ModRecordCreatedResourceBehavior(
+						static_cast<ID3D12Resource *>(*ppvResource),
+						prepared.denyCpuRead, prepared.expandRegionCopy);
 			}
 			{
 				DX12_PROF_CREATE_SCOPE(ResourcePlacedWrapper, Wrap);
@@ -977,16 +1022,33 @@ class DeviceWrapper
 			const D3D12_CLEAR_VALUE *pOptimizedClearValue, REFIID riid,
 			void **ppvResource) override
 		{
+			D3D12_RESOURCE_DESC adjustedDesc = {};
+			D3D12_CLEAR_VALUE adjustedClearValue = {};
+			const D3D12_RESOURCE_DESC *descToUse = pDesc;
+			const D3D12_CLEAR_VALUE *clearValueToUse = pOptimizedClearValue;
+			DX12PreparedResourceCreation prepared{};
+			{
+				DX12_PROF_CREATE_SCOPE(ResourceReservedWrapper, Prepare);
+				descToUse = DX12ResourceTrackerHookRuntime::PrepareResourceDescForCreation(
+					pDesc, &adjustedDesc, static_cast<UINT>(D3D12_HEAP_TYPE_DEFAULT),
+					D3D12_HEAP_FLAG_NONE, pOptimizedClearValue, &adjustedClearValue,
+					&clearValueToUse, "CreateReservedResource", &prepared);
+			}
 			HRESULT hr = E_FAIL;
 			{
 				DX12_PROF_CREATE_SCOPE(ResourceReservedWrapper, Original);
 				hr = mDevice->CreateReservedResource(
-					pDesc, InitialState, pOptimizedClearValue, riid, ppvResource);
+					descToUse, InitialState, clearValueToUse, riid, ppvResource);
 			}
 			{
 				DX12_PROF_CREATE_SCOPE(ResourceReservedWrapper, Record);
 				DX12ResourceTrackerHookRuntime::RecordCreatedResource(
-					hr, ppvResource, pDesc, nullptr, nullptr, InitialState);
+					hr, ppvResource, descToUse, nullptr, nullptr, InitialState);
+				if (SUCCEEDED(hr) && ppvResource && *ppvResource &&
+					(prepared.denyCpuRead || prepared.expandRegionCopy))
+					DX12ModRecordCreatedResourceBehavior(
+						static_cast<ID3D12Resource *>(*ppvResource),
+						prepared.denyCpuRead, prepared.expandRegionCopy);
 			}
 			{
 				DX12_PROF_CREATE_SCOPE(ResourceReservedWrapper, Wrap);
@@ -1368,12 +1430,18 @@ class DeviceWrapper
 			if (FAILED(hr))
 				return hr;
 			D3D12_RESOURCE_DESC adjustedDesc = {};
+			D3D12_CLEAR_VALUE adjustedClearValue = {};
 			const D3D12_RESOURCE_DESC *descToUse = pDesc;
+			const D3D12_CLEAR_VALUE *clearValueToUse = pOptimizedClearValue;
+			DX12PreparedResourceCreation prepared{};
 			ID3D12ProtectedResourceSession *protectedSession = nullptr;
 			{
 				DX12_PROF_CREATE_SCOPE(ResourceCommittedWrapper, Prepare);
-				descToUse = DX12ResourceTrackerHookRuntime::PrepareResourceDesc(
-					pDesc, &adjustedDesc, "CreateCommittedResource1");
+				descToUse = DX12ResourceTrackerHookRuntime::PrepareResourceDescForCreation(
+					pDesc, &adjustedDesc,
+					pHeapProperties ? static_cast<UINT>(pHeapProperties->Type) : 0u,
+					HeapFlags, pOptimizedClearValue, &adjustedClearValue,
+					&clearValueToUse, "CreateCommittedResource1", &prepared);
 				protectedSession =
 					DX12WrapperRuntimeUtils::UnwrapProtectedResourceSession(pProtectedSession);
 			}
@@ -1381,12 +1449,17 @@ class DeviceWrapper
 				DX12_PROF_CREATE_SCOPE(ResourceCommittedWrapper, Original);
 				hr = device4->CreateCommittedResource1(
 					pHeapProperties, HeapFlags, descToUse, InitialResourceState,
-					pOptimizedClearValue, protectedSession, riidResource, ppvResource);
+					clearValueToUse, protectedSession, riidResource, ppvResource);
 			}
 			{
 				DX12_PROF_CREATE_SCOPE(ResourceCommittedWrapper, Record);
 				DX12ResourceTrackerHookRuntime::RecordCreatedResource(
 					hr, ppvResource, descToUse, pHeapProperties, nullptr, InitialResourceState);
+				if (SUCCEEDED(hr) && ppvResource && *ppvResource &&
+					(prepared.denyCpuRead || prepared.expandRegionCopy))
+					DX12ModRecordCreatedResourceBehavior(
+						static_cast<ID3D12Resource *>(*ppvResource),
+						prepared.denyCpuRead, prepared.expandRegionCopy);
 			}
 			{
 				DX12_PROF_CREATE_SCOPE(ResourceCommittedWrapper, Wrap);
@@ -1425,22 +1498,36 @@ class DeviceWrapper
 			HRESULT hr = QueryDevice4(&device4);
 			if (FAILED(hr))
 				return hr;
+			D3D12_RESOURCE_DESC adjustedDesc = {};
+			D3D12_CLEAR_VALUE adjustedClearValue = {};
+			const D3D12_RESOURCE_DESC *descToUse = pDesc;
+			const D3D12_CLEAR_VALUE *clearValueToUse = pOptimizedClearValue;
+			DX12PreparedResourceCreation prepared{};
 			ID3D12ProtectedResourceSession *protectedSession = nullptr;
 			{
 				DX12_PROF_CREATE_SCOPE(ResourceReservedWrapper, Prepare);
+				descToUse = DX12ResourceTrackerHookRuntime::PrepareResourceDescForCreation(
+					pDesc, &adjustedDesc, static_cast<UINT>(D3D12_HEAP_TYPE_DEFAULT),
+					D3D12_HEAP_FLAG_NONE, pOptimizedClearValue, &adjustedClearValue,
+					&clearValueToUse, "CreateReservedResource1", &prepared);
 				protectedSession =
 					DX12WrapperRuntimeUtils::UnwrapProtectedResourceSession(pProtectedSession);
 			}
 			{
 				DX12_PROF_CREATE_SCOPE(ResourceReservedWrapper, Original);
 				hr = device4->CreateReservedResource1(
-					pDesc, InitialState, pOptimizedClearValue,
+					descToUse, InitialState, clearValueToUse,
 					protectedSession, riid, ppvResource);
 			}
 			{
 				DX12_PROF_CREATE_SCOPE(ResourceReservedWrapper, Record);
 				DX12ResourceTrackerHookRuntime::RecordCreatedResource(
-					hr, ppvResource, pDesc, nullptr, nullptr, InitialState);
+					hr, ppvResource, descToUse, nullptr, nullptr, InitialState);
+				if (SUCCEEDED(hr) && ppvResource && *ppvResource &&
+					(prepared.denyCpuRead || prepared.expandRegionCopy))
+					DX12ModRecordCreatedResourceBehavior(
+						static_cast<ID3D12Resource *>(*ppvResource),
+						prepared.denyCpuRead, prepared.expandRegionCopy);
 			}
 			{
 				DX12_PROF_CREATE_SCOPE(ResourceReservedWrapper, Wrap);
@@ -1700,12 +1787,18 @@ class DeviceWrapper
 			if (FAILED(hr))
 				return hr;
 			D3D12_RESOURCE_DESC1 adjustedDesc = {};
+			D3D12_CLEAR_VALUE adjustedClearValue = {};
 			const D3D12_RESOURCE_DESC1 *descToUse = pDesc;
+			const D3D12_CLEAR_VALUE *clearValueToUse = pOptimizedClearValue;
+			DX12PreparedResourceCreation prepared{};
 			ID3D12ProtectedResourceSession *protectedSession = nullptr;
 			{
 				DX12_PROF_CREATE_SCOPE(ResourceCommittedWrapper, Prepare);
-				descToUse = DX12ResourceTrackerHookRuntime::PrepareResourceDesc1(
-					pDesc, &adjustedDesc, "CreateCommittedResource2");
+				descToUse = DX12ResourceTrackerHookRuntime::PrepareResourceDesc1ForCreation(
+					pDesc, &adjustedDesc,
+					pHeapProperties ? static_cast<UINT>(pHeapProperties->Type) : 0u,
+					HeapFlags, pOptimizedClearValue, &adjustedClearValue,
+					&clearValueToUse, "CreateCommittedResource2", &prepared);
 				protectedSession =
 					DX12WrapperRuntimeUtils::UnwrapProtectedResourceSession(pProtectedSession);
 			}
@@ -1713,12 +1806,17 @@ class DeviceWrapper
 				DX12_PROF_CREATE_SCOPE(ResourceCommittedWrapper, Original);
 				hr = device8->CreateCommittedResource2(
 					pHeapProperties, HeapFlags, descToUse, InitialResourceState,
-					pOptimizedClearValue, protectedSession, riidResource, ppvResource);
+					clearValueToUse, protectedSession, riidResource, ppvResource);
 			}
 			{
 				DX12_PROF_CREATE_SCOPE(ResourceCommittedWrapper, Record);
 				DX12ResourceTrackerHookRuntime::RecordCreatedResource1(
 					hr, ppvResource, descToUse, pHeapProperties, nullptr, InitialResourceState);
+				if (SUCCEEDED(hr) && ppvResource && *ppvResource &&
+					(prepared.denyCpuRead || prepared.expandRegionCopy))
+					DX12ModRecordCreatedResourceBehavior(
+						static_cast<ID3D12Resource *>(*ppvResource),
+						prepared.denyCpuRead, prepared.expandRegionCopy);
 			}
 			{
 				DX12_PROF_CREATE_SCOPE(ResourceCommittedWrapper, Wrap);
@@ -1740,19 +1838,27 @@ class DeviceWrapper
 				return hr;
 			ID3D12Heap *heap = nullptr;
 			D3D12_RESOURCE_DESC1 adjustedDesc = {};
+			D3D12_CLEAR_VALUE adjustedClearValue = {};
 			const D3D12_RESOURCE_DESC1 *descToUse = pDesc;
+			const D3D12_CLEAR_VALUE *clearValueToUse = pOptimizedClearValue;
+			DX12PreparedResourceCreation prepared{};
 			{
 				DX12_PROF_CREATE_SCOPE(ResourcePlacedWrapper, Prepare);
 				heap = DX12WrapperRuntimeUtils::UnwrapHeap(pHeap);
+				UINT heapType = 0;
+				D3D12_HEAP_FLAGS heapFlags = D3D12_HEAP_FLAG_NONE;
+				DeviceWrapper::ReadPlacedHeapInfo(heap, &heapType, &heapFlags);
 				// Must remain paired with GetResourceAllocationInfo2.
-				descToUse = DX12ResourceTrackerHookRuntime::PrepareResourceDesc1(
-					pDesc, &adjustedDesc, "CreatePlacedResource1");
+				descToUse = DX12ResourceTrackerHookRuntime::PrepareResourceDesc1ForCreation(
+					pDesc, &adjustedDesc, heapType, heapFlags,
+					pOptimizedClearValue, &adjustedClearValue, &clearValueToUse,
+					"CreatePlacedResource1", &prepared);
 			}
 			{
 				DX12_PROF_CREATE_SCOPE(ResourcePlacedWrapper, Original);
 				hr = device8->CreatePlacedResource1(
 					heap, HeapOffset, descToUse, InitialState,
-					pOptimizedClearValue, riid, ppvResource);
+					clearValueToUse, riid, ppvResource);
 			}
 			{
 				DX12_PROF_CREATE_SCOPE(ResourcePlacedWrapper, Record);
@@ -1760,6 +1866,11 @@ class DeviceWrapper
 					DX12ResourceTrackerHookRuntime::MakePlacedResourceInfo(heap, HeapOffset);
 				DX12ResourceTrackerHookRuntime::RecordCreatedResource1(
 					hr, ppvResource, descToUse, nullptr, &placedInfo, InitialState);
+				if (SUCCEEDED(hr) && ppvResource && *ppvResource &&
+					(prepared.denyCpuRead || prepared.expandRegionCopy))
+					DX12ModRecordCreatedResourceBehavior(
+						static_cast<ID3D12Resource *>(*ppvResource),
+						prepared.denyCpuRead, prepared.expandRegionCopy);
 			}
 			{
 				DX12_PROF_CREATE_SCOPE(ResourcePlacedWrapper, Wrap);
@@ -1865,19 +1976,25 @@ class DeviceWrapper
 			if (FAILED(hr))
 				return hr;
 			D3D12_RESOURCE_DESC1 adjustedDesc = {};
+			D3D12_CLEAR_VALUE adjustedClearValue = {};
 			const D3D12_RESOURCE_DESC1 *descToUse = pDesc;
+			const D3D12_CLEAR_VALUE *clearValueToUse = pOptimizedClearValue;
+			DX12PreparedResourceCreation prepared{};
 			ID3D12ProtectedResourceSession *protectedSession = nullptr;
 			{
 				DX12_PROF_CREATE_SCOPE(ResourceCommittedWrapper, Prepare);
-				descToUse = DX12ResourceTrackerHookRuntime::PrepareResourceDesc1(
-					pDesc, &adjustedDesc, "CreateCommittedResource3");
+				descToUse = DX12ResourceTrackerHookRuntime::PrepareResourceDesc1ForCreation(
+					pDesc, &adjustedDesc,
+					pHeapProperties ? static_cast<UINT>(pHeapProperties->Type) : 0u,
+					HeapFlags, pOptimizedClearValue, &adjustedClearValue,
+					&clearValueToUse, "CreateCommittedResource3", &prepared);
 				protectedSession =
 					DX12WrapperRuntimeUtils::UnwrapProtectedResourceSession(pProtectedSession);
 			}
 			{
 				DX12_PROF_CREATE_SCOPE(ResourceCommittedWrapper, Original);
 				hr = device10->CreateCommittedResource3(
-					pHeapProperties, HeapFlags, descToUse, InitialLayout, pOptimizedClearValue,
+					pHeapProperties, HeapFlags, descToUse, InitialLayout, clearValueToUse,
 					protectedSession, NumCastableFormats, pCastableFormats,
 					riidResource, ppvResource);
 			}
@@ -1885,6 +2002,11 @@ class DeviceWrapper
 				DX12_PROF_CREATE_SCOPE(ResourceCommittedWrapper, Record);
 				DX12ResourceTrackerHookRuntime::RecordCreatedResource1WithLayout(
 					hr, ppvResource, descToUse, pHeapProperties, nullptr, InitialLayout);
+				if (SUCCEEDED(hr) && ppvResource && *ppvResource &&
+					(prepared.denyCpuRead || prepared.expandRegionCopy))
+					DX12ModRecordCreatedResourceBehavior(
+						static_cast<ID3D12Resource *>(*ppvResource),
+						prepared.denyCpuRead, prepared.expandRegionCopy);
 			}
 			{
 				DX12_PROF_CREATE_SCOPE(ResourceCommittedWrapper, Wrap);
@@ -1907,18 +2029,26 @@ class DeviceWrapper
 				return hr;
 			ID3D12Heap *heap = nullptr;
 			D3D12_RESOURCE_DESC1 adjustedDesc = {};
+			D3D12_CLEAR_VALUE adjustedClearValue = {};
 			const D3D12_RESOURCE_DESC1 *descToUse = pDesc;
+			const D3D12_CLEAR_VALUE *clearValueToUse = pOptimizedClearValue;
+			DX12PreparedResourceCreation prepared{};
 			{
 				DX12_PROF_CREATE_SCOPE(ResourcePlacedWrapper, Prepare);
 				heap = DX12WrapperRuntimeUtils::UnwrapHeap(pHeap);
+				UINT heapType = 0;
+				D3D12_HEAP_FLAGS heapFlags = D3D12_HEAP_FLAG_NONE;
+				DeviceWrapper::ReadPlacedHeapInfo(heap, &heapType, &heapFlags);
 				// Must remain paired with GetResourceAllocationInfo3.
-				descToUse = DX12ResourceTrackerHookRuntime::PrepareResourceDesc1(
-					pDesc, &adjustedDesc, "CreatePlacedResource2");
+				descToUse = DX12ResourceTrackerHookRuntime::PrepareResourceDesc1ForCreation(
+					pDesc, &adjustedDesc, heapType, heapFlags,
+					pOptimizedClearValue, &adjustedClearValue, &clearValueToUse,
+					"CreatePlacedResource2", &prepared);
 			}
 			{
 				DX12_PROF_CREATE_SCOPE(ResourcePlacedWrapper, Original);
 				hr = device10->CreatePlacedResource2(
-					heap, HeapOffset, descToUse, InitialLayout, pOptimizedClearValue,
+					heap, HeapOffset, descToUse, InitialLayout, clearValueToUse,
 					NumCastableFormats, pCastableFormats, riid, ppvResource);
 			}
 			{
@@ -1927,6 +2057,11 @@ class DeviceWrapper
 					DX12ResourceTrackerHookRuntime::MakePlacedResourceInfo(heap, HeapOffset);
 				DX12ResourceTrackerHookRuntime::RecordCreatedResource1WithLayout(
 					hr, ppvResource, descToUse, nullptr, &placedInfo, InitialLayout);
+				if (SUCCEEDED(hr) && ppvResource && *ppvResource &&
+					(prepared.denyCpuRead || prepared.expandRegionCopy))
+					DX12ModRecordCreatedResourceBehavior(
+						static_cast<ID3D12Resource *>(*ppvResource),
+						prepared.denyCpuRead, prepared.expandRegionCopy);
 			}
 			{
 				DX12_PROF_CREATE_SCOPE(ResourcePlacedWrapper, Wrap);
@@ -1948,22 +2083,36 @@ class DeviceWrapper
 			HRESULT hr = QueryDevice10(&device10);
 			if (FAILED(hr))
 				return hr;
+			D3D12_RESOURCE_DESC adjustedDesc = {};
+			D3D12_CLEAR_VALUE adjustedClearValue = {};
+			const D3D12_RESOURCE_DESC *descToUse = pDesc;
+			const D3D12_CLEAR_VALUE *clearValueToUse = pOptimizedClearValue;
+			DX12PreparedResourceCreation prepared{};
 			ID3D12ProtectedResourceSession *protectedSession = nullptr;
 			{
 				DX12_PROF_CREATE_SCOPE(ResourceReservedWrapper, Prepare);
+				descToUse = DX12ResourceTrackerHookRuntime::PrepareResourceDescForCreation(
+					pDesc, &adjustedDesc, static_cast<UINT>(D3D12_HEAP_TYPE_DEFAULT),
+					D3D12_HEAP_FLAG_NONE, pOptimizedClearValue, &adjustedClearValue,
+					&clearValueToUse, "CreateReservedResource2", &prepared);
 				protectedSession =
 					DX12WrapperRuntimeUtils::UnwrapProtectedResourceSession(pProtectedSession);
 			}
 			{
 				DX12_PROF_CREATE_SCOPE(ResourceReservedWrapper, Original);
 				hr = device10->CreateReservedResource2(
-					pDesc, InitialLayout, pOptimizedClearValue, protectedSession,
+					descToUse, InitialLayout, clearValueToUse, protectedSession,
 					NumCastableFormats, pCastableFormats, riid, ppvResource);
 			}
 			{
 				DX12_PROF_CREATE_SCOPE(ResourceReservedWrapper, Record);
 				DX12ResourceTrackerHookRuntime::RecordCreatedResourceWithLayout(
-					hr, ppvResource, pDesc, nullptr, nullptr, InitialLayout);
+					hr, ppvResource, descToUse, nullptr, nullptr, InitialLayout);
+				if (SUCCEEDED(hr) && ppvResource && *ppvResource &&
+					(prepared.denyCpuRead || prepared.expandRegionCopy))
+					DX12ModRecordCreatedResourceBehavior(
+						static_cast<ID3D12Resource *>(*ppvResource),
+						prepared.denyCpuRead, prepared.expandRegionCopy);
 			}
 			{
 				DX12_PROF_CREATE_SCOPE(ResourceReservedWrapper, Wrap);
@@ -2053,6 +2202,118 @@ class DeviceWrapper
 	public:
 		std::atomic<long> mRefCount{1};
 		ID3D12Device *mDevice = nullptr;
+	};
+
+	class CompatibilityDeviceWrapper final : public ID3D12CompatibilityDevice, public WrapperBase
+	{
+	public:
+		explicit CompatibilityDeviceWrapper(ID3D12CompatibilityDevice *device)
+			: WrapperBase(device, false)
+		{
+			mCompatDevice = device;
+			RegisterWrapperPointer(static_cast<ID3D12CompatibilityDevice*>(this));
+			DX12_LOG("DX12Wrapper",
+				"kind=compatibility_device,stage=create,wrapper=%p,object=%p",
+				this, device);
+		}
+
+		void *GetAuxiliaryWrapperInterface(REFIID riid)
+		{
+			if (IsEqualIID(riid, __uuidof(IUnknown)) ||
+				IsEqualIID(riid, __uuidof(ID3D12CompatibilityDevice)))
+				return static_cast<ID3D12CompatibilityDevice*>(this);
+			return nullptr;
+		}
+
+		HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppvObject) override
+		{
+			if (!ppvObject)
+				return E_POINTER;
+			*ppvObject = nullptr;
+
+			if (IsEqualIID(riid, __uuidof(IUnknown)) ||
+				IsSupportedWrapperIid(mCompatDevice, riid, IsD3D12CompatibilityDeviceIid)) {
+				*ppvObject = static_cast<ID3D12CompatibilityDevice*>(this);
+				AddRef();
+				return S_OK;
+			}
+
+			HRESULT hr = mCompatDevice->QueryInterface(riid, ppvObject);
+			if (SUCCEEDED(hr))
+				TryWrapKnownD3D12Result(riid, ppvObject);
+			return hr;
+		}
+
+		ULONG STDMETHODCALLTYPE AddRef() override
+		{
+			return static_cast<ULONG>(++mRefCount);
+		}
+
+		ULONG STDMETHODCALLTYPE Release() override
+		{
+			return ReleaseWithRegistry(mRefCount);
+		}
+
+		HRESULT STDMETHODCALLTYPE CreateSharedResource(
+			const D3D12_HEAP_PROPERTIES *pHeapProperties,
+			D3D12_HEAP_FLAGS HeapFlags,
+			const D3D12_RESOURCE_DESC *pDesc,
+			D3D12_RESOURCE_STATES InitialResourceState,
+			const D3D12_CLEAR_VALUE *pOptimizedClearValue,
+			const D3D11_RESOURCE_FLAGS *pFlags11,
+			D3D12_COMPATIBILITY_SHARED_FLAGS CompatibilityFlags,
+			ID3D12LifetimeTracker *pLifetimeTracker,
+			ID3D12SwapChainAssistant *pOwningSwapchain,
+			REFIID riid,
+			void **ppResource) override
+		{
+			ID3D12LifetimeTracker *lifetimeTracker =
+				reinterpret_cast<ID3D12LifetimeTracker*>(DX12Wrapper::Unwrap(pLifetimeTracker));
+			ID3D12SwapChainAssistant *owningSwapchain =
+				reinterpret_cast<ID3D12SwapChainAssistant*>(DX12Wrapper::Unwrap(pOwningSwapchain));
+			HRESULT hr = mCompatDevice->CreateSharedResource(
+				pHeapProperties, HeapFlags, pDesc, InitialResourceState,
+				pOptimizedClearValue, pFlags11, CompatibilityFlags,
+				lifetimeTracker, owningSwapchain, riid, ppResource);
+			if (SUCCEEDED(hr) && ppResource && *ppResource) {
+				Microsoft::WRL::ComPtr<ID3D12Resource> nativeResource;
+				if (SUCCEEDED(static_cast<IUnknown*>(*ppResource)->QueryInterface(IID_PPV_ARGS(&nativeResource)))) {
+					void *resourcePtr = nativeResource.Get();
+					DX12ResourceTrackerHookRuntime::RecordCreatedResource(
+						hr, &resourcePtr, pDesc, pHeapProperties, nullptr, InitialResourceState);
+				}
+				DeviceWrapper::TryWrapResource(riid, ppResource);
+			}
+			return hr;
+		}
+
+		HRESULT STDMETHODCALLTYPE CreateSharedHeap(
+			const D3D12_HEAP_DESC *pHeapDesc,
+			D3D12_COMPATIBILITY_SHARED_FLAGS CompatibilityFlags,
+			REFIID riid,
+			void **ppHeap) override
+		{
+			HRESULT hr = mCompatDevice->CreateSharedHeap(
+				pHeapDesc, CompatibilityFlags, riid, ppHeap);
+			if (SUCCEEDED(hr) && ppHeap && *ppHeap)
+				DeviceWrapper::TryWrapHeap(riid, ppHeap);
+			return hr;
+		}
+
+		HRESULT STDMETHODCALLTYPE ReflectSharedProperties(
+			ID3D12Object *pHeapOrResource,
+			D3D12_REFLECT_SHARED_PROPERTY ReflectType,
+			void *pData,
+			UINT DataSize) override
+		{
+			return mCompatDevice->ReflectSharedProperties(
+				reinterpret_cast<ID3D12Object*>(DX12Wrapper::Unwrap(pHeapOrResource)),
+				ReflectType, pData, DataSize);
+		}
+
+	public:
+		std::atomic<long> mRefCount{1};
+		ID3D12CompatibilityDevice *mCompatDevice = nullptr;
 	};
 
 

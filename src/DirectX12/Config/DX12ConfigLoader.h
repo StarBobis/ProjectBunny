@@ -249,6 +249,7 @@ class LoaderState
 public:
 	unsigned huntingMode = 0;
 	std::wstring rootDir;
+	CompiledGlobList rootExcludes;
 	std::map<std::wstring, bool> parsedFiles; // Canonical path to successful parse, including a false guard.
 	std::vector<PendingIncludeSection> pending;
 	IniDocument document;
@@ -259,17 +260,22 @@ public:
 };
 
 
-static void QueueIncludes(std::vector<IniSection> &sections, LoaderState &state)
+static void QueueIncludes(std::vector<IniSection> &sections, LoaderState &state, bool isRoot)
 {
-	std::vector<std::wstring> excluded;
+	// DX11 applies the root [Include] rules to every recursive scan. Keep
+	// DX12's additional rules local to the file declaring them.
+	std::vector<std::wstring> rootPatterns, localPatterns;
 	for (const auto &section : sections) {
+		auto &patterns = isRoot && !_wcsicmp(section.name.c_str(), L"Include") ? rootPatterns : localPatterns;
 		for (const auto &entry : section.entries) {
 			if (entry.hasEquals && !_wcsicmp(entry.key.c_str(), L"exclude_recursive"))
-				excluded.push_back(entry.value);
+				patterns.push_back(entry.value);
 		}
 	}
+	if (!rootPatterns.empty())
+		state.rootExcludes.Compile(rootPatterns, &state.warnings);
 	for (auto &section : sections)
-		state.pending.push_back({std::move(section), excluded});
+		state.pending.push_back({std::move(section), localPatterns});
 }
 
 static void LoadDirectoryRecursive(
@@ -306,7 +312,7 @@ static void LoadDirectoryRecursive(
 		std::wstring name = findData.cFileName;
 		if (name == L"." || name == L"..")
 			continue;
-		if (MigotoIniLoaderPath::ShouldExcludeRecursive(name, excludeRecursive))
+		if (MigotoIniLoaderPath::ShouldExcludeRecursive(name, state->rootExcludes) || excludeRecursive.Matches(name))
 			continue;
 		if (findData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
 			directories.push_back(name);
@@ -390,7 +396,7 @@ static void LoadFile(const std::wstring &path, const std::wstring &iniNamespace,
 	record->second = true;
 	for (auto &warning : file.warnings)
 		state->warnings.push_back(std::move(warning));
-	QueueIncludes(file.includes, *state);
+	QueueIncludes(file.includes, *state, iniNamespace.empty());
 }
 
 static void LoadQueuedIncludes(LoaderState &state)

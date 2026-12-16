@@ -479,6 +479,25 @@ static std::unordered_map<ID3D12Resource*, CachedBufferContent> gBufferContentBy
 static std::unordered_map<ID3D12Resource*, size_t> gPendingGpuBufferWrites;
 static SRWLOCK gBufferContentLock = SRWLOCK_INIT;
 static std::atomic<UINT64> gBufferContentGeneration{1};
+static std::atomic<uint32_t> gDataCacheBindFlags{DX12DataCacheBindFlags::None};
+
+uint32_t DX12GetDataCacheBindFlags()
+{
+	return gDataCacheBindFlags.load(std::memory_order_acquire);
+}
+
+void DX12SetDataCacheBindFlags(uint32_t flags)
+{
+	gDataCacheBindFlags.store(flags & DX12DataCacheBindFlags::All, std::memory_order_release);
+}
+
+void DX12ClearBufferContentCache()
+{
+	AcquireSRWLockExclusive(&gBufferContentLock);
+	gBufferContentByResource.clear();
+	ReleaseSRWLockExclusive(&gBufferContentLock);
+	gBufferContentGeneration.fetch_add(1, std::memory_order_release);
+}
 
 // Plan fix D: per-thread cache of per-resource content generations, valid
 // while the global content generation is unchanged (every content change
@@ -599,6 +618,27 @@ public:
 	}
 };
 
+bool DX12ReadCachedBufferBytes(ID3D12Resource *resource, UINT64 offset, size_t size, void *outData)
+{
+	if (!resource || !size || !outData)
+		return false;
+	auto *rawRes = DX12WrapperRuntimeUtils::UnwrapResource(resource);
+	AcquireSRWLockShared(&gBufferContentLock);
+	auto it = gBufferContentByResource.find(rawRes);
+	if (it == gBufferContentByResource.end() && rawRes != resource)
+		it = gBufferContentByResource.find(resource);
+	if (it == gBufferContentByResource.end() || gPendingGpuBufferWrites.contains(it->first) ||
+		offset > it->second.dataSize || size > it->second.dataSize - offset ||
+		!DX12BufferContentCacheUtils::ArePagesValid(it->second, offset, size)) {
+		ReleaseSRWLockShared(&gBufferContentLock);
+		return false;
+	}
+	const bool copied = DX12BufferContentCacheUtils::ReadRange(
+		it->second, offset, size, static_cast<uint8_t *>(outData));
+	ReleaseSRWLockShared(&gBufferContentLock);
+	return copied;
+}
+
 bool DX12CacheBufferContent(ID3D12Resource *resource, const void *data, size_t dataSize)
 {
 	return DX12CacheBufferContentRange(resource, 0, data, dataSize);
@@ -612,7 +652,7 @@ struct DX12ChangedBufferPage
 	UINT64 copyBegin = 0;
 	UINT64 copyEnd = 0;
 	bool wasValid = false;
-	std::array<uint8_t, DX12BufferContentCacheUtils::PageSize> data = {};
+	std::array<uint8_t, DX12BufferContentCacheUtils::PageSize> data;
 };
 
 bool DX12CacheBufferContentRange(
@@ -644,7 +684,9 @@ bool DX12CacheBufferContentRange(
 		resourceOffset, static_cast<UINT64>(dataSize), &firstPage, &lastPage);
 
 	std::vector<DX12ChangedBufferPage> changed;
-	changed.reserve(64);
+	// Copy each page slice from uncached write-combined UPLOAD memory once into
+	// an L1-resident scratch page before comparing against cached bytes.
+	alignas(64) std::array<uint8_t, DX12BufferContentCacheUtils::PageSize> scratchPage;
 	size_t changedPages = 0;
 	bool committed = false;
 	for (unsigned attempt = 0; attempt != 3; ++attempt) {
@@ -677,19 +719,24 @@ bool DX12CacheBufferContentRange(
 			}
 			const bool oldValid = oldPage && oldPage->valid;
 			const size_t pageOffset = static_cast<size_t>(copyBegin - pageBegin);
+			memcpy(scratchPage.data(),
+				static_cast<const uint8_t*>(data) + srcOffset, copySize);
 			if (oldValid && memcmp(oldPage->data.data() + pageOffset,
-				static_cast<const uint8_t*>(data) + srcOffset, copySize) == 0)
+				scratchPage.data(), copySize) == 0)
 				continue;
-			DX12ChangedBufferPage update;
+			if (changed.empty())
+				changed.reserve((std::min<size_t>)(lastPage - page + 1, 64));
+			DX12ChangedBufferPage &update = changed.emplace_back();
 			update.index = page;
 			update.copyBegin = copyBegin;
 			update.copyEnd = copyEnd;
 			update.wasValid = oldValid;
-			if (oldValid)
+			if (oldValid) {
 				update.data = oldPage->data;
-			memcpy(update.data.data() + pageOffset,
-				static_cast<const uint8_t*>(data) + srcOffset, copySize);
-			changed.push_back(update);
+			} else if (copySize < DX12BufferContentCacheUtils::PageSize) {
+				update.data.fill(0);
+			}
+			memcpy(update.data.data() + pageOffset, scratchPage.data(), copySize);
 		}
 		ReleaseSRWLockShared(&gBufferContentLock);
 

@@ -125,6 +125,7 @@ add_library(DirectX12 SHARED
     Resources/Dump/DX12ResourceDumpIndexWriter.h
     Resources/Dump/DX12ResourceDump.h
     ModRuntime/DX12ModRuntimeInternal.h
+    ModRuntime/DX12PoolResources.h
     ModRuntime/DX12DrawTextureSrvViewUtils.h
     ModRuntime/DX12DdsTextureLoadUtils.h
     ModRuntime/DX12DrawSrvReplacementUtils.h
@@ -138,6 +139,7 @@ add_library(DirectX12 SHARED
     Proxy/D3D12Proxy.cpp
     Presentation/DX12WrapperApi.cpp
     Presentation/DXGIHooks.cpp
+    Presentation/DX12DeviceWindowHooks.cpp
     Presentation/DX12WaitHooks.cpp
     Presentation/DX12DbgHelpHooks.cpp
     Runtime/DX12SubmitWakeTrace.cpp
@@ -162,6 +164,8 @@ add_library(DirectX12 SHARED
     # Shader dump & hunt
     ShaderTools/DX12ShaderDump.cpp
     ShaderTools/DX12DxilAssembly.cpp
+    ShaderTools/DX12HlslDecompile.h
+    ShaderTools/DX12HlslDecompile.cpp
     ShaderTools/DX12ShaderModelParse.h
     ShaderTools/DX12ShaderReflection.h
     ShaderTools/DX12ShaderReflection.cpp
@@ -186,6 +190,8 @@ add_library(DirectX12 SHARED
     ModRuntime/DX12NullGraphicsSrv.cpp
     ModRuntime/DX12CapturedTexture.cpp
     ModRuntime/DX12GraphicsTextureCopy.cpp
+    ModRuntime/DX12DHashGpu.h
+    ModRuntime/DX12DHashGpu.cpp
     ModRuntime/DX12CustomCompute.cpp
     ModRuntime/DX12KeyCommandLists.cpp
     ModRuntime/DX12Presets.h
@@ -198,6 +204,8 @@ add_library(DirectX12 SHARED
     Core/Models/DX12PipelineLifetime.h
     ModRuntime/DX12PipelineLifetime.cpp
     ModRuntime/DX12PipelineStream.cpp
+    ModRuntime/DX12DerivedRootSignature.h
+    ModRuntime/DX12DerivedRootSignature.cpp
     ModRuntime/DX12ShaderOverrideRuntime.cpp
     ModRuntime/DX12ShaderFixFiles.cpp
     ModRuntime/DX12ShaderFixPipeline.cpp
@@ -207,6 +215,7 @@ add_library(DirectX12 SHARED
     ${CMAKE_SOURCE_DIR}/src/common/ShaderRegexAssembly.cpp
     ${CMAKE_SOURCE_DIR}/src/D3D_Shaders/Assembler.cpp
     ${CMAKE_SOURCE_DIR}/src/D3D_Shaders/SignatureParser.cpp
+    ${CMAKE_SOURCE_DIR}/src/HLSLDecompiler/DecompileHLSL.cpp
 
     # 3Dmigoto config/runtime model used only by DX12
     ${CMAKE_SOURCE_DIR}/src/common/ini_parser_lite.cpp
@@ -225,6 +234,9 @@ target_include_directories(DirectX12 PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/ModRuntime
     ${CMAKE_SOURCE_DIR}/src
     ${CMAKE_SOURCE_DIR}/src/common
+    ${CMAKE_SOURCE_DIR}/src/HLSLDecompiler
+    ${CMAKE_SOURCE_DIR}/src/BinaryDecompiler
+    ${CMAKE_SOURCE_DIR}/src/BinaryDecompiler/include
     ${CMAKE_SOURCE_DIR}/3rdparty
     ${CMAKE_SOURCE_DIR}/3rdparty/crc32c-hw-1.0.5/include
 )
@@ -233,8 +245,10 @@ set_source_files_properties(ModRuntime/DX12DdsLayout.cpp PROPERTIES
     INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/3rdparty/DirectXTK/Inc")
 
 target_link_libraries(DirectX12 PRIVATE
+    BinaryDecompiler
     DirectXTex
     Nektra::NktHookLib
+    minhook
     pcre2-8-static
     crc32c
     dxgi.lib
@@ -275,7 +289,6 @@ target_compile_definitions(DirectX12 PRIVATE
 )
 
 if(DX12_RELEASE_TIMING)
-    target_link_libraries(DirectX12 PRIVATE minhook)
     target_compile_definitions(DirectX12 PRIVATE
         DX12_RELEASE_TIMING
     )
@@ -362,7 +375,7 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
     # the executable away from the proxy DLL so it loads the system runtime.
     get_target_property(dx12_sources DirectX12 SOURCES)
     list(FILTER dx12_sources EXCLUDE REGEX "(Proxy/D3D12Proxy.cpp|d3d12Wrapper.def)$")
-    add_executable(dx12_runtime_audit tests/runtime_audit.cpp tests/parity_tests.cpp ${dx12_sources})
+    add_executable(dx12_runtime_audit tests/runtime_audit.cpp tests/parity_tests.cpp tests/parity_tests_g.cpp ${dx12_sources})
     target_include_directories(dx12_runtime_audit PRIVATE
         $<TARGET_PROPERTY:DirectX12,INCLUDE_DIRECTORIES>)
     target_link_libraries(dx12_runtime_audit PRIVATE
@@ -432,12 +445,25 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
     add_test(NAME dx12_post_restore_and_abort COMMAND dx12_runtime_audit --post-restore-and-abort)
     add_test(NAME dx12_stages_dynamic_slots_ranges COMMAND dx12_runtime_audit --stages-dynamic-slots-ranges)
     add_test(NAME dx12_copy_options_region_resource COMMAND dx12_runtime_audit --copy-options-region-resource)
+    add_test(NAME dx12_clear_and_gpu_store COMMAND dx12_runtime_audit --clear-and-gpu-store)
+    add_test(NAME dx12_general_pools COMMAND dx12_runtime_audit --general-pools)
+    add_test(NAME dx12_identity_getters_reflection_hashes COMMAND dx12_runtime_audit --identity-getters-reflection-hashes)
+	add_test(NAME dx12_dhash_filters_snapshots COMMAND dx12_runtime_audit --dhash-filters-snapshots)
+	add_test(NAME dx12_texture_override_creation_fuzzy COMMAND dx12_runtime_audit --texture-override-creation-fuzzy)
+	add_test(NAME dx12_shaderfixes_dxil_decompile_decls COMMAND dx12_runtime_audit --shaderfixes-dxil-decompile-decls)
+	add_test(NAME dx12_customshader_indirect_parity COMMAND dx12_runtime_audit --customshader-indirect-parity)
+	add_test(NAME dx12_hunting_full_parity COMMAND dx12_runtime_audit --hunting-full-parity)
+	add_test(NAME dx12_frame_analysis_full_parity COMMAND dx12_runtime_audit --frame-analysis-full-parity)
+	add_test(NAME dx12_d3d11on12_interop COMMAND dx12_runtime_audit --d3d11on12-interop)
+	add_test(NAME dx12_device_controls_parity COMMAND dx12_runtime_audit --device-controls-parity)
+	add_test(NAME dx12_shader_override_rendering_parity COMMAND dx12_runtime_audit --shader-override-rendering-parity)
+	add_test(NAME dx12_customshader_remaining_parity COMMAND dx12_runtime_audit --customshader-remaining-parity)
     set_tests_properties(dx12_runtime_audit dx12_game_graphics_shaders dx12_static_draw_abort dx12_graphics_preset_signals dx12_gpu_timeline_reload dx12_present_command_lists dx12_gpu_draw_arguments dx12_gpu_indexed_draw_arguments dx12_early_configuration dx12_declared_mod_buffer_arrays
         dx12_gpu_index_gate dx12_gpu_index_gate_typed dx12_legacy_barrier_resources dx12_direct_srv_slot_lifetime
         dx12_named_compute_buffer_views dx12_custom_compute_commands dx12_bound_srv_formats dx12_physical_descriptor_shadow
         dx12_logical_views_without_cbv
         dx12_hunting_descriptor_current dx12_hunting_focus dx12_shader_regex_runtime
         dx12_native_palette_uploads dx12_gpu_native_palette_uploads dx12_cached_compute_pipeline dx12_async_barrier_collect
-        dx12_skin_probe dx12_persistent_rw_texture dx12_clear_builtin_overlay dx12_post_restore_and_abort dx12_stages_dynamic_slots_ranges dx12_copy_options_region_resource
+        dx12_skin_probe dx12_persistent_rw_texture dx12_clear_builtin_overlay dx12_post_restore_and_abort dx12_stages_dynamic_slots_ranges dx12_copy_options_region_resource dx12_clear_and_gpu_store dx12_general_pools dx12_identity_getters_reflection_hashes dx12_dhash_filters_snapshots dx12_texture_override_creation_fuzzy dx12_shaderfixes_dxil_decompile_decls dx12_customshader_indirect_parity dx12_hunting_full_parity dx12_frame_analysis_full_parity dx12_d3d11on12_interop dx12_device_controls_parity dx12_shader_override_rendering_parity dx12_customshader_remaining_parity
         dx12_sparse_draw_scene dx12_graphics_stream dx12_library_graphics_stream dx12_pipeline_lifetime PROPERTIES TIMEOUT 60)
 endif()

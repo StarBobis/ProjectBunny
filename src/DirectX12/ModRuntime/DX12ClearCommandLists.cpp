@@ -84,6 +84,7 @@ bool SupportsClearAction(const Bunny::CommandListAction &action)
 	case Kind::LocalVariableAssignment:
 	case Kind::SetShaderConstant:
 	case Kind::SetCommandListProxy:
+	case Kind::SetFilterReference:
 	case Kind::ResourceAssignment:
 	case Kind::ClearUav:
 	case Kind::StoreBufferFloat:
@@ -92,6 +93,7 @@ bool SupportsClearAction(const Bunny::CommandListAction &action)
 	case Kind::AnalyseOptions:
 	case Kind::ResetPerFrameLimit:
 	case Kind::DrawOverlay:
+	case Kind::UpscalingSwitchBb:
 	case Kind::SetConstantBuffer:
 	case Kind::SetShaderResource:
 	case Kind::SetUnorderedAccessView:
@@ -133,61 +135,105 @@ void ResolveClearViewSummary(
 
 bool RunClearThisTextureOverrides(
 	DX12ClearEventInvocation &inv,
-	bool post,
+	bool eventPost,
+	Bunny::CommandListActionPhase phase,
 	bool &skip)
 {
 	if (!inv.hasViewSummary || !inv.snapshot)
 		return true;
 	std::vector<const Bunny::TextureOverrideConfig *> matched;
 	std::unordered_set<std::wstring> seenSections;
+	Bunny::TextureMatchViewContext viewCtx{};
+	const auto &view = inv.viewSummary;
+	if (view.kind == DescriptorKind::UAV && view.hasResourceDesc &&
+		view.resourceDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+		viewCtx.uavByteWidth = view.bufferViewBytes ? view.bufferViewBytes : view.viewSize;
+		viewCtx.hasUavByteWidth = viewCtx.uavByteWidth != 0;
+	}
 	if (inv.viewSummary.huntHash != 0) {
 		const auto bucket = inv.snapshot->textureOverridesByHash.find(inv.viewSummary.huntHash);
 		if (bucket != inv.snapshot->textureOverridesByHash.end()) {
 			for (const auto &triggered : bucket->second) {
-				if (triggered.config && seenSections.insert(triggered.config->section).second)
-					matched.push_back(triggered.config);
+				const auto *config = triggered.config;
+				if (!config || TextureOverrideHasDrawContextMatch(*config))
+					continue;
+				if (config->hasMatchUavBytes && (!viewCtx.hasUavByteWidth || !config->MatchesUavBytes(viewCtx.uavByteWidth)))
+					continue;
+				if (seenSections.insert(config->section).second)
+					matched.push_back(config);
 			}
 		}
 	}
-	if (inv.viewSummary.hasResourceDesc) {
-		const auto usage = inv.viewSummary.hasResourceHeapType ?
-			Bunny::TextureDimensionMatch::UsageForHeap(inv.viewSummary.resourceHeapType) :
-			std::optional<Bunny::TextureDimensionMatch::Usage>(Bunny::TextureDimensionMatch::Default);
-		if (usage) {
-			const auto &candidates = inv.snapshot->textureOverridesByUsage[*usage];
-			for (const auto &triggered : candidates) {
-				if (!triggered.config || !triggered.config->dimensions)
-					continue;
-				if (!triggered.config->dimensions->Matches(inv.viewSummary.resourceDesc, 0))
-					continue;
-				if (seenSections.insert(triggered.config->section).second)
-					matched.push_back(triggered.config);
+	if (inv.viewSummary.hasResourceDesc && inv.snapshot->hasAnyDimensionRules) {
+		const UINT heapType = inv.viewSummary.hasResourceHeapType ?
+			inv.viewSummary.resourceHeapType : static_cast<UINT>(D3D12_HEAP_TYPE_DEFAULT);
+		Bunny::TextureDimensionMatch::Usage usages[2];
+		const size_t usageCount = Bunny::TextureDimensionMatch::UsagesForResource(
+			heapType, inv.viewSummary.resourceDesc, usages);
+		if (usageCount > 0) {
+			if (inv.viewSummary.kind == DescriptorKind::RTV)
+				viewCtx.extraBindFlags |= static_cast<uint32_t>(CustomResourceBindFlags::RENDER_TARGET);
+			else if (inv.viewSummary.kind == DescriptorKind::DSV)
+				viewCtx.extraBindFlags |= static_cast<uint32_t>(CustomResourceBindFlags::DEPTH_STENCIL);
+			else if (inv.viewSummary.kind == DescriptorKind::UAV) {
+				viewCtx.extraBindFlags |= static_cast<uint32_t>(CustomResourceBindFlags::UNORDERED_ACCESS);
+				if (inv.viewSummary.resourceDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+					if (inv.viewSummary.bufferViewRaw)
+						viewCtx.extraMiscFlags |= static_cast<uint32_t>(Bunny::ResourceMiscFlags::BufferAllowRawViews);
+					if (inv.viewSummary.structureByteStride) {
+						viewCtx.structureByteStride = inv.viewSummary.structureByteStride;
+						viewCtx.extraMiscFlags |= static_cast<uint32_t>(Bunny::ResourceMiscFlags::BufferStructured);
+					}
+				}
+			}
+			const uint64_t resolution = DX12GetTextureMatchResolution();
+			for (size_t u = 0; u < usageCount; ++u) {
+				const auto &candidates = inv.snapshot->textureOverridesByUsage[usages[u]];
+				for (const auto &triggered : candidates) {
+					if (!triggered.config || !triggered.config->dimensions ||
+						TextureOverrideHasDrawContextMatch(*triggered.config))
+						continue;
+					if (!triggered.config->dimensions->Matches(inv.viewSummary.resourceDesc, resolution, heapType, viewCtx))
+						continue;
+					if (seenSections.insert(triggered.config->section).second)
+						matched.push_back(triggered.config);
+				}
 			}
 		}
 	}
 	if (matched.empty())
 		return true;
+	// DX11 checks a bound view by appending fuzzy candidates after the
+	// exact hash matches. Higher priorities run last within each group.
 	std::stable_sort(matched.begin(), matched.end(), [](const auto *a, const auto *b) {
+		if (bool(a->dimensions) != bool(b->dimensions))
+			return !a->dimensions;
 		if (a->matchPriority != b->matchPriority)
-			return a->matchPriority > b->matchPriority;
+			return a->matchPriority < b->matchPriority;
 		return a->section < b->section;
 	});
 	auto &executor = inv.EnsureExecutor({});
-	for (const auto *config : matched) {
-		DX12TextureOverrideMatch match;
-		match.config = config;
-		match.preRuntimeEffect = true;
-		match.postRuntimeEffect = true;
-		match.matchedHash = inv.viewSummary.huntHash;
-		match.descriptorHash = inv.viewSummary.huntHash;
-		inv.dummyReplacement.skip = false;
-		const bool completed = executor.RunTextureOverride(match, 1, post, post);
-		if (!post && inv.dummyReplacement.skip)
-			skip = true;
-		if (!completed)
-			return false;
-	}
-	return true;
+	const auto runMatches = [&](bool overridePost) {
+		for (const auto *config : matched) {
+			DX12TextureOverrideMatch match;
+			match.config = config;
+			match.preRuntimeEffect = true;
+			match.postRuntimeEffect = true;
+			match.matchedHash = inv.viewSummary.huntHash;
+			match.descriptorHash = inv.viewSummary.huntHash;
+			inv.dummyReplacement.skip = false;
+			const bool completed = executor.RunTextureOverride(match, 1, overridePost, overridePost);
+			if (!eventPost && inv.dummyReplacement.skip)
+				skip = true;
+			if (!completed)
+				return false;
+		}
+		return true;
+	};
+	if (phase == Bunny::CommandListActionPhase::Default)
+		return runMatches(eventPost);
+	// DX11 explicit checks run all matching pre lists, then all post lists at the call site.
+	return runMatches(false) && runMatches(true);
 }
 
 void RunClearEventPhase(DX12ClearEventInvocation &inv, bool post, bool &skip)
@@ -203,6 +249,35 @@ void RunClearEventPhase(DX12ClearEventInvocation &inv, bool post, bool &skip)
 			vm.resourceContext = &inv;
 			vm.shaderFilter = [](const void *ctx, size_t stage) {
 				return DX12ReadBoundShaderFilter(static_cast<const DX12ClearEventInvocation *>(ctx)->commandList, stage);
+			};
+			vm.shaderReflection = [](const void *ctx, MigotoCommandVmUtils::SrvStage stage, migoto::ShaderReflectionProperty property, int slot) {
+				return DX12ReadBoundShaderReflection(static_cast<const DX12ClearEventInvocation *>(ctx)->commandList, stage, property, slot);
+			};
+			vm.layoutElement = [](const void *ctx, unsigned vbSlot, std::wstring_view semantic, unsigned semanticIndex, bool isOffset) {
+				return DX12ReadBoundInputLayoutElement(static_cast<const DX12ClearEventInvocation *>(ctx)->commandList, nullptr, nullptr,
+					vbSlot, semantic, semanticIndex, isOffset);
+			};
+			vm.targetIdentity = [](const void *ctx, std::wstring_view targetName, std::wstring_view iniNamespace) {
+				auto *invocation = const_cast<DX12ClearEventInvocation *>(static_cast<const DX12ClearEventInvocation *>(ctx));
+				return DX12EvaluateTargetIdentity(invocation->EnsureDevice(), invocation->commandList,
+					invocation->executor ? invocation->executor->mComputeSession.get() : nullptr, nullptr, targetName, iniNamespace);
+			};
+			vm.regionHash = [](const void *ctx, std::wstring_view targetName, std::wstring_view iniNamespace,
+				const migoto::BufferHashQuery &query, const DrawCallParameters *call) {
+				auto *invocation = const_cast<DX12ClearEventInvocation *>(static_cast<const DX12ClearEventInvocation *>(ctx));
+				return DX12EvaluateBufferRegionOrSpatialHash(invocation->EnsureDevice(), invocation->commandList,
+					invocation->executor ? invocation->executor->mComputeSession.get() : nullptr, nullptr,
+					targetName, iniNamespace, query, call);
+			};
+			vm.outputProperty = [](const void *ctx, std::wstring_view targetName, migoto::ResourceProperty property) {
+				return DX12EvaluateOutputProperty(static_cast<const DX12ClearEventInvocation *>(ctx)->commandList, targetName, property);
+			};
+			vm.hammingDistance = [](const void *ctx, std::wstring_view targetName, std::wstring_view iniNamespace,
+				std::wstring_view argName, const DrawCallParameters *) {
+				auto *invocation = const_cast<DX12ClearEventInvocation *>(static_cast<const DX12ClearEventInvocation *>(ctx));
+				return DX12EvaluateHammingDistance(invocation->EnsureDevice(), invocation->commandList,
+					invocation->executor ? invocation->executor->mComputeSession.get() : nullptr, nullptr,
+					targetName, iniNamespace, argName);
 			};
 			vm.scissor = [](const void *ctx, unsigned slot, ParamOverrideType edge) {
 				return DX12CommandListExecutor::ReadGameScissor(
@@ -230,7 +305,7 @@ void RunClearEventPhase(DX12ClearEventInvocation &inv, bool post, bool &skip)
 			break;
 		case Kind::CheckTextureOverride:
 			if (action.target.kind == Bunny::CommandListTargetKind::This) {
-				if (!RunClearThisTextureOverrides(inv, post, skip))
+				if (!RunClearThisTextureOverrides(inv, post, action.phase, skip))
 					return false;
 			} else {
 				auto &executor = inv.EnsureExecutor(vm.call);
@@ -246,10 +321,13 @@ void RunClearEventPhase(DX12ClearEventInvocation &inv, bool post, bool &skip)
 		case Kind::DrawOverlay:
 			DX12SuppressAutoOverlayForCurrentPresent();
 			break;
+		case Kind::UpscalingSwitchBb:
+			DX12DeviceConfig::SwitchBbToReal();
+			break;
 		case Kind::DumpResource:
 			if (DX12FrameAnalysisState::IsCapturing()) {
 				auto &executor = inv.EnsureExecutor(vm.call);
-				DX12DumpNamedResource(executor.mDevice, inv.commandList, executor.mComputeSession.get(), inv.generation, action);
+				DX12DumpNamedResource(executor.mDevice, inv.commandList, executor.mComputeSession.get(), inv.generation, action, &vm);
 			}
 			break;
 		case Kind::StoreBufferFloat: {

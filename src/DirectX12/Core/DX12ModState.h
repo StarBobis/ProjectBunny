@@ -296,6 +296,14 @@ struct DX12PresentCall {
 	std::wstring indexResource;
 	std::vector<std::pair<UINT, std::wstring>> vertexBuffers;
 	std::vector<std::pair<UINT, std::shared_ptr<const DX12TextureView>>> pixelTextures;
+	std::vector<std::pair<UINT, std::wstring>> constantBuffers;
+	std::vector<std::pair<UINT, std::wstring>> uavBuffers;
+	std::array<std::wstring, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> renderTargets;
+	UINT renderTargetMask = 0;
+	std::wstring depthTarget;
+	bool hasDepthTarget = false;
+	std::array<std::wstring, D3D12_SO_BUFFER_SLOT_COUNT> streamOutputs;
+	UINT streamOutputMask = 0;
 };
 
 // Per-frame suppression when `special = draw_3dmigoto_overlay` already drew the
@@ -322,8 +330,42 @@ bool DX12ModExecuteInlineCustomDraw(
 // Tracks the game's direct command queue from the ExecuteCommandLists
 // wrapper so the overlay submit lands on the same queue the game renders to.
 void DX12ModOnQueueSubmit();
+struct DX12PreparedResourceCreation
+{
+	bool descModified = false;
+	bool clearValueModified = false;
+	bool denyCpuRead = false;
+	bool expandRegionCopy = false;
+};
+
 bool DX12ModAdjustBufferResourceDesc(D3D12_RESOURCE_DESC *desc, const char *source);
 bool DX12ModAdjustBufferResourceDesc1(D3D12_RESOURCE_DESC1 *desc, const char *source);
+bool DX12ModAdjustResourceDesc(
+	D3D12_RESOURCE_DESC *desc,
+	UINT heapType,
+	D3D12_HEAP_FLAGS heapFlags,
+	const D3D12_CLEAR_VALUE *inClearValue,
+	D3D12_CLEAR_VALUE *outClearValue,
+	bool consumeIteration,
+	const char *source,
+	DX12PreparedResourceCreation *outResult = nullptr);
+bool DX12ModAdjustResourceDesc1(
+	D3D12_RESOURCE_DESC1 *desc,
+	UINT heapType,
+	D3D12_HEAP_FLAGS heapFlags,
+	const D3D12_CLEAR_VALUE *inClearValue,
+	D3D12_CLEAR_VALUE *outClearValue,
+	bool consumeIteration,
+	const char *source,
+	DX12PreparedResourceCreation *outResult = nullptr);
+void DX12ModRecordCreatedResourceBehavior(
+	ID3D12Resource *resource, bool denyCpuRead, bool expandRegionCopy);
+void DX12ModForgetCreatedResourceBehavior(ID3D12Resource *resource);
+bool DX12ModShouldDenyCpuRead(ID3D12Resource *resource);
+bool DX12ModExpandRegionCopyBox(
+	ID3D12Resource *dstResource, UINT dstSubresource,
+	ID3D12Resource *srcResource, UINT srcSubresource,
+	const D3D12_BOX &srcBox, UINT *outDstX, D3D12_BOX *outBox);
 bool DX12ModAdjustUavDesc(
 	ID3D12Resource *resource, D3D12_UNORDERED_ACCESS_VIEW_DESC *desc, const char *source);
 bool DX12ModResolveExpandedPreSkinBufferWidth(
@@ -458,6 +500,17 @@ bool DX12CopyBufferContent(
 	ID3D12Resource *dstResource,
 	ID3D12Resource *srcResource);
 bool DX12TryGetBufferContent(UINT64 gpuVirtualAddress, UINT64 size, const uint8_t **data, size_t *dataSize);
+bool DX12ReadCachedBufferBytes(ID3D12Resource *resource, UINT64 offset, size_t size, void *outData);
+void DX12ClearBufferContentCache();
+namespace DX12DataCacheBindFlags {
+	constexpr uint32_t None           = 0x0;
+	constexpr uint32_t VertexBuffer   = 0x1;
+	constexpr uint32_t IndexBuffer    = 0x2;
+	constexpr uint32_t ConstantBuffer = 0x4;
+	constexpr uint32_t All            = 0x7;
+}
+uint32_t DX12GetDataCacheBindFlags();
+void DX12SetDataCacheBindFlags(uint32_t flags);
 UINT64 DX12GetBufferContentGenerationForResource(ID3D12Resource *resource);
 void DX12InvalidateBufferContentRange(
 	ID3D12Resource *resource, UINT64 offset, UINT64 size);
@@ -501,12 +554,20 @@ bool DX12ReadbackAwaitingPublication();
 bool DX12ReadbackRetirementPending();
 void DX12ReadbackPublishReady();
 
+// Runtime perceptual dHash cache tracking hooks (implemented in ModRuntime/DX12DHashGpu.cpp).
+bool DX12DHashIsActive();
+void DX12DHashSetActive(bool active);
+void DX12DHashMarkSubresourceUpdated(ID3D12Resource *resource, UINT subresource);
+void DX12DHashMarkAllSubresourcesUpdated(ID3D12Resource *resource);
+void DX12DHashForgetResource(ID3D12Resource *resource);
+
 // ---------------------------------------------------------------------------
 // Async upload channel (ring of allocators, no per-upload CPU wait).
 // The game's queue waits on the upload fence at its next ExecuteCommandLists
 // instead of the caller blocking on WaitForSingleObject per upload.
 bool DX12UploadChannelHasPendingWork();
 void DX12UploadChannelWaitOnQueue(ID3D12CommandQueue *queue);
+void DX12UploadChannelDrainCompleted();
 
 // Resource state query for the readback pipeline: returns the tracked current
 // state of a resource (from creation initialState and recorded transitions).
@@ -549,8 +610,26 @@ bool DX12StaticTextureReplacementAllDescriptorOverridesStatic();
 // read costs a recomputation and never a wrong result.
 inline std::atomic<int> gHasStaticTextureReplacements{0};
 inline std::atomic<int> gHasStaticIaReplacements{0};
+inline std::atomic<int> gHasCreationResourceOverrides{0};
+inline std::atomic<int> gHasDenyCpuReadOverrides{0};
+inline std::atomic<int> gHasExpandRegionCopyOverrides{0};
 inline std::atomic<size_t> gDX12ReadbackWantedCount{0};
 inline std::atomic<UINT64> gDX12RootSignatureEpoch{1};
+
+inline bool DX12HasCreationResourceOverrides()
+{
+	return gHasCreationResourceOverrides.load(std::memory_order_relaxed) != 0;
+}
+
+inline bool DX12HasDenyCpuReadOverrides()
+{
+	return gHasDenyCpuReadOverrides.load(std::memory_order_relaxed) != 0;
+}
+
+inline bool DX12HasExpandRegionCopyOverrides()
+{
+	return gHasExpandRegionCopyOverrides.load(std::memory_order_relaxed) != 0;
+}
 
 inline bool DX12ReadbackHasWantedResources()
 {

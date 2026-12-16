@@ -53,7 +53,7 @@ $variant = $next
 
 含有多个取样的算术、比较或位运算表达式与 Windows x64 版 DX11 一样，先求右侧操作数。例如 `random(8) - random(2)` 先以 2 为上限取样，再以 8 为上限取样，最后用后一次结果减去前一次结果。`random(random(2))` 先计算内层上限。
 
-`sqrt(-1)` 得到 NaN，`rsqrt(0)` 得到正无穷。资源与池属性支持下文及[资源与引用](./resources)列出的 `->` 成员与 `#Pool`/`#Pool[i]` 查询（包括 `->getmatchformat`、`->originalformat`、`Pool->size`、`Pool->index`、`Pool[i]->index`）。`@` 与直接读取 `Pool[i]->width/height/size/format` 仍待支持。
+`sqrt(-1)` 得到 NaN，`rsqrt(0)` 得到正无穷。资源、池与着色器属性支持下文及[资源与引用](./resources)列出的 `@` 身份标识、`->` 成员、`vbN->ElementFormat/ElementOffset`、6 阶段着色器反射（`vs/hs/ds/gs/ps/cs->cb_*/srv_*`）、缓冲区区域与空间哈希（`->HashRegion`、`->SpatialHash`）以及 `#Pool`/`#Pool[i]`/`Pool[i]->*` 全部查询。
 
 命令列表还支持 `ps_hash0`–`ps_hash3`（当前像素着色器 64 位哈希的四个 16 位分段）和 `compute_dispatch_succeeded`（最近一次自定义计算派发是否成功），详见[运行时参数](./runtime-values)。
 
@@ -188,9 +188,9 @@ endif
 
 普通游戏派发中可将上例的 `ps-t3` 换成 `cs-t3`。查询只读取匹配结果。有关空槽、多个规则的优先级和重载行为，见[纹理覆盖索引](./texture-overrides#在命令列表中查询匹配)。
 
-## 读取计算着色器的 UAV 槽
+## 读取像素与计算着色器的 UAV 槽
 
-绘制或直接派发命令列表可以读取游戏计算着色器的 `cs-u0` 至 `cs-u63`，限寄存器空间 0。例如，`cs-u0->size` 返回整个缓冲区的字节数。一个 256 字节的缓冲即使只公开三个 16 字节的结构，读取大小仍为 256，`cs-u0->stride` 为 16。带独立计数器的 UAV 读取数据缓冲区的属性。
+绘制或直接派发命令列表可以读取游戏像素着色器的 `ps-u0` 至 `ps-u63` 与计算着色器的 `cs-u0` 至 `cs-u63`，限寄存器空间 0。例如，`cs-u0->size` 返回整个缓冲区的字节数。一个 256 字节的缓冲即使只公开三个 16 字节的结构，读取大小仍为 256，`cs-u0->stride` 为 16。带独立计数器的 UAV 读取数据缓冲区的属性。
 
 | 表达式 | 对应值 |
 | --- | --- |
@@ -225,13 +225,36 @@ endif
 
 `ps_srv_format(N)`、`ps_srv_width(N)`、`ps_srv_height(N)` 与 `ps_srv_mips(N)` 读取绘制开始时原始二维纹理的视图格式与底层纹理尺寸，缺失时返回 0。需要判断命令列表内的重新绑定时，使用 `ps-tN->format` 等槽位属性。`ps_declares_texture(N)`（空间 0 的 `t0`–`t63`）与 `draw_rt_count()` 基于着色器静态反射与 PSO 布局工作，关闭描述符逻辑记录和物理镜像时仍可使用（管线信息缺失时 `draw_rt_count()` 返回 -1，`ps_declares_texture(N)` 返回 0）。
 
+## 身份标识（`@`）、扩展资源属性与着色器反射
+
+- **`@` 身份标识**：`@Resource名称`、`@Pool名称`、`@Pool名称[i]`、`@Filter名称`、`@vbN`、`@ib`、`@o0`–`@o7`、`@oD`、`@so0`–`@so3`、`@<stage>-tN/cbN/uN` 返回底层 GPU 对象、池根或过滤根实例的 30 位正浮点指针哈希，可用于判断两个槽、别名或代理是否指向同一底层对象；`@PoolB` 在 `PoolB = ref PoolA` 期间返回 `PoolA` 的根身份，`@FilterB` 在 `FilterB = ref FilterA` 期间返回 `FilterA` 的根身份（空过滤器返回 `0`），置 `null` 后恢复自身身份；`@null` 或空槽返回 `0`。
+- **`Filter*` 属性与 `->HammingDistance(...)`**：
+  - `Filter名称->Format` 返回过滤器解析后的 DXGI 格式编号（未指定时为 `0`，无效格式为 `-1`）；`Filter名称->Confidence` 返回 `[0, 1]` 置信度阈值（默认 `0.75`）。
+  - `<target>->HammingDistance(Filter名称 | Resource名称 | Pool名称[i])`（`<target>` 支持 `Resource*`、`Pool[i]`、`*-tN`、`ps-uN`、`cs-uN`、`o0`–`o7`、`oD`、`null`）实时计算或读取缓存的 64 位 GPU dHash 并返回与参考哈希的汉明距离（`0..64`）；目标为空或 `null` 返回 `-2`，目标无法计算 dHash（如缓冲/三维/MSAA/数组纹理）或过滤器未设置 `match_dhash` 返回 `-1`。
+- **`->BindFlags`、`->SourceStride`、`o0`–`o7`/`oD`/`so0`–`so3` 与 `Pool[i]->*`**：
+  - `->BindFlags` 返回与 DX11 `D3D11_BIND_*` 兼容的绑定标志掩码（如 `Resource->BindFlags`、`vb0->BindFlags`、`o0->BindFlags`、`oD->BindFlags`），空槽或 `null` 返回 `0`。
+  - `->SourceStride` 返回从 `copy vbN`/`ib`/`cbN` 复制到自定义缓冲时保留的源步长；未复制的命名资源返回 `0`，非自定义管线槽返回 `-1`。
+  - `o0`–`o7`、`oD`、`so0`–`so3` 与 `Pool[i]` 支持 `->width`/`height`/`array`/`mips`/`format`/`size`/`stride`/`bindflags`/`sourcestride` 等全部属性查询。
+  - `vb0`–`vb31->ElementFormat(SEMANTIC, index)` 与 `vb0`–`vb31->ElementOffset(SEMANTIC, index)` 读取当前 PSO 输入布局（叠加命令列表内尚未提交的 `vbN->ElementFormat/ElementOffset` 覆写，自动展开 `D3D12_APPEND_ALIGNED_ELEMENT`）；未找到语义返回 `-1`。
+- **6 阶段着色器静态反射**：`vs`/`hs`/`ds`/`gs`/`ps`/`cs` 支持 `->cb_mask`（固定返回 `0`）、`->cb_slot_count`、`->cb_first_slot`、`->cb_last_slot`、`->cb_type(N)`（`0`=未声明，`1`=立即索引，`2`=动态索引，越界返回 `-1`）、`->cb_size(N)`（以 `float4` 计，未声明或越界返回 `-1`），以及 `->srv_mask`（固定返回 `0`）、`->srv_slot_count`、`->srv_first_slot`、`->srv_last_slot`、`->srv_type(N)`（`0`=未声明，`1`=Typed，`2`=Structured，`3`=Raw）、`->srv_stride(N)` 与 `->srv_dimension(N)`（`D3D_SRV_DIMENSION` 枚举）。未绑定该着色阶段时在检查槽越界之前即返回 `-0.0`（可用 `=== -0` 区分）。
+
+## 缓冲区区域哈希与空间哈希
+
+在绘制、派发或 Clear 命令列表中，可用 `->HashRegion(offset, size)` 对命名缓冲、缓冲池槽或已绑定的缓冲区计算 CRC32C，结果编码为 float30。独立执行的 Key 和 Present 没有区域哈希查询上下文。要在这些位置使用结果，可以先在绘制时把哈希保存到全局变量。
+
+- 偏移和长度以字节为单位，相对于当前视图。若起点有效、长度超过视图末尾，只计算剩余字节。例如，`ResourceWindow = ref ResourceSource->Region(4, 8)` 后，`ResourceWindow->HashRegion(1, 99)` 读取源缓冲的第 5 到第 11 字节，从 0 开始计数。
+- 起点越界、长度为零、CRC32C 为零或缓存策略禁止访问时返回 `-1`。资源不存在或已解绑时返回 `-2`，目标不是缓冲区时返回 `-3`。
+- 管线槽受 `[Rendering] cache_resource_data` 控制，可选 `none`、`vertex_buffer`、`index_buffer`、`constant_buffer`、`all`。`track_region_hashes = 1` 等效于 `all`。无效策略会告警并重置为 `none`。命名缓冲和缓冲池槽可直接查询。
+
+`->SpatialHash(x_idx, y_idx, z_idx, cell_size)` 读取三个 float32 坐标，按 12/8/12 位打包为空间池键。结果可以直接用作 `pool_index_type = spatial` 的池下标。
+
 ## 检查当前绘制是否可能命中纹理覆盖
 
 在 `[Rendering]` 的 `draw_has_override_slots` 中列出希望检查的槽。绘制命令列表中的 `draw_has_override` 在其中任一已绑定资源命中 `[TextureOverride]` 且符合该段的绘制条件时返回 1。可以借此跳过当前绘制用不到的命令。
 
 ```ini
 [Rendering]
-draw_has_override_slots = ib vb[0:3] vs-t0 ps-t[0:7]
+draw_has_override_slots = ib vb[0:3] o0 oD so0 vs-t0 ps-t[0:7] ps-cb[0:1]
 
 [CommandListCheckMaterial]
 if draw_has_override
@@ -239,6 +262,6 @@ if draw_has_override
 endif
 ```
 
-可检查 `ib`、`vb0`–`vb31` 和 PS、VS、CS 的 `t0`–`t127`，区间包含两端。各项以空白分隔。设置缺失、为空或含有无效项时，表达式返回 1，命令列表继续执行原有检查。一次绘制中的后续读取和 post 使用第一次读取的结果，下一次绘制重新检查。`[Constants]`、独立 Present 及计算派发中的值为 1。
+可检查 `ib`、`vb0`–`vb31`、`o0`–`o7`、`oD`、`so0`–`so3`、全部 6 个着色阶段（`vs`/`hs`/`ds`/`gs`/`ps`/`cs`）的 `t0`–`t127` 与 `cb0`–`cb13`，以及 `ps-u0`–`ps-u7`、`cs-u0`–`cs-u63`，区间包含两端（亦支持按描述符模糊匹配的缓冲区/纹理规则）。各项以空白分隔。设置缺失、为空或含有无效项时，表达式返回 1，命令列表继续执行原有检查。一次绘制中的后续读取和 post 使用第一次读取的结果，下一次绘制重新检查。`[Constants]`、独立 Present 及计算派发中的值为 1。
 
 命中结果取决于是否有候选，`filter_index = 0` 的段也可以命中。启用 `[Rendering] track_region_hashes = true` 时，只要存在纹理覆盖，所选槽上已绑定的 VB 或 IB 就会使条件成立，后续 `checktextureoverride` 仍按 DX12 的资源与绘制条件决定是否执行覆盖。

@@ -21,11 +21,27 @@ namespace DX12WrapperDetail
 			mQueue = queue;
 			mLayoutQueue.Attach(queue);
 			mDesc = queue ? queue->GetDesc() : D3D12_COMMAND_QUEUE_DESC();
+			RegisterWrapperPointer(static_cast<ID3D12Object*>(this));
+			RegisterWrapperPointer(static_cast<ID3D12DeviceChild*>(this));
+			RegisterWrapperPointer(static_cast<ID3D12Pageable*>(this));
 			RegisterWrapperPointer(static_cast<ID3D12CommandQueue*>(this));
 			DX12CommandQueueState::Set(queue);
 			DX12_LOG("DX12Wrapper",
 				"kind=command_queue,stage=create,wrapper=%p,object=%p,type=%d",
 				this, queue, static_cast<int>(mDesc.Type));
+		}
+
+		void *GetCommandQueueWrapperInterface(REFIID riid)
+		{
+			if (IsEqualIID(riid, __uuidof(IUnknown)) || IsEqualIID(riid, __uuidof(ID3D12CommandQueue)))
+				return static_cast<ID3D12CommandQueue*>(this);
+			if (IsEqualIID(riid, __uuidof(ID3D12Pageable)))
+				return static_cast<ID3D12Pageable*>(this);
+			if (IsEqualIID(riid, __uuidof(ID3D12DeviceChild)))
+				return static_cast<ID3D12DeviceChild*>(this);
+			if (IsEqualIID(riid, __uuidof(ID3D12Object)))
+				return static_cast<ID3D12Object*>(this);
+			return nullptr;
 		}
 
 		bool IsDirectQueue()
@@ -40,9 +56,11 @@ namespace DX12WrapperDetail
 			*ppvObject = nullptr;
 
 			if (IsEqualIID(riid, __uuidof(IUnknown)) || IsSupportedWrapperIid(mQueue, riid, IsD3D12CommandQueueWrapperIid)) {
-				*ppvObject = static_cast<ID3D12CommandQueue*>(this);
-				AddRef();
-				return S_OK;
+				*ppvObject = GetCommandQueueWrapperInterface(riid);
+				if (*ppvObject) {
+					AddRef();
+					return S_OK;
+				}
 			}
 
 			HRESULT hr = mQueue->QueryInterface(riid, ppvObject);

@@ -36,6 +36,7 @@ inline Bunny::TextureOverrideMap gTextureOverrides;
 
 inline Bunny::ResourceMap gModResources;
 inline Bunny::FileTexturePoolMap gFileTexturePools;
+inline Bunny::ResourceFilterMap gResourceFilters;
 
 // Runtime resource alias table for "ResourceX = ref ResourceY" directives
 // (phase 3); cleared on reload with the other config globals.

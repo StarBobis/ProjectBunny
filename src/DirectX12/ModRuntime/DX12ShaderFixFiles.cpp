@@ -2,6 +2,7 @@
 #include "DX12ModRuntimeInternal.h"
 #include "ShaderTools/DX12ShaderModelParse.h"
 #include "ShaderTools/DX12DxbcDisassembly.h"
+#include "ShaderTools/DX12DxilDisassembly.h"
 #include "D3D_Shaders/stdafx.h"
 #include "../../common/FxcShaderCompiler.h"
 #include "../../common/ShaderBinaryCache.h"
@@ -96,6 +97,30 @@ void CacheIfEnabled(const DX12ShaderFixOptions &options, HANDLE sourceFile, cons
 		DX12_LOG_TEXT("ShaderFixes: could not publish cache for %S\n", path.c_str());
 }
 
+void ExportFixedBinaryIfEnabled(const DX12ShaderFixOptions &options, const std::wstring &stem,
+	const std::vector<unsigned char> &bytes)
+{
+	if (!options.exportFixed || options.cacheDirectory.empty() || bytes.empty())
+		return;
+	std::error_code dirError;
+	std::filesystem::create_directories(options.cacheDirectory, dirError);
+	if (dirError)
+		return;
+	const auto filename = std::filesystem::path(stem).filename().wstring() + L"_fixed.bin";
+	const auto destination = (std::filesystem::path(options.cacheDirectory) / filename).native();
+	migoto::StagedFile staged;
+	FILE *file = nullptr;
+	if (staged.Open(&file, destination, _wfopen_s, L"wbx") != 0)
+		return;
+	const bool written = fwrite(bytes.data(), 1, bytes.size(), file) == bytes.size();
+	if (fclose(file) != 0 || !written)
+		return;
+	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+	if (options.generation == gReloadGeneration)
+		staged.Replace(destination);
+	ReleaseSRWLockShared(&gModLock);
+}
+
 void ReportShaderDiagnostic(const std::wstring &path, const std::string &details, const wchar_t *message)
 {
 	DX12_LOG_TEXT("ShaderFixes %S: %S: %s\n", message, path.c_str(), details.c_str());
@@ -143,6 +168,7 @@ ReadResult CompileHlsl(const DX12ShaderFixFile &fix, const DX12ShaderFixOptions 
 	const auto *first = static_cast<const unsigned char *>(code.data);
 	bytes.assign(first, first + code.size);
 	CacheIfEnabled(options, file.Get(), fix.stem + L"_replace.bin", bytes);
+	ExportFixedBinaryIfEnabled(options, fix.stem, bytes);
 	return ReadResult::Ready;
 }
 
@@ -156,8 +182,39 @@ ReadResult AssembleShader(const DX12ShaderFixFile &fix, const DX12ShaderFixOptio
 		return opened;
 	std::string model;
 	if (!dx12_shader_parse::GetShaderModelFromBytes(original.pShaderBytecode, original.BytecodeLength, &model) ||
-		(model[3] != '4' && model[3] != '5')) {
-		ReportShaderDiagnostic(path, "DXBC assembly requires an SM4 or SM5 game shader", L"assembly failed");
+		model.size() < 5) {
+		ReportShaderDiagnostic(path, "Unknown shader model for game shader", L"assembly failed");
+		return ReadResult::CompileError;
+	}
+
+	if (model[3] >= '6') {
+		std::string source;
+		if (!ReadContents(file.Get(), source))
+			return ReadResult::Failed;
+		std::string_view listing(source);
+		if (listing.size() >= 3 &&
+			static_cast<unsigned char>(listing[0]) == 0xEF &&
+			static_cast<unsigned char>(listing[1]) == 0xBB &&
+			static_cast<unsigned char>(listing[2]) == 0xBF) {
+			listing.remove_prefix(3);
+		}
+		std::string diagnostics;
+		const std::span<const uint8_t> originalBytes(
+			static_cast<const uint8_t *>(original.pShaderBytecode), original.BytecodeLength);
+		const auto assembled = DX12AssembleDxilReplacement(originalBytes, listing, diagnostics);
+		if (!assembled || !assembled->GetBufferSize()) {
+			ReportShaderDiagnostic(path, diagnostics.empty() ? "DXIL assembly failed" : diagnostics, L"assembly failed");
+			return ReadResult::CompileError;
+		}
+		const auto *begin = static_cast<const unsigned char *>(assembled->GetBufferPointer());
+		bytes.assign(begin, begin + assembled->GetBufferSize());
+		CacheIfEnabled(options, file.Get(), fix.stem + L".bin", bytes);
+		ExportFixedBinaryIfEnabled(options, fix.stem, bytes);
+		return ReadResult::Ready;
+	}
+
+	if (model[3] != '4' && model[3] != '5') {
+		ReportShaderDiagnostic(path, "Assembly requires an SM4, SM5 or SM6 game shader", L"assembly failed");
 		return ReadResult::CompileError;
 	}
 
@@ -185,6 +242,7 @@ ReadResult AssembleShader(const DX12ShaderFixFile &fix, const DX12ShaderFixOptio
 			DX12_LOG_TEXT("%S: %s\n", path.c_str(), warning.what());
 		ReportShaderDiagnostic(path, warnings.front().what(), L"assembly warning");
 	}
+	ExportFixedBinaryIfEnabled(options, fix.stem, bytes);
 	return ReadResult::Ready;
 }
 }
@@ -199,8 +257,29 @@ bool DX12ReadShaderFix(const DX12ShaderFixFile &fix, const DX12ShaderFixOptions 
 	ReadResult result = ReadResult::Absent;
 	for (const auto suffix : migoto::ShaderBinarySuffixes) {
 		result = ReadBinary(fix.stem + suffix, bytes);
-		if (result == ReadResult::Ready)
+		if (result == ReadResult::Ready) {
+			// When a cached .bin accompanies an SM6 .txt assembly file, validate its retail
+			// signature and container interface before reusing it; tampered or incompatible
+			// caches fall through and reassemble cleanly from .txt.
+			if (!_wcsicmp(suffix, L".bin") &&
+				GetFileAttributesW((fix.stem + L".txt").c_str()) != INVALID_FILE_ATTRIBUTES) {
+				std::string origModel;
+				if (dx12_shader_parse::GetShaderModelFromBytes(original.pShaderBytecode, original.BytecodeLength, &origModel) &&
+					origModel.size() >= 5 && origModel[3] >= '6') {
+					const std::span<const uint8_t> origSpan(
+						static_cast<const uint8_t *>(original.pShaderBytecode), original.BytecodeLength);
+					const std::span<const uint8_t> cachedSpan(bytes.data(), bytes.size());
+					const bool identical = bytes.size() == original.BytecodeLength &&
+						!memcmp(bytes.data(), original.pShaderBytecode, bytes.size());
+					if (!identical && !DX12ValidateCachedDxilReplacement(origSpan, cachedSpan)) {
+						bytes.clear();
+						result = ReadResult::Absent;
+						continue;
+					}
+				}
+			}
 			break;
+		}
 		failed |= result == ReadResult::Failed;
 	}
 	if (result != ReadResult::Ready) {

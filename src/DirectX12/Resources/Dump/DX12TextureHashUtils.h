@@ -3,6 +3,7 @@
 // Texture content hashing utilities.
 // Split out of Resources/DX12ResourceDump.h; include that umbrella header from existing code.
 #include "../DX12Runtime.h"
+#include "../Config/DX12ShaderDirectory.h"
 #include <d3d11.h>
 
 class DX12TextureHashUtils
@@ -220,9 +221,20 @@ public:
 			return false;
 
 		uint32_t hash = 0;
-		for (UINT row = 0; row < rowCount; ++row) {
+		const UINT64 totalBytes = static_cast<UINT64>(rowCount) * rowBytes;
+		UINT64 byteBudget = totalBytes;
+		if (DX12GetTextureHashVersion() == 0) {
+			const UINT arraySize = desc.DepthOrArraySize ? static_cast<UINT>(desc.DepthOrArraySize) : 1u;
+			const UINT64 legacyLength = static_cast<UINT64>(width) * desc.Height * arraySize;
+			if (legacyLength > 0 && legacyLength < byteBudget)
+				byteBudget = legacyLength;
+		}
+		UINT64 remaining = byteBudget;
+		for (UINT row = 0; row < rowCount && remaining > 0; ++row) {
 			const uint8_t *src = base + static_cast<size_t>(row) * sourceRowPitch;
-			hash = crc32c_append(hash, src, static_cast<size_t>(rowBytes));
+			const size_t chunk = static_cast<size_t>((std::min)(remaining, rowBytes));
+			hash = crc32c_append(hash, src, chunk);
+			remaining -= chunk;
 		}
 		hash = Dx11StyleTexture2DDescHash(desc, hash);
 		*hashOut = hash;

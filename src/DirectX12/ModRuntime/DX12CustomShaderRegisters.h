@@ -11,10 +11,14 @@
 // is pure string/math logic and stays free of D3D12 and VM types so the
 // probe can verify the packing rules.
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <functional>
+#include <span>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace Bunny {
@@ -46,6 +50,33 @@ public:
 		wchar_t buffer[16];
 		swprintf_s(buffer, L"%c%u", kComponents[component], slot);
 		return buffer;
+	}
+
+	// Write into a zero-filled snapshot. Accept only the exact
+	// lowercase, unpadded names that RegisterName would have looked up.
+	static void WriteGlobals(const std::unordered_map<std::wstring, double> &globals, std::span<float> values)
+	{
+		constexpr std::wstring_view components = L"xyzw";
+		static_assert(kIniParamsFloat4Count <= 1000);
+		const size_t slots = (std::min)(values.size() / 4, size_t{kIniParamsFloat4Count});
+		for (const auto &[name, value] : globals) {
+			if (name.size() < 2 || name.size() > 4 || (name.size() > 2 && name[1] == L'0'))
+				continue;
+			const size_t component = components.find(name.front());
+			if (component == std::wstring_view::npos)
+				continue;
+			unsigned slot = 0;
+			for (size_t i = 1; i < name.size(); ++i) {
+				const auto digit = static_cast<unsigned>(name[i] - L'0');
+				if (digit > 9) {
+					slot = kIniParamsFloat4Count;
+					break;
+				}
+				slot = slot * 10 + digit;
+			}
+			if (slot < slots)
+				values[slot * 4 + component] = static_cast<float>(value);
+		}
 	}
 
 	// Packs the register values observed through `lookup` into `count` float4

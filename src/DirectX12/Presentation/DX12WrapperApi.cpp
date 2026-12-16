@@ -114,7 +114,7 @@ bool WrapD3D12DeviceResult(REFIID riid, void **device)
 		if (DeviceWrapper::TryWrapGraphicsCommandList(riid, device))
 			return true;
 
-		if (!IsD3D12DeviceIid(riid) && !IsEqualIID(riid, __uuidof(IUnknown)))
+		if (!IsD3D12DeviceIid(riid) && !IsEqualIID(riid, __uuidof(ID3D12Object)) && !IsEqualIID(riid, __uuidof(IUnknown)))
 			return false;
 
 		return TryWrapDeviceChild<D3D12DeviceWrapper, ID3D12Device>(
@@ -200,6 +200,12 @@ bool WrapD3D12DeviceResult(REFIID riid, void **device)
 			if (TryWrapAuxiliaryAs<ManualWriteTrackingResourceWrapper, ID3D12ManualWriteTrackingResource>(
 				__uuidof(ID3D12ManualWriteTrackingResource), object))
 				return true;
+			if (TryWrapAuxiliaryAs<CompatibilityDeviceWrapper, ID3D12CompatibilityDevice>(
+				__uuidof(ID3D12CompatibilityDevice), object))
+				return true;
+			if (TryWrapAuxiliaryAs<SwapChainAssistantWrapper, ID3D12SwapChainAssistant>(
+				__uuidof(ID3D12SwapChainAssistant), object))
+				return true;
 			return false;
 		}
 
@@ -228,6 +234,10 @@ bool WrapD3D12DeviceResult(REFIID riid, void **device)
 			return TryWrapAuxiliaryAs<SharingContractWrapper, ID3D12SharingContract>(riid, object);
 		if (IsD3D12ManualWriteTrackingResourceIid(riid))
 			return TryWrapAuxiliaryAs<ManualWriteTrackingResourceWrapper, ID3D12ManualWriteTrackingResource>(riid, object);
+		if (IsD3D12CompatibilityDeviceIid(riid))
+			return TryWrapAuxiliaryAs<CompatibilityDeviceWrapper, ID3D12CompatibilityDevice>(riid, object);
+		if (IsD3D12SwapChainAssistantIid(riid))
+			return TryWrapAuxiliaryAs<SwapChainAssistantWrapper, ID3D12SwapChainAssistant>(riid, object);
 
 		return false;
 	}
@@ -254,7 +264,7 @@ bool WrapD3D12DeviceResult(REFIID riid, void **device)
 
 	bool WrapDXGIFactoryResult(REFIID riid, void **factory)
 	{
-		if (!factory || !*factory || (!IsDxgiFactoryIid(riid) && !IsEqualIID(riid, __uuidof(IUnknown))))
+		if (!factory || !*factory || (!IsDxgiFactoryWrapperIid(riid) && !IsEqualIID(riid, __uuidof(IUnknown))))
 			return false;
 
 		return TryWrapDeviceChild<FactoryWrapper, IDXGIFactory>(
@@ -266,7 +276,7 @@ bool WrapD3D12DeviceResult(REFIID riid, void **device)
 
 	bool WrapDXGISwapChainResult(REFIID riid, void **swapChain)
 	{
-		if (!swapChain || !*swapChain || (!IsDxgiSwapChainIid(riid) && !IsEqualIID(riid, __uuidof(IUnknown))))
+		if (!swapChain || !*swapChain || (!IsDxgiSwapChainWrapperIid(riid) && !IsEqualIID(riid, __uuidof(IUnknown))))
 			return false;
 
 		// Breadcrumb inside the wrapping sequence. The frame-generation swap

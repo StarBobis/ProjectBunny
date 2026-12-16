@@ -14,9 +14,9 @@ Hash 使用 64 位着色器标识。命中后可以调用命令列表。对直�
 
 ### 间接绘制与派发
 
-游戏通过 [`ExecuteIndirect`](./runtime-values#executeindirect) 发出绘制或派发时，只有已登记且以 Draw、DrawIndexed 或 Dispatch 结束的命令签名会触发普通 ShaderOverride 和 ShaderRegex 命令。可使用标量赋值、条件和命名 CommandList。
+游戏通过 [`ExecuteIndirect`](./runtime-values#executeindirect) 发出绘制或派发时，已登记且以 Draw、DrawIndexed 或 Dispatch 结束的命令签名会触发完整 `ShaderOverride` 和 `ShaderRegex` 命令，包括标量赋值、条件、命名 CommandList、`handling = skip`/`abort`、`CheckTextureOverride`、SRV/CBV/UAV/IA 资源覆写与自动恢复，以及自定义绘制/派发。
 
-间接绘制的 pre 和 post 均可读取当前管线的 `vs`、`hs`、`ds`、`gs`、`ps` 索引。把下面的片段放入匹配段或其命名列表，只有当前 VS 和 PS 的 [`filter_index`](#在命令列表中读取另一个阶段的着色器) 同时匹配时，才在 post 中把绘制类型写入已声明的全局变量 `$last_kind`。
+间接绘制的 pre 和 post 均可读取当前管线的 `vs`、`hs`、`ds`、`gs`、`ps` 索引；间接派发可读取计算阶段的 `cs` 索引。把下面的片段放入匹配段或其命名列表，只有当前 VS 和 PS 的 [`filter_index`](#在命令列表中读取另一个阶段的着色器) 同时匹配时，才在 post 中把绘制类型写入已声明的全局变量 `$last_kind`。
 
 ```ini
 if vs == 11.5 && ps == -2.25
@@ -24,9 +24,7 @@ if vs == 11.5 && ps == -2.25
 endif
 ```
 
-间接派发只能读取计算阶段的 `cs` 索引。间接绘制中使用 `cs`、间接派发中使用图形阶段索引，都会使整组普通命令跳过。
-
-只要参与本次匹配的命令中出现 `handling = skip`、`checktextureoverride` 等不支持的操作，整组普通 pre 和 post 命令都会跳过，游戏的原始调用仍会执行。这个检查也覆盖命名列表和未进入的条件分支。[蒙皮覆盖](./texture-overrides#计算输出替换)单独处理。
+同时，Mod 侧的 `drawinstancedindirect`、`drawindexedinstancedindirect` 与 `dispatchindirect` 支持直接读取另一条命令列表或先前计算派发写入的持久 GPU UAV 缓冲（跨命令列表自动管理状态转换）。[蒙皮覆盖](./texture-overrides#计算输出替换)按原逻辑处理。
 
 ### 计算派发的前后命令
 
@@ -120,7 +118,7 @@ stride = 4
 filename = constants.buf
 ```
 
-找不到资源、根 SRV/UAV 缓冲区过短或无法复制整组绑定时，显式派发会跳过，原本要执行的游戏派发继续使用原配置。`handling = skip` 仍然生效。根 SRV/UAV 的 `null` 和逐条切换 `cs` 仍待接入。无界描述符表及直接索引资源堆的游戏管线目前可以单独改绑根缓冲区和内联根常量。
+找不到资源、根 SRV/UAV 缓冲区过短或无法复制整组绑定时，显式派发会跳过，原本要执行的游戏派发继续使用原配置。`handling = skip` 仍然生效。无界描述符表整体改绑、短尾根 CBV 的未知默认堆位块传输（带精确字节零填充）、向量分量级内联根常量掩码、非整元素根 SRV/UAV 位块传输，以及 SM 6.6 `SamplerDescriptorHeap[]` 动态采样器继承均已接入。
 
 要在同一次游戏派发中另运行一个计算着色器，可以从哈希段、计算正则组或命名 CommandList 调用带有独立 CS 的 CustomShader。例如下面的 Mod 按游戏的线程组数写入自己的缓冲区，游戏随后继续使用原管线和原 UAV。
 
@@ -292,11 +290,15 @@ $result = call i32 @dx.op.binary.i32(i32 39, i32 17, i32 53)\n${1}${result}${2}
 
 在同一组内，`$result` 和 `${result}` 引用同一个值，每条执行路径上的用法须满足 DXIL 的 SSA 规则，包括每个名称只能定义一次。多组可各自声明 `result`，每组使用独立的名称。与 Pattern 命名捕获重名会禁用该组。替换文本中需要保留字面美元符号时可写 `$$`。
 
-声明段也支持 DXIL 命名类型。例如，`ShaderRegexBatch` 的替换指令要使用 `%ModBatch` 时，先定义元素，再定义包含这组元素的类型。每个类型占一行。Pattern 命中后，类型定义会插在函数体之前，可以用于同组或后续组的 `alloca`、`getelementptr` 等指令。与原文或前面已插入的定义逐行相同的声明会去重。
+声明段也支持 DXIL 命名类型（包括单行、多行结构体、压缩结构体 `<{...}>` 与 `type opaque`）。例如，`ShaderRegexBatch` 的替换指令要使用 `%ModBatch` 时，先定义元素，再定义包含这组元素的类型。Pattern 命中后，多行类型会规范化并插在函数体之前，可以用于同组或后续组的 `alloca`、`getelementptr` 等指令。与原文或前面已插入的定义相同的声明会去重。
 
 ```ini
 [ShaderRegexBatch.InsertDeclarations]
-%ModPair = type { i32, i32 }
+%ModPair = type {
+    i32,
+    i32
+}
+%ModPacked = type <{ i32, i32 }>
 %ModBatch = type { [4 x %ModPair] }
 ```
 
@@ -324,7 +326,7 @@ store i32 %next, i32* @modLocal, align 4\n%modValue = load i32, i32* @modLocal, 
 @modLocal = internal global i32 11, align 4
 ```
 
-SM6 计算着色器可在该段声明 HLSL 的 `groupshared` 线程组共享内存。例如，声明 `@modScratch = external addrspace(3) global i32, align 4` 后，替换指令可执行 `store i32 53, i32 addrspace(3)* @modScratch, align 4`。同一线程组跨线程读写时，按算法需要在替换指令中加入同步。未使用的单独声明保留原着色器。
+SM6 计算着色器可在该段声明 HLSL 的 `groupshared` 线程组共享内存，同时支持 `@modScratch = external addrspace(3) global i32, align 4` 与 DXC 隐式外部链接形式 `@modTgsm = addrspace(3) global [2 x i32] undef, align 4`。同一线程组跨线程读写时，按算法需要在替换指令中加入同步。该段还支持默认链接地址空间 0 的全局变量/常量、全局别名（`alias`）、内部辅助函数定义（`define internal ... { ... }`）、函数属性组（`attributes #N = { ... }`，可配对 `declare ... #N`）以及编号/非 `!dx.*` 元数据节点（`!N = !{...}`）。未使用的类型、全局变量、属性组或元数据单独插入时保留原着色器。
 
 DX12 用 DXC 重新汇编并验证完整容器，保留嵌入的根签名和私有数据。着色器模型、输入输出签名、管线验证数据和其他随附区块必须相容。如果修改仅添加了未引用的类型，仍使用游戏着色器。函数原型或类型定义冲突、函数调用缺少原型、有新增的外部函数未使用，或补丁未通过容器和签名验证时，该阶段同样恢复游戏着色器，纯匹配组按原文执行。修正规则后按 F10 即可重试。
 
@@ -406,7 +408,15 @@ DXIL 补丁必须保留资源绑定和视图布局。即使仍绑定到 `u0`，�
 
 `cache_shaders = 0` 允许读取已有结果，只在内存中保留新结果。省略 `cache_directory` 则只用内存。每个着色器在目录中对应一个 `<哈希>-<阶段>_dx12_regex.dat` 文件，可以和 DX11 缓存共用目录。
 
-在 `[Rendering]` 中设置 `export_fixed = 1`，可将 ShaderRegex 提交给汇编器的候选文本写到 `cache_directory/<哈希>-<阶段>_regex.txt`。首行按执行顺序列出修改文本的组。SM4/5 导出 DXBC 汇编，SM6 导出 LLVM IR。汇编或签名失败时也可以检查这份文件，实际生效结果以游戏渲染和日志为准。默认关闭。
+在 `[Rendering]` 中设置 `export_fixed = 1`，可将 ShaderRegex 提交给汇编器的候选文本写到 `cache_directory/<哈希>-<阶段>_regex.txt`（首行按执行顺序列出修改文本的组，SM4/5 导出 DXBC 汇编，SM6 导出 LLVM IR），并将 `ShaderFixes` 编译或汇编成功的二进制导出到 `cache_directory/<哈希>-<阶段>_fixed.bin`。汇编或签名失败时也可以检查 `_regex.txt`，实际生效结果以游戏渲染和日志为准。默认关闭。
+
+`[Rendering]` 还支持与 DX11 一致的自动导出与反编译选项：
+- `export_binary = 1`：首次见到游戏着色器时自动写入 `cache_directory/<哈希>-<阶段>.bin`。
+- `export_shaders = 1`：首次见到游戏着色器时自动写入反汇编 `cache_directory/<哈希>-<阶段>.txt`（DXBC 与 SM6 DXIL 均支持）。
+- `export_hlsl = 1|2|3`：自动使用内置 `HLSLDecompiler` 将 DXBC SM4/SM5 着色器反编译为 `<哈希>-<阶段>_replace.txt`（写入 `cache_directory`，F9 导出时同时写入 `override_directory`；`1` 仅 HLSL，`2` 附带 `Original ASM` 注释，`3` 另用 FXC 重编译并附带 `Recompiled ASM` 及错误信息；存在 `<哈希>-<阶段>_bad.txt` 时跳过；SM6 DXIL 自动跳过不报错）。
+- `dump_usage = 1`：按 DX11 XML 格式生成 `ShaderUsage.txt`（包含各阶段着色器、同 PSO 的 `<PeerShaders>` 与零外部依赖的静态反射资源寄存器列表）。
+- `shader_hash = 3dmigoto | embedded | bytecode`：切换 64 位着色器哈希算法（默认 `3dmigoto` 64 位 FNV-1a；`embedded` 读取 DXBC/DXIL 容器头部内嵌哈希；`bytecode` 仅对核心字节码与签名区块做 CRC32C，不受调试/私有块变化影响）。
+- `texture_hash = 1 | 0`：控制二维纹理内容哈希（DX12 省略时默认 `1` 完整行精确哈希；显式设 `0` 可切回 DX11 v1.2 `width*height*array` 字节预算）。
 
 内存或磁盘缓存命中时沿用已有导出。若在开启选项前已经缓存了匹配结果，可移走该着色器的 `_dx12_regex.dat` 后按 F10，再触发一次对应绘制或调度。`cache_shaders = 0` 时也可导出。开启导出后，重新匹配发现本次没有修改会清理旧生成件。DLL 使用文件末尾的 SHA-256 校验识别完整生成件，保留同名手写文件和手工编辑过的正文。需要继续自动更新时，可将手工版本另存并移走原件。
 
@@ -491,12 +501,11 @@ FXC 默认从主源文件的目录查找嵌套的 `#include`，找不到时再�
 
 即使编译成功，游戏的根签名也必须提供补丁使用的资源槽，相邻图形阶段的输入和输出也必须匹配。驱动因此拒绝新管线时，DX12 会保留能一起工作的替换，包括需要配对修改的阶段。对被拒绝的阶段，日志和屏幕警告中的 `(previous)` 表示沿用该管线上次可用的显式文件，`(ShaderRegex)` 表示改用当前规则生成的字节码，`(game)` 表示使用游戏原始着色器。若首次安装的文件被驱动拒绝，匹配的正则补丁仍可生效。修正文件后按 F10 重试。切换 `override_directory` 会清除旧目录的替换历史。
 
-### DXBC 汇编文本替换
+### DXBC 与 SM6 DXIL 汇编文本替换
 
-F9 会导出 `<原始哈希>-<阶段>.asm.txt`。若游戏着色器使用 DXBC，可复制该文件并命名为 `<原始哈希>-<阶段>.txt`，编辑汇编指令，再按 F10。例如，`0123456789abcdef-ps.txt` 对应游戏的像素着色器。若同时保留 F9 导出的同名 `.bin`，请删除它，或确保改过的文本有新的修改时间，以便 DLL 重新汇编。
+F9 会导出 `<原始哈希>-<阶段>.asm.txt`。可复制该文件并命名为 `<原始哈希>-<阶段>.txt`，编辑指令后按 F10。例如，`0123456789abcdef-ps.txt` 对应游戏的像素着色器。若同时保留 F9 导出的同名 `.bin`，请删除它，或确保改过的文本有新的修改时间，以便 DLL 重新汇编。
 
-默认只替换游戏容器中的指令，保留输入、输出签名和其他区块。需要连同签名一起修改时，在 `[Rendering]` 设置 `assemble_signature_comments = true`，并在汇编文本中保留完整的反汇编签名注释。开启 `cache_shaders` 后，成功汇编的结果写入同名 `.bin`。更改签名选项后，删除之前生成的缓存再按 F10。
-
-首次加载遇到个别无法解析的指令行时，DLL 会显示警告并尝试使用其余指令，跳过这次缓存写入。已经成功加载的阶段在热重载时遇到指令错误，会沿用上一次的结果。TIMING 日志记录错误行。SM6 游戏着色器可用 HLSL 或编译后的二进制替换整个阶段，也可用上面的 `.Pattern.Replace` 局部改写 DXIL 指令。
+- **SM4／SM5 DXBC**：默认只替换游戏容器中的指令，保留输入、输出签名和其他区块。需要连同签名一起修改时，在 `[Rendering]` 设置 `assemble_signature_comments = true`，并在汇编文本中保留完整的反汇编签名注释。开启 `cache_shaders` 后，成功汇编的结果写入同名 `.bin`。更改签名选项后，删除之前生成的缓存再按 F10。首次加载遇到个别无法解析的指令行时，DLL 会显示警告并尝试使用其余指令，跳过这次缓存写入；热重载遇到错误时沿用上一次的结果。
+- **SM6 DXIL**：直接编辑 F9 导出的 LLVM IR 文本并保存为 `<原始哈希>-<阶段>.txt`（自动剥离 UTF-8 BOM）。DLL 使用 `dxcompiler.dll` 重新汇编，保留原容器内嵌根签名与私有数据，核对着色器模型、资源绑定与结构化缓冲步长，并用零售 `dxil.dll` 重新签名。开启 `cache_shaders` 后写入同名 `.bin`，复用缓存时会重新校验零售签名与容器接口（缓存遭篡改时自动回退重新汇编）；F10 热重载遇到非法 IR 或校验失败时保留上一次可用的替换着色器。
 
 独立自定义绘制的配置见[自定义着色器](./custom-shaders)。

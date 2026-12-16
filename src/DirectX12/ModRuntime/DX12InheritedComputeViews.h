@@ -67,7 +67,13 @@ struct DX12ComputeSamplerSlot {
 	bool comparison;
 	bool used = true;
 };
-bool DX12AppendStaticSamplerIndices(std::span<const uint8_t> bytecode, const D3D12_SHADER_INPUT_BIND_DESC &binding,
+struct DX12DynamicSamplerBinding {
+	UINT baseRegister = 0;
+	bool comparison = false;
+};
+enum class DX12UnboundedSamplerResult : unsigned char { Failed, StaticSlots, DynamicTable };
+DX12UnboundedSamplerResult DX12AppendStaticSamplerIndices(std::span<const uint8_t> bytecode,
+	const D3D12_SHADER_INPUT_BIND_DESC &binding,
 	std::vector<D3D12_DESCRIPTOR_RANGE> &ranges, std::vector<DX12ComputeSamplerSlot> &slots);
 struct DX12LiveComputeSampler {
 	D3D12_CPU_DESCRIPTOR_HANDLE source{}, destination{};
@@ -81,6 +87,8 @@ struct DX12ComputeSamplerTable {
 	std::vector<DX12LiveComputeSampler> live;
 	bool Prepare(ID3D12Device *device, const DX12SimulateContext &state,
 		const DX12RootSignatureSummary *root, const std::vector<DX12ComputeSamplerSlot> &slots);
+	bool PrepareDirectDynamic(ID3D12Device *device, const DX12SimulateContext &state,
+		const DX12RootSignatureSummary *root, const DX12DynamicSamplerBinding &dynamicSampler);
 };
 class DX12ConditionalComputeDispatch;
 bool DX12RecordInheritedComputeViews(ID3D12GraphicsCommandList *list, ID3D12Device *device,

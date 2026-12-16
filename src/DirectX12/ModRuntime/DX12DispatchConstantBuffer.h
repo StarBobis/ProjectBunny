@@ -11,11 +11,34 @@ struct DX12ComputeBufferSource {
 
 // The caller must establish that this upload range is immutable.
 bool DX12ReadUploadBytes(ID3D12Resource *source, UINT64 offset, UINT bytes, void *destination);
+bool DX12CanReadImmutableBufferBytes(const DX12ComputeBufferSnapshot &view);
+bool DX12ReadImmutableBufferBytes(const DX12ComputeBufferSnapshot &view, UINT64 offset, UINT bytes, void *destination);
 
 // Reads the declared root window, applying the same short-input zero padding as a CBV.
 // Called under gDX12ComputeBindingMutex, with a zero-initialized output range.
 bool DX12ReadDispatchInlineConstants(ID3D12Device *device, const std::wstring &name,
 	const DX12ComputeBufferSource &source, UINT *words, UINT count);
+
+// Copies root CBV / SRV / UAV bytes via compute shaders that read/write the
+// game buffer in its already-bound shader state, avoiding COPY_SOURCE barriers
+// when the default-heap resource's exact state was not observed on this list.
+class DX12RootBufferBlit {
+public:
+	static std::shared_ptr<const DX12RootBufferBlit> ForDevice(ID3D12Device *device);
+	void BlitCbv(ID3D12GraphicsCommandList *list, D3D12_GPU_VIRTUAL_ADDRESS srcAddress,
+		ID3D12Resource *dstBuffer, UINT srcBytes, UINT paddedBytes) const;
+	void BlitSrv(ID3D12GraphicsCommandList *list, D3D12_GPU_VIRTUAL_ADDRESS srcAddress,
+		ID3D12Resource *dstBuffer, UINT bytes) const;
+	void BlitUav(ID3D12GraphicsCommandList *list, D3D12_GPU_VIRTUAL_ADDRESS srcAddress,
+		D3D12_GPU_VIRTUAL_ADDRESS dstAddress, UINT bytes) const;
+
+	Microsoft::WRL::ComPtr<ID3D12RootSignature> cbvRoot, srvRoot, uavRoot;
+	Microsoft::WRL::ComPtr<ID3D12PipelineState> cbvPipeline, srvPipeline, uavPipeline;
+private:
+	Microsoft::WRL::ComPtr<ID3D12Device> owner;
+};
+
+enum class DX12RootBlitMode : unsigned char { None, Cbv, Srv, Uav };
 
 // A table CBV may need zero padding and a structured view may need a new byte origin.
 // Each replay reads the current game bytes and copies writable windows back after dispatch.
@@ -24,13 +47,26 @@ public:
 	bool PrepareViewCopy(ID3D12Device *device, DX12ComputeBufferSource source, bool writable);
 	bool PrepareConstant(ID3D12Device *device, const std::wstring &name, const DX12ComputeBufferSource &source,
 		bool fullWindow, bool staticData);
+	bool PrepareRootCbvBlit(ID3D12Device *device, Microsoft::WRL::ComPtr<ID3D12Resource> sourceResource,
+		D3D12_GPU_VIRTUAL_ADDRESS address, UINT srcBytes, UINT paddedBytes);
+	bool PrepareRootViewBlit(ID3D12Device *device, Microsoft::WRL::ComPtr<ID3D12Resource> sourceResource,
+		D3D12_GPU_VIRTUAL_ADDRESS address, UINT bytes, bool writable);
 	void RecordCopy(ID3D12GraphicsCommandList *list) const;
 	void WriteBack(ID3D12GraphicsCommandList *list) const;
+	D3D12_RESOURCE_STATES StagingResetState() const
+	{
+		return rootBlit != DX12RootBlitMode::None ?
+			D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_COPY_DEST;
+	}
 
 	Microsoft::WRL::ComPtr<ID3D12Resource> buffer, zero;
 	D3D12_CONSTANT_BUFFER_VIEW_DESC descriptor{};
 	D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_GENERIC_READ;
 	DX12ComputeBufferSource copy;
+	DX12RootBlitMode rootBlit = DX12RootBlitMode::None;
+	D3D12_GPU_VIRTUAL_ADDRESS rootBlitAddress = 0;
+	UINT rootBlitBytes = 0;
+	std::shared_ptr<const DX12RootBufferBlit> rootBlitter;
 };
 
 namespace DX12IndirectCommand { struct Draw; }

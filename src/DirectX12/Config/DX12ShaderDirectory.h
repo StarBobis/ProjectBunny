@@ -1,11 +1,39 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
 
 namespace Bunny { class IniDocument; }
+
+enum class DX12ShaderHashType : uint32_t {
+	Fnv = 0,       // "3dmigoto" (default 64-bit FNV-1a over full shader bytecode)
+	Embedded = 1,  // "embedded" (16-byte DXBC/DXIL container hash byteswapped to uint64)
+	Bytecode = 2,  // "bytecode" (CRC32C over whitelisted DXBC/DXIL bytecode + signature chunks)
+};
+
+struct DX12ShaderExportConfig {
+	std::wstring cacheDirectory;
+	int exportHlsl = 0;       // 0=off, 1=HLSL, 2=HLSL+OriginalASM, 3=HLSL+OriginalASM+RecompiledASM
+	int iniParamsRegister = 120;
+	bool exportShaders = false;
+	bool exportBinary = false;
+	bool exportFixed = false;
+	bool dumpUsage = false;
+	bool patchCbOffsets = false;
+};
 
 // Early startup and diagnostics-only reloads can select the F9 destination
 // before, or without, building the full mod index.
 void DX12SetShaderDumpDirectory(const Bunny::IniDocument &ini, const wchar_t *configPath,
 	bool evaluateListingOption = true);
 std::wstring DX12GetShaderFixesDirectory(bool *patchCbOffsets = nullptr);
+
+void DX12SetShaderHashType(DX12ShaderHashType type);
+DX12ShaderHashType DX12GetShaderHashType();
+
+void DX12SetTextureHashVersion(int version);
+int DX12GetTextureHashVersion();
+
+void DX12SetShaderExportConfig(const DX12ShaderExportConfig &config);
+DX12ShaderExportConfig DX12GetShaderExportConfig();
+bool DX12DumpShaderUsageIfEnabled(const wchar_t *overrideDir = nullptr);

@@ -1203,7 +1203,8 @@ public:
 				event, compute, &rootSignature);
 		const bool completeDescriptorResourceInfo =
 			rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_CBV ||
-			rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+			rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV ||
+			rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
 		for (UINT root = 0; root < MaxRootParameters; ++root) {
 			const RootTableState &table = compute ?
 				snapshot.computeTables[root] : snapshot.graphicsTables[root];
@@ -1364,7 +1365,8 @@ public:
 
 		const bool completeDescriptorResourceInfo =
 			rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_CBV ||
-			rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+			rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV ||
+			rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
 		for (UINT root = 0; root < MaxRootParameters; ++root) {
 			const RootTableState &table = compute ?
 				snapshot.computeTables[root] : snapshot.graphicsTables[root];

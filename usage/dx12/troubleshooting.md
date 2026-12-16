@@ -31,6 +31,12 @@ Mod 自定义按键还需检查重复绑定和 `condition`。
 
 先禁用全部 Mod 或在 `[System]` 设置 `native_passthrough = 1` 重启做原生对照。若恢复正常，再逐个启用 Mod 或用 `[DX12Gates]` 逐阶段定位触发项；若 `d3d12.dll` 未介入（例如迟加载触发 `DX12BootstrapWarning` 或 `[Loader] target` 门控拒绝，可在调试器看到 `[Bunny-D3D12Gate]`），需核对加载时机与目标进程名。若无 Mod 仍异常，恢复上一个 DLL 与配套配置对比。
 
+## 使用 D3D11On12 的 DX12 游戏（例如 Unity DX12）
+
+部分 DX12 游戏（如部分 Unity DX12 标题或使用 D2D/视频解码互操作的游戏）会在启动时在 D3D12 设备与命令队列上调用 `D3D11On12CreateDevice`。**这类游戏本身仍运行在 DirectX 12 上，必须继续使用 `d3d12.dll`，不需要（也不应该）改放 `d3d11.dll`**（放 `d3d11.dll` 只适合把游戏本身切到纯 DX11 渲染后端的场景）。
+
+早期版本中，部分 D3D12 对象创建入口按基础 IID（如 `ID3D12CommandList` / `ID3D12Object`）查询返回时未正确包装，或未转发 `ID3D12CompatibilityDevice` / `ID3D12SwapChainAssistant`，会导致 `D3D11On12CreateDevice` 内部混用裸指针与包装指针而闪退。当前版本已完整修复基础 IID 包装、兼容设备包装及 `D3D11On12CreateDevice` 互操作链路，直接使用新版 `d3d12.dll` 即可正常加载与运行 Mod。
+
 ## 收集诊断
 
 提供游戏版本、DLL 版本、加载方式、触发步骤、相关 INI，并说明禁用 Mod 后的结果。

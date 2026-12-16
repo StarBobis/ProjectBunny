@@ -46,6 +46,7 @@ struct DX12NamedResourcePropertyConfig {
 	uint32_t stride;
 	DXGI_FORMAT format;
 	mutable uint32_t matchFormat = UINT32_MAX;
+	uint32_t bindFlagsMask = 0;
 	bool drawLocalAlias = false;
 
 	uint32_t DeclaredProperty(migoto::ResourceProperty property) const
@@ -58,8 +59,9 @@ struct DX12NamedResourcePropertyConfig {
 		case migoto::ResourceProperty::ArraySize: return arraySize;
 		case migoto::ResourceProperty::MipLevels: return mipLevels;
 		case migoto::ResourceProperty::Format: return format == DXGI_FORMAT_UNKNOWN ? UINT32_MAX : static_cast<uint32_t>(format);
+		case migoto::ResourceProperty::BindFlags: return bindFlagsMask ? bindFlagsMask : UINT32_MAX;
+		default: return UINT32_MAX;
 		}
-		return UINT32_MAX;
 	}
 };
 
@@ -118,6 +120,7 @@ public:
 	std::unordered_map<uint32_t, std::vector<DX12TriggeredTextureOverride>>
 		textureOverridesByHash;
 	std::array<std::vector<DX12TriggeredTextureOverride>, Bunny::TextureDimensionMatch::UsageCount> textureOverridesByUsage;
+	bool hasAnyDimensionRules = false;
 	bool hasBufferDimensionRules = false;
 	using IndexedOverridesByHash = std::unordered_map<uint32_t, std::vector<DX12TriggeredTextureOverride>>;
 	static constexpr UINT64 IndexedRangeKey(UINT first, UINT count)

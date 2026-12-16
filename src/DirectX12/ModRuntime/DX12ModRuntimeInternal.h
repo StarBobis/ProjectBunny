@@ -308,6 +308,37 @@ public:
 	UINT64 overrideNumElements = 0;
 };
 
+class DX12CreationTextureOverrideRule
+{
+public:
+	std::shared_ptr<const Bunny::TextureOverrideConfig> config;
+	mutable std::atomic<uint32_t> currentIteration{0};
+	bool hasDescOverride = false;
+	bool hasBehaviorOverride = false;
+};
+
+class DX12CreationTextureOverrideTable
+{
+public:
+	// Sorted lowest-priority first so highest-priority rules overwrite earlier ones (DX11 parity).
+	std::vector<std::shared_ptr<DX12CreationTextureOverrideRule>> rules;
+	bool allowBufferResize = true;
+	bool hasDescOverrides = false;
+	bool hasDenyCpuRead = false;
+	bool hasExpandRegionCopy = false;
+};
+
+struct DX12CreatedResourceBehavior
+{
+	bool denyCpuRead = false;
+	bool expandRegionCopy = false;
+};
+
+inline std::atomic<std::shared_ptr<const DX12CreationTextureOverrideTable>> gCreationTextureOverrideTable;
+inline std::atomic<bool> gAllowBufferResize{true};
+inline SRWLOCK gCreatedResourceBehaviorLock = SRWLOCK_INIT;
+inline std::unordered_map<ID3D12Resource *, DX12CreatedResourceBehavior> gCreatedResourceBehaviors;
+
 inline std::vector<DX12VertexLimitRaiseConfig> gVertexLimitRaiseConfigs;
 
 // Written under gModLock on reload; read on the hot path per Draw/Dispatch.
@@ -1268,9 +1299,12 @@ void ClearPreSkinHeapCompletionPointsLocked(
 void DX12ModNotifyCommandListsSubmitted(
 	ID3D12CommandQueue *queue, UINT numCommandLists, ID3D12CommandList *const *commandLists);
 
-
 bool DX12ModNeedsCommandListSubmissionNotifications();
 
+void DX12MarkLoadedUavWritePending(ID3D12GraphicsCommandList *commandList, ID3D12Resource *uavResource);
+void DX12NotifyLoadedUavWritesSubmitted(UINT numCommandLists, ID3D12CommandList *const *commandLists);
+void DX12ClearPendingUavWrites();
+bool DX12HasPendingUavWrites();
 
 void DX12ModRunPresentMaintenance();
 
@@ -1286,6 +1320,8 @@ enum class DX12PsoKind
 
 void ProcessDx12KeyBindingsForFrame(IDXGISwapChain *swapChain, const std::optional<DX12FrameInput> &input);
 
+
+inline std::atomic<int> gConfiguredIniParamsRegister{ migoto::DefaultIniParamsRegister };
 
 class DX12GraphicsStreamState;
 
@@ -1348,8 +1384,8 @@ public:
 	std::vector<std::string> streamOutputSemantics;
 	std::vector<UINT> streamOutputStrides;
 	std::vector<unsigned char> cachedPsoBytes;
-	using CallerPipelineKey = std::tuple<std::vector<std::wstring>, DX12CallerInputLayout, UINT64>;
-	std::map<CallerPipelineKey, Microsoft::WRL::ComPtr<ID3D12PipelineState>> callerPipelines;
+	using CallerPipelineKey = std::tuple<std::vector<std::wstring>, DX12CallerInputLayout, UINT64, DX12CallerTargetKey>;
+	std::map<CallerPipelineKey, DX12CallerPipelineEntry> callerPipelines;
 	UINT64 callerPipelineGeneration = 0;
 	std::shared_ptr<const DX12BinaryPipeline> replacement;
 	std::shared_ptr<const DX12BinaryPipeline> previousReplacement;
@@ -1643,6 +1679,7 @@ void DX12ModMaybeRunDeferredInitialLoad();
 
 void ReleaseStoredPso(DX12StoredPso *record);
 void DX12DetachPipelineRecordLocked(ID3D12PipelineState *pipeline, DX12StoredPso &previous);
+void DX12ModForgetHuntMarkingPipeline(ID3D12PipelineState *pipeline);
 
 
 void StoreShaderBytecode(
@@ -2058,8 +2095,8 @@ BuildDx12CommandExecutionRuntimeSnapshot(
 		snapshot->resourceProperties.emplace(Bunny::IniDocumentText::ToLower(name),
 			DX12NamedResourcePropertyConfig{name, config.textureWidth, config.textureHeight,
 				config.hasArraySize ? config.arraySize : UINT32_MAX, config.textureMipLevels,
-				config.hasStride ? config.stride : UINT32_MAX, ParseDx12ResourceFormat(config.format), config.matchFormat,
-				config.drawLocalAlias});
+				config.hasStride ? config.stride : UINT32_MAX, ParseDx12ResourceFormat(config.format),
+				config.matchFormat, config.bindFlagsMask, config.drawLocalAlias});
 	}
 	snapshot->anyTextureOverridePreRuntimeEffect =
 		AnyRuntimeEffectInMap(textureOverridePreRuntimeEffect);
@@ -2134,6 +2171,7 @@ BuildDx12CommandExecutionRuntimeSnapshot(
 			}
 			if (config.dimensions) {
 				snapshot->textureOverridesByUsage[config.dimensions->usage].push_back(triggered);
+				snapshot->hasAnyDimensionRules = true;
 				snapshot->hasBufferDimensionRules |= config.dimensions->SupportsType(D3D12_RESOURCE_DIMENSION_BUFFER);
 			} else if (config.hash)
 				snapshot->textureOverridesByHash[config.hash].push_back(triggered);
@@ -2927,7 +2965,8 @@ void BuildCompiledShaderOverridePlanFromParts(
 	const Bunny::CommandListLinks &commandLists,
 	const std::vector<Bunny::CommandListAction> &actions,
 	const std::unordered_map<std::wstring, DX12CompiledCommandListPlan> &compiledCommandListPlans,
-	DX12CompiledShaderOverridePlan *plan);
+	DX12CompiledShaderOverridePlan *plan,
+	Bunny::ShaderDepthFilter depthFilter = Bunny::ShaderDepthFilter::None);
 
 
 bool CompileCommandListPlanRecursive(
@@ -3681,7 +3720,8 @@ BuildCompiledShaderOverridePlanSnapshot(
 			config.commandLists,
 			config.actions,
 			gCompiledCommandListPlans,
-			&plan);
+			&plan,
+			config.depthFilter);
 		if (plan.unsupported)
 			return nullptr;
 		compiledPlans->push_back(std::move(plan));

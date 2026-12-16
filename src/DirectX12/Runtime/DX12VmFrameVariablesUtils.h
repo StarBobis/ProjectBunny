@@ -5,6 +5,7 @@
 #include "DX12FrameAnalysisManifest.h"
 
 #include "../Core/Diag/DX12Diag.h"
+#include "../Presentation/DX12DeviceWindowHooks.h"
 
 #include "../../common/MigotoCommandVmUtils.hpp"
 #include "../../common/EffectiveDpi.h"
@@ -91,6 +92,14 @@ public:
 
 		CollectSwapChain1Size(swapChain, frame);
 		CollectWindowSize(frame);
+		{
+			UINT overrideW = 0;
+			UINT overrideH = 0;
+			if (DX12DeviceConfig::TryGetOverrideResolution(&overrideW, &overrideH)) {
+				frame->resWidth = PositiveDimension(overrideW);
+				frame->resHeight = PositiveDimension(overrideH);
+			}
+		}
 
 		frame->rtWidth = frame->resWidth > 0.0 ? frame->resWidth : frame->windowWidth;
 		frame->rtHeight = frame->resHeight > 0.0 ? frame->resHeight : frame->windowHeight;
@@ -161,7 +170,7 @@ public:
 			return;
 
 		RECT client = {};
-		if (!GetClientRect(frame->hwnd, &client))
+		if (!DX12DeviceWindowHooks::GetClientRectBypass(frame->hwnd, &client))
 			return;
 
 		frame->windowWidth = PositiveSignedDimension(client.right - client.left);
@@ -176,7 +185,7 @@ public:
 		CURSORINFO cursorInfo = {};
 		cursorInfo.cbSize = sizeof(cursorInfo);
 		POINT screenPoint = {};
-		if (GetCursorInfo(&cursorInfo)) {
+		if (DX12DeviceWindowHooks::GetCursorInfoBypass(&cursorInfo)) {
 			screenPoint = cursorInfo.ptScreenPos;
 			frame->cursorShowing = (cursorInfo.flags & CURSOR_SHOWING) ? 1.0 : 0.0;
 			CollectCursorHotspot(cursorInfo.hCursor, frame);
@@ -188,7 +197,8 @@ public:
 		frame->cursorScreenY = static_cast<double>(screenPoint.y);
 
 		POINT windowPoint = screenPoint;
-		if (frame->hwnd && IsWindow(frame->hwnd) && ScreenToClient(frame->hwnd, &windowPoint)) {
+		if (frame->hwnd && IsWindow(frame->hwnd) &&
+			DX12DeviceWindowHooks::ScreenToClientBypass(frame->hwnd, &windowPoint)) {
 			frame->cursorWindowX = static_cast<double>(windowPoint.x);
 			frame->cursorWindowY = static_cast<double>(windowPoint.y);
 		} else {

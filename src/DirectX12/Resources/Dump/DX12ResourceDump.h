@@ -88,12 +88,12 @@ static bool HandleTextureDescription(unsigned options, const DX12FrameResourceBi
 	if (!(options & Description))
 		return false;
 	if (binding.descriptor.resourceDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D)
-		return !TextureDds(options);
+		return !HasAnyTextureFormat(options);
 	if (!writer.PinTexture(binding, output)) {
 		WriteMetadataBinding(binding, &writer, output, "unavailable_allocation");
 		return true;
 	}
-	if (TextureDds(options))
+	if (HasAnyTextureFormat(options))
 		return false;
 	WriteMetadataBinding(binding, &writer, output);
 	return true;
@@ -144,8 +144,10 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir,
 		result.reason = "resource_dir_create_failed";
 		return result;
 	}
+	const auto selection = DX12AnalysisOptions::Snapshot();
+	const bool shareDupes = selection.AnyHasFlag(DX12AnalysisOptions::ShareDeduped);
 	wchar_t dedupeDir[MAX_PATH];
-	if (!DX12ResourceDumpCore::GetDedupedDirectory(dir, dedupeDir, ARRAYSIZE(dedupeDir))) {
+	if (!DX12ResourceDumpCore::GetDedupedDirectory(dir, shareDupes, dedupeDir, ARRAYSIZE(dedupeDir))) {
 		const DWORD error = GetLastError();
 		DX12FrameAnalysis::LogJsonFunc("ResourceDump",
 			"\"status\":\"failed\",\"reason\":\"dedupe_dir_create_failed\",\"error\":%lu", error);
@@ -154,7 +156,6 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir,
 		return result;
 	}
 
-	const auto selection = DX12AnalysisOptions::Snapshot();
 	DX12ResourceDumpIndexWriter indexWriter(dedupeDir, captureId, selection);
 	if (selection.settings.options != DX12AnalysisOptions::DefaultOptions || !selection.masks[0].empty() || !selection.masks[1].empty()) {
 		using namespace DX12AnalysisOptions;
@@ -585,7 +586,9 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir,
 		const bool ia = task.sourceKind == DumpTaskSource::InputAssembler;
 		const unsigned options = ia ? selection.Options(task.iaBuffer.drawId, 0) :
 			selection.Options(task.binding.drawId, task.binding.dispatchId);
+		task.callOptions = options;
 		task.bufferFormats = DX12AnalysisOptions::BufferFormats(options);
+		task.textureFormats = DX12AnalysisOptions::TextureFormats(options);
 	};
 	for (DumpTask &alias : duplicateTasks) {
 		if (!IsDiscoveryDuplicateTask(alias)) {
@@ -593,15 +596,55 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir,
 			aliases[canonicalTaskByKey.at(alias.dedupeKey)].push_back(&alias);
 		}
 	}
+	const bool holdMode = (selection.settings.options & DX12AnalysisOptions::Hold) != 0;
+	const UINT holdFrame = DX12FrameAnalysisState::CurrentFrameNumber();
+	const std::wstring dirPrefix = std::wstring(dir) + L"\\";
+	const std::wstring dedupePrefix = std::wstring(dedupeDir) + L"\\";
+	auto emitPerCallLinks = [&](const DumpTask &task) {
+		using namespace DX12AnalysisOptions;
+		constexpr unsigned linkTriggers = Symlink | FilenameReg | FilenameHandle | Hold | ShareDeduped;
+		if (!(task.callOptions & linkTriggers))
+			return;
+		const bool useSymlink = (task.callOptions & Symlink) != 0;
+		auto linkOne = [&](const std::wstring &dedupedName) {
+			if (dedupedName.empty())
+				return;
+			const auto dot = dedupedName.rfind(L'.');
+			const wchar_t *ext = dot != std::wstring::npos ? dedupedName.c_str() + dot + 1 : L"bin";
+			wchar_t linkName[MAX_PATH] = {};
+			DX12ResourceDumpNaming::BuildPerCallLinkName(
+				task, task.callOptions, holdMode, holdFrame, ext, linkName, ARRAYSIZE(linkName));
+			if (!linkName[0])
+				return;
+			const char *kind = DX12ResourceDumpFileWriter::CreateDedupedFileLink(
+				dirPrefix + linkName, dedupePrefix + dedupedName, useSymlink);
+			if (kind) {
+				DX12FrameAnalysis::LogCaptureFunc(captureId, "PerCallLink",
+					"\"kind\":\"%s\",\"link\":\"%S\",\"target\":\"%S\"",
+					kind, linkName, dedupedName.c_str());
+			}
+		};
+		linkOne(task.primaryFile);
+		if (!task.jpegFile.empty() && task.jpegFile != task.primaryFile)
+			linkOne(task.jpegFile);
+		if (!task.textFile.empty() && task.textFile != task.primaryFile)
+			linkOne(task.textFile);
+	};
 	DX12ResourceDumpFileWriter::TextViews textViews;
 	std::set<std::pair<std::wstring, std::wstring>> loggedFileDumps;
 	auto logFiles = [&](const DumpTask &task, const char *status, const char *note) {
 		if (loggedFileDumps.emplace(task.primaryFile, task.textFile).second)
 			DX12FrameAnalysisManifest::WriteFileDump(task.primaryFile.c_str(), task.textFile.c_str(),
 				task.isTexture, task.copyBytes, status, note);
+		if (!task.jpegFile.empty() && task.jpegFile != task.primaryFile &&
+			loggedFileDumps.emplace(task.jpegFile, L"").second) {
+			DX12FrameAnalysisManifest::WriteFileDump(task.jpegFile.c_str(), L"",
+				true, task.copyBytes, status, "jpeg_preview");
+		}
 		indexWriter.WriteIndexRow(nullptr, status, task, task.desc,
 			task.sourceOffset, task.copyBytes, task.sourceState, task.stateKnown,
 			task.fileName.c_str(), task.primaryFile.c_str(), note, task.textFile.c_str());
+		emitPerCallLinks(task);
 	};
 	copiedTasks = static_cast<UINT>(DX12ResourceDumpGpuCopy::ExecuteReadbackCopyTasks(
 		device,

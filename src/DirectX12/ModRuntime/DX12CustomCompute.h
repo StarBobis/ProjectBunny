@@ -10,7 +10,9 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 #include "ResourcePropertyResult.h"
+#include "DrawCallParameters.h"
 #include "IniBufferRegion.h"
 #include <unordered_set>
 
@@ -47,11 +49,16 @@ struct DX12ComputeBufferSnapshot
 	D3D12_RESOURCE_STATES readState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 	Microsoft::WRL::ComPtr<IUnknown> gpuSlot;
 	UINT structureStride = 0;
+	UINT sourceStride = 0;
 	bool ownsCopy = false;
 	bool writableRegionRef = false;
 	bool rawView = false;
 	std::optional<uint32_t> matchFormat;
+	std::shared_ptr<const std::vector<unsigned char>> immutableCpuBytes;
 };
+
+bool DX12CanReadImmutableBufferBytes(const DX12ComputeBufferSnapshot &view);
+bool DX12ReadImmutableBufferBytes(const DX12ComputeBufferSnapshot &view, UINT64 offset, UINT bytes, void *destination);
 
 struct DX12ComputeResourceRef {
 	std::wstring view, name;
@@ -123,6 +130,19 @@ bool DX12DispatchWithResourceBindings(ID3D12Device *device, ID3D12GraphicsComman
 bool DX12ClearNamedComputeBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *list, const std::wstring &name,
 	const migoto::UavClearValues &values, DX12CustomComputeSession &session, UINT64 generation);
 
+void DX12ClearPersistentCopyBuffers();
+void DX12NoteCopyBufferStateOnList(ID3D12GraphicsCommandList *commandList, ID3D12Resource *resource,
+	D3D12_RESOURCE_STATES state);
+
+bool DX12PrepareComputeUavCopy(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
+	UINT slot, const std::wstring &source, DX12CustomComputeSession &session,
+	DX12ComputeBufferSnapshot &outSnapshot, bool copyDesc = false, bool rawView = false);
+
+bool DX12CopyCustomComputeSlot(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
+	const std::wstring &destination, const DX12ComputeResourceRef &slotRef,
+	DX12CustomComputeSession &session, Bunny::ResourceCopyAdmission *admission = nullptr,
+	bool recording = false, bool copyDesc = false);
+
 bool DX12CopyCustomComputeBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const std::wstring &destination, const std::wstring &source, DX12CustomComputeSession &session,
 	Bunny::ResourceCopyAdmission *admission = nullptr, const migoto::BufferRegion *region = nullptr, bool recording = false,
@@ -131,16 +151,18 @@ bool DX12CopyCustomComputeBuffer(ID3D12Device *device, ID3D12GraphicsCommandList
 bool DX12CopyCustomComputeVertexBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const std::wstring &destination, const D3D12_VERTEX_BUFFER_VIEW &view,
 	DX12CustomComputeSession &session, Bunny::ResourceCopyAdmission *admission = nullptr,
-	const migoto::BufferRegion *region = nullptr, ID3D12Resource *boundAllocation = nullptr, bool copyDesc = false);
+	const migoto::BufferRegion *region = nullptr, ID3D12Resource *boundAllocation = nullptr, bool copyDesc = false,
+	D3D12_RESOURCE_STATES boundState = D3D12_RESOURCE_STATE_GENERIC_READ);
 bool DX12CopyCustomComputeIndexRegion(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const std::wstring &destination, const D3D12_INDEX_BUFFER_VIEW &view, const migoto::BufferRegion &region,
 	DX12CustomComputeSession &session, Bunny::ResourceCopyAdmission *admission, ID3D12Resource *boundAllocation = nullptr,
-	bool copyDesc = false);
+	bool copyDesc = false, D3D12_RESOURCE_STATES boundState = D3D12_RESOURCE_STATE_GENERIC_READ);
 bool DX12ResolveBufferRegionRef(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const std::wstring &sourceName, const Bunny::CommandListTarget &sourceTarget, const migoto::BufferRegion &region,
 	bool requireCbvAlignment, bool rawView, DX12CustomComputeSession &session,
 	DX12ComputeBufferSnapshot &outSnapshot, const D3D12_VERTEX_BUFFER_VIEW *vbView = nullptr,
-	const D3D12_INDEX_BUFFER_VIEW *ibView = nullptr, ID3D12Resource *boundAllocation = nullptr);
+	const D3D12_INDEX_BUFFER_VIEW *ibView = nullptr, ID3D12Resource *boundAllocation = nullptr,
+	D3D12_RESOURCE_STATES boundState = D3D12_RESOURCE_STATE_GENERIC_READ);
 bool DX12StoreBufferRegionRef(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const std::wstring &destination, const DX12ComputeBufferSnapshot &snapshot,
 	DX12CustomComputeSession &session, Bunny::ResourceCopyAdmission *admission = nullptr);
@@ -174,11 +196,26 @@ bool DX12HasInputBufferSnapshot(ID3D12GraphicsCommandList *commandList,
 UINT64 DX12CustomComputeBufferSnapshotSize(ID3D12GraphicsCommandList *commandList,
 	const std::wstring &name, const DX12CustomComputeSession *session);
 float DX12ViewProperty(ID3D12Resource *resource, DXGI_FORMAT format, migoto::ResourceProperty property, UINT structureStride = 0);
+uint32_t DX12InferD3D11BindFlags(ID3D12Resource *resource, uint32_t extraFlags = 0);
 float DX12BoundCbvOrUavProperty(ID3D12Device *device, ID3D12GraphicsCommandList *list, Bunny::CommandListShaderStage stage,
 	UINT slot, migoto::ResourceProperty property, migoto::BoundView kind, const DX12DispatchSlotMap &assignments);
 float DX12BoundSrvProperty(ID3D12GraphicsCommandList *list, Bunny::CommandListShaderStage stage, UINT slot, migoto::ResourceProperty property);
 float DX12AssignedComputeSrvProperty(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	const DX12CustomComputeSession *session, const DX12ComputeResourceRef &reference, migoto::ResourceProperty property, UINT callerSlot = UINT_MAX);
+float DX12EvaluateOutputProperty(ID3D12GraphicsCommandList *list, std::wstring_view targetName, migoto::ResourceProperty property);
+float DX12EvaluateTargetIdentity(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	const DX12CustomComputeSession *session, const DX12DispatchSlotMap *computeResources,
+	std::wstring_view targetName, std::wstring_view iniNamespace);
+float DX12EvaluateBufferRegionOrSpatialHash(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	const DX12CustomComputeSession *session, const DX12DispatchSlotMap *computeResources,
+	std::wstring_view targetName, std::wstring_view iniNamespace,
+	const migoto::BufferHashQuery &query, const DrawCallParameters *call);
+float DX12EvaluateHammingDistanceForTexture(ID3D12Device *device, ID3D12Resource *texture,
+	DXGI_FORMAT srvFormat, D3D12_RESOURCE_STATES fallbackState, bool hasFallbackState,
+	std::wstring_view iniNamespace, std::wstring_view argName);
+float DX12EvaluateHammingDistance(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	const DX12CustomComputeSession *session, const DX12DispatchSlotMap *computeResources,
+	std::wstring_view targetName, std::wstring_view iniNamespace, std::wstring_view argName);
 
 bool DX12NamedResourceDeclared(const void *, const std::wstring &name, std::wstring_view iniNamespace, bool matchFormatOnly);
 bool DX12CpuResourceMatchFormatDeclared(const void *, const std::wstring &name, std::wstring_view iniNamespace, bool matchFormatOnly);

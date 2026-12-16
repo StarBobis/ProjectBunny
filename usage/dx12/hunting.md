@@ -18,15 +18,47 @@ DX11 在处理值 0 时会跳过定位热键注册，随后将运行时值设为
 
 IB 和 VB 的分母是本轮定位已发现的缓冲区布局数。相同布局的跨帧副本、绑定偏移和同规格的 VB 槽位共用一个条目，选中后一起隐藏。显示和复制使用这个条目首次见到的实际绑定 Hash，可用于原有 `ib` 和 `vb` 匹配。`[Hunting]` 的 `overlay_buffer_hash_lifetime` 默认是 `-1`，保留已发现的候选。设为非负整数可以在指定帧数后清掉未再次提交的候选。`0` 表示未选中，按「上一个」会到末项。
 
-| 目标 | 上一个 | 下一个 | 复制 Hash |
+| 目标 | 上一个 | 下一个 | 复制/标记 Hash |
 | --- | --- | --- | --- |
 | 像素着色器 PS | 1 | 2 | 3 |
 | 顶点着色器 VS | 4 | 5 | 6 |
 | 索引缓冲区 IB | 7 | 8 | 9 |
 | 顶点缓冲区 VB | `/` | `*` | `-` |
 | 计算着色器 CS | `.` + 1 | `.` + 2 | `.` + 3 |
+| 几何 / 域 / 外壳着色器（GS / DS / HS） | `previous_*`（可配） | `next_*`（可配） | `mark_*`（可配） |
+| 渲染目标 RT | `previous_rendertarget` | `next_rendertarget` | `mark_rendertarget` |
+| VB 槽位过滤（`vb0`–`vb31` / 全部） | `previous_vertexbuffer_slot` | `next_vertexbuffer_slot` | — |
 
-按**小键盘 `+`**（`done_hunting`）清除当前选中状态，并清空全部五类（PS、VS、CS、IB、VB）候选列表重新积累。DX12 同一时刻只跟踪一类目标，切换到另一类目标（例如从 PS 切到 IB）时会重置先前类别的候选和选择，并在下一帧后进入新目标的候选列表。复制 Hash 不会导出着色器文件。
+按**小键盘 `+`**（`done_hunting`）清除当前选中状态，并清空全部类别候选列表重新积累。DX12 支持**同时锁定多类目标**（例如同时选中 PS、IB、VB、GS/DS/HS 与 RT），切换新类别时保留先前已选中的类别与位置；未激活任何类别时保持闲置零额外开销。使用 `previous_vertexbuffer_slot` / `next_vertexbuffer_slot` 可将 VB 搜索范围限定到单个槽位（`vb0`–`vb31`），叠字以 `VB:1/1[slot0]` 标示。
+
+## 标记模式、标记动作与原画面对比
+
+在 `[Hunting]` 中可配置标记方式与标记动作：
+
+```ini
+[Hunting]
+marking_mode = skip
+next_marking_mode = VK_F6
+marking_actions = clipboard hlsl asm
+show_original = VK_F7
+reload_fixes = ctrl VK_F10
+```
+
+- **`marking_mode` / `next_marking_mode`**：控制命中当前选中目标时的渲染效果，按 `next_marking_mode` 可在运行期循环切换，且 F10 重载在 INI 值未变时保留当前循环模式：
+  - `skip`（默认）：跳过命中的绘制或计算派发；
+  - `original`：跳过 ShaderFix 与覆盖命令，以游戏原始着色器执行；
+  - `pink`：使用派生的洋红色像素着色器 `(1, 0, 1, 1)`（关闭混合）高亮绘制目标；计算派发按跳过处理；
+  - `mono`：保持正常渲染不跳过；
+  - `zero`：使用派生的全零像素着色器 `(0, 0, 0, 0)`（关闭混合）渲染绘制目标；计算派发按跳过处理。
+- **`marking_actions`**：按下 `mark_*` 标记目标时触发的动作组合（默认 `clipboard hlsl`）：
+  - `clipboard`：将目标 Hash 复制到剪贴板；
+  - `hlsl`：将 DXBC SM4/SM5 着色器自动反编译写入 `ShaderFixes/<hash>-<stage>_replace.txt`；
+  - `asm`：导出着色器汇编或 SM6 DXIL 文本到 `ShaderFixes/<hash>-<stage>.txt`；
+  - `regex`：目标命中 `ShaderRegex` 补丁时，导出补丁后的着色器指令；
+  - `mono_snapshot`：在下次 Present 叠字合成前捕获当前后缓冲并保存为 `ShaderFixes/<hash>-<stage>.jpg`；
+  - `snapshot_if_pink`：与 `mono_snapshot` 合用时，仅在 `marking_mode = pink` 时触发快照。
+- **`show_original`**：长按热键（即使 `hunting = 2` 软关闭时也生效）。按住期间临时跳过全部图形/计算 ShaderFix、`ShaderOverride`、`ShaderRegex`、Present 覆盖与间接绘制修改，显示游戏原生画面，松开后立即恢复。
+- **`reload_fixes`**：仅重新扫描并热重载 `override_directory` 中的 `ShaderFixes` 着色器文件，不重新解析 `d3dx.ini`，保留运行中的 `[Constants]` 标量、资源池与 Preset 状态。
 
 ## 更改定位快捷键
 
@@ -38,7 +70,7 @@ next_pixelshader = ctrl no_shift no_alt VK_RIGHT
 repeat_rate = 4
 ```
 
-上一个、下一个和复制 Hash 分别使用 `previous_`、`next_` 和 `mark_` 前缀。目标后缀是 `pixelshader`、`vertexshader`、`computeshader`、`indexbuffer` 或 `vertexbuffer`。定位开关对应 `toggle_hunting`，清除选择对应 `done_hunting`。`repeat_rate = 0` 时每次按键只前进一步，复制 Hash 始终每次按键只触发一次。
+上一个、下一个和标记分别使用 `previous_`、`next_` 和 `mark_` 前缀。目标后缀支持 `pixelshader`、`vertexshader`、`computeshader`、`geometryshader`、`domainshader`、`hullshader`、`indexbuffer`、`vertexbuffer` 与 `rendertarget`；VB 槽位切换使用 `previous_vertexbuffer_slot` / `next_vertexbuffer_slot`。定位开关对应 `toggle_hunting`，清除选择对应 `done_hunting`，模式切换对应 `next_marking_mode`，原画面对比对应 `show_original`，仅重载着色器修复对应 `reload_fixes`。`repeat_rate = 0` 时每次按键只前进一步，标记与单次动作始终每次按键只触发一次。
 
 物理按键的前台窗口限制由 `[System]` 的 `check_foreground_window` 和 `additional_foreground_window` 控制；全局按键暂停由 `[Input]` 的 `input`、`input_disable_mode` 和 `toggle_input` 控制（见[INI 与命名空间](./configuration)）。只需定位与性能 HUD 时，可在 `[System]` 设 `hunting_hud_only = 1` 并重启。
 

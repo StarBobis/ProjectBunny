@@ -21,9 +21,28 @@ struct DX12CommandBufferReadback
 	UINT64 generation = 0;
 	UINT64 occurrence = 0;
 	std::wstring label;
+	std::wstring filePrefix;
 	unsigned formats = 0;
 	UINT stride = 0;
+	bool isTexture = false;
+	bool ignoreReloadGeneration = false;
+	D3D12_RESOURCE_DESC textureDesc = {};
+	D3D12_PLACED_SUBRESOURCE_FOOTPRINT textureFootprint = {};
+	UINT textureRows = 0;
+	UINT64 textureRowBytes = 0;
 };
 
 void DX12RecordCommandBufferReadback(ID3D12GraphicsCommandList *list, ID3D12Resource *source,
-	D3D12_RESOURCE_STATES state, UINT64 bytes, const std::shared_ptr<DX12CommandBufferReadback> &job);
+	D3D12_RESOURCE_STATES state, UINT64 offset, UINT64 bytes, const std::shared_ptr<DX12CommandBufferReadback> &job);
+
+inline void DX12RecordCommandBufferReadback(ID3D12GraphicsCommandList *list, ID3D12Resource *source,
+	D3D12_RESOURCE_STATES state, UINT64 bytes, const std::shared_ptr<DX12CommandBufferReadback> &job)
+{
+	DX12RecordCommandBufferReadback(list, source, state, 0, bytes, job);
+}
+
+void DX12RecordCommandTextureReadback(ID3D12GraphicsCommandList *list, ID3D12Resource *source,
+	D3D12_RESOURCE_STATES state, UINT subresource, const std::shared_ptr<DX12CommandBufferReadback> &job);
+
+void DX12FlushDeferredRenderPassReadbacks(ID3D12GraphicsCommandList *list);
+void DX12DiscardDeferredRenderPassReadbacks(ID3D12GraphicsCommandList *list, const char *reason);

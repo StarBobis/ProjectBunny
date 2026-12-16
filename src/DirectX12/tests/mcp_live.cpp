@@ -738,7 +738,10 @@ int main()
 				wakeVisibleDescriptors->GetCPUDescriptorHandleForHeapStart() :
 				D3D12_CPU_DESCRIPTOR_HANDLE{src.ptr + device->GetDescriptorHandleIncrementSize(type)};
 			const D3D12_CONSTANT_BUFFER_VIEW_DESC view{upload->GetGPUVirtualAddress(), 256};
-			for (unsigned i = 0; i < 192; ++i) {
+			// The stage-gate probe interleaves CPU CBV, range copy and visible CBV
+			// samples. SelectDescriptorSample can miss a lane for 280 iterations.
+			const unsigned iterations = stageGatesTest ? 288 : 192;
+			for (unsigned i = 0; i < iterations; ++i) {
 				device->CreateConstantBufferView(&view, src);
 				device->CopyDescriptors(1, &dst, nullptr, 1, &src, nullptr, type);
 				if (stageGatesTest) {

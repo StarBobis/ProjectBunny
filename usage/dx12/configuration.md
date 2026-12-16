@@ -11,7 +11,7 @@ exclude_recursive = desktop.ini
 user_config = d3dx_user.ini
 ```
 
-`include` 加载指定文件；`include_recursive` 递归加载目录。两者可重复，排除规则用于递归加载。用户设置最后加载，覆盖持久变量默认值。
+`include` 加载指定文件，`include_recursive` 递归加载目录。两者都可重复。根配置 `[Include]` 的 `exclude_recursive` 对所有递归扫描生效，包括由子文件发起的扫描。子文件还能为自己发起的扫描追加排除规则。显式 `include` 不受这些规则影响。F10 重载时重新读取规则。用户设置最后加载，覆盖持久变量默认值。
 
 ### 按条件加载整个文件
 
@@ -34,6 +34,7 @@ global $enabled = 1
 | 节 | 用途 |
 | --- | --- |
 | `[Loader]` | 外部加载器与进程门控（`target`、`module`、`loader` 等） |
+| `[Device]` | 交换链分辨率、刷新率过滤、全屏切换、窗口消息控制与自定义缩放（`upscaling`） |
 | `[System]` | 前台输入检查、MCP 服务、启动模式、直绑预留槽与色彩空间检测 |
 | `[Rendering]` | 着色器目录、缓存、`IniParams` 寄存器与运行期求值优化 |
 | `[Logging]` | 日志级别（`log_level = debug` 控制调试诊断与表达式短路） |
@@ -46,7 +47,8 @@ global $enabled = 1
 | `[Preset名称]` | 按帧触发/排除的标量覆盖与过渡预设 |
 | `[CommandList名称]` / `[BuiltInCommandList名称]` | 复用命令与内置命令列表 |
 | `[Resource名称]` | 文件资源、占位资源、可写计算缓冲与持久 `RWTexture2D` |
-| `[Pool名称]` | 文件纹理资源池（`ring`、`fifo` 与静态池） |
+| `[Pool名称]` | 通用资源与变量池（`ring`、`fifo`、`static` 与 `spatial` 空间池） |
+| `[Filter名称]` | GPU 感知哈希（dHash）与格式/置信度贴图过滤器，供 `ps-t[Filter*]` 与 `->HammingDistance(...)` 使用 |
 | `[TextureOverride名称]` | 资源与绘制匹配 |
 | `[ShaderOverride名称]` | 按着色器 Hash 匹配 |
 | `[CustomShader名称]` / `[BuiltInCustomShader名称]` | 自定义绘制/计算 |
@@ -130,16 +132,28 @@ additional_foreground_window = My Controller
 | 键 | 默认值 | 说明 |
 | --- | --- | --- |
 | `override_directory` | `<d3dx.ini 目录>\ShaderFixes` | `ShaderFixes` 加载与 F9 导出目录；显式设为空（`override_directory =`）将禁用加载与 F9 导出 |
-| `cache_directory` | `<override_directory>\Cache` | `ShaderRegex` 磁盘缓存目录 |
-| `cache_shaders` | `0` | 设为 `1` 时跨启动缓存 `ShaderRegex` 匹配与补丁结果 |
+| `cache_directory` | `<d3dx.ini 目录>\ShaderCache`（启用自动导出时回退） | `ShaderRegex` 磁盘缓存与自动着色器导出目录 |
+| `cache_shaders` | `0` | 设为 `1` 时跨启动缓存 `ShaderFixes` `.bin` 与 `ShaderRegex` 匹配/补丁结果 |
+| `shader_hash` | `3dmigoto` | 着色器哈希模式：`3dmigoto`（64 位 FNV-1a）、`embedded`（DXBC/DXIL 容器头部内嵌哈希）或 `bytecode`（白名单字节码与签名区块 CRC32C） |
+| `texture_hash` | `1`（省略时） | 二维纹理内容哈希模式：`1` 为完整行精确哈希；显式设 `0` 使用 DX11 v1.2 `width*height*array` 字节预算 |
 | `ini_params` | `120` | `IniParams` 在自定义计算着色器和独立 Present 着色器中绑定的 `t` 槽号（`0`–`127`；负值禁用） |
-| `export_fixed` | `0` | 是否导出补丁或编译后的着色器产物 |
+| `export_fixed` | `0` | 设为 `1` 时导出 `ShaderRegex` 候选文本（`_regex.txt`）与 `ShaderFixes` 编译/汇编二进制（`_fixed.bin`） |
+| `export_shaders` | `0` | 设为 `1` 时自动将首次见到的游戏着色器反汇编为 `cache_directory/<哈希>-<阶段>.txt`（支持 DXBC 与 DXIL） |
+| `export_hlsl` | `0` | 自动使用内置反编译器将 DXBC SM4/SM5 着色器导出为 `_replace.txt`（`1` 仅 HLSL、`2` 含原 ASM、`3` 含重编译 ASM；同时作用于 F9 导出） |
+| `export_binary` | `0` | 设为 `1` 时自动将首次见到的游戏着色器原始字节码导出为 `cache_directory/<哈希>-<阶段>.bin` |
+| `dump_usage` | `0` | 设为 `1` 时按 DX11 XML 格式导出含 `<PeerShaders>` 与静态反射寄存器的 `ShaderUsage.txt` |
 | `assemble_signature_comments` | `1` | DXBC 汇编时是否校验/保留签名注释 |
 | `disassemble_undecipherable_custom_data` | `0` | F9 反汇编 DXBC 时保留无法识别的自定义数据段 |
 | `patch_assembly_cb_offsets` | `0` | F9 反汇编 DXBC 时修补常量缓冲偏移注释 |
 | `recursive_include` | `1` | `ShaderFixes` 编译 HLSL 时是否允许递归查找头文件 |
-| `draw_has_override_slots` | 空 | 为 `draw_has_override` 配置参与检测的绑定槽位列表 |
-| `track_region_hashes` | `0` | 控制区域哈希追踪兼容标志 |
+| `draw_has_override_slots` | 空 | 为 `draw_has_override` 配置参与检测的绑定槽位列表（支持 `ib`/`vb0..31`/`o0..7`/`oD`/`so0..3` 及 6 阶段 `-t`/`-cb`/`ps-u`/`cs-u` 与区间） |
+| `cache_resource_data` | `none` | 控制允许 `->HashRegion` / `->SpatialHash` 读取的缓冲类别（`none`/`vertex_buffer`/`index_buffer`/`constant_buffer`/`all`，空格分隔；无效项告警并复位为 `none`） |
+| `track_region_hashes` | `0` | 设为 `1` 时启用全部缓冲数据缓存（覆盖 `cache_resource_data` 为 `all`）并放宽 `draw_has_override` 对已绑定 IB/VB 的快速放行 |
+| `dhash_mip_size` | `256` | GPU 感知哈希（dHash）计算优先选取的最小 mip 尺寸（`0` 表示始终使用 mip 0） |
+| `dhash_allow_rehash` | `0` | 设为 `1` 时在纹理经 `CopyTextureRegion`/`CopyResource` 更新后允许重新计算 dHash，默认复用首次哈希缓存 |
+| `allow_buffer_resize` | `1` | 控制 `[TextureOverride*]` 的创建期缓冲区扩容（`override_byte_width` / `override_byte_stride` + `override_vertex_count` 及 `VertexLimitRaise` 回退）；设为 `0` 时禁止扩容 |
+| `rasterizer_disable_scissor` | `0` | 设为 `1` 时全局放宽光栅化裁剪矩形以禁用裁剪；仍可由 `[ShaderOverride]` 的 `disable_scissor = 0` 按着色器恢复原始裁剪 |
+| `track_implicit_index_buffers` | `0` | 设为 `1` 时对跨多次 `DrawIndexedInstanced` 隐式复用同一索引缓冲区的绘制保持准确匹配（配合 `match_first_index` 等绘制参数过滤） |
 | `mod_runtime_optimizations` | `1` | 运行期等价优化开关（关闭可做诊断对照） |
 | `expression_short_circuit` | `1` | 逻辑表达式 `&&`/`||` 安全短路开关 |
 
@@ -151,7 +165,23 @@ expression_short_circuit = 1
 
 例如在 `if $enabled && vertex_count > 0` 中，若 `$enabled` 为 0，就会跳过右侧比较。整个逻辑子表达式都满足 DX11 的可跳过条件时才会短路。`0 && random(1)` 仍会取一次随机数，含有时间读取或普通加减法的逻辑子表达式也会对两侧求值。
 
-任一开关关闭、正在捕获帧或主 INI 的 `[Logging] log_level = debug` 生效时，逻辑运算对两侧求值。旧式 `calls = 1` 和 `debug = 1` 同时生效时也使用此规则。`[Logging]` 还支持 `show_warnings`（默认 `1`，控制警告叠加层提示）、`unbuffered`（TIMING 构建实时刷新日志）、`force_cpu_affinity`、`waitfordebugger` 与 `crash_dump`/`crash`（TIMING 构建崩溃转储控制）。
+任一开关关闭、正在捕获帧或主 INI 的 `[Logging] log_level = debug` 生效时，逻辑运算对两侧求值。旧式 `calls = 1` 和 `debug = 1` 同时生效时也使用此规则。`[Logging]` 还支持 `show_warnings`（默认 `1`，控制警告叠加层提示）、`unbuffered`（TIMING 构建实时刷新日志）、`debug_locks`（锁争用诊断开关）、`force_cpu_affinity`、`waitfordebugger` 与 `crash_dump`/`crash`（TIMING 构建崩溃转储控制）。
+
+### 显示器与交换链（`[Device]`）
+
+`[Device]` 控制 DXGI 交换链创建参数、分辨率探测、窗口缩放与全屏热键（修改交换链创建项后通常需重启游戏生效，全屏热键与分辨率模式支持 F10 重载）：
+
+| 键 | 默认值 | 说明 |
+| --- | --- | --- |
+| `width` / `height` | `-1`（保持游戏原始值） | 覆写交换链后备缓冲宽度/高度（像素） |
+| `refresh_rate` | `-1`（保持游戏原始值） | 覆写全屏显示模式刷新率（Hz） |
+| `full_screen` | `0` | `0` 不干预；`1` 强制全屏；`2` 禁止切入独占全屏并覆写为窗口模式 |
+| `filter_refresh_rate` | 无（逗号分隔 Hz 列表） | 在 `IDXGIOutput::GetDisplayModeList*` 中过滤仅允许列出的刷新率 |
+| `allow_windowcommands` | `0` | 设为 `1` 时允许 `Alt+Enter` 等 DXGI 窗口切换命令（拦截屏蔽 `DXGI_MWA_NO_WINDOW_CHANGES`/`NO_ALT_ENTER` 的标志） |
+| `get_resolution_from` | `swap_chain` | 指定 `res_width`/`res_height` 来源：`swap_chain`、`depth_stencil`、`display_mode` 或 `window` |
+| `upscaling` | `0` | 设为 `1` 时向游戏暴露虚拟缩放后备缓冲（`f_bb`），并在呈现阶段与真实交换链后备缓冲（`r_bb`）分离，可配合 `special = upscaling_switch_bb` 切换 |
+| `upscale_mode` | `0` | 配合 `upscaling = 1` 与窗口尺寸钩子选择缩放模式（`0` 默认缩放、`1` 居中/`2` 拉伸窗口适配） |
+| `toggle_full_screen` / `force_full_screen_on_key` | 空 | 绑定快捷键以切换全屏状态或强制进入全屏 |
 
 `[Hunting]` 支持 `hunting`（`0`/`1`/`2`，省略时重载保留当前状态；`0` 禁用 Hunting 热键且运行时值 `hunting` 保持为 `2`）、`repeat_rate`（默认 `6` 次/秒，`0` 关闭长按连发）、`overlay_buffer_hash_lifetime`（默认 `-1` 不自动过期，非负整数按未出现帧数淘汰 IB/VB 候选）、`dump_mips`（默认 `1`）、`analyse_options`、`verbose_overlay`、`monitor_performance_interval`（性能 HUD 刷新间隔秒数）、`tune_enable`/`tune_step`/`tune1_up`–`tune4_down` 及各内置热键（详见[定位与导出](./hunting)与[帧分析](./frame-analysis)）。`[Include] exclude_recursive` 支持与 DX11 一致的 PCRE2 通配符（`*`、`?`、中间与后缀通配）。
 

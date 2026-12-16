@@ -101,6 +101,11 @@ struct DX12TextureFilterQuery {
 };
 
 // Find the texture overrides that match a command-list target for this draw.
+bool TextureOverrideMatchesDrawContext(
+	const Bunny::TextureOverrideConfig &config,
+	uint32_t vertexCount, uint32_t indexCount, uint32_t instanceCount,
+	uint32_t firstVertex, uint32_t firstIndex, uint32_t firstInstance);
+
 bool FindTargetTextureOverride(
 	ID3D12GraphicsCommandList *commandList,
 	const DX12IaHashState &iaState, const Bunny::CommandListTarget &target,

@@ -21,6 +21,31 @@ struct DX12GpuDrawGate
 	UINT64 offset = 0;
 };
 
+struct DX12TextureMatchSlotSnapshot
+{
+	Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+	DXGI_FORMAT srvFormat = DXGI_FORMAT_UNKNOWN;
+	D3D12_RESOURCE_STATES fallbackState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+	bool hasFallbackState = false;
+	bool wasLocalOverride = false;
+	bool wasNull = false;
+	std::shared_ptr<const DX12TextureView> localView;
+	std::wstring localLabel;
+};
+
+struct DX12TextureMatchCache
+{
+	bool snapshotActive = false;
+	std::array<bool, 128> declared{};
+	std::array<DX12TextureMatchSlotSnapshot, 128> slots{};
+	std::array<uint8_t, 128> bestHammingDistance{};
+
+	DX12TextureMatchCache()
+	{
+		bestHammingDistance.fill(65);
+	}
+};
+
 void RetirePreSkinResourceForCommandList(ID3D12GraphicsCommandList *commandList, IUnknown *resource);
 
 class DX12ModPreSkinProducerSummary
@@ -47,7 +72,7 @@ class DX12ModIaReplacement
 public:
 	DX12ModIaReplacement() = default;
 	DX12ModIaReplacement(const DX12ModIaReplacement &other)
-		: drawHasOverride(other.drawHasOverride), skip(other.skip), hasBeforeDraws(other.hasBeforeDraws),
+		: drawHasOverride(other.drawHasOverride), skip(other.skip), useOriginalPipeline(other.useOriginalPipeline), hasBeforeDraws(other.hasBeforeDraws),
 		  gpuDrawGate(other.gpuDrawGate), geometryOnSrvFailure(other.geometryOnSrvFailure),
 		  indirectDrawPreparationFailed(other.indirectDrawPreparationFailed),
 		  hasIndexBuffer(other.hasIndexBuffer),
@@ -67,7 +92,8 @@ public:
 		  outputOverride(other.outputOverride),
 		  streamOutputOverride(other.streamOutputOverride),
 		  viewportOverride(other.viewportOverride),
-		  graphicsRootCbvPatches(other.graphicsRootCbvPatches)
+		  graphicsRootCbvPatches(other.graphicsRootCbvPatches),
+		  textureMatchCache(other.textureMatchCache)
 	{
 		for (ID3D12Resource *resource : other.retainedResources)
 			RetainResource(resource);
@@ -77,7 +103,7 @@ public:
 		}
 	}
 	DX12ModIaReplacement(DX12ModIaReplacement &&other) noexcept
-		: drawHasOverride(other.drawHasOverride), skip(other.skip), hasBeforeDraws(other.hasBeforeDraws),
+		: drawHasOverride(other.drawHasOverride), skip(other.skip), useOriginalPipeline(other.useOriginalPipeline), hasBeforeDraws(other.hasBeforeDraws),
 		  gpuDrawGate(std::move(other.gpuDrawGate)), geometryOnSrvFailure(other.geometryOnSrvFailure),
 		  indirectDrawPreparationFailed(other.indirectDrawPreparationFailed),
 		  hasIndexBuffer(other.hasIndexBuffer),
@@ -98,7 +124,8 @@ public:
 		  outputOverride(std::move(other.outputOverride)),
 		  streamOutputOverride(std::move(other.streamOutputOverride)),
 		  viewportOverride(other.viewportOverride),
-		  graphicsRootCbvPatches(std::move(other.graphicsRootCbvPatches))
+		  graphicsRootCbvPatches(std::move(other.graphicsRootCbvPatches)),
+		  textureMatchCache(std::move(other.textureMatchCache))
 	{
 		other.retainedResources.clear();
 	}
@@ -113,6 +140,7 @@ public:
 		ClearRetainedResources();
 		drawHasOverride = other.drawHasOverride;
 		skip = other.skip;
+		useOriginalPipeline = other.useOriginalPipeline;
 		hasBeforeDraws = other.hasBeforeDraws;
 		gpuDrawGate = other.gpuDrawGate;
 		geometryOnSrvFailure = other.geometryOnSrvFailure;
@@ -136,6 +164,7 @@ public:
 		streamOutputOverride = other.streamOutputOverride;
 		viewportOverride = other.viewportOverride;
 		graphicsRootCbvPatches = other.graphicsRootCbvPatches;
+		textureMatchCache = other.textureMatchCache;
 		for (ID3D12Resource *resource : other.retainedResources)
 			RetainResource(resource);
 		for (ID3D12DescriptorHeap *heap : retainedDescriptorHeaps) {
@@ -151,6 +180,7 @@ public:
 		ClearRetainedResources();
 		drawHasOverride = other.drawHasOverride;
 		skip = other.skip;
+		useOriginalPipeline = other.useOriginalPipeline;
 		hasBeforeDraws = other.hasBeforeDraws;
 		gpuDrawGate = std::move(other.gpuDrawGate);
 		geometryOnSrvFailure = other.geometryOnSrvFailure;
@@ -175,6 +205,7 @@ public:
 		streamOutputOverride = std::move(other.streamOutputOverride);
 		viewportOverride = other.viewportOverride;
 		graphicsRootCbvPatches = std::move(other.graphicsRootCbvPatches);
+		textureMatchCache = std::move(other.textureMatchCache);
 		other.retainedResources.clear();
 		return *this;
 	}
@@ -265,6 +296,7 @@ public:
 		ClearRetainedResources();
 		drawHasOverride.reset();
 		skip = false;
+		useOriginalPipeline = false;
 		hasBeforeDraws = false;
 		gpuDrawGate.reset();
 		geometryOnSrvFailure = false;
@@ -289,6 +321,7 @@ public:
 		streamOutputOverride.reset();
 		viewportOverride.reset();
 		graphicsRootCbvPatches.clear();
+		textureMatchCache.reset();
 	}
 
 	struct OutputOverrideState
@@ -296,10 +329,12 @@ public:
 		UINT rtMask = 0;
 		std::array<D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> rts{};
 		std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> rtResources{};
+		std::array<DXGI_FORMAT, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> rtFormats{};
 		std::array<D3D12_RESOURCE_STATES, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> rtRestoreStates{};
 		bool hasDepth = false;
 		D3D12_CPU_DESCRIPTOR_HANDLE dsv{};
 		Microsoft::WRL::ComPtr<ID3D12Resource> dsvResource;
+		DXGI_FORMAT dsvFormat = DXGI_FORMAT_UNKNOWN;
 		D3D12_RESOURCE_STATES dsvRestoreState = D3D12_RESOURCE_STATE_COMMON;
 		std::vector<Microsoft::WRL::ComPtr<ID3D12DescriptorHeap>> retainedHeaps;
 
@@ -329,9 +364,11 @@ public:
 	std::shared_ptr<const StreamOutputOverrideState> streamOutputOverride;
 	std::optional<D3D12_VIEWPORT> viewportOverride;
 	std::vector<GraphicsRootCbvPatch> graphicsRootCbvPatches;
+	std::shared_ptr<DX12TextureMatchCache> textureMatchCache;
 
 	std::optional<bool> drawHasOverride;
 	bool skip = false;
+	bool useOriginalPipeline = false;
 	bool hasBeforeDraws = false;
 	std::optional<DX12GpuDrawGate> gpuDrawGate;
 	bool geometryOnSrvFailure = false;
@@ -399,6 +436,11 @@ public:
 		size_t directBatchDrawCount = 0;
 		std::shared_ptr<const std::vector<DrawSrvTablePatch>> orderedSrvPatches;
 		Microsoft::WRL::ComPtr<ID3D12PipelineState> callerPipeline;
+		Microsoft::WRL::ComPtr<ID3D12RootSignature> callerRootSignature;
+		UINT iniParamsRootParam = UINT_MAX;
+		bool iniParamsIsBuffer = false;
+		std::vector<float> callerIniParams;
+		D3D12_PRIMITIVE_TOPOLOGY callerTopology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
 		bool requiresCallerPipeline = false;
 		std::array<float, 4> blendFactor{};
 		unsigned blendFactorMask = 0;
@@ -474,6 +516,7 @@ public:
 		UINT slot = 0;
 		Microsoft::WRL::ComPtr<ID3D12Resource> resource;
 		D3D12_VERTEX_BUFFER_VIEW view{};
+		D3D12_RESOURCE_STATES readState = D3D12_RESOURCE_STATE_GENERIC_READ;
 	};
 	struct GameShaderDraw : DrawCall {
 		Microsoft::WRL::ComPtr<ID3D12Resource> indexResource;
@@ -572,6 +615,10 @@ public:
 		UINT64 generation = 0;
 		std::vector<float> iniParams; // kIniParamsFloat4Count * 4 floats
 		std::vector<std::pair<UINT, std::shared_ptr<const DX12TextureView>>> textureSlots;
+		std::vector<std::pair<UINT, std::wstring>> cbvSlots;
+		std::vector<std::pair<UINT, std::wstring>> uavSlots;
+		std::shared_ptr<const OutputOverrideState> outputOverride;
+		std::shared_ptr<const StreamOutputOverrideState> streamOutputOverride;
 		std::wstring indexResource;
 		std::wstring indirectResource;
 		UINT indirectOffset = 0;

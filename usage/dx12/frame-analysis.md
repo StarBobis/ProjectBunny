@@ -15,18 +15,28 @@ F8 捕获一帧，前提是 `[DX12Gates]` 的 `descriptor_history`（及从设�
 
 对于直接的 `DrawInstanced`、`DrawIndexedInstanced` 和 `Dispatch`，可以在着色器命令列表中用 `analyse_options` 限定当前调用的资源文件。它在 F8 录制期间生效。完整的绘制和派发时间线仍会写入 `log.jsonl`。MCP 的仅元数据捕获保留原有绑定信息。
 
-| 选项 | 选取的绑定 |
+| 选项 | 作用 |
 | --- | --- |
 | `dump_vb`、`dump_ib` | 顶点缓冲区、索引缓冲区 |
 | `dump_tex`、`dump_cb` | SRV、常量缓冲区，包括根描述符 |
 | `dump_rt` | 颜色输出和 UAV |
 | `dump_depth` | 深度模板输出 |
+| `dump_indirect` | `ExecuteIndirect` 间接参数缓冲与可选 count 缓冲（导出为 `indirect-*.buf`/`.txt`） |
+| `buf`、`txt`、`desc` | 缓冲二进制、浮点文本、`.dsc` 物理分配描述 |
+| `dds`、`jpg`/`jpeg`/`jps`、`jpg_dds`/`jps_dds` | 纹理导出格式（`jpg_dds` 优先导出 JPEG，BC 压缩等不支持 JPEG 的格式自动回退 DDS） |
+| `persist` | 修改本次捕获后续调用的默认选项 |
+| `clear_rt` | 每次捕获中首次见到绑定的渲染目标时先清零为 `(0,0,0,0)`，同帧后续绘制不重复清零 |
+| `hold` | 按住 `analyse_frame`（F8）期间跨多帧持续抓帧，文件加 `<frameNo>.` 前缀，松开后结束（单次最多 64 帧） |
+| `dump_on_unmap` | 捕获期间拦截上传缓冲 `Map`/`Unmap` 写入并导出为 `unmap-*` |
+| `dump_on_update` | 捕获期间拦截 `WriteToSubresource`、`CopyBufferRegion`、`CopyTextureRegion` 与 `CopyResource` 并导出为 `update-*` |
+| `share_dupes` | 将去重文件放入捕获目录同级的共享 `FrameAnalysisDeduped` 目录，跨多次 F8 复用 |
+| `symlink`、`filename_reg`、`filename_handle`、`mono` | 在捕获目录顶层为去重文件创建按调用链接（优先相对符号链接，依次回退硬链接与复制），支持寄存器优先命名（`filename_reg`）与附加资源句柄（`filename_handle`） |
 
 多个选项以空格分隔。普通命令默认在 pre 执行。同一次调用里的普通选项会合并，作为该次调用的完整选择。`persist` 设置本次捕获后续调用的默认选项。如果一次性选项和 `persist` 同时出现，当前调用采用一次性选项。下一次 F8 恢复默认范围。无法识别的选项会产生配置警告，同一行中的有效选项继续生效。空值或只含无效选项的命令会让当前调用跳过绑定资源导出。
 
 `buf` 导出缓冲区的原始字节，`txt` 导出文本。两者可以合用。这两个选项只决定文件格式，还需要用上表的选项选取绑定。选了 `dump_cb`、`dump_vb` 或 `dump_ib` 但省略格式时，当前调用选中的所有缓冲区均导出文本，包括同时选中的 SRV 或 UAV 缓冲区。仅选 `dump_tex` 或 `dump_rt` 时，添加 `buf` 或 `txt` 才会导出其中的缓冲区。省略纹理格式时，选中的纹理默认导出 DDS。`dump_cb_txt`、`dump_vb_txt`、`dump_ib_txt` 分别等价于对应的绑定选项加 `txt`。
 
-`dds` 指定纹理文件格式，可与绑定选项组合。例如 `analyse_options = dump_tex dds` 导出 SRV 纹理。DX11 兼容写法 `dump_tex_dds`、`dump_rt_dds` 和 `dump_depth_dds` 还包含 `buf`。在同一绑定类别下，它们会将纹理导出为 DDS、缓冲区导出为二进制。单写 `dds` 不选择任何绑定。旧式 `dump_rt_jps`、`dump_depth_jps` 和 `dump_tex_jps` 会保留对应绑定标志，但省略不受支持的 JPS 格式并给出配置警告；`jpg`/`jpeg`/`jps`/`dump_indirect`/`clear_rt`/`mono`/`hold`/`log`/`share_dupes`/`symlink` 等其余 DX11 选项在 DX12 `analyse_options` 中不受支持并告警。
+`dds`、`jpg`/`jpeg`/`jps` 与 `jpg_dds`/`jps_dds` 可与绑定选项组合。例如 `analyse_options = dump_tex jpg_dds` 会对普通 2D 纹理导出 `.jpg`，对 BC 压缩等不支持 JPEG 的格式自动回退 `.dds`。DX11 兼容写法 `dump_tex_dds`、`dump_rt_dds`、`dump_depth_dds`、`dump_tex_jps`、`dump_rt_jps`、`dump_depth_jps` 均已支持并保留对应绑定与格式标志。启用 `share_dupes`、`symlink`、`filename_reg`、`filename_handle` 或 `hold` 时，会在捕获目录顶层自动为每次调用的去重产物生成链接文件（优先相对符号链接，失败时依次回退硬链接与复制）。
 
 在 `[Hunting]` 中，`dump_mips = 1`（默认）会把普通二维纹理的全部 mip 和数组切片写进同一个 DDS。通过立方体 SRV 观察到的资源还会保留立方体面。设为 `0` 时只读回第一张图的最高分辨率层。设置在 F10 重载后生效。多个 mip 或切片的 DDS 文件名以 `-full`、`-cube` 或 `-top` 区分。对于使用独立深度／模板平面或视频平面的多层资源，当前沿用首表面导出，并在抓帧日志中记录 `TextureDumpTopSurface`。
 
@@ -93,7 +103,15 @@ dump = txt ResourceWeights
 
 要查看游戏纹理的描述，可在图形覆盖中先写 `ResourceCaptured = ref ps-t3`，再写 `dump = desc ResourceCaptured`。游戏二维纹理即使只绑定一个 mip，`.dsc` 仍记录底层分配的宽高、格式和完整 mip 数。命名引用保留赋值时选中的纹理，清空引用后再次执行会跳过。若同时请求 `desc dds`，游戏纹理会生成描述，`log.jsonl` 的 `CommandDumpSkipped` 行记录同一序号下跳过像素导出的原因。
 
-纹理像素导出需要文件加载器创建的完整只读视图，或对该视图的命名引用。GPU 副本和游戏纹理可以导出二维分配描述。直接指定绑定槽、资源区间等 [DX11 定点导出写法](../dx11/frame-analysis#定点导出) 暂不支持。
+除命名资源外，`dump =` 也完整支持扩展目标写法：
+
+- **缓冲区间 `->Region(offset, size)`**：支持命名资源与缓冲类管线槽，如 `dump = buf ResourceWeights->Region(4, 8)`、`dump = buf vb0->Region(0, 16)`、`dump = buf ps-cb0->Region(0, 16)`、`dump = buf iniparams->Region(0, 16)`。
+- **管线槽、动态槽与闭区间槽范围**：支持 `ib`、`vb0`–`vb31`、`vb[$slot]`、`so0`–`so3`、`o0`–`o7`、`o[0:1]`、`oD`、`bb`/`r_bb`/`f_bb`、`iniparams` 以及 6 个着色阶段的 `*-cbN`、`*-tN`、`*-uN` 与闭区间范围（如 `dump = jpg ps-t[0:1]`、`dump = jpg desc o0`、`dump = dds desc oD`），运行时按资源实时状态发起安全的 GPU 读回。
+- **资源池单槽与区间**：支持通用资源池和文件纹理池（如 `dump = buf PoolBuf[0:1]`、`dump = jpg PoolTex[0]`）。
+- **原生 Render Pass 延迟读回**：在 `ID3D12GraphicsCommandList4::BeginRenderPass`..`EndRenderPass` 内部触发的 `dump =`（以及 `dump_indirect`）会自动延迟到 `EndRenderPass()` 返回后立即执行复制，避免在 Render Pass 内插入非法 `ResourceBarrier`/`Copy*`，并在 `log.jsonl` 记录 `RenderPassReadbackDeferred`；`D3D12_RENDER_PASS_FLAG_SUSPENDING_PASS` 通道则安全记为 `unsafe_copy_scope`。
+
+> [!NOTE]
+> 对不带 `->Region` 的纯命名 `Resource*` 纹理引用（如 `ResourceCopy = copy ResourceImage`），仍保持仅导出 `.dsc` 并在请求像素时记录 `no_immutable_texture_upload` 的既有语义；需要直接抓取 GPU 纹理像素时请直接使用管线槽（如 `dump = jpg ps-t0`、`dump = jpg o0`）或资源池目标。
 
 #### 同时导出 JPEG、DDS 和 GPU 副本描述
 
@@ -133,7 +151,9 @@ filename = Albedo.png
 | `unsupported_texture_dimension` | 多重采样纹理和三维纹理不能通过此命令导出像素。 |
 | `texture_write_failed` | 检查输出目录及同序号文件。BC 压缩纹理可改用 `dds` 或 `jpg_dds`。 |
 | `description_write_failed` | 检查捕获目录能否写入，以及同名 `.dsc` 是否已存在。 |
-| `unsafe_copy_scope` | 录制缓冲复制处于渲染通道、谓词门控或受保护会话等受限上下文。 |
+| `unsafe_copy_scope` | 录制缓冲/纹理复制处于 suspending Render Pass、谓词门控或受保护会话等不可复制上下文（普通非 suspending Render Pass 会在 `EndRenderPass` 后自动延迟读回）。 |
+| `region_out_of_bounds` / `invalid_region` / `region_not_supported_for_texture` | `->Region(offset, size)` 表达式非法、越界，或被用于纹理目标。 |
+| `slot_unbound` / `pool_slot_not_found` / `invalid_slot_range` | 指定的管线槽、动态槽或资源池槽在当前调用中未绑定或索引越界。 |
 | `readback_budget` | 超出单次 64 MiB 或单帧 256 MiB 缓冲回读预算。 |
 | `not_submitted` | 录制该命令的命令列表在抓帧结束前未被提交。 |
 | `readback_timeout` | GPU 回读在抓帧结束后的 2 秒等待上限内未完成。 |

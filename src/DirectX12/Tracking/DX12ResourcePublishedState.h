@@ -23,6 +23,7 @@ struct ResourceRecord
 	static constexpr uint32_t Unobserved = UINT32_MAX;
 	static constexpr uint32_t SplitPending = UINT32_MAX - 1;
 	alignas(4) uint32_t trackedSubresource0State = Unobserved;
+	alignas(4) uint32_t gpuCopyWritten = 0;
 
 	void ObserveSubresource0(D3D12_RESOURCE_BARRIER_FLAGS flags, D3D12_RESOURCE_STATES after)
 	{

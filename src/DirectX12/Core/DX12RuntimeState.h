@@ -3,6 +3,7 @@
 // Global DX12 runtime mode, module handle, and per-frame counter shards.
 // Split out of Core/DX12Diagnostics.h; include that umbrella header from existing code.
 #include "DX12CoreModels.h"
+#include "DX12DeviceConfig.h"
 #include "DX12StageGates.h"
 #include "FrameClock.h"
 #include <dxgi1_4.h>
@@ -92,7 +93,23 @@ public:
 		ReleaseSRWLockExclusive(&activeSwapChainLock);
 	}
 
-	static bool AcquireCurrentBackBuffer(ID3D12Resource **outBuffer)
+	static bool AcquireActiveSwapChain(IDXGISwapChain **outChain)
+	{
+		if (!outChain)
+			return false;
+		*outChain = nullptr;
+		AcquireSRWLockShared(&activeSwapChainLock);
+		if (activeSwapChain) {
+			activeSwapChain->AddRef();
+			*outChain = activeSwapChain;
+		}
+		ReleaseSRWLockShared(&activeSwapChainLock);
+		return *outChain != nullptr;
+	}
+
+	static bool AcquireCurrentBackBuffer(
+		ID3D12Resource **outBuffer,
+		DX12BackBufferSelect select = DX12BackBufferSelect::Active)
 	{
 		if (!outBuffer)
 			return false;
@@ -107,7 +124,14 @@ public:
 				index = chain3->GetCurrentBackBufferIndex();
 				chain3->Release();
 			}
-			ok = SUCCEEDED(chain->GetBuffer(index, IID_PPV_ARGS(outBuffer))) && *outBuffer != nullptr;
+			const bool wantFake =
+				select == DX12BackBufferSelect::Fake ||
+				(select == DX12BackBufferSelect::Active && DX12DeviceConfig::BbIsUpscalingBb());
+			if (wantFake && DX12DeviceConfig::AcquireFakeBackBuffer(chain, index, outBuffer)) {
+				ok = true;
+			} else {
+				ok = SUCCEEDED(chain->GetBuffer(index, IID_PPV_ARGS(outBuffer))) && *outBuffer != nullptr;
+			}
 		}
 		ReleaseSRWLockShared(&activeSwapChainLock);
 		return ok;

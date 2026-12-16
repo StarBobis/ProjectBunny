@@ -160,6 +160,7 @@ $tmpConfigureScript = Join-Path $tempDir "cmake_configure_$PID.bat"
 $tmpBuildScript = Join-Path $tempDir "cmake_build_$PID.bat"
 $configureContent = @"
 @echo off
+chcp 65001 > nul
 call "$vcvars" > nul
 if not "%errorlevel%"=="0" exit /b %errorlevel%
 "$cmake" -S "$root" -B "$buildDir" -G "Ninja" -DCMAKE_MAKE_PROGRAM="$ninja" -DCMAKE_BUILD_TYPE="$Configuration" -DDX12_RELEASE_TIMING=$(if ($ReleaseTiming) { 'ON' } else { 'OFF' })
@@ -167,14 +168,16 @@ exit /b %errorlevel%
 "@
 $buildContent = @"
 @echo off
+chcp 65001 > nul
 call "$vcvars" > nul
 if not "%errorlevel%"=="0" exit /b %errorlevel%
 "$cmake" --build "$buildDir" --target $(if ($ReleasePackage) { "DirectX11 DirectX12 D3DCompiler_46" } else { "DirectX12" })
 exit /b %errorlevel%
 "@
 
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 Write-Host "===== Configuring CMake ($Configuration|$Platform) =====" -ForegroundColor Cyan
-$configureContent | Set-Content -Path $tmpConfigureScript -Encoding ASCII
+[IO.File]::WriteAllText($tmpConfigureScript, $configureContent, $utf8NoBom)
 cmd /c $tmpConfigureScript 2>&1
 $exitCode = $LASTEXITCODE
 if ($exitCode -ne 0) {
@@ -195,7 +198,7 @@ if ($exitCode -ne 0) {
 }
 
 Write-Host "===== Building CMake ($Configuration|$Platform) =====" -ForegroundColor Cyan
-$buildContent | Set-Content -Path $tmpBuildScript -Encoding ASCII
+[IO.File]::WriteAllText($tmpBuildScript, $buildContent, $utf8NoBom)
 cmd /c $tmpBuildScript 2>&1
 $exitCode = $LASTEXITCODE
 Remove-Item $tmpBuildScript -Force -ErrorAction SilentlyContinue

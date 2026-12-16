@@ -316,6 +316,9 @@ public:
 
 	struct Pipeline {
 		ID3D12PipelineState *state = nullptr;
+		ID3D12RootSignature *rootSignature = nullptr;
+		bool ownsRootSignature = false;
+		DX12StandaloneRootLayout rootLayout;
 		IniTextureSlots floatTextures1D;
 	};
 
@@ -323,10 +326,16 @@ public:
 	{
 		std::wstring section;
 		DXGI_FORMAT rtvFormat = DXGI_FORMAT_UNKNOWN;
+		UINT numRenderTargets = 1;
+		std::array<DXGI_FORMAT, 8> rtvFormats{};
+		DXGI_FORMAT dsvFormat = DXGI_FORMAT_UNKNOWN;
+		bool hasStreamOutput = false;
 
 		bool operator==(const PipelineKey &other) const
 		{
-			return section == other.section && rtvFormat == other.rtvFormat;
+			return section == other.section && rtvFormat == other.rtvFormat &&
+				numRenderTargets == other.numRenderTargets && rtvFormats == other.rtvFormats &&
+				dsvFormat == other.dsvFormat && hasStreamOutput == other.hasStreamOutput;
 		}
 	};
 
@@ -334,8 +343,14 @@ public:
 	{
 		size_t operator()(const PipelineKey &key) const
 		{
-			return std::hash<std::wstring>()(key.section) ^
-				(static_cast<size_t>(key.rtvFormat) << 1);
+			size_t h = std::hash<std::wstring>()(key.section) ^
+				(static_cast<size_t>(key.rtvFormat) << 1) ^
+				(static_cast<size_t>(key.numRenderTargets) << 9) ^
+				(static_cast<size_t>(key.dsvFormat) << 13) ^
+				(key.hasStreamOutput ? 0x9e3779b9u : 0u);
+			for (size_t i = 0; i < key.rtvFormats.size(); ++i)
+				h ^= static_cast<size_t>(key.rtvFormats[i]) << ((i * 5) % 24);
+			return h;
 		}
 	};
 
@@ -355,14 +370,24 @@ public:
 		std::lock_guard<std::mutex> lock(Mutex());
 		return EnsureRootSignatureWithConstantsLocked(device);
 	}
-
-	// Cache-owned pipeline for an element draw; compiles the stage files on
-	// first use. An empty state indicates an unusable element (missing
-	// stages, compile failure, unsupported state) - the caller logs.
 	static Pipeline EnsurePipeline(
 		ID3D12Device *device,
 		const DX12CustomShaderElementSpec &spec,
 		DXGI_FORMAT rtvFormat)
+	{
+		std::array<DXGI_FORMAT, 8> formats{};
+		formats[0] = rtvFormat;
+		return EnsurePipelineEx(device, spec, 1, formats, DXGI_FORMAT_UNKNOWN,
+			spec.HasStreamOutputConfig());
+	}
+
+	static Pipeline EnsurePipelineEx(
+		ID3D12Device *device,
+		const DX12CustomShaderElementSpec &spec,
+		UINT numRenderTargets,
+		const std::array<DXGI_FORMAT, 8> &rtvFormats,
+		DXGI_FORMAT dsvFormat,
+		bool hasStreamOutput)
 	{
 		if (!device)
 			return {};
@@ -371,54 +396,146 @@ public:
 		if (!set)
 			return {};
 
-		PipelineKey key{ spec.section, rtvFormat };
+		PipelineKey key{};
+		key.section = spec.section;
+		key.rtvFormat = numRenderTargets > 0 ? rtvFormats[0] : DXGI_FORMAT_UNKNOWN;
+		key.numRenderTargets = numRenderTargets;
+		key.rtvFormats = rtvFormats;
+		key.dsvFormat = dsvFormat;
+		key.hasStreamOutput = hasStreamOutput;
 		auto existing = set->pipelines.find(key);
 		if (existing != set->pipelines.end())
 			return existing->second;
 
-		const bool needsConstants = spec.inlineGraphics || spec.rootConstMask != 0;
-		ID3D12RootSignature *rootSignature = needsConstants ? set->rootSignatureWithConstants : set->rootSignature;
-		if (!rootSignature) {
-			rootSignature = needsConstants
-				? EnsureRootSignatureWithConstantsLocked(device)
-				: EnsureRootSignatureLocked(device);
-			if (!rootSignature)
-				return {};
+		const bool needsRootConstants = spec.inlineGraphics || spec.rootConstMask != 0;
+		ID3D12RootSignature *sharedRoot = needsRootConstants
+			? (set->rootSignatureWithConstants ? set->rootSignatureWithConstants : EnsureRootSignatureWithConstantsLocked(device))
+			: (set->rootSignature ? set->rootSignature : EnsureRootSignatureLocked(device));
+		if (!sharedRoot) {
+			return {};
 		}
 
-		// Stage files must both compile (partial-stage elements cannot form
-		// a PSO; DX11 swapped stages on the fly, D3D12 cannot).
 		std::wstring errorText;
-		DX12CustomShaderBytecode vs;
-		if (spec.hasStage[0]) {
-			const std::wstring vsPath = ResolveStageFile(spec, 0);
-			if (!vsPath.empty())
-				vs = DX12CustomShaderCompile::CompileStage(vsPath, 0, &errorText);
+		std::array<DX12CustomShaderBytecode, 5> stages;
+		for (size_t s = 0; s < 5; ++s) {
+			if (!spec.hasStage[s] || !_wcsicmp(spec.stageFiles[s].c_str(), L"null"))
+				continue;
+			const std::wstring path = ResolveStageFile(spec, s);
+			if (!path.empty())
+				stages[s] = DX12CustomShaderCompile::CompileStage(path, s, &errorText, spec.compileFlags);
+			if (!stages[s])
+				return {};
 		}
-		DX12CustomShaderBytecode ps;
-		if (spec.hasStage[4]) {
-			const std::wstring psPath = ResolveStageFile(spec, 4);
-			if (!psPath.empty())
-				ps = DX12CustomShaderCompile::CompileStage(psPath, 4, &errorText);
-		}
-		if (!vs || !ps)
+		if (!stages[0])
 			return {};
+		const bool allowNullPs = hasStreamOutput || spec.HasStreamOutputConfig();
+		if (!stages[4] && !allowNullPs)
+			return {};
+
+		// Reflect all compiled stages to decide whether the shared root signature suffices
+		// or a reflection-driven custom root signature (CBV/UAV/extra samplers/multi-space/SO) is needed.
+		DX12StandaloneRootLayout layout{};
+		layout.allowStreamOutput = hasStreamOutput || spec.HasStreamOutputConfig();
+		layout.samplerMode = spec.samplerMode;
+		IniTextureSlots floatTextures1D;
+		for (size_t s = 0; s < 5; ++s) {
+			if (!stages[s])
+				continue;
+			CollectFloatTextures1D(stages[s], spec.iniParamsRegister, floatTextures1D);
+			ReflectStageBindings(stages[s], layout);
+		}
+		layout.cbvBaseOffset = DX12CustomShaderPipelineAssembler::kTableRegisterCount;
+		layout.uavBaseOffset = layout.cbvBaseOffset + (layout.hasCbv ? 14u : 0u);
+		UINT nextOffset = layout.uavBaseOffset + (layout.hasUav ? 8u : 0u);
+		for (auto &extra : layout.extraRanges) {
+			extra.tableOffset = nextOffset;
+			nextOffset += extra.count;
+		}
+		layout.totalDescriptors = nextOffset;
+		layout.extended = layout.hasCbv || layout.hasUav || layout.samplerCount > 1 ||
+			layout.comparisonSamplerMask != 0 || !layout.extraRanges.empty() ||
+			layout.allowStreamOutput || spec.hasSamplerOverride;
+
+		ID3D12RootSignature *activeRoot = sharedRoot;
+		bool ownsRoot = false;
+		if (layout.extended && !needsRootConstants) {
+			ID3DBlob *sigBlob = nullptr;
+			ID3DBlob *errBlob = nullptr;
+			if (FAILED(DX12CustomShaderPipelineAssembler::SerializeCustomRootSignature(
+					layout, &sigBlob, &errBlob)) || !sigBlob) {
+				if (errBlob)
+					errBlob->Release();
+				return {};
+			}
+			const HRESULT rootHr = device->CreateRootSignature(
+				0, sigBlob->GetBufferPointer(), sigBlob->GetBufferSize(), IID_PPV_ARGS(&activeRoot));
+			sigBlob->Release();
+			if (errBlob)
+				errBlob->Release();
+			if (FAILED(rootHr) || !activeRoot)
+				return {};
+			ownsRoot = true;
+		}
 
 		D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {};
 		DX12CustomShaderPipelineAssembler::FillGraphicsPipelineDesc(
-			spec, rtvFormat, nullptr, nullptr, &desc);
-		desc.pRootSignature = rootSignature;
-		desc.VS = { vs.data, vs.size };
-		desc.PS = { ps.data, ps.size };
+			spec, key.rtvFormat, nullptr, nullptr, &desc);
+		desc.pRootSignature = activeRoot;
+		desc.VS = { stages[0].data, stages[0].size };
+		if (stages[1]) desc.HS = { stages[1].data, stages[1].size };
+		if (stages[2]) desc.DS = { stages[2].data, stages[2].size };
+		if (stages[3]) desc.GS = { stages[3].data, stages[3].size };
+		if (stages[4]) desc.PS = { stages[4].data, stages[4].size };
+		desc.NumRenderTargets = numRenderTargets;
+		for (UINT i = 0; i < 8; ++i)
+			desc.RTVFormats[i] = i < numRenderTargets ? rtvFormats[i] : DXGI_FORMAT_UNKNOWN;
+		desc.DSVFormat = dsvFormat;
+		if (dsvFormat != DXGI_FORMAT_UNKNOWN) {
+			desc.DepthStencilState = DX12CustomShaderPipelineAssembler::DefaultCallerDepth(dsvFormat);
+			if (spec.depthEnable.has_value())
+				desc.DepthStencilState.DepthEnable = *spec.depthEnable;
+			if (spec.depthWriteAll.has_value())
+				desc.DepthStencilState.DepthWriteMask = *spec.depthWriteAll ?
+					D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
+			if (spec.depthComparisonIndex)
+				desc.DepthStencilState.DepthFunc = static_cast<D3D12_COMPARISON_FUNC>(
+					D3D12_COMPARISON_FUNC_NEVER + *spec.depthComparisonIndex);
+			if (spec.stencilEnable.has_value())
+				desc.DepthStencilState.StencilEnable = *spec.stencilEnable;
+		}
+
+		DX12ReflectedStreamOutput reflectedSo;
+		if (layout.allowStreamOutput) {
+			const DX12CustomShaderBytecode &soStage =
+				stages[3] ? stages[3] : (stages[2] ? stages[2] : stages[0]);
+			const bool noRaster = spec.streamOutputRasterizedStream.has_value() ?
+				(*spec.streamOutputRasterizedStream == D3D12_SO_NO_RASTERIZED_STREAM) : !stages[4];
+			if (DX12CustomShaderCompile::ReflectStreamOutput(
+					soStage.data, soStage.size, spec.streamOutputDecl, noRaster, reflectedSo,
+					spec.streamOutputStrideCount ? spec.streamOutputStrides.data() : nullptr,
+					spec.streamOutputStrideCount, spec.streamOutputRasterizedStream)) {
+				desc.StreamOutput = reflectedSo.Desc();
+				if (noRaster) {
+					desc.PS = {};
+					desc.NumRenderTargets = 0;
+					for (UINT i = 0; i < 8; ++i)
+						desc.RTVFormats[i] = DXGI_FORMAT_UNKNOWN;
+					desc.DSVFormat = DXGI_FORMAT_UNKNOWN;
+					desc.DepthStencilState.DepthEnable = FALSE;
+					desc.DepthStencilState.StencilEnable = FALSE;
+				}
+			}
+		}
 
 		ID3D12PipelineState *pipeline = nullptr;
 		const HRESULT hr = device->CreateGraphicsPipelineState(
 			&desc, IID_PPV_ARGS(&pipeline));
-		if (FAILED(hr) || !pipeline)
+		if (FAILED(hr) || !pipeline) {
+			if (ownsRoot && activeRoot)
+				activeRoot->Release();
 			return {};
-		Pipeline entry{pipeline};
-		CollectFloatTextures1D(vs, spec.iniParamsRegister, entry.floatTextures1D);
-		CollectFloatTextures1D(ps, spec.iniParamsRegister, entry.floatTextures1D);
+		}
+		Pipeline entry{ pipeline, activeRoot, ownsRoot, std::move(layout), floatTextures1D };
 		set->pipelines.emplace(std::move(key), entry);
 		return entry;
 	}
@@ -431,8 +548,11 @@ public:
 		if (it != DeviceSets().end()) {
 			auto &pipelines = it->second->pipelines;
 			retired.reserve(pipelines.size());
-			for (const auto &entry : pipelines)
+			for (const auto &entry : pipelines) {
 				retired.emplace_back().Attach(entry.second.state);
+				if (entry.second.ownsRootSignature && entry.second.rootSignature)
+					entry.second.rootSignature->Release();
+			}
 			pipelines.clear();
 		}
 		return retired;
@@ -473,6 +593,53 @@ private:
 		}
 	}
 
+	static void ReflectStageBindings(const DX12CustomShaderBytecode &shader, DX12StandaloneRootLayout &layout)
+	{
+		Microsoft::WRL::ComPtr<ID3D12ShaderReflection> reflection;
+		D3D12_SHADER_DESC desc{};
+		if (FAILED(DX12CustomShaderCompile::Reflect(shader.data, shader.size, &reflection)) ||
+			FAILED(reflection->GetDesc(&desc)))
+			return;
+		for (UINT i = 0; i < desc.BoundResources; ++i) {
+			D3D12_SHADER_INPUT_BIND_DESC b{};
+			if (FAILED(reflection->GetResourceBindingDesc(i, &b)))
+				continue;
+			const UINT count = b.BindCount ? b.BindCount : 1u;
+			if (b.Type == D3D_SIT_SAMPLER && b.Space == 0) {
+				if (b.BindPoint < 16) {
+					const UINT end = (std::min)(16u, b.BindPoint + count);
+					layout.samplerCount = (std::max)(layout.samplerCount, end);
+					if (b.uFlags & D3D_SIF_COMPARISON_SAMPLER) {
+						for (UINT s = b.BindPoint; s < end; ++s)
+							layout.comparisonSamplerMask |= (1u << s);
+					}
+				}
+				continue;
+			}
+			D3D12_DESCRIPTOR_RANGE_TYPE rangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+			if (b.Type == D3D_SIT_CBUFFER)
+				rangeType = D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
+			else if (b.Type == D3D_SIT_UAV_RWTYPED || b.Type == D3D_SIT_UAV_RWSTRUCTURED ||
+				b.Type == D3D_SIT_UAV_RWBYTEADDRESS || b.Type == D3D_SIT_UAV_APPEND_STRUCTURED ||
+				b.Type == D3D_SIT_UAV_CONSUME_STRUCTURED || b.Type == D3D_SIT_UAV_RWSTRUCTURED_WITH_COUNTER)
+				rangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+			if (b.Space == 0) {
+				if (rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_CBV)
+					layout.hasCbv = true;
+				else if (rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_UAV)
+					layout.hasUav = true;
+			} else {
+				const bool dup = std::any_of(layout.extraRanges.begin(), layout.extraRanges.end(), [&](const auto &e) {
+					return e.type == rangeType && e.space == b.Space &&
+						e.baseRegister <= b.BindPoint && b.BindPoint + count <= e.baseRegister + e.count;
+				});
+				if (!dup && count <= 64) {
+					layout.extraRanges.push_back({ rangeType, b.BindPoint, count, b.Space, 0 });
+				}
+			}
+		}
+	}
+
 	class DeviceSet
 	{
 	public:
@@ -486,8 +653,11 @@ private:
 				rootSignature->Release();
 			if (rootSignatureWithConstants)
 				rootSignatureWithConstants->Release();
-			for (auto &pipeline : pipelines)
+			for (auto &pipeline : pipelines) {
 				pipeline.second.state->Release();
+				if (pipeline.second.ownsRootSignature && pipeline.second.rootSignature)
+					pipeline.second.rootSignature->Release();
+			}
 		}
 	};
 
@@ -721,12 +891,12 @@ public:
 
 	// Prepare the entire table in one descriptor copy. Inactive 1D float
 	// declarations read as zero, while ordinary UI texture slots use the black 2D view.
-	void FillDefault(const DX12CustomShaderPipelineCache::IniTextureSlots &floatTextures1D, int configured,
+	void FillTableAt(D3D12_CPU_DESCRIPTOR_HANDLE cpuStart,
+		const DX12CustomShaderPipelineCache::IniTextureSlots &floatTextures1D, int configured,
 		D3D12_CPU_DESCRIPTOR_HANDLE iniParamsSrv)
 	{
-		if (!EnsureHeap() || !mDefaultSrv.ptr)
+		if (!EnsureHeap() || !mDefaultSrv.ptr || !cpuStart.ptr)
 			return;
-		const D3D12_CPU_DESCRIPTOR_HANDLE cpuStart = RegionCpuStart();
 		constexpr UINT kSlots = DX12CustomShaderPipelineAssembler::kTableRegisterCount;
 		D3D12_CPU_DESCRIPTOR_HANDLE sources[kSlots];
 		const D3D12_CPU_DESCRIPTOR_HANDLE null1D{mDefaultSrv.ptr + mIncrement};
@@ -736,6 +906,14 @@ public:
 			sources[configured] = iniParamsSrv;
 		mDevice->CopyDescriptors(1, &cpuStart, &kSlots, kSlots, sources, nullptr,
 			D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+	}
+
+	void FillDefault(const DX12CustomShaderPipelineCache::IniTextureSlots &floatTextures1D, int configured,
+		D3D12_CPU_DESCRIPTOR_HANDLE iniParamsSrv)
+	{
+		if (!EnsureHeap() || !mDefaultSrv.ptr)
+			return;
+		FillTableAt(RegionCpuStart(), floatTextures1D, configured, iniParamsSrv);
 	}
 
 	void CopySrv(UINT slot, D3D12_CPU_DESCRIPTOR_HANDLE source)
@@ -1163,6 +1341,7 @@ public:
 	// all submissions of this generation retire, including across a configuration reload.
 	struct InputBuffer {
 		Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+		std::shared_ptr<const std::vector<unsigned char>> immutableCpuBytes;
 		D3D12_INDEX_BUFFER_VIEW index{};
 		D3D12_VERTEX_BUFFER_VIEW vertex{};
 		std::wstring argumentSource;
@@ -1176,6 +1355,9 @@ public:
 	struct IndirectDraw {
 		ID3D12CommandSignature *signature = nullptr;
 		ID3D12Resource *arguments = nullptr;
+		UINT64 argumentOffset = 0;
+		D3D12_RESOURCE_STATES gpuRestoreState = D3D12_RESOURCE_STATE_GENERIC_READ;
+		bool needsStateTransition = false;
 		bool hasWork = true;
 	};
 	bool PrepareIndirectDraw(const std::wstring &name, UINT offset, bool indexed, UINT availableIndices, bool inspectWork, IndirectDraw &draw);
@@ -1331,6 +1513,7 @@ public:
 			mQueue = queue;
 		}
 		ID3D12CommandList *lists[] = { slot.list };
+		DX12UploadChannelWaitOnQueue(queue);
 		queue->ExecuteCommandLists(1, lists);
 		const UINT64 fenceValue = mNextFenceValue++;
 		if (FAILED(queue->Signal(mFence, fenceValue))) {

@@ -7,6 +7,7 @@ struct DX12PresentProgram {
 	DX12CustomShaderElementMap elements;
 	std::shared_ptr<const Bunny::CommandFrameLimits> frameLimits;
 	DX12PresentInputs *inputs = nullptr;
+	int iniParamsRegister = -1;
 	bool firstSample = true;
 };
 
@@ -44,6 +45,23 @@ public:
 			DX12PresentIaProperty(inputs->Device(), *name, vertexSlot.has_value(), property, call);
 	}
 
+	static std::optional<float> ResourceProperty(const void *context, const std::wstring &name,
+		std::wstring_view iniNamespace, migoto::ResourceProperty property)
+	{
+		auto *inputs = context ? static_cast<const DX12PresentProgram *>(context)->inputs : nullptr;
+		if (property == migoto::ResourceProperty::MatchFormat)
+			return DX12CpuResourceMatchFormat(context, name, iniNamespace, property);
+		return DX12ReadNamedResourceProperty(inputs ? inputs->Device() : nullptr, nullptr, nullptr, name, iniNamespace, property);
+	}
+
+	static float HammingDistance(const void *context, std::wstring_view targetName, std::wstring_view iniNamespace,
+		std::wstring_view argName, const DrawCallParameters *)
+	{
+		auto *inputs = context ? static_cast<const DX12PresentProgram *>(context)->inputs : nullptr;
+		return DX12EvaluateHammingDistance(inputs ? inputs->Device() : nullptr, nullptr, nullptr, nullptr,
+			targetName, iniNamespace, argName);
+	}
+
 private:
 	DX12PresentProgram &program;
 	const DX12PresentCall &bindings;
@@ -59,18 +77,19 @@ std::atomic<bool> hasDrawTriggeredPresentPresets = false;
 
 bool StandaloneElement(const Bunny::DX12CustomShaderElementSpec &spec)
 {
-	if (spec.callerGraphics || !spec.hasStage[0] || !spec.hasStage[4])
+	if (spec.callerGraphics || !spec.hasStage[0] || !_wcsicmp(spec.stageFiles[0].c_str(), L"null"))
 		return false;
-	for (unsigned stage : {1u, 2u, 3u, 5u})
-		if (spec.hasStage[stage] && _wcsicmp(spec.stageFiles[stage].c_str(), L"null"))
-			return false;
-	return _wcsicmp(spec.stageFiles[0].c_str(), L"null") && _wcsicmp(spec.stageFiles[4].c_str(), L"null");
+	if (spec.hasStage[5] && _wcsicmp(spec.stageFiles[5].c_str(), L"null"))
+		return false;
+	const bool hasPs = spec.hasStage[4] && _wcsicmp(spec.stageFiles[4].c_str(), L"null");
+	const bool hasSo = spec.HasStreamOutputConfig();
+	return hasPs || hasSo;
 }
 
 bool NeedsGameInputLayout(const Bunny::DX12CustomShaderElementSpec &spec)
 {
 	const auto path = Bunny::DX12CustomShaderCompile::ResolveStageFilePath(spec.stageFiles[0], spec.sourceDir, L"");
-	const auto shader = Bunny::DX12CustomShaderCompile::CompileStage(path, 0, nullptr);
+	const auto shader = Bunny::DX12CustomShaderCompile::CompileStage(path, 0, nullptr, spec.compileFlags);
 	Microsoft::WRL::ComPtr<ID3D12ShaderReflection> reflection;
 	D3D12_SHADER_DESC desc{};
 	if (!shader || FAILED(Bunny::DX12CustomShaderCompile::Reflect(shader.data, shader.size, &reflection)) ||
@@ -95,13 +114,22 @@ bool IsPresentDraw(Bunny::CommandListActionKind kind)
 std::optional<DX12GraphicsTextureSource> ParsePresentPixelTextureSlotReference(
 	const Bunny::CommandListAction &action, int iniParamsRegister)
 {
+	if (action.poolReference || action.preparedResourceReference)
+		return std::nullopt;
 	const auto source = DX12GraphicsTextureSource::Parse(action.value);
 	if (!source || !source->resource.empty() ||
 		source->operation != DX12GraphicsTextureSource::Operation::Reference ||
+		source->target.HasDynamicTarget() ||
 		source->target.kind != Bunny::CommandListTargetKind::ShaderResource ||
 		source->target.stage != Bunny::CommandListShaderStage::Pixel ||
 		source->target.slot >= Bunny::DX12CustomShaderPipelineAssembler::kTableRegisterCount ||
 		source->target.slot == static_cast<UINT>(iniParamsRegister))
+		return std::nullopt;
+	constexpr uint32_t kAllowedOptions =
+		static_cast<uint32_t>(Bunny::ResourceCopyOptionFlags::Reference) |
+		static_cast<uint32_t>(Bunny::ResourceCopyOptionFlags::UnlessNull) |
+		static_cast<uint32_t>(Bunny::ResourceCopyOptionFlags::Mono);
+	if ((static_cast<uint32_t>(source->options) & ~kAllowedOptions) != 0)
 		return std::nullopt;
 	return source;
 }
@@ -119,12 +147,17 @@ bool CanRunAtPresent(const Bunny::CommandListAction &action, bool element, int i
 	case Kind::LocalVariableAssignment:
 	case Kind::SetShaderConstant:
 	case Kind::SetCommandListProxy:
+	case Kind::SetFilterReference:
 	case Kind::DrawOverlay:
+	case Kind::UpscalingSwitchBb:
 		return true;
 	case Kind::Run:
 		return !action.batchDraws;
 	case Kind::ResourceAssignment:
-		return (action.poolReference && !action.sourceTarget) || action.preparedResourceReference ||
+		return (action.poolReference && !action.sourceTarget &&
+				(action.poolReference->directive != Bunny::PoolDirectiveKind::None ||
+				 (!action.poolReference->isCopy && !action.poolReference->isCopyDesc))) ||
+			action.preparedResourceReference ||
 			ParsePresentPixelTextureSlotReference(action, iniParamsRegister).has_value();
 	case Kind::SetVertexBuffer:
 		return !action.target.HasDynamicTarget() && !action.sourceTarget && !action.poolReference &&
@@ -133,10 +166,21 @@ bool CanRunAtPresent(const Bunny::CommandListAction &action, bool element, int i
 		return !action.sourceTarget && !action.poolReference && DX12IsNamedGraphicsBinding(action);
 	case Kind::SetShaderResource:
 		return !action.target.HasDynamicTarget() && !action.sourceTarget && !action.poolReference &&
-			action.target.stage == Bunny::CommandListShaderStage::Pixel &&
+			action.target.stage != Bunny::CommandListShaderStage::Compute &&
 			action.target.slot < Bunny::DX12CustomShaderPipelineAssembler::kTableRegisterCount &&
 			action.target.slot != static_cast<UINT>(iniParamsRegister) &&
 			DX12IsNamedGraphicsBinding(action);
+	case Kind::SetConstantBuffer:
+		return !action.target.HasDynamicTarget() && !action.sourceTarget && !action.poolReference &&
+			action.target.stage != Bunny::CommandListShaderStage::Compute &&
+			action.target.slot < 14 && DX12IsNamedGraphicsBinding(action);
+	case Kind::SetUnorderedAccessView:
+		return !action.target.HasDynamicTarget() && !action.sourceTarget && !action.poolReference &&
+			action.target.stage == Bunny::CommandListShaderStage::Pixel &&
+			action.target.slot < 8 && DX12IsNamedGraphicsBinding(action);
+	case Kind::SetStreamOutput:
+		return !action.target.HasDynamicTarget() && !action.sourceTarget && !action.poolReference &&
+			action.target.slot < D3D12_SO_BUFFER_SLOT_COUNT && DX12IsNamedGraphicsBinding(action);
 	case Kind::SetShader:
 		return element;
 	case Kind::SetRenderTarget:
@@ -144,7 +188,9 @@ bool CanRunAtPresent(const Bunny::CommandListAction &action, bool element, int i
 	case Kind::SetRenderState:
 		if (action.key == L"od" || (action.key.size() == 2 && action.key.front() == L'o' && iswdigit(action.key[1]))) {
 			const auto value = Bunny::IniDocumentText::ToLower(action.value);
-			return element && action.key == L"o0" && (value == L"bb" || value == L"set_viewport bb");
+			if (value == L"bb" || value == L"set_viewport bb")
+				return element && action.key == L"o0";
+			return element && (value == L"null" || DX12IsNamedGraphicsBinding(action));
 		}
 		return element;
 	case Kind::DrawInstancedIndirect:
@@ -379,7 +425,9 @@ std::shared_ptr<DX12PresentProgram> BuildDx12PresentProgram(const Bunny::IniDocu
 					!lists.contains(Bunny::IniDocumentText::ToLower(action.commandList)))
 					return {};
 				if (program->elements.empty() && (action.kind == Kind::SetShaderResource ||
-					action.kind == Kind::SetIndexBuffer || action.kind == Kind::SetVertexBuffer))
+					action.kind == Kind::SetIndexBuffer || action.kind == Kind::SetVertexBuffer ||
+					(action.kind == Kind::ResourceAssignment &&
+						ParsePresentPixelTextureSlotReference(action, iniParamsRegister).has_value())))
 					return {};
 				if (!CanRunAtPresent(action, element, iniParamsRegister))
 					return {};
@@ -415,9 +463,12 @@ std::shared_ptr<DX12PresentProgram> BuildDx12PresentProgram(const Bunny::IniDocu
 	}
 	readsGameIa = false;
 	for (auto &[name, list] : lists) {
-		list.vm.resourceDeclared = DX12CpuResourceMatchFormatDeclared;
-		list.vm.resourceProperty = DX12CpuResourceMatchFormat;
+		list.vm.resourceContext = program.get();
+		list.vm.resourceDeclared = DX12NamedResourceDeclared;
+		list.vm.resourceProperty = DX12PresentInputs::ResourceProperty;
+		list.vm.hammingDistance = DX12PresentInputs::HammingDistance;
 	}
+	program->iniParamsRegister = iniParamsRegister;
 	program->frameLimits = std::move(frameLimits);
 	program->lists = std::move(lists);
 	return program;
@@ -437,7 +488,8 @@ void PublishDx12PresentProgram(std::shared_ptr<DX12PresentProgram> program, bool
 
 bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bool post)
 {
-	if (!hasPresentProgram.load(std::memory_order_acquire) || !DX12StageGates::Enabled(DX12StageGates::Gate::ModPresent))
+	if (DX12HuntIsShowingOriginal() || !hasPresentProgram.load(std::memory_order_acquire) ||
+		!DX12StageGates::Enabled(DX12StageGates::Gate::ModPresent))
 		return false;
 	std::lock_guard lock(gKeyFrameMutex);
 	if (!presentProgram)
@@ -446,8 +498,16 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 	const auto generation = DX12ModGetReloadGenerationFast();
 	if (call.generation != generation) {
 		call.pixelTextures.clear();
+		call.constantBuffers.clear();
+		call.uavBuffers.clear();
 		call.indexResource.clear();
 		call.vertexBuffers.clear();
+		call.renderTargets = {};
+		call.renderTargetMask = 0;
+		call.depthTarget.clear();
+		call.hasDepthTarget = false;
+		call.streamOutputs = {};
+		call.streamOutputMask = 0;
 		call.generation = generation;
 	}
 	if (!post || program.firstSample) {
@@ -486,13 +546,50 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 				elementSignals->push_back(action.presetCommand);
 		} else if (action.kind == Kind::SetShaderResource) {
 			const auto source = Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(action.resource);
-			const auto name = gResourceAliases.Resolve(source);
+			const auto loweredSource = Bunny::IniDocumentText::ToLower(source);
 			std::shared_ptr<const DX12TextureView> view;
-			if (!name.empty() && DX12DrawTextureCaptureUtils::ReadNamedView(inputs.Device(), nullptr, nullptr, name, view)
-				!= DX12NamedTextureResult::Resolved)
-				view.reset();
+			if (loweredSource == L"bb" || loweredSource == L"r_bb" || loweredSource == L"f_bb") {
+				const DX12BackBufferSelect select =
+					loweredSource == L"r_bb" ? DX12BackBufferSelect::Real :
+					loweredSource == L"f_bb" ? DX12BackBufferSelect::Fake :
+					DX12BackBufferSelect::Active;
+				view = DX12DrawTextureCaptureUtils::ReadBackBuffer(inputs.Device(), nullptr, generation, false, select);
+			} else {
+				const auto name = gResourceAliases.Resolve(source);
+				if (!name.empty() && DX12DrawTextureCaptureUtils::ReadNamedView(inputs.Device(), nullptr, nullptr, name, view)
+					!= DX12NamedTextureResult::Resolved)
+					view.reset();
+			}
 			if (view || !action.preserveSrvOnNull || !_wcsicmp(source.c_str(), L"null"))
 				BindPresentSlot(call.pixelTextures, action.target.slot, std::move(view));
+		} else if (action.kind == Kind::SetConstantBuffer) {
+			BindPresentSlot(call.constantBuffers, action.target.slot, ResolvePresentBinding(action.resource));
+		} else if (action.kind == Kind::SetUnorderedAccessView) {
+			BindPresentSlot(call.uavBuffers, action.target.slot, ResolvePresentBinding(action.resource));
+		} else if (action.kind == Kind::SetStreamOutput) {
+			if (action.target.slot < D3D12_SO_BUFFER_SLOT_COUNT) {
+				call.streamOutputs[action.target.slot] = ResolvePresentBinding(action.resource);
+				call.streamOutputMask |= (1u << action.target.slot);
+			}
+		} else if (action.kind == Kind::SetRenderTarget) {
+			if (action.target.slot < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT) {
+				const auto lowered = Bunny::IniDocumentText::ToLower(action.value);
+				if (lowered == L"r_bb" || lowered == L"set_viewport r_bb" ||
+					((lowered == L"bb" || lowered == L"set_viewport bb") && !DX12DeviceConfig::BbIsUpscalingBb())) {
+					call.renderTargets[action.target.slot].clear();
+					call.renderTargetMask &= ~(1u << action.target.slot);
+				} else if (lowered == L"f_bb" || lowered == L"set_viewport f_bb" ||
+					((lowered == L"bb" || lowered == L"set_viewport bb") && DX12DeviceConfig::BbIsUpscalingBb())) {
+					call.renderTargets[action.target.slot] = L"__dx12_fake_bb__";
+					call.renderTargetMask |= (1u << action.target.slot);
+				} else {
+					call.renderTargets[action.target.slot] = ResolvePresentBinding(action.resource);
+					call.renderTargetMask |= (1u << action.target.slot);
+				}
+			}
+		} else if (action.kind == Kind::SetDepthStencil) {
+			call.depthTarget = ResolvePresentBinding(action.resource);
+			call.hasDepthTarget = true;
 		} else if (action.kind == Kind::SetVertexBuffer) {
 			BindPresentSlot(call.vertexBuffers, action.target.slot, ResolvePresentBinding(action.resource));
 		} else if (action.kind == Kind::SetIndexBuffer) {
@@ -500,11 +597,7 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 		} else if (action.kind == Kind::ResourceAssignment) {
 			Bunny::ResourceCopyAdmission admission(program.frameLimits.get(), action.resource);
 			if (!DX12CommandListExecutor::AssignNamedReference(action, inputs.Device(), nullptr, nullptr, generation, &admission, &vm)) {
-				if (const auto source = DX12GraphicsTextureSource::Parse(action.value);
-					source && source->resource.empty() &&
-					source->operation == DX12GraphicsTextureSource::Operation::Reference &&
-					source->target.kind == Bunny::CommandListTargetKind::ShaderResource &&
-					source->target.stage == Bunny::CommandListShaderStage::Pixel) {
+				if (const auto source = ParsePresentPixelTextureSlotReference(action, program.iniParamsRegister)) {
 					const auto found = std::find_if(call.pixelTextures.begin(), call.pixelTextures.end(),
 						[slot = source->target.slot](const auto &item) { return item.first == slot; });
 					std::shared_ptr<const DX12TextureView> view = found != call.pixelTextures.end() ? found->second : nullptr;
@@ -521,6 +614,8 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 			record.drawOverlayHere = true;
 			call.overlayDrawn = true;
 			DX12SuppressAutoOverlayForCurrentPresent();
+		} else if (action.kind == Kind::UpscalingSwitchBb) {
+			DX12DeviceConfig::SwitchBbToReal();
 		} else if (IsPresentDraw(action.kind) && shader) {
 			DX12ModIaReplacement::DrawCall draw;
 			std::wstring argumentBuffer;
@@ -554,6 +649,95 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 			if (shader->iniParamsRegister >= 0)
 				record.iniParams = SnapshotDx12ElementIniParams();
 			record.textureSlots = call.pixelTextures;
+			record.cbvSlots = call.constantBuffers;
+			record.uavSlots = call.uavBuffers;
+			if (call.streamOutputMask != 0) {
+				auto soState = std::make_shared<DX12ModIaReplacement::StreamOutputOverrideState>();
+				for (UINT s = 0; s < D3D12_SO_BUFFER_SLOT_COUNT; ++s) {
+					if (!(call.streamOutputMask & (1u << s)) || call.streamOutputs[s].empty())
+						continue;
+					Microsoft::WRL::ComPtr<ID3D12Resource> buf, counter;
+					UINT64 bytes = 0;
+					D3D12_RESOURCE_STATES restoreState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+					if (DX12EnsureNamedStreamOutputBuffer(inputs.Device(), call.streamOutputs[s],
+							buf, counter, bytes, restoreState) && buf && counter) {
+						soState->slotMask |= (1u << s);
+						soState->views[s] = { buf->GetGPUVirtualAddress(), bytes, counter->GetGPUVirtualAddress() };
+						soState->resources[s] = std::move(buf);
+						soState->counterResources[s] = std::move(counter);
+						soState->restoreStates[s] = restoreState;
+					}
+				}
+				if (soState->Any())
+					record.streamOutputOverride = std::move(soState);
+			}
+			if (call.renderTargetMask != 0 || call.hasDepthTarget) {
+				auto outState = std::make_shared<DX12ModIaReplacement::OutputOverrideState>();
+				for (UINT s = 0; s < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; ++s) {
+					if (!(call.renderTargetMask & (1u << s)))
+						continue;
+					outState->rtMask |= (1u << s);
+					if (call.renderTargets[s].empty())
+						continue;
+					Microsoft::WRL::ComPtr<ID3D12Resource> res;
+					D3D12_CPU_DESCRIPTOR_HANDLE rtv{};
+					Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
+					D3D12_RESOURCE_STATES restoreState = DX12ModTextureReadState;
+					bool bound = false;
+					if (call.renderTargets[s] == L"__dx12_fake_bb__") {
+						if (DX12RuntimeState::AcquireCurrentBackBuffer(&res, DX12BackBufferSelect::Fake) && res) {
+							D3D12_DESCRIPTOR_HEAP_DESC hd{};
+							hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+							hd.NumDescriptors = 1;
+							if (SUCCEEDED(inputs.Device()->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap))) && heap) {
+								rtv = heap->GetCPUDescriptorHandleForHeapStart();
+								D3D12_RENDER_TARGET_VIEW_DESC rtvDesc{};
+								rtvDesc.Format = Bunny::DX12CustomShaderSurfaceCache::MakeTypedRtvFormat(res->GetDesc().Format);
+								rtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+								inputs.Device()->CreateRenderTargetView(res.Get(), &rtvDesc, rtv);
+								restoreState = D3D12_RESOURCE_STATE_PRESENT;
+								bound = true;
+							}
+						}
+					} else {
+						bound = DX12EnsureNamedRenderTargetView(inputs.Device(), call.renderTargets[s],
+							res, rtv, heap, restoreState) && res && rtv.ptr;
+					}
+					if (bound) {
+						outState->rts[s] = rtv;
+						outState->rtFormats[s] = Bunny::DX12CustomShaderSurfaceCache::MakeTypedRtvFormat(res->GetDesc().Format);
+						outState->rtResources[s] = std::move(res);
+						outState->rtRestoreStates[s] = restoreState;
+						if (heap)
+							outState->retainedHeaps.push_back(std::move(heap));
+					}
+				}
+				if (call.hasDepthTarget) {
+					outState->hasDepth = true;
+					if (!call.depthTarget.empty()) {
+						Microsoft::WRL::ComPtr<ID3D12Resource> res;
+						D3D12_CPU_DESCRIPTOR_HANDLE dsv{};
+						Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
+						D3D12_RESOURCE_STATES restoreState = DX12ModTextureReadState;
+						if (DX12EnsureNamedDepthStencilView(inputs.Device(), call.depthTarget,
+								res, dsv, heap, restoreState) && res && dsv.ptr) {
+							outState->dsv = dsv;
+							const auto dfmt = res->GetDesc().Format;
+							outState->dsvFormat =
+								dfmt == DXGI_FORMAT_R16_TYPELESS ? DXGI_FORMAT_D16_UNORM :
+								dfmt == DXGI_FORMAT_R24G8_TYPELESS ? DXGI_FORMAT_D24_UNORM_S8_UINT :
+								dfmt == DXGI_FORMAT_R32G8X24_TYPELESS ? DXGI_FORMAT_D32_FLOAT_S8X24_UINT :
+								dfmt == DXGI_FORMAT_R32_TYPELESS ? DXGI_FORMAT_D32_FLOAT : dfmt;
+							outState->dsvResource = std::move(res);
+							outState->dsvRestoreState = restoreState;
+							if (heap)
+								outState->retainedHeaps.push_back(std::move(heap));
+						}
+					}
+				}
+				if (outState->Any())
+					record.outputOverride = std::move(outState);
+			}
 			record.generation = generation;
 			if (draw.indexed) {
 				record.indexResource = call.indexResource;

@@ -5,6 +5,7 @@
 #include "../DX12Diagnostics.h"
 #include "DX12IaDecisionState.h"
 #include <bit>
+#include <functional>
 #include "DrawCallParameters.h"
 
 class DX12CommandListTrackingState
@@ -72,13 +73,33 @@ public:
 	uint32_t firstIndex = 0;
 	INT baseVertex = 0;
 	uint32_t firstInstance = 0;
+	DrawCall indirectType = DrawCall::Invalid;
+	UINT64 indirectOffset = 0;
+	const std::function<void()> *indirectIssuer = nullptr;
 
 	DrawCallParameters Parameters() const
 	{
+		if (indirectType != DrawCall::Invalid) {
+			DrawCallParameters params{};
+			params.type = indirectType;
+			params.IndirectOffset = indirectOffset;
+			return params;
+		}
 		// DX11's INI exposes the indexed base vertex as a UINT.
 		return {indexed ? DrawCall::DrawIndexedInstanced : DrawCall::DrawInstanced,
 			vertexCount, indexCount, instanceCount,
 			indexed ? static_cast<uint32_t>(baseVertex) : firstVertex, firstIndex, firstInstance};
+	}
+
+	static DX12IaDrawInvocation ForExecuteIndirect(
+		DrawCall type, UINT64 argumentOffset, const std::function<void()> *issuer)
+	{
+		DX12IaDrawInvocation draw;
+		draw.indexed = (type == DrawCall::DrawIndexedInstancedIndirect);
+		draw.indirectType = type;
+		draw.indirectOffset = argumentOffset;
+		draw.indirectIssuer = issuer;
+		return draw;
 	}
 
 	static DX12IaDrawInvocation ForDrawInstanced(
@@ -837,6 +858,7 @@ class DX12BoundDrawResultCache
 public:
 	bool valid = false;
 	bool hasOverride = false;
+	bool drawArgsSensitive = false;
 	UINT64 iaEpoch = 0;
 	UINT64 iaContentEpoch = 0;
 	// Global buffer-content generation (gBufferContentGeneration): the
@@ -866,6 +888,7 @@ public:
 	{
 		valid = false;
 		hasOverride = false;
+		drawArgsSensitive = false;
 	}
 
 	// First comparison that rejected the cached result. Reported to the TIMING
@@ -957,9 +980,10 @@ public:
 			if (graphicsRootSignature != currentRootSig)
 				return reject(MissReason::RootSignature);
 		}
-		if (compareDrawArgs &&
-			(indexed != draw.indexed ||
-			 vertexCount != draw.vertexCount ||
+		if (indexed != draw.indexed)
+			return reject(MissReason::DrawArgs);
+		if ((compareDrawArgs || drawArgsSensitive) &&
+			(vertexCount != draw.vertexCount ||
 			 indexCount != draw.indexCount ||
 			 instanceCount != draw.instanceCount ||
 			 firstVertex != draw.firstVertex ||
@@ -982,10 +1006,12 @@ public:
 		UINT64 currentHeapVersion,
 		ID3D12RootSignature *currentRootSig,
 		const DX12IaDrawInvocation &draw,
-		bool overrideResult)
+		bool overrideResult,
+		bool argsSensitive = true)
 	{
 		valid = true;
 		hasOverride = overrideResult;
+		drawArgsSensitive = argsSensitive;
 		iaEpoch = currentIaEpoch;
 		iaContentEpoch = currentIaContentEpoch;
 		bufferContentGeneration = currentBufferContentGeneration;

@@ -4,6 +4,7 @@
 // Split out of DX12Hooks.h; include that umbrella header from existing code.
 
 #include "../DX12Core.h"
+#include "../ModRuntime/DX12DerivedRootSignature.h"
 #include "Config/DX12CpuCommandLists.h"
 #include "Runtime/DX12IndirectCommand.h"
 #include "Runtime/DX12GpuTimeline.h"
@@ -134,10 +135,15 @@ public:
 		const DX12ModIaReplacement::DrawCall *draw = nullptr, D3D12_PRIMITIVE_TOPOLOGY topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED)
 		: commandList(list)
 	{
-		const bool hasDynamicState = draw && (draw->scissorEnable.has_value() || draw->unbindRenderTargets ||
+		const D3D12_PRIMITIVE_TOPOLOGY effectiveTopology =
+			topology != D3D_PRIMITIVE_TOPOLOGY_UNDEFINED ? topology :
+			(draw ? draw->callerTopology : D3D_PRIMITIVE_TOPOLOGY_UNDEFINED);
+		const bool hasAugmentedRoot = draw && draw->callerRootSignature != nullptr;
+		const bool hasDynamicState = hasAugmentedRoot || effectiveTopology != D3D_PRIMITIVE_TOPOLOGY_UNDEFINED ||
+			(draw && (draw->scissorEnable.has_value() || draw->unbindRenderTargets ||
 			draw->viewportOverride.has_value() || !draw->graphicsRootCbvPatches.empty() ||
 			(draw->outputOverride && draw->outputOverride->Any()) ||
-			(draw->streamOutputOverride && draw->streamOutputOverride->Any()));
+			(draw->streamOutputOverride && draw->streamOutputOverride->Any())));
 		if (!pipeline && !hasDynamicState)
 			return;
 		auto *state = DX12CommandListRuntime::GetStatePtrFast(list);
@@ -146,16 +152,23 @@ public:
 		if (pipeline && !state->pipelineState)
 			return;
 		DX12InternalReplayScope replay;
-		if (pipeline) {
-			if (draw && draw->stencilRef && !stencil.Bind(list, state->stencilRefs, *draw->stencilRef))
+		if (hasAugmentedRoot) {
+			augmentedRoot.emplace();
+			if (!augmentedRoot->Bind(list, *state, draw->callerRootSignature.Get(),
+					draw->iniParamsRootParam, draw->iniParamsIsBuffer, false,
+					draw->callerIniParams.empty() ? nullptr : draw->callerIniParams.data())) {
+				augmentedRoot.reset();
 				return;
+			}
+		}
+		if (pipeline) {
+			if (draw && draw->stencilRef && !stencil.Bind(list, state->stencilRefs, *draw->stencilRef)) {
+				augmentedRoot.reset();
+				return;
+			}
 			original = state->BoundPipeline();
 			list->SetPipelineState(pipeline);
 			DX12RetainRecordedPipelineObject(list, state, pipeline);
-			if (topology != D3D_PRIMITIVE_TOPOLOGY_UNDEFINED && topology != state->ia.primitiveTopology) {
-				originalTopology = state->ia.primitiveTopology;
-				list->IASetPrimitiveTopology(topology);
-			}
 			if (draw && draw->blendFactorMask) {
 				originalFactor = state->blendFactor;
 				auto factor = *originalFactor;
@@ -165,6 +178,10 @@ public:
 				}
 				list->OMSetBlendFactor(factor.data());
 			}
+		}
+		if (effectiveTopology != D3D_PRIMITIVE_TOPOLOGY_UNDEFINED && effectiveTopology != state->ia.primitiveTopology) {
+			originalTopology = state->ia.primitiveTopology;
+			list->IASetPrimitiveTopology(effectiveTopology);
 		}
 		if (draw && draw->viewportOverride.has_value()) {
 			originalViewportCount = state->viewportCount;
@@ -198,9 +215,13 @@ public:
 				for (UINT i = 0; i < count; ++i)
 					wide[i] = { 0, 0, D3D12_VIEWPORT_BOUNDS_MAX, D3D12_VIEWPORT_BOUNDS_MAX };
 				list->RSSetScissorRects(count, wide.data());
-				restoreScissors = true;
+				restoreScissors = !DX12HotPathState::rasterizerDisableScissor.load(std::memory_order_relaxed);
 			} else if (originalScissorCount > 0) {
 				list->RSSetScissorRects(originalScissorCount, originalScissors.data());
+				if (DX12HotPathState::rasterizerDisableScissor.load(std::memory_order_relaxed)) {
+					restoreScissors = true;
+					restoreWideScissors = true;
+				}
 			}
 		}
 		if (draw && (draw->unbindRenderTargets || (draw->outputOverride && draw->outputOverride->Any()))) {
@@ -317,20 +338,30 @@ public:
 			commandList->SetGraphicsRootConstantBufferView(rootParam, origVa);
 		if (restoreViewports && originalViewportCount > 0)
 			commandList->RSSetViewports(originalViewportCount, originalViewports.data());
-		if (restoreScissors && originalScissorCount > 0)
-			commandList->RSSetScissorRects(originalScissorCount, originalScissors.data());
+		if (restoreScissors && originalScissorCount > 0) {
+			if (restoreWideScissors) {
+				std::array<D3D12_RECT, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> wide{};
+				for (UINT i = 0; i < originalScissorCount; ++i)
+					wide[i] = { 0, 0, D3D12_VIEWPORT_BOUNDS_MAX, D3D12_VIEWPORT_BOUNDS_MAX };
+				commandList->RSSetScissorRects(originalScissorCount, wide.data());
+			} else {
+				commandList->RSSetScissorRects(originalScissorCount, originalScissors.data());
+			}
+		}
 		if (originalFactor)
 			commandList->OMSetBlendFactor(originalFactor->data());
 		if (originalTopology != D3D_PRIMITIVE_TOPOLOGY_UNDEFINED)
 			commandList->IASetPrimitiveTopology(originalTopology);
 		if (original)
 			commandList->SetPipelineState(original);
+		augmentedRoot.reset();
 	}
 	explicit operator bool() const { return active; }
 
 private:
 	ID3D12GraphicsCommandList *commandList;
 	bool active = false;
+	std::optional<DX12AugmentedRootBindScope> augmentedRoot;
 	ID3D12PipelineState *original = nullptr;
 	D3D12_PRIMITIVE_TOPOLOGY originalTopology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
 	std::optional<std::array<float, 4>> originalFactor;
@@ -338,6 +369,7 @@ private:
 	UINT originalScissorCount = 0;
 	std::array<D3D12_RECT, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> originalScissors{};
 	bool restoreScissors = false;
+	bool restoreWideScissors = false;
 	UINT originalViewportCount = 0;
 	std::array<D3D12_VIEWPORT, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> originalViewports{};
 	bool restoreViewports = false;
@@ -365,7 +397,7 @@ public:
 	{
 	}
 
-	void ExecuteOriginalDraw(const DX12IaDrawInvocation &draw) const
+	void ExecuteOriginalDraw(const DX12IaDrawInvocation &draw, bool useShaderFixRoot = true) const
 	{
 		if (!commandList || !callbacks)
 			return;
@@ -374,8 +406,23 @@ public:
 		// bindings. No-op probe when nothing is pending (and after a
 		// successful ApplyPending, which supersedes or borrows the entry).
 		DX12ModFlushDrawSrvReplacement(commandList);
-		if (auto *st = DX12CommandListRuntime::GetStatePtrFast(commandList))
+		std::optional<DX12AugmentedRootBindScope> shaderFixRoot;
+		if (auto *st = DX12CommandListRuntime::GetStatePtrFast(commandList)) {
 			++st->depthWriteVersion;
+			if (useShaderFixRoot && !DX12InternalReplayState::IsActive() && !DX12HuntIsShowingOriginal() &&
+				st->boundReplacement && st->boundReplacement->augmentedRootSignature) {
+				DX12InternalReplayScope replay;
+				shaderFixRoot.emplace().Bind(commandList, *st,
+					st->boundReplacement->augmentedRootSignature.Get(),
+					st->boundReplacement->iniParamsRootParam,
+					st->boundReplacement->iniParamsIsBuffer, false);
+			}
+		}
+
+		if (draw.indirectIssuer && *draw.indirectIssuer) {
+			(*draw.indirectIssuer)();
+			return;
+		}
 
 		if (draw.indexed) {
 			if (callbacks->drawIndexedInstanced) {
@@ -691,19 +738,23 @@ public:
 			UINT start = draw.start;
 			INT baseVertex = draw.baseVertex;
 
+			const bool fromCallerIndirect = draw.fromCaller && originalDraw &&
+				originalDraw->indirectIssuer && *originalDraw->indirectIssuer;
 			if (draw.fromCaller) {
 				if (!originalDraw)
 					continue;
-				if (draw.indexed) {
-					count = originalDraw->indexCount;
-					start = originalDraw->firstIndex;
-					baseVertex = originalDraw->baseVertex;
-				} else {
-					count = originalDraw->vertexCount;
-					start = originalDraw->firstVertex;
+				if (!fromCallerIndirect) {
+					if (draw.indexed) {
+						count = originalDraw->indexCount;
+						start = originalDraw->firstIndex;
+						baseVertex = originalDraw->baseVertex;
+					} else {
+						count = originalDraw->vertexCount;
+						start = originalDraw->firstVertex;
+					}
+					if (!count)
+						continue;
 				}
-				if (!count)
-					continue;
 			} else if (draw.autoCount) {
 				if (!draw.explicitInstances && !originalDraw)
 					continue;
@@ -799,6 +850,10 @@ public:
 				if (callbacks->recordReplacementDraw)
 					callbacks->recordReplacementDraw(draw.indexed);
 				draw.indirect->Execute(commandList);
+			} else if (fromCallerIndirect) {
+				if (callbacks->recordReplacementDraw)
+					callbacks->recordReplacementDraw(draw.indexed);
+				(*originalDraw->indirectIssuer)();
 			} else if (draw.indexed) {
 				if (callbacks->drawIndexedInstanced) {
 					if (batch && replacement.draws[batchFirst].directBatchDrawCount)
@@ -2108,7 +2163,20 @@ public:
 				}
 			}
 			const DX12CallerPipelineScope layoutScope(commandList, original);
-			drawExecutor.ExecuteOriginalDraw(draw);
+			if (replacement->useOriginalPipeline && !original.callerPipeline &&
+				runtimeState.boundReplacement && runtimeState.boundGamePipeline) {
+				{
+					DX12InternalReplayScope replay;
+					commandList->SetPipelineState(runtimeState.boundGamePipeline);
+				}
+				drawExecutor.ExecuteOriginalDraw(draw, false);
+				{
+					DX12InternalReplayScope replay;
+					commandList->SetPipelineState(runtimeState.BoundPipeline());
+				}
+			} else {
+				drawExecutor.ExecuteOriginalDraw(draw);
+			}
 			if (originalDirectBatch)
 				DX12ModRestoreOrderedDrawBatch(commandList, *originalDirectBatch);
 			else if (originalSrvs)
@@ -2843,7 +2911,7 @@ public:
 				return false;
 			}
 		}
-		auto StoreBoundDrawNegative = [&]() {
+		auto StoreBoundDrawNegative = [&](bool drawArgsSensitive = true) {
 			DX12_DIAG_QPC(storeBegin);
 			boundDrawCache.Capture(
 				runtimeState.iaEpoch,
@@ -2857,7 +2925,8 @@ public:
 				boundHeapVersion,
 				runtimeState.graphicsRootSignature,
 				draw,
-				false);
+				false,
+				drawArgsSensitive);
 			DX12_PROF_CPU_STAGE(
 				"IaReplacement",
 				"store_bound_negative",
@@ -2925,7 +2994,7 @@ public:
 			// hashes with candidates retain the section-sensitive exact cache.
 			if (DX12ModIaSnapshotDefinitelyAbsent(iaNegHashes)) {
 				DX12_PROF_COUNT("Rm.IaDictionaryReject");
-				StoreBoundDrawNegative();
+				StoreBoundDrawNegative(false);
 				DX12_PROF_STAGE_END(DrawOverride);
 				return false;
 			}
@@ -2945,7 +3014,7 @@ public:
 				// "no candidate" answer may end the draw here; a candidate
 				// verdict still has to run the authoritative match path.
 				if (iaNegHit->noCandidate) {
-					StoreBoundDrawNegative();
+					StoreBoundDrawNegative(false);
 					DX12_PROF_STAGE_END(DrawOverride);
 					return false;
 				}
@@ -2969,7 +3038,7 @@ public:
 				DX12IaStateNegativeCache::Store(
 					&iaNeg, iaNegSignature, iaNegInputs, noCandidate);
 				if (noCandidate) {
-					StoreBoundDrawNegative();
+					StoreBoundDrawNegative(false);
 					DX12_PROF_STAGE_END(DrawOverride);
 					return false;
 				}
@@ -3022,7 +3091,7 @@ public:
 				1,
 				0);
 			DX12_PROF_COUNT("IaHashStateMiss");
-			StoreBoundDrawNegative();
+			StoreBoundDrawNegative(false);
 			DX12_PROF_STAGE_END(DrawOverride);
 			return false;
 		}

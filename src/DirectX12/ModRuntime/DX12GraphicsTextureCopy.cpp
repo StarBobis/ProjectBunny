@@ -606,12 +606,13 @@ std::shared_ptr<const DX12TextureView> DX12DrawTextureCaptureUtils::CaptureCurso
 }
 
 std::shared_ptr<const DX12TextureView> DX12DrawTextureCaptureUtils::ReadBackBuffer(
-	ID3D12Device *device, ID3D12GraphicsCommandList *list, UINT64, bool copy)
+	ID3D12Device *device, ID3D12GraphicsCommandList *list, UINT64, bool copy,
+	DX12BackBufferSelect select)
 {
 	if (!device)
 		return {};
 	Microsoft::WRL::ComPtr<ID3D12Resource> backBuffer;
-	if (!DX12RuntimeState::AcquireCurrentBackBuffer(&backBuffer) || !backBuffer)
+	if (!DX12RuntimeState::AcquireCurrentBackBuffer(&backBuffer, select) || !backBuffer)
 		return {};
 	Microsoft::WRL::ComPtr<ID3D12Device> owner;
 	if (FAILED(backBuffer->GetDevice(IID_PPV_ARGS(&owner))) || owner.Get() != device)

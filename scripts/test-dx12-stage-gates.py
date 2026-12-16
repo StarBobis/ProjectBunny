@@ -14,16 +14,22 @@ spec.loader.exec_module(mcp)
 
 
 def recorded_stages(call):
+    # Let the workload advance through another Present before the fixed trace window.
+    frame = call("status")["present"]
+    mcp.until(lambda: call("status")["present"], lambda current: current > frame)
     call("submit_wake_trace", thread="WakeProbeSemaphore", duration_ms=850,
          cpu_stages=True, descriptor_details=True)
     trace = mcp.until(lambda: call("submit_wake_status"), lambda reply: reply["state"] == "complete")
     stages = set()
+    submits = 0
     offset = 0
     while offset < trace["events"]:
         page = call("submit_wake_events", trace_id=trace["trace_id"], offset=offset)
         mcp.require(page["next_offset"] > offset, page)
         offset = page["next_offset"]
+        submits += sum(row["call"] == "ExecuteCommandLists" for row in page["events"])
         stages.update(s["stage"] for row in page["events"] for s in row.get("cpu_stages", []) if s["calls"])
+    print(json.dumps({"trace": trace["trace_id"], "events": trace["events"], "submits": submits}), flush=True)
     return stages
 
 
@@ -144,9 +150,12 @@ def probe(args, name, ini):
                     mcp.require(not gate_status["physical_mirror_reads"], gate_status)
                 if name == "without_cbv":
                     mcp.require(gates["descriptor_history"]["effective"], gate_status)
+                    # The bridge can be ready before the first INI load resets Hunting.
+                    mcp.until(lambda: call("command_lists"), lambda page: any(
+                        row["name"].lower() == "commandlistcaptureready" for row in page["items"]))
                     hunting = call("status")["hunting"]
                     if not hunting:
-                        call("hotkey", action="toggle_hunting")
+                        mcp.require(call("hotkey", action="toggle_hunting")["hunting"], "enable Hunting for capture")
                     call("capture", metadata_only=True)
                     mcp.until(lambda: call("status"), lambda reply: not reply["frame_analysis_active"])
                     captures = list(work.glob("FrameAnalysis-*/log.jsonl"))
@@ -207,11 +216,13 @@ if __name__ == "__main__":
     parser.add_argument("--native-palette-only", action="store_true")
     args = parser.parse_args()
     common = "[System]\nmcp_enabled = 1\n[Hunting]\nhunting = 2\n"
+    without_cbv = (common + "[Constants]\nglobal $capture_ready = 0\n[CommandListCaptureReady]\n$capture_ready = 1\n"
+                   "[DX12Gates]\ndescriptor_cbv = 0\ndescriptor_mirror = 0\n")
     if args.native_palette_only:
         probe(args, "native_palette", common + "[DX12Gates]\ndescriptor_native_palette_views = 1\n")
         raise SystemExit(0)
     if args.without_cbv_only:
-        probe(args, "without_cbv", common + "[DX12Gates]\ndescriptor_cbv = 0\ndescriptor_mirror = 0\n")
+        probe(args, "without_cbv", without_cbv)
         raise SystemExit(0)
     probe(args, "mirror", common +
           "[DX12Gates]\nmod_execute = 0\ndescriptor_cbv = 0\ndescriptor_copy_ranges = 0\n"
@@ -223,5 +234,5 @@ if __name__ == "__main__":
           "descriptor_version_probe = 0\n")
     probe(args, "hot_reload", common.replace("mcp_enabled = 1", "mcp_enabled = 1\nhunting_hud_only = 1") +
           "[DX12Gates]\ntexture_hash_eager = 0\n")
-    probe(args, "without_cbv", common + "[DX12Gates]\ndescriptor_cbv = 0\ndescriptor_mirror = 0\n")
+    probe(args, "without_cbv", without_cbv)
     probe(args, "native_palette", common + "[DX12Gates]\ndescriptor_native_palette_views = 1\n")

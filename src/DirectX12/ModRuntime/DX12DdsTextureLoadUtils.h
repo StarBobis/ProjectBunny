@@ -103,8 +103,22 @@ public:
 		ID3D12GraphicsCommandList *list = nullptr;
 		UINT64 busyUntilFence = 0; // 0 = never used / free
 		bool everUsed = false;     // first use skips Reset (see below)
+		ID3D12Resource *inFlightDst = nullptr;
+		ID3D12Resource *inFlightSrc = nullptr;
 		ID3D12Resource *unfencedTexture = nullptr;
 		ID3D12Resource *unfencedUpload = nullptr;
+
+		void ReleaseInFlightResources()
+		{
+			if (inFlightSrc) {
+				inFlightSrc->Release();
+				inFlightSrc = nullptr;
+			}
+			if (inFlightDst) {
+				inFlightDst->Release();
+				inFlightDst = nullptr;
+			}
+		}
 
 		void ReleaseUnfencedResources()
 		{
@@ -125,6 +139,7 @@ public:
 	// ExecuteCommandLists wrapper on the game thread under s_uploadLock).
 	inline static UINT64 s_uploadPendingFenceValue = 0;
 	inline static std::atomic<bool> s_uploadHasPending{false};
+	inline static std::atomic<bool> s_uploadHasInFlightResources{false};
 	// A queue only needs one GPU-side wait for a given upload fence value. Keep
 	// the queues alive while the value is pending so a recycled COM address can
 	// never make us incorrectly suppress a required wait.
@@ -160,6 +175,9 @@ public:
 		if (!device)
 			return false;
 		IUnknown *deviceIdentity = DX12Wrapper::Unwrap(device);
+		ID3D12Device *rawDevice = static_cast<ID3D12Device *>(deviceIdentity);
+		if (!rawDevice)
+			return false;
 		if (s_uploadQueue && s_uploadFence &&
 		    s_uploadSlots[0].allocator && s_uploadSlots[0].list) {
 			if (deviceIdentity == s_uploadDevice)
@@ -170,7 +188,7 @@ public:
 		}
 		D3D12_COMMAND_QUEUE_DESC queueDesc = {};
 		queueDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-		HRESULT hr = device->CreateCommandQueue(
+		HRESULT hr = rawDevice->CreateCommandQueue(
 			&queueDesc, IID_PPV_ARGS(&s_uploadQueue));
 		if (FAILED(hr) || !s_uploadQueue) {
 			DX12_LOG("DX12TextureUpload",
@@ -179,7 +197,7 @@ public:
 			return false;
 		}
 		for (UINT i = 0; i < kUploadChannelSlots; ++i) {
-			hr = device->CreateCommandAllocator(
+			hr = rawDevice->CreateCommandAllocator(
 				D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&s_uploadSlots[i].allocator));
 			if (FAILED(hr) || !s_uploadSlots[i].allocator) {
 				DX12_LOG("DX12TextureUpload",
@@ -187,7 +205,7 @@ public:
 					i, hr);
 				goto upload_channel_failed;
 			}
-			hr = device->CreateCommandList(
+			hr = rawDevice->CreateCommandList(
 				0, D3D12_COMMAND_LIST_TYPE_DIRECT, s_uploadSlots[i].allocator,
 				nullptr, IID_PPV_ARGS(&s_uploadSlots[i].list));
 			if (FAILED(hr) || !s_uploadSlots[i].list) {
@@ -197,7 +215,7 @@ public:
 				goto upload_channel_failed;
 			}
 		}
-		hr = device->CreateFence(
+		hr = rawDevice->CreateFence(
 			0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&s_uploadFence));
 		if (FAILED(hr) || !s_uploadFence) {
 			DX12_LOG("DX12TextureUpload",
@@ -251,11 +269,60 @@ public:
 		return completed;
 	}
 
+	static void ReleaseCompletedSlotResourcesLocked(UINT64 completedValue)
+	{
+		bool anyInFlight = false;
+		for (UploadChannelSlot &slot : s_uploadSlots) {
+			if (slot.inFlightSrc || slot.inFlightDst) {
+				if (slot.busyUntilFence == 0 || completedValue >= slot.busyUntilFence) {
+					slot.ReleaseInFlightResources();
+					// Reset the completed upload allocator/list immediately so neither
+					// D3D12 nor the command-list wrapper retains references to staging
+					// UPLOAD buffers or retired DEFAULT targets after fence completion.
+					if (slot.everUsed && slot.allocator && slot.list) {
+						if (SUCCEEDED(slot.allocator->Reset()) &&
+						    SUCCEEDED(slot.list->Reset(slot.allocator, nullptr))) {
+							slot.everUsed = false;
+							slot.busyUntilFence = 0;
+						}
+					}
+				} else {
+					anyInFlight = true;
+				}
+			}
+		}
+		s_uploadHasInFlightResources.store(anyInFlight, std::memory_order_release);
+	}
+
+	static void DrainCompletedUploads()
+	{
+		if (!s_uploadHasInFlightResources.load(std::memory_order_acquire) &&
+		    !s_uploadHasPending.load(std::memory_order_acquire))
+			return;
+		if (t_uploadSubmitInLock)
+			return;
+		AcquireSRWLockExclusive(&s_uploadLock);
+		if (s_uploadFence) {
+			const UINT64 completedValue = s_uploadFence->GetCompletedValue();
+			if (completedValue != UINT64_MAX) {
+				ReleaseCompletedSlotResourcesLocked(completedValue);
+				if (s_uploadHasPending.load(std::memory_order_relaxed) &&
+				    s_uploadPendingFenceValue &&
+				    completedValue >= s_uploadPendingFenceValue) {
+					s_uploadHasPending.store(false, std::memory_order_release);
+					ClearUploadQueueWaitsLocked();
+				}
+			}
+		}
+		ReleaseSRWLockExclusive(&s_uploadLock);
+	}
+
 	// ExecuteCommandLists has already accepted the operands. A failed signal
 	// must protect their lifetime without publishing a wait to any consumer.
 	static bool FinishUploadLocked(UploadChannelSlot &slot, ID3D12Resource *texture,
 		ID3D12Resource *upload, UINT64 value, HRESULT signal)
 	{
+		slot.ReleaseInFlightResources();
 		slot.busyUntilFence = value;
 		if (FAILED(signal)) {
 			texture->AddRef();
@@ -264,10 +331,157 @@ public:
 			slot.unfencedUpload = upload;
 			return false;
 		}
+		texture->AddRef();
+		upload->AddRef();
+		slot.inFlightDst = texture;
+		slot.inFlightSrc = upload;
+		s_uploadHasInFlightResources.store(true, std::memory_order_release);
 		ClearUploadQueueWaitsLocked();
 		s_uploadPendingFenceValue = value;
 		s_uploadHasPending.store(true, std::memory_order_release);
 		return true;
+	}
+
+	// Caller holds s_uploadLock exclusively on entry; on failure this helper
+	// releases s_uploadLock before returning false.
+	static bool AcquireUploadSlotLocked(ID3D12Device *device, UINT *slotIndexOut)
+	{
+		if (!slotIndexOut || !EnsureUploadChannel(device)) {
+			ReleaseSRWLockExclusive(&s_uploadLock);
+			return false;
+		}
+#if DX12_TIMING_BUILD
+		static bool sWrapStatusLogged = false;
+		if (!sWrapStatusLogged) {
+			sWrapStatusLogged = true;
+			DX12_LOG_FLUSH("DX12TextureUpload",
+				"stage=wrap_status,queue=%p,queueRaw=%p,device=%p,deviceRaw=%p",
+				s_uploadQueue,
+				s_uploadQueue ? DX12Wrapper::Unwrap(s_uploadQueue) : nullptr,
+				device,
+				device ? DX12Wrapper::Unwrap(device) : nullptr);
+		}
+#endif
+
+		// Select under the lock, but never wait for GPU progress while holding
+		// it. Release, wait, then reselect after reacquiring so another
+		// producer can submit work in the meantime.
+		UINT slotIndex = UINT_MAX;
+		for (;;) {
+			UINT64 oldestValue = UINT64_MAX;
+			const UINT64 completedValue = s_uploadFence->GetCompletedValue();
+			if (completedValue == UINT64_MAX) {
+				for (auto &slot : s_uploadSlots) {
+					slot.ReleaseInFlightResources();
+					slot.ReleaseUnfencedResources();
+				}
+				s_uploadHasInFlightResources.store(false, std::memory_order_release);
+				ReleaseSRWLockExclusive(&s_uploadLock);
+				return false;
+			}
+			ReleaseCompletedSlotResourcesLocked(completedValue);
+			for (UINT i = 0; i < kUploadChannelSlots; ++i) {
+				UploadChannelSlot &slot = s_uploadSlots[i];
+				if (slot.unfencedUpload) {
+					if (completedValue < slot.busyUntilFence)
+						continue;
+					slot.ReleaseUnfencedResources();
+				}
+				if (slot.busyUntilFence == 0 || completedValue >= slot.busyUntilFence) {
+					slotIndex = i;
+					break;
+				}
+				if (slot.busyUntilFence < oldestValue)
+					oldestValue = slot.busyUntilFence;
+			}
+			if (slotIndex != UINT_MAX)
+				break;
+
+			if (oldestValue == UINT64_MAX) {
+				oldestValue = ++s_uploadFenceValue;
+				if (FAILED(s_uploadQueue->Signal(s_uploadFence, oldestValue))) {
+					ReleaseSRWLockExclusive(&s_uploadLock);
+					return false;
+				}
+			}
+			ReleaseSRWLockExclusive(&s_uploadLock);
+			DX12MarkStage("upload_slot_wait");
+			const bool completed = WaitUploadFence(oldestValue, 5000);
+			AcquireSRWLockExclusive(&s_uploadLock);
+			if (!completed) {
+				DX12_LOG_FLUSH("DX12TextureUpload",
+					"stage=slot_wait_failed,fenceValue=%llu",
+					static_cast<unsigned long long>(oldestValue));
+				ReleaseSRWLockExclusive(&s_uploadLock);
+				return false;
+			}
+			slotIndex = UINT_MAX;
+		}
+
+		UploadChannelSlot &slot = s_uploadSlots[slotIndex];
+		if (slot.everUsed) {
+			const HRESULT allocatorResetHr = slot.allocator->Reset();
+			const HRESULT listResetHr = slot.list->Reset(slot.allocator, nullptr);
+			if (FAILED(allocatorResetHr) || FAILED(listResetHr)) {
+				DX12_LOG_FLUSH("DX12TextureUpload",
+					"stage=reset_failed,slot=%u,allocatorHr=0x%lx,listHr=0x%lx",
+					slotIndex, allocatorResetHr, listResetHr);
+				ReleaseSRWLockExclusive(&s_uploadLock);
+				return false;
+			}
+		} else {
+			slot.everUsed = true;
+		}
+		*slotIndexOut = slotIndex;
+		return true;
+	}
+
+	static bool ExecuteBufferUpload(
+		ID3D12Device *device,
+		ID3D12Resource *dstBuffer,
+		ID3D12Resource *srcBuffer,
+		UINT64 byteWidth,
+		D3D12_RESOURCE_STATES afterState = D3D12_RESOURCE_STATE_GENERIC_READ)
+	{
+		if (!device || !dstBuffer || !srcBuffer || byteWidth == 0)
+			return false;
+		AcquireSRWLockExclusive(&s_uploadLock);
+		UINT slotIndex = UINT_MAX;
+		if (!AcquireUploadSlotLocked(device, &slotIndex))
+			return false;
+
+		ID3D12Resource *rawDst = static_cast<ID3D12Resource *>(DX12Wrapper::Unwrap(dstBuffer));
+		ID3D12Resource *rawSrc = static_cast<ID3D12Resource *>(DX12Wrapper::Unwrap(srcBuffer));
+		if (!rawDst || !rawSrc) {
+			ReleaseSRWLockExclusive(&s_uploadLock);
+			return false;
+		}
+		UploadChannelSlot &slot = s_uploadSlots[slotIndex];
+		const UINT64 fenceValue = ++s_uploadFenceValue;
+		slot.list->CopyBufferRegion(rawDst, 0, rawSrc, 0, byteWidth);
+		D3D12_RESOURCE_BARRIER barrier = {};
+		barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		barrier.Transition.pResource = rawDst;
+		barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+		barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+		barrier.Transition.StateAfter = afterState;
+		slot.list->ResourceBarrier(1, &barrier);
+		const HRESULT closeHr = slot.list->Close();
+		if (FAILED(closeHr)) {
+			ReleaseSRWLockExclusive(&s_uploadLock);
+			return false;
+		}
+
+		t_uploadSubmitInLock = true;
+		DX12InternalReplayState::Enter();
+		ID3D12CommandList *lists[] = { slot.list };
+		s_uploadQueue->ExecuteCommandLists(1, lists);
+		const HRESULT signalHr = s_uploadQueue->Signal(s_uploadFence, fenceValue);
+		DX12InternalReplayState::Leave();
+		t_uploadSubmitInLock = false;
+		const bool submitted = FinishUploadLocked(slot, rawDst, rawSrc, fenceValue, signalHr);
+		ReleaseSRWLockExclusive(&s_uploadLock);
+		return submitted;
 	}
 
 	static bool ExecuteTextureUpload(
@@ -288,136 +502,37 @@ public:
 		AcquireSRWLockExclusive(&s_uploadLock);
 		DX12_LOG("DX12TextureUpload", "stage=lock_acquired,tid=%lu",
 			GetCurrentThreadId());
-		if (!EnsureUploadChannel(device)) {
+		UINT slotIndex = UINT_MAX;
+		if (!AcquireUploadSlotLocked(device, &slotIndex))
+			return false;
+
+		ID3D12Resource *rawTexture = static_cast<ID3D12Resource *>(DX12Wrapper::Unwrap(texture));
+		ID3D12Resource *rawUpload = static_cast<ID3D12Resource *>(DX12Wrapper::Unwrap(upload));
+		if (!rawTexture || !rawUpload) {
 			ReleaseSRWLockExclusive(&s_uploadLock);
 			return false;
 		}
-#if DX12_TIMING_BUILD
-		// One-shot wrap-status probe: the freeze breadcrumbs only line up if
-		// the upload queue bypasses the wrapper flow, which would mean the
-		// queue is raw despite being created on the wrapped device. Say which.
-		static bool sWrapStatusLogged = false;
-		if (!sWrapStatusLogged) {
-			sWrapStatusLogged = true;
-			DX12_LOG_FLUSH("DX12TextureUpload",
-				"stage=wrap_status,queue=%p,queueRaw=%p,device=%p,deviceRaw=%p",
-				s_uploadQueue,
-				s_uploadQueue ? DX12Wrapper::Unwrap(s_uploadQueue) : nullptr,
-				device,
-				device ? DX12Wrapper::Unwrap(device) : nullptr);
-		}
-#endif
-
-		// Select under the lock, but never wait for GPU progress while holding
-		// it. The old DX11-style critical section made every concurrent upload
-		// thread queue behind one fence wait. Release, wait, then reselect after
-		// reacquiring so another producer can submit work in the meantime.
-		UINT slotIndex = UINT_MAX;
-		for (;;) {
-			UINT64 oldestValue = UINT64_MAX;
-			const UINT64 completedValue = s_uploadFence->GetCompletedValue();
-			if (completedValue == UINT64_MAX) {
-				for (auto &slot : s_uploadSlots)
-					slot.ReleaseUnfencedResources();
-				ReleaseSRWLockExclusive(&s_uploadLock);
-				return false;
-			}
-			for (UINT i = 0; i < kUploadChannelSlots; ++i) {
-				UploadChannelSlot &slot = s_uploadSlots[i];
-				if (slot.unfencedUpload) {
-					if (completedValue < slot.busyUntilFence) {
-						// A later successful signal also covers this submission.
-						// Do not wait on a value that might never be signalled.
-						continue;
-					}
-					slot.ReleaseUnfencedResources();
-				}
-				if (slot.busyUntilFence == 0 || completedValue >= slot.busyUntilFence) {
-					slotIndex = i;
-					break;
-				}
-				if (slot.busyUntilFence < oldestValue) {
-					oldestValue = slot.busyUntilFence;
-				}
-			}
-			if (slotIndex != UINT_MAX)
-				break;
-
-			if (oldestValue == UINT64_MAX) {
-				// All slots lost their signals. Re-establish completion on this
-				// queue only; failed texture uploads are never advertised to consumers.
-				oldestValue = ++s_uploadFenceValue;
-				if (FAILED(s_uploadQueue->Signal(s_uploadFence, oldestValue))) {
-					ReleaseSRWLockExclusive(&s_uploadLock);
-					return false;
-				}
-			}
-			// The fence wait is deliberately outside s_uploadLock. No slot is
-			// modified while unlocked, so reselecting after the wait is enough to
-			// preserve allocator/list ownership correctness.
-			ReleaseSRWLockExclusive(&s_uploadLock);
-			DX12MarkStage("upload_slot_wait");
-			const bool completed = WaitUploadFence(oldestValue, 5000);
-			AcquireSRWLockExclusive(&s_uploadLock);
-			if (!completed) {
-				DX12_LOG_FLUSH("DX12TextureUpload",
-					"stage=slot_wait_failed,fenceValue=%llu",
-					static_cast<unsigned long long>(oldestValue));
-				ReleaseSRWLockExclusive(&s_uploadLock);
-				return false;
-			}
-			slotIndex = UINT_MAX;
-		}
-
 		UploadChannelSlot &slot = s_uploadSlots[slotIndex];
 		DX12_LOG("DX12TextureUpload",
 			"stage=slot_selected,slot=%u,everUsed=%d,completed=%llu,tid=%lu",
 			slotIndex, slot.everUsed ? 1 : 0,
 			static_cast<unsigned long long>(s_uploadFence->GetCompletedValue()),
 			GetCurrentThreadId());
-		// Fence allocation, ExecuteCommandLists and Signal stay in ONE
-		// critical section: the fence is a queue timeline, so the signal
-		// order must match the allocation order. A previous revision
-		// allocated the value under the lock but submitted outside it, which
-		// let two concurrent loaders signal out of order (5 after 6) - the
-		// game queue's GPU-side Wait on value 6 then never completed and the
-		// render thread went silent forever. The lock is safe to hold here
-		// because DX12UploadChannelWaitOnQueue exempts the upload queue
-		// itself before touching s_uploadLock.
 		const UINT64 fenceValue = ++s_uploadFenceValue;
-		if (slot.everUsed) {
-			// Reuse: the previous list is closed and the fence check above
-			// guarantees the GPU finished with it, so Reset is legal here.
-			const HRESULT allocatorResetHr = slot.allocator->Reset();
-			const HRESULT listResetHr = slot.list->Reset(slot.allocator, nullptr);
-			if (FAILED(allocatorResetHr) || FAILED(listResetHr)) {
-				DX12_LOG_FLUSH("DX12TextureUpload",
-					"stage=reset_failed,slot=%u,allocatorHr=0x%lx,listHr=0x%lx",
-					slotIndex, allocatorResetHr, listResetHr);
-				ReleaseSRWLockExclusive(&s_uploadLock);
-				return false;
-			}
-		} else {
-			// First use: a freshly created command list is already in the
-			// recording state and its allocator must NOT be reset while the
-			// list is recording (Reset returns E_FAIL on strict drivers).
-			// Record directly into the initial recording state.
-			slot.everUsed = true;
-		}
 		for (UINT index = 0; index < subresourceCount; ++index) {
 			D3D12_TEXTURE_COPY_LOCATION dst = {};
-			dst.pResource = texture;
+			dst.pResource = rawTexture;
 			dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
 			dst.SubresourceIndex = index;
 			D3D12_TEXTURE_COPY_LOCATION src = {};
-			src.pResource = upload;
+			src.pResource = rawUpload;
 			src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
 			src.PlacedFootprint = layouts[index];
 			slot.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
 		}
 		D3D12_RESOURCE_BARRIER barrier = {};
 		barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-		barrier.Transition.pResource = texture;
+		barrier.Transition.pResource = rawTexture;
 		barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
 		barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
 		barrier.Transition.StateAfter = DX12ModTextureReadState;
@@ -435,13 +550,6 @@ public:
 			slotIndex, static_cast<unsigned long long>(fenceValue),
 			GetCurrentThreadId());
 
-		// Async submit: no CPU wait. The game's queue waits on this fence
-		// before its next ExecuteCommandLists, so the texture is in SRV
-		// state before any game work that references it runs. The wrapper
-		// sees this submission: the thread-local flag keeps its upload-wait
-		// bookkeeping off s_uploadLock (held here), and the internal-replay
-		// scope keeps it off the capture/hunt notify paths, which are not
-		// safe to enter with the lock held either.
 		t_uploadSubmitInLock = true;
 		DX12InternalReplayState::Enter();
 		DX12MarkStage("upload_submit");
@@ -450,7 +558,7 @@ public:
 		const HRESULT signalHr = s_uploadQueue->Signal(s_uploadFence, fenceValue);
 		DX12InternalReplayState::Leave();
 		t_uploadSubmitInLock = false;
-		const bool submitted = FinishUploadLocked(slot, texture, upload, fenceValue, signalHr);
+		const bool submitted = FinishUploadLocked(slot, rawTexture, rawUpload, fenceValue, signalHr);
 		ReleaseSRWLockExclusive(&s_uploadLock);
 		if (!submitted)
 			DX12_LOG_FLUSH("DX12TextureUpload", "stage=signal_failed,hr=0x%lx", signalHr);
@@ -694,8 +802,14 @@ public:
 			"stage=tail_uploaded,resource=%S", resource->name.c_str());
 #endif
 
+		// Staging upload ownership transferred to the upload channel slot until
+		// the upload fence completes; drop our ref now so huge textures do not
+		// pin GBs of UPLOAD-heap memory for the entire session.
+		upload->Release();
+		upload = nullptr;
+
 		resource->drawSrvTextureResource = texture;
-		resource->drawSrvUploadResource = upload;
+		resource->drawSrvUploadResource = nullptr;
 		resource->drawSrvHeap = srvHeap;
 		resource->drawSrvCpu = srvCpu;
 		resource->drawSrvFormat = info.format;
@@ -708,7 +822,7 @@ public:
 		resource->drawSrvDimension = view.ViewDimension;
 		device->CreateShaderResourceView(texture, &view, srvCpu);
 		auto primary = std::make_shared<DX12TextureView>(device, texture, view, srvHeap, 0);
-		primary->fileUpload = upload;
+		primary->isFileTexture = true;
 		resource->primaryTextureView = std::move(primary);
 #if DX12_TIMING_BUILD
 		DX12MarkStage("tex_srv_created");

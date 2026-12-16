@@ -1,7 +1,9 @@
-// DX12ShaderHunt: hunt state, stage/IA navigation and skip logic.
+// DX12ShaderHunt: hunt state, simultaneous multi-target navigation, marking modes/actions and show_original.
 // Split from DX12ShaderTools.cpp; implementation unit for its module.
 #include "DX12Core.h"
 #include "IniHuntingMode.h"
+#include "Config/DX12ShaderDirectory.h"
+#include "crc32c.h"
 #include <mutex>
 #include "DX12Hooks.h"
 #include "DX12Tracking.h"
@@ -16,6 +18,10 @@
 #include <string.h>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <filesystem>
 #include <iterator>
 #include <map>
 #include <new>
@@ -26,7 +32,21 @@
 #include <utility>
 #include <vector>
 
+namespace {
 
+constexpr uint32_t kCatVS = 1u << 0;
+constexpr uint32_t kCatPS = 1u << 1;
+constexpr uint32_t kCatCS = 1u << 2;
+constexpr uint32_t kCatGS = 1u << 3;
+constexpr uint32_t kCatDS = 1u << 4;
+constexpr uint32_t kCatHS = 1u << 5;
+constexpr uint32_t kCatIB = 1u << 6;
+constexpr uint32_t kCatVB = 1u << 7;
+constexpr uint32_t kCatRT = 1u << 8;
+
+constexpr uint32_t kCatGraphicsShaders = kCatVS | kCatPS | kCatGS | kCatDS | kCatHS;
+constexpr uint32_t kCatGraphicsAny = kCatGraphicsShaders | kCatIB | kCatVB | kCatRT;
+constexpr uint32_t kCatAllShaders = kCatGraphicsShaders | kCatCS;
 
 struct StageSelection
 {
@@ -34,6 +54,7 @@ struct StageSelection
 	UINT64 selectedHash = 0;
 	size_t selected = 0;
 	bool armed = false;
+	int pendingDirection = 0;
 };
 
 struct IaVisit
@@ -47,6 +68,23 @@ struct IaSelection
 	std::map<uint32_t, IaVisit> active;
 	uint32_t selectedHash = 0;
 	size_t selectedPosition = 0;
+	int pendingDirection = 0;
+};
+
+struct RtVisit
+{
+	uint32_t displayHash = 0;
+	UINT64 lastSubmittedPresent = 0;
+};
+
+struct RtSelection
+{
+	// Keyed by unwrapped ID3D12Resource* identity (never dereferenced) so two
+	// render targets with identical descriptions remain individually selectable.
+	std::map<uintptr_t, RtVisit> active;
+	uintptr_t selectedKey = 0;
+	size_t selectedPosition = 0;
+	int pendingDirection = 0;
 };
 
 struct HuntIaBuffer
@@ -65,50 +103,84 @@ struct HuntCommandListVisits
 	std::set<UINT64> vs;
 	std::set<UINT64> ps;
 	std::set<UINT64> cs;
+	std::set<UINT64> gs;
+	std::set<UINT64> ds;
+	std::set<UINT64> hs;
 	std::map<uint32_t, uint32_t> ib;
 	std::map<uint32_t, uint32_t> vb;
+	uint32_t vbSlotMask = 0;
+	std::map<uintptr_t, uint32_t> rt;
 };
 
-static SRWLOCK gHuntLock = SRWLOCK_INIT;
-static std::atomic<unsigned> gHuntingMode{HUNTING_MODE_DISABLED};
-static std::mutex gHuntingModeMutex;
-static bool gHuntingKeysEnabled = true; // protected by gHuntingModeMutex
-// Sharded per-list visit accumulators. DX11 assumed single-threaded
-// recording, so one global map + one global lock worked; under DX12 every
-// recording thread's every draw queued on the single gHuntLock. Visits are
-// keyed by command list and each access targets exactly one list, so shard
-// the map by list pointer: record paths only take their shard's lock,
-// cutting cross-thread contention to same-shard collisions (1/64).
+struct PendingMarkSnapshot
+{
+	UINT64 hash = 0;
+	const char *shortType = "";
+	bool is64Bit = true;
+};
+
+struct RtDescHashPayload
+{
+	UINT dimension = 0;
+	UINT64 width = 0;
+	UINT height = 0;
+	UINT16 depthOrArray = 0;
+	UINT16 mipLevels = 0;
+	UINT format = 0;
+	UINT sampleCount = 0;
+	UINT sampleQuality = 0;
+	UINT flags = 0;
+};
+
 static constexpr size_t kHuntVisitsShardCount = 64;
 struct HuntVisitsShard
 {
 	SRWLOCK lock = SRWLOCK_INIT;
-	std::unordered_map<ID3D12GraphicsCommandList*, HuntCommandListVisits> entries;
+	std::unordered_map<ID3D12GraphicsCommandList *, HuntCommandListVisits> entries;
 };
-static HuntVisitsShard gHuntVisitsShards[kHuntVisitsShardCount];
 
-static HuntVisitsShard &HuntVisitsShardFor(ID3D12GraphicsCommandList *commandList)
+SRWLOCK gHuntLock = SRWLOCK_INIT;
+std::atomic<unsigned> gHuntingMode{ HUNTING_MODE_DISABLED };
+std::mutex gHuntingModeMutex;
+bool gHuntingKeysEnabled = true; // protected by gHuntingModeMutex
+HuntVisitsShard gHuntVisitsShards[kHuntVisitsShardCount];
+
+StageSelection gVS;
+StageSelection gPS;
+StageSelection gCS;
+StageSelection gGS;
+StageSelection gDS;
+StageSelection gHS;
+IaSelection gIB;
+IaSelection gVB;
+RtSelection gRT;
+int gSelectedVbSlot = -1; // -1 = all slots, 0..31 = filtered single VB slot
+uint32_t gObservedVbSlotMask = 0;
+std::atomic<uint32_t> gActiveCategories{ 0 };
+UINT64 gPresentFrames = 0;
+int gBufferHashLifetime = -1;
+UINT64 gLastOverlayStatsFrame = 0;
+std::atomic<bool> gVerboseOverlay{ false };
+std::atomic<bool> gTuneEnabled{ false };
+float gTuneStep = 1.0f;
+float gTuneValues[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+
+std::atomic<uint32_t> gMarkingMode{ static_cast<uint32_t>(DX12HuntMarkingMode::Skip) };
+std::optional<DX12HuntMarkingMode> gLastConfiguredMarkingMode; // protected by gHuntingModeMutex
+std::atomic<uint32_t> gMarkingActions{ DX12HuntMarkingAction::Default };
+std::atomic<bool> gShowOriginal{ false };
+
+std::wstring gLastMarkedHash; // protected by gHuntLock
+std::optional<PendingMarkSnapshot> gPendingMarkSnapshot; // protected by gHuntLock
+std::atomic<bool> gHasPendingMarkSnapshot{ false };
+
+HuntVisitsShard &HuntVisitsShardFor(ID3D12GraphicsCommandList *commandList)
 {
 	const UINT_PTR key = reinterpret_cast<UINT_PTR>(commandList);
 	return gHuntVisitsShards[(key >> 4) % kHuntVisitsShardCount];
 }
 
-static StageSelection gVS;
-static StageSelection gPS;
-static StageSelection gCS;
-static IaSelection gIB;
-static IaSelection gVB;
-static std::atomic<HuntCopyTarget> gSearchTarget{HuntCopyTarget::None};
-static int gPendingDirection = 0; // protected by gHuntLock
-static UINT64 gPresentFrames = 0;
-static int gBufferHashLifetime = -1;
-static UINT64 gLastOverlayStatsFrame = 0;
-static std::atomic<bool> gVerboseOverlay{false};
-static std::atomic<bool> gTuneEnabled{false};
-static float gTuneStep = 1.0f;
-static float gTuneValues[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
-
-static HuntIaBuffer MakeIaView(
+HuntIaBuffer MakeIaView(
 	const char *role, UINT slot, UINT64 gpuVa, UINT size, UINT stride, UINT format)
 {
 	HuntIaBuffer buffer;
@@ -116,7 +188,6 @@ static HuntIaBuffer MakeIaView(
 	buffer.slot = slot;
 	if (!gpuVa || !size)
 		return buffer;
-
 	buffer.gpuVa = gpuVa;
 	buffer.size = size;
 	buffer.stride = stride;
@@ -124,12 +195,33 @@ static HuntIaBuffer MakeIaView(
 	buffer.valid = true;
 	return buffer;
 }
-static UINT64 SelectedHashLocked(const StageSelection &stage)
+
+uint32_t ComputeRtDisplayHash(const DX12OutputDescriptor &out)
+{
+	if (out.descriptor.huntHash)
+		return out.descriptor.huntHash;
+	if (out.descriptor.hasResourceDesc) {
+		const auto &d = out.descriptor.resourceDesc;
+		const RtDescHashPayload payload{
+			static_cast<UINT>(d.Dimension), d.Width, d.Height, d.DepthOrArraySize,
+			d.MipLevels, static_cast<UINT>(d.Format), d.SampleDesc.Count,
+			d.SampleDesc.Quality, static_cast<UINT>(d.Flags)
+		};
+		const uint32_t h = crc32c_append(0u, reinterpret_cast<const uint8_t *>(&payload), sizeof(payload));
+		if (h)
+			return h;
+	}
+	const uintptr_t ptr = reinterpret_cast<uintptr_t>(out.descriptor.resource);
+	const uint32_t h = crc32c_append(0u, reinterpret_cast<const uint8_t *>(&ptr), sizeof(ptr));
+	return h ? h : 1u;
+}
+
+UINT64 SelectedHashLocked(const StageSelection &stage)
 {
 	return stage.selectedHash;
 }
 
-static void AddVisitedLocked(StageSelection &stage, UINT64 hash)
+void AddVisitedLocked(StageSelection &stage, UINT64 hash)
 {
 	if (!hash)
 		return;
@@ -139,17 +231,14 @@ static void AddVisitedLocked(StageSelection &stage, UINT64 hash)
 	DX12_PROF_COUNT("Rm.HuntVisitedWrite");
 }
 
-static uint32_t IaSelectionHash(const HuntIaBuffer &buffer, uint32_t *viewHash = nullptr)
+uint32_t IaSelectionHash(const HuntIaBuffer &buffer, uint32_t *viewHash = nullptr)
 {
 	DX12BufferResourceSummary summary;
 	if (!buffer.valid || !DX12ResolveBufferResourceByGpuVa(buffer.gpuVa, buffer.size, &summary))
 		return 0;
-	// Match the underlying buffer layout across frame copies and ring views.
-	// Physical resource identities rotate even when the Hunting hash agrees.
 	const uint32_t selectionHash = DX12HashIaBufferContentView(summary.gpuVirtualAddress,
 		buffer.size, buffer.stride, buffer.format, 0);
 	if (viewHash && selectionHash) {
-		// The UI and clipboard still need a hash that matches the actual view.
 		*viewHash = summary.gpuVirtualAddress == buffer.gpuVa && buffer.slot == 0 ?
 			selectionHash : DX12HashIaBufferContentView(
 				buffer.gpuVa, buffer.size, buffer.stride, buffer.format, buffer.slot);
@@ -157,9 +246,8 @@ static uint32_t IaSelectionHash(const HuntIaBuffer &buffer, uint32_t *viewHash =
 	return selectionHash;
 }
 
-static void ExpireInactiveIaLocked(IaSelection &selection)
+void ExpireInactiveIaLocked(IaSelection &selection)
 {
-	// The first Present accounts for the frame that submitted the buffer.
 	const UINT64 retained = static_cast<UINT64>(gBufferHashLifetime) + 1;
 	const size_t removed = std::erase_if(selection.active, [retained](const auto &entry) {
 		return gPresentFrames - entry.second.lastSubmittedPresent > retained;
@@ -175,10 +263,27 @@ static void ExpireInactiveIaLocked(IaSelection &selection)
 	}
 }
 
-static void PublishIaVisitsLocked(IaSelection &selection, const std::map<uint32_t, uint32_t> &visits)
+void ExpireInactiveRtLocked(RtSelection &selection)
+{
+	const UINT64 retained = static_cast<UINT64>(gBufferHashLifetime) + 1;
+	const size_t removed = std::erase_if(selection.active, [retained](const auto &entry) {
+		return gPresentFrames - entry.second.lastSubmittedPresent > retained;
+	});
+	if (!removed || !selection.selectedPosition)
+		return;
+	const auto selected = selection.active.find(selection.selectedKey);
+	if (selected == selection.active.end()) {
+		selection.selectedKey = 0;
+		selection.selectedPosition = 0;
+	} else {
+		selection.selectedPosition = static_cast<size_t>(std::distance(selection.active.begin(), selected)) + 1;
+	}
+}
+
+void PublishIaVisitsLocked(IaSelection &selection, const std::map<uint32_t, uint32_t> &visits)
 {
 	for (const auto &[selectionHash, viewHash] : visits) {
-		const auto [item, inserted] = selection.active.try_emplace(selectionHash, IaVisit{viewHash, gPresentFrames});
+		const auto [item, inserted] = selection.active.try_emplace(selectionHash, IaVisit{ viewHash, gPresentFrames });
 		item->second.lastSubmittedPresent = gPresentFrames;
 		if (inserted && selection.selectedPosition && selectionHash < selection.selectedHash)
 			++selection.selectedPosition;
@@ -186,36 +291,68 @@ static void PublishIaVisitsLocked(IaSelection &selection, const std::map<uint32_
 	}
 }
 
-static void SetSearchTargetLocked(HuntCopyTarget target)
+void PublishRtVisitsLocked(RtSelection &selection, const std::map<uintptr_t, uint32_t> &visits)
 {
-	if (gSearchTarget.load(std::memory_order_relaxed) == target)
-		return;
+	for (const auto &[key, displayHash] : visits) {
+		const auto [item, inserted] = selection.active.try_emplace(key, RtVisit{ displayHash, gPresentFrames });
+		item->second.lastSubmittedPresent = gPresentFrames;
+		if (inserted && selection.selectedPosition && key < selection.selectedKey)
+			++selection.selectedPosition;
+		DX12_PROF_COUNT("Rm.HuntVisitedWrite");
+	}
+}
+
+void ClearAllSelectionsLocked()
+{
 	gVS = StageSelection();
 	gPS = StageSelection();
 	gCS = StageSelection();
+	gGS = StageSelection();
+	gDS = StageSelection();
+	gHS = StageSelection();
 	gIB = IaSelection();
 	gVB = IaSelection();
-	gPendingDirection = 0;
-	gSearchTarget.store(target, std::memory_order_release);
+	gRT = RtSelection();
+	gSelectedVbSlot = -1;
+	gObservedVbSlotMask = 0;
+	gActiveCategories.store(0, std::memory_order_release);
 }
 
-static size_t DisplayIndexLocked(const StageSelection &stage)
+size_t DisplayIndexLocked(const StageSelection &stage)
 {
 	return stage.armed && !stage.visited.empty() ? stage.selected + 1 : 0;
 }
 
-static size_t DisplayIndexLocked(const IaSelection &selection)
+size_t DisplayIndexLocked(const IaSelection &selection)
 {
 	return selection.selectedPosition;
 }
 
-static uint32_t SelectedIaHashLocked(const IaSelection &selection)
+size_t DisplayIndexLocked(const RtSelection &selection)
+{
+	return selection.selectedPosition;
+}
+
+uint32_t SelectedIaHashLocked(const IaSelection &selection)
 {
 	auto it = selection.active.find(selection.selectedHash);
 	return it != selection.active.end() ? it->second.viewHash : 0;
 }
 
-static void AdvanceStage(StageSelection &stage, HuntCopyTarget target, const char *stageName, int delta)
+uint32_t SelectedRtHashLocked(const RtSelection &selection)
+{
+	auto it = selection.active.find(selection.selectedKey);
+	return it != selection.active.end() ? it->second.displayHash : 0;
+}
+
+void ActivateCategoryLocked(uint32_t categoryBit)
+{
+	const uint32_t prev = gActiveCategories.load(std::memory_order_relaxed);
+	if (!(prev & categoryBit))
+		gActiveCategories.store(prev | categoryBit, std::memory_order_release);
+}
+
+void AdvanceStage(StageSelection &stage, uint32_t categoryBit, const char *stageName, int delta)
 {
 	if (!DX12HuntIsEnabled())
 		return;
@@ -228,7 +365,7 @@ static void AdvanceStage(StageSelection &stage, HuntCopyTarget target, const cha
 		ReleaseSRWLockExclusive(&gHuntLock);
 		return;
 	}
-	SetSearchTargetLocked(target);
+	ActivateCategoryLocked(categoryBit);
 	if (!stage.visited.empty()) {
 		const size_t size = stage.visited.size();
 		auto current = stage.visited.find(stage.selectedHash);
@@ -246,9 +383,9 @@ static void AdvanceStage(StageSelection &stage, HuntCopyTarget target, const cha
 		}
 		stage.selectedHash = *current;
 		stage.armed = true;
-		gPendingDirection = 0;
+		stage.pendingDirection = 0;
 	} else {
-		gPendingDirection = delta;
+		stage.pendingDirection = delta;
 	}
 	selected = DisplayIndexLocked(stage);
 	count = stage.visited.size();
@@ -259,7 +396,7 @@ static void AdvanceStage(StageSelection &stage, HuntCopyTarget target, const cha
 		stageName, selected, count, static_cast<unsigned long long>(hash));
 }
 
-static void AdvanceIa(IaSelection &selection, HuntCopyTarget target, const char *stageName, int delta)
+void AdvanceIa(IaSelection &selection, uint32_t categoryBit, const char *stageName, int delta)
 {
 	if (!DX12HuntIsEnabled())
 		return;
@@ -272,7 +409,7 @@ static void AdvanceIa(IaSelection &selection, HuntCopyTarget target, const char 
 		ReleaseSRWLockExclusive(&gHuntLock);
 		return;
 	}
-	SetSearchTargetLocked(target);
+	ActivateCategoryLocked(categoryBit);
 	if (!selection.active.empty()) {
 		auto it = selection.active.find(selection.selectedHash);
 		if (it == selection.active.end()) {
@@ -286,9 +423,9 @@ static void AdvanceIa(IaSelection &selection, HuntCopyTarget target, const char 
 		}
 		selection.selectedHash = it->first;
 		selection.selectedPosition = static_cast<size_t>(std::distance(selection.active.begin(), it)) + 1;
-		gPendingDirection = 0;
+		selection.pendingDirection = 0;
 	} else {
-		gPendingDirection = delta;
+		selection.pendingDirection = delta;
 	}
 	selected = DisplayIndexLocked(selection);
 	count = selection.active.size();
@@ -299,7 +436,91 @@ static void AdvanceIa(IaSelection &selection, HuntCopyTarget target, const char 
 		stageName, selected, count, hash);
 }
 
-static HuntIaBuffer HuntIndexView(const DX12ActiveIaState &ia)
+void AdvanceRt(int delta)
+{
+	if (!DX12HuntIsEnabled())
+		return;
+
+	size_t selected = 0;
+	size_t count = 0;
+	uint32_t hash = 0;
+	AcquireSRWLockExclusive(&gHuntLock);
+	if (!DX12HuntIsEnabled()) {
+		ReleaseSRWLockExclusive(&gHuntLock);
+		return;
+	}
+	ActivateCategoryLocked(kCatRT);
+	if (!gRT.active.empty()) {
+		auto it = gRT.active.find(gRT.selectedKey);
+		if (it == gRT.active.end()) {
+			it = delta < 0 ? std::prev(gRT.active.end()) : gRT.active.begin();
+		} else if (delta < 0) {
+			it = it == gRT.active.begin() ? std::prev(gRT.active.end()) : std::prev(it);
+		} else {
+			++it;
+			if (it == gRT.active.end())
+				it = gRT.active.begin();
+		}
+		gRT.selectedKey = it->first;
+		gRT.selectedPosition = static_cast<size_t>(std::distance(gRT.active.begin(), it)) + 1;
+		gRT.pendingDirection = 0;
+	} else {
+		gRT.pendingDirection = delta;
+	}
+	selected = DisplayIndexLocked(gRT);
+	count = gRT.active.size();
+	hash = SelectedRtHashLocked(gRT);
+	ReleaseSRWLockExclusive(&gHuntLock);
+	DX12_LOG("DX12HuntSelect",
+		"target=RT,selected=%zu,count=%zu,hash=%08x",
+		selected, count, hash);
+}
+
+void AdvanceVbSlot(int delta)
+{
+	if (!DX12HuntIsEnabled())
+		return;
+
+	int nextSlot = -1;
+	AcquireSRWLockExclusive(&gHuntLock);
+	if (!DX12HuntIsEnabled()) {
+		ReleaseSRWLockExclusive(&gHuntLock);
+		return;
+	}
+	ActivateCategoryLocked(kCatVB);
+	std::vector<int> slots;
+	slots.push_back(-1);
+	if (gObservedVbSlotMask) {
+		for (int s = 0; s < 32; ++s) {
+			if (gObservedVbSlotMask & (1u << s))
+				slots.push_back(s);
+		}
+	} else {
+		for (int s = 0; s < 32; ++s)
+			slots.push_back(s);
+	}
+	auto it = std::find(slots.begin(), slots.end(), gSelectedVbSlot);
+	size_t idx = it == slots.end() ? 0 : static_cast<size_t>(it - slots.begin());
+	if (delta < 0)
+		idx = (idx + slots.size() - 1) % slots.size();
+	else
+		idx = (idx + 1) % slots.size();
+	gSelectedVbSlot = slots[idx];
+	nextSlot = gSelectedVbSlot;
+	// Reset VB candidate list so the new slot filter repopulates cleanly.
+	gVB = IaSelection();
+	ReleaseSRWLockExclusive(&gHuntLock);
+
+	wchar_t status[64];
+	if (nextSlot < 0)
+		swprintf_s(status, L"VB slot filter: all");
+	else
+		swprintf_s(status, L"VB slot filter: vb%d", nextSlot);
+	DX12OverlayStatusState::SetTemporary(status, 2000);
+	DX12_LOG("DX12HuntVbSlot", "slot=%d", nextSlot);
+}
+
+HuntIaBuffer HuntIndexView(const DX12ActiveIaState &ia)
 {
 	if (!ia.hasIndexBuffer)
 		return {};
@@ -308,7 +529,7 @@ static HuntIaBuffer HuntIndexView(const DX12ActiveIaState &ia)
 		static_cast<UINT>(view.Format));
 }
 
-static HuntIaBuffer HuntVertexView(const DX12ActiveIaState &ia, UINT slot)
+HuntIaBuffer HuntVertexView(const DX12ActiveIaState &ia, UINT slot)
 {
 	if (!ia.hasVertexBuffer[slot])
 		return {};
@@ -316,19 +537,168 @@ static HuntIaBuffer HuntVertexView(const DX12ActiveIaState &ia, UINT slot)
 	return MakeIaView("VB", slot, view.BufferLocation, view.SizeInBytes, view.StrideInBytes, 0);
 }
 
-
-static bool PsoShouldSkip(ID3D12PipelineState *pipelineState, bool dispatch, UINT64 vs, UINT64 ps, UINT64 cs)
+void FinishPendingHuntSelection(StageSelection &stage)
 {
-	DX12PsoShaderInfo info = {};
-	if (!pipelineState || !DX12GetPipelineStateShaderInfo(pipelineState, &info))
-		return false;
-
-	if (dispatch)
-		return cs && info.hasCS && info.cs == cs;
-
-	return (vs && info.hasVS && info.vs == vs) ||
-		(ps && info.hasPS && info.ps == ps);
+	if (!stage.pendingDirection || stage.visited.empty())
+		return;
+	stage.selected = stage.pendingDirection < 0 ? stage.visited.size() - 1 : 0;
+	stage.selectedHash = stage.pendingDirection < 0 ? *stage.visited.rbegin() : *stage.visited.begin();
+	stage.armed = true;
+	stage.pendingDirection = 0;
 }
+
+void FinishPendingHuntSelection(IaSelection &selection)
+{
+	if (!selection.pendingDirection || selection.active.empty())
+		return;
+	const auto it = selection.pendingDirection < 0 ? std::prev(selection.active.end()) : selection.active.begin();
+	selection.selectedHash = it->first;
+	selection.selectedPosition = selection.pendingDirection < 0 ? selection.active.size() : 1;
+	selection.pendingDirection = 0;
+}
+
+void FinishPendingHuntSelection(RtSelection &selection)
+{
+	if (!selection.pendingDirection || selection.active.empty())
+		return;
+	const auto it = selection.pendingDirection < 0 ? std::prev(selection.active.end()) : selection.active.begin();
+	selection.selectedKey = it->first;
+	selection.selectedPosition = selection.pendingDirection < 0 ? selection.active.size() : 1;
+	selection.pendingDirection = 0;
+}
+
+DX12HuntDrawAction ModeToDrawAction(DX12HuntMarkingMode mode, bool isDispatch)
+{
+	switch (mode) {
+	case DX12HuntMarkingMode::Skip:
+		return DX12HuntDrawAction::Skip;
+	case DX12HuntMarkingMode::Original:
+		return DX12HuntDrawAction::Original;
+	case DX12HuntMarkingMode::Pink:
+		return isDispatch ? DX12HuntDrawAction::Skip : DX12HuntDrawAction::Pink;
+	case DX12HuntMarkingMode::Zero:
+		return isDispatch ? DX12HuntDrawAction::Skip : DX12HuntDrawAction::Zero;
+	case DX12HuntMarkingMode::Mono:
+	default:
+		return DX12HuntDrawAction::Normal;
+	}
+}
+
+bool CopyWideTextToClipboard(const wchar_t *text)
+{
+	if (!text || !text[0])
+		return false;
+	if (!OpenClipboard(nullptr))
+		return false;
+	EmptyClipboard();
+	const size_t bytes = (wcslen(text) + 1) * sizeof(wchar_t);
+	HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
+	if (!memory) {
+		CloseClipboard();
+		return false;
+	}
+	void *locked = GlobalLock(memory);
+	if (!locked) {
+		GlobalFree(memory);
+		CloseClipboard();
+		return false;
+	}
+	memcpy(locked, text, bytes);
+	GlobalUnlock(memory);
+	if (!SetClipboardData(CF_UNICODETEXT, memory)) {
+		GlobalFree(memory);
+		CloseClipboard();
+		return false;
+	}
+	CloseClipboard();
+	return true;
+}
+
+const wchar_t *CopyTargetDisplayName(HuntCopyTarget target)
+{
+	switch (target) {
+	case HuntCopyTarget::VS: return L"VS";
+	case HuntCopyTarget::PS: return L"PS";
+	case HuntCopyTarget::CS: return L"CS";
+	case HuntCopyTarget::GS: return L"GS";
+	case HuntCopyTarget::DS: return L"DS";
+	case HuntCopyTarget::HS: return L"HS";
+	case HuntCopyTarget::IB: return L"IB";
+	case HuntCopyTarget::VB: return L"VB";
+	case HuntCopyTarget::RT: return L"RT";
+	default: return L"";
+	}
+}
+
+const char *CopyTargetShortName(HuntCopyTarget target)
+{
+	switch (target) {
+	case HuntCopyTarget::VS: return "vs";
+	case HuntCopyTarget::PS: return "ps";
+	case HuntCopyTarget::CS: return "cs";
+	case HuntCopyTarget::GS: return "gs";
+	case HuntCopyTarget::DS: return "ds";
+	case HuntCopyTarget::HS: return "hs";
+	case HuntCopyTarget::IB: return "ib";
+	case HuntCopyTarget::VB: return "vb";
+	case HuntCopyTarget::RT: return "rt";
+	default: return "";
+	}
+}
+
+bool IsShaderCopyTarget(HuntCopyTarget target)
+{
+	return target == HuntCopyTarget::VS || target == HuntCopyTarget::PS ||
+		target == HuntCopyTarget::CS || target == HuntCopyTarget::GS ||
+		target == HuntCopyTarget::DS || target == HuntCopyTarget::HS;
+}
+
+void SetHuntingModeLocked(unsigned next)
+{
+	const bool enabled = next == HUNTING_MODE_ENABLED;
+	if (enabled == DX12HuntIsEnabled()) {
+		gHuntingMode.store(next, std::memory_order_release);
+		return;
+	}
+	size_t oldIa = 0;
+	size_t oldIB = 0;
+	size_t oldVB = 0;
+
+	if (enabled) {
+		for (HuntVisitsShard &visitsShard : gHuntVisitsShards) {
+			AcquireSRWLockExclusive(&visitsShard.lock);
+			oldIa += visitsShard.entries.size();
+			visitsShard.entries.clear();
+			ReleaseSRWLockExclusive(&visitsShard.lock);
+		}
+		AcquireSRWLockExclusive(&gHuntLock);
+		oldIB = gIB.active.size();
+		oldVB = gVB.active.size();
+		ClearAllSelectionsLocked();
+		gLastOverlayStatsFrame = gPresentFrames;
+		ReleaseSRWLockExclusive(&gHuntLock);
+		gHuntingMode.store(next, std::memory_order_release);
+		DX12RuntimeState::SetRuntimeMode(DX12RuntimeMode::Hunting);
+	} else {
+		gHuntingMode.store(next, std::memory_order_release);
+		DX12RuntimeState::SetRuntimeMode(DX12RuntimeMode::Mod);
+	}
+
+	DX12_LOG("DX12HuntToggle",
+		"stage=state,enabled=%s,oldIa=%zu,oldIb=%zu,oldVb=%zu",
+		enabled ? "true" : "false", oldIa, oldIB, oldVB);
+	DX12HotPathState::Update();
+	DX12_LOG("DX12HuntToggle",
+		"stage=hotpath_update,enabled=%s",
+		enabled ? "true" : "false");
+	if (enabled) {
+		DX12CommandListRuntime::BumpTrackingGeneration();
+		DX12_LOG("DX12HuntToggle", "stage=bump_generation,enabled=true");
+	}
+	DX12_LOG_TEXT("DX12 hunting toggled %s\n", enabled ? "on" : "off");
+}
+
+} // namespace
 
 void DX12HuntResetCommandList(ID3D12GraphicsCommandList *commandList, ID3D12PipelineState *pipelineState)
 {
@@ -370,21 +740,26 @@ void DX12HuntUnregisterCommandList(ID3D12GraphicsCommandList *commandList)
 
 void DX12HuntObservePipelineState(ID3D12PipelineState *pipelineState)
 {
-	const auto target = gSearchTarget.load(std::memory_order_acquire);
-	if (!DX12HuntIsEnabled() ||
-		(target != HuntCopyTarget::VS && target != HuntCopyTarget::PS && target != HuntCopyTarget::CS))
+	const uint32_t cats = gActiveCategories.load(std::memory_order_acquire);
+	if (!DX12HuntIsEnabled() || !(cats & kCatAllShaders))
 		return;
 	DX12PsoShaderInfo info = {};
 	if (!pipelineState || !DX12GetPipelineStateShaderInfo(pipelineState, &info))
 		return;
 	AcquireSRWLockExclusive(&gHuntLock);
-	if (DX12HuntIsEnabled() && gSearchTarget.load(std::memory_order_relaxed) == target) {
-		if (target == HuntCopyTarget::VS)
-			AddVisitedLocked(gVS, info.hasVS ? info.vs : 0);
-		else if (target == HuntCopyTarget::PS)
-			AddVisitedLocked(gPS, info.hasPS ? info.ps : 0);
-		else
-			AddVisitedLocked(gCS, info.hasCS ? info.cs : 0);
+	const uint32_t activeCats = gActiveCategories.load(std::memory_order_relaxed);
+	if (DX12HuntIsEnabled() && (activeCats & kCatAllShaders)) {
+		if ((activeCats & kCatVS) && info.hasVS) AddVisitedLocked(gVS, info.vs);
+		if ((activeCats & kCatPS) && info.hasPS) AddVisitedLocked(gPS, info.ps);
+		if ((activeCats & kCatCS) && info.hasCS) AddVisitedLocked(gCS, info.cs);
+		if (info.extraGraphics) {
+			if ((activeCats & kCatGS) && info.extraGraphics->geometry.hash)
+				AddVisitedLocked(gGS, info.extraGraphics->geometry.hash);
+			if ((activeCats & kCatDS) && info.extraGraphics->domain.hash)
+				AddVisitedLocked(gDS, info.extraGraphics->domain.hash);
+			if ((activeCats & kCatHS) && info.extraGraphics->hull.hash)
+				AddVisitedLocked(gHS, info.extraGraphics->hull.hash);
+		}
 	}
 	ReleaseSRWLockExclusive(&gHuntLock);
 }
@@ -394,10 +769,13 @@ void DX12HuntRecordDraw(
 	UINT vertexCount, UINT indexCount, UINT firstVertex, UINT firstIndex,
 	INT baseVertex)
 {
-	const auto target = gSearchTarget.load(std::memory_order_acquire);
-	if (!DX12HuntIsEnabled() || !commandList ||
-		target == HuntCopyTarget::None || target == HuntCopyTarget::CS ||
-		(target == HuntCopyTarget::IB && !indexed))
+	(void)vertexCount;
+	(void)indexCount;
+	(void)firstVertex;
+	(void)firstIndex;
+	(void)baseVertex;
+	const uint32_t cats = gActiveCategories.load(std::memory_order_acquire);
+	if (!DX12HuntIsEnabled() || !commandList || !(cats & kCatGraphicsAny))
 		return;
 
 	const DX12SimulateContext *runtimeState =
@@ -405,41 +783,83 @@ void DX12HuntRecordDraw(
 	if (!runtimeState)
 		return;
 
-	UINT64 shaderHash = 0;
+	UINT64 vsHash = 0, psHash = 0, gsHash = 0, dsHash = 0, hsHash = 0;
+	if (cats & kCatGraphicsShaders) {
+		DX12PsoShaderInfo info = {};
+		if (runtimeState->pipelineState && DX12GetPipelineStateShaderInfo(runtimeState->pipelineState, &info)) {
+			if ((cats & kCatVS) && info.hasVS) vsHash = info.vs;
+			if ((cats & kCatPS) && info.hasPS) psHash = info.ps;
+			if (info.extraGraphics) {
+				if ((cats & kCatGS) && info.extraGraphics->geometry.hash) gsHash = info.extraGraphics->geometry.hash;
+				if ((cats & kCatDS) && info.extraGraphics->domain.hash) dsHash = info.extraGraphics->domain.hash;
+				if ((cats & kCatHS) && info.extraGraphics->hull.hash) hsHash = info.extraGraphics->hull.hash;
+			}
+		}
+	}
+
 	uint32_t ibSelection = 0;
 	uint32_t ibHash = 0;
+	if ((cats & kCatIB) && indexed)
+		ibSelection = IaSelectionHash(HuntIndexView(runtimeState->ia), &ibHash);
+
 	std::array<std::pair<uint32_t, uint32_t>, ARRAYSIZE(runtimeState->ia.vertexBuffers)> vbHashes;
 	UINT vbCount = 0;
-	if (target == HuntCopyTarget::IB) {
-		ibSelection = IaSelectionHash(HuntIndexView(runtimeState->ia), &ibHash);
-	} else if (target == HuntCopyTarget::VB) {
+	uint32_t observedSlotMask = 0;
+	if (cats & kCatVB) {
+		int filterSlot = -1;
+		AcquireSRWLockShared(&gHuntLock);
+		filterSlot = gSelectedVbSlot;
+		ReleaseSRWLockShared(&gHuntLock);
 		for (UINT slot = 0; slot < ARRAYSIZE(runtimeState->ia.vertexBuffers); ++slot) {
 			if (!runtimeState->ia.hasVertexBuffer[slot])
+				continue;
+			observedSlotMask |= (1u << slot);
+			if (filterSlot >= 0 && static_cast<int>(slot) != filterSlot)
 				continue;
 			uint32_t hash = 0;
 			const uint32_t selection = IaSelectionHash(HuntVertexView(runtimeState->ia, slot), &hash);
 			if (hash)
-				vbHashes[vbCount++] = {selection, hash};
+				vbHashes[vbCount++] = { selection, hash };
 		}
-	} else {
-		DX12PsoShaderInfo info = {};
-		if (runtimeState->pipelineState && DX12GetPipelineStateShaderInfo(runtimeState->pipelineState, &info))
-			shaderHash = target == HuntCopyTarget::VS ? (info.hasVS ? info.vs : 0) : (info.hasPS ? info.ps : 0);
 	}
-	if (!shaderHash && !ibHash && !vbCount)
+
+	std::array<std::pair<uintptr_t, uint32_t>, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> rtVisits;
+	UINT rtCount = 0;
+	if (cats & kCatRT) {
+		if (const auto &meta = runtimeState->callerOutputs.Metadata()) {
+			for (UINT i = 0; i < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
+				const auto &entry = (*meta)[i];
+				if (!entry.tracked || !entry.descriptor.resource)
+					continue;
+				const uintptr_t key = reinterpret_cast<uintptr_t>(
+					DX12WrapperRuntimeUtils::UnwrapResource(entry.descriptor.resource));
+				if (key)
+					rtVisits[rtCount++] = { key, ComputeRtDisplayHash(entry) };
+			}
+		}
+	}
+
+	if (!vsHash && !psHash && !gsHash && !dsHash && !hsHash && !ibHash && !vbCount && !observedSlotMask && !rtCount)
 		return;
 
 	HuntVisitsShard &shard = HuntVisitsShardFor(commandList);
 	AcquireSRWLockExclusive(&shard.lock);
-	if (DX12HuntIsEnabled() && gSearchTarget.load(std::memory_order_acquire) == target) {
+	if (DX12HuntIsEnabled() && (gActiveCategories.load(std::memory_order_acquire) & kCatGraphicsAny)) {
 		HuntCommandListVisits &visits = shard.entries[commandList];
-		if (shaderHash)
-			(target == HuntCopyTarget::VS ? visits.vs : visits.ps).insert(shaderHash);
-		if (ibHash)
-			visits.ib.try_emplace(ibSelection, ibHash);
+		if (vsHash) visits.vs.insert(vsHash);
+		if (psHash) visits.ps.insert(psHash);
+		if (gsHash) visits.gs.insert(gsHash);
+		if (dsHash) visits.ds.insert(dsHash);
+		if (hsHash) visits.hs.insert(hsHash);
+		if (ibHash) visits.ib.try_emplace(ibSelection, ibHash);
+		visits.vbSlotMask |= observedSlotMask;
 		for (UINT i = 0; i < vbCount; ++i) {
 			const auto &[selection, hash] = vbHashes[i];
 			visits.vb.try_emplace(selection, hash);
+		}
+		for (UINT i = 0; i < rtCount; ++i) {
+			const auto &[key, hash] = rtVisits[i];
+			visits.rt.try_emplace(key, hash);
 		}
 	}
 	ReleaseSRWLockExclusive(&shard.lock);
@@ -447,14 +867,10 @@ void DX12HuntRecordDraw(
 
 void DX12HuntPublishCommandList(ID3D12GraphicsCommandList *commandList)
 {
-	const auto target = gSearchTarget.load(std::memory_order_acquire);
-	if (!DX12HuntIsEnabled() || !commandList || target == HuntCopyTarget::None)
+	const uint32_t cats = gActiveCategories.load(std::memory_order_acquire);
+	if (!DX12HuntIsEnabled() || !commandList || !cats)
 		return;
 
-	// Read this list's accumulated visits under its shard lock, then merge
-	// into the global selections under gHuntLock. The two locks are never
-	// held together (shard first, release, then global), so there is no
-	// lock-order inversion against the record paths or the toggle clear.
 	HuntCommandListVisits visits;
 	HuntVisitsShard &shard = HuntVisitsShardFor(commandList);
 	AcquireSRWLockShared(&shard.lock);
@@ -462,22 +878,22 @@ void DX12HuntPublishCommandList(ID3D12GraphicsCommandList *commandList)
 	if (it != shard.entries.end())
 		visits = it->second;
 	ReleaseSRWLockShared(&shard.lock);
+
 	AcquireSRWLockExclusive(&gHuntLock);
-	if (DX12HuntIsEnabled() && gSearchTarget.load(std::memory_order_relaxed) == target) {
-		switch (target) {
-		case HuntCopyTarget::VS:
-			for (UINT64 hash : visits.vs) AddVisitedLocked(gVS, hash);
-			break;
-		case HuntCopyTarget::PS:
-			for (UINT64 hash : visits.ps) AddVisitedLocked(gPS, hash);
-			break;
-		case HuntCopyTarget::CS:
-			for (UINT64 hash : visits.cs) AddVisitedLocked(gCS, hash);
-			break;
-		case HuntCopyTarget::IB: PublishIaVisitsLocked(gIB, visits.ib); break;
-		case HuntCopyTarget::VB: PublishIaVisitsLocked(gVB, visits.vb); break;
-		default: break;
+	const uint32_t activeCats = gActiveCategories.load(std::memory_order_relaxed);
+	if (DX12HuntIsEnabled() && activeCats) {
+		if (activeCats & kCatVS) for (UINT64 h : visits.vs) AddVisitedLocked(gVS, h);
+		if (activeCats & kCatPS) for (UINT64 h : visits.ps) AddVisitedLocked(gPS, h);
+		if (activeCats & kCatCS) for (UINT64 h : visits.cs) AddVisitedLocked(gCS, h);
+		if (activeCats & kCatGS) for (UINT64 h : visits.gs) AddVisitedLocked(gGS, h);
+		if (activeCats & kCatDS) for (UINT64 h : visits.ds) AddVisitedLocked(gDS, h);
+		if (activeCats & kCatHS) for (UINT64 h : visits.hs) AddVisitedLocked(gHS, h);
+		if (activeCats & kCatIB) PublishIaVisitsLocked(gIB, visits.ib);
+		if (activeCats & kCatVB) {
+			gObservedVbSlotMask |= visits.vbSlotMask;
+			PublishIaVisitsLocked(gVB, visits.vb);
 		}
+		if (activeCats & kCatRT) PublishRtVisitsLocked(gRT, visits.rt);
 	}
 	ReleaseSRWLockExclusive(&gHuntLock);
 }
@@ -485,7 +901,7 @@ void DX12HuntPublishCommandList(ID3D12GraphicsCommandList *commandList)
 void DX12HuntRecordDispatch(ID3D12GraphicsCommandList *commandList)
 {
 	if (!DX12HuntIsEnabled() || !commandList ||
-		gSearchTarget.load(std::memory_order_acquire) != HuntCopyTarget::CS)
+		!(gActiveCategories.load(std::memory_order_acquire) & kCatCS))
 		return;
 
 	const DX12SimulateContext *runtimeState =
@@ -494,15 +910,111 @@ void DX12HuntRecordDispatch(ID3D12GraphicsCommandList *commandList)
 	DX12PsoShaderInfo info = {};
 	const bool hasInfo = pipelineState &&
 		DX12GetPipelineStateShaderInfo(pipelineState, &info);
+	if (!hasInfo || !info.hasCS)
+		return;
 
 	HuntVisitsShard &shard = HuntVisitsShardFor(commandList);
 	AcquireSRWLockExclusive(&shard.lock);
-	if (DX12HuntIsEnabled() && gSearchTarget.load(std::memory_order_acquire) == HuntCopyTarget::CS) {
+	if (DX12HuntIsEnabled() && (gActiveCategories.load(std::memory_order_acquire) & kCatCS)) {
 		HuntCommandListVisits &visits = shard.entries[commandList];
-		if (hasInfo && info.hasCS)
-			visits.cs.insert(info.cs);
+		visits.cs.insert(info.cs);
 	}
 	ReleaseSRWLockExclusive(&shard.lock);
+}
+
+DX12HuntDrawAction DX12HuntGetDrawAction(
+	ID3D12GraphicsCommandList *commandList, bool indexed,
+	UINT vertexCount, UINT indexCount, UINT firstVertex, UINT firstIndex,
+	INT baseVertex)
+{
+	(void)vertexCount;
+	(void)indexCount;
+	(void)firstVertex;
+	(void)firstIndex;
+	(void)baseVertex;
+	if (gShowOriginal.load(std::memory_order_acquire))
+		return DX12HuntDrawAction::Original;
+	const uint32_t cats = gActiveCategories.load(std::memory_order_acquire);
+	if (!commandList || !DX12HuntIsEnabled() || !(cats & kCatGraphicsAny))
+		return DX12HuntDrawAction::Normal;
+
+	UINT64 selVS = 0, selPS = 0, selGS = 0, selDS = 0, selHS = 0;
+	uint32_t selIB = 0, selVB = 0;
+	uintptr_t selRT = 0;
+	int filterVbSlot = -1;
+	AcquireSRWLockShared(&gHuntLock);
+	if (DX12HuntIsEnabled()) {
+		if ((cats & kCatVS) && gVS.armed) selVS = SelectedHashLocked(gVS);
+		if ((cats & kCatPS) && gPS.armed) selPS = SelectedHashLocked(gPS);
+		if ((cats & kCatGS) && gGS.armed) selGS = SelectedHashLocked(gGS);
+		if ((cats & kCatDS) && gDS.armed) selDS = SelectedHashLocked(gDS);
+		if ((cats & kCatHS) && gHS.armed) selHS = SelectedHashLocked(gHS);
+		if ((cats & kCatIB) && indexed) selIB = gIB.selectedHash;
+		if (cats & kCatVB) {
+			selVB = gVB.selectedHash;
+			filterVbSlot = gSelectedVbSlot;
+		}
+		if (cats & kCatRT) selRT = gRT.selectedKey;
+	}
+	ReleaseSRWLockShared(&gHuntLock);
+
+	if (!selVS && !selPS && !selGS && !selDS && !selHS && !selIB && !selVB && !selRT)
+		return DX12HuntDrawAction::Normal;
+
+	const DX12SimulateContext *runtimeState =
+		DX12CommandListRuntime::GetStatePtrFast(commandList);
+	if (!runtimeState)
+		return DX12HuntDrawAction::Normal;
+
+	bool matched = false;
+	if ((selVS || selPS || selGS || selDS || selHS) && runtimeState->pipelineState) {
+		DX12PsoShaderInfo info = {};
+		if (DX12GetPipelineStateShaderInfo(runtimeState->pipelineState, &info)) {
+			if ((selVS && info.hasVS && info.vs == selVS) ||
+				(selPS && info.hasPS && info.ps == selPS)) {
+				matched = true;
+			} else if (info.extraGraphics) {
+				if ((selGS && info.extraGraphics->geometry.hash == selGS) ||
+					(selDS && info.extraGraphics->domain.hash == selDS) ||
+					(selHS && info.extraGraphics->hull.hash == selHS)) {
+					matched = true;
+				}
+			}
+		}
+	}
+	if (!matched && selIB && indexed)
+		matched = (IaSelectionHash(HuntIndexView(runtimeState->ia)) == selIB);
+	if (!matched && selVB) {
+		for (UINT slot = 0; slot < ARRAYSIZE(runtimeState->ia.vertexBuffers); ++slot) {
+			if (!runtimeState->ia.hasVertexBuffer[slot])
+				continue;
+			if (filterVbSlot >= 0 && static_cast<int>(slot) != filterVbSlot)
+				continue;
+			if (IaSelectionHash(HuntVertexView(runtimeState->ia, slot)) == selVB) {
+				matched = true;
+				break;
+			}
+		}
+	}
+	if (!matched && selRT) {
+		if (const auto &meta = runtimeState->callerOutputs.Metadata()) {
+			for (UINT i = 0; i < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
+				const auto &entry = (*meta)[i];
+				if (!entry.tracked || !entry.descriptor.resource)
+					continue;
+				const uintptr_t key = reinterpret_cast<uintptr_t>(
+					DX12WrapperRuntimeUtils::UnwrapResource(entry.descriptor.resource));
+				if (key == selRT) {
+					matched = true;
+					break;
+				}
+			}
+		}
+	}
+	if (!matched)
+		return DX12HuntDrawAction::Normal;
+
+	return ModeToDrawAction(DX12HuntGetMarkingMode(), false);
 }
 
 bool DX12HuntShouldSkipDraw(
@@ -510,61 +1022,41 @@ bool DX12HuntShouldSkipDraw(
 	UINT vertexCount, UINT indexCount, UINT firstVertex, UINT firstIndex,
 	INT baseVertex)
 {
-	const auto target = gSearchTarget.load(std::memory_order_acquire);
-	if (!commandList || !DX12HuntIsEnabled() || target == HuntCopyTarget::None ||
-		target == HuntCopyTarget::CS || (target == HuntCopyTarget::IB && !indexed))
-		return false;
+	return DX12HuntGetDrawAction(commandList, indexed, vertexCount, indexCount,
+		firstVertex, firstIndex, baseVertex) == DX12HuntDrawAction::Skip;
+}
 
-	UINT64 selected = 0;
+DX12HuntDrawAction DX12HuntGetDispatchAction(ID3D12GraphicsCommandList *commandList)
+{
+	if (gShowOriginal.load(std::memory_order_acquire))
+		return DX12HuntDrawAction::Original;
+	if (!commandList || !DX12HuntIsEnabled() ||
+		!(gActiveCategories.load(std::memory_order_acquire) & kCatCS))
+		return DX12HuntDrawAction::Normal;
+
+	UINT64 selectedCS = 0;
 	AcquireSRWLockShared(&gHuntLock);
-	if (DX12HuntIsEnabled() && gSearchTarget.load(std::memory_order_relaxed) == target) {
-		switch (target) {
-		case HuntCopyTarget::VS: selected = gVS.armed ? SelectedHashLocked(gVS) : 0; break;
-		case HuntCopyTarget::PS: selected = gPS.armed ? SelectedHashLocked(gPS) : 0; break;
-		case HuntCopyTarget::IB: selected = gIB.selectedHash; break;
-		case HuntCopyTarget::VB: selected = gVB.selectedHash; break;
-		default: break;
-		}
-	}
+	if (DX12HuntIsEnabled() && gCS.armed)
+		selectedCS = SelectedHashLocked(gCS);
 	ReleaseSRWLockShared(&gHuntLock);
-	if (!selected)
-		return false;
+	if (!selectedCS)
+		return DX12HuntDrawAction::Normal;
 
 	const DX12SimulateContext *runtimeState =
 		DX12CommandListRuntime::GetStatePtrFast(commandList);
-	if (!runtimeState)
-		return false;
-	if (target == HuntCopyTarget::IB)
-		return IaSelectionHash(HuntIndexView(runtimeState->ia)) == selected;
-	if (target == HuntCopyTarget::VB) {
-		for (UINT slot = 0; slot < ARRAYSIZE(runtimeState->ia.vertexBuffers); ++slot) {
-			if (runtimeState->ia.hasVertexBuffer[slot] &&
-				IaSelectionHash(HuntVertexView(runtimeState->ia, slot)) == selected)
-				return true;
-		}
-		return false;
-	}
-	return PsoShouldSkip(runtimeState->pipelineState, false,
-		target == HuntCopyTarget::VS ? selected : 0,
-		target == HuntCopyTarget::PS ? selected : 0, 0);
+	if (!runtimeState || !runtimeState->pipelineState)
+		return DX12HuntDrawAction::Normal;
+	DX12PsoShaderInfo info = {};
+	if (!DX12GetPipelineStateShaderInfo(runtimeState->pipelineState, &info) ||
+		!info.hasCS || info.cs != selectedCS)
+		return DX12HuntDrawAction::Normal;
+
+	return ModeToDrawAction(DX12HuntGetMarkingMode(), true);
 }
 
 bool DX12HuntShouldSkipDispatch(ID3D12GraphicsCommandList *commandList)
 {
-	if (!commandList || !DX12HuntIsEnabled() ||
-		gSearchTarget.load(std::memory_order_acquire) != HuntCopyTarget::CS)
-		return false;
-	UINT64 selectedCS = 0;
-	AcquireSRWLockShared(&gHuntLock);
-	if (DX12HuntIsEnabled() && gCS.armed &&
-		gSearchTarget.load(std::memory_order_relaxed) == HuntCopyTarget::CS)
-		selectedCS = SelectedHashLocked(gCS);
-	ReleaseSRWLockShared(&gHuntLock);
-	if (!selectedCS)
-		return false;
-	const DX12SimulateContext *runtimeState =
-		DX12CommandListRuntime::GetStatePtrFast(commandList);
-	return runtimeState && PsoShouldSkip(runtimeState->pipelineState, true, 0, 0, selectedCS);
+	return DX12HuntGetDispatchAction(commandList) == DX12HuntDrawAction::Skip;
 }
 
 unsigned DX12HuntGetMode()
@@ -579,58 +1071,13 @@ bool DX12HuntIsEnabled()
 
 bool DX12HuntNeedsHotPath()
 {
-	return DX12HuntIsEnabled();
+	return DX12HuntIsEnabled() || gShowOriginal.load(std::memory_order_acquire);
 }
 
-static void SetHuntingModeLocked(unsigned next)
+bool DX12HuntTracksRenderTargets()
 {
-	const bool enabled = next == HUNTING_MODE_ENABLED;
-	if (enabled == DX12HuntIsEnabled()) {
-		gHuntingMode.store(next, std::memory_order_release);
-		return;
-	}
-	size_t oldIa = 0;
-	size_t oldIB = 0;
-	size_t oldVB = 0;
-
-	if (enabled) {
-		for (HuntVisitsShard &visitsShard : gHuntVisitsShards) {
-			AcquireSRWLockExclusive(&visitsShard.lock);
-			oldIa += visitsShard.entries.size();
-			visitsShard.entries.clear();
-			ReleaseSRWLockExclusive(&visitsShard.lock);
-		}
-		AcquireSRWLockExclusive(&gHuntLock);
-		oldIB = gIB.active.size();
-		oldVB = gVB.active.size();
-		gVS = StageSelection();
-		gPS = StageSelection();
-		gCS = StageSelection();
-		gIB = IaSelection();
-		gVB = IaSelection();
-		gPendingDirection = 0;
-		gSearchTarget.store(HuntCopyTarget::None, std::memory_order_release);
-		gLastOverlayStatsFrame = gPresentFrames;
-		ReleaseSRWLockExclusive(&gHuntLock);
-		gHuntingMode.store(next, std::memory_order_release);
-		DX12RuntimeState::SetRuntimeMode(DX12RuntimeMode::Hunting);
-	} else {
-		gHuntingMode.store(next, std::memory_order_release);
-		DX12RuntimeState::SetRuntimeMode(DX12RuntimeMode::Mod);
-	}
-
-	DX12_LOG("DX12HuntToggle",
-		"stage=state,enabled=%s,oldIa=%zu,oldIb=%zu,oldVb=%zu",
-		enabled ? "true" : "false", oldIa, oldIB, oldVB);
-	DX12HotPathState::Update();
-	DX12_LOG("DX12HuntToggle",
-		"stage=hotpath_update,enabled=%s",
-		enabled ? "true" : "false");
-	if (enabled) {
-		DX12CommandListRuntime::BumpTrackingGeneration();
-		DX12_LOG("DX12HuntToggle", "stage=bump_generation,enabled=true");
-	}
-	DX12_LOG_TEXT("DX12 hunting toggled %s\n", enabled ? "on" : "off");
+	return DX12HuntIsEnabled() &&
+		(gActiveCategories.load(std::memory_order_relaxed) & kCatRT) != 0;
 }
 
 void DX12HuntToggle()
@@ -642,7 +1089,9 @@ void DX12HuntToggle()
 
 void DX12HuntApplyConfiguration(
 	std::optional<unsigned> configured, int bufferHashLifetime,
-	bool verboseOverlay, bool tuneEnable, float tuneStep)
+	bool verboseOverlay, bool tuneEnable, float tuneStep,
+	std::optional<DX12HuntMarkingMode> markingMode,
+	uint32_t markingActions)
 {
 	std::lock_guard lock(gHuntingModeMutex);
 	AcquireSRWLockExclusive(&gHuntLock);
@@ -651,6 +1100,13 @@ void DX12HuntApplyConfiguration(
 	ReleaseSRWLockExclusive(&gHuntLock);
 	gVerboseOverlay.store(verboseOverlay, std::memory_order_relaxed);
 	gTuneEnabled.store(tuneEnable, std::memory_order_relaxed);
+	gMarkingActions.store(markingActions, std::memory_order_release);
+	// Match DX11: preserve runtime next_marking_mode cycling across reloads
+	// unless marking_mode in the INI actually changed.
+	if (markingMode.has_value() && markingMode != gLastConfiguredMarkingMode) {
+		gLastConfiguredMarkingMode = markingMode;
+		gMarkingMode.store(static_cast<uint32_t>(*markingMode), std::memory_order_release);
+	}
 	gHuntingKeysEnabled = !configured || *configured != HUNTING_MODE_DISABLED;
 	SetHuntingModeLocked(migoto::LoadedHuntingMode(configured.value_or(DX12HuntGetMode())));
 }
@@ -689,32 +1145,76 @@ void DX12HuntTuneAdjust(unsigned index, int delta)
 	DX12OverlayStatusState::SetStatus(status);
 }
 
-
-static void FinishPendingHuntSelection(StageSelection &stage)
+DX12HuntMarkingMode DX12HuntGetMarkingMode()
 {
-	if (stage.visited.empty())
-		return;
-	stage.selected = gPendingDirection < 0 ? stage.visited.size() - 1 : 0;
-	stage.selectedHash = gPendingDirection < 0 ? *stage.visited.rbegin() : *stage.visited.begin();
-	stage.armed = true;
-	gPendingDirection = 0;
+	const uint32_t raw = gMarkingMode.load(std::memory_order_acquire);
+	return raw < static_cast<uint32_t>(DX12HuntMarkingMode::Count) ?
+		static_cast<DX12HuntMarkingMode>(raw) : DX12HuntMarkingMode::Skip;
 }
 
-static void FinishPendingHuntSelection(IaSelection &selection)
+void DX12HuntSetMarkingMode(DX12HuntMarkingMode mode)
 {
-	if (selection.active.empty())
+	if (static_cast<uint32_t>(mode) >= static_cast<uint32_t>(DX12HuntMarkingMode::Count))
+		mode = DX12HuntMarkingMode::Skip;
+	gMarkingMode.store(static_cast<uint32_t>(mode), std::memory_order_release);
+}
+
+const wchar_t *DX12HuntMarkingModeName(DX12HuntMarkingMode mode)
+{
+	switch (mode) {
+	case DX12HuntMarkingMode::Skip: return L"skip";
+	case DX12HuntMarkingMode::Original: return L"original";
+	case DX12HuntMarkingMode::Pink: return L"pink";
+	case DX12HuntMarkingMode::Mono: return L"mono";
+	case DX12HuntMarkingMode::Zero: return L"zero";
+	default: return L"skip";
+	}
+}
+
+void DX12HuntNextMarkingMode()
+{
+	if (!DX12HuntIsEnabled())
 		return;
-	const auto it = gPendingDirection < 0 ? std::prev(selection.active.end()) : selection.active.begin();
-	selection.selectedHash = it->first;
-	selection.selectedPosition = gPendingDirection < 0 ? selection.active.size() : 1;
-	gPendingDirection = 0;
+	const uint32_t cur = static_cast<uint32_t>(DX12HuntGetMarkingMode());
+	const auto next = static_cast<DX12HuntMarkingMode>((cur + 1u) % static_cast<uint32_t>(DX12HuntMarkingMode::Count));
+	gMarkingMode.store(static_cast<uint32_t>(next), std::memory_order_release);
+	wchar_t status[64];
+	swprintf_s(status, L"Marking mode: %ls", DX12HuntMarkingModeName(next));
+	DX12OverlayStatusState::SetTemporary(status, 2000);
+	DX12_LOG("DX12HuntMarkingMode", "mode=%S", DX12HuntMarkingModeName(next));
+}
+
+uint32_t DX12HuntGetMarkingActions()
+{
+	return gMarkingActions.load(std::memory_order_acquire);
+}
+
+void DX12HuntSetMarkingActions(uint32_t actions)
+{
+	gMarkingActions.store(actions, std::memory_order_release);
+}
+
+void DX12HuntSetShowOriginal(bool showOriginal)
+{
+	const bool prev = gShowOriginal.exchange(showOriginal, std::memory_order_acq_rel);
+	if (prev == showOriginal)
+		return;
+	DX12HotPathState::Update();
+	DX12CommandListRuntime::BumpTrackingGeneration();
+	DX12_LOG("DX12HuntShowOriginal", "active=%s", showOriginal ? "true" : "false");
+	DX12OverlayStatusState::SetTemporary(
+		showOriginal ? L"Showing original shaders/resources" : L"Restored modded shaders/resources", 1500);
+}
+
+bool DX12HuntIsShowingOriginal()
+{
+	return gShowOriginal.load(std::memory_order_acquire);
 }
 
 void DX12HuntOnPresent()
 {
-	if (!DX12HuntIsEnabled()) {
+	if (!DX12HuntIsEnabled())
 		return;
-	}
 
 	size_t ibCount = 0;
 	size_t vbCount = 0;
@@ -724,17 +1224,17 @@ void DX12HuntOnPresent()
 	if (gBufferHashLifetime >= 0) {
 		ExpireInactiveIaLocked(gIB);
 		ExpireInactiveIaLocked(gVB);
+		ExpireInactiveRtLocked(gRT);
 	}
-	if (gPendingDirection) {
-		switch (gSearchTarget.load(std::memory_order_relaxed)) {
-		case HuntCopyTarget::VS: FinishPendingHuntSelection(gVS); break;
-		case HuntCopyTarget::PS: FinishPendingHuntSelection(gPS); break;
-		case HuntCopyTarget::CS: FinishPendingHuntSelection(gCS); break;
-		case HuntCopyTarget::IB: FinishPendingHuntSelection(gIB); break;
-		case HuntCopyTarget::VB: FinishPendingHuntSelection(gVB); break;
-		default: break;
-		}
-	}
+	FinishPendingHuntSelection(gVS);
+	FinishPendingHuntSelection(gPS);
+	FinishPendingHuntSelection(gCS);
+	FinishPendingHuntSelection(gGS);
+	FinishPendingHuntSelection(gDS);
+	FinishPendingHuntSelection(gHS);
+	FinishPendingHuntSelection(gIB);
+	FinishPendingHuntSelection(gVB);
+	FinishPendingHuntSelection(gRT);
 	ibCount = gIB.active.size();
 	vbCount = gVB.active.size();
 	if (gPresentFrames - gLastOverlayStatsFrame >= 120) {
@@ -749,63 +1249,68 @@ void DX12HuntOnPresent()
 			static_cast<unsigned long long>(gPresentFrames), ibCount, vbCount);
 }
 
-void DX12HuntPreviousVS() { AdvanceStage(gVS, HuntCopyTarget::VS, "VS", -1); }
-void DX12HuntNextVS() { AdvanceStage(gVS, HuntCopyTarget::VS, "VS", 1); }
-void DX12HuntPreviousPS() { AdvanceStage(gPS, HuntCopyTarget::PS, "PS", -1); }
-void DX12HuntNextPS() { AdvanceStage(gPS, HuntCopyTarget::PS, "PS", 1); }
-void DX12HuntPreviousCS() { AdvanceStage(gCS, HuntCopyTarget::CS, "CS", -1); }
-void DX12HuntNextCS() { AdvanceStage(gCS, HuntCopyTarget::CS, "CS", 1); }
-void DX12HuntPreviousIB() { AdvanceIa(gIB, HuntCopyTarget::IB, "IB", -1); }
-void DX12HuntNextIB() { AdvanceIa(gIB, HuntCopyTarget::IB, "IB", 1); }
-void DX12HuntPreviousVB() { AdvanceIa(gVB, HuntCopyTarget::VB, "VB", -1); }
-void DX12HuntNextVB() { AdvanceIa(gVB, HuntCopyTarget::VB, "VB", 1); }
-
-static bool CopyWideTextToClipboard(const wchar_t *text)
+void DX12HuntCapturePendingSnapshot(IDXGISwapChain *swapChain)
 {
-	if (!text || !text[0])
-		return false;
-	if (!OpenClipboard(nullptr))
-		return false;
-	EmptyClipboard();
-	const size_t bytes = (wcslen(text) + 1) * sizeof(wchar_t);
-	HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
-	if (!memory) {
-		CloseClipboard();
-		return false;
+	if (!swapChain || !gHasPendingMarkSnapshot.load(std::memory_order_acquire))
+		return;
+	std::optional<PendingMarkSnapshot> snap;
+	AcquireSRWLockExclusive(&gHuntLock);
+	if (gPendingMarkSnapshot) {
+		snap = *gPendingMarkSnapshot;
+		gPendingMarkSnapshot.reset();
 	}
-	void *locked = GlobalLock(memory);
-	if (!locked) {
-		GlobalFree(memory);
-		CloseClipboard();
-		return false;
+	gHasPendingMarkSnapshot.store(false, std::memory_order_release);
+	ReleaseSRWLockExclusive(&gHuntLock);
+	if (!snap)
+		return;
+
+	const std::wstring dir = DX12GetShaderFixesDirectory();
+	if (dir.empty()) {
+		DX12OverlayStatusState::SetWarning(L"marking_actions=mono_snapshot skipped: override_directory is empty");
+		return;
 	}
-	memcpy(locked, text, bytes);
-	GlobalUnlock(memory);
-	if (!SetClipboardData(CF_UNICODETEXT, memory)) {
-		GlobalFree(memory);
-		CloseClipboard();
-		return false;
+	wchar_t filename[64];
+	if (snap->is64Bit)
+		swprintf_s(filename, L"%016llx-%S.jpg", static_cast<unsigned long long>(snap->hash), snap->shortType);
+	else
+		swprintf_s(filename, L"%08x-%S.jpg", static_cast<unsigned>(snap->hash), snap->shortType);
+	const std::wstring fullPath = (std::filesystem::path(dir) / filename).native();
+	const bool ok = DX12HuntWriteSnapshotJpeg(swapChain, fullPath);
+	DX12_LOG("DX12HuntSnapshot", "path=%S,ok=%s", fullPath.c_str(), ok ? "true" : "false");
+	if (ok) {
+		wchar_t status[160];
+		swprintf_s(status, L"Saved snapshot %ls", filename);
+		DX12OverlayStatusState::SetTemporary(status, 2500);
 	}
-	CloseClipboard();
-	return true;
 }
 
-static const wchar_t *CopyTargetName(HuntCopyTarget target)
+void DX12HuntPreviousVS() { AdvanceStage(gVS, kCatVS, "VS", -1); }
+void DX12HuntNextVS() { AdvanceStage(gVS, kCatVS, "VS", 1); }
+void DX12HuntPreviousPS() { AdvanceStage(gPS, kCatPS, "PS", -1); }
+void DX12HuntNextPS() { AdvanceStage(gPS, kCatPS, "PS", 1); }
+void DX12HuntPreviousCS() { AdvanceStage(gCS, kCatCS, "CS", -1); }
+void DX12HuntNextCS() { AdvanceStage(gCS, kCatCS, "CS", 1); }
+void DX12HuntPreviousGS() { AdvanceStage(gGS, kCatGS, "GS", -1); }
+void DX12HuntNextGS() { AdvanceStage(gGS, kCatGS, "GS", 1); }
+void DX12HuntPreviousDS() { AdvanceStage(gDS, kCatDS, "DS", -1); }
+void DX12HuntNextDS() { AdvanceStage(gDS, kCatDS, "DS", 1); }
+void DX12HuntPreviousHS() { AdvanceStage(gHS, kCatHS, "HS", -1); }
+void DX12HuntNextHS() { AdvanceStage(gHS, kCatHS, "HS", 1); }
+void DX12HuntPreviousIB() { AdvanceIa(gIB, kCatIB, "IB", -1); }
+void DX12HuntNextIB() { AdvanceIa(gIB, kCatIB, "IB", 1); }
+void DX12HuntPreviousVB() { AdvanceIa(gVB, kCatVB, "VB", -1); }
+void DX12HuntNextVB() { AdvanceIa(gVB, kCatVB, "VB", 1); }
+void DX12HuntPreviousVBSlot() { AdvanceVbSlot(-1); }
+void DX12HuntNextVBSlot() { AdvanceVbSlot(1); }
+void DX12HuntPreviousRT() { AdvanceRt(-1); }
+void DX12HuntNextRT() { AdvanceRt(1); }
+
+int DX12HuntGetSelectedVBSlot()
 {
-	switch (target) {
-	case HuntCopyTarget::VS:
-		return L"VS";
-	case HuntCopyTarget::PS:
-		return L"PS";
-	case HuntCopyTarget::CS:
-		return L"CS";
-	case HuntCopyTarget::IB:
-		return L"IB";
-	case HuntCopyTarget::VB:
-		return L"VB";
-	default:
-		return L"";
-	}
+	AcquireSRWLockShared(&gHuntLock);
+	const int slot = gSelectedVbSlot;
+	ReleaseSRWLockShared(&gHuntLock);
+	return slot;
 }
 
 void DX12HuntCopySelectedHash(HuntCopyTarget target)
@@ -813,49 +1318,111 @@ void DX12HuntCopySelectedHash(HuntCopyTarget target)
 	if (!DX12HuntIsEnabled())
 		return;
 
+	UINT64 hash64 = 0;
+	bool is64Bit = true;
 	wchar_t text[32] = {};
 
 	AcquireSRWLockShared(&gHuntLock);
 	switch (target) {
 	case HuntCopyTarget::VS:
-		if (gVS.armed)
-			swprintf_s(text, L"%016llx",
-				static_cast<unsigned long long>(SelectedHashLocked(gVS)));
+		if (gVS.armed) hash64 = SelectedHashLocked(gVS);
 		break;
 	case HuntCopyTarget::PS:
-		if (gPS.armed)
-			swprintf_s(text, L"%016llx",
-				static_cast<unsigned long long>(SelectedHashLocked(gPS)));
+		if (gPS.armed) hash64 = SelectedHashLocked(gPS);
 		break;
 	case HuntCopyTarget::CS:
-		if (gCS.armed)
-			swprintf_s(text, L"%016llx",
-				static_cast<unsigned long long>(SelectedHashLocked(gCS)));
+		if (gCS.armed) hash64 = SelectedHashLocked(gCS);
+		break;
+	case HuntCopyTarget::GS:
+		if (gGS.armed) hash64 = SelectedHashLocked(gGS);
+		break;
+	case HuntCopyTarget::DS:
+		if (gDS.armed) hash64 = SelectedHashLocked(gDS);
+		break;
+	case HuntCopyTarget::HS:
+		if (gHS.armed) hash64 = SelectedHashLocked(gHS);
 		break;
 	case HuntCopyTarget::IB:
-		if (gIB.selectedHash)
-			swprintf_s(text, L"%08x", SelectedIaHashLocked(gIB));
+		is64Bit = false;
+		if (gIB.selectedHash) hash64 = SelectedIaHashLocked(gIB);
 		break;
 	case HuntCopyTarget::VB:
-		if (gVB.selectedHash)
-			swprintf_s(text, L"%08x", SelectedIaHashLocked(gVB));
+		is64Bit = false;
+		if (gVB.selectedHash) hash64 = SelectedIaHashLocked(gVB);
+		break;
+	case HuntCopyTarget::RT:
+		is64Bit = false;
+		if (gRT.selectedKey) hash64 = SelectedRtHashLocked(gRT);
 		break;
 	default:
 		break;
 	}
 	ReleaseSRWLockShared(&gHuntLock);
 
+	if (hash64) {
+		if (is64Bit)
+			swprintf_s(text, L"%016llx", static_cast<unsigned long long>(hash64));
+		else
+			swprintf_s(text, L"%08x", static_cast<unsigned>(hash64));
+	}
+
 	if (!text[0] || wcspbrk(text, L"123456789abcdefABCDEF") == nullptr) {
 		DX12OverlayStatusState::SetWarning(L"DX12 hunting: no selected hash to copy");
 		return;
 	}
 
-	wchar_t status[128];
-	if (CopyWideTextToClipboard(text))
-		swprintf_s(status, L"Copied %ls hash %ls", CopyTargetName(target), text);
-	else
-		swprintf_s(status, L"Copy %ls hash failed", CopyTargetName(target));
-	DX12OverlayStatusState::SetStatus(status);
+	const uint32_t actions = gMarkingActions.load(std::memory_order_acquire);
+	std::wstring status;
+	if (actions & DX12HuntMarkingAction::Clipboard) {
+		AcquireSRWLockExclusive(&gHuntLock);
+		gLastMarkedHash = text;
+		ReleaseSRWLockExclusive(&gHuntLock);
+		const bool copied = CopyWideTextToClipboard(text);
+		wchar_t clipBuf[128];
+		if (copied)
+			swprintf_s(clipBuf, L"Copied %ls hash %ls", CopyTargetDisplayName(target), text);
+		else
+			swprintf_s(clipBuf, L"Marked %ls hash %ls", CopyTargetDisplayName(target), text);
+		status = clipBuf;
+	} else {
+		wchar_t markBuf[128];
+		swprintf_s(markBuf, L"Marked %ls hash %ls", CopyTargetDisplayName(target), text);
+		status = markBuf;
+	}
+
+	if (IsShaderCopyTarget(target) && (actions & DX12HuntMarkingAction::DumpMask)) {
+		std::wstring dumpSummary;
+		if (DX12HuntDumpMarkedShader(CopyTargetShortName(target), hash64, actions, &dumpSummary) && !dumpSummary.empty()) {
+			status += L" (";
+			status += dumpSummary;
+			status += L")";
+		}
+	}
+
+	if (actions & DX12HuntMarkingAction::MonoSnapshot) {
+		const bool gatedByPink = (actions & DX12HuntMarkingAction::SnapshotIfPink) != 0;
+		if (!gatedByPink || DX12HuntGetMarkingMode() == DX12HuntMarkingMode::Pink) {
+			AcquireSRWLockExclusive(&gHuntLock);
+			gPendingMarkSnapshot = PendingMarkSnapshot{ hash64, CopyTargetShortName(target), is64Bit };
+			gHasPendingMarkSnapshot.store(true, std::memory_order_release);
+			ReleaseSRWLockExclusive(&gHuntLock);
+		}
+	}
+
+	DX12OverlayStatusState::SetStatus(status.c_str());
+}
+
+std::wstring DX12HuntGetLastMarkedHash()
+{
+	AcquireSRWLockShared(&gHuntLock);
+	const std::wstring value = gLastMarkedHash;
+	ReleaseSRWLockShared(&gHuntLock);
+	return value;
+}
+
+bool DX12HuntHasPendingSnapshot()
+{
+	return gHasPendingMarkSnapshot.load(std::memory_order_acquire);
 }
 
 void DX12HuntResetSelection()
@@ -864,7 +1431,7 @@ void DX12HuntResetSelection()
 		return;
 
 	AcquireSRWLockExclusive(&gHuntLock);
-	SetSearchTargetLocked(HuntCopyTarget::None);
+	ClearAllSelectionsLocked();
 	ReleaseSRWLockExclusive(&gHuntLock);
 
 	DX12OverlayStatusState::SetStatus(L"DX12 hunting selection reset");
@@ -882,11 +1449,16 @@ void DX12HuntComposeOverlayText(wchar_t *buffer, size_t bufferCount)
 	const UINT64 vs = SelectedHashLocked(gVS);
 	const UINT64 ps = SelectedHashLocked(gPS);
 	const UINT64 cs = SelectedHashLocked(gCS);
+	const UINT64 gs = SelectedHashLocked(gGS);
+	const UINT64 ds = SelectedHashLocked(gDS);
+	const UINT64 hs = SelectedHashLocked(gHS);
 	const uint32_t ib = SelectedIaHashLocked(gIB);
 	const uint32_t vb = SelectedIaHashLocked(gVB);
+	const uint32_t rt = SelectedRtHashLocked(gRT);
+	const uint32_t cats = gActiveCategories.load(std::memory_order_relaxed);
+	const int vbSlot = gSelectedVbSlot;
 
-	// Line 1: per-category position/total (DX11 top line). A zero position
-	// means the category is visited but not armed.
+	// Line 1: per-category position/total (DX11 top line).
 	size_t offset = 0;
 	offset += swprintf_s(buffer + offset, bufferCount - offset,
 		L"VS:%zu/%zu  PS:%zu/%zu  CS:%zu/%zu  IB:%zu/%zu  VB:%zu/%zu",
@@ -895,43 +1467,74 @@ void DX12HuntComposeOverlayText(wchar_t *buffer, size_t bufferCount)
 		DisplayIndexLocked(gCS), gCS.visited.size(),
 		DisplayIndexLocked(gIB), gIB.active.size(),
 		DisplayIndexLocked(gVB), gVB.active.size());
+	if (vbSlot >= 0 && offset + 16 < bufferCount)
+		offset += swprintf_s(buffer + offset, bufferCount - offset, L"[slot%d]", vbSlot);
+	if (((cats & (kCatGS | kCatDS | kCatHS | kCatRT)) ||
+			!gGS.visited.empty() || !gDS.visited.empty() || !gHS.visited.empty() || !gRT.active.empty()) &&
+		offset + 48 < bufferCount) {
+		offset += swprintf_s(buffer + offset, bufferCount - offset,
+			L"  GS:%zu/%zu  DS:%zu/%zu  HS:%zu/%zu  RT:%zu/%zu",
+			DisplayIndexLocked(gGS), gGS.visited.size(),
+			DisplayIndexLocked(gDS), gDS.visited.size(),
+			DisplayIndexLocked(gHS), gHS.visited.size(),
+			DisplayIndexLocked(gRT), gRT.active.size());
+	}
 
-	// Line 2: the armed selections with their hashes (DX11 info lines).
-	bool anyArmed = gVS.armed || gPS.armed || gCS.armed ||
-		gIB.selectedHash || gVB.selectedHash;
-	if (anyArmed) {
+	// Line 2: all armed selections with their hashes (multi-target DX11 info lines).
+	const bool anyArmed = gVS.armed || gPS.armed || gCS.armed || gGS.armed || gDS.armed || gHS.armed ||
+		gIB.selectedHash || gVB.selectedHash || gRT.selectedKey;
+	if (anyArmed && offset + 2 < bufferCount) {
 		offset += swprintf_s(buffer + offset, bufferCount - offset, L"\n");
 		bool first = true;
-		if (gVS.armed) {
-			offset += swprintf_s(buffer + offset, bufferCount - offset,
-				L"VS %016llx", static_cast<unsigned long long>(vs));
+		auto appendSep = [&]() {
+			if (!first && offset + 4 < bufferCount)
+				offset += swprintf_s(buffer + offset, bufferCount - offset, L"   ");
 			first = false;
+		};
+		if (gVS.armed && offset + 24 < bufferCount) {
+			appendSep();
+			offset += swprintf_s(buffer + offset, bufferCount - offset, L"VS %016llx", static_cast<unsigned long long>(vs));
 		}
-		if (gPS.armed) {
-			offset += swprintf_s(buffer + offset, bufferCount - offset,
-				L"%lsPS %016llx", first ? L"" : L"   ",
-				static_cast<unsigned long long>(ps));
-			first = false;
+		if (gPS.armed && offset + 24 < bufferCount) {
+			appendSep();
+			offset += swprintf_s(buffer + offset, bufferCount - offset, L"PS %016llx", static_cast<unsigned long long>(ps));
 		}
-		if (gCS.armed) {
-			offset += swprintf_s(buffer + offset, bufferCount - offset,
-				L"%lsCS %016llx", first ? L"" : L"   ",
-				static_cast<unsigned long long>(cs));
-			first = false;
+		if (gCS.armed && offset + 24 < bufferCount) {
+			appendSep();
+			offset += swprintf_s(buffer + offset, bufferCount - offset, L"CS %016llx", static_cast<unsigned long long>(cs));
 		}
-		if (gIB.selectedHash) {
-			offset += swprintf_s(buffer + offset, bufferCount - offset,
-				L"%lsIB %08x", first ? L"" : L"   ", ib);
-			first = false;
+		if (gGS.armed && offset + 24 < bufferCount) {
+			appendSep();
+			offset += swprintf_s(buffer + offset, bufferCount - offset, L"GS %016llx", static_cast<unsigned long long>(gs));
 		}
-		if (gVB.selectedHash) {
-			offset += swprintf_s(buffer + offset, bufferCount - offset,
-				L"%lsVB %08x", first ? L"" : L"   ", vb);
+		if (gDS.armed && offset + 24 < bufferCount) {
+			appendSep();
+			offset += swprintf_s(buffer + offset, bufferCount - offset, L"DS %016llx", static_cast<unsigned long long>(ds));
+		}
+		if (gHS.armed && offset + 24 < bufferCount) {
+			appendSep();
+			offset += swprintf_s(buffer + offset, bufferCount - offset, L"HS %016llx", static_cast<unsigned long long>(hs));
+		}
+		if (gIB.selectedHash && offset + 16 < bufferCount) {
+			appendSep();
+			offset += swprintf_s(buffer + offset, bufferCount - offset, L"IB %08x", ib);
+		}
+		if (gVB.selectedHash && offset + 16 < bufferCount) {
+			appendSep();
+			offset += swprintf_s(buffer + offset, bufferCount - offset, L"VB %08x", vb);
+		}
+		if (gRT.selectedKey && offset + 16 < bufferCount) {
+			appendSep();
+			offset += swprintf_s(buffer + offset, bufferCount - offset, L"RT %08x", rt);
 		}
 	}
 	if (gVerboseOverlay.load(std::memory_order_relaxed) && offset + 2 < bufferCount) {
 		offset += swprintf_s(buffer + offset, bufferCount - offset,
-			L"\nMode: skip  Frame:%llu", static_cast<unsigned long long>(gPresentFrames));
+			L"\nMode: %ls  Frame:%llu",
+			DX12HuntMarkingModeName(DX12HuntGetMarkingMode()),
+			static_cast<unsigned long long>(gPresentFrames));
+		if (gShowOriginal.load(std::memory_order_relaxed) && offset + 20 < bufferCount)
+			offset += swprintf_s(buffer + offset, bufferCount - offset, L"  [ShowOriginal]");
 		if (gTuneEnabled.load(std::memory_order_relaxed) && offset + 2 < bufferCount) {
 			offset += swprintf_s(buffer + offset, bufferCount - offset,
 				L"  Tune:[%.3g, %.3g, %.3g, %.3g]",

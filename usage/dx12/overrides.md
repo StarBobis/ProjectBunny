@@ -14,6 +14,14 @@ handling = skip
 
 同一着色器可能用于多个物体；跳过它可能同时隐藏其他对象。
 
+## 着色器覆写常用选项
+
+`[ShaderOverride*]` 还支持以下控制键：
+
+- **`depth_filter = depth_active | depth_inactive`**：仅当当前绘制已绑定（`depth_active`）或未绑定（`depth_inactive`）深度模板目标（DSV）时才生效；条件不满足时回退到游戏原管线（不应用对应 `ShaderFixes` 替换与覆写命令）。
+- **`disable_scissor = 1 | 0`**：`1` 为当前着色器绘制临时禁用光栅化裁剪矩形并在绘制后恢复；`0` 在全局启用 `[Rendering] rasterizer_disable_scissor = 1` 时为该着色器显式恢复游戏原始裁剪矩形。
+- **`allow_duplicate_hash = 1`**：允许多个 `[ShaderOverride*]` 节声明相同哈希（默认允许合并；显式设为 `0`/`1` 均无告警）。
+
 ## 按资源隐藏
 
 ```ini

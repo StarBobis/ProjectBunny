@@ -48,6 +48,7 @@ void DX12CaptureLedger::BeginCapture(UINT64 present)
 	// Publish last: a lock-free reader that observes a non-zero
 	// ActiveSessionId must see the fully-initialized session above.
 	DX12AnalysisOptions::Reset(captureSessionId, settings);
+	DX12FrameAnalysisState::SetHoldMode((settings.options & DX12AnalysisOptions::Hold) != 0);
 	ActiveSessionId.store(captureSessionId, std::memory_order_release);
 	const UINT64 epoch = LedgerEpoch;
 	ReleaseSRWLockExclusive(&Lock);

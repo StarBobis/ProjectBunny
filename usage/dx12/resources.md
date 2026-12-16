@@ -46,7 +46,7 @@ filename = diffuse.dds
 | `color_space` | 文件纹理的 RGB 取样方式。可填 `sRGB` 或 `Linear`，忽略大小写。省略时按文件判断 |
 | `format` | DXGI 格式名或十进制编号，例如 `R32G32_FLOAT`、`DXGI_FORMAT_R32G32_FLOAT` 或 `16`。名称忽略大小写。`->format` 可读取声明的具体格式 |
 | `match_format`、`original_format` | 资源匹配格式声明，供 `->getmatchformat` / `->originalformat` 读取；同节内 `match_format` 优先于旧键 `original_format` |
-| `match_dhash`、`original_dhash`、`match_confidence` | 64 位十六进制感知哈希与匹配置信度阈值（`match_confidence` 钳位到 `[0, 1]`，无效或缺失时回退 `0.75`）；`match_dhash` 优先于 `original_dhash` |
+| `match_dhash`、`original_dhash`、`match_confidence` | 64 位十六进制感知哈希与匹配置信度阈值（`match_confidence` 钳位到 `[0, 1]`，无效或缺失时回退 `0.75`）。在 `[Resource*]` 中只在缺少 `match_dhash` 时读取 `original_dhash`。首条 `match_dhash` 为空或无效时不设置哈希，显式 `0` 是有效值 |
 | `data` | 内联初始数据。支持十六进制字节、带格式的数值和双引号文本 |
 | `stride` | 缓冲区步长，以字节计，支持静态整数表达式 |
 | `byte_width` | 缓冲区的创建大小，以字节计，支持静态整数表达式 |
@@ -65,7 +65,7 @@ filename = diffuse.dds
 
 多个标志用空格分隔，名称忽略大小写。同一节取首个非空值，超过 259 个 UTF-16 代码单元时会告警并截断。`bind_flags` 只识别短名称。`0`、`128`、`0x80` 和 `D3D11_BIND_UNORDERED_ACCESS` 均属未知标志。未知标志会逐个告警，其他标志仍然生效。例如 `bind_flags = shader_resource unknown unordered_access` 仍允许写入。DX12 这里只检查 UAV 权限，其他标志不会改变读取或其他绑定，也不会验证整组标志能否用于 DX11 资源创建。
 
-`ref` 指向的实际缓冲区决定能否写入。`copy` 和 `copy recording` 得到的缓冲区快照仍然只读，目标声明中的 `unordered_access` 不会把快照转换为可写缓冲区。纹理池也不接收缓冲区。
+`ref` 指向的实际缓冲区决定能否写入。`copy` 和 `copy recording` 得到的缓冲区快照仍然只读，目标声明中的 `unordered_access` 不会把快照转换为可写缓冲区；重复尺寸的缓冲 `copy` 快照会在跨帧缓冲池中复用，避免大顶点数模型每帧重新分配 GPU 缓冲（`copy_desc` 仍按需建立清空副本）。静态文件与内联数据模型缓冲（如高顶点数 VB/IB/Blend/ShapeKey 缓冲）通过专用上传通道拷入显存 `DEFAULT` 堆，并在 GPU 上传完成后释放临时 `UPLOAD` 暂存缓冲（64 KiB 及以下缓冲保留轻量 CPU 镜像供常量/间接参数读取）。通用 `[Pool*]` 可按任意缓冲区或纹理模板创建每槽资源并支持 `ref`/`copy`/`copy_desc`。
 
 缓冲区优先使用 `byte_width`，即使 `width` 写在它后面。两个键都只读取各自第一个非空值，表达式在加载和重载时求值。`byte_width` 省略、为 `-1` 或表达式无效时，使用非负的 `width`。无效表达式会产生警告。
 
@@ -99,7 +99,33 @@ PNG 默认读取 sRGB 标记或值为 45455 的 gAMA 块。其他 WIC 图像读�
 
 例如，颜色贴图可以指定 `color_space = sRGB`，数值贴图可以指定 `color_space = Linear`。文件中取值为 128 的 8 位 RGB 分量分别会读成约 0.216 和 0.502。替换游戏纹理时同样使用文件资源选定的颜色空间。填入无法识别的值会产生配置警告，并回到自动判断。按 F10 重载后，新录制的命令使用更新后的设置。
 
-DDS 维度、格式和数组类型还需满足 DX12 加载器与目标视图要求。运行时 `[Filter*]` 与 GPU 感知哈希（dHash）匹配待后续接入。
+DDS 维度、格式和数组类型还需满足 DX12 加载器与目标视图要求。
+
+## `[Filter*]` 感知哈希匹配与贴图快照
+
+DX12 已接入与 DX11 一致的 64 位 GPU 感知哈希（dHash）计算着色器（含纯色 RGBA 16 位温度计回退、`[Rendering] dhash_mip_size` 与 `dhash_allow_rehash`）、`[Filter*]` 过滤段、`ps-t[FilterName]` / `ps->MatchTextures(...)` 与初始贴图快照恢复：
+
+```ini
+[FilterAlbedo]
+match_dhash = FFFFFFFFFFFFFFFF
+match_format = R8G8B8A8_UNORM
+match_confidence = 0.9
+
+[ShaderOverrideChar]
+hash = 0123456789abcdef
+run = SnapshotInitialTextures
+ps-t[FilterAlbedo] = ResourceNewAlbedo
+ps->MatchTextures(ResourceRefTex) = ResourceAltAlbedo
+run = RestoreOriginalTextures
+```
+
+- **`[Filter*]` 字段**：支持 `match_dhash` / `original_dhash`（64 位十六进制）、`match_format` / `original_format`（省略时默认任意格式）、`match_confidence`（钳位到 `[0, 1]`，默认 `0.75`，允许的最大汉明距离为 `floor((1 - confidence) * 64)`）。
+- **代理重定向**：命令列表（含 `[Constants]`）支持 `FilterA = [ref|reference] FilterB` 与 `FilterA = null`，绑定时展平到根过滤器并自动拒绝自环/间接环；空过滤器的 `@FilterEmpty` 返回 `0`。
+- **匹配与竞争**：`ps-t[FilterName] = <rhs>` 与 `ps->MatchTextures(Resource|Pool[i]) = <rhs>`（支持 `Resource*`、`Pool[i]`、`null`、`unless_null` 与槽来源）会自动快照当前像素着色器声明的所有 `ps-t` 槽，仅在匹配格式且汉明距离 `<= limit` 时替换最佳匹配槽；同一绘制内多个规则命中同一槽位时，汉明距离更小者胜出，较差候选不会覆写已命中的更佳替换。
+- **贴图快照与恢复**：
+  - `run = SnapshotInitialTextures` / `SnapshotOriginalTextures`（默认 `pre`）在同一次绘制中是幂等的，重复调用不会用已替换贴图覆盖初始快照。
+  - `run = RestoreInitialTextures`（默认 `pre`）立即把所有像素着色器声明槽恢复到快照状态并重置竞争距离。
+  - 裸 `run = RestoreOriginalTextures` 默认落在 `post` 阶段（与 DX11 一致，可用显式 `pre run = RestoreOriginalTextures` 覆盖），在绘制完成后恢复快照状态。
 
 ## 资源别名
 
@@ -190,7 +216,7 @@ ResourceSaved = ref ps-t3
 
 此后改写源资源名称或别名，已保存的视图仍可绑定到独立 CS 的 `cs-tN`。目标名称原先指向别名时，成功捕获会覆盖这项引用。可选赋值 `ps-t3 = ResourceOptional unless_null` 找不到源时保留前一次绑定。对顶点着色器使用 `vs-tN`。在 `[TextureOverride]` 中也可以直接写这些指令。同一槽多次赋值时，捕获和显式绘制使用各自所在行的视图。继续执行原游戏绘制时使用最后一次生效的绑定。
 
-在图形描述符表上，`ps-t3 = null` 会解绑纹理，后续着色器从该槽读取零。`ResourceSaved = ref ps-t3` 会把空引用保存到目标名称，覆盖此前保存的图像。若希望空槽保留原有目标，写 `ResourceSaved = ref ps-t3 unless_null`。绑定命名资源时，`ps-t3 = ResourceSaved unless_null` 会在源为空时保留当前槽。`ps-t3 = null unless_null` 的源是显式解绑指令，仍会解绑。恢复游戏纹理可使用上例中预先保存的 `ResourceOriginal`。
+在图形描述符表上，`ps-t3 = null` 会解绑纹理，后续着色器从该槽读取零。`ResourceSaved = ref ps-t3` 会把空引用保存到目标名称，覆盖此前保存的图像。若希望空槽保留原有目标，写 `ResourceSaved = ref ps-t3 unless_null`。绑定命名资源时，`ps-t3 = ResourceSaved unless_null` 会在源为空时保留当前槽。`ps-t3 = null unless_null` 的源是显式解绑指令，仍会解绑。恢复游戏纹理可使用上例中预先保存的 `ResourceOriginal`。在含自定义着色器元素的独立 `[Present]` 中，`ResourceSaved = ref ps-tN`（含可选 `unless_null`）也会直接从当前 Present 像素纹理槽保存/恢复视图而不退回游戏命令列表路径（动态槽表达式或未支持复制选项仍自动回退到录制路径）。
 
 读取游戏管理的纹理时，代理需要在本次命令列表录制中观察到传统资源屏障，确认视图覆盖的每个子资源的状态。需要时会在派发前转换，并在派发后恢复。状态未知、仅观察到 `COMMON`、分离屏障尚未结束，或队列无法执行所需转换时，本次独立派发跳过。别名屏障、增强屏障和 F10 会使先前的状态记录失效。替换源是另一张已捕获的游戏纹理时，按那张纹理的状态检查。替换源是 Mod 文件时，代理会同步文件上传。重新捕获或 F10 后，已录制的派发仍持有当时的资源和视图。
 
@@ -241,7 +267,7 @@ cs-t7 = ResourceSlice
 
 ## 按索引保存纹理引用
 
-`[Pool…]` 可以声明一组循环使用的纹理槽。下例把红色纹理放入槽 1，再通过普通命名资源让着色器读取它。用 `ref` 首次读取尚未赋值的槽时，会从该池声明的文件加载纹理。只查询池容量或匹配格式时不会加载文件。
+`[Pool…]` 可以声明一组循环使用的纹理槽，也可配置 `pool_variable_default_value`（默认 `0`）保存每槽浮点变量，通过 `store = $Pool名称[索引], ...` 写入并在表达式中用 `$Pool名称[索引]` 读取（F10 重载自动重置为默认值）。下例把红色纹理放入槽 1，再通过普通命名资源让着色器读取它。用 `ref` 首次读取尚未赋值的槽时，会从该池声明的文件加载纹理。只查询池容量或匹配格式时不会加载文件。
 
 ```ini
 [PoolPaint]
@@ -267,7 +293,7 @@ Ring 索引每次执行时求值，先向零截断，再按池大小循环。两
 
 `PoolPaint[1] = null` 会清空该槽，直到再次赋值。即使写成 `null unless_null`，显式清空也会执行。`ResourceSelected = ref PoolPaint[1] unless_null` 只会在源槽有纹理时替换目标。`ref` 和 `unless_null` 可以放在资源名或池元素前后。Ring 的非有限索引用在目的端时保留已有内容，用在源端时按空源处理。
 
-F10 重新加载池声明，后续录制从新的模板开始读取。已经录制的命令仍持有当时绑定的纹理。当前命令支持文件纹理和空纹理模板的 `ref` 赋值，着色器通过示例中的普通命名资源绑定。纹理槽需使用缺省的无限保留时间和无限复制次数；显式设定 `pool_expiration_timeout_frames = -1`（或其别名 `pool_keep_alive_frames = -1`）或 `max_copies_per_frame = 0` 也可使用。
+F10 重新加载池声明，后续录制从新的模板开始读取。已经录制的命令仍持有当时绑定的纹理。除文件纹理外，`[Pool*]` 亦支持任意缓冲区、RW 缓冲、RT/DSV/UAV 纹理等通用资源模板，支持超时淘汰、空间索引、变量池持久化、整池代理与按槽 `max_copies_per_frame`（见下方对应小节）。
 
 按键与独立 `[Present]` 也能读写同一组槽。例如，在上述配置中加入以下按键，按住 Q 时把红色写入槽 1，松开时清空。Present 在当前阶段使用自己的局部变量选取槽，再把当时的视图交给 `CustomShaderShow` 绘制。
 
@@ -422,7 +448,35 @@ PoolSaved[0:2] = ref PoolPaint[-1:1] unless_null
 
 两个区间都包含首尾位置，长度必须相等。端点可使用变量和算术表达式，向零截断后按各池容量回绕。例如 `[-1:1]` 依次选中末槽、槽 0 和槽 1。非有限值、结束位置小于开始位置、跨越超过一圈和长度不同的区间都会跳过整条命令。`unless_null` 逐槽保留空源所对应的原目标。
 
-同池区间单侧重叠时会按保留源数据的方向赋值；相同区间和从首尾两侧同时重叠的区间会跳过。批量引用需要显式填写 `ref`。双端区间可用于文件纹理池之间的引用，整池清空使用 `PoolSaved[*] = null`。
+同池区间单侧重叠时会按保留源数据的方向赋值；相同区间和从首尾两侧同时重叠的区间会跳过。批量引用与复制支持 `ref`、`copy` 与 `copy_desc`，双端区间可用于文件纹理池及通用缓冲区/纹理池之间的操作，整池清空使用 `PoolSaved[*] = null`。
+
+### 通用资源池、变量池、空间索引、超时淘汰与整池代理
+
+`[Pool*]` 除文件纹理外，支持声明任意缓冲区（`Buffer`、`StructuredBuffer`、`RWStructuredBuffer`、`RWByteAddressBuffer` 等，支持 `data = ...`）及 GPU 纹理（`Texture1D/2D/3D`、`bind_flags = render_target shader_resource` / `depth_stencil` / `unordered_access`、`mode = uav`）。池槽可直接绑定到 `vbN`/`ib`/`o0..o7`/`oD`/`so0..so3`/`*-cbN`/`*-tN`/`*-uN`，并可用于 `clear = PoolX[i] ...`、`store = $v, PoolX[i], idx` 及 `PoolA[a:b] = copy PoolB[c:d]`。
+
+| 池配置项 | 默认值 | 说明 |
+| --- | --- | --- |
+| `pool_index_type` | `ring` | 支持 `ring`、`fifo`、`static`、`spatial`（4096×256×4096 环形空间网格） |
+| `pool_spatial_radius` | `1` | `spatial` 模式在 120 FPS 下的切比雪夫复用半径（低于 1 时告警并钳位至 1；运行时按 `ceil(radius * frame_time * 120)` 随帧时间缩放，上限 2048） |
+| `pool_lazy_initialization` | `1` | 设为 `0` 时在加载期预先登记全部物理槽资源与默认变量 |
+| `pool_element_type_switch_reset` | `1` | 同槽在资源与变量之间切换时重置另一侧状态；设为 `0` 时允许同槽同时保留资源与变量（Mixed） |
+| `pool_variable_default_value` | `0` | 变量池未写入或重置时的默认值 |
+| `pool_persist_variables` | `0` | 仅 `ring` 池有效：设为 `1` 时通过 `d3dx_user.ini` 自动持久化 `$PoolName[0..N-1]` 并跨重载恢复（非 `ring` 池产生告警并忽略） |
+| `pool_expiration_timeout_frames` / `pool_keep_alive_frames` | `-1`（无限） | 超过指定帧数未更新则淘汰对应槽位（FIFO/Spatial 同步释放键映射） |
+| `pool_expiration_reset_elements` / `pool_reset_expired_elements` | `1` | 淘汰时是否同时重置该槽资源与变量至默认状态 |
+| `pool_expiration_refresh_on_read` | `0` | 设为 `1` 时读取池槽或 `->LastFrame` 也刷新最后活跃帧号 |
+| `pool_allocate_slot_on_missing` | `0` | `fifo`/`spatial` 池读取缺失键时是否分配新槽 |
+| `max_copies_per_frame` | `0`（不限） | 为池中每个物理槽维护独立的单帧写入额度；可用 `reset_per_frame_limits = PoolName` 立即重置整池全部槽位额度 |
+
+向缓冲池槽复制数据时，`ref`、`copy` 和 `copy_desc` 共用该槽的写入额度。额度用尽后，后续复制会保留该槽原有的引用。例如，额度为 2 时，连续两次成功的 `ref` 后再执行 `copy`，该槽仍指向第二次引用的资源。若非空缓冲已占用一次额度，随后因目标步长与源数据长度不兼容而复制失败，原引用也会保留，已用的额度不退还。
+
+缓冲池默认按需初始化。在绘制命令中首次读取 `PoolData[0]->size` 或 `PoolData[0]->HashRegion(0, 16)` 时，可以直接使用该池声明的缓冲数据，无需先写入槽位。FIFO 或空间池设置 `pool_allocate_slot_on_missing = 0` 时，未命中的键读取池模板，不占用物理槽，`->LastFrame` 返回 `0`。
+
+常用运行时语法：
+
+- **变量池读写**：支持 `$PoolName[expr] = val`、`pre $PoolName[expr] = val`、`post $PoolName[expr] = val`、`store = $PoolName[expr], src, idx` 及在任意表达式中读取 `$PoolName[expr]`。
+- **最后更新帧号**：`PoolName[expr]->LastFrame` 返回该槽最后活跃帧号；Ring 未写入或已淘汰返回 `-1`，FIFO/Spatial 缺失键且不分配时返回 `0`。
+- **整池代理与元数据复制**　`[Constants]`、`[Present]` 及命令列表中的 `PoolA = PoolB` 等同于 `PoolA = ref PoolB`。代理转发全部读写与容量查询 `#PoolA`，成环引用会被拒绝。`PoolA = copy_desc PoolB` 复制池元配置并重置槽状态，整池不支持深复制 `copy`。`PoolA = null` 解除代理并重置自身，保留被代理目标的内容。
 
 ## 保存纹理副本
 

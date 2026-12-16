@@ -14,6 +14,7 @@
 #include "IniPresetTrigger.h"
 #include "IniClearValues.h"
 #include "IniRingPool.h"
+#include "IniSpatialPool.h"
 #include "DX12CommandListProxyStore.h"
 #include "DX12TextureFifo.h"
 #include "InputLayoutOverride.h"
@@ -207,6 +208,7 @@ inline static const SectionPrefixEntry kMigotoCommandListSections[] = {
 };
 
 inline static const SectionPrefixEntry kMigotoRegularSections[] = {
+	{L"Filter", true},
 	{L"Pool", true},
 	{L"Resource", true},
 	{L"Key", true},
@@ -643,7 +645,12 @@ enum class CommandListActionKind
 	DumpResource,
 	GpuDrawGate,
 	SetCommandListProxy,
-	DrawOverlay
+	DrawOverlay,
+	UpscalingSwitchBb,
+	SetFilterReference,
+	MatchTextures,
+	SnapshotOriginalTextures,
+	RestoreOriginalTextures
 };
 
 inline bool IsIndirectGraphicsDraw(CommandListActionKind kind)
@@ -668,11 +675,6 @@ public:
 struct InputLayoutCommand {
 	migoto::InputLayoutElementOverride element;
 	std::wstring indexExpression;
-};
-
-struct NamedResourceDump {
-	std::wstring label;
-	unsigned formats = 0;
 };
 
 enum class ResourceCopyOptionFlags : uint32_t
@@ -783,15 +785,51 @@ struct TexturePoolOperand {
 	bool allSlots = false;
 };
 
+enum class DumpTargetKind : uint8_t {
+	NamedResource = 0,
+	PipelineSlot,
+	PoolSlot,
+};
+
+struct NamedResourceDump {
+	std::wstring label;
+	std::wstring sectionName;
+	unsigned formats = 0;
+	DumpTargetKind targetKind = DumpTargetKind::NamedResource;
+	CommandListTarget slotTarget{};
+	TexturePoolOperand poolOperand{};
+	bool hasRegion = false;
+	std::wstring regionOffsetExpr;
+	std::wstring regionSizeExpr;
+};
+
+enum class PoolDirectiveKind : uint8_t {
+	None = 0,
+	SetProxy,
+	CopyMetadata,
+	ResetPool
+};
+
 struct TexturePoolReference {
 	TexturePoolOperand destination, source;
 	bool unlessNull = false;
+	bool isCopy = false;
+	bool isCopyDesc = false;
+	PoolDirectiveKind directive = PoolDirectiveKind::None;
 };
 
 struct ResourceReferenceOptions {
 	std::wstring source;
 	bool reference = false;
 	bool unlessNull = false;
+};
+
+struct ClearCommandSpec {
+	migoto::UavClearValues values;
+	float dsvDepth = 0.0f;
+	uint8_t dsvStencil = 0;
+	bool clearDepth = false;
+	bool clearStencil = false;
 };
 
 enum class CommandListActionPhase : uint8_t
@@ -818,9 +856,11 @@ public:
 	std::shared_ptr<const PresetCommand> presetCommand;
 	std::shared_ptr<const InputLayoutCommand> inputLayout;
 	std::shared_ptr<const migoto::UavClearValues> clearValues;
+	std::shared_ptr<const ClearCommandSpec> clearSpec;
 	std::shared_ptr<const NamedResourceDump> dump;
 	std::shared_ptr<const BufferRegionCopy> bufferRegion;
 	std::shared_ptr<const TexturePoolReference> poolReference;
+	std::shared_ptr<const struct TextureMatchCommand> textureMatch;
 	std::optional<CommandListTarget> sourceTarget;
 	bool sourceCopy = false;
 	ResourceCopyOptionFlags copyOptions = ResourceCopyOptionFlags::None;
@@ -964,6 +1004,9 @@ public:
 	ResourceCopyAdmission(const CommandFrameLimits *limits, const std::wstring &destination)
 		: limit(limits && !limits->resources.empty() ?
 			FindCommandFrameLimit(limits, IniDocumentText::ToLower(destination)) : nullptr) {}
+
+	explicit ResourceCopyAdmission(CommandFrameLimit *directLimit)
+		: limit(directLimit) {}
 
 	bool Enter()
 	{
@@ -1223,18 +1266,32 @@ static bool IsShaderConstantKey(const std::wstring &value)
 
 static bool IsRenderStateKey(const std::wstring &value)
 {
+	auto isIndexedRtKey = [&](std::wstring_view prefix) {
+		if (!value.starts_with(prefix))
+			return false;
+		const std::wstring_view tail(value.data() + prefix.size(), value.size() - prefix.size());
+		if (tail.size() == 1 && tail[0] >= L'0' && tail[0] <= L'7')
+			return true;
+		return tail.size() == 3 && tail[0] == L'[' && tail[1] >= L'0' && tail[1] <= L'7' && tail[2] == L']';
+	};
 	return MigotoIniCommandListUtils::IsRenderStateKey(value) || value == L"od" ||
 		value == L"compute_ini_params" || value == L"compute_native_inputs" ||
 		value == L"compute_recording_context" || value == L"compute_shared_uavs" ||
-		value == L"scope" || value == L"alpha" || value == L"front" || value == L"fill" ||
-		value == L"sample_mask" || value == L"alpha_to_coverage" || value == L"depth_enable" || value == L"depth_write_mask" ||
+		value == L"scope" || value == L"alpha" || value == L"mask" || value == L"front" || value == L"fill" ||
+		value == L"sample_mask" || value == L"alpha_to_coverage" || value == L"independent_blend_enable" ||
+		value == L"blend_state_merge" || value == L"depth_stencil_state_merge" ||
+		value == L"depth" || value == L"stencil" || value == L"sampler" ||
+		value == L"flags" || value == L"so_decl" || value == L"stream_output" ||
+		value == L"so_stride" || value == L"so_rasterized_stream" ||
+		value == L"depth_enable" || value == L"depth_write_mask" ||
 		value == L"depth_func" || value == L"depth_clip_enable" || value == L"stencil_enable" ||
 		value == L"stencil_read_mask" || value == L"stencil_write_mask" ||
 		value == L"stencil_front" || value == L"stencil_back" || value == L"stencil_ref" ||
 		value == L"depth_bias" || value == L"depth_bias_clamp" || value == L"slope_scaled_depth_bias" ||
 		value == L"multisample_enable" || value == L"antialiased_line_enable" ||
 		value == L"scissor_enable" || value == L"rasterizer_state_merge" ||
-		value.starts_with(L"blend_factor[") || value.starts_with(L"blend[") || value.starts_with(L"alpha[") ||
+		value.starts_with(L"blend_factor[") ||
+		isIndexedRtKey(L"blend") || isIndexedRtKey(L"alpha") || isIndexedRtKey(L"mask") ||
 		value.starts_with(L"write_mask[") || value.starts_with(L"root_const[");
 }
 
@@ -1333,6 +1390,12 @@ inline bool MigotoCommandListParser::ParseTarget(
 	if (allowSourceOnly) {
 		if (value == L"bb" || value == L"r_bb" || value == L"f_bb") {
 			target->kind = CommandListTargetKind::BackBuffer;
+			if (value == L"r_bb")
+				target->slot = static_cast<uint32_t>(DX12BackBufferSelect::Real);
+			else if (value == L"f_bb")
+				target->slot = static_cast<uint32_t>(DX12BackBufferSelect::Fake);
+			else
+				target->slot = static_cast<uint32_t>(DX12BackBufferSelect::Active);
 			return true;
 		}
 		if (value == L"iniparams") {
@@ -1557,52 +1620,342 @@ inline bool ParseInputLayoutCommand(const std::wstring &key, const std::wstring 
 	return true;
 }
 
-inline bool ParseNamedUavClear(const std::wstring &value, CommandListAction &action)
+inline bool ParseTexturePoolOperand(const std::wstring &text, const std::wstring &iniNamespace, TexturePoolOperand &operand,
+	const IniDocument *ini, bool destination = false);
+
+struct TextureMatchCommand
 {
-	migoto::UavClearValues clear;
-	std::wistringstream tokens(value);
-	std::wstring token;
+	std::wstring filterName;
+	std::wstring resourceName;
+	std::optional<TexturePoolOperand> matchPool;
+};
+
+struct ResourceFilterMetadata
+{
+	uint32_t format = 0; // DXGI_FORMAT_UNKNOWN
+	bool formatValid = true;
+	uint64_t dhash = 0;
+	bool dhashSet = false;
+	float confidence = 0.75f;
+};
+
+struct RuntimeResourceFilter
+{
+	std::wstring name;
+	ResourceFilterMetadata metadata;
+	bool empty = true;
+	std::shared_ptr<RuntimeResourceFilter> source;
+
+	const RuntimeResourceFilter &Resolve() const
+	{
+		const RuntimeResourceFilter *current = this;
+		size_t hops = 0;
+		while (current->source && hops < 64) {
+			current = current->source.get();
+			++hops;
+		}
+		return *current;
+	}
+
+	bool SetSource(const std::shared_ptr<RuntimeResourceFilter> &filter)
+	{
+		auto root = filter;
+		size_t hops = 0;
+		while (root && root->source && hops < 64) {
+			root = root->source;
+			++hops;
+		}
+		if (root.get() == this)
+			return false;
+		source = std::move(root);
+		return true;
+	}
+};
+
+using ResourceFilterMap = std::unordered_map<std::wstring, std::shared_ptr<RuntimeResourceFilter>>;
+
+inline std::shared_ptr<RuntimeResourceFilter> FindResourceFilterInMap(
+	const ResourceFilterMap &filters, std::wstring_view name, std::wstring_view iniNamespace)
+{
+	if (name.size() <= 6 || _wcsnicmp(name.data(), L"filter", 6) != 0)
+		return {};
+	const std::wstring lowered = IniDocumentText::ToLower(std::wstring(name));
+	if (!iniNamespace.empty() && lowered[6] != L'\\') {
+		const std::wstring scoped = L"filter\\" + IniDocumentText::ToLower(std::wstring(iniNamespace)) + L"\\" + lowered.substr(6);
+		if (const auto it = filters.find(scoped); it != filters.end())
+			return it->second;
+	}
+	const auto it = filters.find(lowered);
+	return it == filters.end() ? nullptr : it->second;
+}
+
+inline int ClassifyTextureSnapshotRunTarget(const std::wstring &value)
+{
+	const std::wstring lower = IniDocumentText::ToLower(IniDocumentText::Trim(value));
+	if (lower == L"snapshotinitialtextures" || lower == L"snapshotoriginaltextures")
+		return 1;
+	if (lower == L"restoreinitialtextures")
+		return 2;
+	if (lower == L"restoreoriginaltextures")
+		return 3;
+	return 0;
+}
+
+inline bool ParseFilterReferenceAction(const std::wstring &rawKey, const std::wstring &value,
+	CommandListAction &action)
+{
+	if (rawKey.size() <= 6 || _wcsnicmp(rawKey.c_str(), L"filter", 6) != 0)
+		return false;
+	std::vector<std::wstring> tokens;
+	size_t i = 0;
+	while (i < value.size()) {
+		while (i < value.size() && iswspace(value[i]))
+			++i;
+		if (i >= value.size())
+			break;
+		const size_t start = i;
+		while (i < value.size() && !iswspace(value[i]))
+			++i;
+		tokens.push_back(value.substr(start, i - start));
+	}
+	if (tokens.empty() || tokens.size() > 2)
+		return false;
+	std::wstring sourceToken;
+	if (tokens.size() == 1) {
+		sourceToken = tokens[0];
+	} else if (MigotoCommandListParserText::EqualsI(tokens[0], L"ref") ||
+		MigotoCommandListParserText::EqualsI(tokens[0], L"reference")) {
+		sourceToken = tokens[1];
+	} else if (MigotoCommandListParserText::EqualsI(tokens[1], L"ref") ||
+		MigotoCommandListParserText::EqualsI(tokens[1], L"reference")) {
+		sourceToken = tokens[0];
+	} else {
+		return false;
+	}
+	const bool isNull = MigotoCommandListParserText::EqualsI(sourceToken, L"null");
+	if (!isNull && (sourceToken.size() <= 6 || _wcsnicmp(sourceToken.c_str(), L"filter", 6) != 0))
+		return false;
+	action.kind = CommandListActionKind::SetFilterReference;
+	action.key = IniDocumentText::ToLower(rawKey);
+	action.resource = isNull ? L"" : IniDocumentText::ToLower(sourceToken);
+	return true;
+}
+
+inline bool ParseTextureMatchRhs(const std::wstring &value, const std::wstring &iniNamespace,
+	CommandListAction &action, const IniDocument *ini)
+{
+	ResourceCopyOptionFlags slotCopyFlags = ResourceCopyOptionFlags::None;
+	std::wstring rhs = MigotoCommandListParserText::StripCopyOptions(value, slotCopyFlags);
+	if (HasCopyOption(slotCopyFlags, ResourceCopyOptionFlags::ReuseUnchanged) || rhs.empty())
+		return false;
+	action.copyOptions = slotCopyFlags;
+	if (HasCopyOption(slotCopyFlags, ResourceCopyOptionFlags::UnlessNull))
+		action.preserveSrvOnNull = true;
+	if (MigotoCommandListParserText::StartsWithI(rhs, L"Pool")) {
+		TexturePoolOperand poolOp;
+		if (!ParseTexturePoolOperand(rhs, iniNamespace, poolOp, ini, false) ||
+			poolOp.allSlots || !poolOp.rangeEnd.empty())
+			return false;
+		TexturePoolReference ref;
+		ref.source = std::move(poolOp);
+		ref.isCopy = HasCopyOption(slotCopyFlags, ResourceCopyOptionFlags::Copy);
+		ref.isCopyDesc = HasCopyOption(slotCopyFlags, ResourceCopyOptionFlags::CopyDesc);
+		ref.unlessNull = HasCopyOption(slotCopyFlags, ResourceCopyOptionFlags::UnlessNull);
+		action.poolReference = std::make_shared<const TexturePoolReference>(std::move(ref));
+		action.resource.clear();
+		return true;
+	}
+	if (!MigotoCommandListParserText::EqualsI(rhs, L"null") &&
+		!MigotoCommandListParserText::StartsWithI(rhs, L"Resource")) {
+		CommandListTarget srcTarget;
+		if (MigotoCommandListParser::ParseTarget(rhs, &srcTarget, true, false)) {
+			action.sourceTarget = std::move(srcTarget);
+			action.sourceCopy = HasCopyOption(slotCopyFlags, ResourceCopyOptionFlags::Copy);
+			action.resource.clear();
+			return true;
+		}
+		return false;
+	}
+	action.resource = rhs;
+	return true;
+}
+
+inline bool ParseNamedUavClear(const std::wstring &value, const std::wstring &iniNamespace, CommandListAction &action,
+	const IniDocument *ini = nullptr)
+{
+	ClearCommandSpec spec;
+	std::vector<std::wstring> tokens;
+	{
+		size_t i = 0;
+		while (i < value.size()) {
+			while (i < value.size() && iswspace(value[i]))
+				++i;
+			if (i >= value.size())
+				break;
+			const size_t start = i;
+			int bracketDepth = 0;
+			int parenDepth = 0;
+			while (i < value.size()) {
+				const wchar_t ch = value[i];
+				if (ch == L'[') ++bracketDepth;
+				else if (ch == L']' && bracketDepth > 0) --bracketDepth;
+				else if (ch == L'(') ++parenDepth;
+				else if (ch == L')' && parenDepth > 0) --parenDepth;
+				else if (iswspace(ch) && bracketDepth == 0 && parenDepth == 0)
+					break;
+				++i;
+			}
+			tokens.push_back(value.substr(start, i - start));
+		}
+	}
 	unsigned count = 0;
-	while (std::getline(tokens, token, L' ')) {
-		if (action.resource.empty() && MigotoIniCommandListUtils::IsResourceAssignmentKey(token)) {
-			action.resource = token;
-		} else if (count < 4 && migoto::ReadClearValue(token, clear.floating[count], clear.integer[count], clear.useInteger)) {
+	bool hasTarget = false;
+	for (const auto &token : tokens) {
+		if (token.empty())
+			continue;
+		if (!hasTarget) {
+			if (MigotoIniCommandListUtils::IsResourceAssignmentKey(token)) {
+				action.resource = token;
+				hasTarget = true;
+				continue;
+			}
+			if (MigotoCommandListParserText::StartsWithI(token, L"Pool")) {
+				TexturePoolOperand poolOp;
+				if (ParseTexturePoolOperand(token, iniNamespace, poolOp, ini, false) &&
+					!poolOp.allSlots && poolOp.rangeEnd.empty()) {
+					TexturePoolReference ref;
+					ref.destination = std::move(poolOp);
+					action.poolReference = std::make_shared<const TexturePoolReference>(std::move(ref));
+					hasTarget = true;
+					continue;
+				}
+			}
+			CommandListTarget parsedTarget;
+			if (MigotoCommandListParser::ParseTarget(token, &parsedTarget, true, false) &&
+				(parsedTarget.kind == CommandListTargetKind::RenderTarget ||
+				 parsedTarget.kind == CommandListTargetKind::DepthStencil ||
+				 parsedTarget.kind == CommandListTargetKind::BackBuffer ||
+				 parsedTarget.kind == CommandListTargetKind::UnorderedAccessView)) {
+				action.target = std::move(parsedTarget);
+				hasTarget = true;
+				continue;
+			}
+		}
+		if (count < 4 && migoto::ReadClearValue(token, spec.values.floating[count], spec.values.integer[count], spec.values.useInteger)) {
 			++count;
 		} else if (!_wcsicmp(token.c_str(), L"int")) {
-			clear.useInteger = true;
+			spec.values.useInteger = true;
+		} else if (!_wcsicmp(token.c_str(), L"depth")) {
+			spec.clearDepth = true;
+		} else if (!_wcsicmp(token.c_str(), L"stencil")) {
+			spec.clearStencil = true;
 		} else {
 			return false;
 		}
 	}
-	if (action.resource.empty())
+	if (!hasTarget)
 		return false;
-	migoto::FinishClearValues(count, clear.floating, clear.integer);
-	action.clearValues = std::make_shared<const migoto::UavClearValues>(clear);
+	// DX11 DSV clear convention: capture depth/stencil before FinishClearValues propagates channels.
+	spec.dsvDepth = spec.values.floating[0];
+	spec.dsvStencil = static_cast<uint8_t>((spec.clearStencil && !spec.clearDepth ? spec.values.integer[0] : spec.values.integer[1]) & 0xFFu);
+	migoto::FinishClearValues(count, spec.values.floating, spec.values.integer);
+	action.clearValues = std::make_shared<const migoto::UavClearValues>(spec.values);
+	action.clearSpec = std::make_shared<const ClearCommandSpec>(spec);
 	action.kind = CommandListActionKind::ClearUav;
 	return true;
 }
 
-inline bool ParseNamedResourceDump(const std::wstring &value, const std::wstring &section, CommandListAction &action)
+inline std::wstring SanitizeDumpLabel(std::wstring label)
+{
+	for (auto &ch : label) {
+		if (ch < 32 || wcschr(L"<>:\"/\\|?*", ch))
+			ch = L'_';
+	}
+	return label;
+}
+
+inline bool SplitDumpRegionSuffix(const std::wstring &targetExpr, std::wstring &outBase,
+	bool &outHasRegion, std::wstring &outOffsetExpr, std::wstring &outSizeExpr)
+{
+	outHasRegion = false;
+	outOffsetExpr.clear();
+	outSizeExpr.clear();
+	size_t arrowPos = std::wstring::npos;
+	int parenDepth = 0;
+	int bracketDepth = 0;
+	for (size_t i = 0; i + 1 < targetExpr.size(); ++i) {
+		const wchar_t ch = targetExpr[i];
+		if (ch == L'(') ++parenDepth;
+		else if (ch == L')' && parenDepth > 0) --parenDepth;
+		else if (ch == L'[') ++bracketDepth;
+		else if (ch == L']' && bracketDepth > 0) --bracketDepth;
+		else if (parenDepth == 0 && bracketDepth == 0 && ch == L'-' && targetExpr[i + 1] == L'>') {
+			arrowPos = i;
+			break;
+		}
+	}
+	if (arrowPos == std::wstring::npos) {
+		outBase = IniDocumentText::Trim(targetExpr);
+		return !outBase.empty();
+	}
+	outBase = IniDocumentText::Trim(targetExpr.substr(0, arrowPos));
+	const std::wstring suffix = IniDocumentText::Trim(targetExpr.substr(arrowPos));
+	if (outBase.empty() || !MigotoIniCommandListUtils::StartsWithI(suffix, L"->region(") || suffix.back() != L')')
+		return false;
+	const std::wstring args = suffix.substr(9, suffix.size() - 10);
+	size_t comma = std::wstring::npos;
+	int argParens = 0;
+	int argBrackets = 0;
+	for (size_t i = 0; i < args.size(); ++i) {
+		const wchar_t ch = args[i];
+		if (ch == L'(') ++argParens;
+		else if (ch == L')' && argParens > 0) --argParens;
+		else if (ch == L'[') ++argBrackets;
+		else if (ch == L']' && argBrackets > 0) --argBrackets;
+		else if (ch == L',' && argParens == 0 && argBrackets == 0) {
+			comma = i;
+			break;
+		}
+	}
+	if (comma == std::wstring::npos)
+		return false;
+	outOffsetExpr = IniDocumentText::Trim(args.substr(0, comma));
+	outSizeExpr = IniDocumentText::Trim(args.substr(comma + 1));
+	using Parser = MigotoCommandVmUtils::ExpressionParser;
+	if (outOffsetExpr.empty() || outSizeExpr.empty() ||
+		!Parser::ValidSyntax(outOffsetExpr) || !Parser::ValidSyntax(outSizeExpr))
+		return false;
+	outHasRegion = true;
+	return true;
+}
+
+inline bool HasTopLevelWhitespace(const std::wstring &text)
+{
+	int parenDepth = 0;
+	int bracketDepth = 0;
+	for (wchar_t ch : text) {
+		if (ch == L'(') ++parenDepth;
+		else if (ch == L')' && parenDepth > 0) --parenDepth;
+		else if (ch == L'[') ++bracketDepth;
+		else if (ch == L']' && bracketDepth > 0) --bracketDepth;
+		else if (parenDepth == 0 && bracketDepth == 0 && (ch == L' ' || ch == L'\t'))
+			return true;
+	}
+	return false;
+}
+
+inline bool ParseNamedResourceDump(const std::wstring &value, const std::wstring &section,
+	const std::wstring &iniNamespace, CommandListAction &action)
 {
 	constexpr unsigned formats = DX12AnalysisOptions::NamedTextureFormats | DX12AnalysisOptions::BothFormats |
 		DX12AnalysisOptions::Description;
+	if (section.empty())
+		return false;
 	NamedResourceDump dump;
+	dump.sectionName = section;
 	for (size_t pos = value.find_first_not_of(L" \t"); pos != std::wstring::npos;) {
 		const auto end = value.find_first_of(L" \t", pos);
 		const auto option = IniDocumentText::ToLower(value.substr(pos, end - pos));
-		if (MigotoIniCommandListUtils::IsResourceAssignmentKey(option)) {
-			if (section.empty())
-				return false;
-			action.resource = value.substr(pos);
-			dump.formats = migoto::DefaultFrameAnalysisFormats(dump.formats, false, FrameAnalysisOptions::FMT_2D_DDS);
-			dump.label = L"[" + section + L"]-" + action.resource;
-			for (auto &ch : dump.label)
-				if (ch < 32 || wcschr(L"<>:\"/\\|?*", ch))
-					ch = L'_';
-			action.dump = std::make_shared<const NamedResourceDump>(std::move(dump));
-			action.kind = CommandListActionKind::DumpResource;
-			return true;
-		}
 		unsigned format = 0;
 		for (const auto &[name, flag] : FrameAnalysisOptionNames) {
 			if (name && option == name) {
@@ -1610,16 +1963,63 @@ inline bool ParseNamedResourceDump(const std::wstring &value, const std::wstring
 				break;
 			}
 		}
-		if (!format || (format & ~formats))
+		if (format && (format & formats) == format && end != std::wstring::npos) {
+			dump.formats |= format;
+			pos = value.find_first_not_of(L" \t", end);
+			continue;
+		}
+		const std::wstring targetExpr = IniDocumentText::Trim(value.substr(pos));
+		if (targetExpr.empty() || HasTopLevelWhitespace(targetExpr))
 			return false;
-		dump.formats |= format;
-		pos = value.find_first_not_of(L" \t", end);
+		std::wstring baseTarget;
+		if (!SplitDumpRegionSuffix(targetExpr, baseTarget, dump.hasRegion, dump.regionOffsetExpr, dump.regionSizeExpr))
+			return false;
+		const std::wstring baseLower = IniDocumentText::ToLower(baseTarget);
+		if (MigotoIniCommandListUtils::IsResourceAssignmentKey(baseLower)) {
+			dump.targetKind = DumpTargetKind::NamedResource;
+			action.resource = MigotoCommandListParserText::ResolveResourceReference(baseTarget, iniNamespace);
+		} else if (MigotoCommandListParserText::StartsWithI(baseTarget, L"Pool") &&
+			baseTarget.find(L'[') != std::wstring::npos && baseTarget.back() == L']') {
+			const size_t open = baseTarget.find(L'[');
+			const std::wstring poolStem = IniDocumentText::Trim(baseTarget.substr(0, open));
+			const std::wstring inner = IniDocumentText::Trim(baseTarget.substr(open + 1, baseTarget.size() - open - 2));
+			if (poolStem.size() <= 4 || inner.empty())
+				return false;
+			dump.targetKind = DumpTargetKind::PoolSlot;
+			dump.poolOperand.name = IniDocumentText::ToLower(poolStem);
+			dump.poolOperand.scopedPool = IniDocumentText::ToLower(
+				IniDocumentText::ResolveNamespacedSectionReference(poolStem, L"Pool", iniNamespace));
+			const size_t colon = inner.find(L':');
+			using Parser = MigotoCommandVmUtils::ExpressionParser;
+			if (colon != std::wstring::npos) {
+				dump.poolOperand.index = IniDocumentText::Trim(inner.substr(0, colon));
+				dump.poolOperand.rangeEnd = IniDocumentText::Trim(inner.substr(colon + 1));
+				if (dump.poolOperand.index.empty() || dump.poolOperand.rangeEnd.empty() ||
+					!Parser::ValidSyntax(dump.poolOperand.index) || !Parser::ValidSyntax(dump.poolOperand.rangeEnd))
+					return false;
+			} else {
+				dump.poolOperand.index = inner;
+				if (!Parser::ValidSyntax(dump.poolOperand.index))
+					return false;
+			}
+			action.resource.clear();
+		} else if (MigotoCommandListParser::ParseTarget(baseTarget, &dump.slotTarget, true, true)) {
+			dump.targetKind = DumpTargetKind::PipelineSlot;
+			action.resource.clear();
+		} else {
+			return false;
+		}
+		dump.formats = migoto::DefaultFrameAnalysisFormats(dump.formats, false, FrameAnalysisOptions::FMT_2D_DDS);
+		dump.label = SanitizeDumpLabel(L"[" + section + L"]-" + targetExpr);
+		action.dump = std::make_shared<const NamedResourceDump>(std::move(dump));
+		action.kind = CommandListActionKind::DumpResource;
+		return true;
 	}
 	return false;
 }
 
 inline bool ParseTexturePoolOperand(const std::wstring &text, const std::wstring &iniNamespace, TexturePoolOperand &operand,
-	const IniDocument *ini, bool destination = false)
+	const IniDocument *ini, bool destination)
 {
 	using Text = MigotoCommandListParserText;
 	if (Text::IsResourceAssignmentKey(text)) {
@@ -1665,43 +2065,87 @@ inline bool ParseTexturePoolOperand(const std::wstring &text, const std::wstring
 	return !operand.index.empty() && MigotoCommandVmUtils::ExpressionParser::ValidSyntax(operand.index);
 }
 
-inline bool ParseTexturePoolReference(const std::wstring &key, const ResourceReferenceOptions &options, const std::wstring &iniNamespace,
-	CommandListAction &action, const IniDocument *ini)
+inline bool ParseWholePoolName(const std::wstring &text, const std::wstring &iniNamespace, TexturePoolOperand &operand)
 {
 	using Text = MigotoCommandListParserText;
+	const std::wstring trimmed = IniDocumentText::Trim(text);
+	if (!Text::StartsWithI(trimmed, L"Pool") || trimmed.size() <= 4 || trimmed.find(L'[') != std::wstring::npos)
+		return false;
+	operand = {};
+	operand.name = IniDocumentText::ToLower(trimmed);
+	operand.scopedPool = IniDocumentText::ToLower(IniDocumentText::ResolveNamespacedSectionReference(
+		trimmed, L"Pool", iniNamespace));
+	return true;
+}
+
+inline bool ParseTexturePoolReference(const std::wstring &key, const ResourceReferenceOptions &options, const std::wstring &iniNamespace,
+	CommandListAction &action, const IniDocument *ini, const std::wstring &rawValue = {})
+{
+	using Text = MigotoCommandListParserText;
+	ResourceCopyOptionFlags copyFlags = ResourceCopyOptionFlags::None;
+	const std::wstring strippedSource = rawValue.empty() ? options.source : Text::StripCopyOptions(rawValue, copyFlags);
+	const bool hasRefOpt = options.reference || HasCopyOption(copyFlags, ResourceCopyOptionFlags::Reference);
+	const bool hasCopyDescOpt = HasCopyOption(copyFlags, ResourceCopyOptionFlags::CopyDesc);
+	const bool hasCopyOpt = HasCopyOption(copyFlags, ResourceCopyOptionFlags::Copy) || (!hasRefOpt && !hasCopyDescOpt);
+	const bool unlessNull = options.unlessNull || HasCopyOption(copyFlags, ResourceCopyOptionFlags::UnlessNull);
+
+	// DX11 defaults whole-pool assignments to a proxy, unlike indexed slot copies.
+	if (Text::StartsWithI(key, L"Pool") && key.find(L'[') == std::wstring::npos) {
+		TexturePoolReference reference;
+		if (!ParseWholePoolName(key, iniNamespace, reference.destination))
+			return false;
+		if (Text::EqualsI(strippedSource, L"null")) {
+			reference.directive = PoolDirectiveKind::ResetPool;
+		} else {
+			if (HasCopyOption(copyFlags, ResourceCopyOptionFlags::Copy | ResourceCopyOptionFlags::ResolveMsaa |
+					ResourceCopyOptionFlags::ReuseUnchanged) ||
+				!ParseWholePoolName(strippedSource, iniNamespace, reference.source))
+				return false;
+			if (hasCopyDescOpt) {
+				reference.directive = PoolDirectiveKind::CopyMetadata;
+				reference.isCopyDesc = true;
+			} else {
+				copyFlags |= ResourceCopyOptionFlags::Reference;
+				reference.directive = PoolDirectiveKind::SetProxy;
+			}
+		}
+		action.kind = CommandListActionKind::ResourceAssignment;
+		action.resource = key;
+		action.copyOptions = copyFlags;
+		action.poolReference = std::make_shared<const TexturePoolReference>(std::move(reference));
+		return true;
+	}
+
 	TexturePoolReference reference;
-	reference.unlessNull = options.unlessNull;
+	reference.unlessNull = unlessNull;
+	reference.isCopy = !hasRefOpt && !hasCopyDescOpt && !Text::EqualsI(strippedSource, L"null");
+	reference.isCopyDesc = hasCopyDescOpt;
 	if (!ParseTexturePoolOperand(key, iniNamespace, reference.destination, ini, true))
 		return false;
-	if (!Text::EqualsI(options.source, L"null")) {
-		if (options.reference && ParseTexturePoolOperand(options.source, iniNamespace, reference.source, ini)) {
+	if (!Text::EqualsI(strippedSource, L"null")) {
+		if (ParseTexturePoolOperand(strippedSource, iniNamespace, reference.source, ini)) {
 			if (reference.destination.rangeEnd.empty() != reference.source.rangeEnd.empty())
 				return false;
+			if (!hasRefOpt && !hasCopyDescOpt)
+				reference.isCopy = true;
 		} else {
-			// Allow PoolName[a:b] = [ref|copy] ps-t[0:2] or PoolName[$i] = [ref|copy] ps-t[$j] / o0 / bb / etc.
-			std::wstring srcText = options.source;
-			bool copyOp = false;
-			if (!options.reference && Text::StartsWithI(srcText, L"copy ")) {
-				copyOp = true;
-				srcText = IniDocumentText::Trim(srcText.substr(5));
-			} else if (!options.reference) {
-				copyOp = true;
-			}
+			// Allow PoolName[a:b] = [ref|copy] ps-t[0:2] or PoolName[$i] = [ref|copy|copy_desc] ps-t[$j] / o0 / vb0 / bb / etc.
 			CommandListTarget srcTarget;
-			if (!MigotoCommandListParser::ParseTarget(srcText, &srcTarget, true, true))
+			if (!MigotoCommandListParser::ParseTarget(strippedSource, &srcTarget, true, true))
 				return false;
 			if (!reference.destination.rangeEnd.empty() && !srcTarget.IsRange())
 				return false;
 			if (reference.destination.rangeEnd.empty() && srcTarget.IsRange())
 				return false;
 			action.sourceTarget = std::move(srcTarget);
-			action.sourceCopy = copyOp;
+			action.sourceCopy = hasCopyOpt || hasCopyDescOpt;
 		}
 	} else if (!reference.destination.rangeEnd.empty()) {
 		return false;
 	}
 	action.kind = CommandListActionKind::ResourceAssignment;
 	action.resource = key;
+	action.copyOptions = copyFlags;
 	action.poolReference = std::make_shared<const TexturePoolReference>(std::move(reference));
 	return true;
 }
@@ -1868,7 +2312,8 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 		if (innerKey.empty() || innerKey.starts_with(L"pre ") || innerKey.starts_with(L"post "))
 			return false;
 		if (innerKey == L"run" || innerKey == L"run_draw_batch" || innerKey == L"run_direct_draw_batch") {
-			if (!MigotoCommandListParserText::IsExplicitCommandListSection(section))
+			if (!MigotoCommandListParserText::IsExplicitCommandListSection(section) &&
+				!(innerKey == L"run" && ClassifyTextureSnapshotRunTarget(value) != 0))
 				return false;
 		}
 		IniEntry strippedEntry;
@@ -1894,10 +2339,27 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 		return bool(action->presetCommand);
 	}
 	if (key == L"dump")
-		return ParseNamedResourceDump(value, section, *action);
+		return ParseNamedResourceDump(value, section, entry ? entry->iniNamespace : L"", *action);
 	if (key == L"store") {
-		const auto first = value.find(L',');
-		const auto second = first == std::wstring::npos ? first : value.find(L',', first + 1);
+		size_t first = std::wstring::npos;
+		size_t second = std::wstring::npos;
+		int parenDepth = 0;
+		int bracketDepth = 0;
+		for (size_t i = 0; i < value.size(); ++i) {
+			const wchar_t ch = value[i];
+			if (ch == L'(') ++parenDepth;
+			else if (ch == L')' && parenDepth > 0) --parenDepth;
+			else if (ch == L'[') ++bracketDepth;
+			else if (ch == L']' && bracketDepth > 0) --bracketDepth;
+			else if (ch == L',' && parenDepth == 0 && bracketDepth == 0) {
+				if (first == std::wstring::npos)
+					first = i;
+				else if (second == std::wstring::npos) {
+					second = i;
+					break;
+				}
+			}
+		}
 		if (second == std::wstring::npos)
 			return false;
 		action->key = IniDocumentText::ToLower(IniDocumentText::Trim(value.substr(0, first)));
@@ -1905,9 +2367,41 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 		action->value = IniDocumentText::Trim(value.substr(second + 1));
 		action->kind = CommandListActionKind::StoreBufferFloat;
 		const bool named = MigotoIniCommandListUtils::IsResourceAssignmentKey(action->resource);
-		if (!named && !MigotoCommandListParserText::ParseStoreConstantBuffer(action->resource, action->target))
-			return false;
-		return migoto::ValidVariableName(action->key) &&
+		if (!named) {
+			bool parsedPoolSrc = false;
+			if (MigotoCommandListParserText::StartsWithI(action->resource, L"Pool")) {
+				TexturePoolOperand poolOp;
+				const std::wstring ns = entry ? entry->iniNamespace : L"";
+				if (ParseTexturePoolOperand(action->resource, ns, poolOp, ini, false) &&
+					!poolOp.allSlots && poolOp.rangeEnd.empty()) {
+					TexturePoolReference ref;
+					ref.source = std::move(poolOp);
+					action->poolReference = std::make_shared<const TexturePoolReference>(std::move(ref));
+					action->resource.clear();
+					parsedPoolSrc = true;
+				}
+			}
+			if (!parsedPoolSrc && !MigotoCommandListParserText::ParseStoreConstantBuffer(action->resource, action->target)) {
+				CommandListTarget srcTarget;
+				if (!MigotoCommandListParser::ParseTarget(action->resource, &srcTarget, false, false) ||
+					(srcTarget.kind != CommandListTargetKind::ConstantBuffer &&
+					 srcTarget.kind != CommandListTargetKind::ShaderResource &&
+					 srcTarget.kind != CommandListTargetKind::UnorderedAccessView &&
+					 srcTarget.kind != CommandListTargetKind::VertexBuffer &&
+					 srcTarget.kind != CommandListTargetKind::IndexBuffer &&
+					 srcTarget.kind != CommandListTargetKind::StreamOutput))
+					return false;
+				action->target = std::move(srcTarget);
+			}
+		}
+		bool validDest = migoto::ValidVariableName(action->key);
+		if (!validDest) {
+			std::wstring poolName, poolIdx;
+			if (MigotoCommandVmUtils::ParsePoolVariableSyntax(action->key, poolName, poolIdx) &&
+				MigotoCommandVmUtils::ExpressionParser::ValidSyntax(poolIdx))
+				validDest = true;
+		}
+		return validDest &&
 			!action->value.empty() && MigotoCommandVmUtils::ExpressionParser::ValidSyntax(action->value);
 	}
 	if (key == L"analyse_options") {
@@ -1916,14 +2410,20 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 		return true;
 	}
 	if (key == L"clear")
-		return ParseNamedUavClear(value, *action);
+		return ParseNamedUavClear(value, entry ? entry->iniNamespace : L"", *action, ini);
 	if (key == L"reset_per_frame_limits") {
 		action->kind = CommandListActionKind::ResetPerFrameLimit;
-		return IsCustomShaderName(value) || MigotoCommandListParserText::StartsWithI(value, L"Resource");
+		return IsCustomShaderName(value) || MigotoCommandListParserText::StartsWithI(value, L"Resource") ||
+			MigotoCommandListParserText::StartsWithI(value, L"Pool");
 	}
 	if (key == L"special" &&
 		MigotoCommandListParserText::EqualsI(value, L"draw_3dmigoto_overlay")) {
 		action->kind = CommandListActionKind::DrawOverlay;
+		return true;
+	}
+	if (key == L"special" &&
+		MigotoCommandListParserText::EqualsI(value, L"upscaling_switch_bb")) {
+		action->kind = CommandListActionKind::UpscalingSwitchBb;
 		return true;
 	}
 	if (MigotoCommandListParserText::StartsWithI(key, L"CommandList"))
@@ -1931,6 +2431,19 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 	if (key.rfind(L"vb", 0) == 0 && key.find(L"->") != std::wstring::npos)
 		return ParseInputLayoutCommand(key, value, action);
 	if (key == L"run" || key == L"run_draw_batch" || key == L"run_direct_draw_batch") {
+		if (key == L"run") {
+			const int snapKind = ClassifyTextureSnapshotRunTarget(value);
+			if (snapKind == 1) {
+				action->kind = CommandListActionKind::SnapshotOriginalTextures;
+				return true;
+			}
+			if (snapKind == 2 || snapKind == 3) {
+				action->kind = CommandListActionKind::RestoreOriginalTextures;
+				if (snapKind == 3)
+					action->phase = CommandListActionPhase::PostOnly;
+				return true;
+			}
+		}
 		action->kind = CommandListActionKind::Run;
 		action->batchDraws = key != L"run";
 		action->preferDirectDrawBatch = key == L"run_direct_draw_batch";
@@ -2079,8 +2592,11 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 	const bool poolDestination = MigotoCommandListParserText::StartsWithI(key, L"Pool");
 	if (poolDestination || MigotoCommandListParserText::IsResourceAssignmentKey(key)) {
 		const auto options = MigotoCommandListParserText::ReadReferenceOptions(value);
-		if (poolDestination || MigotoCommandListParserText::StartsWithI(options.source, L"Pool"))
-			return ParseTexturePoolReference(entry ? IniDocumentText::Trim(entry->key) : key, options, entry ? entry->iniNamespace : L"", *action, ini);
+		ResourceCopyOptionFlags probeFlags = ResourceCopyOptionFlags::None;
+		const std::wstring probeSrc = MigotoCommandListParserText::StripCopyOptions(value, probeFlags);
+		if (poolDestination || MigotoCommandListParserText::StartsWithI(options.source, L"Pool") ||
+			MigotoCommandListParserText::StartsWithI(probeSrc, L"Pool"))
+			return ParseTexturePoolReference(entry ? IniDocumentText::Trim(entry->key) : key, options, entry ? entry->iniNamespace : L"", *action, ini, value);
 		action->kind = CommandListActionKind::ResourceAssignment;
 		action->resource = key;
 		ResourceCopyOptionFlags copyFlags = ResourceCopyOptionFlags::None;
@@ -2115,7 +2631,48 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 		return !action->resource.empty();
 	}
 
+	if (MigotoCommandListParserText::StartsWithI(key, L"Filter"))
+		return ParseFilterReferenceAction(entry ? IniDocumentText::Trim(entry->key) : key, value, *action);
+
 	const std::wstring targetKey = entry ? IniDocumentText::Trim(entry->key) : key;
+	// ps-t[FilterName] = <source> and ps->MatchTextures(Resource|Pool[i]) = <source>
+	if (key.size() > 7 && key.starts_with(L"ps-t[") && key.back() == L']') {
+		const std::wstring inner = IniDocumentText::Trim(targetKey.substr(5, targetKey.size() - 6));
+		if (inner.size() > 6 && _wcsnicmp(inner.c_str(), L"filter", 6) == 0 &&
+			inner.find_first_of(L" \t[]()+*/%=<>!&|^~$@#,") == std::wstring::npos) {
+			TextureMatchCommand cmd;
+			cmd.filterName = IniDocumentText::ToLower(inner);
+			if (!ParseTextureMatchRhs(value, entry ? entry->iniNamespace : L"", *action, ini))
+				return false;
+			action->kind = CommandListActionKind::MatchTextures;
+			action->textureMatch = std::make_shared<const TextureMatchCommand>(std::move(cmd));
+			return true;
+		}
+	}
+	if (key.size() > 19 && key.starts_with(L"ps->matchtextures(") && key.back() == L')') {
+		const std::wstring inner = IniDocumentText::Trim(targetKey.substr(18, targetKey.size() - 19));
+		if (!inner.empty()) {
+			TextureMatchCommand cmd;
+			const std::wstring ns = entry ? entry->iniNamespace : L"";
+			if (MigotoCommandListParserText::StartsWithI(inner, L"Resource")) {
+				cmd.resourceName = MigotoCommandListParserText::ResolveResourceReference(inner, ns);
+			} else if (MigotoCommandListParserText::StartsWithI(inner, L"Pool")) {
+				TexturePoolOperand poolOp;
+				if (!ParseTexturePoolOperand(inner, ns, poolOp, ini, false) ||
+					poolOp.allSlots || !poolOp.rangeEnd.empty())
+					return false;
+				cmd.matchPool = std::move(poolOp);
+			}
+			if ((!cmd.resourceName.empty() || cmd.matchPool) &&
+				ParseTextureMatchRhs(value, ns, *action, ini)) {
+				action->kind = CommandListActionKind::MatchTextures;
+				action->textureMatch = std::make_shared<const TextureMatchCommand>(std::move(cmd));
+				return true;
+			}
+		}
+		return false;
+	}
+
 	CommandListTarget target;
 	if (MigotoCommandListParser::ParseTarget(targetKey, &target, false, true)) {
 		switch (target.kind) {
@@ -2256,12 +2813,15 @@ inline void MigotoCommandListParser::ResolveActionReferences(
 		action->commandList = IniDocumentText::ToLower(
 			MigotoCommandListParserText::StartsWithI(action->value, L"Resource") ?
 			MigotoCommandListParserText::ResolveResourceReference(action->value, iniNamespace) :
+			MigotoCommandListParserText::StartsWithI(action->value, L"Pool") ?
+			IniDocumentText::ResolveNamespacedSectionReference(action->value, L"Pool", iniNamespace) :
 			MigotoCommandListParserText::ResolveCommandListReference(action->value, iniNamespace));
 		action->value = IniDocumentText::ToLower(action->value);
 	}
 	else if (IsIndirectGraphicsDraw(action->kind) ||
 	         (action->kind == CommandListActionKind::StoreBufferFloat && action->target.kind == CommandListTargetKind::Unknown) ||
-	         action->kind == CommandListActionKind::DumpResource || action->kind == CommandListActionKind::ClearUav ||
+	         action->kind == CommandListActionKind::DumpResource ||
+	         (action->kind == CommandListActionKind::ClearUav && !action->resource.empty()) ||
 	         action->kind == CommandListActionKind::GpuDrawGate ||
 	         action->kind == CommandListActionKind::DispatchIndirect ||
 	         action->kind == CommandListActionKind::SetIndexBuffer ||
@@ -2272,8 +2832,10 @@ inline void MigotoCommandListParser::ResolveActionReferences(
 	         action->kind == CommandListActionKind::SetRenderTarget ||
 	         action->kind == CommandListActionKind::SetDepthStencil ||
 	         action->kind == CommandListActionKind::SetStreamOutput ||
-	         action->kind == CommandListActionKind::SetThisResource) {
-		if (!action->sourceTarget && !action->poolReference && !action->bufferRegion)
+	         action->kind == CommandListActionKind::SetThisResource ||
+	         action->kind == CommandListActionKind::MatchTextures) {
+		if (!action->sourceTarget && !action->poolReference && !action->bufferRegion &&
+			!MigotoCommandListParserText::EqualsI(action->resource, L"null"))
 			action->resource = MigotoCommandListParserText::ResolveResourceReference(action->resource, iniNamespace);
 	}
 	else if (action->kind == CommandListActionKind::ResourceAssignment) {
@@ -2359,6 +2921,24 @@ public:
 	{
 		if (value.empty())
 			return false;
+		std::wstring poolName, poolIndexExpr;
+		if (Vm::ParsePoolVariableSyntax(name, poolName, poolIndexExpr)) {
+			if (globals && globals->poolRegistry) {
+				auto found = globals->poolRegistry->end();
+				if (!iniNamespace.empty() && poolName.size() > 4 && poolName[4] != L'\\') {
+					const auto scoped = L"pool\\" + MigotoIniCommandListUtils::ToLower(std::wstring(iniNamespace)) +
+						L"\\" + poolName.substr(4);
+					found = globals->poolRegistry->find(scoped);
+				}
+				if (found == globals->poolRegistry->end())
+					found = globals->poolRegistry->find(poolName);
+				if (found == globals->poolRegistry->end())
+					return false;
+			}
+			const auto ctx = Context(iniNamespace);
+			return Vm::ExpressionParser::ValidSyntax(poolIndexExpr, ctx) &&
+				Vm::ExpressionParser::ValidSyntax(value, ctx);
+		}
 		// DX11 reads a destination as a whole argument. An included file may
 		// have spaces in any directory. Require an exact declaration below.
 		if (globals && name.starts_with(L"$\\")) {
@@ -2473,6 +3053,7 @@ struct IniNumericParseContext
 	std::optional<unsigned> huntingMode;
 	MigotoCommandVmUtils::GlobalVariables *declarations = nullptr;
 	std::vector<std::wstring> *warnings = nullptr;
+	bool allowBufferResize = true;
 };
 
 inline float ReadShaderFilterIndex(const IniEntry &entry, std::vector<std::wstring> *warnings,
@@ -2505,6 +3086,13 @@ struct StaticShaderDrawCommands {
 	bool skip = false;
 };
 
+enum class ShaderDepthFilter : uint8_t
+{
+	None = 0,
+	DepthActive = 1,
+	DepthInactive = 2
+};
+
 class ShaderOverrideConfig
 {
 public:
@@ -2516,6 +3104,7 @@ public:
 	uint64_t hash = 0;
 	std::string model;
 	float filterIndex = migoto::UnsetShaderFilterIndex;
+	ShaderDepthFilter depthFilter = ShaderDepthFilter::None;
 	bool handlingSkip = false;
 	CommandListLinks commandLists;
 	std::vector<CommandListAction> actions;
@@ -2597,6 +3186,9 @@ inline void MigotoShaderOverrideParser::ParseSections(
 		config.iniNamespace = section.iniNamespace;
 		bool hasHash = false;
 		bool readFilterIndex = false;
+		bool hasDisableScissor = false;
+		bool disableScissor = false;
+		IniEntry disableScissorEntry;
 		int branchDepth = 0;
 
 			for (const IniEntry &entry : section.entries) {
@@ -2641,6 +3233,38 @@ inline void MigotoShaderOverrideParser::ParseSections(
 				continue;
 			}
 
+			if (key == L"allow_duplicate_hash")
+				continue;
+
+			if (key == L"depth_filter") {
+				const std::wstring value = IniDocumentText::ToLower(IniDocumentText::Trim(entry.value));
+				if (value == L"none" || value.empty()) {
+					config.depthFilter = ShaderDepthFilter::None;
+				} else if (value == L"depth_active") {
+					config.depthFilter = ShaderDepthFilter::DepthActive;
+				} else if (value == L"depth_inactive") {
+					config.depthFilter = ShaderDepthFilter::DepthInactive;
+				} else if (warnings) {
+					warnings->push_back(entry.sourcePath + L":" + std::to_wstring(entry.lineNumber) +
+						L" invalid depth_filter=" + entry.value);
+				}
+				continue;
+			}
+
+			if (key == L"disable_scissor") {
+				bool parsed = false;
+				const std::wstring value = IniDocumentText::ToLower(IniDocumentText::Trim(entry.value));
+				if (migoto::ReadIniBooleanAlias(value, parsed)) {
+					hasDisableScissor = true;
+					disableScissor = parsed;
+					disableScissorEntry = entry;
+				} else if (warnings) {
+					warnings->push_back(entry.sourcePath + L":" + std::to_wstring(entry.lineNumber) +
+						L" invalid disable_scissor=" + entry.value);
+				}
+				continue;
+			}
+
 			if (key == L"handling") {
 				std::wstring value = IniDocumentText::ToLower(IniDocumentText::Trim(entry.value));
 				if (value == L"skip" || value == L"abort") {
@@ -2664,6 +3288,18 @@ inline void MigotoShaderOverrideParser::ParseSections(
 			}
 
 			MigotoCommandListParser::ParseLinksFromEntry(key, entry.value, &config.commandLists);
+		}
+
+		if (hasDisableScissor) {
+			CommandListAction scissorAction;
+			const wchar_t *builtIn = disableScissor ?
+				L"BuiltInCustomShaderDisableScissorClipping" :
+				L"BuiltInCustomShaderEnableScissorClipping";
+			if (MigotoCommandListParser::ParseActionFromEntry(
+				    L"run", builtIn, &scissorAction, &disableScissorEntry, section.name, &ini)) {
+				MigotoCommandListParser::ResolveActionReferences(&scissorAction, L"");
+				config.actions.push_back(std::move(scissorAction));
+			}
 		}
 
 		MigotoCommandListParser::ResolveLinks(&config.commandLists, section.iniNamespace);
@@ -2693,10 +3329,19 @@ public:
 	bool enabled = false;
 };
 
+struct TextureMatchViewContext
+{
+	uint32_t extraBindFlags = 0;
+	uint32_t extraMiscFlags = 0;
+	uint32_t structureByteStride = 0;
+	uint64_t uavByteWidth = 0;
+	bool hasUavByteWidth = false;
+};
+
 class TextureDimensionMatch
 {
 public:
-	enum Usage : unsigned { Default, Dynamic, UsageCount };
+	enum Usage : unsigned { Default, Immutable, Dynamic, Staging, UsageCount };
 	Usage usage = Default;
 	static std::optional<Usage> UsageForHeap(UINT heapType)
 	{
@@ -2704,16 +3349,74 @@ public:
 		case D3D12_HEAP_TYPE_DEFAULT: return Default;
 		case D3D12_HEAP_TYPE_UPLOAD:
 		case D3D12_HEAP_TYPE_GPU_UPLOAD: return Dynamic;
+		case D3D12_HEAP_TYPE_READBACK: return Staging;
 		default: return std::nullopt;
 		}
 	}
 
-	migoto::FuzzyNumericMatch width, height, depth, array, mips, samples, sampleQuality, byteWidth;
+	static size_t UsagesForResource(UINT heapType, const D3D12_RESOURCE_DESC &desc, Usage (&out)[2])
+	{
+		switch (heapType) {
+		case D3D12_HEAP_TYPE_DEFAULT: {
+			size_t count = 0;
+			out[count++] = Default;
+			constexpr D3D12_RESOURCE_FLAGS kWritableFlags =
+				D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+				D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+				D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+			if ((desc.Flags & kWritableFlags) == 0)
+				out[count++] = Immutable;
+			return count;
+		}
+		case D3D12_HEAP_TYPE_UPLOAD:
+		case D3D12_HEAP_TYPE_GPU_UPLOAD:
+			out[0] = Dynamic;
+			return 1;
+		case D3D12_HEAP_TYPE_READBACK:
+			out[0] = Staging;
+			return 1;
+		default:
+			return 0;
+		}
+	}
+
+	static uint32_t InferBindFlags(const D3D12_RESOURCE_DESC &desc, UINT heapType, uint32_t extraBindFlags)
+	{
+		using Bind = CustomResourceBindFlags;
+		uint32_t flags = extraBindFlags;
+		if (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+			flags |= static_cast<uint32_t>(Bind::RENDER_TARGET);
+		if (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+			flags |= static_cast<uint32_t>(Bind::DEPTH_STENCIL);
+		if (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+			flags |= static_cast<uint32_t>(Bind::UNORDERED_ACCESS);
+		if (heapType != D3D12_HEAP_TYPE_READBACK &&
+			!(desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) {
+			if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || extraBindFlags == 0)
+				flags |= static_cast<uint32_t>(Bind::SHADER_RESOURCE);
+		}
+		return flags;
+	}
+
+	static uint32_t InferMiscFlags(const D3D12_RESOURCE_DESC &desc, const TextureMatchViewContext &viewCtx)
+	{
+		uint32_t flags = viewCtx.extraMiscFlags;
+		if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && viewCtx.structureByteStride != 0)
+			flags |= static_cast<uint32_t>(ResourceMiscFlags::BufferStructured);
+		if (desc.Layout == D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE)
+			flags |= static_cast<uint32_t>(ResourceMiscFlags::Tiled);
+		return flags;
+	}
+
+	migoto::FuzzyNumericMatch width, height, depth, array, mips, samples, sampleQuality, byteWidth, stride, uavBytes;
+	bool hasUavBytes = false;
 	std::optional<DXGI_FORMAT> format;
 	D3D12_RESOURCE_DIMENSION type = D3D12_RESOURCE_DIMENSION_UNKNOWN;
 
-	D3D12_RESOURCE_FLAGS bindMask = D3D12_RESOURCE_FLAG_NONE;
-	D3D12_RESOURCE_FLAGS bindValue = D3D12_RESOURCE_FLAG_NONE;
+	uint32_t bindMask = 0;
+	uint32_t bindValue = 0;
+	uint32_t miscMask = 0;
+	uint32_t miscValue = 0;
 
 	bool SetBindFlags(const std::wstring &setting)
 	{
@@ -2722,27 +3425,27 @@ public:
 		if (migoto::ParseMaskedFlags(setting, value, mask, CustomResourceBindFlagNames, token) !=
 				migoto::MaskedFlagsResult::Parsed || (value & ~mask))
 			return false;
+		bindMask = mask;
+		bindValue = value;
+		return true;
+	}
 
-		// Only these bind capabilities have explicit resource creation bits in
-		// both APIs. Looking at the currently bound view would lose other bits.
-		using Bind = CustomResourceBindFlags;
-		static constexpr std::pair<Bind, D3D12_RESOURCE_FLAGS> flags[] = {
-			{Bind::RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET},
-			{Bind::DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL},
-			{Bind::UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS},
-		};
-		for (const auto &[bind, native] : flags) {
-			const auto bit = static_cast<unsigned>(bind);
-			if (mask & bit) bindMask |= native;
-			if (value & bit) bindValue |= native;
-			mask &= ~bit;
-		}
-		return mask == 0;
+	bool SetMiscFlags(const std::wstring &setting)
+	{
+		unsigned value, mask;
+		std::wstring token;
+		if (migoto::ParseMaskedFlags(setting, value, mask, ResourceMiscFlagNames, token) !=
+				migoto::MaskedFlagsResult::Parsed || (value & ~mask))
+			return false;
+		miscMask = mask;
+		miscValue = value;
+		return true;
 	}
 
 	migoto::FuzzyNumericMatch *FindField(std::wstring_view key)
 	{
 		if (key == L"match_byte_width") return &byteWidth;
+		if (key == L"match_stride") return &stride;
 		if (key == L"match_width") return &width;
 		if (key == L"match_height") return &height;
 		if (key == L"match_depth") return &depth;
@@ -2755,12 +3458,13 @@ public:
 
 	bool SupportsType(D3D12_RESOURCE_DIMENSION dimension) const
 	{
-		if (usage == Dynamic && dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+		if ((usage == Dynamic || usage == Staging) && dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
 			return false;
 		if (type != D3D12_RESOURCE_DIMENSION_UNKNOWN && dimension != type)
 			return false;
 		using Op = migoto::FuzzyMatchOp;
-		if (dimension != D3D12_RESOURCE_DIMENSION_BUFFER && byteWidth.op != Op::ALWAYS)
+		if (dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
+				(byteWidth.op != Op::ALWAYS || stride.op != Op::ALWAYS || hasUavBytes))
 			return false;
 		if (dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
 				(samples.op != Op::ALWAYS || sampleQuality.op != Op::ALWAYS))
@@ -2776,10 +3480,15 @@ public:
 		}
 	}
 
-	bool Matches(const D3D12_RESOURCE_DESC &desc, uint64_t resolution) const
+	bool Matches(const D3D12_RESOURCE_DESC &desc, uint64_t resolution,
+		UINT heapType = D3D12_HEAP_TYPE_DEFAULT,
+		const TextureMatchViewContext &viewCtx = {}) const
 	{
-		if (!SupportsType(desc.Dimension) || (format && desc.Format != *format) ||
-				(desc.Flags & bindMask) != bindValue)
+		if (!SupportsType(desc.Dimension) || (format && desc.Format != *format))
+			return false;
+		if (bindMask && (InferBindFlags(desc, heapType, viewCtx.extraBindFlags) & bindMask) != bindValue)
+			return false;
+		if (miscMask && (InferMiscFlags(desc, viewCtx) & miscMask) != miscValue)
 			return false;
 		const auto operand = [&](migoto::FuzzyMatchOperandType field, unsigned value) {
 			using Field = migoto::FuzzyMatchOperandType;
@@ -2800,8 +3509,13 @@ public:
 				return false;
 			return expr.matches_common(value, operand(expr.rhs_type1, expr.val) * operand(expr.rhs_type2, 1));
 		};
-		if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
-			return matches(byteWidth, desc.Width);
+		if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+			if (!matches(byteWidth, desc.Width) || !matches(stride, viewCtx.structureByteStride))
+				return false;
+			if (hasUavBytes)
+				return viewCtx.hasUavByteWidth && matches(uavBytes, viewCtx.uavByteWidth);
+			return true;
+		}
 		if (!matches(width, static_cast<unsigned>(desc.Width)) || !matches(height, desc.Height) ||
 				!matches(samples, desc.SampleDesc.Count) || !matches(sampleQuality, desc.SampleDesc.Quality))
 			return false;
@@ -2871,6 +3585,7 @@ public:
 	NumericMatch matchFirstVertex;
 	NumericMatch matchFirstIndex;
 	NumericMatch matchFirstInstance;
+	migoto::FuzzyNumericMatch matchUavBytes;
 	uint64_t csHash = 0;
 	bool hasMatchPriority = false;
 	int matchPriority = 0;
@@ -2880,8 +3595,38 @@ public:
 	uint64_t overrideByteWidth = 0;
 	uint32_t uavByteStride = 0;
 	uint64_t overrideNumElements = 0;
+	// Creation-time resource overrides & behavior flags (DX11 TextureOverride parity)
+	DXGI_FORMAT overrideFormat = DXGI_FORMAT_UNKNOWN;
+	bool hasOverrideFormat = false;
+	int overrideWidth = -1;
+	int overrideHeight = -1;
+	float overrideWidthMultiply = 1.0f;
+	float overrideHeightMultiply = 1.0f;
+	bool hasWidthMultiply = false;
+	bool hasHeightMultiply = false;
+	std::vector<uint32_t> iterations;
+	bool expandRegionCopy = false;
+	bool denyCpuRead = false;
 	CommandListLinks commandLists;
 	std::vector<CommandListAction> actions;
+
+	bool HasCreationDescOverride() const
+	{
+		return hasOverrideFormat || overrideWidth > 0 || overrideHeight > 0 ||
+			hasWidthMultiply || hasHeightMultiply || overrideByteWidth != 0;
+	}
+
+	bool HasCreationBehaviorOverride() const
+	{
+		return expandRegionCopy || denyCpuRead;
+	}
+
+	bool MatchesUavBytes(uint64_t bytes) const
+	{
+		if (!hasMatchUavBytes || matchUavBytes.op == migoto::FuzzyMatchOp::ALWAYS)
+			return true;
+		return matchUavBytes.matches_common(bytes, matchUavBytes.val);
+	}
 };
 
 using TextureOverrideList = std::vector<TextureOverrideConfig>;
@@ -3085,10 +3830,12 @@ inline void MigotoTextureOverrideParser::ParseSections(
 		bool hasHash = false;
 		bool hasHashKey = false;
 		bool hasDimension = false;
+		bool hasUavBytesEntry = false;
 		bool validDimensions = true;
 		TextureDimensionMatch dimensions;
 		const IniEntry *formatEntry = nullptr;
 		const IniEntry *bindFlagsEntry = nullptr;
+		const IniEntry *miscFlagsEntry = nullptr;
 		const IniEntry *cpuAccessEntry = nullptr;
 		const IniEntry *usageEntry = nullptr;
 		const auto parseDrawMatch = [&](const std::wstring &value, NumericMatch &match, bool &hasMatch) {
@@ -3197,6 +3944,12 @@ inline void MigotoTextureOverrideParser::ParseSections(
 				hasDimension = true;
 				if (!bindFlagsEntry)
 					bindFlagsEntry = &entry;
+				continue;
+			}
+			if (key == L"match_misc_flags") {
+				hasDimension = true;
+				if (!miscFlagsEntry)
+					miscFlagsEntry = &entry;
 				continue;
 			}
 			if (key == L"match_cpu_access_flags") {
@@ -3328,10 +4081,29 @@ inline void MigotoTextureOverrideParser::ParseSections(
 				continue;
 			}
 			if (key == L"match_uav_bytes") {
-				validDimensions = false;
-				uint64_t value = 0;
-				if (MigotoTextureOverrideParserText::ParseUInt64(entry.value, &value)) {
+				hasUavBytesEntry = true;
+				const auto value = IniDocumentText::ToLower(IniDocumentText::Trim(entry.value));
+				const wchar_t *error = nullptr;
+				migoto::FuzzyNumericMatch parsedExpr;
+				const auto parsed = migoto::ParseFuzzyNumericMatch(value.c_str(), &parsedExpr, error);
+				if (value.empty() || value.find_last_of(L" =!<>*/") == value.size() - 1 ||
+					parsed == migoto::FuzzyParseResult::Invalid) {
+					validDimensions = false;
+					if (warnings)
+						warnings->push_back(entry.sourcePath + L":" + std::to_wstring(entry.lineNumber) +
+							L" invalid match_uav_bytes=" + entry.value + L" in [" + config.originalSection + L"]");
+				} else {
+					if (parsed == migoto::FuzzyParseResult::ZeroDivisor) {
+						wchar_t *end = nullptr;
+						std::wcstoul(error, &end, 10);
+						if (*end)
+							validDimensions = false;
+						DX12_LOG("TextureOverride", "section=%ls,zero_divisor_using_one", config.section.c_str());
+					}
+					config.matchUavBytes = parsedExpr;
 					config.hasMatchUavBytes = true;
+					dimensions.uavBytes = parsedExpr;
+					dimensions.hasUavBytes = true;
 				}
 				continue;
 			}
@@ -3445,12 +4217,129 @@ inline void MigotoTextureOverrideParser::ParseSections(
 				continue;
 			}
 
+			if (key == L"override_byte_width") {
+				uint64_t value = 0;
+				if (MigotoTextureOverrideParserText::ParseUInt64(entry.value, &value) && value > 0) {
+					config.overrideByteWidth = value;
+					config.hasVertexLimitRaise = true;
+				} else if (warnings) {
+					warnings->push_back(entry.sourcePath + L":" + std::to_wstring(entry.lineNumber) +
+						L" invalid override_byte_width=" + entry.value + L" in [" + config.originalSection + L"]");
+				}
+				continue;
+			}
+
 			if (key == L"uav_byte_stride") {
 				uint32_t value = 0;
 				if (MigotoTextureOverrideParserText::ParseUInt(entry.value, &value)) {
 					config.uavByteStride = value;
 					config.hasVertexLimitRaise = true;
 				}
+				continue;
+			}
+
+			if (key == L"format") {
+				const auto trimmed = IniDocumentText::Trim(entry.value);
+				if (!trimmed.empty() && trimmed != L"-1") {
+					const auto named = ParseFormatString(trimmed.c_str(), true);
+					if (named != static_cast<DXGI_FORMAT>(-1)) {
+						config.overrideFormat = named;
+						config.hasOverrideFormat = true;
+					} else if (const auto numeric = ReadStaticIntegerSetting(&entry, context.huntingMode, context.declarations, nullptr);
+						numeric && *numeric >= 0) {
+						config.overrideFormat = static_cast<DXGI_FORMAT>(*numeric);
+						config.hasOverrideFormat = true;
+					} else if (warnings) {
+						warnings->push_back(entry.sourcePath + L":" + std::to_wstring(entry.lineNumber) +
+							L" invalid Format=" + entry.value + L" in [" + config.originalSection + L"]");
+					}
+				}
+				continue;
+			}
+
+			if (key == L"width") {
+				if (const auto parsed = ReadStaticIntegerSetting(&entry, context.huntingMode, context.declarations, warnings);
+					parsed && *parsed > 0) {
+					config.overrideWidth = *parsed;
+				}
+				continue;
+			}
+
+			if (key == L"height") {
+				if (const auto parsed = ReadStaticIntegerSetting(&entry, context.huntingMode, context.declarations, warnings);
+					parsed && *parsed > 0) {
+					config.overrideHeight = *parsed;
+				}
+				continue;
+			}
+
+			if (key == L"width_multiply" || key == L"height_multiply") {
+				const auto trimmed = IniDocumentText::Trim(entry.value);
+				float parsed = 0.0f;
+				bool ok = migoto::ReadIniFloatLiteral(trimmed.c_str(), parsed);
+				if (!ok) {
+					if (const auto expr = MigotoCommandVmUtils::ReadStaticIniExpression(
+						trimmed, entry.iniNamespace, context.huntingMode, context.declarations)) {
+						parsed = *expr;
+						ok = true;
+					}
+				}
+				if (ok && std::isfinite(parsed) && parsed > 0.0f) {
+					if (key == L"width_multiply") {
+						config.overrideWidthMultiply = parsed;
+						config.hasWidthMultiply = parsed != 1.0f;
+					} else {
+						config.overrideHeightMultiply = parsed;
+						config.hasHeightMultiply = parsed != 1.0f;
+					}
+				} else if (warnings) {
+					warnings->push_back(entry.sourcePath + L":" + std::to_wstring(entry.lineNumber) +
+						L" invalid " + key + L"=" + entry.value + L" in [" + config.originalSection + L"]");
+				}
+				continue;
+			}
+
+			if (key == L"iteration") {
+				config.iterations.clear();
+				bool hadError = false;
+				for (size_t start = 0; ; ) {
+					const size_t sep = entry.value.find(L',', start);
+					const auto token = IniDocumentText::Trim(entry.value.substr(start,
+						sep == std::wstring::npos ? sep : sep - start));
+					if (!token.empty()) {
+						uint32_t iter = 0;
+						if (MigotoTextureOverrideParserText::ParseUInt(token, &iter) && iter > 0) {
+							config.iterations.push_back(iter);
+						} else {
+							hadError = true;
+						}
+					}
+					if (sep == std::wstring::npos)
+						break;
+					start = sep + 1;
+				}
+				if (hadError && warnings) {
+					warnings->push_back(entry.sourcePath + L":" + std::to_wstring(entry.lineNumber) +
+						L" invalid Iteration=" + entry.value + L" in [" + config.originalSection + L"]");
+				}
+				continue;
+			}
+
+			if (key == L"expand_region_copy") {
+				if (const auto parsed = MigotoCommandVmUtils::ReadEarlyIniBoolean(entry.value))
+					config.expandRegionCopy = *parsed;
+				else if (warnings)
+					warnings->push_back(entry.sourcePath + L":" + std::to_wstring(entry.lineNumber) +
+						L" invalid expand_region_copy=" + entry.value + L" in [" + config.originalSection + L"]");
+				continue;
+			}
+
+			if (key == L"deny_cpu_read") {
+				if (const auto parsed = MigotoCommandVmUtils::ReadEarlyIniBoolean(entry.value))
+					config.denyCpuRead = *parsed;
+				else if (warnings)
+					warnings->push_back(entry.sourcePath + L":" + std::to_wstring(entry.lineNumber) +
+						L" invalid deny_cpu_read=" + entry.value + L" in [" + config.originalSection + L"]");
 				continue;
 			}
 
@@ -3468,10 +4357,16 @@ inline void MigotoTextureOverrideParser::ParseSections(
 			MigotoCommandListParser::ParseLinksFromEntry(key, entry.value, &config.commandLists);
 		}
 
+		if (hasUavBytesEntry && !hasHash && !config.hasCsHash && config.preSkinMatchCsSrvHashes.empty())
+			hasDimension = true;
 		if (usageEntry && !hasHash) {
 			const auto value = IniDocumentText::ToLower(IniDocumentText::Trim(usageEntry->value));
-			if (value == L"dynamic" || value == L"d3d11_usage_dynamic" || value == L"2")
+			if (value == L"immutable" || value == L"d3d11_usage_immutable" || value == L"1")
+				dimensions.usage = TextureDimensionMatch::Immutable;
+			else if (value == L"dynamic" || value == L"d3d11_usage_dynamic" || value == L"2")
 				dimensions.usage = TextureDimensionMatch::Dynamic;
+			else if (value == L"staging" || value == L"d3d11_usage_staging" || value == L"3")
+				dimensions.usage = TextureDimensionMatch::Staging;
 			else if (value != L"default" && value != L"d3d11_usage_default" && value != L"0")
 				validDimensions = false;
 		}
@@ -3486,10 +4381,11 @@ inline void MigotoTextureOverrideParser::ParseSections(
 					warnings->push_back(cpuAccessEntry->sourcePath + L":" + std::to_wstring(cpuAccessEntry->lineNumber) +
 						L" invalid match_cpu_access_flags=" + cpuAccessEntry->value + L" in [" + config.originalSection + L"]");
 			} else {
-				// The supported heap usages have fixed CPU access. Eliminate an
+				// Each heap usage has fixed CPU access semantics. Eliminate an
 				// impossible mask before building the draw-time candidate lists.
-				const unsigned access = dimensions.usage == TextureDimensionMatch::Dynamic ?
-					static_cast<unsigned>(ResourceCPUAccessFlags::WRITE) : 0;
+				const unsigned access =
+					dimensions.usage == TextureDimensionMatch::Dynamic ? static_cast<unsigned>(ResourceCPUAccessFlags::WRITE) :
+					dimensions.usage == TextureDimensionMatch::Staging ? static_cast<unsigned>(ResourceCPUAccessFlags::READ) : 0u;
 				if ((access & mask) != value)
 					validDimensions = false;
 			}
@@ -3501,11 +4397,20 @@ inline void MigotoTextureOverrideParser::ParseSections(
 				validDimensions = false;
 				if (warnings)
 					warnings->push_back(bindFlagsEntry->sourcePath + L":" + std::to_wstring(bindFlagsEntry->lineNumber) +
-						L" invalid or unsupported match_bind_flags=" + bindFlagsEntry->value + L" in [" + config.originalSection +
-						L"]; use a mask of render_target, depth_stencil or unordered_access");
+						L" invalid match_bind_flags=" + bindFlagsEntry->value + L" in [" + config.originalSection + L"]");
 			}
 		} else if (bindFlagsEntry && warnings) {
 			warnings->push_back(L"Both hash and match_bind_flags in [" + config.originalSection + L"]; using hash");
+		}
+		if (miscFlagsEntry && !hasHash) {
+			if (!dimensions.SetMiscFlags(IniDocumentText::ToLower(IniDocumentText::Trim(miscFlagsEntry->value)))) {
+				validDimensions = false;
+				if (warnings)
+					warnings->push_back(miscFlagsEntry->sourcePath + L":" + std::to_wstring(miscFlagsEntry->lineNumber) +
+						L" invalid match_misc_flags=" + miscFlagsEntry->value + L" in [" + config.originalSection + L"]");
+			}
+		} else if (miscFlagsEntry && warnings) {
+			warnings->push_back(L"Both hash and match_misc_flags in [" + config.originalSection + L"]; using hash");
 		}
 		if (formatEntry && !hasHash) {
 			const auto &value = formatEntry->value;
@@ -3523,18 +4428,36 @@ inline void MigotoTextureOverrideParser::ParseSections(
 				dimensions.SupportsType(D3D12_RESOURCE_DIMENSION_TEXTURE1D) ||
 				dimensions.SupportsType(D3D12_RESOURCE_DIMENSION_TEXTURE2D) ||
 				dimensions.SupportsType(D3D12_RESOURCE_DIMENSION_TEXTURE3D);
-			if (!hasMatchingType || !validDimensions || hasHashKey || config.hasVertexLimitRaise || !config.preSkinCsSrvResources.empty()) {
+			const bool invalidVlrOnNonBuffer = config.hasVertexLimitRaise &&
+				!dimensions.SupportsType(D3D12_RESOURCE_DIMENSION_BUFFER);
+			if (!hasMatchingType || !validDimensions || hasHashKey || invalidVlrOnNonBuffer || !config.preSkinCsSrvResources.empty()) {
 				DX12_LOG("TextureOverride", "section=%ls,invalid_dimension_rule", config.section.c_str());
 				continue;
 			}
 			config.dimensions = std::make_shared<const TextureDimensionMatch>(dimensions);
 		}
 		MigotoCommandListParser::ResolveLinks(&config.commandLists, section.iniNamespace);
-		if (config.overrideByteStride && config.overrideVertexCount)
-			config.overrideByteWidth =
-				static_cast<uint64_t>(config.overrideByteStride) * config.overrideVertexCount;
-		if (config.uavByteStride && config.overrideByteWidth)
-			config.overrideNumElements = config.overrideByteWidth / config.uavByteStride;
+		if (!context.allowBufferResize) {
+			config.hasVertexLimitRaise = false;
+			config.overrideByteStride = 0;
+			config.overrideVertexCount = 0;
+			config.overrideByteWidth = 0;
+			config.uavByteStride = 0;
+			config.overrideNumElements = 0;
+		} else {
+			if (!config.overrideByteWidth && config.overrideByteStride && config.overrideVertexCount) {
+				config.overrideByteWidth =
+					static_cast<uint64_t>(config.overrideByteStride) * config.overrideVertexCount;
+			} else if (!config.overrideByteWidth && !config.overrideVertexCount && hasHash &&
+				wcsstr(config.originalSection.c_str(), L"VertexLimitRaise") != nullptr) {
+				config.overrideByteWidth = 8800000;
+				config.hasVertexLimitRaise = true;
+			}
+			if (config.uavByteStride && config.overrideByteWidth)
+				config.overrideNumElements = config.overrideByteWidth / config.uavByteStride;
+			else if (config.overrideVertexCount && config.overrideByteWidth)
+				config.overrideNumElements = config.overrideVertexCount;
+		}
 		const bool hasDrawContextMatch =
 			config.hasMatchVertexCount || config.hasMatchIndexCount ||
 			config.hasMatchInstanceCount || config.hasMatchFirstVertex ||
@@ -3588,6 +4511,7 @@ public:
 	uint32_t byteWidth = 0;
 	// UINT32_MAX is the DX11 -1 fallback to the physical texture extent.
 	uint32_t matchFormat = UINT32_MAX;
+	bool matchFormatValid = true;
 	uint32_t textureWidth = UINT32_MAX;
 	uint32_t textureHeight = UINT32_MAX;
 	uint32_t textureDepth = UINT32_MAX;
@@ -3631,17 +4555,426 @@ struct FileTextureSlot {
 	}
 };
 
+enum class PoolIndexType : uint8_t {
+	Ring = 0,
+	Fifo = 1,
+	Static = 2,
+	Spatial = 3
+};
+
+enum class PoolElementType : uint8_t {
+	None = 0,
+	Resource = 1,
+	Variable = 2,
+	Mixed = 3
+};
+
+struct PoolSlotMeta {
+	uint32_t key = UINT32_MAX;
+	uint32_t lastUpdateFrame = UINT32_MAX;
+	bool occupied = false;
+	bool updated = false;
+	PoolElementType elementType = PoolElementType::None;
+};
+
 struct FileTexturePool {
-	uint32_t size;
+	uint32_t size = 0;
 	ResourceConfig resource;
 	std::unique_ptr<TextureFifo> fifo;
 	std::shared_ptr<std::unordered_set<size_t>> staticDestinations;
-	bool resetElementType;
+	bool resetElementType = true;
 	// An absent view reads the template. An engaged null explicitly unbinds the slot.
 	std::unordered_map<size_t, FileTextureSlot> views;
 	std::optional<std::shared_ptr<const DX12TextureView>> broadcast;
 	bool allDestinations = false;
 	uint32_t broadcastMatchFormat = UINT32_MAX;
+	float variableDefault = 0.0f;
+	std::vector<float> variables;
+
+	// General pool & lifecycle state (F8)
+	std::wstring name;
+	PoolIndexType indexType = PoolIndexType::Ring;
+	bool lazyInitialization = true;
+	uint32_t spatialRadius = 1;
+	uint32_t keepAliveFrames = UINT32_MAX;
+	bool resetExpiredElements = true;
+	bool readRefreshesExpiration = false;
+	bool allocateOnRead = false;
+	bool persistVariables = false;
+	int maxCopiesPerFrame = 0;
+	bool expirationChecked = false;
+	uint32_t lastExpirationFrame = 0;
+	size_t spatialLastReplacement = 0;
+	std::unordered_map<uint32_t, size_t> spatialMap;
+	std::vector<PoolSlotMeta> indexTable;
+	std::unordered_map<size_t, std::shared_ptr<CommandFrameLimit>> slotLimits;
+	std::weak_ptr<FileTexturePool> sourcePool;
+	std::function<void(size_t)> onResetSlotResource;
+	std::function<void(size_t, float)> onPersistVariableChanged;
+
+	void InitializeIndexState()
+	{
+		indexTable.assign(size, PoolSlotMeta{});
+		spatialMap.clear();
+		spatialLastReplacement = size ? static_cast<size_t>(size - 1) : 0;
+		expirationChecked = false;
+		if (indexType == PoolIndexType::Fifo)
+			fifo = std::make_unique<TextureFifo>(size, allocateOnRead);
+		else
+			fifo.reset();
+		if (!lazyInitialization && size)
+			variables.resize(size, variableDefault);
+	}
+
+	bool IsFileTextureTemplate() const
+	{
+		const auto type = IniDocumentText::ToLower(resource.type);
+		const uint32_t gpuTexFlags =
+			static_cast<uint32_t>(CustomResourceBindFlags::RENDER_TARGET) |
+			static_cast<uint32_t>(CustomResourceBindFlags::DEPTH_STENCIL) |
+			static_cast<uint32_t>(CustomResourceBindFlags::UNORDERED_ACCESS);
+		return (type.empty() || type == L"texture" || type == L"texture2d") &&
+			resource.data.empty() && !resource.recordingComputeResource && !resource.modeUav &&
+			(resource.bindFlagsMask & gpuTexFlags) == 0;
+	}
+
+	FileTexturePool *ResolveRoot()
+	{
+		FileTexturePool *cur = this;
+		for (int depth = 0; depth < 64; ++depth) {
+			auto next = cur->sourcePool.lock();
+			if (!next || next.get() == cur)
+				break;
+			cur = next.get();
+		}
+		return cur;
+	}
+
+	const FileTexturePool *ResolveRoot() const
+	{
+		const FileTexturePool *cur = this;
+		for (int depth = 0; depth < 64; ++depth) {
+			auto next = cur->sourcePool.lock();
+			if (!next || next.get() == cur)
+				break;
+			cur = next.get();
+		}
+		return cur;
+	}
+
+	bool SetSourcePool(const std::shared_ptr<FileTexturePool> &src)
+	{
+		if (!src) {
+			sourcePool.reset();
+			return true;
+		}
+		std::shared_ptr<FileTexturePool> root = src;
+		for (int depth = 0; depth < 64; ++depth) {
+			auto next = root->sourcePool.lock();
+			if (!next || next.get() == root.get())
+				break;
+			root = std::move(next);
+		}
+		if (root.get() == this)
+			return false;
+		sourcePool = root;
+		return true;
+	}
+
+	void ResetSlotVariable(size_t slot)
+	{
+		if (slot < variables.size()) {
+			const bool changed = variables[slot] != variableDefault;
+			variables[slot] = variableDefault;
+			if (changed && persistVariables && onPersistVariableChanged)
+				onPersistVariableChanged(slot, variableDefault);
+		}
+	}
+
+	void ResetSlotResource(size_t slot)
+	{
+		views.erase(slot);
+		if (onResetSlotResource)
+			onResetSlotResource(slot);
+	}
+
+	void SwitchElementType(size_t slot, PoolElementType newType)
+	{
+		if (slot >= indexTable.size())
+			indexTable.resize(size);
+		if (slot >= indexTable.size())
+			return;
+		const PoolElementType targetType = resetElementType ? newType : PoolElementType::Mixed;
+		auto &elem = indexTable[slot];
+		if (elem.elementType == targetType)
+			return;
+		if (targetType == PoolElementType::Mixed) {
+			elem.elementType = PoolElementType::Mixed;
+			return;
+		}
+		if (elem.elementType == PoolElementType::Resource)
+			ResetSlotResource(slot);
+		else if (elem.elementType == PoolElementType::Variable)
+			ResetSlotVariable(slot);
+		elem.elementType = targetType;
+	}
+
+	void ResetPool(bool resetElements = true)
+	{
+		expirationChecked = false;
+		if (sourcePool.lock()) {
+			sourcePool.reset();
+			return;
+		}
+		for (auto &slot : indexTable)
+			slot = PoolSlotMeta{};
+		if (fifo)
+			fifo->Clear();
+		spatialMap.clear();
+		spatialLastReplacement = size ? static_cast<size_t>(size - 1) : 0;
+		if (resetElements) {
+			views.clear();
+			broadcast.reset();
+			allDestinations = false;
+			if (staticDestinations)
+				staticDestinations->clear();
+			for (size_t i = 0; i < size; ++i) {
+				ResetSlotResource(i);
+				ResetSlotVariable(i);
+			}
+		}
+	}
+
+	void CopyMetadataFrom(const FileTexturePool &src)
+	{
+		const FileTexturePool &meta = *src.ResolveRoot();
+		if (&meta == this)
+			return;
+		sourcePool.reset();
+		ResetPool(false);
+		size = meta.size;
+		indexType = meta.indexType;
+		lazyInitialization = meta.lazyInitialization;
+		resetElementType = meta.resetElementType;
+		resource = meta.resource;
+		variableDefault = meta.variableDefault;
+		spatialRadius = meta.spatialRadius;
+		keepAliveFrames = meta.keepAliveFrames;
+		resetExpiredElements = meta.resetExpiredElements;
+		readRefreshesExpiration = meta.readRefreshesExpiration;
+		allocateOnRead = meta.allocateOnRead;
+		maxCopiesPerFrame = meta.maxCopiesPerFrame;
+		slotLimits.clear();
+		staticDestinations = indexType == PoolIndexType::Static ? std::make_shared<std::unordered_set<size_t>>() : nullptr;
+		InitializeIndexState();
+	}
+
+	void PostponeExpiration(size_t slot, bool isAssignment, uint32_t currentFrame)
+	{
+		if (slot >= indexTable.size())
+			indexTable.resize(size);
+		if (slot >= indexTable.size())
+			return;
+		if (!isAssignment && !readRefreshesExpiration)
+			return;
+		indexTable[slot].lastUpdateFrame = currentFrame;
+		indexTable[slot].updated = true;
+	}
+
+	void ExpireElements(uint32_t currentFrame)
+	{
+		if (keepAliveFrames == UINT32_MAX)
+			return;
+		if (expirationChecked && lastExpirationFrame == currentFrame)
+			return;
+		lastExpirationFrame = currentFrame;
+		expirationChecked = true;
+		if (indexTable.size() < size)
+			indexTable.resize(size);
+		for (size_t i = 0; i < indexTable.size(); ++i) {
+			auto &slot = indexTable[i];
+			if (!slot.updated)
+				continue;
+			if (currentFrame >= slot.lastUpdateFrame && (currentFrame - slot.lastUpdateFrame) > keepAliveFrames) {
+				slot.lastUpdateFrame = UINT32_MAX;
+				slot.updated = false;
+				if (indexType == PoolIndexType::Fifo) {
+					if (fifo)
+						fifo->EraseSlot(i);
+					slot.key = UINT32_MAX;
+					slot.occupied = false;
+				} else if (indexType == PoolIndexType::Spatial) {
+					if (slot.occupied)
+						spatialMap.erase(slot.key);
+					slot.key = UINT32_MAX;
+					slot.occupied = false;
+				}
+				if (resetExpiredElements) {
+					ResetSlotResource(i);
+					ResetSlotVariable(i);
+					slot.elementType = PoolElementType::None;
+				}
+			}
+		}
+	}
+
+	std::optional<size_t> SelectSlot(float id, bool write, bool useRingIndex, uint32_t currentFrame, float frameTime)
+	{
+		if (!size)
+			return {};
+		ExpireElements(currentFrame);
+		if (indexTable.size() < size)
+			indexTable.resize(size);
+		const PoolIndexType mode = useRingIndex ? PoolIndexType::Ring : indexType;
+		if (mode == PoolIndexType::Ring || mode == PoolIndexType::Static) {
+			const auto slot = migoto::RingPoolSlot(id, size);
+			if (!slot)
+				return {};
+			PostponeExpiration(*slot, write, currentFrame);
+			return slot;
+		}
+		if (mode == PoolIndexType::Fifo) {
+			if (!fifo)
+				return {};
+			const auto slot = fifo->Select(id, write);
+			if (!slot)
+				return {};
+			indexTable[*slot].key = migoto::FloatToUInt32Bits(id);
+			indexTable[*slot].occupied = true;
+			PostponeExpiration(*slot, write, currentFrame);
+			return slot;
+		}
+		if (mode == PoolIndexType::Spatial) {
+			const uint32_t hash = migoto::FloatToUInt32Bits(id);
+			if (const auto exact = spatialMap.find(hash); exact != spatialMap.end()) {
+				PostponeExpiration(exact->second, write, currentFrame);
+				return exact->second;
+			}
+			uint32_t closestDistance = UINT32_MAX;
+			size_t nearestSlot = SIZE_MAX;
+			size_t emptySlot = SIZE_MAX;
+			const auto queryCell = migoto::UnpackSpatialCellCoords(hash);
+			for (size_t i = 0; i < size; ++i) {
+				const auto &slot = indexTable[i];
+				if (!slot.occupied) {
+					if (emptySlot == SIZE_MAX)
+						emptySlot = i;
+					continue;
+				}
+				const uint32_t d = migoto::SpatialDistanceChebyshev(queryCell, migoto::UnpackSpatialCellCoords(slot.key));
+				if (d < closestDistance) {
+					closestDistance = d;
+					nearestSlot = i;
+					if (d == 0)
+						break;
+				}
+			}
+			size_t chosen = SIZE_MAX;
+			if (closestDistance <= migoto::GetSpatialReuseRadius(spatialRadius, frameTime) && nearestSlot != SIZE_MAX) {
+				chosen = nearestSlot;
+			} else if (!write && !allocateOnRead) {
+				return {};
+			} else if (emptySlot != SIZE_MAX) {
+				chosen = emptySlot;
+			} else {
+				spatialLastReplacement = (spatialLastReplacement + 1) % size;
+				chosen = spatialLastReplacement;
+			}
+			auto &slot = indexTable[chosen];
+			if (slot.occupied)
+				spatialMap.erase(slot.key);
+			spatialMap[hash] = chosen;
+			slot.key = hash;
+			slot.occupied = true;
+			PostponeExpiration(chosen, write, currentFrame);
+			return chosen;
+		}
+		return {};
+	}
+
+	bool UsesMissingTemplate(float id, bool useRingIndex, float frameTime) const
+	{
+		const FileTexturePool *pool = ResolveRoot();
+		if (useRingIndex || !pool->size || pool->allocateOnRead)
+			return false;
+		if (pool->indexType == PoolIndexType::Fifo)
+			return !pool->fifo || !pool->fifo->Find(id).has_value();
+		if (pool->indexType == PoolIndexType::Spatial) {
+			const uint32_t key = migoto::FloatToUInt32Bits(id);
+			if (pool->spatialMap.find(key) != pool->spatialMap.end())
+				return false;
+			const auto query = migoto::UnpackSpatialCellCoords(key);
+			const uint32_t reuse = migoto::GetSpatialReuseRadius(pool->spatialRadius, frameTime);
+			for (const auto &slot : pool->indexTable) {
+				if (slot.occupied && migoto::SpatialDistanceChebyshev(query, migoto::UnpackSpatialCellCoords(slot.key)) <= reuse)
+					return false;
+			}
+			return true;
+		}
+		return false;
+	}
+
+	std::optional<uint32_t> GetLastUpdateFrame(float id, bool useRingIndex, uint32_t currentFrame, float frameTime)
+	{
+		FileTexturePool *root = ResolveRoot();
+		if (root != this)
+			return root->GetLastUpdateFrame(id, useRingIndex, currentFrame, frameTime);
+		if (!size)
+			return {};
+		ExpireElements(currentFrame);
+		if (indexTable.size() < size)
+			return {};
+		std::optional<size_t> slot;
+		const PoolIndexType mode = useRingIndex ? PoolIndexType::Ring : indexType;
+		if (mode == PoolIndexType::Ring || mode == PoolIndexType::Static) {
+			slot = migoto::RingPoolSlot(id, size);
+		} else if (mode == PoolIndexType::Fifo) {
+			if (fifo)
+				slot = fifo->Find(id);
+		} else if (mode == PoolIndexType::Spatial) {
+			const uint32_t key = migoto::FloatToUInt32Bits(id);
+			if (const auto exact = spatialMap.find(key); exact != spatialMap.end()) {
+				slot = exact->second;
+			} else {
+				const auto query = migoto::UnpackSpatialCellCoords(key);
+				uint32_t bestDist = UINT32_MAX;
+				size_t bestIdx = SIZE_MAX;
+				for (size_t i = 0; i < size; ++i) {
+					if (!indexTable[i].occupied)
+						continue;
+					const uint32_t d = migoto::SpatialDistanceChebyshev(query, migoto::UnpackSpatialCellCoords(indexTable[i].key));
+					if (d < bestDist) {
+						bestDist = d;
+						bestIdx = i;
+					}
+				}
+				if (bestIdx != SIZE_MAX && bestDist <= migoto::GetSpatialReuseRadius(spatialRadius, frameTime))
+					slot = bestIdx;
+			}
+		}
+		if (!slot || *slot >= indexTable.size() || !indexTable[*slot].updated)
+			return {};
+		PostponeExpiration(*slot, false, currentFrame);
+		return indexTable[*slot].lastUpdateFrame;
+	}
+
+	// A metadata replacement can clear slotLimits after the caller releases gModLock.
+	std::shared_ptr<CommandFrameLimit> SlotFrameLimit(size_t slot)
+	{
+		if (maxCopiesPerFrame <= 0)
+			return nullptr;
+		auto &entry = slotLimits[slot];
+		if (!entry)
+			entry = std::make_shared<CommandFrameLimit>(maxCopiesPerFrame);
+		return entry;
+	}
+
+	void ResetAllSlotLimits()
+	{
+		for (auto &[idx, lim] : slotLimits)
+			if (lim)
+				lim->Reset();
+	}
 
 	// DX11 enumerates integer physical positions through the float pool API.
 	static bool BroadcastReaches(size_t index)
@@ -3667,20 +5000,50 @@ struct FileTexturePool {
 		return nullptr;
 	}
 
-	float ReadProperty(float index, MigotoCommandVmUtils::PoolProperty property)
+	float ReadProperty(float index, MigotoCommandVmUtils::PoolProperty property,
+		uint32_t currentFrame = 0, float frameTime = 0.0f)
 	{
-		const auto slot = fifo ? fifo->Select(index, false) : migoto::RingPoolSlot(index, size);
+		FileTexturePool *root = ResolveRoot();
+		if (root != this)
+			return root->ReadProperty(index, property, currentFrame, frameTime);
+		if (property == MigotoCommandVmUtils::PoolProperty::LastFrame) {
+			if (const auto frame = GetLastUpdateFrame(index, false, currentFrame, frameTime))
+				return static_cast<float>(*frame);
+			return UsesMissingTemplate(index, false, frameTime) ? 0.0f : -1.0f;
+		}
+		const auto slot = SelectSlot(index, false, false, currentFrame, frameTime);
 		if (property == MigotoCommandVmUtils::PoolProperty::Index) {
-			// A FIFO miss reads the template (-1). An invalid Ring index has no resource (-3).
 			if (!slot)
-				return fifo ? -1.f : -3.f;
+				return (indexType == PoolIndexType::Fifo || indexType == PoolIndexType::Spatial) ? -1.f : -3.f;
 			return static_cast<float>(*slot);
 		}
-		if (!slot && !fifo)
+		if (property == MigotoCommandVmUtils::PoolProperty::Variable) {
+			if (!slot)
+				return variableDefault;
+			return *slot < variables.size() ? variables[*slot] : variableDefault;
+		}
+		if (!slot && indexType != PoolIndexType::Fifo && indexType != PoolIndexType::Spatial)
 			return ResourcePropertyResult::UNKNOWN;
 		uint32_t format;
 		ReadSlot(slot, format);
 		return format == UINT32_MAX ? ResourcePropertyResult::UNKNOWN : static_cast<float>(format);
+	}
+
+	bool WriteVariable(float index, float value, uint32_t currentFrame = 0, float frameTime = 0.0f)
+	{
+		FileTexturePool *root = ResolveRoot();
+		if (root != this)
+			return root->WriteVariable(index, value, currentFrame, frameTime);
+		const auto slot = SelectSlot(index, true, false, currentFrame, frameTime);
+		if (!slot || *slot >= size)
+			return false;
+		SwitchElementType(*slot, PoolElementType::Variable);
+		if (variables.size() < size)
+			variables.resize(size, variableDefault);
+		variables[*slot] = value;
+		if (persistVariables && onPersistVariableChanged)
+			onPersistVariableChanged(*slot, value);
+		return true;
 	}
 };
 
@@ -3805,7 +5168,12 @@ inline NamedFrameLimits MigotoResourceParser::ParseSections(IniDocument &ini, Re
 		auto &section = *source;
 		const bool pool = MigotoIniCommandListUtils::StartsWithI(section.name, L"Pool");
 		int poolSize = 0;
-		bool isFifo = false, isStatic = false, allocateOnRead = false, resetElementType = true;
+		PoolIndexType poolIndexType = PoolIndexType::Ring;
+		bool allocateOnRead = false, resetElementType = true, lazyInit = true;
+		bool resetExpired = true, readRefreshesExpiration = false, persistVariables = false;
+		uint32_t keepAliveFrames = UINT32_MAX;
+		uint32_t spatialRadius = 1;
+		int poolMaxCopies = 0;
 		if (pool) {
 			section.fileTexturePool.reset();
 			const auto *mode = section.FindFirstSetting(L"pool_index_type");
@@ -3814,12 +5182,21 @@ inline NamedFrameLimits MigotoResourceParser::ParseSections(IniDocument &ini, Re
 				continue;
 			if (mode) {
 				const auto type = IniDocumentText::ToLower(IniDocumentText::Trim(mode->value));
-				isFifo = type == L"fifo";
-				isStatic = type == L"static";
-				if (type == L"spatial")
-					continue;
-				if (!isStatic && !isFifo && type != L"ring")
+				if (type == L"fifo")
+					poolIndexType = PoolIndexType::Fifo;
+				else if (type == L"static")
+					poolIndexType = PoolIndexType::Static;
+				else if (type == L"spatial")
+					poolIndexType = PoolIndexType::Spatial;
+				else if (type != L"ring")
 					warnings.push_back(L"Unknown pool_index_type in [" + section.name + L"], using ring");
+			}
+			if (const auto *entry = section.FindFirstSetting(L"pool_lazy_initialization")) {
+				const auto value = MigotoCommandVmUtils::ReadStaticIniBoolean(IniDocumentText::ToLower(IniDocumentText::Trim(entry->value)),
+					entry->iniNamespace, huntingMode, &declarations);
+				lazyInit = value.value_or(true);
+				if (!value)
+					warnings.push_back(L"Invalid pool_lazy_initialization in [" + section.name + L"]");
 			}
 			if (const auto *entry = section.FindFirstSetting(L"pool_element_type_switch_reset")) {
 				const auto value = MigotoCommandVmUtils::ReadStaticIniBoolean(IniDocumentText::ToLower(IniDocumentText::Trim(entry->value)),
@@ -3831,25 +5208,60 @@ inline NamedFrameLimits MigotoResourceParser::ParseSections(IniDocument &ini, Re
 			const auto *timeout = section.FindFirstSetting(L"pool_expiration_timeout_frames");
 			if (!timeout)
 				timeout = section.FindFirstSetting(L"pool_keep_alive_frames");
-			if (ReadStaticIntegerSetting(timeout, huntingMode, &declarations, &warnings).value_or(-1) >= 0) {
-				warnings.push_back(L"DX12 texture pool expiration is unsupported in [" + section.name + L"]");
-				continue;
+			const int parsedTimeout = ReadStaticIntegerSetting(timeout, huntingMode, &declarations, &warnings).value_or(-1);
+			if (parsedTimeout >= 0)
+				keepAliveFrames = static_cast<uint32_t>(parsedTimeout);
+			const auto *resetKey = section.FindFirstSetting(L"pool_expiration_reset_elements");
+			if (!resetKey)
+				resetKey = section.FindFirstSetting(L"pool_reset_expired_elements");
+			if (resetKey) {
+				const auto value = MigotoCommandVmUtils::ReadStaticIniBoolean(IniDocumentText::ToLower(IniDocumentText::Trim(resetKey->value)),
+					resetKey->iniNamespace, huntingMode, &declarations);
+				resetExpired = value.value_or(true);
+				if (!value)
+					warnings.push_back(L"Invalid " + resetKey->key + L" in [" + section.name + L"]");
 			}
-			if (const auto *entry = section.FindFirstSetting(L"pool_allocate_slot_on_missing"); isFifo && entry) {
+			if (const auto *entry = section.FindFirstSetting(L"pool_expiration_refresh_on_read")) {
+				const auto value = MigotoCommandVmUtils::ReadStaticIniBoolean(IniDocumentText::ToLower(IniDocumentText::Trim(entry->value)),
+					entry->iniNamespace, huntingMode, &declarations);
+				readRefreshesExpiration = value.value_or(false);
+				if (!value)
+					warnings.push_back(L"Invalid pool_expiration_refresh_on_read in [" + section.name + L"]");
+			}
+			if (const auto *entry = section.FindFirstSetting(L"pool_allocate_slot_on_missing")) {
 				const auto value = MigotoCommandVmUtils::ReadStaticIniBoolean(IniDocumentText::ToLower(IniDocumentText::Trim(entry->value)),
 					entry->iniNamespace, huntingMode, &declarations);
 				allocateOnRead = value.value_or(false);
 				if (!value)
 					warnings.push_back(L"Invalid pool_allocate_slot_on_missing in [" + section.name + L"]");
 			}
+			if (const auto *entry = section.FindFirstSetting(L"pool_spatial_radius")) {
+				int r = ReadStaticIntegerSetting(entry, huntingMode, &declarations, &warnings).value_or(1);
+				if (r < 1) {
+					warnings.push_back(L"Specified spatial radius below minimum 1 in [" + section.name + L"], clamping to 1");
+					r = 1;
+				}
+				spatialRadius = static_cast<uint32_t>(r);
+			}
+			if (const auto *entry = section.FindFirstSetting(L"pool_persist_variables")) {
+				const auto value = MigotoCommandVmUtils::ReadStaticIniBoolean(IniDocumentText::ToLower(IniDocumentText::Trim(entry->value)),
+					entry->iniNamespace, huntingMode, &declarations);
+				persistVariables = value.value_or(false);
+				if (persistVariables && poolIndexType != PoolIndexType::Ring) {
+					persistVariables = false;
+					warnings.push_back(L"pool_persist_variables is only supported for ring index type in [" + section.name + L"]");
+				}
+			}
 		}
-		auto limit = ReadFrameLimit(section.FindFirstSetting(L"max_copies_per_frame"), huntingMode, &declarations, &warnings);
-		if (pool && limit) {
-			warnings.push_back(L"DX12 per-slot copy limits are unsupported in [" + section.name + L"]");
-			continue;
+		if (pool) {
+			const auto parsedMax = ReadStaticIntegerSetting(section.FindFirstSetting(L"max_copies_per_frame"), huntingMode, &declarations, &warnings);
+			if (parsedMax && *parsedMax > 0)
+				poolMaxCopies = *parsedMax;
+		} else {
+			auto limit = ReadFrameLimit(section.FindFirstSetting(L"max_copies_per_frame"), huntingMode, &declarations, &warnings);
+			if (limit)
+				limits.emplace(IniDocumentText::ToLower(section.name), std::move(limit));
 		}
-		if (limit)
-			limits.emplace(IniDocumentText::ToLower(section.name), std::move(limit));
 		const auto read = [&](const IniEntry *entry) {
 			return ReadStaticIntegerSetting(entry, huntingMode, &declarations, &warnings).value_or(-1);
 		};
@@ -3862,19 +5274,21 @@ inline NamedFrameLimits MigotoResourceParser::ParseSections(IniDocument &ini, Re
 		config.sourcePath = section.sourcePath;
 		config.sourceDir = section.sourceDir;
 		config.iniNamespace = section.iniNamespace;
-		const IniEntry *matchFormat = nullptr;
-		for (const auto &entry : section.entries) {
-			if (entry.hasEquals && (!pool || !entry.value.empty()) && !_wcsicmp(entry.key.c_str(), L"match_format")) {
-				matchFormat = &entry;
-				break;
+		// An explicit empty match key in [Resource*] masks its legacy alias
+		// and later duplicates. Pools continue to skip empty settings.
+		const auto findMatch = [&](const wchar_t *key, const wchar_t *legacy) -> const IniEntry * {
+			for (const auto &entry : section.entries) {
+				if (entry.hasEquals && (!pool || !entry.value.empty()) && !_wcsicmp(entry.key.c_str(), key))
+					return &entry;
 			}
-		}
-		if (!matchFormat)
-			matchFormat = section.FindFirstSetting(L"original_format");
-		if (matchFormat) {
+			return section.FindFirstSetting(legacy);
+		};
+		if (const auto *matchFormat = findMatch(L"match_format", L"original_format")) {
 			config.matchFormat = ParseFormatString(IniDocumentText::Trim(matchFormat->value).c_str(), true);
-			if (config.matchFormat == UINT32_MAX)
+			if (config.matchFormat == UINT32_MAX) {
+				config.matchFormatValid = false;
 				warnings.push_back(L"Unknown " + matchFormat->key + L"=" + matchFormat->value + L" in [" + config.originalSection + L"]");
+			}
 		}
 		const int width = read(section.FindFirstSetting(L"width"));
 		config.textureWidth = width;
@@ -3896,10 +5310,7 @@ inline NamedFrameLimits MigotoResourceParser::ParseSections(IniDocument &ini, Re
 		};
 		config.widthMultiply = readFloat(section.FindFirstSetting(L"width_multiply"), 1.0f);
 		config.heightMultiply = readFloat(section.FindFirstSetting(L"height_multiply"), 1.0f);
-		const IniEntry *matchDhash = section.FindFirstSetting(L"match_dhash");
-		if (!matchDhash)
-			matchDhash = section.FindFirstSetting(L"original_dhash");
-		if (matchDhash) {
+		if (const auto *matchDhash = findMatch(L"match_dhash", L"original_dhash")) {
 			const auto trimmed = IniDocumentText::Trim(matchDhash->value);
 			wchar_t *end = nullptr;
 			errno = 0;
@@ -3999,31 +5410,49 @@ inline NamedFrameLimits MigotoResourceParser::ParseSections(IniDocument &ini, Re
 			}
 		}
 
+		if (const auto *flags = section.FindFirstSetting(L"bind_flags")) {
+			const auto parsedMask = MigotoResourceParserText::ParseBindFlagsMask(*flags, warnings);
+			if (parsedMask) {
+				config.bindFlagsMask = *parsedMask;
+				const auto type = IniDocumentText::ToLower(config.type);
+				if (type == L"buffer" || type == L"structuredbuffer" || type == L"rwbuffer" || type == L"rwstructuredbuffer" ||
+					type == L"byteaddressbuffer" || type == L"rwbyteaddressbuffer" ||
+					type == L"appendstructuredbuffer" || type == L"consumestructuredbuffer")
+					config.bufferUavBinding = (*parsedMask & static_cast<uint32_t>(CustomResourceBindFlags::UNORDERED_ACCESS)) != 0;
+			}
+		}
+		if (const auto *mflags = section.FindFirstSetting(L"misc_flags")) {
+			const auto parsedMisc = MigotoResourceParserText::ParseMiscFlagsMask(*mflags, warnings);
+			if (parsedMisc)
+				config.miscFlagsMask = *parsedMisc;
+		}
+
 		if (pool) {
-			const auto type = IniDocumentText::ToLower(config.type);
-			if ((type.empty() || type == L"texture" || type == L"texture2d") && config.data.empty() && !config.recordingComputeResource) {
-				const auto targets = isStatic ? std::make_shared<std::unordered_set<size_t>>() : nullptr;
-				section.fileTexturePool = FileTexturePoolIndex{static_cast<uint32_t>(poolSize), targets};
-				pools->emplace(IniDocumentText::ToLower(section.name), std::make_shared<FileTexturePool>(FileTexturePool{static_cast<uint32_t>(poolSize), std::move(config),
-					isFifo ? std::make_unique<TextureFifo>(poolSize, allocateOnRead) : nullptr, targets, resetElementType, {}}));
-			}
+			const bool isStatic = poolIndexType == PoolIndexType::Static;
+			const auto targets = isStatic ? std::make_shared<std::unordered_set<size_t>>() : nullptr;
+			float varDefault = 0.0f;
+			if (const auto *dv = section.FindFirstSetting(L"pool_variable_default_value"))
+				varDefault = readFloat(dv, 0.0f);
+			section.fileTexturePool = FileTexturePoolIndex{static_cast<uint32_t>(poolSize), targets};
+			auto entry = std::make_shared<FileTexturePool>();
+			entry->size = static_cast<uint32_t>(poolSize);
+			entry->name = IniDocumentText::ToLower(section.name);
+			entry->resource = std::move(config);
+			entry->staticDestinations = targets;
+			entry->resetElementType = resetElementType;
+			entry->variableDefault = varDefault;
+			entry->indexType = poolIndexType;
+			entry->lazyInitialization = lazyInit;
+			entry->spatialRadius = spatialRadius;
+			entry->keepAliveFrames = keepAliveFrames;
+			entry->resetExpiredElements = resetExpired;
+			entry->readRefreshesExpiration = readRefreshesExpiration;
+			entry->allocateOnRead = allocateOnRead;
+			entry->persistVariables = persistVariables;
+			entry->maxCopiesPerFrame = poolMaxCopies;
+			entry->InitializeIndexState();
+			pools->emplace(entry->name, std::move(entry));
 		} else {
-			if (const auto *flags = section.FindFirstSetting(L"bind_flags")) {
-				const auto parsedMask = MigotoResourceParserText::ParseBindFlagsMask(*flags, warnings);
-				if (parsedMask) {
-					config.bindFlagsMask = *parsedMask;
-					const auto type = IniDocumentText::ToLower(config.type);
-					if (type == L"buffer" || type == L"structuredbuffer" || type == L"rwbuffer" || type == L"rwstructuredbuffer" ||
-						type == L"byteaddressbuffer" || type == L"rwbyteaddressbuffer" ||
-						type == L"appendstructuredbuffer" || type == L"consumestructuredbuffer")
-						config.bufferUavBinding = (*parsedMask & static_cast<uint32_t>(CustomResourceBindFlags::UNORDERED_ACCESS)) != 0;
-				}
-			}
-			if (const auto *mflags = section.FindFirstSetting(L"misc_flags")) {
-				const auto parsedMisc = MigotoResourceParserText::ParseMiscFlagsMask(*mflags, warnings);
-				if (parsedMisc)
-					config.miscFlagsMask = *parsedMisc;
-			}
 			resources[section.name] = std::move(config);
 		}
 	}
@@ -4034,6 +5463,83 @@ inline NamedFrameLimits MigotoResourceParser::ParseSections(IniDocument &ini, Re
 	return limits;
 }
 
+class MigotoFilterParser
+{
+public:
+	static void ParseSections(
+		const IniDocument &ini,
+		ResourceFilterMap *filters,
+		std::vector<std::wstring> &warnings,
+		unsigned huntingMode = 2,
+		MigotoCommandVmUtils::GlobalVariables *declarations = nullptr)
+	{
+		if (!filters)
+			return;
+		filters->clear();
+		for (const auto &section : ini.Sections()) {
+			if (!MigotoCommandListParserText::StartsWithI(section.name, L"Filter"))
+				continue;
+			auto filter = std::make_shared<RuntimeResourceFilter>();
+			filter->name = IniDocumentText::ToLower(section.name);
+			auto &meta = filter->metadata;
+			meta.format = 0; // DXGI_FORMAT_UNKNOWN
+			meta.formatValid = true;
+			bool hasFormat = false;
+			bool hasConfidence = false;
+
+			const IniEntry *fmtEntry = section.FindFirstSetting(L"match_format");
+			if (!fmtEntry)
+				fmtEntry = section.FindFirstSetting(L"original_format");
+			if (fmtEntry) {
+				const uint32_t parsed = ParseFormatString(IniDocumentText::Trim(fmtEntry->value).c_str(), true);
+				meta.format = parsed;
+				meta.formatValid = parsed != UINT32_MAX;
+				if (!meta.formatValid)
+					warnings.push_back(L"Unknown " + fmtEntry->key + L"=" + fmtEntry->value + L" in [" + section.originalName + L"]");
+				hasFormat = meta.formatValid;
+			}
+
+			const IniEntry *dhashEntry = section.FindFirstSetting(L"match_dhash");
+			if (!dhashEntry)
+				dhashEntry = section.FindFirstSetting(L"original_dhash");
+			if (dhashEntry) {
+				const auto trimmed = IniDocumentText::Trim(dhashEntry->value);
+				wchar_t *end = nullptr;
+				errno = 0;
+				const unsigned long long parsedHash = std::wcstoull(trimmed.c_str(), &end, 16);
+				if (end && end != trimmed.c_str() && *end == L'\0' && errno != ERANGE) {
+					meta.dhash = static_cast<uint64_t>(parsedHash);
+					meta.dhashSet = true;
+				} else {
+					warnings.push_back(dhashEntry->sourcePath + L":" + std::to_wstring(dhashEntry->lineNumber) +
+						L" invalid " + dhashEntry->key + L"=" + dhashEntry->value);
+				}
+			}
+
+			if (const IniEntry *confEntry = section.FindFirstSetting(L"match_confidence")) {
+				hasConfidence = true;
+				MigotoCommandVmUtils::ExpressionContext exprCtx;
+				exprCtx.iniNamespace = confEntry->iniNamespace;
+				exprCtx.iniEvaluation = MigotoCommandVmUtils::IniEvaluation::Setting;
+				exprCtx.huntingMode = huntingMode;
+				exprCtx.initializing = declarations;
+				const std::wstring trimmedConf = IniDocumentText::Trim(confEntry->value);
+				MigotoCommandVmUtils::ExpressionParser parser(trimmedConf, exprCtx);
+				const float parsed = parser.Parse();
+				if (!parser.ok || !std::isfinite(parsed)) {
+					warnings.push_back(L"Invalid match_confidence in [" + section.originalName + L"]; using 0.75");
+					meta.confidence = 0.75f;
+				} else {
+					meta.confidence = (std::max)(0.0f, (std::min)(1.0f, parsed));
+				}
+			}
+
+			filter->empty = !hasFormat && !meta.dhashSet && !hasConfidence;
+			filters->emplace(filter->name, std::move(filter));
+		}
+	}
+};
+
 
 
 
@@ -4043,6 +5549,68 @@ struct ShaderRegexEdits {
 	std::vector<std::string> declarations;
 
 	bool ChangesBytecode() const { return replacement.has_value() || !declarations.empty(); }
+
+	static int DxilBraceDelta(std::string_view text)
+	{
+		int delta = 0;
+		bool quoted = false;
+		bool inComment = false;
+		for (size_t i = 0; i < text.size(); ++i) {
+			const char ch = text[i];
+			if (ch == '\n') {
+				inComment = false;
+				quoted = false;
+				continue;
+			}
+			if (inComment)
+				continue;
+			if (ch == '"')
+				quoted = !quoted;
+			else if (ch == ';' && !quoted)
+				inComment = true;
+			else if (!quoted) {
+				if (ch == '{')
+					++delta;
+				else if (ch == '}')
+					--delta;
+			}
+		}
+		return delta;
+	}
+
+	static bool HasBalancedDxilBraces(std::string_view text, bool requireBraces)
+	{
+		int depth = 0;
+		bool seenOpen = false;
+		bool quoted = false;
+		bool inComment = false;
+		for (size_t i = 0; i < text.size(); ++i) {
+			const char ch = text[i];
+			if (ch == '\n') {
+				inComment = false;
+				quoted = false;
+				continue;
+			}
+			if (inComment)
+				continue;
+			if (ch == '"')
+				quoted = !quoted;
+			else if (ch == ';' && !quoted)
+				inComment = true;
+			else if (!quoted) {
+				if (ch == '{') {
+					++depth;
+					seenOpen = true;
+				} else if (ch == '}') {
+					--depth;
+					if (depth < 0)
+						return false;
+				}
+			}
+		}
+		return depth == 0 && (!requireBraces || seenOpen);
+	}
+
 	static std::string_view DxilAssignmentValue(std::string_view line, char prefix)
 	{
 		if (line.size() < 2 || line.front() != prefix || (line[1] >= '0' && line[1] <= '9'))
@@ -4066,6 +5634,8 @@ struct ShaderRegexEdits {
 
 	static bool IsDxilModuleVariable(std::string_view line)
 	{
+		if (line.find('\n') != line.npos)
+			return false;
 		auto value = DxilAssignmentValue(line, '@');
 		const auto takeWord = [&value]() {
 			const auto end = value.find_first_of(" \t");
@@ -4077,6 +5647,8 @@ struct ShaderRegexEdits {
 		const auto linkage = takeWord();
 		if (linkage == "internal") {
 			auto storage = takeWord();
+			if (storage == "alias")
+				return !value.empty();
 			// DXC emits unnamed_addr before the optional address space for constant lookup tables.
 			const bool unnamedAddress = storage == "unnamed_addr";
 			if (unnamedAddress)
@@ -4085,8 +5657,27 @@ struct ShaderRegexEdits {
 				storage = takeWord();
 			return (storage == "constant" || (!unnamedAddress && storage == "global")) && !value.empty();
 		}
-		// DXC represents HLSL groupshared storage as an external TGSM global.
-		return linkage == "external" && takeWord() == "addrspace(3)" && takeWord() == "global" && !value.empty();
+		if (linkage == "external") {
+			// DXC represents HLSL groupshared storage as an external TGSM global.
+			return takeWord() == "addrspace(3)" && takeWord() == "global" && !value.empty();
+		}
+		if (linkage == "addrspace(3)") {
+			// DXC also emits groupshared storage with an undef initializer and implicit external linkage.
+			return takeWord() == "global" && !value.empty();
+		}
+		if (linkage == "global" || linkage == "constant" || linkage == "alias")
+			return !value.empty();
+		if (linkage == "unnamed_addr") {
+			auto storage = takeWord();
+			if (storage == "addrspace(0)")
+				storage = takeWord();
+			return storage == "constant" && !value.empty();
+		}
+		if (linkage == "addrspace(0)") {
+			const auto storage = takeWord();
+			return (storage == "global" || storage == "constant") && !value.empty();
+		}
+		return false;
 	}
 
 	static bool IsDxilNamedType(std::string_view line)
@@ -4095,12 +5686,91 @@ struct ShaderRegexEdits {
 		if (!value.starts_with("type"))
 			return false;
 		const auto body = value.substr(4);
-		return !body.empty() && (body.front() == ' ' || body.front() == '\t' || body.front() == '{' || body.front() == '<');
+		if (body.empty())
+			return false;
+		const char first = body.front();
+		if (first != ' ' && first != '\t' && first != '\n' && first != '\r' && first != '{' && first != '<')
+			return false;
+		return HasBalancedDxilBraces(body, false);
+	}
+
+	static bool IsDxilFunctionDefinition(std::string_view text)
+	{
+		if (!text.starts_with("define ") && !text.starts_with("define\t"))
+			return false;
+		const auto firstTok = text.find_first_not_of(" \t", 6);
+		if (firstTok == text.npos)
+			return false;
+		const auto rest = text.substr(firstTok);
+		if (!rest.starts_with("internal ") && !rest.starts_with("internal\t"))
+			return false;
+		const auto lparen = rest.find('(');
+		const auto lbrace = rest.find('{');
+		if (lparen == rest.npos || lbrace == rest.npos || lparen > lbrace)
+			return false;
+		return HasBalancedDxilBraces(text, true);
+	}
+
+	static bool IsDxilAttributeGroup(std::string_view line)
+	{
+		if (!line.starts_with("attributes ") && !line.starts_with("attributes\t"))
+			return false;
+		const auto hashPos = line.find_first_not_of(" \t", 10);
+		if (hashPos == line.npos || line[hashPos] != '#')
+			return false;
+		size_t pos = hashPos + 1;
+		const size_t digitsStart = pos;
+		while (pos < line.size() && line[pos] >= '0' && line[pos] <= '9')
+			++pos;
+		if (pos == digitsStart)
+			return false;
+		const auto eqPos = line.find_first_not_of(" \t", pos);
+		if (eqPos == line.npos || line[eqPos] != '=')
+			return false;
+		const auto openPos = line.find_first_not_of(" \t\r\n", eqPos + 1);
+		if (openPos == line.npos || line[openPos] != '{')
+			return false;
+		return HasBalancedDxilBraces(line.substr(openPos), true);
+	}
+
+	static bool IsDxilMetadataNode(std::string_view line)
+	{
+		if (line.size() < 6 || line.front() != '!' || line.find('\n') != line.npos)
+			return false;
+		size_t pos = 1;
+		while (pos < line.size() && line[pos] != ' ' && line[pos] != '\t' && line[pos] != '=')
+			++pos;
+		if (pos == 1 || pos >= line.size())
+			return false;
+		const auto name = line.substr(1, pos - 1);
+		// Reserve !dx.* named metadata for the compiler/shader interface.
+		if (name.starts_with("dx."))
+			return false;
+		const auto eqPos = line.find_first_not_of(" \t", pos);
+		if (eqPos == line.npos || line[eqPos] != '=')
+			return false;
+		auto rhs = line.substr(eqPos + 1);
+		const auto rhsStart = rhs.find_first_not_of(" \t");
+		if (rhsStart == rhs.npos)
+			return false;
+		rhs.remove_prefix(rhsStart);
+		if (rhs.starts_with("distinct ") || rhs.starts_with("distinct\t")) {
+			const auto afterDistinct = rhs.find_first_not_of(" \t", 8);
+			if (afterDistinct == rhs.npos)
+				return false;
+			rhs.remove_prefix(afterDistinct);
+		}
+		if (!rhs.starts_with("!{"))
+			return false;
+		return HasBalancedDxilBraces(rhs, true);
 	}
 
 	static bool IsDxilDeclaration(std::string_view line)
 	{
-		return line.starts_with("declare ") || line.starts_with("declare\t") || IsDxilNamedType(line) || IsDxilModuleVariable(line);
+		return line.starts_with("declare ") || line.starts_with("declare\t") ||
+			IsDxilNamedType(line) || IsDxilModuleVariable(line) ||
+			IsDxilFunctionDefinition(line) || IsDxilAttributeGroup(line) ||
+			IsDxilMetadataNode(line);
 	}
 };
 
@@ -4223,8 +5893,36 @@ inline void MigotoShaderRegexParser::ParseSections(
 			const auto *suffix = section.name.c_str() + groupName.size();
 			if (!_wcsicmp(suffix, L".InsertDeclarations")) {
 				auto &lines = edits[groupName].declarations;
-				for (const auto &entry : section.entries)
-					lines.push_back(migoto::NarrowShaderRegexText(IniDocumentText::Trim(entry.rawLine)));
+				std::string block;
+				int braceDepth = 0;
+				for (const auto &entry : section.entries) {
+					const auto narrow = migoto::NarrowShaderRegexText(IniDocumentText::Trim(entry.rawLine));
+					if (narrow.empty())
+						continue;
+					if (!block.empty()) {
+						block.push_back('\n');
+						block.append(narrow);
+						braceDepth += ShaderRegexEdits::DxilBraceDelta(narrow);
+						if (braceDepth <= 0) {
+							lines.push_back(std::move(block));
+							block.clear();
+							braceDepth = 0;
+						}
+						continue;
+					}
+					const int delta = ShaderRegexEdits::DxilBraceDelta(narrow);
+					if (delta > 0 &&
+						(narrow.starts_with("define ") || narrow.starts_with("define\t") ||
+						 narrow.front() == '%' || narrow.starts_with("attributes ") ||
+						 narrow.starts_with("attributes\t"))) {
+						block = narrow;
+						braceDepth = delta;
+					} else {
+						lines.push_back(narrow);
+					}
+				}
+				if (!block.empty())
+					lines.push_back(std::move(block));
 				continue;
 			}
 			const bool replace = !_wcsicmp(suffix, L".Pattern.Replace");
@@ -4371,5 +6069,71 @@ inline void MigotoShaderRegexParser::ParseSections(
 	}
 }
 
+
+inline DX12DeviceSettings ParseDeviceSettings(const IniDocument &ini, std::vector<std::wstring> *warnings = nullptr)
+{
+	DX12DeviceSettings out{};
+	const IniSection *device = ini.FindSection(L"Device");
+	if (!device)
+		return out;
+
+	auto readInt = [&](const wchar_t *key, int &dst) {
+		if (const IniEntry *entry = device->FindGlobalSetting(key)) {
+			if (const auto parsed = MigotoCommandVmUtils::ReadEarlyIniInteger(entry->value))
+				dst = *parsed;
+			else if (warnings)
+				warnings->push_back(std::wstring(L"Invalid [Device] ") + key + L": " + entry->value);
+		}
+	};
+	auto readBool = [&](const wchar_t *key, bool &dst) {
+		if (const IniEntry *entry = device->FindGlobalSetting(key)) {
+			if (const auto parsed = MigotoCommandVmUtils::ReadEarlyIniBoolean(entry->value))
+				dst = *parsed;
+			else if (warnings)
+				warnings->push_back(std::wstring(L"Invalid [Device] ") + key + L": " + entry->value);
+		}
+	};
+
+	readInt(L"width", out.width);
+	readInt(L"height", out.height);
+	readInt(L"refresh_rate", out.refreshRate);
+	readInt(L"full_screen", out.fullScreen);
+	readInt(L"upscaling", out.upscaling);
+	readInt(L"upscale_mode", out.upscaleMode);
+	readBool(L"allow_windowcommands", out.allowWindowCommands);
+	readBool(L"hide_cursor", out.hideCursor);
+	readBool(L"cursor_upscaling_bypass", out.cursorUpscalingBypass);
+
+	if (const IniEntry *entry = device->FindGlobalSetting(L"get_resolution_from")) {
+		const std::wstring lowered = IniDocumentText::ToLower(IniDocumentText::Trim(entry->value));
+		if (lowered == L"swap_chain")
+			out.getResolutionFrom = DX12GetResolutionFrom::SwapChain;
+		else if (lowered == L"depth_stencil")
+			out.getResolutionFrom = DX12GetResolutionFrom::DepthStencil;
+		else if (!lowered.empty() && warnings)
+			warnings->push_back(L"Invalid [Device] get_resolution_from: " + entry->value);
+	}
+
+	if (const IniEntry *entry = device->FindGlobalSetting(L"filter_refresh_rate")) {
+		size_t pos = 0;
+		const std::wstring &raw = entry->value;
+		while (pos < raw.size() && out.filterRefreshRateCount < out.filterRefreshRates.size()) {
+			size_t comma = raw.find(L',', pos);
+			std::wstring token = IniDocumentText::Trim(
+				comma == std::wstring::npos ? raw.substr(pos) : raw.substr(pos, comma - pos));
+			if (!token.empty()) {
+				if (const auto parsed = MigotoCommandVmUtils::ReadEarlyIniInteger(token); parsed && *parsed > 0)
+					out.filterRefreshRates[out.filterRefreshRateCount++] = *parsed;
+				else if (warnings)
+					warnings->push_back(L"Invalid [Device] filter_refresh_rate token: " + token);
+			}
+			if (comma == std::wstring::npos)
+				break;
+			pos = comma + 1;
+		}
+	}
+
+	return out;
+}
 
 } // namespace Bunny

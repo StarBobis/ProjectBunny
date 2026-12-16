@@ -16,6 +16,7 @@
 #include <unordered_map>
 #include <vector>
 #include <d3d12sdklayers.h>
+#include <d3d12compatibility.h>
 #include <intrin.h>
 
 namespace DX12WrapperDetail
@@ -122,7 +123,9 @@ namespace DX12WrapperDetail
 
 	inline bool IsD3D12FenceWrapperIid(REFIID riid)
 	{
-		return IsD3D12PageableIid(riid) || IsEqualIID(riid, __uuidof(ID3D12Fence));
+		return IsD3D12PageableIid(riid) ||
+			IsEqualIID(riid, __uuidof(ID3D12Fence)) ||
+			IsEqualIID(riid, __uuidof(ID3D12Fence1));
 	}
 
 	inline bool IsD3D12DescriptorHeapWrapperIid(REFIID riid)
@@ -498,6 +501,16 @@ namespace DX12WrapperDetail
 		return IsEqualIID(riid, __uuidof(ID3D12ManualWriteTrackingResource));
 	}
 
+	inline bool IsD3D12CompatibilityDeviceIid(REFIID riid)
+	{
+		return IsEqualIID(riid, __uuidof(ID3D12CompatibilityDevice));
+	}
+
+	inline bool IsD3D12SwapChainAssistantIid(REFIID riid)
+	{
+		return IsEqualIID(riid, __uuidof(ID3D12SwapChainAssistant));
+	}
+
 	inline bool IsD3D12AuxiliaryIid(REFIID riid)
 	{
 		return
@@ -511,7 +524,9 @@ namespace DX12WrapperDetail
 			IsD3D12DebugCommandQueueIid(riid) ||
 			IsD3D12DebugCommandListIid(riid) ||
 			IsD3D12SharingContractIid(riid) ||
-			IsD3D12ManualWriteTrackingResourceIid(riid);
+			IsD3D12ManualWriteTrackingResourceIid(riid) ||
+			IsD3D12CompatibilityDeviceIid(riid) ||
+			IsD3D12SwapChainAssistantIid(riid);
 	}
 
 	inline bool SupportsAnyD3D12AuxiliaryInterface(IUnknown *object)
@@ -530,7 +545,9 @@ namespace DX12WrapperDetail
 			DoesObjectSupportIidUncached(object, __uuidof(ID3D12DebugCommandQueue)) ||
 			DoesObjectSupportIidUncached(object, __uuidof(ID3D12DebugCommandList)) ||
 			DoesObjectSupportIidUncached(object, __uuidof(ID3D12SharingContract)) ||
-			DoesObjectSupportIidUncached(object, __uuidof(ID3D12ManualWriteTrackingResource));
+			DoesObjectSupportIidUncached(object, __uuidof(ID3D12ManualWriteTrackingResource)) ||
+			DoesObjectSupportIidUncached(object, __uuidof(ID3D12CompatibilityDevice)) ||
+			DoesObjectSupportIidUncached(object, __uuidof(ID3D12SwapChainAssistant));
 	}
 
 	inline bool TryWrapKnownD3D12Result(REFIID riid, void **object)

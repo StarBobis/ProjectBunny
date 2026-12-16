@@ -148,6 +148,7 @@ static void FillDescriptorSummary(
 			summary->firstElement = record.srv.Buffer.FirstElement;
 			summary->numElements = record.srv.Buffer.NumElements;
 			summary->structureByteStride = record.srv.Buffer.StructureByteStride;
+			summary->bufferViewRaw = (record.srv.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0;
 			summary->bufferViewOffset = record.resourceOffset;
 			summary->bufferViewBytes = record.viewSize;
 			if (summary->bufferViewBytes == 0 &&
@@ -167,6 +168,7 @@ static void FillDescriptorSummary(
 			summary->firstElement = record.uav.Buffer.FirstElement;
 			summary->numElements = record.uav.Buffer.NumElements;
 			summary->structureByteStride = record.uav.Buffer.StructureByteStride;
+			summary->bufferViewRaw = (record.uav.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0;
 			summary->bufferViewOffset = record.resourceOffset;
 			summary->bufferViewBytes = record.viewSize;
 			if (summary->bufferViewBytes == 0 &&

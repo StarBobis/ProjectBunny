@@ -60,7 +60,9 @@ public:
 	static bool Save(const std::wstring &name, const std::shared_ptr<const DX12TextureView> &view, UINT64 generation, uint32_t matchFormat = UINT32_MAX);
 	static std::shared_ptr<const DX12TextureView> CaptureIniParams(ID3D12Device *device, ID3D12GraphicsCommandList *list, UINT64 generation);
 	static std::shared_ptr<const DX12TextureView> CaptureCursor(ID3D12Device *device, ID3D12GraphicsCommandList *list, bool color);
-	static std::shared_ptr<const DX12TextureView> ReadBackBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *list, UINT64 generation, bool copy);
+	static std::shared_ptr<const DX12TextureView> ReadBackBuffer(
+		ID3D12Device *device, ID3D12GraphicsCommandList *list, UINT64 generation, bool copy,
+		DX12BackBufferSelect select = DX12BackBufferSelect::Active);
 	static std::shared_ptr<const DX12TextureView> ReadOutputTarget(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 		const DX12OutputDescriptor &output, bool isDepth, bool copy, UINT64 generation);
 	static std::shared_ptr<const DX12TextureView> ReadDepthTargetReusable(ID3D12Device *device, ID3D12GraphicsCommandList *list,

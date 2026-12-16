@@ -10,6 +10,8 @@ std::uint64_t activeSession = 0;
 // No explicit persistent mask. The capture uses the settings sampled at its start.
 constexpr unsigned InheritSettings = ~0u;
 std::atomic<unsigned> persistent = InheritSettings;
+std::atomic<unsigned> activeDefaultOptions = 0;
+std::atomic<bool> captureActiveFast = false;
 Selection recording;
 }
 
@@ -20,12 +22,27 @@ unsigned Selection::Options(std::uint64_t draw, std::uint64_t dispatch) const
 	return found == calls.end() ? settings.options : found->second;
 }
 
+bool Selection::AnyHasFlag(unsigned flag) const
+{
+	if (settings.options & flag)
+		return true;
+	for (const auto &map : masks) {
+		for (const auto &[id, mask] : map) {
+			if (mask & flag)
+				return true;
+		}
+	}
+	return false;
+}
+
 void Reset(std::uint64_t session, CaptureSettings settings)
 {
 	std::lock_guard lock(selectionMutex);
 	recording = {};
 	recording.settings = settings;
 	persistent.store(InheritSettings, std::memory_order_relaxed);
+	activeDefaultOptions.store(session ? settings.options : 0u, std::memory_order_release);
+	captureActiveFast.store(session != 0, std::memory_order_release);
 	activeSession = session;
 }
 
@@ -33,12 +50,29 @@ void EndCapture()
 {
 	std::lock_guard lock(selectionMutex);
 	activeSession = 0;
+	captureActiveFast.store(false, std::memory_order_release);
+	activeDefaultOptions.store(0u, std::memory_order_release);
 }
 
 Selection Snapshot()
 {
 	std::lock_guard lock(selectionMutex);
 	return recording;
+}
+
+unsigned ActiveOptionsFast()
+{
+	if (!captureActiveFast.load(std::memory_order_acquire))
+		return 0u;
+	const unsigned p = persistent.load(std::memory_order_acquire);
+	return p == InheritSettings ? activeDefaultOptions.load(std::memory_order_acquire) : p;
+}
+
+unsigned CurrentCallOptionsFast()
+{
+	if (const auto oneShot = Call::CurrentOneShot())
+		return *oneShot;
+	return ActiveOptionsFast();
 }
 
 Call::Call() : parent(std::exchange(current, this)) {}
@@ -74,10 +108,15 @@ void Call::Trigger(unsigned options)
 		std::lock_guard lock(selectionMutex);
 		if (activeSession == current->session) {
 			const auto mask = options & ~Persist;
-			persistent.store(mask == recording.settings.options ? InheritSettings : mask, std::memory_order_relaxed);
+			persistent.store(mask == recording.settings.options ? InheritSettings : mask, std::memory_order_release);
 		}
 	} else {
 		current->oneShot = current->oneShot.value_or(0) | options;
 	}
+}
+
+std::optional<unsigned> Call::CurrentOneShot()
+{
+	return current ? current->oneShot : std::nullopt;
 }
 } // namespace DX12AnalysisOptions

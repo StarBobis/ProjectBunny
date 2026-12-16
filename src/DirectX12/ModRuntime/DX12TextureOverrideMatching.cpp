@@ -875,6 +875,72 @@ bool BuildDescriptorTextureOverrideCandidateCacheKey(
 }
 
 
+static Bunny::TextureMatchViewContext BuildTextureMatchViewContextForDescriptor(
+	const DX12DescriptorSummary &descriptor,
+	Bunny::CommandListTargetKind targetKind)
+{
+	using Bind = CustomResourceBindFlags;
+	Bunny::TextureMatchViewContext ctx{};
+	if (descriptor.kind == DescriptorKind::SRV || targetKind == Bunny::CommandListTargetKind::ShaderResource) {
+		ctx.extraBindFlags |= static_cast<uint32_t>(Bind::SHADER_RESOURCE);
+		if (descriptor.viewDimension == D3D12_SRV_DIMENSION_TEXTURECUBE ||
+			descriptor.viewDimension == D3D12_SRV_DIMENSION_TEXTURECUBEARRAY) {
+			ctx.extraMiscFlags |= static_cast<uint32_t>(Bunny::ResourceMiscFlags::TextureCube);
+		}
+		if (descriptor.viewDimension == D3D12_SRV_DIMENSION_BUFFER) {
+			if (descriptor.bufferViewRaw)
+				ctx.extraMiscFlags |= static_cast<uint32_t>(Bunny::ResourceMiscFlags::BufferAllowRawViews);
+			if (descriptor.structureByteStride != 0) {
+				ctx.structureByteStride = descriptor.structureByteStride;
+				ctx.extraMiscFlags |= static_cast<uint32_t>(Bunny::ResourceMiscFlags::BufferStructured);
+			}
+		}
+	} else if (descriptor.kind == DescriptorKind::UAV || targetKind == Bunny::CommandListTargetKind::UnorderedAccessView) {
+		ctx.extraBindFlags |= static_cast<uint32_t>(Bind::UNORDERED_ACCESS);
+		if (descriptor.viewDimension == D3D12_UAV_DIMENSION_BUFFER ||
+			(descriptor.hasResourceDesc && descriptor.resourceDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)) {
+			if (descriptor.bufferViewRaw)
+				ctx.extraMiscFlags |= static_cast<uint32_t>(Bunny::ResourceMiscFlags::BufferAllowRawViews);
+			if (descriptor.structureByteStride != 0) {
+				ctx.structureByteStride = descriptor.structureByteStride;
+				ctx.extraMiscFlags |= static_cast<uint32_t>(Bunny::ResourceMiscFlags::BufferStructured);
+			}
+			const UINT64 bytes = descriptor.bufferViewBytes ? descriptor.bufferViewBytes : DescriptorViewSize(descriptor);
+			if (bytes > 0) {
+				ctx.hasUavByteWidth = true;
+				ctx.uavByteWidth = bytes;
+			}
+		}
+	} else if (descriptor.kind == DescriptorKind::CBV || targetKind == Bunny::CommandListTargetKind::ConstantBuffer) {
+		ctx.extraBindFlags |= static_cast<uint32_t>(Bind::CONSTANT_BUFFER);
+	} else if (descriptor.kind == DescriptorKind::RTV || targetKind == Bunny::CommandListTargetKind::RenderTarget) {
+		ctx.extraBindFlags |= static_cast<uint32_t>(Bind::RENDER_TARGET);
+	} else if (descriptor.kind == DescriptorKind::DSV || targetKind == Bunny::CommandListTargetKind::DepthStencil) {
+		ctx.extraBindFlags |= static_cast<uint32_t>(Bind::DEPTH_STENCIL);
+	}
+	return ctx;
+}
+
+static Bunny::TextureMatchViewContext BuildTextureMatchViewContextForRootBuffer(
+	Bunny::CommandListTargetKind targetKind,
+	const DX12BufferResourceSummary &rootBuffer)
+{
+	using Bind = CustomResourceBindFlags;
+	Bunny::TextureMatchViewContext ctx{};
+	if (targetKind == Bunny::CommandListTargetKind::ConstantBuffer)
+		ctx.extraBindFlags |= static_cast<uint32_t>(Bind::CONSTANT_BUFFER);
+	else if (targetKind == Bunny::CommandListTargetKind::ShaderResource)
+		ctx.extraBindFlags |= static_cast<uint32_t>(Bind::SHADER_RESOURCE);
+	else if (targetKind == Bunny::CommandListTargetKind::UnorderedAccessView) {
+		ctx.extraBindFlags |= static_cast<uint32_t>(Bind::UNORDERED_ACCESS);
+		if (rootBuffer.hasResourceDesc && rootBuffer.resourceDesc.Width > rootBuffer.resourceOffset) {
+			ctx.hasUavByteWidth = true;
+			ctx.uavByteWidth = rootBuffer.resourceDesc.Width - rootBuffer.resourceOffset;
+		}
+	}
+	return ctx;
+}
+
 template<bool matchDimensions>
 static void AppendDescriptorCandidates(
 	const std::vector<DX12TriggeredTextureOverride> &triggers,
@@ -885,6 +951,7 @@ static void AppendDescriptorCandidates(
 	bool compute,
 	const std::vector<uint32_t> &allowedSectionIds,
 	const D3D12_RESOURCE_DESC *resourceDesc, uint64_t resolution,
+	UINT heapType, const Bunny::TextureMatchViewContext &viewCtx,
 	std::vector<DX12TextureOverrideMatch> *matches)
 {
 	for (const DX12TriggeredTextureOverride &triggered : triggers) {
@@ -892,7 +959,10 @@ static void AppendDescriptorCandidates(
 		if (!config)
 			continue;
 		if constexpr (matchDimensions) {
-			if (!config->dimensions->Matches(*resourceDesc, resolution))
+			if (!config->dimensions->Matches(*resourceDesc, resolution, heapType, viewCtx))
+				continue;
+		} else if (config->hasMatchUavBytes) {
+			if (!viewCtx.hasUavByteWidth || !config->MatchesUavBytes(viewCtx.uavByteWidth))
 				continue;
 		}
 		if (triggered.sectionId &&
@@ -935,34 +1005,42 @@ static UINT TrackedResourceHeapType(ID3D12Resource *resource, UINT64 generation)
 static void AppendBindingTextureOverrideCandidates(
 	const DX12CommandExecutionRuntimeSnapshot &snapshot,
 	const DX12CurrentShaderResourceBinding &binding,
+	Bunny::CommandListTargetKind targetKind,
 	uint32_t resourceHash, uint32_t descriptorHash, bool compute,
 	const std::vector<uint32_t> &allowedSectionIds,
 	std::vector<DX12TextureOverrideMatch> *matches)
 {
+	const Bunny::TextureMatchViewContext descriptorViewCtx =
+		binding.hasDescriptor ? BuildTextureMatchViewContextForDescriptor(binding.descriptor, targetKind) : Bunny::TextureMatchViewContext{};
 	const auto appendHash = [&](uint32_t hash) {
 		if (!hash)
 			return;
 		const auto bucket = snapshot.textureOverridesByHash.find(hash);
 		if (bucket != snapshot.textureOverridesByHash.end())
 			AppendDescriptorCandidates<false>(bucket->second, hash, resourceHash, descriptorHash,
-				binding, compute, allowedSectionIds, nullptr, 0, matches);
+				binding, compute, allowedSectionIds, nullptr, 0, D3D12_HEAP_TYPE_DEFAULT, descriptorViewCtx, matches);
 	};
 	appendHash(resourceHash);
 	if (descriptorHash != resourceHash)
 		appendHash(descriptorHash);
 	using Match = Bunny::TextureDimensionMatch;
-	if (snapshot.textureOverridesByUsage[Match::Default].empty() && snapshot.textureOverridesByUsage[Match::Dynamic].empty())
+	if (!snapshot.hasAnyDimensionRules)
 		return;
 
-	const auto appendDimensions = [&](const D3D12_RESOURCE_DESC &allocation, UINT heapType) {
-		const auto usage = Match::UsageForHeap(heapType);
-		if (!usage)
+	const auto appendDimensions = [&](const D3D12_RESOURCE_DESC &allocation, UINT heapType,
+		const Bunny::TextureMatchViewContext &viewCtx) {
+		Match::Usage usages[2];
+		const size_t usageCount = Match::UsagesForResource(heapType, allocation, usages);
+		if (usageCount == 0)
 			return;
-		const auto &rules = snapshot.textureOverridesByUsage[*usage];
-		if (rules.empty())
-			return;
-		AppendDescriptorCandidates<true>(rules, 0, resourceHash, descriptorHash,
-			binding, compute, allowedSectionIds, &allocation, DX12GetTextureMatchResolution(), matches);
+		const uint64_t resolution = DX12GetTextureMatchResolution();
+		for (size_t i = 0; i < usageCount; ++i) {
+			const auto &rules = snapshot.textureOverridesByUsage[usages[i]];
+			if (rules.empty())
+				continue;
+			AppendDescriptorCandidates<true>(rules, 0, resourceHash, descriptorHash,
+				binding, compute, allowedSectionIds, &allocation, resolution, heapType, viewCtx, matches);
+		}
 	};
 	if (binding.rootDescriptor) {
 		if (!snapshot.hasBufferDimensionRules || !binding.gpuVirtualAddress)
@@ -970,9 +1048,12 @@ static void AppendBindingTextureOverrideCandidates(
 		DX12BufferResourceSummary rootBuffer{};
 		// Wrapper-local VA records lack heap metadata; use the authoritative creation record.
 		if (DX12ResolveTrackedBufferResourceByGpuVa(binding.gpuVirtualAddress, 1, &rootBuffer) &&
-			rootBuffer.hasResourceDesc && rootBuffer.resourceOffset < rootBuffer.resourceDesc.Width)
-			appendDimensions(rootBuffer.resourceDesc, rootBuffer.hasResourceHeapType ? rootBuffer.resourceHeapType :
-				TrackedResourceHeapType(rootBuffer.resource, rootBuffer.resourceGeneration));
+			rootBuffer.hasResourceDesc && rootBuffer.resourceOffset < rootBuffer.resourceDesc.Width) {
+			const UINT heapType = rootBuffer.hasResourceHeapType ? rootBuffer.resourceHeapType :
+				TrackedResourceHeapType(rootBuffer.resource, rootBuffer.resourceGeneration);
+			const auto rootCtx = BuildTextureMatchViewContextForRootBuffer(targetKind, rootBuffer);
+			appendDimensions(rootBuffer.resourceDesc, heapType, rootCtx);
+		}
 		return;
 	}
 	const auto &descriptor = binding.descriptor;
@@ -988,7 +1069,7 @@ static void AppendBindingTextureOverrideCandidates(
 			TrackedResourceHeapType(descriptor.resource, descriptor.viewResourceGeneration) :
 			ResourceHeapType(descriptor.resource);
 	}
-	appendDimensions(descriptor.resourceDesc, heapType);
+	appendDimensions(descriptor.resourceDesc, heapType, descriptorViewCtx);
 }
 
 
@@ -1582,7 +1663,7 @@ bool FindDescriptorTextureOverrides(
 			++textureBindingsWithoutHash;
 #endif
 		const uint32_t descriptorHash = needHashes ? HashDescriptorBinding(commandList, cachedDevice, binding) : 0;
-		AppendBindingTextureOverrideCandidates(*snapshot, binding, resourceHash, descriptorHash,
+		AppendBindingTextureOverrideCandidates(*snapshot, binding, target.kind, resourceHash, descriptorHash,
 			compute, tlsAllowedSectionIds, &candidates);
 	}
 
@@ -1729,6 +1810,39 @@ bool FindTargetTextureOverride(
 				firstVertex, firstIndex, firstInstance, true, 0, &configs);
 		}
 		AppendTextureOverrideMatches(configs, iaState.indexHash, &resolvedMatches, &seen);
+		if (const auto *snapshot = LoadTextureOverrideRuntimeSnapshot();
+			snapshot && snapshot->hasBufferDimensionRules && iaState.indexView.BufferLocation) {
+			DX12BufferResourceSummary bufSummary{};
+			if (DX12ResolveTrackedBufferResourceByGpuVa(iaState.indexView.BufferLocation,
+					iaState.indexView.SizeInBytes ? iaState.indexView.SizeInBytes : 1u, &bufSummary) &&
+				bufSummary.hasResourceDesc) {
+				const UINT heapType = bufSummary.hasResourceHeapType ? bufSummary.resourceHeapType :
+					TrackedResourceHeapType(bufSummary.resource, bufSummary.resourceGeneration);
+				Bunny::TextureDimensionMatch::Usage usages[2];
+				const size_t usageCount = Bunny::TextureDimensionMatch::UsagesForResource(
+					heapType, bufSummary.resourceDesc, usages);
+				Bunny::TextureMatchViewContext viewCtx{};
+				viewCtx.extraBindFlags = static_cast<uint32_t>(CustomResourceBindFlags::INDEX_BUFFER);
+				viewCtx.structureByteStride = iaState.indexView.Format == DXGI_FORMAT_R16_UINT ? 2u :
+					(iaState.indexView.Format == DXGI_FORMAT_R32_UINT ? 4u : 0u);
+				const uint64_t resolution = DX12GetTextureMatchResolution();
+				configs.clear();
+				for (size_t i = 0; i < usageCount; ++i) {
+					for (const auto &triggered : snapshot->textureOverridesByUsage[usages[i]]) {
+						if (!triggered.config || !triggered.config->dimensions)
+							continue;
+						if (!triggered.config->dimensions->Matches(bufSummary.resourceDesc, resolution, heapType, viewCtx))
+							continue;
+						if (!TextureOverrideMatchesDrawContext(*triggered.config,
+								vertexCount, indexCount, instanceCount,
+								firstVertex, firstIndex, firstInstance))
+							continue;
+						configs.push_back(triggered.config);
+					}
+				}
+				AppendTextureOverrideMatches(configs, 0, &resolvedMatches, &seen);
+			}
+		}
 		SortTextureOverrideMatches(&resolvedMatches);
 		found = !resolvedMatches.empty();
 		if (matches)
@@ -1777,6 +1891,38 @@ bool FindTargetTextureOverride(
 				firstVertex, firstIndex, firstInstance, false, target.slot, &configs);
 		}
 		AppendTextureOverrideMatches(configs, slot->hash, &resolvedMatches, &seen);
+		if (const auto *snapshot = LoadTextureOverrideRuntimeSnapshot();
+			snapshot && snapshot->hasBufferDimensionRules && slot->vertexView.BufferLocation) {
+			DX12BufferResourceSummary bufSummary{};
+			if (DX12ResolveTrackedBufferResourceByGpuVa(slot->vertexView.BufferLocation,
+					slot->vertexView.SizeInBytes ? slot->vertexView.SizeInBytes : 1u, &bufSummary) &&
+				bufSummary.hasResourceDesc) {
+				const UINT heapType = bufSummary.hasResourceHeapType ? bufSummary.resourceHeapType :
+					TrackedResourceHeapType(bufSummary.resource, bufSummary.resourceGeneration);
+				Bunny::TextureDimensionMatch::Usage usages[2];
+				const size_t usageCount = Bunny::TextureDimensionMatch::UsagesForResource(
+					heapType, bufSummary.resourceDesc, usages);
+				Bunny::TextureMatchViewContext viewCtx{};
+				viewCtx.extraBindFlags = static_cast<uint32_t>(CustomResourceBindFlags::VERTEX_BUFFER);
+				viewCtx.structureByteStride = slot->vertexView.StrideInBytes;
+				const uint64_t resolution = DX12GetTextureMatchResolution();
+				configs.clear();
+				for (size_t i = 0; i < usageCount; ++i) {
+					for (const auto &triggered : snapshot->textureOverridesByUsage[usages[i]]) {
+						if (!triggered.config || !triggered.config->dimensions)
+							continue;
+						if (!triggered.config->dimensions->Matches(bufSummary.resourceDesc, resolution, heapType, viewCtx))
+							continue;
+						if (!TextureOverrideMatchesDrawContext(*triggered.config,
+								vertexCount, indexCount, instanceCount,
+								firstVertex, firstIndex, firstInstance))
+							continue;
+						configs.push_back(triggered.config);
+					}
+				}
+				AppendTextureOverrideMatches(configs, 0, &resolvedMatches, &seen);
+			}
+		}
 		SortTextureOverrideMatches(&resolvedMatches);
 		found = !resolvedMatches.empty();
 		if (matches)
@@ -1791,7 +1937,7 @@ bool FindTargetTextureOverride(
 		return FindDescriptorTextureOverrides(
 			commandList, target, vertexCount, indexCount, instanceCount,
 			firstVertex, firstIndex, firstInstance, matches,
-			preResolvedGraphicsSrvs);
+			target.kind == Bunny::CommandListTargetKind::ShaderResource ? preResolvedGraphicsSrvs : nullptr);
 	}
 
 	return false;
@@ -2300,7 +2446,7 @@ bool FindDescriptorTextureOverridesFromResolvedBindings(
 	for (const DX12ResolvedGraphicsSrvBinding &resolved : resolvedBindings) {
 		if (!DescriptorBindingMatchesTarget(resolved.binding, target))
 			continue;
-		AppendBindingTextureOverrideCandidates(*snapshot, resolved.binding, resolved.resourceHash,
+		AppendBindingTextureOverrideCandidates(*snapshot, resolved.binding, target.kind, resolved.resourceHash,
 			resolved.descriptorHash, compute, tlsAllowedSectionIds, &candidates);
 	}
 
@@ -2337,7 +2483,8 @@ void AppendGraphicsSrvTextureOverrideCandidatesForTarget(
 	std::vector<DX12TextureOverrideMatch> &candidates =
 		(*matchesByTarget)[cacheKey];
 	const bool compute = cacheKey.stage == static_cast<uint32_t>(Bunny::CommandListShaderStage::Compute);
-	AppendBindingTextureOverrideCandidates(*snapshot, resolved.binding, resolved.resourceHash,
+	AppendBindingTextureOverrideCandidates(*snapshot, resolved.binding,
+		static_cast<Bunny::CommandListTargetKind>(cacheKey.kind), resolved.resourceHash,
 		resolved.descriptorHash, compute, allowedSectionIds, &candidates);
 }
 
