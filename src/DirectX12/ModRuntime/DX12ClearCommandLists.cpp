@@ -430,7 +430,9 @@ bool DX12RunClearEventPre(
 	DX12ClearEventHandle &outInvocation)
 {
 	outInvocation.reset();
-	if (DX12InternalReplayState::IsActive() || !DX12StageGates::Enabled(DX12StageGates::Gate::ModExecute))
+	if (DX12InternalReplayState::IsActive() ||
+		!DX12StageGates::Enabled(DX12StageGates::Gate::ModExecute) ||
+		!DX12RuntimeState::IsModsMasterEnabled())
 		return false;
 	if (!DX12HasActiveClearEvent(kind))
 		return false;

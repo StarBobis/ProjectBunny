@@ -172,7 +172,8 @@ public:
 			return;
 		}
 
-		if (DX12HuntIsShowingOriginal()) {
+		if (DX12HuntIsShowingOriginal() ||
+			(!DX12RuntimeState::IsModsMasterEnabled() && !frameCapturePendingOrActive)) {
 			if (huntEnabled && DX12HuntIsEnabled())
 				RecordHuntDraw(commandList, draw);
 			ExecuteHuntDrawAction(commandList, runtimeState, draw, callbacks, DX12HuntDrawAction::Original);

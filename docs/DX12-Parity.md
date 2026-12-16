@@ -54,6 +54,20 @@
 
 以上脚本语义已通过本地回归，游戏内 Mod 的组合行为仍需目标环境复测。
 
+## 2026-12-16 合并 PR #26 与审核修复（通用通道末延迟绘制、内联 CustomShader、逐绘制 IA 拆分、Draw 局部别名与 F6 总开关）
+
+合并 PR #26（`3bad058d`，贡献者 `@lsCoding666`），引入通道末延迟绘制（`defer = end_render_pass`）、内联自定义着色器（`scope = inline`、`root_const[0..3]`）、逐绘制 IA 拆分与持久 UAV 缓冲 IA 绑定、无锁 Draw 局部别名（`alias_scope = draw`）、动态 `blend_factor[0..3]` 表达式、`write_mask[0..7]`、整数/未绑定 MRT 混合保护、`o0..o7`/`oD`/`so0..so3 = caller|default` 恢复、`NativePaletteViews` 轻量 Texture2D 属性查询，以及 F6 全局 Mod 总开关（`toggle_mods` + OSD 提示）；同步修复 16 项审核与回归测试中发现的边界缺陷：
+
+- **原生 Render Pass 与通道末延迟绘制完备性**（`DX12SimulateContext.h`、`DX12CommandListWrapper.h`、`DX12IaReplacement.h`、`DX12CommandListExecutor.cpp`、`DX12CustomShaderDevice.h`）：将 `OMSetRenderTargets` 延迟目标追踪从单槽 `o0` 扩展至全部 8 个 MRT（兼容 `RTsSingleHandleToDescriptorRange`）；在 `ClearState`、Enhanced `Barrier()` 与 `DiscardResource()` 前自动刷出延迟绘制并恢复非对称前后模板参考值；在原生 `BeginRenderPass` 内禁止非法 `ResourceBarrier`/`ClearRenderTargetView`/`OMSetRenderTargets`，同时记录 `renderPassDsv` 并在 `DX12ModExecuteInlineCustomDraw` 中解析匹配 DSV 格式（内联着色器默认保持深度测试关闭，修复 D3D12 Debug Layer `[1170]` 格式不匹配错误）；修正在延迟回放中对 `tablesOnly` 直绑批误跳过 PSO、`IniParams` 增强根签名未兼容延迟回放以及批处理循环误吞延迟/清屏/内联绘制的问题。
+- **轻量输出视图生命周期与重叠拷贝安全**（`DX12CallerOutputs.h/.cpp`、`DX12ResourceTrackingCore.cpp`）：将裸指针映射改为不朽单例注册表并附着 COM `SetPrivateDataInterface` 销毁哨兵（带单调代次与 `mArmed` 保护），在 `ID3D12Resource` 销毁、资源失效与 RTV/DSV 堆失效时自动回收条目，并在 `CopyDescriptors*` 前快照源槽位防止重叠拷贝破坏未读项。
+- **F6 全局总开关与线程安全加固**（`DX12PresentCommandLists.cpp`、`DX12DrawHookFlow.h`、`DX12DispatchHookFlow.h`、`DX12WrapperRuntimeUtils.h`、`DX12IaReplacement.h`、`DX12InheritedComputeViews.h/.cpp`、`DX12CustomShaderDevice.h`）：将 F6（`IsModsMasterEnabled()`）接入 `[Present]` 命令列表、Draw/Dispatch/ExecuteIndirect 钩子及已替换 ShaderFix PSO 回退路径（保留 F8 帧分析与狩猎）；为 `DX12AllocateInheritedComputeTable` / `DX12ClearInheritedComputePage` 与 `DX12CustomShaderTableHeap::EnsureHeap()` 补齐互斥锁与原子双检锁，消除多线程命令录制数据竞争。
+- **内联着色器、命令执行器、缓存键与资源视图修复**（`DX12CustomShaderPipeline.h`、`DX12CustomShaderDevice.h`、`DX12ShaderOverrideRuntime.cpp`、`DX12LoadedResources.cpp`、`DX12CommandListExecutor.h/.cpp`、`DX12CustomCompute.cpp`）：为 `PipelineKey` 增加 `withConstants` 避免缓存碰撞；`SanitizeBlendStateForRenderTargets` 补充 `NumRenderTargets == 0` 深度通道防护；静态模板候选排除逐绘制 IA/UAV 屏障/延迟/清屏/内联绘制；`ApplyUavClear` 仅在图形绘制上下文排队 `clearRenderTarget` 修复计算派发 `clear` 回归；全路径统一解析 `mLocalResourceAliases` 并补齐 `oD`/`soN = caller|default` 恢复；`DX12EnsureNamedRenderTargetView` 校验设备归属并保留 typeless 纹理的 sRGB/typed 视图格式及 1D/3D 维度；`NativePaletteViews` 下以值语义描述符安全支持 `@ps-tN` / `->BindFlags` / `MipLevels=0` 完整链查询，避免并发销毁解引用风险。
+- **验证结果**：
+  - 全量 DX12 x64 Release CTest **65/65 全部通过**（`dx12_analysis_options_capture` 90.10 秒 + 其余 64 项 42.06 秒；覆盖新增的 `ClearState` 延迟刷出、`BeginRenderPass` 内联+延迟绘制、F6 `[Present]` 暂停、深度通道混合防护、轻量输出视图重叠拷贝与 COM 销毁回收、`NativePaletteViews` `MipLevels=0`/`@ps-t3`/`->BindFlags` 回归，WARP + D3D12 Debug Layer 零报错）。
+  - 全量 DX11 x64 Release C++17 CTest **20/20 全部通过**（148.06 秒）。
+  - VitePress 2 文档站（`usage/`）构建通过（8.76 秒）。
+  - 目标游戏实机运行表现与多 Mod 复杂组合仍待实机环境复测。
+
 ## 2026-12-14 D3D11On12 互操作修复与剩余可移植缺口清零（G1–G5，`5b057781`–`a6b8db7b`）
 
 完成全部剩余可移植 DX11→DX12 缺口与 D3D11On12 启动闪退修复，逐项通过 WARP GPU + D3D12 调试层（`debugErrorCount == 0`）验证并逐提交推送至 `main`：

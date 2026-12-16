@@ -55,6 +55,7 @@ filename = diffuse.dds
 | `compute_scope` | 可写计算缓冲的作用域：`recording` 或 `command_list`（录制期单列表局部可写缓冲，用于蒙皮输出、门控参数或间接绘制参数） |
 | `compute_full_write` | 设为 `1` 时表示计算着色器完整覆写该缓冲，可省略初次读取前置同步假设 |
 | `max_copies_per_frame` | 限制单帧内向该命名资源赋值的最大次数（`0` 或省略为不限） |
+| `alias_scope` | 设为 `draw` 时将该资源的 `ref` / `copy` 别名作用域限定在当前单次 Draw/Dispatch 执行期内，无锁隔离并发录制线程（省略时为全局作用域） |
 | `width`、`height`、`depth` | 纹理宽、高、三维深度（`Texture3D`/`RWTexture3D`）声明值；`width` 亦可用作缓冲区字节数 |
 | `width_multiply`、`height_multiply` | 纹理宽高缩放倍率（用于 `copy_desc` 与自定义纹理创建，例如 `0.5` 将源纹理尺寸减半并向上保护至至少 1 像素） |
 | `msaa`、`msaa_quality` | 二维纹理多重采样数与质量等级（用于自定义 RTV/DSV 及 `copy_desc` 创建） |
@@ -179,6 +180,8 @@ ResourceSelected = ref ResourceSecond
 第一次引用取得 `ResourceFirst` 后，本帧第二次引用保留原值。重复引用同一个非空来源也会用掉一次。值为 `0` 或省略时不限次数。运行到 `reset_per_frame_limits = ResourceSelected` 时立即恢复该资源的本帧额度。主交换链完成 Present 或重新加载配置后会获得新的额度。用 `clear` 写入可写缓冲区后，本帧仍可使用原有的赋值额度。来源为空时按下面的规则处理，也不会消耗次数。
 
 `ResourceSelected = null` 清空名称，即使该资源段声明了文件也会保持为空。若要从可能为空的来源赋值，写 `ResourceSelected = ref ResourceOptional unless_null`，来源为空时会保留已有视图。直接写 `null unless_null` 仍然清空目标。
+
+对于只在单次 Draw/Dispatch 命令列表内部临时周转的别名资源（例如逐部件切换的临时 IB/VB/贴图引用），可在该 `[Resource*]` 段设置 `alias_scope = draw`：别名仅在本次命令执行栈内生效，不写入全局别名表，从而避免多线程录制命令列表之间的锁竞争与跨线程串扰。此外，由计算着色器写入的持久 UAV 缓冲区也可直接绑定到 `vb0`–`vb31` 或 `ib`，运行时会在绘制前后自动插入 `UNORDERED_ACCESS` 与顶点/索引读状态之间的转换屏障。
 
 ## 捕获当前纹理
 

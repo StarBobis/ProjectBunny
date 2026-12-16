@@ -1,3 +1,10 @@
+struct NativePaletteSlotSpec {
+	DXGI_FORMAT format;
+	UINT width;
+	UINT height;
+	UINT16 mips;
+};
+
 void TestBoundSrvProperties(ID3D12Device *device)
 {
 	const auto ini = std::filesystem::current_path() / (L"bound-srv-formats-" + std::to_wstring(GetCurrentProcessId()) + L".ini");
@@ -1078,6 +1085,97 @@ void TestBoundSrvProperties(ID3D12Device *device)
 	reloaded.list->SetComputeRootDescriptorTable(0, gpu);
 	Require(current() == static_cast<float>(DXGI_FORMAT_R8G8B8A8_UINT), "the same cached expression reads the rebound SRV after F10");
 	Check(reloaded.list->Close());
+
+	// NativePaletteViews=1 (standard v3 fast mode): verify lightweight Texture2D SRV
+	// property inspection for dynamic texture slot classification (ZZZ 3.x fingerprints).
+	{
+		Bunny::IniDocument paletteGates, defaultGates;
+		Require(paletteGates.Parse(L"[DX12Gates]\ndescriptor_native_palette_views=1\n") && defaultGates.Parse(L""),
+			"parse NativePaletteViews stage gates for SRV property test");
+		DX12StageGates::Configure(paletteGates, false);
+		Require(DX12StageGates::Enabled(DX12StageGates::Gate::NativePaletteViews) && !DX12StageGates::CompleteLogicalViews(),
+			"NativePaletteViews mode active without full logical view mirror");
+
+		reload("1", 0);
+		reload("ps-t3->format || ps-t4->width || ps-t5->height || ps-t6->mips || ps-t7->format",
+			DX12_MOD_HOT_GRAPHICS_SRV_PROPERTY);
+
+		const D3D12_DESCRIPTOR_RANGE zzzRange{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 5, 3, 0, 0};
+		D3D12_ROOT_PARAMETER zzzParam{};
+		zzzParam.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+		zzzParam.DescriptorTable = {1, &zzzRange};
+		zzzParam.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+		const D3D12_ROOT_SIGNATURE_DESC zzzRootDesc{1, &zzzParam, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+		ComPtr<ID3DBlob> zzzEncoded;
+		ComPtr<ID3D12RootSignature> zzzRoot;
+		Check(D3D12SerializeRootSignature(&zzzRootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &zzzEncoded, nullptr));
+		Check(wrapped->CreateRootSignature(0, zzzEncoded->GetBufferPointer(), zzzEncoded->GetBufferSize(), IID_PPV_ARGS(&zzzRoot)));
+
+		const D3D12_DESCRIPTOR_HEAP_DESC zzzHeapDesc{
+			D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 5, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+		ComPtr<ID3D12DescriptorHeap> zzzHeap;
+		Check(wrapped->CreateDescriptorHeap(&zzzHeapDesc, IID_PPV_ARGS(&zzzHeap)));
+		const auto zzzCpuStart = zzzHeap->GetCPUDescriptorHandleForHeapStart();
+		const auto zzzGpuStart = zzzHeap->GetGPUDescriptorHandleForHeapStart();
+
+		const NativePaletteSlotSpec specs[5] = {
+			{DXGI_FORMAT_BC7_UNORM_SRGB, 256, 256, 0},    // t3: Diffuse (MipLevels=0 -> full chain = 9)
+			{DXGI_FORMAT_R8G8B8A8_UNORM, 256, 256, 9},    // t4: Body NormalMap
+			{DXGI_FORMAT_R16G16B16A16_FLOAT, 128, 128, 8},// t5: Face NormalMap
+			{DXGI_FORMAT_BC6H_UF16, 256, 256, 9},         // t6: LightMap
+			{DXGI_FORMAT_BC7_UNORM, 256, 256, 9},         // t7: MaterialMap
+		};
+		ComPtr<ID3D12Resource> zzzTextures[5];
+		for (UINT i = 0; i < 5; ++i) {
+			D3D12_RESOURCE_DESC desc{};
+			desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+			desc.Width = specs[i].width;
+			desc.Height = specs[i].height;
+			desc.DepthOrArraySize = 1;
+			desc.MipLevels = specs[i].mips;
+			desc.Format = specs[i].format;
+			desc.SampleDesc.Count = 1;
+			Check(wrapped->CreateCommittedResource(
+				&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&zzzTextures[i])));
+			const D3D12_CPU_DESCRIPTOR_HANDLE slotHandle{zzzCpuStart.ptr + SIZE_T(i) * stride};
+			wrapped->CreateShaderResourceView(zzzTextures[i].Get(), nullptr, slotHandle);
+		}
+
+		List paletteList(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+		auto *paletteCmd = paletteList.list.Get();
+		auto *paletteNative = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(paletteCmd));
+		paletteCmd->SetDescriptorHeaps(1, zzzHeap.GetAddressOf());
+		paletteCmd->SetGraphicsRootSignature(zzzRoot.Get());
+		paletteCmd->SetGraphicsRootDescriptorTable(0, zzzGpuStart);
+
+		DX12CommandListExecutor paletteExec(device, paletteNative, {}, {}, &replacement);
+		const auto checkPalette = [&](const wchar_t *expr, float expected) {
+			const auto val = paletteExec.mVm.Evaluate(expr, {});
+			if (val != expected)
+				fprintf(stderr, "NativePaletteViews getter %ls returned %g, expected %g\n", expr, val, expected);
+			Require(val == expected, "NativePaletteViews SRV property reads lightweight Texture2D metadata");
+		};
+		checkPalette(L"ps-t3->format", DXGI_FORMAT_BC7_UNORM_SRGB);
+		checkPalette(L"ps-t3->width", 256);
+		checkPalette(L"ps-t3->height", 256);
+		checkPalette(L"ps-t3->mips", 9);
+		Require(paletteExec.mVm.Evaluate(L"@ps-t3", {}) != 0.0,
+			"NativePaletteViews SRV property returns nonzero resource identity");
+		Require(paletteExec.mVm.Evaluate(L"ps-t3->BindFlags", {}) != 0.0,
+			"NativePaletteViews SRV property returns inferred bind flags");
+		checkPalette(L"ps-t4->format", DXGI_FORMAT_R8G8B8A8_UNORM);
+		checkPalette(L"ps-t4->width == ps-t4->height && ps-t4->width >= 128 && ps-t4->mips >= 8", 1);
+		checkPalette(L"ps-t5->format", DXGI_FORMAT_R16G16B16A16_FLOAT);
+		checkPalette(L"ps-t5->width", 128);
+		checkPalette(L"ps-t5->mips", 8);
+		checkPalette(L"ps-t6->format", DXGI_FORMAT_BC6H_UF16);
+		checkPalette(L"ps-t7->format", DXGI_FORMAT_BC7_UNORM);
+		checkPalette(L"ps-t8->format", -2);
+		Check(paletteCmd->Close());
+
+		DX12StageGates::Configure(defaultGates, false);
+	}
+
 	reload("1", 0);
 	std::filesystem::remove(ini);
 }

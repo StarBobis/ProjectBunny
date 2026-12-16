@@ -47,6 +47,7 @@ struct DX12NamedResourcePropertyConfig {
 	DXGI_FORMAT format;
 	mutable uint32_t matchFormat = UINT32_MAX;
 	uint32_t bindFlagsMask = 0;
+	bool drawLocalAlias = false;
 
 	uint32_t DeclaredProperty(migoto::ResourceProperty property) const
 	{
@@ -96,6 +97,12 @@ public:
 		const auto entry = resourceProperties.find(Bunny::IniDocumentText::ToLower(name));
 		if (entry != resourceProperties.end())
 			std::atomic_ref(entry->second.matchFormat).store(value, std::memory_order_relaxed);
+	}
+
+	bool IsDrawLocalAlias(const std::wstring &normalizedName) const
+	{
+		const auto entry = resourceProperties.find(normalizedName);
+		return entry != resourceProperties.end() && entry->second.drawLocalAlias;
 	}
 
 	bool anyTextureOverridePreRuntimeEffect = false;

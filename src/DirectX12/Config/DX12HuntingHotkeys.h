@@ -69,6 +69,7 @@ enum class DX12UiActionBits : LONG64
 	ShowOriginalUp = 1ll << 49,
 	ToggleFullScreen = 1ll << 50,
 	ForceFullScreen = 1ll << 51,
+	ModsToggle = 1ll << 52,
 };
 
 // Present polls these bindings even when hunting is off. Input edges survive
@@ -107,6 +108,7 @@ class DX12HuntingHotkeys
 		{ Action::ProfHudCycle, L"monitor_performance", L"no_modifiers no_VK_DECIMAL VK_F11", false },
 		{ Action::ProfHudFreeze, L"freeze_performance_monitor", L"no_modifiers no_VK_DECIMAL VK_F12", false },
 		{ Action::ModReload, L"reload_config", L"no_modifiers no_VK_DECIMAL VK_F10", false },
+		{ Action::ModsToggle, L"toggle_mods", L"no_modifiers no_VK_DECIMAL VK_F6", false },
 		{ Action::WipeUserConfig, L"wipe_user_config", L"", false },
 		{ Action::Tune1Up, L"tune1_up", L"", true },
 		{ Action::Tune1Down, L"tune1_down", L"", true },
@@ -389,7 +391,8 @@ public:
 			for (size_t i = 0; i < std::size(specs); ++i) {
 				const auto &spec = specs[i];
 				if (!registerHunting && spec.action != Action::ProfHudCycle && spec.action != Action::ProfHudFreeze &&
-					spec.action != Action::ModReload && spec.action != Action::WipeUserConfig)
+					spec.action != Action::ModReload && spec.action != Action::ModsToggle &&
+					spec.action != Action::WipeUserConfig)
 					continue;
 				if (!spec.name || !ini.GetString(L"Hunting", spec.name, &text))
 					text = spec.fallback;
@@ -540,6 +543,7 @@ public:
 				return static_cast<LONG64>(spec.action);
 		}
 		if (!_wcsicmp(key.c_str(), L"toggle_input")) return static_cast<LONG64>(Action::InputToggled);
+		if (!_wcsicmp(key.c_str(), L"F6")) return static_cast<LONG64>(Action::ModsToggle);
 		if (!_wcsicmp(key.c_str(), L"show_original")) return static_cast<LONG64>(Action::ShowOriginalDown);
 		if (!_wcsicmp(key.c_str(), L"toggle_full_screen")) return static_cast<LONG64>(Action::ToggleFullScreen);
 		if (!_wcsicmp(key.c_str(), L"force_full_screen_on_key")) return static_cast<LONG64>(Action::ForceFullScreen);

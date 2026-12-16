@@ -1,6 +1,7 @@
 // DX12CommandListExecutor.cpp: command list execution entry points, frame begin and present replacement.
 // Split from DX12ModRuntime.cpp; implementation unit for its module.
 #include "DX12ModRuntimeInternal.h"
+#include "DX12InheritedComputeViews.h"
 #include "DX12PoolResources.h"
 #include <tlhelp32.h>
 #include "IaBufferElementCount.h"
@@ -335,7 +336,8 @@ bool DX12ModHasPresets()
 
 void DX12ModBeginFrame(IDXGISwapChain *swapChain, const std::optional<DX12FrameInput> &input, bool keysProcessed)
 {
-	if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModExecute))
+	if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModExecute) ||
+		!DX12RuntimeState::IsModsMasterEnabled())
 		return;
 	DX12PrewarmNativeGpuPalettePool(swapChain);
 #if DX12_TIMING_BUILD
@@ -1611,9 +1613,13 @@ void AddRefIaResourceViewSnapshot(DX12IaResourceViewSnapshot *snapshot)
 
 static ID3D12Resource *SelectIaAllocation(const DX12LoadedResource &resource)
 {
+	if (resource.uavResource && resource.uavByteWidth)
+		return resource.uavResource;
 	if (resource.srvResource && resource.srvByteWidth > resource.byteWidth)
 		return resource.srvResource;
-	return resource.resource;
+	if (resource.resource)
+		return resource.resource;
+	return nullptr;
 }
 
 void DX12CommandListExecutor::RememberIaAllocation(std::optional<unsigned> vertexSlot, const std::wstring &name,
@@ -1631,11 +1637,13 @@ void DX12CommandListExecutor::RememberIaAllocation(std::optional<unsigned> verte
 		DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
 		const auto it = gLoadedResources.find(name);
 		if (it != gLoadedResources.end()) {
-			if (auto *resource = SelectIaAllocation(it->second))
+			if (auto *resource = SelectIaAllocation(it->second)) {
 				assigned.size = resource->GetDesc().Width;
-			assigned.readState = D3D12_RESOURCE_STATE_GENERIC_READ;
-			if (gHasNativeIaRegions)
-				assigned.bound = it->second.resource;
+				const bool isPersistentUav = it->second.uavResource && resource == it->second.uavResource;
+				assigned.readState = isPersistentUav ? it->second.uavState : D3D12_RESOURCE_STATE_GENERIC_READ;
+				if (gHasNativeIaRegions)
+					assigned.bound = resource;
+			}
 		}
 		ReleaseSRWLockShared(&gModLock);
 	}
@@ -1656,8 +1664,17 @@ static void SnapshotIaResourceViewMetadata(
 	// Resolve the selected resource's width under the same lock as its pointer.
 	// Keep the existing UAV/SRV alias precedence and UINT saturation rules.
 	snapshot->byteWidth = IaViewByteWidthForResource(resource, snapshot->resource);
-	snapshot->stride = resource.stride;
-	snapshot->format = resource.format;
+	if (resource.uavResource && snapshot->resource == resource.uavResource) {
+		snapshot->stride = resource.uavStride ? resource.uavStride : resource.stride;
+		snapshot->format = resource.uavFormat != DXGI_FORMAT_UNKNOWN ? resource.uavFormat : resource.format;
+		snapshot->isPersistentUav = true;
+		snapshot->stateBefore = resource.uavState;
+		snapshot->transitionToIa = false;
+	} else {
+		snapshot->stride = resource.stride;
+		snapshot->format = resource.format;
+		snapshot->isPersistentUav = false;
+	}
 }
 
 
@@ -2020,9 +2037,14 @@ bool AppendResourceViewsForCommandList(
 			AddRefIaResourceViewSnapshot(&snapshot);
 		}
 		if (snapshot.resource) {
-			ApplyIaResourceBarriers(commandList, snapshot, true);
-			if (snapshot.transitionToIa)
-				DX12NoteCopyBufferStateOnList(commandList, snapshot.resource, D3D12_RESOURCE_STATE_INDEX_BUFFER);
+			if (snapshot.isPersistentUav) {
+				replacement->AddUavIaBarrier(
+					snapshot.resource, snapshot.stateBefore, D3D12_RESOURCE_STATE_INDEX_BUFFER);
+			} else {
+				ApplyIaResourceBarriers(commandList, snapshot, true);
+				if (snapshot.transitionToIa)
+					DX12NoteCopyBufferStateOnList(commandList, snapshot.resource, D3D12_RESOURCE_STATE_INDEX_BUFFER);
+			}
 			replacement->indexBuffer.BufferLocation = snapshot.resource->GetGPUVirtualAddress() + byteOffset;
 			replacement->indexBuffer.SizeInBytes =
 				snapshot.byteWidth;
@@ -2112,9 +2134,14 @@ bool AppendResourceViewsForCommandList(
 					ReleaseIaResourceViewSnapshot(&snapshot);
 					continue;
 				}
-				ApplyIaResourceBarriers(commandList, snapshot, false);
-				if (snapshot.transitionToIa)
-					DX12NoteCopyBufferStateOnList(commandList, snapshot.resource, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+				if (snapshot.isPersistentUav) {
+					replacement->AddUavIaBarrier(
+						snapshot.resource, snapshot.stateBefore, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+				} else {
+					ApplyIaResourceBarriers(commandList, snapshot, false);
+					if (snapshot.transitionToIa)
+						DX12NoteCopyBufferStateOnList(commandList, snapshot.resource, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+				}
 				D3D12_VERTEX_BUFFER_VIEW &view =
 					replacement->vertexBuffers[item.slot - replacement->vertexBufferStartSlot];
 				view.BufferLocation = snapshot.resource->GetGPUVirtualAddress() + byteOffset;
@@ -3071,7 +3098,8 @@ void DX12ModCaptureFrameKeyboard(std::optional<DX12FrameInput> &input, bool (*re
 void DX12ModProcessIdleFrameKeys(IDXGISwapChain *swapChain, const std::optional<DX12FrameInput> &input)
 {
 	DX12UploadChannelDrainCompleted();
-	if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModKeys))
+	if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModKeys) ||
+		!DX12RuntimeState::IsModsMasterEnabled())
 		return;
 	if (gHasKeyBindings.load(std::memory_order_acquire) || DX12ModHasPresets())
 		DX12VmFrameVariablesUtils::UpdateForSwapChain(swapChain);
@@ -3083,7 +3111,8 @@ void DX12ModProcessIdleFrameKeys(IDXGISwapChain *swapChain, const std::optional<
 void ProcessDx12KeyBindingsForFrame(IDXGISwapChain *swapChain, const std::optional<DX12FrameInput> &input)
 {
 	DX12UploadChannelDrainCompleted();
-	if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModKeys))
+	if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModKeys) ||
+		!DX12RuntimeState::IsModsMasterEnabled())
 		return;
 #if DX12_TIMING_BUILD
 	// Register the key diagnostics sink lazily on the first frame so it is
@@ -3148,6 +3177,274 @@ void AppendShaderOverrideForHashLocked(
 	if (!seen->insert(it->second.section).second)
 		return;
 	configs->push_back(&it->second);
+}
+
+bool DX12ModExecuteInlineCustomDraw(
+	ID3D12GraphicsCommandList *commandList,
+	const DX12ModIaReplacement::DrawCall::InlineCustomDrawOp &op)
+{
+	if (!commandList || !op.drawCount || !op.instanceCount)
+		return false;
+	auto *state = DX12CommandListRuntime::GetStatePtrFast(commandList);
+	if (!state)
+		return false;
+	Microsoft::WRL::ComPtr<ID3D12Device> device;
+	if (FAILED(commandList->GetDevice(IID_PPV_ARGS(&device))) || !device)
+		return false;
+
+	const bool inRenderPass = state->inRenderPass;
+	const UINT64 generation = gDX12CallerOutputGeneration.load(std::memory_order_acquire);
+	const DX12OutputViews *callerViews = (!inRenderPass && generation) ? state->callerOutputs.RestorableViews(generation) : nullptr;
+	DX12OutputViews fallbackViews{};
+	if (!inRenderPass && (!callerViews || callerViews->colorCount == 0 || !callerViews->colors[0].ptr) &&
+		state->omColorTargetCount > 0 && state->omRtvs[0].ptr) {
+		fallbackViews.colorCount = (std::min<UINT>)(state->omColorTargetCount, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT);
+		for (UINT i = 0; i < fallbackViews.colorCount; ++i)
+			fallbackViews.colors[i] = state->omRtvs[i];
+		fallbackViews.depth = state->omDsv;
+		callerViews = &fallbackViews;
+	}
+	if (inRenderPass) {
+		if (state->renderPassColorTargetCount == 0)
+			return false;
+	} else if (!callerViews || callerViews->colorCount == 0 || !callerViews->colors[0].ptr) {
+		return false;
+	}
+
+	DXGI_FORMAT o0Format = DXGI_FORMAT_UNKNOWN;
+	UINT o0Width = 0;
+	UINT o0Height = 0;
+	if (const auto meta = state->callerOutputs.Metadata(); meta && !meta->empty() && (*meta)[0].tracked) {
+		if ((*meta)[0].descriptor.viewFormat)
+			o0Format = static_cast<DXGI_FORMAT>((*meta)[0].descriptor.viewFormat);
+		if ((*meta)[0].retainedResource) {
+			const auto desc = (*meta)[0].retainedResource->GetDesc();
+			if (o0Format == DXGI_FORMAT_UNKNOWN)
+				o0Format = desc.Format;
+			o0Width = static_cast<UINT>(desc.Width);
+			o0Height = desc.Height;
+		}
+	}
+	if (o0Format == DXGI_FORMAT_UNKNOWN || o0Width == 0 || o0Height == 0) {
+		const SIZE_T rtv0Handle = inRenderPass
+			? state->renderPassFirstRtv.ptr
+			: (callerViews && callerViews->colorCount > 0 ? callerViews->colors[0].ptr : 0);
+		DX12DescriptorSummary lightSummary{};
+		if (rtv0Handle && DX12LookupLightOutputView(rtv0Handle, &lightSummary) && lightSummary.kind == "RTV") {
+			if (o0Format == DXGI_FORMAT_UNKNOWN && lightSummary.viewFormat != 0)
+				o0Format = static_cast<DXGI_FORMAT>(lightSummary.viewFormat);
+			if (lightSummary.resource && DX12RetainResource(lightSummary.resource)) {
+				const auto desc = lightSummary.resource->GetDesc();
+				if (o0Format == DXGI_FORMAT_UNKNOWN)
+					o0Format = desc.Format;
+				if (o0Width == 0)
+					o0Width = static_cast<UINT>(desc.Width);
+				if (o0Height == 0)
+					o0Height = desc.Height;
+				DX12ReleaseRetainedResource(lightSummary.resource);
+			}
+		}
+	}
+	if (o0Format == DXGI_FORMAT_UNKNOWN) {
+		if (ID3D12PipelineState *pso = state->GamePipeline()) {
+			DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+			auto found = gPsoRecords.find(pso);
+			if (found != gPsoRecords.end() && found->second.kind == DX12PsoKind::Graphics &&
+				found->second.graphicsDesc.NumRenderTargets > 0) {
+				o0Format = found->second.graphicsDesc.RTVFormats[0];
+			}
+			ReleaseSRWLockShared(&gModLock);
+		}
+	}
+	if (o0Format == DXGI_FORMAT_UNKNOWN)
+		o0Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+
+	// Inside a native BeginRenderPass, OMSetRenderTargets is illegal so the
+	// render pass's DSV remains bound; the PSO's DSVFormat must match it.
+	DXGI_FORMAT dsvFormat = DXGI_FORMAT_UNKNOWN;
+	if (inRenderPass && state->hasDepthStencilBound) {
+		auto makeTypedDsvFormat = [](DXGI_FORMAT fmt) -> DXGI_FORMAT {
+			switch (fmt) {
+			case DXGI_FORMAT_R32_TYPELESS: return DXGI_FORMAT_D32_FLOAT;
+			case DXGI_FORMAT_R16_TYPELESS: return DXGI_FORMAT_D16_UNORM;
+			case DXGI_FORMAT_R24G8_TYPELESS: return DXGI_FORMAT_D24_UNORM_S8_UINT;
+			case DXGI_FORMAT_R32G8X24_TYPELESS: return DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+			default: return fmt;
+			}
+		};
+		if (const auto meta = state->callerOutputs.Metadata();
+			meta && (*meta)[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT].tracked) {
+			const auto &dsvMeta = (*meta)[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT];
+			if (dsvMeta.descriptor.viewFormat)
+				dsvFormat = static_cast<DXGI_FORMAT>(dsvMeta.descriptor.viewFormat);
+			else if (dsvMeta.retainedResource)
+				dsvFormat = makeTypedDsvFormat(dsvMeta.retainedResource->GetDesc().Format);
+		}
+		if (dsvFormat == DXGI_FORMAT_UNKNOWN && state->renderPassDsv.ptr) {
+			DX12DescriptorSummary lightDsv{};
+			if (DX12LookupLightOutputView(state->renderPassDsv.ptr, &lightDsv) && lightDsv.kind == "DSV") {
+				if (lightDsv.viewFormat != 0)
+					dsvFormat = static_cast<DXGI_FORMAT>(lightDsv.viewFormat);
+				else if (lightDsv.resource && DX12RetainResource(lightDsv.resource)) {
+					dsvFormat = makeTypedDsvFormat(lightDsv.resource->GetDesc().Format);
+					DX12ReleaseRetainedResource(lightDsv.resource);
+				}
+			}
+		}
+		if (dsvFormat == DXGI_FORMAT_UNKNOWN) {
+			if (ID3D12PipelineState *pso = state->GamePipeline()) {
+				DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+				auto found = gPsoRecords.find(pso);
+				if (found != gPsoRecords.end() && found->second.kind == DX12PsoKind::Graphics)
+					dsvFormat = found->second.graphicsDesc.DSVFormat;
+				ReleaseSRWLockShared(&gModLock);
+			}
+		}
+	}
+
+	ID3D12RootSignature *rootSignature = Bunny::DX12CustomShaderPipelineCache::EnsureRootSignatureWithConstants(device.Get());
+	std::array<DXGI_FORMAT, 8> rtvFormats{};
+	rtvFormats[0] = o0Format;
+	const auto pipeline = Bunny::DX12CustomShaderPipelineCache::EnsurePipelineEx(
+		device.Get(), op.spec, 1, rtvFormats, dsvFormat, op.spec.HasStreamOutputConfig());
+	auto *tableHeap = Bunny::DX12CustomShaderTableHeap::ForDevice(device.Get());
+	if (!rootSignature || !pipeline.state || !tableHeap) {
+		DX12_LOG_FLUSH("DX12InlineCustomDraw",
+			"status=pipeline_unavailable section=%S format=%d",
+			op.spec.section.c_str(), static_cast<int>(o0Format));
+		return false;
+	}
+	const D3D12_CPU_DESCRIPTOR_HANDLE defaultSrv = tableHeap->Default2DSrv();
+	if (!defaultSrv.ptr)
+		return false;
+
+	constexpr UINT kSlots = Bunny::DX12CustomShaderPipelineAssembler::kTableRegisterCount;
+	D3D12_CPU_DESCRIPTOR_HANDLE visibleCpu{};
+	D3D12_GPU_DESCRIPTOR_HANDLE visibleGpu{};
+	ID3D12DescriptorHeap *visibleHeap = nullptr;
+	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> retainedVisibleHeap;
+	UINT increment = 0;
+	if (!DX12AllocateInheritedComputeTable(
+			device.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kSlots,
+			visibleCpu, visibleGpu, increment, visibleHeap, &retainedVisibleHeap) || !visibleHeap) {
+		return false;
+	}
+
+	D3D12_CPU_DESCRIPTOR_HANDLE sources[kSlots];
+	for (UINT i = 0; i < kSlots; ++i)
+		sources[i] = defaultSrv;
+	for (const auto &[slot, view] : op.textureSlots) {
+		if (!view || !view->cpu.ptr || slot >= kSlots)
+			continue;
+		sources[slot] = view->cpu;
+		if (view->resource)
+			DX12RetainRecordedPipelineObject(commandList, state, view->resource.Get());
+		if (view->heap)
+			DX12RetainRecordedPipelineObject(commandList, state, view->heap.Get());
+	}
+	device->CopyDescriptors(1, &visibleCpu, &kSlots, kSlots, sources, nullptr,
+		D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+	DX12RetainRecordedPipelineObject(commandList, state, visibleHeap);
+	DX12RetainRecordedPipelineObject(commandList, state, pipeline.state);
+	DX12RetainRecordedPipelineObject(commandList, state, rootSignature);
+
+	DX12InternalReplayScope replay;
+	ID3D12DescriptorHeap *bindHeaps[1] = { visibleHeap };
+	commandList->SetDescriptorHeaps(1, bindHeaps);
+	commandList->SetGraphicsRootSignature(rootSignature);
+	commandList->SetGraphicsRootDescriptorTable(0, visibleGpu);
+	commandList->SetGraphicsRoot32BitConstants(1, 4, op.rootConstants, 0);
+	commandList->SetPipelineState(pipeline.state);
+	const D3D12_PRIMITIVE_TOPOLOGY topology =
+		Bunny::DX12CustomShaderPipelineAssembler::TopologyForBind(
+			op.spec.topology, op.spec.patchControlPoints);
+	commandList->IASetPrimitiveTopology(topology);
+	if (!inRenderPass)
+		commandList->OMSetRenderTargets(1, &callerViews->colors[0], FALSE, nullptr);
+	const bool overrideBlendFactor = op.spec.blendFactorMask != 0;
+	if (overrideBlendFactor) {
+		auto factor = state->blendFactor;
+		for (unsigned i = 0; i < factor.size(); ++i) {
+			if (op.spec.blendFactorMask & (1u << i))
+				factor[i] = op.spec.blendFactor[i];
+		}
+		commandList->OMSetBlendFactor(factor.data());
+	}
+
+	if (op.hasRecordedViewport) {
+		commandList->RSSetViewports(1, &op.recordedViewport);
+	}
+	if (op.hasRecordedScissor) {
+		commandList->RSSetScissorRects(1, &op.recordedScissor);
+	}
+	const bool setFallbackVp = (!op.hasRecordedViewport && state->viewportCount == 0 && o0Width > 0 && o0Height > 0);
+	if (setFallbackVp) {
+		D3D12_VIEWPORT vp{ 0.0f, 0.0f, static_cast<float>(o0Width), static_cast<float>(o0Height), 0.0f, 1.0f };
+		D3D12_RECT sc{ 0, 0, static_cast<LONG>(o0Width), static_cast<LONG>(o0Height) };
+		commandList->RSSetViewports(1, &vp);
+		commandList->RSSetScissorRects(1, &sc);
+	}
+
+	commandList->DrawInstanced(op.drawCount, op.instanceCount, op.drawStart, op.firstInstance);
+
+	// Restore caller render targets, viewport/scissor, blend factor, pipeline, topology, descriptor heaps, and root bindings.
+	if (!inRenderPass)
+		callerViews->Bind(commandList);
+	if (overrideBlendFactor)
+		commandList->OMSetBlendFactor(state->blendFactor.data());
+	if ((op.hasRecordedViewport || setFallbackVp) && state->viewportCount > 0)
+		commandList->RSSetViewports(state->viewportCount, state->viewports);
+	if ((op.hasRecordedScissor || setFallbackVp) && state->scissorRectCount > 0)
+		commandList->RSSetScissorRects(state->scissorRectCount, state->scissorRects);
+	if (ID3D12PipelineState *boundPso = DX12WrapperRuntimeUtils::UnwrapPipelineState(state->BoundPipeline()))
+		commandList->SetPipelineState(boundPso);
+	if (state->ia.primitiveTopology != D3D_PRIMITIVE_TOPOLOGY_UNDEFINED)
+		commandList->IASetPrimitiveTopology(state->ia.primitiveTopology);
+	ID3D12DescriptorHeap *origCbvHeap = DX12WrapperRuntimeUtils::UnwrapDescriptorHeap(state->cbvSrvUavHeap);
+	ID3D12DescriptorHeap *origSampHeap = DX12WrapperRuntimeUtils::UnwrapDescriptorHeap(state->samplerHeap);
+	if (origCbvHeap || origSampHeap) {
+		ID3D12DescriptorHeap *origHeaps[2]{};
+		UINT heapCount = 0;
+		if (origCbvHeap)
+			origHeaps[heapCount++] = origCbvHeap;
+		if (origSampHeap)
+			origHeaps[heapCount++] = origSampHeap;
+		commandList->SetDescriptorHeaps(heapCount, origHeaps);
+	}
+	if (ID3D12RootSignature *origRoot = DX12WrapperRuntimeUtils::UnwrapRootSignature(state->graphicsRootSignature)) {
+		commandList->SetGraphicsRootSignature(origRoot);
+		for (const auto &table : state->graphicsRootTables) {
+			if (table.valid)
+				commandList->SetGraphicsRootDescriptorTable(table.rootParameterIndex, table.baseDescriptor);
+		}
+		for (const auto &descriptor : state->graphicsRootDescriptors) {
+			if (!descriptor.valid)
+				continue;
+			if (descriptor.type == D3D12_ROOT_PARAMETER_TYPE_CBV)
+				commandList->SetGraphicsRootConstantBufferView(descriptor.rootParameterIndex, descriptor.address);
+			else if (descriptor.type == D3D12_ROOT_PARAMETER_TYPE_SRV)
+				commandList->SetGraphicsRootShaderResourceView(descriptor.rootParameterIndex, descriptor.address);
+			else if (descriptor.type == D3D12_ROOT_PARAMETER_TYPE_UAV)
+				commandList->SetGraphicsRootUnorderedAccessView(descriptor.rootParameterIndex, descriptor.address);
+		}
+		for (const auto &constants : state->graphicsRootConstants) {
+			if (!constants.valid)
+				continue;
+			for (UINT begin = 0; begin < constants.maxSet;) {
+				if (!constants.valueValid[begin]) {
+					++begin;
+					continue;
+				}
+				UINT end = begin + 1;
+				while (end < constants.maxSet && constants.valueValid[end])
+					++end;
+				commandList->SetGraphicsRoot32BitConstants(constants.rootParameterIndex, end - begin,
+					constants.values + begin, begin);
+				begin = end;
+			}
+		}
+	}
+	return true;
 }
 
 void DX12ApplyFilterReferenceAction(

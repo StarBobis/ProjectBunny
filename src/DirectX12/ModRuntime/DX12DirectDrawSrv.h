@@ -41,6 +41,7 @@ bool DX12QueueDirectDrawTexture(ID3D12Device *device, ID3D12GraphicsCommandList 
 bool DX12PrepareDirectDrawBatch(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	std::span<const DX12DirectDrawPatches> patches,
 	DX12OrderedDrawBatch &batch);
+bool DX12DirectDrawBatchBindsPipeline(const DX12DirectDrawBatch &batch);
 void DX12BindDirectDrawBatch(ID3D12GraphicsCommandList *list, const DX12DirectDrawBatch &batch, size_t draw);
 void DX12RestoreDirectDrawBatch(ID3D12GraphicsCommandList *list, const DX12DirectDrawBatch &batch);
 #ifdef PROJECTBUNNY_DX12_AUDIT

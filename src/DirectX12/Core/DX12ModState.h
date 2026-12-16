@@ -146,6 +146,9 @@ bool DX12ModPrepareDirectSinglePatchSet(ID3D12GraphicsCommandList *commandList,
 	const std::vector<DX12ModIaReplacement::DrawSrvTablePatch> &patches, DX12OrderedDrawBatch &batch);
 bool DX12ModPrepareDirectOrderedDraw(ID3D12GraphicsCommandList *commandList,
 	const DX12ModIaReplacement &base, const DX12ModIaReplacement::DrawCall &draw, DX12OrderedDrawBatch &batch);
+bool DX12ModPrepareDeferredSrvBatch(ID3D12GraphicsCommandList *commandList,
+	const DX12ModIaReplacement &base, const DX12ModIaReplacement::DrawCall &draw, DX12OrderedDrawBatch &batch);
+bool DX12ModOrderedDrawBatchBindsPipeline(const DX12OrderedDrawBatch &batch);
 void DX12ModBindOrderedDrawBatch(ID3D12GraphicsCommandList *commandList,
 	const DX12OrderedDrawBatch &batch, size_t drawIndex);
 void DX12ModRestoreOrderedDrawBatch(ID3D12GraphicsCommandList *commandList,
@@ -324,6 +327,9 @@ inline bool DX12IsAutoOverlaySuppressedForCurrentPresent()
 bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bool post);
 bool DX12PresentOverlayCompose(IDXGISwapChain *swapChain,
 	std::vector<DX12ModIaReplacement::CustomElementRecord> records = {}, bool includeHud = true);
+bool DX12ModExecuteInlineCustomDraw(
+	ID3D12GraphicsCommandList *commandList,
+	const DX12ModIaReplacement::DrawCall::InlineCustomDrawOp &op);
 // Tracks the game's direct command queue from the ExecuteCommandLists
 // wrapper so the overlay submit lands on the same queue the game renders to.
 void DX12ModOnQueueSubmit();

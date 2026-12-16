@@ -54,11 +54,13 @@ private:
 };
 
 // These tables may be refreshed and replayed after a fence or a config reload.
-// Allocate append-only slots under gDX12ComputeBindingMutex and retain the page on the allocator.
+// Synchronized internally by DX12InheritedComputeViews.cpp; pass outRetained when
+// the caller will use the heap outside any external lock.
 bool DX12BoundTableSource(ID3D12Device *device, const DX12SimulateContext &state,
 	const DX12RootDescriptorRangeSummary &range, UINT slot, D3D12_CPU_DESCRIPTOR_HANDLE &source, bool graphics = false);
 bool DX12AllocateInheritedComputeTable(ID3D12Device *device, D3D12_DESCRIPTOR_HEAP_TYPE type, UINT count, D3D12_CPU_DESCRIPTOR_HANDLE &cpu,
-	D3D12_GPU_DESCRIPTOR_HANDLE &gpu, UINT &stride, ID3D12DescriptorHeap *&heap);
+	D3D12_GPU_DESCRIPTOR_HANDLE &gpu, UINT &stride, ID3D12DescriptorHeap *&heap,
+	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> *outRetained = nullptr);
 void DX12ClearInheritedComputePage();
 bool DX12WriteInheritedSrv(ID3D12Device *device, DX12InheritedComputeView &binding, const DX12ComputeResourceSet &writes, bool recording);
 void DX12AddInheritedRead(DX12ComputeResourceSet &reads, const DX12InheritedComputeView &view);

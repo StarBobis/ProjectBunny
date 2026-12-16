@@ -36,13 +36,16 @@ draw = 3, 0
 | `vs/hs/ds/gs/ps` | 全 5 图形阶段着色器文件（`.hlsl`/`.cso`/`.dxil`/`.bin`）或 `ps = null`；游戏绘制中支持单阶段覆写继承其余调用者阶段 |
 | `blend` / `blend[0]`–`blend[7]` | `disable`、3 项形式 `操作 源因子 目标因子`，或 6 项形式 `颜色操作 源因子 目标因子 Alpha操作 Alpha源因子 Alpha目标因子`；指定目标索引自动启用 `IndependentBlendEnable` |
 | `alpha` / `alpha[0]`–`alpha[7]` | 单独覆盖全局或指定渲染目标的 Alpha 混合，格式 `操作 源因子 目标因子` |
-| `mask` / `mask[0]`–`mask[7]` | 颜色通道写掩码（`r`/`g`/`b`/`a`/`all`/`none` 或十六进制 `0x0`–`0xF`），可作用于全局或单个渲染目标 |
+| `mask` / `mask[0]`–`mask[7]` / `write_mask[0]`–`write_mask[7]` | 颜色通道写掩码（`r`/`g`/`b`/`a`/`all`/`none` 或十六进制 `0x0`–`0xF`），可作用于全局或单个渲染目标；整数格式与未绑定 MRT 槽位在构建 PSO 时自动禁用混合以符合 D3D12 校验 |
 | `rasterizer_state_merge` / `blend_state_merge` / `depth_stencil_state_merge` | 布尔表达式；省略或为 `true` 时未指定字段继承调用者对应光栅化/混合/深度模板状态，显式设为 `false` 时先重置对应状态块为 D3D 默认值（实心填充、背面剔除、深度裁剪开启；混合关闭、全通道写入、`SampleMask = 0xFFFFFFFF`；`LESS` 深度比较与全深度写入）再应用本节显式指定的字段 |
 | `flags` | HLSL 编译标志列表（空格、逗号或 `|` 分隔，可带可选 `d3dcompile_` 前缀），支持全部 22 个 DX11 `D3DCompileFlags`（如 `debug`、`skip_validation`、`skip_optimization`、`pack_matrix_row_major`/`column_major`、`optimization_level0..3`、`warnings_are_errors`、`resources_may_alias`、`all_resources_bound` 等）；同步转发到 FXC SM5 与 DXC SM6（`-Zi`/`-Vd`/`-Od`/`-Zpr`/`-Zpc`/`-Gfa`/`-Gfp`/`-Ges`/`-Gec`/`-Gis`/`-O0..3`/`-WX`/`-res-may-alias`/`-all-resources-bound`），并按编译标志隔离着色器缓存 |
 | `depth` / `stencil` | 深度/模板快捷预设（如 `depth = off/on/read/write`、`stencil = off/on`），可与细粒度 `depth_*`/`stencil_*` 搭配 |
 | `sampler` | 自定义采样器描述（过滤、寻址与比较模式），用于独立图形元素 |
 | `so_decl` / `stream_output` / `so_stride` / `so_rasterized_stream` | 流输出语义声明（如 `0:TEXCOORD0.xyzw`）、最多 4 个槽位步长字节数（如 `so_stride = 32`）与光栅化流索引（`0`–`3` 或 `no_rasterized_stream`/`none` 禁用光栅化并自动清空 PS/RTV/DSV），配合 `so0`–`so3` 捕获顶点/几何阶段输出（必要时自动增强 `ALLOW_STREAM_OUTPUT` 根签名） |
-| `blend_factor[0]`–`blend_factor[3]` | 混合常数因子（有限浮点数，对应 `OMSetBlendFactor`）；在游戏绘制与 `scope = caller` 中生效并在返回后恢复原值，独立 Present 绘制不应用 |
+| `blend_factor[0]`–`blend_factor[3]` | 混合常数因子（支持有限浮点字面量及每绘制运行时表达式，如 `blend_factor[0] = $opacity`，对应 `OMSetBlendFactor`）；在游戏绘制、`scope = caller` 与 `scope = inline` 中生效并在返回后恢复原值，独立 Present 绘制不应用 |
+| `scope` | `caller`（沿用调用者 VS/输入布局/根签名）或 `inline`（在当前游戏命令列表上内联执行自定义全屏/合成绘制并自动恢复调用者状态） |
+| `defer` | 设为 `end_render_pass` 时将绘制延迟至当前渲染通道结束前刷出（兼容 `OMSetRenderTargets` 与原生 `BeginRenderPass`/`EndRenderPass` 通道） |
+| `root_const[0]`–`root_const[3]` | 为 `scope = inline` 着色器 `cbuffer : register(b0)` 传递最多 4 个运行时浮点根常量（同 `root_const0`–`root_const3`） |
 | `alpha_to_coverage` | 多重采样目标使用像素着色器输出的 alpha 生成采样覆盖掩码。支持 `on`、`off` 及加载时求值的布尔表达式 |
 | `sample_mask` | 用十六进制掩码指定可写的采样，`0x` 前缀可省略。例如在 4× MSAA 下，`A` 开放采样 1 和 3，`12` 只开放采样 1 |
 | `fill` | `solid`、`wireframe`，也接受 `D3D11_FILL_SOLID`、`D3D11_FILL_WIREFRAME` |
@@ -55,7 +58,7 @@ draw = 3, 0
 | `slope_scaled_depth_bias` | 乘以三角形最大深度斜率的浮点系数 |
 | `depth_bias_clamp` | 限制常量及斜率偏移之和。正值指定上限，负值指定下限，零表示不限幅 |
 | `topology` | point_list、line_list/strip、triangle_list/strip 及支持的邻接/patch 形式，可加 `D3D11_PRIMITIVE_TOPOLOGY_` 前缀，例如 `D3D11_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST` |
-| `o0`–`o7` / `oD` / `so0`–`so3` | 渲染目标、深度模板与流输出槽（值含 `bb` 时使用后备缓冲；支持命名 RTV/DSV/SO 资源与 `null`） |
+| `o0`–`o7` / `oD` / `so0`–`so3` | 渲染目标、深度模板与流输出槽（值含 `bb` 时使用后备缓冲；支持命名 RTV/DSV/SO 资源、`null`，以及 `caller` / `default` 恢复调用者绑定） |
 
 混合操作支持 add、subtract、rev_subtract、min、max。常用因子为 zero、one、src_alpha、inv_src_alpha、src_color、dest_color 及对应逆值。`blend` 和 `alpha` 中的操作和因子可分别加 `D3D11_BLEND_OP_` 和 `D3D11_BLEND_` 前缀，大小写不限。例如 `blend = D3D11_BLEND_OP_ADD D3D11_BLEND_SRC_ALPHA inv_src_alpha` 与上面的短写等效。
 
@@ -138,6 +141,37 @@ drawindexed = from_caller
 `alpha_to_coverage` 取节内第一条非空设置。省略或设置值无效时，游戏绘制沿用调用者的设置，独立 Present 图形元素默认关闭该选项。在支持多重采样的颜色目标上，开启后 alpha 为 0 的片元会保留目标原色，alpha 为 1 的片元覆盖全部原本可写的采样。
 
 `sample_mask` 为零时所有采样都保留原色。同一节取第一次非空设置。省略该项或十六进制值无效时，游戏绘制沿用调用者的掩码，独立 Present 绘制默认开放所有采样。
+
+## 内联自定义着色器与通道末延迟绘制
+
+### 内联绘制（`scope = inline`）
+
+在游戏绘制的命令列表中，使用 `scope = inline` 可直接在当前命令列表上执行自定义着色器绘制（如阴影/轮廓叠加或离屏合成），无需切换到独立 Present 通道：
+
+```ini
+[CustomShaderComposite]
+scope = inline
+defer = end_render_pass
+vs = composite.hlsl
+ps = composite.hlsl
+blend = add one one
+write_mask[0] = rgba
+root_const[0] = $intensity
+ps-t0 = ResourceMask
+draw = 3, 0
+```
+
+- 着色器使用共享根签名：槽 `t0`–`t127`（参数 0）绑定自定义或继承的像素纹理，参数 1 提供 4 个 32 位根常量（`cbuffer : register(b0)`，由 `root_const[0]`–`root_const[3]` 写入）。
+- 运行时自动根据当前 `o0` 渲染目标推导 RTV 格式与尺寸（位于原生 `BeginRenderPass` 内时自动同步通道 DSV 格式并默认保持深度测试关闭，避免破坏深度缓冲或触发校验错误）。
+- 绘制完成后自动恢复调用者的渲染目标、混合因子、视口/裁剪矩形、PSO、拓扑、描述符堆与图形根参数。
+
+### 通道末延迟绘制（`defer = end_render_pass`）
+
+在 `[CustomShader*]` 中设置 `defer = end_render_pass` 后，该绘制会排入当前渲染通道的延迟队列，在通道结束前按提交顺序统一刷出（并可捕获当时绑定的离屏 RT 与 `clear = ResourceRT` 清屏顺序）：
+
+- **原生 Render Pass**：在 `EndRenderPass` 之前自动刷出；处于 Render Pass 期间不会插入非法资源屏障或 `OMSetRenderTargets`。
+- **传统 `OMSetRenderTargets` 通道**：在切换不同渲染目标、清除已绑定 RTV/DSV、`ResourceBarrier` / Enhanced `Barrier` / `DiscardResource` 离开已绑定目标的写状态、`ClearState`、`BeginRenderPass` 或命令列表 `Close` 之前自动刷出，并在刷出后恢复被中断时的管线与根签名状态。
+- 在同一命令列表内，支持混合多次 `ib`/`vbN` 逐绘制 IA 拆分（含持久 UAV 缓冲自动状态转换）与 `o0`–`o7` / `oD` / `so0`–`so3 = caller` 恢复调用者输出绑定。
 
 ## draw / dispatch
 

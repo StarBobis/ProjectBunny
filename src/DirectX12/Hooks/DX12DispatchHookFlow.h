@@ -293,7 +293,9 @@ public:
 				commandList->SetPipelineState(restorePso);
 			}
 		};
-		if (DX12HuntIsShowingOriginal()) {
+		if (DX12HuntIsShowingOriginal() ||
+			(!DX12RuntimeState::IsModsMasterEnabled() &&
+			 !((flagsWord & DX12HotPathState::FLAG_FRAME_ANALYSIS_ACTIVE) && DX12FrameAnalysisState::IsCapturing()))) {
 			if (huntEnabled && DX12HuntIsEnabled())
 				DX12HuntRecordDispatch(commandList);
 			DX12ModRestorePreSkinningUavReplacement(commandList);

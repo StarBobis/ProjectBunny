@@ -1160,7 +1160,8 @@ public:
 					DX12ExecuteIndirectRuntime::ObserveRootChanges(unwrappedCommandSignature, state, trackCompute);
 			}
 		};
-		if (DX12HuntIsShowingOriginal() && !DX12InternalReplayState::IsActive()) {
+		if ((DX12HuntIsShowingOriginal() || !DX12RuntimeState::IsModsMasterEnabled()) &&
+			!DX12InternalReplayState::IsActive()) {
 			ID3D12PipelineState *restorePso = nullptr;
 			if (state.boundReplacement && state.boundGamePipeline) {
 				restorePso = state.BoundPipeline();
@@ -1326,6 +1327,10 @@ public:
 			DX12_PROF_STAGE_SCOPE(ClosePublishRecordingState);
 			runtimeState.recordingClosed = true;
 			runtimeState.storeCbv.reset();
+			// Release retained RTV/DSV COM references (including swap-chain back buffers)
+			// on Close so pooled closed command lists never pin an old flip-model swap
+			// chain to its HWND during DLSS/FSR Frame Generation recreation.
+			runtimeState.callerOutputs.Invalidate();
 		}
 		return result;
 	}

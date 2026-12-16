@@ -654,6 +654,13 @@ std::shared_ptr<DescriptorHeapRecord> InvalidateDescriptorHeapLocked(ID3D12Descr
 		static_cast<UINT>(record.desc.Type),
 		record.desc.NumDescriptors,
 		DescriptorHeapIsShaderVisible(record) ? 1u : 0u);
+	if ((record.desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV ||
+		 record.desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_DSV) &&
+		record.cpuStart && record.desc.NumDescriptors && record.increment) {
+		DX12ForgetLightOutputViewsRange(
+			record.cpuStart,
+			record.cpuStart + SIZE_T(record.desc.NumDescriptors) * record.increment);
+	}
 	const auto cpu = gDescriptorHeapByCpuStart.find(record.cpuStart);
 	if (cpu != gDescriptorHeapByCpuStart.end() && cpu->second == heapIndex)
 		gDescriptorHeapByCpuStart.erase(cpu);
@@ -762,6 +769,7 @@ void InvalidateResourceLocked(ID3D12Resource *resource)
 	// Release (resourceDying=true; releasing would re-enter the destructor).
 	DX12ReadbackForgetWantedTexture(record.resource, true);
 	DX12InvalidateBufferContent(record.resource);
+	DX12ForgetLightOutputViewsResource(record.resource);
 	if (canonical != record.resource) {
 		DX12InvalidateTextureHash(canonical);
 		DX12DHashForgetResource(canonical);
@@ -769,8 +777,10 @@ void InvalidateResourceLocked(ID3D12Resource *resource)
 	}
 	if (canonical != record.resource)
 		DX12ReadbackForgetWantedTexture(canonical, true);
-	if (canonical != record.resource)
+	if (canonical != record.resource) {
 		DX12InvalidateBufferContent(canonical);
+		DX12ForgetLightOutputViewsResource(canonical);
+	}
 	record = ResourceRecord();
 	gFreeResourceSlots.push_back(index);
 	if (gLiveResourceCount > 0)

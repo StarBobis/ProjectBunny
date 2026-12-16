@@ -19,6 +19,8 @@
 #include "DX12UploadPageAllocator.h"
 #include "Resources/Dump/DX12PsoInputLayoutUtils.h"
 #include "ShaderTools/DX12DxilDisassembly.h"
+#include <algorithm>
+#include <bit>
 #include <charconv>
 #include <compare>
 #include <d3dcompiler.h>
@@ -5238,12 +5240,9 @@ static float BufferViewProperty(const DX12BufferProperties &buffer, migoto::Reso
 	}
 }
 
-uint32_t DX12InferD3D11BindFlags(ID3D12Resource *resource, uint32_t extraFlags)
+static uint32_t InferD3D11BindFlagsFromDesc(const D3D12_RESOURCE_DESC &desc, uint32_t extraFlags = 0)
 {
 	uint32_t flags = extraFlags;
-	if (!resource)
-		return flags;
-	const auto desc = resource->GetDesc();
 	if (!(desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))
 		flags |= static_cast<uint32_t>(CustomResourceBindFlags::SHADER_RESOURCE);
 	if (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
@@ -5253,6 +5252,13 @@ uint32_t DX12InferD3D11BindFlags(ID3D12Resource *resource, uint32_t extraFlags)
 	if (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
 		flags |= static_cast<uint32_t>(CustomResourceBindFlags::UNORDERED_ACCESS);
 	return flags;
+}
+
+uint32_t DX12InferD3D11BindFlags(ID3D12Resource *resource, uint32_t extraFlags)
+{
+	if (!resource)
+		return extraFlags;
+	return InferD3D11BindFlagsFromDesc(resource->GetDesc(), extraFlags);
 }
 
 static uint32_t InferNamedConfigBindFlags(const Bunny::ResourceConfig &cfg)
@@ -5265,6 +5271,35 @@ static uint32_t InferNamedConfigBindFlags(const Bunny::ResourceConfig &cfg)
 		lowerType == L"consumestructuredbuffer" || cfg.modeUav || cfg.bufferUavBinding.value_or(false))
 		flags |= static_cast<uint32_t>(CustomResourceBindFlags::UNORDERED_ACCESS);
 	return flags;
+}
+
+static float DX12ResourceDescProperty(const D3D12_RESOURCE_DESC &desc, DXGI_FORMAT viewFormat,
+	migoto::ResourceProperty property, UINT structureStride = 0)
+{
+	// A typed view can interpret a typeless allocation. Dimensions always describe the allocation.
+	if (property == migoto::ResourceProperty::Format && viewFormat != DXGI_FORMAT_UNKNOWN)
+		return ResourceFormatResult(viewFormat);
+	if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+		return BufferViewProperty({viewFormat, desc.Width, structureStride}, property);
+	switch (property) {
+	case migoto::ResourceProperty::Width: return static_cast<float>(desc.Width);
+	case migoto::ResourceProperty::Height: return static_cast<float>(desc.Height);
+	case migoto::ResourceProperty::ArraySize:
+		return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
+			? ResourcePropertyResult::NOT_A_TEXTURE : static_cast<float>(desc.DepthOrArraySize);
+	case migoto::ResourceProperty::MipLevels: {
+		if (desc.MipLevels)
+			return static_cast<float>(desc.MipLevels);
+		const unsigned volumeDepth = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? desc.DepthOrArraySize : 1;
+		const auto largest = (std::max)({static_cast<unsigned>(desc.Width), desc.Height, volumeDepth});
+		return static_cast<float>(std::bit_width(largest));
+	}
+	case migoto::ResourceProperty::Format: return ResourceFormatResult(desc.Format);
+	case migoto::ResourceProperty::ByteSize:
+	case migoto::ResourceProperty::Stride: return ResourcePropertyResult::NOT_A_BUFFER;
+	default: break;
+	}
+	return ResourcePropertyResult::UNKNOWN;
 }
 
 float DX12ViewProperty(ID3D12Resource *resource, DXGI_FORMAT viewFormat, migoto::ResourceProperty property, UINT structureStride)
@@ -5282,25 +5317,7 @@ float DX12ViewProperty(ID3D12Resource *resource, DXGI_FORMAT viewFormat, migoto:
 		return static_cast<float>(DX12InferD3D11BindFlags(resource));
 	if (property == migoto::ResourceProperty::SourceStride)
 		return ResourcePropertyResult::UNKNOWN;
-	// A typed view can interpret a typeless allocation. Dimensions always describe the allocation.
-	if (property == migoto::ResourceProperty::Format && viewFormat != DXGI_FORMAT_UNKNOWN)
-		return ResourceFormatResult(viewFormat);
-	const auto desc = resource->GetDesc();
-	if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
-		return BufferViewProperty({viewFormat, desc.Width, structureStride}, property);
-	switch (property) {
-	case migoto::ResourceProperty::Width: return static_cast<float>(desc.Width);
-	case migoto::ResourceProperty::Height: return static_cast<float>(desc.Height);
-	case migoto::ResourceProperty::ArraySize:
-		return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
-			? ResourcePropertyResult::NOT_A_TEXTURE : static_cast<float>(desc.DepthOrArraySize);
-	case migoto::ResourceProperty::MipLevels: return static_cast<float>(desc.MipLevels);
-	case migoto::ResourceProperty::Format: return ResourceFormatResult(desc.Format);
-	case migoto::ResourceProperty::ByteSize:
-	case migoto::ResourceProperty::Stride: return ResourcePropertyResult::NOT_A_BUFFER;
-	default: break;
-	}
-	return ResourcePropertyResult::UNKNOWN;
+	return DX12ResourceDescProperty(resource->GetDesc(), viewFormat, property, structureStride);
 }
 
 static UINT64 RootBufferRemainingBytes(const DX12BufferResourceSummary &allocation)
@@ -5396,8 +5413,34 @@ static float CurrentSrvProperty(ID3D12GraphicsCommandList *list, Bunny::CommandL
 	if (binding.rootDescriptor)
 		return GpuAddressSrvProperty(binding.gpuVirtualAddress, property, assignedBuffer, list);
 	DescriptorRecord record;
-	if (!binding.hasDescriptor || !DX12DescriptorHeapShadowUtils::FindLatestDescriptor(binding.descriptor.cpuHandle, &record))
+	if (!binding.hasDescriptor)
 		return missingValue;
+	if (!DX12DescriptorHeapShadowUtils::FindLatestDescriptor(binding.descriptor.cpuHandle, &record)) {
+		if (DX12StageGates::Enabled(DX12StageGates::Gate::NativePaletteViews)) {
+			auto nativeTexProperty = [property](const DX12DescriptorSummary &summary) -> float {
+				const DXGI_FORMAT fmt = summary.viewFormat != 0
+					? static_cast<DXGI_FORMAT>(summary.viewFormat)
+					: summary.resourceDesc.Format;
+				if (property == migoto::ResourceProperty::Identity)
+					return summary.resource ? migoto::EncodePointerIdentity(summary.resource) : 0.0f;
+				if (property == migoto::ResourceProperty::BindFlags)
+					return static_cast<float>(InferD3D11BindFlagsFromDesc(summary.resourceDesc));
+				if (property == migoto::ResourceProperty::SourceStride)
+					return ResourcePropertyResult::UNKNOWN;
+				return DX12ResourceDescProperty(summary.resourceDesc, fmt, property);
+			};
+			if (binding.descriptor.hasResourceDesc &&
+				binding.descriptor.viewDimension == D3D12_SRV_DIMENSION_TEXTURE2D) {
+				return nativeTexProperty(binding.descriptor);
+			}
+			DX12DescriptorSummary nativeDesc{};
+			if (DX12FindNativeTexture2DSrv(binding.descriptor.cpuHandle, &nativeDesc) &&
+				nativeDesc.hasResourceDesc) {
+				return nativeTexProperty(nativeDesc);
+			}
+		}
+		return missingValue;
+	}
 	// The physical replacement and its SRV must come from the same descriptor write.
 	float result = missingValue;
 	if (record.kindId == DescriptorKind::SRV_ID) {

@@ -330,12 +330,14 @@ public:
 		std::array<DXGI_FORMAT, 8> rtvFormats{};
 		DXGI_FORMAT dsvFormat = DXGI_FORMAT_UNKNOWN;
 		bool hasStreamOutput = false;
+		bool withConstants = false;
 
 		bool operator==(const PipelineKey &other) const
 		{
 			return section == other.section && rtvFormat == other.rtvFormat &&
 				numRenderTargets == other.numRenderTargets && rtvFormats == other.rtvFormats &&
-				dsvFormat == other.dsvFormat && hasStreamOutput == other.hasStreamOutput;
+				dsvFormat == other.dsvFormat && hasStreamOutput == other.hasStreamOutput &&
+				withConstants == other.withConstants;
 		}
 	};
 
@@ -347,7 +349,8 @@ public:
 				(static_cast<size_t>(key.rtvFormat) << 1) ^
 				(static_cast<size_t>(key.numRenderTargets) << 9) ^
 				(static_cast<size_t>(key.dsvFormat) << 13) ^
-				(key.hasStreamOutput ? 0x9e3779b9u : 0u);
+				(key.hasStreamOutput ? 0x9e3779b9u : 0u) ^
+				(key.withConstants ? 0x85ebca6bu : 0u);
 			for (size_t i = 0; i < key.rtvFormats.size(); ++i)
 				h ^= static_cast<size_t>(key.rtvFormats[i]) << ((i * 5) % 24);
 			return h;
@@ -363,6 +366,13 @@ public:
 		return EnsureRootSignatureLocked(device);
 	}
 
+	static ID3D12RootSignature *EnsureRootSignatureWithConstants(ID3D12Device *device)
+	{
+		if (!device)
+			return nullptr;
+		std::lock_guard<std::mutex> lock(Mutex());
+		return EnsureRootSignatureWithConstantsLocked(device);
+	}
 	static Pipeline EnsurePipeline(
 		ID3D12Device *device,
 		const DX12CustomShaderElementSpec &spec,
@@ -389,6 +399,7 @@ public:
 		if (!set)
 			return {};
 
+		const bool needsRootConstants = spec.inlineGraphics || spec.rootConstMask != 0;
 		PipelineKey key{};
 		key.section = spec.section;
 		key.rtvFormat = numRenderTargets > 0 ? rtvFormats[0] : DXGI_FORMAT_UNKNOWN;
@@ -396,15 +407,16 @@ public:
 		key.rtvFormats = rtvFormats;
 		key.dsvFormat = dsvFormat;
 		key.hasStreamOutput = hasStreamOutput;
+		key.withConstants = needsRootConstants;
 		auto existing = set->pipelines.find(key);
 		if (existing != set->pipelines.end())
 			return existing->second;
 
-		ID3D12RootSignature *sharedRoot = set->rootSignature;
+		ID3D12RootSignature *sharedRoot = needsRootConstants
+			? (set->rootSignatureWithConstants ? set->rootSignatureWithConstants : EnsureRootSignatureWithConstantsLocked(device))
+			: (set->rootSignature ? set->rootSignature : EnsureRootSignatureLocked(device));
 		if (!sharedRoot) {
-			sharedRoot = EnsureRootSignatureLocked(device);
-			if (!sharedRoot)
-				return {};
+			return {};
 		}
 
 		std::wstring errorText;
@@ -450,7 +462,7 @@ public:
 
 		ID3D12RootSignature *activeRoot = sharedRoot;
 		bool ownsRoot = false;
-		if (layout.extended) {
+		if (layout.extended && !needsRootConstants) {
 			ID3DBlob *sigBlob = nullptr;
 			ID3DBlob *errBlob = nullptr;
 			if (FAILED(DX12CustomShaderPipelineAssembler::SerializeCustomRootSignature(
@@ -481,9 +493,15 @@ public:
 		desc.NumRenderTargets = numRenderTargets;
 		for (UINT i = 0; i < 8; ++i)
 			desc.RTVFormats[i] = i < numRenderTargets ? rtvFormats[i] : DXGI_FORMAT_UNKNOWN;
+		DX12CustomShaderPipelineAssembler::SanitizeBlendStateForRenderTargets(desc);
 		desc.DSVFormat = dsvFormat;
 		if (dsvFormat != DXGI_FORMAT_UNKNOWN) {
-			desc.DepthStencilState = DX12CustomShaderPipelineAssembler::DefaultCallerDepth(dsvFormat);
+			if (!spec.inlineGraphics || spec.depthEnable.has_value() || spec.stencilEnable.has_value())
+				desc.DepthStencilState = DX12CustomShaderPipelineAssembler::DefaultCallerDepth(dsvFormat);
+			if (spec.inlineGraphics && !spec.depthEnable.has_value()) {
+				desc.DepthStencilState.DepthEnable = FALSE;
+				desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+			}
 			if (spec.depthEnable.has_value())
 				desc.DepthStencilState.DepthEnable = *spec.depthEnable;
 			if (spec.depthWriteAll.has_value())
@@ -636,12 +654,15 @@ private:
 	{
 	public:
 		ID3D12RootSignature *rootSignature = nullptr;
+        ID3D12RootSignature *rootSignatureWithConstants = nullptr;
 		std::unordered_map<PipelineKey, Pipeline, PipelineKeyHash> pipelines;
 
 		~DeviceSet()
 		{
 			if (rootSignature)
 				rootSignature->Release();
+			if (rootSignatureWithConstants)
+				rootSignatureWithConstants->Release();
 			for (auto &pipeline : pipelines) {
 				pipeline.second.state->Release();
 				if (pipeline.second.ownsRootSignature && pipeline.second.rootSignature)
@@ -681,6 +702,31 @@ private:
 		if (FAILED(hr))
 			return nullptr;
 		return set->rootSignature;
+	}
+
+	static ID3D12RootSignature *EnsureRootSignatureWithConstantsLocked(ID3D12Device *device)
+	{
+		DeviceSet *set = DeviceSetLocked(device);
+		if (set->rootSignatureWithConstants)
+			return set->rootSignatureWithConstants;
+		ID3DBlob *signatureBlob = nullptr;
+		ID3DBlob *errorBlob = nullptr;
+		if (FAILED(DX12CustomShaderPipelineAssembler::SerializeRootSignatureWithConstants(
+				&signatureBlob, &errorBlob)) ||
+		    !signatureBlob) {
+			if (errorBlob)
+				errorBlob->Release();
+			return nullptr;
+		}
+		const HRESULT hr = device->CreateRootSignature(
+			0, signatureBlob->GetBufferPointer(), signatureBlob->GetBufferSize(),
+			IID_PPV_ARGS(&set->rootSignatureWithConstants));
+		signatureBlob->Release();
+		if (errorBlob)
+			errorBlob->Release();
+		if (FAILED(hr))
+			return nullptr;
+		return set->rootSignatureWithConstants;
 	}
 
 	static std::wstring ResolveStageFile(
@@ -780,7 +826,10 @@ public:
 
 	bool EnsureHeap()
 	{
-		if (mHeaps[0])
+		if (mHeapReady.load(std::memory_order_acquire))
+			return true;
+		std::lock_guard<std::mutex> lock(mHeapMutex);
+		if (mHeapReady.load(std::memory_order_relaxed))
 			return true;
 		// CPU-only heap holding the default-texture SRV: the copy source for
 		// every rotation slot (a source in a shader-visible heap would be
@@ -850,6 +899,7 @@ public:
 		}
 		mIncrement = mDevice->GetDescriptorHandleIncrementSize(
 			D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+		mHeapReady.store(true, std::memory_order_release);
 		return true;
 	}
 
@@ -896,6 +946,11 @@ public:
 		return mHeaps[mActiveSlot];
 	}
 
+	D3D12_CPU_DESCRIPTOR_HANDLE Default2DSrv()
+	{
+		return EnsureHeap() ? mDefaultSrv : D3D12_CPU_DESCRIPTOR_HANDLE{};
+	}
+
 	// GPU handle of the current element region's table base.
 	D3D12_GPU_DESCRIPTOR_HANDLE GpuStart() const
 	{
@@ -936,6 +991,7 @@ private:
 			mDefaultTexture = nullptr;
 		}
 		mDefaultSrv = {};
+		mHeapReady.store(false, std::memory_order_release);
 	}
 
 	static std::mutex &Mutex()
@@ -951,6 +1007,8 @@ private:
 	}
 
 	ID3D12Device *mDevice = nullptr;
+	std::mutex mHeapMutex;
+	std::atomic<bool> mHeapReady{false};
 	ID3D12DescriptorHeap *mHeaps[kHeapSlots] = {};
 	D3D12_GPU_DESCRIPTOR_HANDLE mGpuStart[kHeapSlots] = {};
 	D3D12_CPU_DESCRIPTOR_HANDLE mCpuStart[kHeapSlots] = {};

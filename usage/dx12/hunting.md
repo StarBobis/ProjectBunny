@@ -6,7 +6,7 @@
 
 | 配置值 | 加载后的行为 | 命令列表中的 `hunting` |
 | --- | --- | --- |
-| 0 | 关闭定位，不注册定位、标记和抓帧快捷键。重载、清除用户设置和性能 HUD 快捷键仍可用 | 2 |
+| 0 | 关闭定位，不注册定位、标记和抓帧快捷键。重载、清除用户设置、Mod 总开关（`toggle_mods`）和性能 HUD 快捷键仍可用 | 2 |
 | 1 | 立即开启定位，按切换键可关闭 | 1 |
 | 2 | 启动时关闭定位，按切换键可开启 | 2 |
 
@@ -38,9 +38,10 @@ IB 和 VB 的分母是本轮定位已发现的缓冲区布局数。相同布局�
 ```ini
 [Hunting]
 marking_mode = skip
-next_marking_mode = VK_F6
+next_marking_mode = VK_F5
 marking_actions = clipboard hlsl asm
 show_original = VK_F7
+toggle_mods = no_modifiers no_VK_DECIMAL VK_F6
 reload_fixes = ctrl VK_F10
 ```
 
@@ -58,6 +59,7 @@ reload_fixes = ctrl VK_F10
   - `mono_snapshot`：在下次 Present 叠字合成前捕获当前后缓冲并保存为 `ShaderFixes/<hash>-<stage>.jpg`；
   - `snapshot_if_pink`：与 `mono_snapshot` 合用时，仅在 `marking_mode = pink` 时触发快照。
 - **`show_original`**：长按热键（即使 `hunting = 2` 软关闭时也生效）。按住期间临时跳过全部图形/计算 ShaderFix、`ShaderOverride`、`ShaderRegex`、Present 覆盖与间接绘制修改，显示游戏原生画面，松开后立即恢复。
+- **`toggle_mods`**：全局 Mod 开关（默认 `no_modifiers no_VK_DECIMAL VK_F6`，即使 `hunting = 0` 也会注册；留空 `toggle_mods =` 可禁用）。按一次暂停全部 Mod 替换钩子（Draw/Dispatch/ExecuteIndirect 覆盖、ShaderFix PSO、PreSkin、Mod 热键与 `[Present]` 命令列表）并在屏幕显示 `MODS: OFF` 提示，同时保留 F8 帧分析、F10 重载与定位功能；再按一次恢复 `MODS: ON`，无需重新加载磁盘资源。
 - **`reload_fixes`**：仅重新扫描并热重载 `override_directory` 中的 `ShaderFixes` 着色器文件，不重新解析 `d3dx.ini`，保留运行中的 `[Constants]` 标量、资源池与 Preset 状态。
 
 ## 更改定位快捷键
@@ -70,7 +72,7 @@ next_pixelshader = ctrl no_shift no_alt VK_RIGHT
 repeat_rate = 4
 ```
 
-上一个、下一个和标记分别使用 `previous_`、`next_` 和 `mark_` 前缀。目标后缀支持 `pixelshader`、`vertexshader`、`computeshader`、`geometryshader`、`domainshader`、`hullshader`、`indexbuffer`、`vertexbuffer` 与 `rendertarget`；VB 槽位切换使用 `previous_vertexbuffer_slot` / `next_vertexbuffer_slot`。定位开关对应 `toggle_hunting`，清除选择对应 `done_hunting`，模式切换对应 `next_marking_mode`，原画面对比对应 `show_original`，仅重载着色器修复对应 `reload_fixes`。`repeat_rate = 0` 时每次按键只前进一步，标记与单次动作始终每次按键只触发一次。
+上一个、下一个和标记分别使用 `previous_`、`next_` 和 `mark_` 前缀。目标后缀支持 `pixelshader`、`vertexshader`、`computeshader`、`geometryshader`、`domainshader`、`hullshader`、`indexbuffer`、`vertexbuffer` 与 `rendertarget`；VB 槽位切换使用 `previous_vertexbuffer_slot` / `next_vertexbuffer_slot`。定位开关对应 `toggle_hunting`，清除选择对应 `done_hunting`，模式切换对应 `next_marking_mode`，原画面对比对应 `show_original`，全局 Mod 开关对应 `toggle_mods`，仅重载着色器修复对应 `reload_fixes`。`repeat_rate = 0` 时每次按键只前进一步，标记与单次动作始终每次按键只触发一次。
 
 物理按键的前台窗口限制由 `[System]` 的 `check_foreground_window` 和 `additional_foreground_window` 控制；全局按键暂停由 `[Input]` 的 `input`、`input_disable_mode` 和 `toggle_input` 控制（见[INI 与命名空间](./configuration)）。只需定位与性能 HUD 时，可在 `[System]` 设 `hunting_hud_only = 1` 并重启。
 

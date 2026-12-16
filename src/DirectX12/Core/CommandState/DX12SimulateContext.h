@@ -8,6 +8,7 @@
 #include "DX12TextureTransitions.h"
 #include "DX12BinaryPipeline.h"
 #include "DX12IaHashCaches.h"
+#include <functional>
 #include <memory>
 #include <unordered_map>
 
@@ -366,6 +367,54 @@ public:
 	bool independentComputeAllowed = true;
 	bool inRenderPass = false;
 	bool renderPassSuspends = false;
+	UINT renderPassColorTargetCount = 0;
+	D3D12_CPU_DESCRIPTOR_HANDLE renderPassFirstRtv{};
+	D3D12_CPU_DESCRIPTOR_HANDLE renderPassDsv{};
+	UINT omColorTargetCount = 0;
+	UINT omRtvIncrement = 0;
+	std::array<D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> omRtvs{};
+	D3D12_CPU_DESCRIPTOR_HANDLE omDsv{};
+	bool deferredPassResourcesResolved = false;
+	std::array<ID3D12Resource *, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> deferredPassRtvResources{};
+	ID3D12Resource *deferredPassDsvResource = nullptr;
+	std::vector<std::function<void(ID3D12GraphicsCommandList *)>> deferredRenderPassDraws;
+
+	bool HasDeferredPassTrackedTargets() const
+	{
+		if (!deferredPassResourcesResolved)
+			return false;
+		if (deferredPassDsvResource)
+			return true;
+		for (UINT i = 0; i < omColorTargetCount && i < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
+			if (deferredPassRtvResources[i])
+				return true;
+		}
+		return false;
+	}
+
+	bool MatchesDeferredPassTargetResource(ID3D12Resource *res) const
+	{
+		if (!res || !deferredPassResourcesResolved)
+			return false;
+		if (res == deferredPassDsvResource)
+			return true;
+		for (UINT i = 0; i < omColorTargetCount && i < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
+			if (res == deferredPassRtvResources[i])
+				return true;
+		}
+		return false;
+	}
+
+	bool MatchesOmRtvHandle(SIZE_T handlePtr) const
+	{
+		if (!handlePtr)
+			return false;
+		for (UINT i = 0; i < omColorTargetCount && i < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
+			if (omRtvs[i].ptr == handlePtr)
+				return true;
+		}
+		return false;
+	}
 	bool hasDepthStencilBound = false;
 	bool streamOutputTracked = false;
 	UINT streamOutputMask = 0;

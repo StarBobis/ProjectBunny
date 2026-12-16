@@ -243,7 +243,8 @@ uint64_t DX12ModHashShaderBytecode(const void *data, size_t size)
 
 bool DX12ModHasShaderFixes()
 {
-	return gHasShaderFixCandidates.load(std::memory_order_acquire) &&
+	return DX12RuntimeState::IsModsMasterEnabled() &&
+		gHasShaderFixCandidates.load(std::memory_order_acquire) &&
 		DX12StageGates::Enabled(DX12StageGates::Gate::ModShaderPso);
 }
 
@@ -262,7 +263,8 @@ bool DX12ModNeedsShaderDescriptorTracking()
 
 bool DX12ModHasActiveTextureOverrides()
 {
-	return DX12StageGates::Enabled(DX12StageGates::Gate::ModExecute) &&
+	return DX12RuntimeState::IsModsMasterEnabled() &&
+		   DX12StageGates::Enabled(DX12StageGates::Gate::ModExecute) &&
 		   gHasTextureOverrides != 0 &&
 		   gHasShaderTriggeredTextureOverrides != 0;
 }
@@ -270,7 +272,9 @@ bool DX12ModHasActiveTextureOverrides()
 
 bool DX12ModHasConfiguredTextureOverrides()
 {
-	return gHasTextureOverrides != 0 && DX12StageGates::Enabled(DX12StageGates::Gate::ModExecute);
+	return DX12RuntimeState::IsModsMasterEnabled() &&
+		   gHasTextureOverrides != 0 &&
+		   DX12StageGates::Enabled(DX12StageGates::Gate::ModExecute);
 }
 
 
@@ -284,7 +288,7 @@ bool DX12ModNeedsPresentReplacement()
 UINT32 DX12ModGetHotPathFlags()
 {
 	using namespace DX12StageGates;
-	if (!Enabled(Gate::ModExecute))
+	if (!Enabled(Gate::ModExecute) || !DX12RuntimeState::IsModsMasterEnabled())
 		return 0;
 	UINT32 flags = 0;
 	const bool hasShaderOverrides =
@@ -339,6 +343,10 @@ UINT32 DX12ModGetHotPathFlags()
 			flags |= DX12_MOD_HOT_GRAPHICS_SRV_PROPERTY;
 		if (stages & MigotoCommandVmUtils::ComputeSrvProperties)
 			flags |= DX12_MOD_HOT_COMPUTE_SRV_PROPERTY;
+	} else if (Enabled(Gate::NativePaletteViews) &&
+		(hasDrawOverrideWork || present) &&
+		(stages & MigotoCommandVmUtils::GraphicsSrvProperties)) {
+		flags |= DX12_MOD_HOT_GRAPHICS_SRV_PROPERTY;
 	}
 	if (gHasDispatchResourceBindings != 0 && Enabled(Gate::ModDispatch))
 		flags |= DX12_MOD_HOT_DISPATCH_BINDINGS;
@@ -1137,6 +1145,8 @@ bool ReplacementIsStaticTemplateCandidate(
 	if (executor.observedDescriptorTarget ||
 	    executor.observedDynamicCommandState ||
 	    replacement.useOriginalPipeline ||
+	    replacement.hasPerDrawIaOverride ||
+	    !replacement.uavIaBarriers.empty() ||
 	    !pendingResourceViews.empty() ||
 	    !replacement.drawSrvPatches.empty() ||
 	    replacement.HasPostDrawCommands() ||
@@ -1144,7 +1154,7 @@ bool ReplacementIsStaticTemplateCandidate(
 		return false;
 	}
 	for (const DX12ModIaReplacement::DrawCall &draw : replacement.draws) {
-		if (draw.fromCaller)
+		if (draw.fromCaller || draw.deferToRenderPassEnd || draw.clearRenderTarget || draw.inlineCustomDraw)
 			return false;
 	}
 	return true;
@@ -2803,7 +2813,8 @@ void DX12CommandListExecutor::RunDynamicDrawPhase(const Bunny::DynamicShaderDraw
 				}
 			}
 		}
-		const CallerGraphicsScope scope(mCallerGraphicsStates, config->section);
+		const CallerGraphicsScope scope(
+			mCallerGraphicsStates, mDynamicBlendFactor, mDynamicBlendFactorMask, config->section);
 		return run(false) && run(true);
 	};
 	unsigned stopped = 0;
@@ -3077,6 +3088,8 @@ DX12CallerPipelineEntry DX12ResolveCallerGraphicsPipelineFull(
 
 	std::array<Bunny::DX12CustomShaderBytecode, 5> compiled;
 	std::array<std::vector<unsigned char>, 5> bytes;
+	std::wstring lastStageError;
+	std::wstring lastStagePath;
 	const auto setStage = [&](unsigned stage) {
 		const auto *state = stageOverrides[stage];
 		if (!state)
@@ -3087,6 +3100,7 @@ DX12CallerPipelineEntry DX12ResolveCallerGraphicsPipelineFull(
 		if (!_wcsicmp(file.c_str(), L"null"))
 			return true;
 		const auto path = Bunny::DX12CustomShaderCompile::ResolveStageFilePath(file, state->sourceDir, L"");
+		lastStagePath = path;
 		if (std::filesystem::path(path).extension() == L".hlsl") {
 			std::wstring error;
 			compiled[stage] = Bunny::DX12CustomShaderCompile::CompileStageWithModel(
@@ -3095,6 +3109,8 @@ DX12CallerPipelineEntry DX12ResolveCallerGraphicsPipelineFull(
 				compiled[stage] = Bunny::DX12CustomShaderCompile::CompileStage(path, stage, &error, state->compileFlags);
 			if (compiled[stage])
 				bytecode = {compiled[stage].data, compiled[stage].size};
+			else
+				lastStageError = error;
 		} else if (!path.empty() && ReadFileBytes(path.c_str(), &bytes[stage])) {
 			bytecode = {bytes[stage].data(), bytes[stage].size()};
 		}
@@ -3119,6 +3135,7 @@ DX12CallerPipelineEntry DX12ResolveCallerGraphicsPipelineFull(
 		}
 		desc.NumRenderTargets = targetKey.numRenderTargets;
 		overrides.renderTargetsChanged |= formatDiff;
+		Bunny::DX12CustomShaderPipelineAssembler::SanitizeBlendStateForRenderTargets(desc);
 	}
 	if (stagesOk && targetKey.hasDepthTarget) {
 		if (desc.DSVFormat != targetKey.dsvFormat) {
@@ -3175,6 +3192,7 @@ DX12CallerPipelineEntry DX12ResolveCallerGraphicsPipelineFull(
 	UINT detectedIniReg = 0;
 	bool iniIsBuffer = false;
 	bool wantsIniParams = false;
+	HRESULT createHr = S_OK;
 	if (stagesOk) {
 		for (size_t s = 0; s < 5; ++s) {
 			if (stageFields[s]->pShaderBytecode && stageFields[s]->BytecodeLength &&
@@ -3194,11 +3212,18 @@ DX12CallerPipelineEntry DX12ResolveCallerGraphicsPipelineFull(
 				resolvedEntry.iniParamsIsBuffer = augmented.iniParamsIsBuffer;
 			}
 		}
-		DX12CreateDerivedGraphicsPipeline(snapshot, desc, resolvedEntry.pipeline.GetAddressOf(), overrides);
+		createHr = DX12CreateDerivedGraphicsPipeline(snapshot, desc, resolvedEntry.pipeline.GetAddressOf(), overrides);
 	}
 	if (!resolvedEntry.pipeline) {
 		resolvedEntry = {};
-		DX12_LOG("DX12CallerGraphics", "status=pipeline_unavailable,section=%S", states.empty() ? L"target/layout" : states.back()->section.c_str());
+		DX12_LOG("DX12CallerGraphics",
+			"status=pipeline_unavailable,section=%S,merged=%d,stagesOk=%d,model=%u,hr=0x%08X,numRT=%u,rt0=%u,dsv=%u,vsLen=%zu,psLen=%zu,path=%S,err=%S",
+			states.empty() ? L"target/layout" : states.back()->section.c_str(),
+			merged ? 1 : 0, stagesOk ? 1 : 0, targetMajorModel, static_cast<unsigned>(createHr),
+			desc.NumRenderTargets, static_cast<unsigned>(desc.RTVFormats[0]),
+			static_cast<unsigned>(desc.DSVFormat),
+			desc.VS.BytecodeLength, desc.PS.BytecodeLength,
+			lastStagePath.c_str(), lastStageError.c_str());
 	}
 
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");

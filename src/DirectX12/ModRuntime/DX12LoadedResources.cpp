@@ -1737,48 +1737,104 @@ static DXGI_FORMAT ResolveDepthResourceBackingFormat(DXGI_FORMAT depthFormat, DX
 	}
 }
 
+static DXGI_FORMAT ResolveTypedRtvFormat(DXGI_FORMAT format)
+{
+	switch (format) {
+	case DXGI_FORMAT_R8G8B8A8_TYPELESS: return DXGI_FORMAT_R8G8B8A8_UNORM;
+	case DXGI_FORMAT_B8G8R8A8_TYPELESS: return DXGI_FORMAT_B8G8R8A8_UNORM;
+	case DXGI_FORMAT_B8G8R8X8_TYPELESS: return DXGI_FORMAT_B8G8R8X8_UNORM;
+	case DXGI_FORMAT_R10G10B10A2_TYPELESS: return DXGI_FORMAT_R10G10B10A2_UNORM;
+	case DXGI_FORMAT_R16G16B16A16_TYPELESS: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+	case DXGI_FORMAT_R16G16_TYPELESS: return DXGI_FORMAT_R16G16_FLOAT;
+	case DXGI_FORMAT_R16_TYPELESS: return DXGI_FORMAT_R16_FLOAT;
+	case DXGI_FORMAT_R32G32B32A32_TYPELESS: return DXGI_FORMAT_R32G32B32A32_FLOAT;
+	case DXGI_FORMAT_R32G32_TYPELESS: return DXGI_FORMAT_R32G32_FLOAT;
+	case DXGI_FORMAT_R32_TYPELESS: return DXGI_FORMAT_R32_FLOAT;
+	case DXGI_FORMAT_R8_TYPELESS: return DXGI_FORMAT_R8_UNORM;
+	case DXGI_FORMAT_R8G8_TYPELESS: return DXGI_FORMAT_R8G8_UNORM;
+	default: return format;
+	}
+}
+
 bool DX12EnsureNamedRenderTargetView(ID3D12Device *device, const std::wstring &name,
 	Microsoft::WRL::ComPtr<ID3D12Resource> &outResource, D3D12_CPU_DESCRIPTOR_HANDLE &outRtv,
-	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> &outHeap, D3D12_RESOURCE_STATES &outRestoreState)
+	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> &outHeap, D3D12_RESOURCE_STATES &outRestoreState,
+	bool requireRenderTargetFlag)
 {
 	if (!device || name.empty())
 		return false;
 	const std::wstring resolved = gResourceAliases.HasAny() ? gResourceAliases.Resolve(name) : name;
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
-	auto &entry = gLoadedResources[resolved];
-	if (entry.rtvHeap && entry.rtvCpu.ptr && entry.drawSrvTextureResource) {
-		outResource = entry.drawSrvTextureResource;
-		outRtv = entry.rtvCpu;
-		outHeap = entry.rtvHeap;
-		outRestoreState = DX12ModTextureReadState;
-		ReleaseSRWLockExclusive(&gModLock);
-		return true;
-	}
-	ID3D12Resource *existingTex = entry.drawSrvTextureResource;
-	if (!existingTex && entry.primaryTextureView)
-		existingTex = entry.primaryTextureView->resource.Get();
-	if (existingTex) {
-		const auto desc = existingTex->GetDesc();
-		Microsoft::WRL::ComPtr<ID3D12Device> owner;
-		if ((desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) &&
-			SUCCEEDED(existingTex->GetDevice(IID_PPV_ARGS(&owner))) && owner.Get() == device) {
-			const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
-			Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> rtvHeap;
-			if (SUCCEEDED(device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&rtvHeap)))) {
-				const auto cpu = rtvHeap->GetCPUDescriptorHandleForHeapStart();
-				device->CreateRenderTargetView(existingTex, nullptr, cpu);
-				entry.rtvHeap = rtvHeap.Detach();
-				entry.rtvCpu = cpu;
-				if (!entry.drawSrvTextureResource) {
-					existingTex->AddRef();
-					entry.drawSrvTextureResource = existingTex;
-				}
-				outResource = existingTex;
-				outRtv = cpu;
+	auto entryIt = gLoadedResources.find(resolved);
+	if (entryIt != gLoadedResources.end()) {
+		auto &entry = entryIt->second;
+		if (entry.rtvHeap && entry.rtvCpu.ptr && entry.drawSrvTextureResource) {
+			Microsoft::WRL::ComPtr<ID3D12Device> owner;
+			if (SUCCEEDED(entry.drawSrvTextureResource->GetDevice(IID_PPV_ARGS(&owner))) && owner.Get() == device) {
+				outResource = entry.drawSrvTextureResource;
+				outRtv = entry.rtvCpu;
 				outHeap = entry.rtvHeap;
 				outRestoreState = DX12ModTextureReadState;
 				ReleaseSRWLockExclusive(&gModLock);
 				return true;
+			}
+		}
+		ID3D12Resource *existingTex = entry.drawSrvTextureResource;
+		if (!existingTex && entry.primaryTextureView)
+			existingTex = entry.primaryTextureView->resource.Get();
+		if (existingTex) {
+			const auto desc = existingTex->GetDesc();
+			Microsoft::WRL::ComPtr<ID3D12Device> owner;
+			if ((desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) &&
+				SUCCEEDED(existingTex->GetDevice(IID_PPV_ARGS(&owner))) && owner.Get() == device) {
+				const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+				Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> rtvHeap;
+				if (SUCCEEDED(device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&rtvHeap)))) {
+					const auto cpu = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+					DXGI_FORMAT typedFmt = ResolveTypedRtvFormat(desc.Format);
+					if (typedFmt != desc.Format && entry.primaryTextureView &&
+						entry.primaryTextureView->desc.Format != DXGI_FORMAT_UNKNOWN &&
+						!DirectX::IsTypeless(entry.primaryTextureView->desc.Format) &&
+						DirectX::MakeTypeless(entry.primaryTextureView->desc.Format) == desc.Format) {
+						typedFmt = entry.primaryTextureView->desc.Format;
+					}
+					if (typedFmt != desc.Format && typedFmt != DXGI_FORMAT_UNKNOWN) {
+						D3D12_RENDER_TARGET_VIEW_DESC rtvDesc{};
+						rtvDesc.Format = typedFmt;
+						if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D) {
+							rtvDesc.ViewDimension = desc.DepthOrArraySize > 1 ?
+								D3D12_RTV_DIMENSION_TEXTURE1DARRAY : D3D12_RTV_DIMENSION_TEXTURE1D;
+							if (rtvDesc.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE1DARRAY)
+								rtvDesc.Texture1DArray.ArraySize = desc.DepthOrArraySize;
+						} else if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
+							rtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE3D;
+							rtvDesc.Texture3D.WSize = desc.DepthOrArraySize;
+						} else {
+							rtvDesc.ViewDimension = desc.SampleDesc.Count > 1
+								? (desc.DepthOrArraySize > 1 ? D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY : D3D12_RTV_DIMENSION_TEXTURE2DMS)
+								: (desc.DepthOrArraySize > 1 ? D3D12_RTV_DIMENSION_TEXTURE2DARRAY : D3D12_RTV_DIMENSION_TEXTURE2D);
+							if (rtvDesc.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2DARRAY)
+								rtvDesc.Texture2DArray.ArraySize = desc.DepthOrArraySize;
+							else if (rtvDesc.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY)
+								rtvDesc.Texture2DMSArray.ArraySize = desc.DepthOrArraySize;
+						}
+						device->CreateRenderTargetView(existingTex, &rtvDesc, cpu);
+					} else {
+						device->CreateRenderTargetView(existingTex, nullptr, cpu);
+					}
+					entry.rtvHeap = rtvHeap.Detach();
+					entry.rtvCpu = cpu;
+					if (!entry.drawSrvTextureResource) {
+						existingTex->AddRef();
+						entry.drawSrvTextureResource = existingTex;
+					}
+					outResource = existingTex;
+					outRtv = cpu;
+					outHeap = entry.rtvHeap;
+					outRestoreState = DX12ModTextureReadState;
+					ReleaseSRWLockExclusive(&gModLock);
+					return true;
+				}
 			}
 		}
 	}
@@ -1789,6 +1845,20 @@ bool DX12EnsureNamedRenderTargetView(ID3D12Device *device, const std::wstring &n
 	}
 	const auto cfg = cfgIt->second;
 	ReleaseSRWLockExclusive(&gModLock);
+
+	// Never allocate a Texture2D render target for buffer resources.
+	if (cfg.stride > 0)
+		return false;
+	if (!cfg.type.empty()) {
+		std::wstring lowerType = cfg.type;
+		for (auto &ch : lowerType)
+			ch = static_cast<wchar_t>(towlower(ch));
+		if (lowerType.find(L"buffer") != std::wstring::npos)
+			return false;
+	}
+	if (requireRenderTargetFlag &&
+		!(cfg.bindFlagsMask & static_cast<uint32_t>(CustomResourceBindFlags::RENDER_TARGET)))
+		return false;
 
 	UINT width = cfg.textureWidth != UINT32_MAX && cfg.textureWidth > 0 ? cfg.textureWidth : 1u;
 	UINT height = cfg.textureHeight != UINT32_MAX && cfg.textureHeight > 0 ? cfg.textureHeight : 1u;

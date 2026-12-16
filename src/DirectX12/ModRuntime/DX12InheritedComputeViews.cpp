@@ -512,14 +512,22 @@ bool DX12InheritedComputeViews::Resolve(ID3D12Device *device, DX12SimulateContex
 	return false;
 }
 
+static std::mutex gInheritedComputePageMutex;
+
 bool DX12AllocateInheritedComputeTable(ID3D12Device *device, D3D12_DESCRIPTOR_HEAP_TYPE type, UINT count, D3D12_CPU_DESCRIPTOR_HANDLE &cpu,
-	D3D12_GPU_DESCRIPTOR_HANDLE &gpu, UINT &stride, ID3D12DescriptorHeap *&heap)
+	D3D12_GPU_DESCRIPTOR_HANDLE &gpu, UINT &stride, ID3D12DescriptorHeap *&heap,
+	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> *outRetained)
 {
+	if (outRetained)
+		outRetained->Reset();
+	if (!device)
+		return false;
 	const bool sampler = type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
 	const UINT capacity = sampler ? D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE : 4096;
-	auto &page = sampler ? samplerPage : resourcePage;
 	if (!count || count > capacity)
 		return false;
+	std::lock_guard<std::mutex> pageLock(gInheritedComputePageMutex);
+	auto &page = sampler ? samplerPage : resourcePage;
 	if (page.device != device || !page.heap || count > capacity - page.used) {
 		const D3D12_DESCRIPTOR_HEAP_DESC desc{type, capacity, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
 		ComPtr<ID3D12DescriptorHeap> next;
@@ -529,6 +537,8 @@ bool DX12AllocateInheritedComputeTable(ID3D12Device *device, D3D12_DESCRIPTOR_HE
 	}
 	stride = device->GetDescriptorHandleIncrementSize(type);
 	heap = page.heap.Get();
+	if (outRetained)
+		*outRetained = page.heap;
 	cpu.ptr = heap->GetCPUDescriptorHandleForHeapStart().ptr + SIZE_T(page.used) * stride;
 	gpu.ptr = heap->GetGPUDescriptorHandleForHeapStart().ptr + UINT64(page.used) * stride;
 	page.used += count;
@@ -538,8 +548,11 @@ bool DX12AllocateInheritedComputeTable(ID3D12Device *device, D3D12_DESCRIPTOR_HE
 void DX12ClearInheritedComputePage()
 {
 	inlineUploads.Reset();
-	resourcePage = {};
-	samplerPage = {};
+	{
+		std::lock_guard<std::mutex> pageLock(gInheritedComputePageMutex);
+		resourcePage = {};
+		samplerPage = {};
+	}
 	std::lock_guard lock(recordingsLock);
 	dispatchArguments.Reset();
 	dispatchSignature.Reset();

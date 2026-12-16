@@ -2096,7 +2096,7 @@ BuildDx12CommandExecutionRuntimeSnapshot(
 			DX12NamedResourcePropertyConfig{name, config.textureWidth, config.textureHeight,
 				config.hasArraySize ? config.arraySize : UINT32_MAX, config.textureMipLevels,
 				config.hasStride ? config.stride : UINT32_MAX, ParseDx12ResourceFormat(config.format),
-				config.matchFormat, config.bindFlagsMask});
+				config.matchFormat, config.bindFlagsMask, config.drawLocalAlias});
 	}
 	snapshot->anyTextureOverridePreRuntimeEffect =
 		AnyRuntimeEffectInMap(textureOverridePreRuntimeEffect);
@@ -3317,6 +3317,7 @@ public:
 	UINT stride = 0;
 	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
 	bool transitionToIa = false;
+	bool isPersistentUav = false;
 	D3D12_RESOURCE_STATES stateBefore = D3D12_RESOURCE_STATE_COMMON;
 	bool retained = false;
 };

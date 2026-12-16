@@ -217,10 +217,14 @@ public:
 	std::optional<bool> depthStencilStateMerge;
 	std::optional<bool> alphaToCoverage;
 	bool callerGraphics = false;
+	bool inlineGraphics = false;
+	bool deferToRenderPassEnd = false;
 	bool localComputeIniParams = false;
 	int iniParamsRegister = migoto::DefaultIniParamsRegister;
 	unsigned blendFactorMask = 0;
 	std::array<float, 4> blendFactor{1.f, 1.f, 1.f, 1.f};
+	uint8_t rootConstMask = 0;
+	std::array<std::wstring, 4> rootConstExpressions{};
 	std::optional<unsigned> sampleMask;
 	DX12CustomShaderSamplerMode samplerMode = DX12CustomShaderSamplerMode::Default;
 	bool hasSamplerOverride = false;
@@ -421,6 +425,8 @@ public:
 		out->rasterizerStateMerge = readBool(L"rasterizer_state_merge");
 		out->blendStateMerge = readBool(L"blend_state_merge");
 		out->depthStencilStateMerge = readBool(L"depth_stencil_state_merge");
+		if (enumSetting(L"defer") == L"end_render_pass")
+			out->deferToRenderPassEnd = true;
 		if (const auto indep = readBool(L"independent_blend_enable"))
 			out->independentBlendEnable = *indep;
 		// Bare DX11-style depth/stencil shorthand if depth_enable/stencil_enable not set.
@@ -906,8 +912,42 @@ private:
 		if (k == L"fill" || k == L"cull" || k == L"front" || k == L"alpha_to_coverage")
 			return false; // BuildSpec reads the first nonempty entry.
 		if (k == L"scope") {
-			out->callerGraphics = !_wcsicmp(out->stateLines.back().second.c_str(), L"caller");
-			return out->callerGraphics;
+			const auto &val = out->stateLines.back().second;
+			out->callerGraphics = !_wcsicmp(val.c_str(), L"caller");
+			out->inlineGraphics = !_wcsicmp(val.c_str(), L"inline");
+			return out->callerGraphics || out->inlineGraphics;
+		}
+		if (k.starts_with(L"write_mask[") && k.size() == 13 && k[12] == L']' &&
+			k[11] >= L'0' && k[11] <= L'7') {
+			const unsigned rt = k[11] - L'0';
+			const auto &text = out->stateLines.back().second;
+			uint8_t mask = 0;
+			if (!_wcsicmp(text.c_str(), L"all")) {
+				mask = 0xFu;
+			} else if (!_wcsicmp(text.c_str(), L"none") || text == L"0") {
+				mask = 0u;
+			} else {
+				wchar_t *end = nullptr;
+				const unsigned long parsed = std::wcstoul(text.c_str(), &end, 0);
+				if (end == text.c_str() || *end || parsed > 0xFu)
+					return false;
+				mask = static_cast<uint8_t>(parsed);
+			}
+			auto &dst = out->rtBlendSlots[rt];
+			dst.writeMask = mask;
+			dst.hasWriteMask = true;
+			out->rtBlendOverrideMask |= (1u << rt);
+			return true;
+		}
+		if (k.starts_with(L"root_const[") && k.size() == 13 && k[12] == L']' &&
+			k[11] >= L'0' && k[11] <= L'3') {
+			const unsigned idx = k[11] - L'0';
+			const auto &text = out->stateLines.back().second;
+			if (text.empty())
+				return false;
+			out->rootConstExpressions[idx] = text;
+			out->rootConstMask |= static_cast<uint8_t>(1u << idx);
+			return true;
 		}
 		if (k == L"compute_ini_params") {
 			out->localComputeIniParams = !_wcsicmp(out->stateLines.back().second.c_str(), L"local");
@@ -920,12 +960,14 @@ private:
 			const auto &text = out->stateLines.back().second;
 			wchar_t *end = nullptr;
 			const float factor = std::wcstof(text.c_str(), &end);
-			if (end == text.c_str() || *end || !std::isfinite(factor))
-				return false;
-			const unsigned component = k[13] - L'0';
-			out->blendFactor[component] = factor;
-			out->blendFactorMask |= 1u << component;
-			return true;
+			if (end != text.c_str() && !*end && std::isfinite(factor)) {
+				const unsigned component = k[13] - L'0';
+				out->blendFactor[component] = factor;
+				out->blendFactorMask |= 1u << component;
+			}
+			// Dynamic expressions (e.g. blend_factor[0] = $ttl_alpha) are evaluated
+			// at draw time by DX12CommandListExecutor::ApplyDynamicBlendFactorRenderState.
+			return !text.empty();
 		}
 
 		if (k == L"blend") {

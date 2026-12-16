@@ -1421,6 +1421,11 @@ bool DX12AuditResolveDirectSrvSlot(ID3D12Device *device, ID3D12GraphicsCommandLi
 }
 #endif
 
+bool DX12DirectDrawBatchBindsPipeline(const DX12DirectDrawBatch &batch)
+{
+	return !batch.tablesOnly;
+}
+
 void DX12BindDirectDrawBatch(ID3D12GraphicsCommandList *list, const DX12DirectDrawBatch &batch, size_t draw)
 {
 	DX12_PROF_STAGE_SCOPE(DirectDrawBind);

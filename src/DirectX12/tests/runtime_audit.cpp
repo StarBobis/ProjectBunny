@@ -1963,8 +1963,9 @@ void TestHuntingKeyBindings()
 		"fresh presses stay immediate in legacy files");
 	Require(poll(1170, {VK_NUMPAD2, VK_DECIMAL}) == mask(A::HuntNextCS) &&
 		!poll(1171, {VK_NUMPAD2, VK_DECIMAL, VK_LWIN}), "Decimal selects CS and Win suppresses defaults");
-	Require(poll(1200, {VK_F9, VK_F11, VK_F12}) ==
-		(mask(A::ShaderDump) | mask(A::ProfHudCycle) | mask(A::ProfHudFreeze)), "legacy diagnostic keys");
+	Require(poll(1200, {VK_F6, VK_F9, VK_F11, VK_F12}) ==
+		(mask(A::ModsToggle) | mask(A::ShaderDump) | mask(A::ProfHudCycle) | mask(A::ProfHudFreeze)),
+		"legacy diagnostic and master toggle keys");
 	poll(1300, {});
 
 	const std::wstring custom = L"next_pixelshader=R\nmark_pixelshader=R\nprevious_vertexshader=\n"
@@ -2009,6 +2010,7 @@ void TestHuntingKeyBindings()
 		{L"mark_vertexshader", A::HuntMarkVS}, {L"toggle_hunting", A::HuntToggle},
 		{L"done_hunting", A::HuntReset}, {L"analyse_frame", A::FrameAnalysis},
 		{L"monitor_performance", A::ProfHudCycle}, {L"freeze_performance_monitor", A::ProfHudFreeze},
+		{L"toggle_mods", A::ModsToggle},
 	};
 	std::wstring body = L"repeat_rate=0\n";
 	for (size_t i = 0; i < std::size(actions); ++i) {
@@ -2040,7 +2042,7 @@ void TestHuntingModes()
 	const auto root = directory / L"main.ini";
 	auto configure = [&](const char *mode) {
 		std::ofstream(root) << "[Hunting]\nhunting=" << mode << "\ntoggle_hunting=F16\n"
-			"reload_config=F15\nmonitor_performance=F14\nrepeat_rate=random(7)\n[Constants]\nglobal $at_load = hunting\n";
+			"reload_config=F15\nmonitor_performance=F14\ntoggle_mods=F13\nrepeat_rate=random(7)\n[Constants]\nglobal $at_load = hunting\n";
 	};
 	auto poll = [](int key) {
 		return DX12HuntingHotkeys::Instance().Poll([=](int vk) { return vk == key; }, GetTickCount64());
@@ -2058,8 +2060,10 @@ void TestHuntingModes()
 			DX12HuntIsEnabled() == (test.loaded == 1) && DX12HuntNeedsHotPath() == DX12HuntIsEnabled(),
 			"early Constants and active tracking agree with the installed mode");
 		poll(0);
-		Require(poll(VK_F15) == static_cast<LONG64>(Action::ModReload) && poll(VK_F14) == static_cast<LONG64>(Action::ProfHudCycle),
-			"reload and performance controls survive hard-disable");
+		Require(poll(VK_F15) == static_cast<LONG64>(Action::ModReload) &&
+			poll(VK_F14) == static_cast<LONG64>(Action::ProfHudCycle) &&
+			poll(VK_F13) == static_cast<LONG64>(Action::ModsToggle),
+			"reload, performance, and mods toggle controls survive hard-disable");
 		Require(poll(VK_F16) == (test.keys ? static_cast<LONG64>(Action::HuntToggle) : 0),
 			"only a registered Hunting toggle reaches dispatch");
 		// A toggle already queued before reload must also respect hard-disable.
@@ -2085,7 +2089,8 @@ void TestHuntingKeyDispatch(ID3D12PipelineState *pipeline, UINT64 csHash)
 {
 	const auto dir = CreateAuditFixtureDirectory(L"hunting-keys-", "create isolated Hunting config");
 	const auto root = dir / L"main.ini";
-	std::ofstream(root) << "[Hunting]\ntoggle_hunting=F2\nnext_computeshader=alt F3\ndone_hunting=F4\n"
+	std::ofstream(root) << "[Constants]\nglobal $present_tick = 0\n[Present]\n$present_tick = $present_tick + 1\n"
+		"[Hunting]\ntoggle_hunting=F2\nnext_computeshader=alt F3\ndone_hunting=F4\n"
 		"analyse_frame=F5\nrepeat_rate=0\n";
 	Require(!DX12HuntIsEnabled() && DX12ModRuntimeLoad(root.c_str()), "load live Hunting bindings");
 	auto poll = [](std::initializer_list<int> keys) {
@@ -2107,10 +2112,30 @@ void TestHuntingKeyDispatch(ID3D12PipelineState *pipeline, UINT64 csHash)
 	Require(poll({VK_F4}), "rebound done_hunting dispatched");
 	DX12HuntComposeOverlayText(overlay, std::size(overlay));
 	Require(wcsstr(overlay, expected) == nullptr && wcsstr(overlay, L"CS:0/0"), "reset ends the focused search");
-	std::ofstream(root, std::ios::app) << "toggle_hunting=F6\n";
+	// Default toggle_mods=F6 works while hunting is on/off without touching hunting state,
+	// and also suspends [Present] execution until re-enabled.
+	DX12PresentCall togglePresentCall;
+	MigotoCommandVmUtils::State toggleVm;
+	DX12ModRunPresentPhase(nullptr, togglePresentCall, false);
+	const double ticksBeforeOff = toggleVm.Evaluate(L"$present_tick");
+	Require(ticksBeforeOff >= 1.0, "Present runs while modsMasterEnabled is true");
+	poll({});
+	Require(poll({VK_F6}) && !DX12RuntimeState::IsModsMasterEnabled() && DX12ModGetHotPathFlags() == 0,
+		"default F6 master toggle suspends mod hot-path flags");
+	Require(!DX12ModRunPresentPhase(nullptr, togglePresentCall, false) &&
+		toggleVm.Evaluate(L"$present_tick") == ticksBeforeOff,
+		"F6 master toggle suspends [Present] execution");
+	poll({});
+	Require(poll({VK_F6}) && DX12RuntimeState::IsModsMasterEnabled(),
+		"second F6 press restores modsMasterEnabled");
+	DX12ModRunPresentPhase(nullptr, togglePresentCall, false);
+	Require(toggleVm.Evaluate(L"$present_tick") == ticksBeforeOff + 1.0,
+		"restoring modsMasterEnabled resumes [Present] execution");
+	std::ofstream(root, std::ios::app) << "toggle_hunting=F6\ntoggle_mods=F7\n";
 	Require(DX12ModRuntimeReload(), "publish rebound key on reload");
 	poll({});
-	Require(!poll({VK_F2}) && poll({VK_F6}) && !DX12HuntIsEnabled(), "new binding replaces the old one");
+	Require(!poll({VK_F2}) && poll({VK_F6}) && !DX12HuntIsEnabled() && DX12RuntimeState::IsModsMasterEnabled(),
+		"new binding replaces the old one");
 	std::filesystem::remove(root);
 	std::filesystem::remove(dir);
 }
@@ -2124,7 +2149,7 @@ void TestWipeUserConfig()
 	const auto second = dir / L"second.ini";
 	auto configure = [&](const char *owner, const char *include = "") {
 		std::ofstream(root) << "[Include]\nuser_config=" << owner << "\n" << include <<
-			"[Hunting]\nreload_config=no_modifiers F6\nwipe_user_config=ctrl alt no_shift F7\n"
+			"[Hunting]\nreload_config=no_modifiers F6\ntoggle_mods=\nwipe_user_config=ctrl alt no_shift F7\n"
 			"[Constants]\nglobal persist $choice=3\nglobal locked $fixed=7\n";
 	};
 	auto press = [](std::initializer_list<int> keys) {
@@ -10377,11 +10402,40 @@ void TestNamedResourceExtents(ID3D12Device *device, ID3D12Device *wrapped, const
 	const std::wstring levels = L"ResourceLocalOnly->array + ResourceLocalOnly->mips + random(1)";
 	Require(vm.Evaluate(levels, L"MissingScope") == 0 && GetExpressionRandomSampleCount() == samples + 1,
 		"undeclared array and mip getters fail before taking a sample");
-	std::ofstream(child, std::ios::app) << "array=3\nmips=9\n";
+	std::ofstream(child, std::ios::app) << "array=3\nmips=9\n"
+		<< "[ResourceDrawSlot]\nalias_scope=draw\n"
+		<< "[CommandListBindDrawSlot]\nResourceDrawSlot = ref ResourceLocalOnly\n"
+		<< "[CommandListClearDrawSlot]\nResourceDrawSlot = null\n";
 	check(file.filename().string(), true);
 	const double rebound = vm.Evaluate(levels, L"Extent-Mod");
 	Require(rebound >= 12 && rebound <= 13 && GetExpressionRandomSampleCount() == samples + 2,
 		"cached array and mip getters use the reloaded declaration in its own scope");
+	{
+		DX12ModIaReplacement resA, resB;
+		DX12CommandListExecutor execA(device, native, ia, {}, &resA);
+		DX12CommandListExecutor execB(device, native, ia, {}, &resB);
+		execA.SetExecutionMode(true, true);
+		execB.SetExecutionMode(true, true);
+		const auto snap = CommandExecutionRuntimeSnapshotTlsRef();
+		Require(snap != nullptr, "runtime snapshot loaded for draw-scoped alias test");
+		const auto bindIt = snap->commandLists.find(L"CommandList\\Extent-Mod\\BindDrawSlot");
+		const auto clearIt = snap->commandLists.find(L"CommandList\\Extent-Mod\\ClearDrawSlot");
+		Require(bindIt != snap->commandLists.end() && clearIt != snap->commandLists.end(),
+			"draw-scoped alias test command lists exist in snapshot");
+		Require(execA.mVm.Evaluate(L"ResourceDrawSlot->width", L"Extent-Mod") == ResourcePropertyResult::RESOURCE_NOT_FOUND,
+			"unset draw-scoped alias reports RESOURCE_NOT_FOUND");
+		Require(execA.RunCommandList(*bindIt->second, 0, false, nullptr, false),
+			"draw-scoped alias bind command list runs");
+		Require(execA.mVm.Evaluate(L"ResourceDrawSlot->width", L"Extent-Mod") == 7,
+			"draw-scoped alias resolves target property within the same executor");
+		Require(execB.mVm.Evaluate(L"ResourceDrawSlot->width", L"Extent-Mod") == ResourcePropertyResult::RESOURCE_NOT_FOUND,
+			"draw-scoped alias stays isolated from concurrent or subsequent executors");
+		Require(gResourceAliases.Resolve(L"Resource\\Extent-Mod\\DrawSlot") == L"Resource\\Extent-Mod\\DrawSlot",
+			"draw-scoped alias never mutates global gResourceAliases");
+		Require(execA.RunCommandList(*clearIt->second, 0, false, nullptr, false) &&
+			execA.mVm.Evaluate(L"ResourceDrawSlot->width", L"Extent-Mod") == ResourcePropertyResult::RESOURCE_NOT_FOUND,
+			"clearing a draw-scoped alias resets it back to RESOURCE_NOT_FOUND");
+	}
 	const std::wstring format = L"ResourceFormatFresh->format + random(1)";
 	const auto beforeFormat = GetExpressionRandomSampleCount();
 	Require(vm.Evaluate(L"random(1) + ResourceUnboundMatch->getmatchformat", L"Extent-Mod") == 0 &&
@@ -14795,6 +14849,176 @@ static void TestRecordingConditions()
 	puts("PASS compiled recording conditions");
 }
 
+static void TestPerRtBlendAndDynamicBlendFactor()
+{
+	// 1. Per-RT blend[0] promotes IndependentBlendEnable and leaves RT1 untouched.
+	Bunny::CommandListConfig cfg;
+	cfg.section = L"CustomShaderTTLBlend";
+	Bunny::CommandListAction a1;
+	a1.kind = Bunny::CommandListActionKind::SetRenderState;
+	a1.key = L"scope";
+	a1.value = L"caller";
+	Bunny::CommandListAction a2;
+	a2.kind = Bunny::CommandListActionKind::SetRenderState;
+	a2.key = L"blend[0]";
+	a2.value = L"ADD BLEND_FACTOR INV_BLEND_FACTOR";
+	Bunny::CommandListAction a3;
+	a3.kind = Bunny::CommandListActionKind::SetRenderState;
+	a3.key = L"depth_write_mask";
+	a3.value = L"zero";
+	Bunny::CommandListAction a4;
+	a4.kind = Bunny::CommandListActionKind::SetRenderState;
+	a4.key = L"blend_factor[0]";
+	a4.value = L"$ttl_alpha";
+	cfg.actions = {a1, a2, a3, a4};
+
+	Bunny::DX12CustomShaderElementSpec spec;
+	Bunny::IniNumericParseContext ctx{};
+	Require(Bunny::DX12CustomShaderElementParser::BuildSpec(cfg, &spec, ctx),
+		"blend[0] + dynamic blend_factor[0] spec should parse cleanly");
+	Require(spec.callerGraphics && (spec.rtBlendOverrideMask & 1u) != 0u && spec.rtBlendSlots[0].hasBlend,
+		"rtBlendSlots[0] should be populated");
+	Require(spec.blendFactorMask == 0u,
+		"dynamic blend_factor[0] expression must not bake a static blendFactorMask");
+
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
+	desc.NumRenderTargets = 3;
+	desc.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+	desc.RTVFormats[1] = DXGI_FORMAT_R8G8B8A8_UNORM;
+	desc.RTVFormats[2] = DXGI_FORMAT_R32_UINT;
+	desc.BlendState.IndependentBlendEnable = FALSE;
+	desc.BlendState.RenderTarget[0].BlendEnable = FALSE;
+	desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+	desc.DepthStencilState.DepthEnable = TRUE;
+	desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+
+	Require(Bunny::DX12CustomShaderPipelineAssembler::MergeCallerDrawState(spec, desc),
+		"MergeCallerDrawState should accept blend[0] + dynamic blend_factor");
+	Require(desc.BlendState.IndependentBlendEnable == TRUE,
+		"blend[0] must promote IndependentBlendEnable");
+	Require(desc.BlendState.RenderTarget[0].BlendEnable == TRUE &&
+		desc.BlendState.RenderTarget[0].SrcBlend == D3D12_BLEND_BLEND_FACTOR &&
+		desc.BlendState.RenderTarget[0].DestBlend == D3D12_BLEND_INV_BLEND_FACTOR,
+		"RT0 should use BLEND_FACTOR / INV_BLEND_FACTOR");
+	Require(desc.BlendState.RenderTarget[1].BlendEnable == FALSE &&
+		desc.BlendState.RenderTarget[2].BlendEnable == FALSE,
+		"RT1 and RT2 must remain unblended");
+	Require(desc.DepthStencilState.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ZERO,
+		"depth_write_mask=zero must disable depth writes");
+
+	// 2. All-RT blend on mixed float + integer MRT must guard integer RT2.
+	Bunny::CommandListConfig allRtCfg;
+	allRtCfg.section = L"CustomShaderAllRtBlend";
+	Bunny::CommandListAction b2;
+	b2.kind = Bunny::CommandListActionKind::SetRenderState;
+	b2.key = L"blend";
+	b2.value = L"ADD SRC_ALPHA INV_SRC_ALPHA";
+	allRtCfg.actions = {a1, b2};
+	Bunny::DX12CustomShaderElementSpec allRtSpec;
+	Require(Bunny::DX12CustomShaderElementParser::BuildSpec(allRtCfg, &allRtSpec, ctx),
+		"all-RT blend spec should parse");
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC mrtDesc{};
+	mrtDesc.NumRenderTargets = 3;
+	mrtDesc.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+	mrtDesc.RTVFormats[1] = DXGI_FORMAT_R8G8B8A8_UNORM;
+	mrtDesc.RTVFormats[2] = DXGI_FORMAT_R32_UINT;
+	mrtDesc.BlendState.IndependentBlendEnable = FALSE;
+	Require(Bunny::DX12CustomShaderPipelineAssembler::MergeCallerDrawState(allRtSpec, mrtDesc),
+		"MergeCallerDrawState should succeed on mixed float + integer MRT");
+	Require(mrtDesc.BlendState.IndependentBlendEnable == TRUE &&
+		mrtDesc.BlendState.RenderTarget[0].BlendEnable == TRUE &&
+		mrtDesc.BlendState.RenderTarget[1].BlendEnable == TRUE &&
+		mrtDesc.BlendState.RenderTarget[2].BlendEnable == FALSE,
+		"integer RT2 must stay BlendEnable=FALSE to prevent CreateGraphicsPipelineState failure");
+
+	// 3. defer = end_render_pass is accepted by MergeCallerDrawState, and blend[1] stays disabled on 1-RT passes.
+	Bunny::CommandListConfig deferCfg;
+	deferCfg.section = L"CustomShaderTTLDefer";
+	Bunny::CommandListAction cDefer;
+	cDefer.kind = Bunny::CommandListActionKind::SetRenderState;
+	cDefer.key = L"defer";
+	cDefer.value = L"end_render_pass";
+	Bunny::CommandListAction cBlend1;
+	cBlend1.kind = Bunny::CommandListActionKind::SetRenderState;
+	cBlend1.key = L"blend[1]";
+	cBlend1.value = L"ADD BLEND_FACTOR INV_BLEND_FACTOR";
+	deferCfg.actions = {a1, a2, cBlend1, a3, a4, cDefer};
+	Bunny::DX12CustomShaderElementSpec deferSpec;
+	Require(Bunny::DX12CustomShaderElementParser::BuildSpec(deferCfg, &deferSpec, ctx),
+		"defer=end_render_pass + blend[0/1] spec should parse");
+	Require(deferSpec.deferToRenderPassEnd, "deferSpec.deferToRenderPassEnd must be true");
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC singleRtDesc{};
+	singleRtDesc.NumRenderTargets = 1;
+	singleRtDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+	singleRtDesc.BlendState.IndependentBlendEnable = FALSE;
+	Require(Bunny::DX12CustomShaderPipelineAssembler::MergeCallerDrawState(deferSpec, singleRtDesc),
+		"MergeCallerDrawState must accept defer=end_render_pass without rejecting caller state");
+	Require(singleRtDesc.BlendState.RenderTarget[0].BlendEnable == TRUE &&
+		singleRtDesc.BlendState.RenderTarget[1].BlendEnable == FALSE,
+		"unbound RT1 (DXGI_FORMAT_UNKNOWN) must force BlendEnable=FALSE on 1-RT passes");
+
+	// 4. Depth-only pass (NumRenderTargets == 0) must disable BlendEnable on all slots.
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC depthOnlyDesc{};
+	depthOnlyDesc.NumRenderTargets = 0;
+	depthOnlyDesc.BlendState.IndependentBlendEnable = FALSE;
+	Require(Bunny::DX12CustomShaderPipelineAssembler::MergeCallerDrawState(deferSpec, depthOnlyDesc),
+		"MergeCallerDrawState must accept depth-only pass");
+	Require(depthOnlyDesc.BlendState.RenderTarget[0].BlendEnable == FALSE &&
+		depthOnlyDesc.BlendState.RenderTarget[1].BlendEnable == FALSE,
+		"depth-only pass (NumRenderTargets=0) must force BlendEnable=FALSE");
+	puts("PASS per-RT blend[N] and integer MRT guard");
+}
+
+static void TestLightOutputViewLifetime(ID3D12Device *device)
+{
+	const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 4, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	ComPtr<ID3D12DescriptorHeap> heap;
+	Check(device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&heap)));
+	const UINT stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+	const auto base = heap->GetCPUDescriptorHandleForHeapStart();
+	auto handleAt = [&](UINT idx) { return D3D12_CPU_DESCRIPTOR_HANDLE{ base.ptr + SIZE_T(idx) * stride }; };
+
+	D3D12_HEAP_PROPERTIES hp{ D3D12_HEAP_TYPE_DEFAULT };
+	D3D12_RESOURCE_DESC rd{};
+	rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+	rd.Width = 16;
+	rd.Height = 16;
+	rd.DepthOrArraySize = 1;
+	rd.MipLevels = 1;
+	rd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	rd.SampleDesc.Count = 1;
+	rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+	ComPtr<ID3D12Resource> texA, texB;
+	Check(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&texA)));
+	rd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+	Check(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&texB)));
+
+	DX12RecordLightOutputView(texA.Get(), DXGI_FORMAT_R8G8B8A8_UNORM, false, handleAt(0));
+	DX12RecordLightOutputView(texB.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, false, handleAt(1));
+	// Overlapping copy [0..1] -> [1..2] must not clobber slot 1 before copying it to slot 2.
+	DX12CopyLightOutputViewsSimple(device, 2, handleAt(1), handleAt(0), D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+	DX12DescriptorSummary s1{}, s2{};
+	Require(DX12LookupLightOutputView(handleAt(1).ptr, &s1) && s1.resource == texA.Get() &&
+		s1.viewFormat == static_cast<UINT>(DXGI_FORMAT_R8G8B8A8_UNORM),
+		"overlapping simple copy writes slot 0 -> slot 1");
+	Require(DX12LookupLightOutputView(handleAt(2).ptr, &s2) && s2.resource == texB.Get() &&
+		s2.viewFormat == static_cast<UINT>(DXGI_FORMAT_R16G16B16A16_FLOAT),
+		"overlapping simple copy preserves original slot 1 -> slot 2");
+
+	// Releasing texA must evict all light output view entries referencing it via the destruction sentinel.
+	texA.Reset();
+	DX12DescriptorSummary afterRelease{};
+	Require(!DX12LookupLightOutputView(handleAt(0).ptr, &afterRelease) &&
+		!DX12LookupLightOutputView(handleAt(1).ptr, &afterRelease),
+		"destroying resource automatically evicts its light output view entries");
+	Require(DX12LookupLightOutputView(handleAt(2).ptr, &afterRelease) && afterRelease.resource == texB.Get(),
+		"evicting texA preserves unrelated live texB entry");
+	DX12ForgetLightOutputViewsRange(base.ptr, base.ptr + SIZE_T(4) * stride);
+	Require(!DX12LookupLightOutputView(handleAt(2).ptr, &afterRelease),
+		"forgetting descriptor heap range clears remaining entries");
+	puts("PASS light output view overlapping copy and lifetime eviction");
+}
+
 int main(int argc, char **argv)
 {
 	try {
@@ -15258,6 +15482,8 @@ int main(int argc, char **argv)
 		TestNamedScalarWrites();
 		TestFlatPostBranchLocals();
 		TestUnaryMath();
+		TestPerRtBlendAndDynamicBlendFactor();
+		TestLightOutputViewLifetime(device.Get());
 		DpiProbe::Test();
 		TestFrameTiming();
 		TestRandomExpression();

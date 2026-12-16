@@ -1289,9 +1289,10 @@ static bool IsRenderStateKey(const std::wstring &value)
 		value == L"stencil_front" || value == L"stencil_back" || value == L"stencil_ref" ||
 		value == L"depth_bias" || value == L"depth_bias_clamp" || value == L"slope_scaled_depth_bias" ||
 		value == L"multisample_enable" || value == L"antialiased_line_enable" ||
-		value == L"scissor_enable" || value == L"rasterizer_state_merge" ||
+		value == L"scissor_enable" || value == L"rasterizer_state_merge" || value == L"defer" ||
 		value.starts_with(L"blend_factor[") ||
-		isIndexedRtKey(L"blend") || isIndexedRtKey(L"alpha") || isIndexedRtKey(L"mask");
+		isIndexedRtKey(L"blend") || isIndexedRtKey(L"alpha") || isIndexedRtKey(L"mask") ||
+		value.starts_with(L"write_mask[") || value.starts_with(L"root_const[");
 }
 
 static void AppendRunList(const std::wstring &value, std::vector<std::wstring> *lists);
@@ -4534,6 +4535,7 @@ public:
 	bool publishRecordingComputeBuffer = false;
 	bool fullWriteComputeBuffer = false;
 	bool modeUav = false;
+	bool drawLocalAlias = false;
 };
 
 using ResourceMap = std::unordered_map<std::wstring, ResourceConfig>;
@@ -5383,6 +5385,9 @@ inline NamedFrameLimits MigotoResourceParser::ParseSections(IniDocument &ini, Re
 				const auto scope = IniDocumentText::ToLower(IniDocumentText::Trim(entry.value));
 				config.publishRecordingComputeBuffer = scope == L"command_list";
 				config.recordingComputeResource = scope == L"recording" || config.publishRecordingComputeBuffer;
+			} else if (key == L"alias_scope") {
+				const auto scope = IniDocumentText::ToLower(IniDocumentText::Trim(entry.value));
+				config.drawLocalAlias = scope == L"draw";
 			} else if (key == L"compute_full_write") {
 				config.fullWriteComputeBuffer = IniDocumentText::Trim(entry.value) == L"1";
 			} else if (key == L"mode") {

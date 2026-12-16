@@ -76,7 +76,7 @@ public:
 	// default linear clamp sampler the wrapper provided on DX11.
 	static constexpr UINT kStaticSamplerRegister = 0;
 
-	static HRESULT SerializeRootSignature(ID3DBlob **signature, ID3DBlob **errorBlob)
+	static HRESULT SerializeSharedRootSignature(bool includeRootConstants, ID3DBlob **signature, ID3DBlob **errorBlob)
 	{
 		if (!signature)
 			return E_INVALIDARG;
@@ -108,11 +108,17 @@ public:
 		range.RegisterSpace = 0;
 		range.OffsetInDescriptorsFromTableStart = 0;
 
-		D3D12_ROOT_PARAMETER parameter = {};
-		parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-		parameter.DescriptorTable.NumDescriptorRanges = 1;
-		parameter.DescriptorTable.pDescriptorRanges = &range;
-		parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+		D3D12_ROOT_PARAMETER parameters[2] = {};
+		parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+		parameters[0].DescriptorTable.NumDescriptorRanges = 1;
+		parameters[0].DescriptorTable.pDescriptorRanges = &range;
+		parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+		parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+		parameters[1].Constants.ShaderRegister = 0;
+		parameters[1].Constants.RegisterSpace = 0;
+		parameters[1].Constants.Num32BitValues = 4;
+		parameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
 		D3D12_STATIC_SAMPLER_DESC sampler = {};
 		sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
@@ -130,13 +136,23 @@ public:
 		sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
 		D3D12_ROOT_SIGNATURE_DESC desc = {};
-		desc.NumParameters = 1;
-		desc.pParameters = &parameter;
+		desc.NumParameters = includeRootConstants ? 2u : 1u;
+		desc.pParameters = parameters;
 		desc.NumStaticSamplers = 1;
 		desc.pStaticSamplers = &sampler;
 		desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
 
 		return sSerialize(&desc, D3D_ROOT_SIGNATURE_VERSION_1, signature, errorBlob);
+	}
+
+	static HRESULT SerializeRootSignature(ID3DBlob **signature, ID3DBlob **errorBlob)
+	{
+		return SerializeSharedRootSignature(false, signature, errorBlob);
+	}
+
+	static HRESULT SerializeRootSignatureWithConstants(ID3DBlob **signature, ID3DBlob **errorBlob)
+	{
+		return SerializeSharedRootSignature(true, signature, errorBlob);
 	}
 
 	static HRESULT SerializeCustomRootSignature(
@@ -393,7 +409,8 @@ public:
 		unsigned rtIdx = 0;
 		if (DX12CustomShaderElementParser::ParseRtIndexedKey(key, L"blend", &rtIdx) ||
 			DX12CustomShaderElementParser::ParseRtIndexedKey(key, L"alpha", &rtIdx) ||
-			DX12CustomShaderElementParser::ParseRtIndexedKey(key, L"mask", &rtIdx))
+			DX12CustomShaderElementParser::ParseRtIndexedKey(key, L"mask", &rtIdx) ||
+			key.starts_with(L"write_mask[") || key.starts_with(L"root_const["))
 			return true;
 		return key == L"scope" || key == L"fill" || key == L"cull" || key == L"front" ||
 			key == L"depth_enable" || key == L"stencil_enable" || key == L"depth_write_mask" || key == L"depth_func" ||
@@ -404,12 +421,65 @@ public:
 			key == L"alpha_to_coverage" || key == L"independent_blend_enable" || key == L"sample_mask" ||
 			key == L"depth_clip_enable" || key == L"depth_bias" || key == L"depth_bias_clamp" ||
 			key == L"slope_scaled_depth_bias" || key == L"multisample_enable" || key == L"antialiased_line_enable" ||
-			key == L"scissor_enable" || key == L"rasterizer_state_merge" ||
+			key == L"scissor_enable" || key == L"rasterizer_state_merge" || key == L"defer" ||
 			key == L"blend_state_merge" || key == L"depth_stencil_state_merge" ||
 			key == L"sampler" || key == L"flags" || key == L"so_decl" || key == L"stream_output" ||
 			key == L"so_stride" || key == L"so_rasterized_stream" ||
 			key == L"od" || (key.size() == 2 && key[0] == L'o' && key[1] >= L'0' && key[1] <= L'7') ||
 			key.starts_with(L"blend_factor[");
+	}
+
+	static bool IsBlendableRtvFormat(DXGI_FORMAT fmt)
+	{
+		switch (fmt) {
+		case DXGI_FORMAT_UNKNOWN:
+		case DXGI_FORMAT_R32G32B32A32_UINT:
+		case DXGI_FORMAT_R32G32B32A32_SINT:
+		case DXGI_FORMAT_R32G32B32_UINT:
+		case DXGI_FORMAT_R32G32B32_SINT:
+		case DXGI_FORMAT_R16G16B16A16_UINT:
+		case DXGI_FORMAT_R16G16B16A16_SINT:
+		case DXGI_FORMAT_R32G32_UINT:
+		case DXGI_FORMAT_R32G32_SINT:
+		case DXGI_FORMAT_R10G10B10A2_UINT:
+		case DXGI_FORMAT_R8G8B8A8_UINT:
+		case DXGI_FORMAT_R8G8B8A8_SINT:
+		case DXGI_FORMAT_R16G16_UINT:
+		case DXGI_FORMAT_R16G16_SINT:
+		case DXGI_FORMAT_R32_UINT:
+		case DXGI_FORMAT_R32_SINT:
+		case DXGI_FORMAT_R8G8_UINT:
+		case DXGI_FORMAT_R8G8_SINT:
+		case DXGI_FORMAT_R16_UINT:
+		case DXGI_FORMAT_R16_SINT:
+		case DXGI_FORMAT_R8_UINT:
+		case DXGI_FORMAT_R8_SINT:
+			return false;
+		default:
+			return true;
+		}
+	}
+
+	// Guard against enabling blend on integer/non-blendable or unbound RT formats (D3D12 rejects PSO creation).
+	static void SanitizeBlendStateForRenderTargets(D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc)
+	{
+		if (desc.BlendState.RenderTarget[0].BlendEnable &&
+			!desc.BlendState.IndependentBlendEnable && desc.NumRenderTargets > 1) {
+			for (UINT i = 1; i < desc.NumRenderTargets && i < 8; ++i) {
+				if (!IsBlendableRtvFormat(desc.RTVFormats[i])) {
+					for (UINT j = 1; j < 8; ++j)
+						desc.BlendState.RenderTarget[j] = desc.BlendState.RenderTarget[0];
+					desc.BlendState.IndependentBlendEnable = TRUE;
+					break;
+				}
+			}
+		}
+		const UINT rtLimit = desc.BlendState.IndependentBlendEnable ? 8u : 1u;
+		for (UINT i = 0; i < rtLimit; ++i) {
+			const DXGI_FORMAT fmt = i < desc.NumRenderTargets ? desc.RTVFormats[i] : DXGI_FORMAT_UNKNOWN;
+			if (desc.BlendState.RenderTarget[i].BlendEnable && !IsBlendableRtvFormat(fmt))
+				desc.BlendState.RenderTarget[i].BlendEnable = FALSE;
+		}
 	}
 
 	static bool MergeCallerDrawState(const DX12CustomShaderElementSpec &spec, D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc,
@@ -537,6 +607,7 @@ public:
 					desc.BlendState.RenderTarget[i]);
 			}
 		}
+		SanitizeBlendStateForRenderTargets(desc);
 		const bool hasTessellation = (spec.hasStage[1] && _wcsicmp(spec.stageFiles[1].c_str(), L"null") != 0) ||
 			(spec.hasStage[2] && _wcsicmp(spec.stageFiles[2].c_str(), L"null") != 0) ||
 			(desc.HS.BytecodeLength && (!spec.hasStage[1] || _wcsicmp(spec.stageFiles[1].c_str(), L"null") != 0)) ||
@@ -662,6 +733,7 @@ public:
 			desc->RTVFormats[i] = DXGI_FORMAT_UNKNOWN;
 		desc->SampleDesc.Count = 1;
 		desc->SampleDesc.Quality = 0;
+		SanitizeBlendStateForRenderTargets(*desc);
 	}
 
 private:
