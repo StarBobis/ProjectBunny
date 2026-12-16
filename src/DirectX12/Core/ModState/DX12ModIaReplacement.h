@@ -442,6 +442,7 @@ public:
 		std::vector<float> callerIniParams;
 		D3D12_PRIMITIVE_TOPOLOGY callerTopology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
 		bool requiresCallerPipeline = false;
+		bool deferToRenderPassEnd = false;
 		std::array<float, 4> blendFactor{};
 		unsigned blendFactorMask = 0;
 		std::optional<UINT> stencilRef;
@@ -464,6 +465,10 @@ public:
 			UINT drawStart = 0;
 			UINT instanceCount = 1;
 			UINT firstInstance = 0;
+			bool hasRecordedViewport = false;
+			D3D12_VIEWPORT recordedViewport{};
+			bool hasRecordedScissor = false;
+			D3D12_RECT recordedScissor{};
 		};
 
 		std::shared_ptr<const OutputOverrideState> outputOverride;

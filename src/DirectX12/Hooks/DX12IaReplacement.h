@@ -704,13 +704,51 @@ public:
 			const auto &draw = replacement.draws[index];
 			if (draw.beforeOriginal != beforeOriginal)
 				continue;
+			const auto ensureDeferredOmPassResolved = [](DX12SimulateContext *st) {
+				if (!st->inRenderPass && !st->deferredPassResourcesResolved) {
+					st->deferredPassResourcesResolved = true;
+					st->deferredPassRtv0Resource = nullptr;
+					st->deferredPassDsvResource = nullptr;
+					std::array<SIZE_T, 2> handles{ st->omFirstRtv.ptr, st->omDsv.ptr };
+					std::array<DX12DescriptorSummary, 2> summaries{};
+					std::array<uint8_t, 2> found{};
+					DX12FindDescriptorSummariesByCpuHandle(handles.data(), handles.size(), summaries.data(), found.data());
+					for (size_t i = 0; i < handles.size(); ++i) {
+						if (!found[i] && handles[i] && DX12LookupLightOutputView(handles[i], &summaries[i]))
+							found[i] = 1;
+					}
+					if (found[0] && summaries[0].kind == "RTV")
+						st->deferredPassRtv0Resource = summaries[0].resource;
+					if (found[1] && summaries[1].kind == "DSV")
+						st->deferredPassDsvResource = summaries[1].resource;
+				}
+			};
 			if (draw.clearRenderTarget) {
 				const auto &op = *draw.clearRenderTarget;
 				if (op.resource && op.rtv.ptr) {
-					if (auto *st = DX12CommandListRuntime::GetStatePtrFast(commandList)) {
+					auto *st = DX12CommandListRuntime::GetStatePtrFast(commandList);
+					if (st) {
 						DX12RetainRecordedPipelineObject(commandList, st, op.resource.Get());
 						if (op.heap)
 							DX12RetainRecordedPipelineObject(commandList, st, op.heap.Get());
+					}
+					if (draw.deferToRenderPassEnd && st && !st->inRenderPass && st->omColorTargetCount > 0) {
+						ensureDeferredOmPassResolved(st);
+						auto clearOp = draw.clearRenderTarget;
+						st->deferredRenderPassDraws.push_back([clearOp](ID3D12GraphicsCommandList *list) {
+							D3D12_RESOURCE_BARRIER b{};
+							b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+							b.Transition = { clearOp->resource.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+								clearOp->restoreState, D3D12_RESOURCE_STATE_RENDER_TARGET };
+							if (clearOp->restoreState != D3D12_RESOURCE_STATE_RENDER_TARGET)
+								list->ResourceBarrier(1, &b);
+							list->ClearRenderTargetView(clearOp->rtv, clearOp->color, 0, nullptr);
+							if (clearOp->restoreState != D3D12_RESOURCE_STATE_RENDER_TARGET) {
+								std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+								list->ResourceBarrier(1, &b);
+							}
+						});
+						continue;
 					}
 					DX12InternalReplayScope replay;
 					D3D12_RESOURCE_BARRIER b{};
@@ -728,6 +766,23 @@ public:
 				continue;
 			}
 			if (draw.inlineCustomDraw) {
+				if (draw.deferToRenderPassEnd) {
+					if (auto *st = DX12CommandListRuntime::GetStatePtrFast(commandList);
+						st && (st->inRenderPass ? st->renderPassColorTargetCount > 0 : st->omColorTargetCount > 0)) {
+						ensureDeferredOmPassResolved(st);
+						for (const auto &[slot, view] : draw.inlineCustomDraw->textureSlots) {
+							if (view && view->resource)
+								DX12RetainRecordedPipelineObject(commandList, st, view->resource.Get());
+							if (view && view->heap)
+								DX12RetainRecordedPipelineObject(commandList, st, view->heap.Get());
+						}
+						auto inlineOp = draw.inlineCustomDraw;
+						st->deferredRenderPassDraws.push_back([inlineOp](ID3D12GraphicsCommandList *list) {
+							DX12ModExecuteInlineCustomDraw(list, *inlineOp);
+						});
+						continue;
+					}
+				}
 				DX12ModExecuteInlineCustomDraw(commandList, *draw.inlineCustomDraw);
 				continue;
 			}
@@ -772,6 +827,271 @@ public:
 				activeIaOverride = draw.iaOverride.get();
 				if (activeIaOverride)
 					ApplyIaOverrideViews(commandList, callbacks, *activeIaOverride);
+			}
+
+			if (draw.deferToRenderPassEnd && !draw.indirect && !fromCallerIndirect) {
+				if (auto *st = DX12CommandListRuntime::GetStatePtrFast(commandList);
+					st && (st->inRenderPass ? st->renderPassColorTargetCount > 0 : st->omColorTargetCount > 0)) {
+					ensureDeferredOmPassResolved(st);
+					const UINT instanceCount = draw.explicitInstances ? draw.instanceCount : (originalDraw ? originalDraw->instanceCount : 0);
+					const UINT firstInstance = draw.explicitInstances ? draw.firstInstance : (originalDraw ? originalDraw->firstInstance : 0);
+					ID3D12PipelineState *pso = draw.callerPipeline ? draw.callerPipeline.Get() : st->BoundPipeline();
+					if (!pso || (draw.requiresCallerPipeline && !draw.callerPipeline))
+						continue;
+					DX12RetainRecordedPipelineObject(commandList, st, pso);
+					ID3D12RootSignature *rootSig =
+						(draw.callerRootSignature && draw.iniParamsRootParam == UINT_MAX)
+							? draw.callerRootSignature.Get()
+							: st->graphicsRootSignature;
+					if (rootSig)
+						DX12RetainRecordedPipelineObject(commandList, st, rootSig);
+					ID3D12DescriptorHeap *cbvHeap = st->cbvSrvUavHeap;
+					ID3D12DescriptorHeap *sampHeap = st->samplerHeap;
+					if (cbvHeap)
+						DX12RetainRecordedPipelineObject(commandList, st, cbvHeap);
+					if (sampHeap)
+						DX12RetainRecordedPipelineObject(commandList, st, sampHeap);
+					for (const auto &patch : draw.graphicsRootCbvPatches) {
+						if (patch.retainedResource)
+							DX12RetainRecordedPipelineObject(commandList, st, patch.retainedResource.Get());
+					}
+					const auto outputOverride = draw.outputOverride;
+					const bool unbindRts = draw.unbindRenderTargets;
+					if (outputOverride && outputOverride->Any()) {
+						for (const auto &heap : outputOverride->retainedHeaps) {
+							if (heap)
+								DX12RetainRecordedPipelineObject(commandList, st, heap.Get());
+						}
+						for (UINT slot = 0; slot < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; ++slot) {
+							if ((outputOverride->rtMask & (1u << slot)) && outputOverride->rtResources[slot])
+								DX12RetainRecordedPipelineObject(commandList, st, outputOverride->rtResources[slot].Get());
+						}
+						if (outputOverride->hasDepth && outputOverride->dsvResource)
+							DX12RetainRecordedPipelineObject(commandList, st, outputOverride->dsvResource.Get());
+					}
+					const auto uavBarriers = activeIaOverride ? activeIaOverride->uavIaBarriers : replacement.uavIaBarriers;
+					for (const auto &b : uavBarriers) {
+						if (b.resource)
+							DX12RetainRecordedPipelineObject(commandList, st, b.resource.Get());
+					}
+					std::shared_ptr<DX12OrderedDrawBatch> deferredSrvBatch;
+					if (orderedSrvPatches &&
+						((draw.orderedSrvPatches && !draw.orderedSrvPatches->empty()) || !replacement.drawSrvPatches.empty())) {
+						auto prepared = std::make_shared<DX12OrderedDrawBatch>();
+						if (DX12ModPrepareDeferredSrvBatch(commandList, replacement, draw, *prepared))
+							deferredSrvBatch = std::move(prepared);
+					}
+					const UINT64 tableMask = st->graphicsRootTableValidMask;
+					const UINT64 descMask = st->graphicsRootDescriptorValidMask;
+					const UINT64 constMask = st->graphicsRootConstantValidMask;
+					std::array<D3D12_GPU_DESCRIPTOR_HANDLE, MaxRootParameters> rootTables{};
+					for (UINT r = 0; r < MaxRootParameters; ++r) {
+						if (tableMask & (UINT64{1} << r))
+							rootTables[r] = st->graphicsRootTables[r].baseDescriptor;
+					}
+					std::array<RootDescriptorState, MaxRootParameters> rootDescs{};
+					for (UINT r = 0; r < MaxRootParameters; ++r) {
+						if (descMask & (UINT64{1} << r))
+							rootDescs[r] = st->graphicsRootDescriptors[r];
+					}
+					std::array<RootConstantsState, MaxRootParameters> rootConsts{};
+					for (UINT r = 0; r < MaxRootParameters; ++r) {
+						if (constMask & (UINT64{1} << r))
+							rootConsts[r] = st->graphicsRootConstants[r];
+					}
+					const auto cbvPatches = draw.graphicsRootCbvPatches;
+					auto blendFactor = st->blendFactor;
+					for (unsigned i = 0; i < blendFactor.size(); ++i) {
+						if (draw.blendFactorMask & (1u << i))
+							blendFactor[i] = draw.blendFactor[i];
+					}
+					std::optional<UINT> stencilRef = draw.stencilRef;
+					if (!stencilRef && st->stencilRefs)
+						stencilRef = (*st->stencilRefs)[0];
+					const UINT vpCount = (std::min)(st->viewportCount, static_cast<UINT>(D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE));
+					std::array<D3D12_VIEWPORT, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> viewports{};
+					if (draw.viewportOverride.has_value()) {
+						viewports[0] = *draw.viewportOverride;
+					} else if (vpCount > 0) {
+						std::copy_n(st->viewports, vpCount, viewports.begin());
+					}
+					const UINT effectiveVpCount = draw.viewportOverride.has_value() ? 1u : vpCount;
+					const UINT scCount = (std::min)(st->scissorRectCount, static_cast<UINT>(D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE));
+					std::array<D3D12_RECT, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> scissors{};
+					UINT effectiveScCount = scCount;
+					if (draw.scissorEnable.has_value() && !*draw.scissorEnable) {
+						effectiveScCount = (std::max)(1u, scCount);
+						for (UINT i = 0; i < effectiveScCount; ++i)
+							scissors[i] = { 0, 0, D3D12_VIEWPORT_BOUNDS_MAX, D3D12_VIEWPORT_BOUNDS_MAX };
+					} else if (scCount > 0) {
+						std::copy_n(st->scissorRects, scCount, scissors.begin());
+					}
+					const bool hasIb = st->ia.hasIndexBuffer;
+					const D3D12_INDEX_BUFFER_VIEW ibView = st->ia.indexBuffer;
+					std::array<bool, 32> hasVb{};
+					std::array<D3D12_VERTEX_BUFFER_VIEW, 32> vbViews{};
+					for (UINT s = 0; s < 32; ++s) {
+						hasVb[s] = st->ia.hasVertexBuffer[s];
+						vbViews[s] = st->ia.vertexBuffers[s];
+					}
+					const D3D12_PRIMITIVE_TOPOLOGY topology =
+						draw.callerTopology != D3D_PRIMITIVE_TOPOLOGY_UNDEFINED ? draw.callerTopology : st->ia.primitiveTopology;
+					const bool isIndexed = draw.indexed;
+					static std::atomic<unsigned> sDeferredLogCount{0};
+					if (sDeferredLogCount.fetch_add(1, std::memory_order_relaxed) < 20) {
+						const int srvMode = !deferredSrvBatch ? 0 : (deferredSrvBatch->direct ? 2 : 1);
+						const UINT activeRtCount = st->inRenderPass ? st->renderPassColorTargetCount : st->omColorTargetCount;
+						DX12_LOG_DEBUG("DX12DeferredPassDraw",
+							"callerPso=%p,boundPso=%p,bf=%.3f,bfMask=0x%x,srvMode=%d,outOv=%d,inRP=%d,suspends=%d,numRT=%u,rtv0=%p,dsv=%p,count=%u,start=%u,inst=%u",
+							draw.callerPipeline.Get(), st->BoundPipeline(), blendFactor[0], draw.blendFactorMask,
+							srvMode, (outputOverride && outputOverride->Any()) ? 1 : 0,
+							st->inRenderPass ? 1 : 0, st->renderPassSuspends ? 1 : 0, activeRtCount,
+							st->deferredPassRtv0Resource, st->deferredPassDsvResource,
+							count, start, instanceCount);
+					}
+					st->deferredRenderPassDraws.push_back(
+						[pso, cbvHeap, sampHeap, rootSig, tableMask, descMask, constMask,
+						 rootTables, rootDescs, rootConsts, cbvPatches, deferredSrvBatch,
+						 outputOverride, unbindRts, uavBarriers,
+						 blendFactor, stencilRef, viewports, effectiveVpCount, scissors, effectiveScCount,
+						 hasIb, ibView, hasVb, vbViews, topology, isIndexed,
+						 count, instanceCount, start, baseVertex, firstInstance](ID3D12GraphicsCommandList *list) {
+							std::optional<DX12OutputViews> restoreOutputs;
+							std::vector<D3D12_RESOURCE_BARRIER> rtExitBarriers;
+							if (unbindRts || (outputOverride && outputOverride->Any())) {
+								if (auto *liveSt = DX12CommandListRuntime::GetStatePtrFast(list);
+									liveSt && !liveSt->inRenderPass) {
+									const UINT64 gen = gDX12CallerOutputGeneration.load(std::memory_order_acquire);
+									const DX12OutputViews *cv = gen ? liveSt->callerOutputs.RestorableViews(gen) : nullptr;
+									DX12OutputViews baseViews{};
+									if (cv) {
+										baseViews = *cv;
+									} else {
+										baseViews.colorCount = liveSt->omColorTargetCount > 0 ? 1u : 0u;
+										if (baseViews.colorCount > 0)
+											baseViews.colors[0] = liveSt->omFirstRtv;
+										baseViews.depth = liveSt->omDsv;
+									}
+									restoreOutputs = baseViews;
+									DX12OutputViews merged = baseViews;
+									if (unbindRts) {
+										merged.colorCount = 0;
+										merged.colors = {};
+										merged.depth = {};
+									}
+									std::vector<D3D12_RESOURCE_BARRIER> rtEnterBarriers;
+									if (outputOverride && outputOverride->Any()) {
+										const auto &ov = *outputOverride;
+										for (UINT slot = 0; slot < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; ++slot) {
+											if (!(ov.rtMask & (1u << slot)))
+												continue;
+											merged.colors[slot] = ov.rts[slot];
+											if (ov.rts[slot].ptr && slot + 1 > merged.colorCount)
+												merged.colorCount = slot + 1;
+											if (ov.rtResources[slot] && ov.rtRestoreStates[slot] != D3D12_RESOURCE_STATE_RENDER_TARGET) {
+												D3D12_RESOURCE_BARRIER b{};
+												b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+												b.Transition = { ov.rtResources[slot].Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+													ov.rtRestoreStates[slot], D3D12_RESOURCE_STATE_RENDER_TARGET };
+												rtEnterBarriers.push_back(b);
+												std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+												rtExitBarriers.push_back(b);
+											}
+										}
+										while (merged.colorCount > 0 && !merged.colors[merged.colorCount - 1].ptr)
+											--merged.colorCount;
+										for (UINT slot = 0; slot < merged.colorCount; ++slot) {
+											if (!merged.colors[slot].ptr) {
+												merged.colorCount = slot;
+												break;
+											}
+										}
+										if (ov.hasDepth) {
+											merged.depth = ov.dsv;
+											if (ov.dsvResource && ov.dsvRestoreState != D3D12_RESOURCE_STATE_DEPTH_WRITE) {
+												D3D12_RESOURCE_BARRIER b{};
+												b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+												b.Transition = { ov.dsvResource.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+													ov.dsvRestoreState, D3D12_RESOURCE_STATE_DEPTH_WRITE };
+												rtEnterBarriers.push_back(b);
+												std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+												rtExitBarriers.push_back(b);
+											}
+										}
+									}
+									if (!rtEnterBarriers.empty())
+										list->ResourceBarrier(static_cast<UINT>(rtEnterBarriers.size()), rtEnterBarriers.data());
+									merged.Bind(list);
+								}
+							}
+							if (!uavBarriers.empty())
+								ApplyUavIaBarriers(list, uavBarriers, true);
+							ID3D12DescriptorHeap *heaps[2] = {};
+							UINT heapCount = 0;
+							if (cbvHeap)
+								heaps[heapCount++] = cbvHeap;
+							if (sampHeap)
+								heaps[heapCount++] = sampHeap;
+							if (heapCount > 0)
+								list->SetDescriptorHeaps(heapCount, heaps);
+							if (rootSig)
+								list->SetGraphicsRootSignature(rootSig);
+							for (UINT r = 0; r < MaxRootParameters; ++r) {
+								if (tableMask & (UINT64{1} << r))
+									list->SetGraphicsRootDescriptorTable(r, rootTables[r]);
+								if (descMask & (UINT64{1} << r)) {
+									const auto &d = rootDescs[r];
+									if (d.type == D3D12_ROOT_PARAMETER_TYPE_CBV)
+										list->SetGraphicsRootConstantBufferView(r, d.address);
+									else if (d.type == D3D12_ROOT_PARAMETER_TYPE_SRV)
+										list->SetGraphicsRootShaderResourceView(r, d.address);
+									else if (d.type == D3D12_ROOT_PARAMETER_TYPE_UAV)
+										list->SetGraphicsRootUnorderedAccessView(r, d.address);
+								}
+								if (constMask & (UINT64{1} << r)) {
+									const auto &c = rootConsts[r];
+									for (UINT w = 0; w < c.maxSet && w < 64; ++w) {
+										if (c.valueValid[w])
+											list->SetGraphicsRoot32BitConstant(r, c.values[w], w);
+									}
+								}
+							}
+							for (const auto &patch : cbvPatches)
+								list->SetGraphicsRootConstantBufferView(patch.rootParameterIndex, patch.gpuVa);
+							if (deferredSrvBatch)
+								DX12ModBindOrderedDrawBatch(list, *deferredSrvBatch, 0);
+							if (!(deferredSrvBatch && deferredSrvBatch->direct))
+								list->SetPipelineState(pso);
+							list->OMSetBlendFactor(blendFactor.data());
+							if (stencilRef)
+								list->OMSetStencilRef(*stencilRef);
+							if (effectiveVpCount > 0)
+								list->RSSetViewports(effectiveVpCount, viewports.data());
+							if (effectiveScCount > 0)
+								list->RSSetScissorRects(effectiveScCount, scissors.data());
+							if (topology != D3D_PRIMITIVE_TOPOLOGY_UNDEFINED)
+								list->IASetPrimitiveTopology(topology);
+							if (hasIb)
+								list->IASetIndexBuffer(&ibView);
+							for (UINT s = 0; s < 32; ++s) {
+								if (hasVb[s])
+									list->IASetVertexBuffers(s, 1, &vbViews[s]);
+							}
+							if (isIndexed)
+								list->DrawIndexedInstanced(count, instanceCount, start, baseVertex, firstInstance);
+							else
+								list->DrawInstanced(count, instanceCount, start, firstInstance);
+							if (deferredSrvBatch)
+								DX12ModRestoreOrderedDrawBatch(list, *deferredSrvBatch);
+							if (!uavBarriers.empty())
+								ApplyUavIaBarriers(list, uavBarriers, false);
+							if (restoreOutputs)
+								restoreOutputs->Bind(list);
+							if (!rtExitBarriers.empty())
+								list->ResourceBarrier(static_cast<UINT>(rtExitBarriers.size()), rtExitBarriers.data());
+						});
+					continue;
+				}
 			}
 
 			std::optional<DX12ModIaReplacement> drawSrvState;

@@ -1737,6 +1737,25 @@ static DXGI_FORMAT ResolveDepthResourceBackingFormat(DXGI_FORMAT depthFormat, DX
 	}
 }
 
+static DXGI_FORMAT ResolveTypedRtvFormat(DXGI_FORMAT format)
+{
+	switch (format) {
+	case DXGI_FORMAT_R8G8B8A8_TYPELESS: return DXGI_FORMAT_R8G8B8A8_UNORM;
+	case DXGI_FORMAT_B8G8R8A8_TYPELESS: return DXGI_FORMAT_B8G8R8A8_UNORM;
+	case DXGI_FORMAT_B8G8R8X8_TYPELESS: return DXGI_FORMAT_B8G8R8X8_UNORM;
+	case DXGI_FORMAT_R10G10B10A2_TYPELESS: return DXGI_FORMAT_R10G10B10A2_UNORM;
+	case DXGI_FORMAT_R16G16B16A16_TYPELESS: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+	case DXGI_FORMAT_R16G16_TYPELESS: return DXGI_FORMAT_R16G16_FLOAT;
+	case DXGI_FORMAT_R16_TYPELESS: return DXGI_FORMAT_R16_FLOAT;
+	case DXGI_FORMAT_R32G32B32A32_TYPELESS: return DXGI_FORMAT_R32G32B32A32_FLOAT;
+	case DXGI_FORMAT_R32G32_TYPELESS: return DXGI_FORMAT_R32G32_FLOAT;
+	case DXGI_FORMAT_R32_TYPELESS: return DXGI_FORMAT_R32_FLOAT;
+	case DXGI_FORMAT_R8_TYPELESS: return DXGI_FORMAT_R8_UNORM;
+	case DXGI_FORMAT_R8G8_TYPELESS: return DXGI_FORMAT_R8G8_UNORM;
+	default: return format;
+	}
+}
+
 bool DX12EnsureNamedRenderTargetView(ID3D12Device *device, const std::wstring &name,
 	Microsoft::WRL::ComPtr<ID3D12Resource> &outResource, D3D12_CPU_DESCRIPTOR_HANDLE &outRtv,
 	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> &outHeap, D3D12_RESOURCE_STATES &outRestoreState,
@@ -1769,7 +1788,21 @@ bool DX12EnsureNamedRenderTargetView(ID3D12Device *device, const std::wstring &n
 				Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> rtvHeap;
 				if (SUCCEEDED(device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&rtvHeap)))) {
 					const auto cpu = rtvHeap->GetCPUDescriptorHandleForHeapStart();
-					device->CreateRenderTargetView(existingTex, nullptr, cpu);
+					const DXGI_FORMAT typedFmt = ResolveTypedRtvFormat(desc.Format);
+					if (typedFmt != desc.Format && typedFmt != DXGI_FORMAT_UNKNOWN) {
+						D3D12_RENDER_TARGET_VIEW_DESC rtvDesc{};
+						rtvDesc.Format = typedFmt;
+						rtvDesc.ViewDimension = desc.SampleDesc.Count > 1
+							? (desc.DepthOrArraySize > 1 ? D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY : D3D12_RTV_DIMENSION_TEXTURE2DMS)
+							: (desc.DepthOrArraySize > 1 ? D3D12_RTV_DIMENSION_TEXTURE2DARRAY : D3D12_RTV_DIMENSION_TEXTURE2D);
+						if (rtvDesc.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2DARRAY)
+							rtvDesc.Texture2DArray.ArraySize = desc.DepthOrArraySize;
+						else if (rtvDesc.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY)
+							rtvDesc.Texture2DMSArray.ArraySize = desc.DepthOrArraySize;
+						device->CreateRenderTargetView(existingTex, &rtvDesc, cpu);
+					} else {
+						device->CreateRenderTargetView(existingTex, nullptr, cpu);
+					}
 					entry.rtvHeap = rtvHeap.Detach();
 					entry.rtvCpu = cpu;
 					if (!entry.drawSrvTextureResource) {

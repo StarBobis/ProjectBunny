@@ -146,6 +146,8 @@ bool DX12ModPrepareDirectSinglePatchSet(ID3D12GraphicsCommandList *commandList,
 	const std::vector<DX12ModIaReplacement::DrawSrvTablePatch> &patches, DX12OrderedDrawBatch &batch);
 bool DX12ModPrepareDirectOrderedDraw(ID3D12GraphicsCommandList *commandList,
 	const DX12ModIaReplacement &base, const DX12ModIaReplacement::DrawCall &draw, DX12OrderedDrawBatch &batch);
+bool DX12ModPrepareDeferredSrvBatch(ID3D12GraphicsCommandList *commandList,
+	const DX12ModIaReplacement &base, const DX12ModIaReplacement::DrawCall &draw, DX12OrderedDrawBatch &batch);
 void DX12ModBindOrderedDrawBatch(ID3D12GraphicsCommandList *commandList,
 	const DX12OrderedDrawBatch &batch, size_t drawIndex);
 void DX12ModRestoreOrderedDrawBatch(ID3D12GraphicsCommandList *commandList,

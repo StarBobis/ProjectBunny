@@ -480,7 +480,7 @@ public:
 			key == L"alpha_to_coverage" || key == L"independent_blend_enable" || key == L"sample_mask" ||
 			key == L"depth_clip_enable" || key == L"depth_bias" || key == L"depth_bias_clamp" ||
 			key == L"slope_scaled_depth_bias" || key == L"multisample_enable" || key == L"antialiased_line_enable" ||
-			key == L"scissor_enable" || key == L"rasterizer_state_merge" ||
+			key == L"scissor_enable" || key == L"rasterizer_state_merge" || key == L"defer" ||
 			key == L"blend_state_merge" || key == L"depth_stencil_state_merge" ||
 			key == L"sampler" || key == L"flags" || key == L"so_decl" || key == L"stream_output" ||
 			key == L"so_stride" || key == L"so_rasterized_stream" ||
@@ -655,10 +655,10 @@ public:
 					}
 				}
 			}
-			const UINT rtLimit = desc.BlendState.IndependentBlendEnable
-				? (std::min<UINT>)(desc.NumRenderTargets, 8u) : 1u;
+			const UINT rtLimit = desc.BlendState.IndependentBlendEnable ? 8u : 1u;
 			for (UINT i = 0; i < rtLimit; ++i) {
-				if (desc.BlendState.RenderTarget[i].BlendEnable && !isBlendableFormat(desc.RTVFormats[i]))
+				const DXGI_FORMAT fmt = i < desc.NumRenderTargets ? desc.RTVFormats[i] : DXGI_FORMAT_UNKNOWN;
+				if (desc.BlendState.RenderTarget[i].BlendEnable && !isBlendableFormat(fmt))
 					desc.BlendState.RenderTarget[i].BlendEnable = FALSE;
 			}
 		}

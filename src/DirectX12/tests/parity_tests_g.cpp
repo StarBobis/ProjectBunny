@@ -1616,6 +1616,92 @@ void TestG4CustomShaderRemainingParity(IDXGIFactory4 *factory, ID3D12Device *dev
 		}
 	}
 
+	// 6. OMSetRenderTargets defer = end_render_pass + copy_desc o0 + deferred o0 capture + inline composite
+	{
+		const uint64_t psGreenHash = DX12ModHashShaderBytecode(psGreen->GetBufferPointer(), psGreen->GetBufferSize());
+		GapRequire(psGreenHash != 0 && psGreenHash != psRedHash, "G4 compute psGreenHash");
+
+		D3D12_GRAPHICS_PIPELINE_STATE_DESC greenDesc = baseDesc;
+		greenDesc.PS = { psGreen->GetBufferPointer(), psGreen->GetBufferSize() };
+		greenDesc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+		greenDesc.DepthStencilState.DepthEnable = TRUE;
+		greenDesc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+		greenDesc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+		ComPtr<ID3D12PipelineState> psoGreenDepth;
+		GapCheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&greenDesc, IID_PPV_ARGS(&psoGreenDepth)),
+			"G4 create psoGreenDepth");
+
+		D3D12_GRAPHICS_PIPELINE_STATE_DESC redDesc = greenDesc;
+		redDesc.PS = { psRed->GetBufferPointer(), psRed->GetBufferSize() };
+		ComPtr<ID3D12PipelineState> psoRedDepth;
+		GapCheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&redDesc, IID_PPV_ARGS(&psoRedDepth)),
+			"G4 create psoRedDepth");
+
+		{
+			std::ofstream(dir / L"g4_ttl_comp_vs.hlsl")
+				<< "float4 main(uint id : SV_VertexID) : SV_Position {\n"
+				   "  float2 p = float2((id == 1) ? 3.0 : -1.0, (id == 2) ? 3.0 : -1.0);\n"
+				   "  return float4(p, 0.0, 1.0);\n"
+				   "}\n";
+			std::ofstream(dir / L"g4_ttl_comp_ps.hlsl")
+				<< "Texture2D<float4> ColorTex : register(t0);\n"
+				   "cbuffer Params : register(b0) { float4 P; };\n"
+				   "float4 main(float4 pos : SV_Position) : SV_Target0 {\n"
+				   "  float4 c = ColorTex.Load(int3(int2(pos.xy), 0));\n"
+				   "  return float4(c.rgb, saturate(P.x));\n"
+				   "}\n";
+		}
+
+		std::ostringstream ini;
+		ini << "[ResourceG4TtlColor]\nbind_flags = render_target\nformat = DXGI_FORMAT_R8G8B8A8_UNORM\n"
+			<< "[ShaderOverrideDeferTtl]\nhash = " << HexHash16Gap(psGreenHash) << "\n"
+			<< "handling = skip\n"
+			<< "if ResourceG4TtlColor->width != o0->width || ResourceG4TtlColor->height != o0->height\n"
+			<< "  ResourceG4TtlColor = copy_desc o0\n"
+			<< "endif\n"
+			<< "run = CustomShaderG4CaptureColor\n"
+			<< "run = CustomShaderG4Composite\n"
+			<< "[CustomShaderG4CaptureColor]\nscope = caller\ndefer = end_render_pass\n"
+			<< "depth_write_mask = zero\nblend[0] = disable\n"
+			<< "o0 = ResourceG4TtlColor\nclear = ResourceG4TtlColor 0 0 0 0\n"
+			<< "draw = from_caller\no0 = default\n"
+			<< "[CustomShaderG4Composite]\nscope = inline\ndefer = end_render_pass\n"
+			<< "vs = g4_ttl_comp_vs.hlsl\nps = g4_ttl_comp_ps.hlsl\n"
+			<< "blend[0] = add src_alpha inv_src_alpha\nalpha[0] = add one inv_src_alpha\n"
+			<< "depth_enable = false\ncull = none\ntopology = triangle_list\n"
+			<< "root_const[0] = 0.5\nps-t0 = ref ResourceG4TtlColor\ndraw = 3, 0\n";
+		bool hasWarnings = false;
+		reloadIni(ini.str(), &hasWarnings);
+		GapRequire(!hasWarnings, "G4 OMSetRenderTargets defer=end_render_pass TTL pipeline parsed without warnings");
+
+		// Draw 1 (GREEN, z=0.25) is submitted BEFORE Draw 2 (opaque RED, z=0.25) in an OMSetRenderTargets pass.
+		// Because Draw 1's capture + inline composite are deferred to end_render_pass, Draw 2 draws opaque RED first
+		// and writes depth=0.25, then Draw 1 passes depth<=0.25 and composites 50% GREEN over RED -> (127..128, 127..128, 0).
+		ctx.Reset();
+		const float zeroClear[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+		ctx.list->ClearRenderTargetView(rtv0, zeroClear, 0, nullptr);
+		ctx.list->ClearDepthStencilView(dsv0, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+		ctx.list->OMSetRenderTargets(1, &rtv0, FALSE, &dsv0);
+		ctx.list->RSSetViewports(1, &vp8);
+		ctx.list->RSSetScissorRects(1, &sc8);
+		ctx.list->SetGraphicsRootSignature(emptyRs.Get());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->SetPipelineState(psoGreenDepth.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.list->SetPipelineState(psoRedDepth.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.SubmitAndWait();
+
+		const auto px = ReadRgba8Pixel(ctx, rt0.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 4, 4);
+		ctx.DumpDebugMessages();
+		if (!(px[0] >= 126 && px[0] <= 129 && px[1] >= 126 && px[1] <= 129 && px[2] == 0 && px[3] == 255)) {
+			std::fprintf(stderr, "G4 Section 6 px=(%u,%u,%u,%u) debugErr=%llu\n",
+				px[0], px[1], px[2], px[3], static_cast<unsigned long long>(ctx.debugErrorCount));
+		}
+		GapRequire(px[0] >= 126 && px[0] <= 129 && px[1] >= 126 && px[1] <= 129 && px[2] == 0 && px[3] == 255,
+			"G4 OMSetRenderTargets defer=end_render_pass replayed offscreen capture + inline composite after later opaque draw");
+	}
+
 	reloadIni("[Constants]\n");
 	ctx.DumpDebugMessages();
 	GapRequire(ctx.debugErrorCount == 0, "G4 zero D3D12 Debug Layer errors across [CustomShader] merge/flags/SO tests");

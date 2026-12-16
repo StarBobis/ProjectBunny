@@ -256,6 +256,29 @@ bool DX12ModPrepareDirectOrderedDraw(ID3D12GraphicsCommandList *commandList,
 	return DX12ModPrepareDirectSinglePatchSet(commandList, merged, batch);
 }
 
+bool DX12ModPrepareDeferredSrvBatch(ID3D12GraphicsCommandList *commandList,
+	const DX12ModIaReplacement &base, const DX12ModIaReplacement::DrawCall &draw, DX12OrderedDrawBatch &batch)
+{
+	if (!commandList || commandList->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT)
+		return false;
+	std::vector<DX12ModIaReplacement::DrawSrvTablePatch> merged;
+	CollectOrderedDrawSrvPatches(base, draw, merged);
+	if (merged.empty())
+		return false;
+	if (!draw.requiresCallerPipeline && !draw.callerPipeline && !draw.blendFactorMask &&
+		DX12ModPrepareDirectSinglePatchSet(commandList, merged, batch))
+		return true;
+	ID3D12Device *device = AcquireModDevice(commandList);
+	if (!device)
+		return false;
+	std::array<std::vector<DX12ModIaReplacement::DrawSrvTablePatch>, 2> patches{};
+	patches[0] = std::move(merged);
+	const bool prepared = PrepareDrawSrvMirror(commandList) &&
+		DX12DrawSrvReplacementUtils::PrepareOrderedBatch(device, commandList, patches, batch);
+	device->Release();
+	return prepared;
+}
+
 void DX12ModBindOrderedDrawBatch(ID3D12GraphicsCommandList *commandList,
 	const DX12OrderedDrawBatch &batch, size_t drawIndex)
 {

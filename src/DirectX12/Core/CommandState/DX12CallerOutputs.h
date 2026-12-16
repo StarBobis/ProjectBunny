@@ -9,6 +9,17 @@
 // Zero keeps descriptor copying off for mods that never redirect caller output.
 inline std::atomic<UINT64> gDX12CallerOutputGeneration{0};
 
+void DX12RecordLightOutputView(ID3D12Resource *resource, DXGI_FORMAT viewFormat, bool isDsv,
+	D3D12_CPU_DESCRIPTOR_HANDLE dest);
+void DX12CopyLightOutputViewsSimple(ID3D12Device *device, UINT count,
+	D3D12_CPU_DESCRIPTOR_HANDLE destStart, D3D12_CPU_DESCRIPTOR_HANDLE srcStart,
+	D3D12_DESCRIPTOR_HEAP_TYPE type);
+void DX12CopyLightOutputViews(ID3D12Device *device,
+	UINT numDstRanges, const D3D12_CPU_DESCRIPTOR_HANDLE *dstStarts, const UINT *dstSizes,
+	UINT numSrcRanges, const D3D12_CPU_DESCRIPTOR_HANDLE *srcStarts, const UINT *srcSizes,
+	D3D12_DESCRIPTOR_HEAP_TYPE type);
+bool DX12LookupLightOutputView(SIZE_T cpuHandle, DX12DescriptorSummary *outSummary);
+
 struct DX12OutputViews
 {
 	std::array<D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> colors{};

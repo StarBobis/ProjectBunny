@@ -4003,7 +4003,7 @@ bool DX12ModRuntimeLoad(
 			});
 		});
 	const bool callerOutputTracking = hasCallerOutputAction || gateNeedsCallerOutputs || std::any_of(gCustomShaderElements.begin(), gCustomShaderElements.end(),
-		[](const auto &entry) { return !entry.second.hasStage[5] && entry.second.hasOutputAssignment; });
+		[](const auto &entry) { return !entry.second.hasStage[5] && (entry.second.hasOutputAssignment || entry.second.inlineGraphics); });
 	gDX12CallerOutputGeneration.store(callerOutputTracking ? gReloadGeneration : 0, std::memory_order_release);
 	const bool hasAnyShaderFix = std::any_of(gShaderFixIndex.hashes.begin(), gShaderFixIndex.hashes.end(),
 		[](const auto &set) { return !set.empty(); });

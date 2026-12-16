@@ -3192,6 +3192,14 @@ bool DX12ModExecuteInlineCustomDraw(
 
 	const UINT64 generation = gDX12CallerOutputGeneration.load(std::memory_order_acquire);
 	const DX12OutputViews *callerViews = generation ? state->callerOutputs.RestorableViews(generation) : nullptr;
+	DX12OutputViews fallbackViews{};
+	if ((!callerViews || callerViews->colorCount == 0 || !callerViews->colors[0].ptr) &&
+		!state->inRenderPass && state->omColorTargetCount > 0 && state->omFirstRtv.ptr) {
+		fallbackViews.colorCount = 1;
+		fallbackViews.colors[0] = state->omFirstRtv;
+		fallbackViews.depth = state->omDsv;
+		callerViews = &fallbackViews;
+	}
 	if (!callerViews || callerViews->colorCount == 0 || !callerViews->colors[0].ptr)
 		return false;
 
@@ -3278,7 +3286,13 @@ bool DX12ModExecuteInlineCustomDraw(
 	commandList->IASetPrimitiveTopology(topology);
 	commandList->OMSetRenderTargets(1, &callerViews->colors[0], FALSE, nullptr);
 
-	const bool setFallbackVp = (state->viewportCount == 0 && o0Width > 0 && o0Height > 0);
+	if (op.hasRecordedViewport) {
+		commandList->RSSetViewports(1, &op.recordedViewport);
+	}
+	if (op.hasRecordedScissor) {
+		commandList->RSSetScissorRects(1, &op.recordedScissor);
+	}
+	const bool setFallbackVp = (!op.hasRecordedViewport && state->viewportCount == 0 && o0Width > 0 && o0Height > 0);
 	if (setFallbackVp) {
 		D3D12_VIEWPORT vp{ 0.0f, 0.0f, static_cast<float>(o0Width), static_cast<float>(o0Height), 0.0f, 1.0f };
 		D3D12_RECT sc{ 0, 0, static_cast<LONG>(o0Width), static_cast<LONG>(o0Height) };

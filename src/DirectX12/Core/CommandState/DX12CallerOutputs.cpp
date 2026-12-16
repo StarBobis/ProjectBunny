@@ -1,5 +1,114 @@
 #include "DX12Core.h"
 #include "DX12CallerOutputs.h"
+#include <unordered_map>
+
+namespace {
+
+struct LightOutputViewEntry
+{
+	ID3D12Resource *resource = nullptr;
+	DXGI_FORMAT viewFormat = DXGI_FORMAT_UNKNOWN;
+	bool isDsv = false;
+};
+
+SRWLOCK gLightOutputViewsLock = SRWLOCK_INIT;
+std::unordered_map<SIZE_T, LightOutputViewEntry> gLightOutputViews;
+
+} // namespace
+
+void DX12RecordLightOutputView(ID3D12Resource *resource, DXGI_FORMAT viewFormat, bool isDsv,
+	D3D12_CPU_DESCRIPTOR_HANDLE dest)
+{
+	if (!dest.ptr)
+		return;
+	if (resource && viewFormat == DXGI_FORMAT_UNKNOWN)
+		viewFormat = resource->GetDesc().Format;
+	AcquireSRWLockExclusive(&gLightOutputViewsLock);
+	if (!resource)
+		gLightOutputViews.erase(dest.ptr);
+	else
+		gLightOutputViews[dest.ptr] = { resource, viewFormat, isDsv };
+	ReleaseSRWLockExclusive(&gLightOutputViewsLock);
+}
+
+void DX12CopyLightOutputViewsSimple(ID3D12Device *device, UINT count,
+	D3D12_CPU_DESCRIPTOR_HANDLE destStart, D3D12_CPU_DESCRIPTOR_HANDLE srcStart,
+	D3D12_DESCRIPTOR_HEAP_TYPE type)
+{
+	if (!device || !count || !destStart.ptr || !srcStart.ptr || destStart.ptr == srcStart.ptr)
+		return;
+	if (type != D3D12_DESCRIPTOR_HEAP_TYPE_RTV && type != D3D12_DESCRIPTOR_HEAP_TYPE_DSV)
+		return;
+	const UINT stride = device->GetDescriptorHandleIncrementSize(type);
+	if (!stride)
+		return;
+	AcquireSRWLockExclusive(&gLightOutputViewsLock);
+	for (UINT i = 0; i < count; ++i) {
+		const SIZE_T src = srcStart.ptr + SIZE_T(i) * stride;
+		const SIZE_T dst = destStart.ptr + SIZE_T(i) * stride;
+		const auto it = gLightOutputViews.find(src);
+		if (it != gLightOutputViews.end())
+			gLightOutputViews[dst] = it->second;
+		else
+			gLightOutputViews.erase(dst);
+	}
+	ReleaseSRWLockExclusive(&gLightOutputViewsLock);
+}
+
+void DX12CopyLightOutputViews(ID3D12Device *device,
+	UINT numDstRanges, const D3D12_CPU_DESCRIPTOR_HANDLE *dstStarts, const UINT *dstSizes,
+	UINT numSrcRanges, const D3D12_CPU_DESCRIPTOR_HANDLE *srcStarts, const UINT *srcSizes,
+	D3D12_DESCRIPTOR_HEAP_TYPE type)
+{
+	if (!device || !numDstRanges || !numSrcRanges || !dstStarts || !srcStarts)
+		return;
+	if (type != D3D12_DESCRIPTOR_HEAP_TYPE_RTV && type != D3D12_DESCRIPTOR_HEAP_TYPE_DSV)
+		return;
+	const UINT stride = device->GetDescriptorHandleIncrementSize(type);
+	if (!stride)
+		return;
+	AcquireSRWLockExclusive(&gLightOutputViewsLock);
+	UINT dstRange = 0, dstIdx = 0;
+	UINT srcRange = 0, srcIdx = 0;
+	while (dstRange < numDstRanges && srcRange < numSrcRanges) {
+		const UINT dstLen = dstSizes ? dstSizes[dstRange] : 1u;
+		const UINT srcLen = srcSizes ? srcSizes[srcRange] : 1u;
+		if (dstIdx >= dstLen) { ++dstRange; dstIdx = 0; continue; }
+		if (srcIdx >= srcLen) { ++srcRange; srcIdx = 0; continue; }
+		const SIZE_T src = srcStarts[srcRange].ptr + SIZE_T(srcIdx) * stride;
+		const SIZE_T dst = dstStarts[dstRange].ptr + SIZE_T(dstIdx) * stride;
+		const auto it = gLightOutputViews.find(src);
+		if (it != gLightOutputViews.end())
+			gLightOutputViews[dst] = it->second;
+		else
+			gLightOutputViews.erase(dst);
+		++dstIdx;
+		++srcIdx;
+	}
+	ReleaseSRWLockExclusive(&gLightOutputViewsLock);
+}
+
+bool DX12LookupLightOutputView(SIZE_T cpuHandle, DX12DescriptorSummary *outSummary)
+{
+	if (!cpuHandle || !outSummary)
+		return false;
+	LightOutputViewEntry entry{};
+	bool found = false;
+	AcquireSRWLockShared(&gLightOutputViewsLock);
+	const auto it = gLightOutputViews.find(cpuHandle);
+	if (it != gLightOutputViews.end() && it->second.resource) {
+		entry = it->second;
+		found = true;
+	}
+	ReleaseSRWLockShared(&gLightOutputViewsLock);
+	if (!found)
+		return false;
+	*outSummary = DX12DescriptorSummary();
+	outSummary->kind = entry.isDsv ? "DSV" : "RTV";
+	outSummary->resource = entry.resource;
+	outSummary->viewFormat = static_cast<UINT>(entry.viewFormat);
+	return true;
+}
 
 void DX12OutputViews::Bind(ID3D12GraphicsCommandList *list) const
 {
@@ -28,6 +137,8 @@ static std::shared_ptr<const DX12OutputMetadata> CaptureOutputMetadata(const DX1
 	std::array<uint8_t, std::tuple_size_v<DX12OutputMetadata>> found{};
 	DX12FindDescriptorSummariesByCpuHandle(handles.data(), handles.size(), descriptions.data(), found.data());
 	for (size_t i = 0; i < handles.size(); ++i) {
+		if (!found[i] && handles[i] && DX12LookupLightOutputView(handles[i], &descriptions[i]))
+			found[i] = 1;
 		auto &output = (*snapshot)[i];
 		output.source.ptr = handles[i];
 		auto &desc = descriptions[i];

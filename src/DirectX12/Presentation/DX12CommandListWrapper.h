@@ -558,11 +558,103 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			return mCommandList->GetType();
 		}
 
+		void ClearDeferredOmPassTracking()
+		{
+			mRuntimeState.omColorTargetCount = 0;
+			mRuntimeState.omFirstRtv = {};
+			mRuntimeState.omDsv = {};
+			mRuntimeState.deferredPassResourcesResolved = false;
+			mRuntimeState.deferredPassRtv0Resource = nullptr;
+			mRuntimeState.deferredPassDsvResource = nullptr;
+		}
+
+		void FlushDeferredRenderPassDraws(const char *reason)
+		{
+			if (mRuntimeState.deferredRenderPassDraws.empty())
+				return;
+			static std::atomic<unsigned> sFlushLogCount{0};
+			if (sFlushLogCount.fetch_add(1, std::memory_order_relaxed) < 20) {
+				DX12_LOG_DEBUG("DX12DeferredPassFlush",
+					"reason=%s,draws=%zu,inRP=%d,omRT=%u,rtv0=%p,dsv=%p",
+					reason ? reason : "?", mRuntimeState.deferredRenderPassDraws.size(),
+					mRuntimeState.inRenderPass ? 1 : 0, mRuntimeState.omColorTargetCount,
+					mRuntimeState.deferredPassRtv0Resource, mRuntimeState.deferredPassDsvResource);
+			}
+			DX12ModFlushDrawSrvReplacement(mCommandList);
+			ID3D12DescriptorHeap *savedCbvHeap = DX12WrapperRuntimeUtils::UnwrapDescriptorHeap(mRuntimeState.cbvSrvUavHeap);
+			ID3D12DescriptorHeap *savedSampHeap = DX12WrapperRuntimeUtils::UnwrapDescriptorHeap(mRuntimeState.samplerHeap);
+			ID3D12RootSignature *savedRootSig = DX12WrapperRuntimeUtils::UnwrapRootSignature(mRuntimeState.graphicsRootSignature);
+			const UINT64 savedTableMask = mRuntimeState.graphicsRootTableValidMask;
+			std::array<D3D12_GPU_DESCRIPTOR_HANDLE, MaxRootParameters> savedRootTables{};
+			for (UINT r = 0; r < MaxRootParameters; ++r) {
+				if (savedTableMask & (UINT64{1} << r))
+					savedRootTables[r] = mRuntimeState.graphicsRootTables[r].baseDescriptor;
+			}
+			auto deferred = std::move(mRuntimeState.deferredRenderPassDraws);
+			mRuntimeState.deferredRenderPassDraws.clear();
+			DX12InternalReplayScope replay;
+			for (auto &fn : deferred) {
+				if (fn)
+					fn(mCommandList);
+			}
+			// Restore live shadowed graphics state before ending/leaving the pass
+			// so subsequent commands on this list see unmodified game state.
+			ID3D12DescriptorHeap *heaps[2] = {};
+			UINT heapCount = 0;
+			if (savedCbvHeap)
+				heaps[heapCount++] = savedCbvHeap;
+			if (savedSampHeap)
+				heaps[heapCount++] = savedSampHeap;
+			if (heapCount > 0)
+				mCommandList->SetDescriptorHeaps(heapCount, heaps);
+			if (savedRootSig)
+				mCommandList->SetGraphicsRootSignature(savedRootSig);
+			for (UINT r = 0; r < MaxRootParameters; ++r) {
+				if (savedTableMask & (UINT64{1} << r))
+					mCommandList->SetGraphicsRootDescriptorTable(r, savedRootTables[r]);
+				if (mRuntimeState.graphicsRootDescriptorValidMask & (UINT64{1} << r)) {
+					const auto &d = mRuntimeState.graphicsRootDescriptors[r];
+					if (d.type == D3D12_ROOT_PARAMETER_TYPE_CBV)
+						mCommandList->SetGraphicsRootConstantBufferView(r, d.address);
+					else if (d.type == D3D12_ROOT_PARAMETER_TYPE_SRV)
+						mCommandList->SetGraphicsRootShaderResourceView(r, d.address);
+					else if (d.type == D3D12_ROOT_PARAMETER_TYPE_UAV)
+						mCommandList->SetGraphicsRootUnorderedAccessView(r, d.address);
+				}
+				if (mRuntimeState.graphicsRootConstantValidMask & (UINT64{1} << r)) {
+					const auto &c = mRuntimeState.graphicsRootConstants[r];
+					for (UINT w = 0; w < c.maxSet && w < 64; ++w) {
+						if (c.valueValid[w])
+							mCommandList->SetGraphicsRoot32BitConstant(r, c.values[w], w);
+					}
+				}
+			}
+			if (ID3D12PipelineState *pso = DX12WrapperRuntimeUtils::UnwrapPipelineState(mRuntimeState.BoundPipeline()))
+				mCommandList->SetPipelineState(pso);
+			mCommandList->OMSetBlendFactor(mRuntimeState.blendFactor.data());
+			if (mRuntimeState.stencilRefs)
+				mCommandList->OMSetStencilRef((*mRuntimeState.stencilRefs)[0]);
+			if (mRuntimeState.viewportCount > 0)
+				mCommandList->RSSetViewports(mRuntimeState.viewportCount, mRuntimeState.viewports);
+			if (mRuntimeState.scissorRectCount > 0)
+				mCommandList->RSSetScissorRects(mRuntimeState.scissorRectCount, mRuntimeState.scissorRects);
+			if (mRuntimeState.ia.primitiveTopology != D3D_PRIMITIVE_TOPOLOGY_UNDEFINED)
+				mCommandList->IASetPrimitiveTopology(mRuntimeState.ia.primitiveTopology);
+			if (mRuntimeState.ia.hasIndexBuffer)
+				mCommandList->IASetIndexBuffer(&mRuntimeState.ia.indexBuffer);
+			for (UINT s = 0; s < 32; ++s) {
+				if (mRuntimeState.ia.hasVertexBuffer[s])
+					mCommandList->IASetVertexBuffers(s, 1, &mRuntimeState.ia.vertexBuffers[s]);
+			}
+		}
+
 		HRESULT STDMETHODCALLTYPE Close() override
 		{
 			DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::Close);
 		// RAII scope: the old END line sat AFTER the return and never ran.
 		DX12_PROF_STAGE_SCOPE(CloseCmdList);
+			if (!mRuntimeState.deferredRenderPassDraws.empty())
+				FlushDeferredRenderPassDraws("Close");
 			if (mRuntimeState.inRenderPass || mPassBlocksCopy)
 				DX12DiscardDeferredRenderPassReadbacks(mCommandList, "unsafe_copy_scope");
 			const HRESULT hr = DX12WrapperRuntimeUtils::CloseCommandList(mCommandList, mRuntimeState, nullptr);
@@ -605,6 +697,9 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				mProtected = false;
 				mRuntimeState.inRenderPass = false;
 				mRuntimeState.renderPassSuspends = false;
+				mRuntimeState.renderPassColorTargetCount = 0;
+				ClearDeferredOmPassTracking();
+				mRuntimeState.deferredRenderPassDraws.clear();
 				mRuntimeState.independentComputeAllowed = true;
 				DX12DiscardDeferredRenderPassReadbacks(mCommandList, "recording_discarded");
 			}
@@ -615,6 +710,8 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		{
 			InvalidateIaSamples();
 		DX12_PROF_STAGE_BEGIN(ClearState);
+			ClearDeferredOmPassTracking();
+			mRuntimeState.deferredRenderPassDraws.clear();
 			ID3D12PipelineState *state = DX12WrapperRuntimeUtils::UnwrapPipelineState(pPipelineState);
 			mCommandList->ClearState(state);
 			ResetStencilRefs();
@@ -1145,6 +1242,24 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 
 		void STDMETHODCALLTYPE ResourceBarrier(UINT NumBarriers, const D3D12_RESOURCE_BARRIER *pBarriers) override
 		{
+			if (!mRuntimeState.deferredRenderPassDraws.empty() && !DX12InternalReplayState::IsActive() && pBarriers) {
+				const bool hasTrackedTargets = mRuntimeState.deferredPassResourcesResolved &&
+					(mRuntimeState.deferredPassRtv0Resource || mRuntimeState.deferredPassDsvResource);
+				for (UINT i = 0; i < NumBarriers; ++i) {
+					if (pBarriers[i].Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)
+						continue;
+					ID3D12Resource *res = DX12WrapperRuntimeUtils::UnwrapResource(pBarriers[i].Transition.pResource);
+					const bool hitTracked = hasTrackedTargets &&
+						(res == mRuntimeState.deferredPassRtv0Resource || res == mRuntimeState.deferredPassDsvResource);
+					const bool hitFallback = !hasTrackedTargets &&
+						(pBarriers[i].Transition.StateBefore &
+							(D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_DEPTH_WRITE)) != 0;
+					if (hitTracked || hitFallback) {
+						FlushDeferredRenderPassDraws("ResourceBarrier");
+						break;
+					}
+				}
+			}
 			if (DX12SubmittedTextureLayouts::HasEnhancedTextures())
 				mTextureLayouts.Legacy(NumBarriers, pBarriers);
 			const auto gpu = MarkGpu(DX12GpuTimeline::Kind::Barrier, NumBarriers);
@@ -1569,6 +1684,22 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		{
 			DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::OutputMerger);
 			if (!DX12InternalReplayState::IsActive()) {
+				const UINT newCount = (NumRenderTargetDescriptors > 0 && pRenderTargetDescriptors && pRenderTargetDescriptors[0].ptr != 0)
+					? (std::min<UINT>)(NumRenderTargetDescriptors, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT) : 0;
+				const D3D12_CPU_DESCRIPTOR_HANDLE newFirstRtv = newCount > 0 ? pRenderTargetDescriptors[0] : D3D12_CPU_DESCRIPTOR_HANDLE{};
+				const D3D12_CPU_DESCRIPTOR_HANDLE newDsv = pDepthStencilDescriptor ? *pDepthStencilDescriptor : D3D12_CPU_DESCRIPTOR_HANDLE{};
+				if (!mRuntimeState.deferredRenderPassDraws.empty() &&
+					(newCount != mRuntimeState.omColorTargetCount ||
+					 newFirstRtv.ptr != mRuntimeState.omFirstRtv.ptr ||
+					 newDsv.ptr != mRuntimeState.omDsv.ptr)) {
+					FlushDeferredRenderPassDraws("OMSetRenderTargets");
+				}
+				mRuntimeState.omColorTargetCount = newCount;
+				mRuntimeState.omFirstRtv = newFirstRtv;
+				mRuntimeState.omDsv = newDsv;
+				mRuntimeState.deferredPassResourcesResolved = false;
+				mRuntimeState.deferredPassRtv0Resource = nullptr;
+				mRuntimeState.deferredPassDsvResource = nullptr;
 				mRuntimeState.hasDepthStencilBound = (pDepthStencilDescriptor != nullptr && pDepthStencilDescriptor->ptr != 0);
 				const UINT64 generation = gDX12CallerOutputGeneration.load(std::memory_order_acquire);
 				const bool capture = DX12FrameAnalysisState::CapturesDraws();
@@ -1591,6 +1722,10 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			D3D12_CPU_DESCRIPTOR_HANDLE DepthStencilView, D3D12_CLEAR_FLAGS ClearFlags,
 			FLOAT Depth, UINT8 Stencil, UINT NumRects, const D3D12_RECT *pRects) override
 		{
+			if (!mRuntimeState.deferredRenderPassDraws.empty() && !DX12InternalReplayState::IsActive() &&
+				DepthStencilView.ptr != 0 && DepthStencilView.ptr == mRuntimeState.omDsv.ptr) {
+				FlushDeferredRenderPassDraws("ClearDSV");
+			}
 			const auto gpu = MarkGpu(DX12GpuTimeline::Kind::ClearDepth, DepthStencilView.ptr, NumRects, ClearFlags);
 			if (DX12Mcp::Tracing.load(std::memory_order_relaxed))
 				DX12Mcp::Record(DX12Mcp::Operation::ClearDepth, mCommandList, nullptr, nullptr, DepthStencilView.ptr,
@@ -1611,6 +1746,10 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			D3D12_CPU_DESCRIPTOR_HANDLE RenderTargetView, const FLOAT ColorRGBA[4],
 			UINT NumRects, const D3D12_RECT *pRects) override
 		{
+			if (!mRuntimeState.deferredRenderPassDraws.empty() && !DX12InternalReplayState::IsActive() &&
+				RenderTargetView.ptr != 0 && RenderTargetView.ptr == mRuntimeState.omFirstRtv.ptr) {
+				FlushDeferredRenderPassDraws("ClearRTV");
+			}
 			const auto gpu = MarkGpu(DX12GpuTimeline::Kind::ClearColor, RenderTargetView.ptr, NumRects);
 			if (DX12Mcp::Tracing.load(std::memory_order_relaxed))
 				DX12Mcp::Record(DX12Mcp::Operation::ClearColor, mCommandList, nullptr, nullptr, RenderTargetView.ptr,
@@ -1893,6 +2032,8 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		{
 			ID3D12GraphicsCommandList4 *commandList4 = CommandList4Raw();
 			if (commandList4) {
+				if (!mRuntimeState.deferredRenderPassDraws.empty())
+					FlushDeferredRenderPassDraws("BeginRenderPass");
 				if (DX12Mcp::Tracing.load(std::memory_order_relaxed))
 					DX12Mcp::Record(DX12Mcp::Operation::BeginPass, mCommandList, nullptr, nullptr, 0, 0, 0,
 						NumRenderTargets, pDepthStencil != nullptr, Flags);
@@ -1901,6 +2042,9 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				mPassSuspends = (Flags & D3D12_RENDER_PASS_FLAG_SUSPENDING_PASS) != 0;
 				mRuntimeState.inRenderPass = true;
 				mRuntimeState.renderPassSuspends = mPassSuspends;
+				mRuntimeState.renderPassColorTargetCount = NumRenderTargets;
+				ClearDeferredOmPassTracking();
+				mRuntimeState.deferredRenderPassDraws.clear();
 				mRuntimeState.hasDepthStencilBound = (pDepthStencil != nullptr && pDepthStencil->cpuDescriptor.ptr != 0);
 				mRuntimeState.independentComputeAllowed = false;
 				mRuntimeState.callerOutputs.Invalidate();
@@ -1921,6 +2065,8 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		DX12_PROF_STAGE_BEGIN(EndRenderPass);
 			ID3D12GraphicsCommandList4 *commandList4 = CommandList4Raw();
 			if (commandList4) {
+				if (!mRuntimeState.deferredRenderPassDraws.empty())
+					FlushDeferredRenderPassDraws("EndRenderPass");
 				if (DX12Mcp::Tracing.load(std::memory_order_relaxed))
 					DX12Mcp::Record(DX12Mcp::Operation::EndPass, mCommandList);
 				commandList4->EndRenderPass();
@@ -1928,6 +2074,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				mPassBlocksCopy = mPassSuspends;
 				mRuntimeState.inRenderPass = false;
 				mRuntimeState.renderPassSuspends = mPassSuspends;
+				mRuntimeState.renderPassColorTargetCount = 0;
 				mRuntimeState.hasDepthStencilBound = false;
 				mRuntimeState.independentComputeAllowed = CanReadback();
 				if (!mPassSuspends) {

@@ -8,6 +8,7 @@
 #include "DX12TextureTransitions.h"
 #include "DX12BinaryPipeline.h"
 #include "DX12IaHashCaches.h"
+#include <functional>
 #include <memory>
 #include <unordered_map>
 
@@ -366,6 +367,14 @@ public:
 	bool independentComputeAllowed = true;
 	bool inRenderPass = false;
 	bool renderPassSuspends = false;
+	UINT renderPassColorTargetCount = 0;
+	UINT omColorTargetCount = 0;
+	D3D12_CPU_DESCRIPTOR_HANDLE omFirstRtv{};
+	D3D12_CPU_DESCRIPTOR_HANDLE omDsv{};
+	bool deferredPassResourcesResolved = false;
+	ID3D12Resource *deferredPassRtv0Resource = nullptr;
+	ID3D12Resource *deferredPassDsvResource = nullptr;
+	std::vector<std::function<void(ID3D12GraphicsCommandList *)>> deferredRenderPassDraws;
 	bool hasDepthStencilBound = false;
 	bool streamOutputTracked = false;
 	UINT streamOutputMask = 0;

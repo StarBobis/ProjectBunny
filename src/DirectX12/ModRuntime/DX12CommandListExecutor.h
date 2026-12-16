@@ -904,6 +904,8 @@ public:
 		for (const auto *state : states) {
 			if (state->scissorEnable.has_value())
 				draw.scissorEnable = state->scissorEnable;
+			if (state->deferToRenderPassEnd)
+				draw.deferToRenderPassEnd = true;
 			if (state->hasTopology)
 				draw.callerTopology = Bunny::DX12CustomShaderPipelineAssembler::TopologyForBind(
 					state->topology, state->patchControlPoints);
@@ -917,7 +919,7 @@ public:
 			});
 		const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(mCommandList);
 		if (runtime) {
-			const auto resolved = DX12ResolveCallerGraphicsPipelineFull(runtime->pipelineState,
+			const auto resolved = DX12ResolveCallerGraphicsPipelineFull(runtime->GamePipeline(),
 				runtime->boundReplacement.get(), states, mActiveLayout,
 				targetKey.Any() ? &targetKey : nullptr);
 			if (resolved.pipeline) {
@@ -3548,34 +3550,37 @@ public:
 		observedDynamicCommandState = true;
 		if (!mExecuteCommands || (!action.clearValues && !action.clearSpec) || !mDevice || !mCommandList)
 			return;
+		if (mReplacement && action.clearValues) {
+			const std::wstring stripped = Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(action.resource);
+			Microsoft::WRL::ComPtr<ID3D12Resource> res;
+			D3D12_CPU_DESCRIPTOR_HANDLE rtv{};
+			Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
+			D3D12_RESOURCE_STATES restoreState = DX12ModTextureReadState;
+			if (DX12EnsureNamedRenderTargetView(mDevice, stripped, res, rtv, heap, restoreState, true)) {
+				auto op = std::make_shared<DX12ModIaReplacement::DrawCall::ClearRenderTargetOp>();
+				op->resource = std::move(res);
+				op->rtv = rtv;
+				op->heap = std::move(heap);
+				op->restoreState = restoreState;
+				for (int i = 0; i < 4; ++i)
+					op->color[i] = action.clearValues->floating[i];
+				DX12ModIaReplacement::DrawCall draw;
+				draw.explicitInstances = true;
+				draw.instanceCount = 1;
+				draw.deferToRenderPassEnd = std::any_of(mCallerGraphicsStates.begin(), mCallerGraphicsStates.end(),
+					[](const auto *s) { return s && s->deferToRenderPassEnd; });
+				draw.clearRenderTarget = std::move(op);
+				mReplacement->draws.push_back(std::move(draw));
+				MarkChanged();
+				return;
+			}
+		}
 		if (!mComputeSession)
 			mComputeSession = std::make_unique<DX12CustomComputeSession>();
 		if (DX12ClearCommandTarget(mDevice, mCommandList, action, mVm, *mComputeSession, generation,
 				&mOutputOverride, &mComputeResources)) {
 			mChanged = true;
 			return;
-		}
-		if (!mReplacement || !action.clearValues)
-			return;
-		const std::wstring stripped = Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(action.resource);
-		Microsoft::WRL::ComPtr<ID3D12Resource> res;
-		D3D12_CPU_DESCRIPTOR_HANDLE rtv{};
-		Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
-		D3D12_RESOURCE_STATES restoreState = DX12ModTextureReadState;
-		if (DX12EnsureNamedRenderTargetView(mDevice, stripped, res, rtv, heap, restoreState, true)) {
-			auto op = std::make_shared<DX12ModIaReplacement::DrawCall::ClearRenderTargetOp>();
-			op->resource = std::move(res);
-			op->rtv = rtv;
-			op->heap = std::move(heap);
-			op->restoreState = restoreState;
-			for (int i = 0; i < 4; ++i)
-				op->color[i] = action.clearValues->floating[i];
-			DX12ModIaReplacement::DrawCall draw;
-			draw.explicitInstances = true;
-			draw.instanceCount = 1;
-			draw.clearRenderTarget = std::move(op);
-			mReplacement->draws.push_back(std::move(draw));
-			MarkChanged();
 		}
 	}
 
@@ -4090,9 +4095,26 @@ public:
 							break;
 						}
 					}
+					if (const auto *rtState = DX12CommandListRuntime::GetStatePtrFast(mCommandList)) {
+						if (rtState->viewportCount > 0) {
+							op->hasRecordedViewport = true;
+							op->recordedViewport = rtState->viewports[0];
+						}
+						if (rtState->scissorRectCount > 0) {
+							op->hasRecordedScissor = true;
+							op->recordedScissor = rtState->scissorRects[0];
+						}
+					}
+					if (mViewportOverride.has_value()) {
+						op->hasRecordedViewport = true;
+						op->recordedViewport = *mViewportOverride;
+					}
 					DX12ModIaReplacement::DrawCall draw;
 					draw.explicitInstances = true;
 					draw.instanceCount = op->instanceCount;
+					draw.deferToRenderPassEnd = spec.deferToRenderPassEnd ||
+						std::any_of(mCallerGraphicsStates.begin(), mCallerGraphicsStates.end(),
+							[](const auto *s) { return s && s->deferToRenderPassEnd; });
 					draw.inlineCustomDraw = std::move(op);
 					mReplacement->draws.push_back(std::move(draw));
 					MarkChanged();

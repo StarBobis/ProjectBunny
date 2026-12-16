@@ -218,6 +218,7 @@ public:
 	std::optional<bool> alphaToCoverage;
 	bool callerGraphics = false;
 	bool inlineGraphics = false;
+	bool deferToRenderPassEnd = false;
 	bool localComputeIniParams = false;
 	int iniParamsRegister = migoto::DefaultIniParamsRegister;
 	unsigned blendFactorMask = 0;
@@ -424,6 +425,8 @@ public:
 		out->rasterizerStateMerge = readBool(L"rasterizer_state_merge");
 		out->blendStateMerge = readBool(L"blend_state_merge");
 		out->depthStencilStateMerge = readBool(L"depth_stencil_state_merge");
+		if (enumSetting(L"defer") == L"end_render_pass")
+			out->deferToRenderPassEnd = true;
 		if (const auto indep = readBool(L"independent_blend_enable"))
 			out->independentBlendEnable = *indep;
 		// Bare DX11-style depth/stencil shorthand if depth_enable/stencil_enable not set.

@@ -14917,6 +14917,32 @@ static void TestPerRtBlendAndDynamicBlendFactor()
 		mrtDesc.BlendState.RenderTarget[1].BlendEnable == TRUE &&
 		mrtDesc.BlendState.RenderTarget[2].BlendEnable == FALSE,
 		"integer RT2 must stay BlendEnable=FALSE to prevent CreateGraphicsPipelineState failure");
+
+	// 3. defer = end_render_pass is accepted by MergeCallerDrawState, and blend[1] stays disabled on 1-RT passes.
+	Bunny::CommandListConfig deferCfg;
+	deferCfg.section = L"CustomShaderTTLDefer";
+	Bunny::CommandListAction cDefer;
+	cDefer.kind = Bunny::CommandListActionKind::SetRenderState;
+	cDefer.key = L"defer";
+	cDefer.value = L"end_render_pass";
+	Bunny::CommandListAction cBlend1;
+	cBlend1.kind = Bunny::CommandListActionKind::SetRenderState;
+	cBlend1.key = L"blend[1]";
+	cBlend1.value = L"ADD BLEND_FACTOR INV_BLEND_FACTOR";
+	deferCfg.actions = {a1, a2, cBlend1, a3, a4, cDefer};
+	Bunny::DX12CustomShaderElementSpec deferSpec;
+	Require(Bunny::DX12CustomShaderElementParser::BuildSpec(deferCfg, &deferSpec, ctx),
+		"defer=end_render_pass + blend[0/1] spec should parse");
+	Require(deferSpec.deferToRenderPassEnd, "deferSpec.deferToRenderPassEnd must be true");
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC singleRtDesc{};
+	singleRtDesc.NumRenderTargets = 1;
+	singleRtDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+	singleRtDesc.BlendState.IndependentBlendEnable = FALSE;
+	Require(Bunny::DX12CustomShaderPipelineAssembler::MergeCallerDrawState(deferSpec, singleRtDesc),
+		"MergeCallerDrawState must accept defer=end_render_pass without rejecting caller state");
+	Require(singleRtDesc.BlendState.RenderTarget[0].BlendEnable == TRUE &&
+		singleRtDesc.BlendState.RenderTarget[1].BlendEnable == FALSE,
+		"unbound RT1 (DXGI_FORMAT_UNKNOWN) must force BlendEnable=FALSE on 1-RT passes");
 	puts("PASS per-RT blend[N] and integer MRT guard");
 }
 

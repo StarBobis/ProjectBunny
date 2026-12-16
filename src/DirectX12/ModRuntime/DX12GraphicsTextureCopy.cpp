@@ -212,7 +212,10 @@ static bool ApplyDestinationTextureOverrides(D3D12_RESOURCE_DESC &desc, DXGI_FOR
 	Bunny::ResourceConfig cfg;
 	bool found = false;
 	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
-	if (const auto it = gModResources.find(*destinationName); it != gModResources.end()) {
+	auto it = gModResources.find(*destinationName);
+	if (it == gModResources.end())
+		it = gModResources.find(Bunny::IniDocumentText::ToLower(*destinationName));
+	if (it != gModResources.end()) {
 		cfg = it->second;
 		found = true;
 	}
@@ -272,7 +275,10 @@ std::shared_ptr<const DX12TextureView> DX12DrawTextureCaptureUtils::Copy(ID3D12D
 	if (!device || source.device != device || !list || list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT)
 		return {};
 	auto *state = DX12CommandListRuntime::GetStatePtrFast(list);
-	if (!state || !state->independentComputeAllowed || (source.gameAllocation && state->computeBufferStateGeneration != generation))
+	if (!state)
+		return {};
+	if (operation != DX12GraphicsTextureSource::Operation::CopyDesc &&
+		(!state->independentComputeAllowed || (source.gameAllocation && state->computeBufferStateGeneration != generation)))
 		return {};
 	auto desc = source.resource->GetDesc();
 	if (operation == DX12GraphicsTextureSource::Operation::CopyDesc) {

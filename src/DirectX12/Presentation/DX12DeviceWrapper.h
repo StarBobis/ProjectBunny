@@ -786,6 +786,7 @@ class DeviceWrapper
 				DX12_PROF_CREATE_SCOPE(DescriptorRtvWrapper, Original);
 				mDevice->CreateRenderTargetView(resource, pDesc, DestDescriptor);
 			}
+			DX12RecordLightOutputView(resource, pDesc ? pDesc->Format : DXGI_FORMAT_UNKNOWN, false, DestDescriptor);
 			if (DX12StageGates::Enabled(DX12StageGates::Gate::DescriptorRtv)) {
 				DX12_PROF_CREATE_SCOPE(DescriptorRtvWrapper, Record);
 				DX12ResourceTrackerHookRuntime::RecordCreatedRenderTargetView(resource, pDesc, DestDescriptor);
@@ -805,6 +806,7 @@ class DeviceWrapper
 				DX12_PROF_CREATE_SCOPE(DescriptorDsvWrapper, Original);
 				mDevice->CreateDepthStencilView(resource, pDesc, DestDescriptor);
 			}
+			DX12RecordLightOutputView(resource, pDesc ? pDesc->Format : DXGI_FORMAT_UNKNOWN, true, DestDescriptor);
 			if (resource && DX12DeviceConfig::GetResolutionFrom() == DX12GetResolutionFrom::DepthStencil) {
 				const D3D12_RESOURCE_DESC rd = resource->GetDesc();
 				if (rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && rd.Width > 0 && rd.Height > 0) {
@@ -845,6 +847,13 @@ class DeviceWrapper
 					NumSrcDescriptorRanges, pSrcDescriptorRangeStarts, pSrcDescriptorRangeSizes,
 					DescriptorHeapsType);
 			}
+			if (DescriptorHeapsType == D3D12_DESCRIPTOR_HEAP_TYPE_RTV ||
+				DescriptorHeapsType == D3D12_DESCRIPTOR_HEAP_TYPE_DSV) {
+				DX12CopyLightOutputViews(
+					mDevice, NumDestDescriptorRanges, pDestDescriptorRangeStarts, pDestDescriptorRangeSizes,
+					NumSrcDescriptorRanges, pSrcDescriptorRangeStarts, pSrcDescriptorRangeSizes,
+					DescriptorHeapsType);
+			}
 			const bool palette = DX12ResourceTrackingPolicyUtils::RecordsNativePaletteCopy(DescriptorHeapsType);
 			if (palette || DX12ResourceTrackingPolicyUtils::NeedsDescriptorCopyTracking(DescriptorHeapsType)) {
 				DX12DiagProf::Scope record(palette ? "Create.CopyDescriptorsWrapper.NativePalette" :
@@ -868,6 +877,11 @@ class DeviceWrapper
 				DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::DescriptorCopySimple);
 				mDevice->CopyDescriptorsSimple(
 					NumDescriptors, DestDescriptorRangeStart, SrcDescriptorRangeStart, DescriptorHeapsType);
+			}
+			if (DescriptorHeapsType == D3D12_DESCRIPTOR_HEAP_TYPE_RTV ||
+				DescriptorHeapsType == D3D12_DESCRIPTOR_HEAP_TYPE_DSV) {
+				DX12CopyLightOutputViewsSimple(
+					mDevice, NumDescriptors, DestDescriptorRangeStart, SrcDescriptorRangeStart, DescriptorHeapsType);
 			}
 			const bool palette = DX12ResourceTrackingPolicyUtils::RecordsNativePaletteCopy(DescriptorHeapsType);
 			if (NumDescriptors &&
