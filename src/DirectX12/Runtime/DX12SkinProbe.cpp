@@ -575,10 +575,32 @@ void FinalizeAnalysisLocked()
 		dispatchesByFrame[gRawDispatches[i].frame].push_back(i);
 
 	// Step 1: Link each Draw's VB0 against same-frame (or previous-frame) Dispatch UAV intervals.
+	// Guard against Unity's global shared dynamic quad IndexBuffer (e.g. a354e7dd, 192 KB, indexCount=6)
+	// used by Bloom/blur/UI post-processing passes that leave the previous skinned character's VB0
+	// bound as stale IA state when issuing a 2-triangle fullscreen quad draw.
+	constexpr uint32_t kKnownSharedPostProcessQuadIbHash = 0xa354e7dd;
+	constexpr UINT64 kSharedDynamicQuadPoolMinBytes = 65536;
+	std::unordered_map<uint32_t, UINT> maxIndexCountByIb;
+	maxIndexCountByIb.reserve(256);
+	for (const auto &draw : gRawDraws) {
+		if (!draw.ibHash)
+			continue;
+		auto &curMax = maxIndexCountByIb[draw.ibHash];
+		if (draw.indexCount > curMax)
+			curMax = draw.indexCount;
+	}
+
 	std::vector<DispatchMatch> drawLinks(gRawDraws.size());
 
 	for (size_t i = 0; i < gRawDraws.size(); ++i) {
 		const auto &draw = gRawDraws[i];
+		if (draw.firstIndex == 0 && draw.indexCount <= 6) {
+			if (draw.ibHash == kKnownSharedPostProcessQuadIbHash)
+				continue;
+			if (draw.ibViewBytes >= kSharedDynamicQuadPoolMinBytes &&
+				draw.ibHash != 0 && maxIndexCountByIb[draw.ibHash] <= 6)
+				continue;
+		}
 		const CapturedVb *vb0 = nullptr;
 		for (const auto &vb : draw.vbs) {
 			if (vb.slot == 0) {
