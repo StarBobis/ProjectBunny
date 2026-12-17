@@ -1778,6 +1778,373 @@ void TestG4CustomShaderRemainingParity(IDXGIFactory4 *factory, ID3D12Device *dev
 		}
 	}
 
+	// 7. Caller-scoped custom HLSL PS input signature auto-adaptation across heterogeneous SM6 VS output layouts
+	//    (VS A: TEXCOORD0 float4 at Reg 0 + SV_Position at Reg 1; VS B: SV_Position at Reg 0 + TEXCOORD0 float2 at Reg 1)
+	{
+		const auto vsAPath = dir / L"g4_vs_uv_first.hlsl";
+		const auto vsBPath = dir / L"g4_vs_pos_first_uv2.hlsl";
+		const auto psGameAPath = dir / L"g4_ps_game_a.hlsl";
+		const auto psGameBPath = dir / L"g4_ps_game_b.hlsl";
+		const auto psCustomPath = dir / L"g4_ps_custom_uv.hlsl";
+
+		std::ofstream(vsAPath)
+			<< "struct Out { float4 uv : TEXCOORD0; float4 pos : SV_Position; };\n"
+			   "Out main(uint id : SV_VertexID) {\n"
+			   "  float2 p[3] = { float2(-1,-1), float2(-1,3), float2(3,-1) };\n"
+			   "  Out o; o.uv = float4(0.25, 0.75, 0.0, 1.0); o.pos = float4(p[id], 0.25, 1.0); return o;\n"
+			   "}\n";
+		std::ofstream(vsBPath)
+			<< "struct Out { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
+			   "Out main(uint id : SV_VertexID) {\n"
+			   "  float2 p[3] = { float2(-1,-1), float2(-1,3), float2(3,-1) };\n"
+			   "  Out o; o.pos = float4(p[id], 0.25, 1.0); o.uv = float2(0.75, 0.25); return o;\n"
+			   "}\n";
+		std::ofstream(psGameAPath)
+			<< "float4 main(float4 uv : TEXCOORD0, float4 pos : SV_Position) : SV_Target0 { return float4(1,0,0,1); }\n";
+		std::ofstream(psGameBPath)
+			<< "float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target0 { return float4(0,0,1,1); }\n";
+		std::ofstream(psCustomPath)
+			<< "float4 main(float4 uv0 : TEXCOORD0) : SV_Target0 { return float4(uv0.x, uv0.y, 0.5, 1.0); }\n";
+
+		std::wstring err;
+		auto vsA = Bunny::DX12CustomShaderCompile::CompileStage(vsAPath.wstring(), 0, &err);
+		auto vsB = Bunny::DX12CustomShaderCompile::CompileStage(vsBPath.wstring(), 0, &err);
+		auto psGA = Bunny::DX12CustomShaderCompile::CompileStage(psGameAPath.wstring(), 4, &err);
+		auto psGB = Bunny::DX12CustomShaderCompile::CompileStage(psGameBPath.wstring(), 4, &err);
+		GapRequire(static_cast<bool>(vsA) && static_cast<bool>(vsB) && static_cast<bool>(psGA) && static_cast<bool>(psGB),
+			"G4 Section 7 compile SM6 VS/PS variants");
+
+		D3D12_GRAPHICS_PIPELINE_STATE_DESC descA = baseDesc;
+		descA.VS = { vsA.data, vsA.size };
+		descA.PS = { psGA.data, psGA.size };
+		ComPtr<ID3D12PipelineState> psoA;
+		GapCheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&descA, IID_PPV_ARGS(&psoA)), "G4 create SM6 psoA");
+
+		D3D12_GRAPHICS_PIPELINE_STATE_DESC descB = baseDesc;
+		descB.VS = { vsB.data, vsB.size };
+		descB.PS = { psGB.data, psGB.size };
+		ComPtr<ID3D12PipelineState> psoB;
+		GapCheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&descB, IID_PPV_ARGS(&psoB)), "G4 create SM6 psoB");
+
+		const uint64_t hashGA = DX12ModHashShaderBytecode(psGA.data, psGA.size);
+		const uint64_t hashGB = DX12ModHashShaderBytecode(psGB.data, psGB.size);
+
+		std::ostringstream ini;
+		ini << "[ShaderOverrideAdaptA]\nhash = " << HexHash16Gap(hashGA) << "\nhandling = skip\nrun = CustomShaderAdaptUv\n"
+			<< "[ShaderOverrideAdaptB]\nhash = " << HexHash16Gap(hashGB) << "\nhandling = skip\nrun = CustomShaderAdaptUv\n"
+			<< "[CustomShaderAdaptUv]\nscope = caller\nps = g4_ps_custom_uv.hlsl\ndraw = from_caller\n";
+		bool hasWarnings = false;
+		reloadIni(ini.str(), &hasWarnings);
+		GapRequire(!hasWarnings, "G4 Section 7 INI parsed without warnings");
+
+		// Draw with psoA (TEXCOORD0 at Reg 0 -> (64, 191, 128))
+		ctx.Reset();
+		ctx.list->ClearRenderTargetView(rtv0, black, 0, nullptr);
+		ctx.list->OMSetRenderTargets(1, &rtv0, FALSE, nullptr);
+		ctx.list->RSSetViewports(1, &vp8);
+		ctx.list->RSSetScissorRects(1, &sc8);
+		ctx.list->SetGraphicsRootSignature(emptyRs.Get());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->SetPipelineState(psoA.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.SubmitAndWait();
+		const auto pxA = ReadRgba8Pixel(ctx, rt0.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 4, 4);
+		GapRequire(pxA[0] >= 62 && pxA[0] <= 66 && pxA[1] >= 189 && pxA[1] <= 193 && pxA[2] >= 126 && pxA[2] <= 129,
+			"G4 Section 7 direct Reg0 TEXCOORD0 caller PS rendered expected UV color");
+
+		// Draw with psoB (SV_Position at Reg 0, float2 TEXCOORD0 at Reg 1 -> auto-adapted to (191, 64, 128)!)
+		ctx.Reset();
+		ctx.list->ClearRenderTargetView(rtv0, black, 0, nullptr);
+		ctx.list->OMSetRenderTargets(1, &rtv0, FALSE, nullptr);
+		ctx.list->RSSetViewports(1, &vp8);
+		ctx.list->RSSetScissorRects(1, &sc8);
+		ctx.list->SetGraphicsRootSignature(emptyRs.Get());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->SetPipelineState(psoB.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.SubmitAndWait();
+		const auto pxB = ReadRgba8Pixel(ctx, rt0.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 4, 4);
+		GapRequire(pxB[0] >= 189 && pxB[0] <= 193 && pxB[1] >= 62 && pxB[1] <= 66 && pxB[2] >= 126 && pxB[2] <= 129,
+			"G4 Section 7 auto-adapted caller PS to SV_Position@Reg0 + float2 TEXCOORD0@Reg1 VS without 0x80070057");
+	}
+
+	// 8. Multi-submesh RabbitFX (FXMap cutout depth/color + offscreen Glowmap capture + inline GlowComposite)
+	//    across 3 indexed submeshes in a single draw override with dynamic ps-t3 table swapping and Reversed-Z MRT.
+	{
+		// Root signature with 8 SRVs (t0..t7) in table 0
+		D3D12_DESCRIPTOR_RANGE srvRange{};
+		srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+		srvRange.NumDescriptors = 8;
+		srvRange.BaseShaderRegister = 0;
+		D3D12_ROOT_PARAMETER rp{};
+		rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+		rp.DescriptorTable = { 1, &srvRange };
+		rp.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+		D3D12_ROOT_SIGNATURE_DESC rsDesc{ 1, &rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT };
+		ComPtr<ID3DBlob> rsBlob, rsErr;
+		GapCheckHr(D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, &rsErr), "G4 S8 serialize RS");
+		ComPtr<ID3D12RootSignature> srvRs;
+		GapCheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(), IID_PPV_ARGS(&srvRs)),
+			"G4 S8 create srvRs");
+
+		const auto vsPath = dir / L"g4_rfx_vs.hlsl";
+		const auto psGamePath = dir / L"g4_rfx_game_ps.hlsl";
+		const auto psCutPath = dir / L"g4_rfx_cut_ps.hlsl";
+		const auto psGlowCapPath = dir / L"g4_rfx_glow_cap_ps.hlsl";
+		const auto vsCompPath = dir / L"g4_rfx_comp_vs.hlsl";
+		const auto psGlowCompPath = dir / L"g4_rfx_glow_comp_ps.hlsl";
+
+		std::ofstream(vsPath)
+			<< "struct Out { float4 pos : SV_Position; float4 uv : TEXCOORD0; };\n"
+			   "Out main(float3 p : POSITION, float2 uv : TEXCOORD0) {\n"
+			   "  Out o; o.pos = float4(p, 1.0); o.uv = float4(uv, 0.0, 1.0); return o;\n"
+			   "}\n";
+		std::ofstream(psGamePath)
+			<< "Texture2D<float4> Diff : register(t3);\n"
+			   "struct PsOut { float4 c0 : SV_Target0; float4 c1 : SV_Target1; };\n"
+			   "PsOut main(float4 pos : SV_Position, float4 uv : TEXCOORD0) {\n"
+			   "  PsOut o; o.c0 = Diff.Load(int3(0,0,0)); o.c1 = float4(0,1,0,1); return o;\n"
+			   "}\n";
+		std::ofstream(psCutPath)
+			<< "Texture2D<float4> MaskTex : register(t3);\n"
+			   "float4 main(float4 uv0 : TEXCOORD0) : SV_Target0 {\n"
+			   "  if (MaskTex.Load(int3(0,0,0)).a < 0.5) discard;\n"
+			   "  return float4(0,0,0,0);\n"
+			   "}\n";
+		std::ofstream(psGlowCapPath)
+			<< "Texture2D<float4> GlowTex : register(t3);\n"
+			   "float4 main(float4 uv0 : TEXCOORD0) : SV_Target0 {\n"
+			   "  return GlowTex.Load(int3(0,0,0));\n"
+			   "}\n";
+		std::ofstream(vsCompPath)
+			<< "float4 main(uint id : SV_VertexID) : SV_Position {\n"
+			   "  float2 p = float2((id == 1) ? 3.0 : -1.0, (id == 2) ? 3.0 : -1.0);\n"
+			   "  return float4(p, 0.0, 1.0);\n"
+			   "}\n";
+		std::ofstream(psGlowCompPath)
+			<< "Texture2D<float4> GlowTex : register(t0);\n"
+			   "cbuffer Params : register(b0) { float4 P; };\n"
+			   "float4 main(float4 pos : SV_Position) : SV_Target0 {\n"
+			   "  float4 g = GlowTex.Load(int3(int2(pos.xy), 0));\n"
+			   "  if (g.a <= 0.001) discard;\n"
+			   "  return float4(g.rgb * P.x * g.a, g.a * P.y);\n"
+			   "}\n";
+
+		std::wstring err;
+		auto vsBin = Bunny::DX12CustomShaderCompile::CompileStage(vsPath.wstring(), 0, &err);
+		auto psBin = Bunny::DX12CustomShaderCompile::CompileStage(psGamePath.wstring(), 4, &err);
+		GapRequire(static_cast<bool>(vsBin) && static_cast<bool>(psBin), "G4 S8 compile SM6 game VS/PS");
+
+		D3D12_INPUT_ELEMENT_DESC elems[2]{};
+		elems[0] = { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 };
+		elems[1] = { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 };
+
+		// Create 2nd MRT (rt1) to mirror ZZZ's multi-RT G-Buffer
+		D3D12_HEAP_PROPERTIES hpDef{ D3D12_HEAP_TYPE_DEFAULT };
+		D3D12_RESOURCE_DESC rt1Desc{};
+		rt1Desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+		rt1Desc.Width = 8;
+		rt1Desc.Height = 8;
+		rt1Desc.DepthOrArraySize = 1;
+		rt1Desc.MipLevels = 1;
+		rt1Desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		rt1Desc.SampleDesc.Count = 1;
+		rt1Desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+		ComPtr<ID3D12Resource> rt1;
+		GapCheckHr(ctx.wrappedDevice->CreateCommittedResource(&hpDef, D3D12_HEAP_FLAG_NONE, &rt1Desc,
+			D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&rt1)), "G4 S8 create rt1");
+
+		D3D12_DESCRIPTOR_HEAP_DESC rtvHeap2Desc{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+		ComPtr<ID3D12DescriptorHeap> rtvHeap2;
+		GapCheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHeap2Desc, IID_PPV_ARGS(&rtvHeap2)), "G4 S8 create rtvHeap2");
+		const UINT rtvInc = ctx.wrappedDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+		D3D12_CPU_DESCRIPTOR_HANDLE rtvs[2] = {
+			rtvHeap2->GetCPUDescriptorHandleForHeapStart(),
+			{ rtvHeap2->GetCPUDescriptorHandleForHeapStart().ptr + rtvInc }
+		};
+		ctx.wrappedDevice->CreateRenderTargetView(rt0.Get(), nullptr, rtvs[0]);
+		ctx.wrappedDevice->CreateRenderTargetView(rt1.Get(), nullptr, rtvs[1]);
+
+		D3D12_GRAPHICS_PIPELINE_STATE_DESC rfxGameDesc = baseDesc;
+		rfxGameDesc.pRootSignature = srvRs.Get();
+		rfxGameDesc.InputLayout = { elems, 2 };
+		rfxGameDesc.VS = { vsBin.data, vsBin.size };
+		rfxGameDesc.PS = { psBin.data, psBin.size };
+		rfxGameDesc.NumRenderTargets = 2;
+		rfxGameDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+		rfxGameDesc.RTVFormats[1] = DXGI_FORMAT_R8G8B8A8_UNORM;
+		rfxGameDesc.BlendState.RenderTarget[1].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+		rfxGameDesc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+		rfxGameDesc.DepthStencilState.DepthEnable = TRUE;
+		rfxGameDesc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+		rfxGameDesc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+		ComPtr<ID3D12PipelineState> psoRfxGame;
+		GapCheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&rfxGameDesc, IID_PPV_ARGS(&psoRfxGame)), "G4 S8 create psoRfxGame");
+
+		// VB + IB with 3 non-overlapping quads/triangles across x:
+		// Submesh 0 (idx 0..2): left column x in [-1.0, -0.33] (covers pixel x=1, y=4)
+		// Submesh 1 (idx 3..5): mid column  x in [-0.33, 0.33] (covers pixel x=4, y=4)
+		// Submesh 2 (idx 6..8): right col   x in [ 0.33, 1.0]  (covers pixel x=6, y=4)
+		struct Vtx { float x, y, z, u, v; };
+		const Vtx verts[9] = {
+			{ -1.0f, -1.0f, 0.8f, 0.1f, 0.5f }, { -1.0f, 3.0f, 0.8f, 0.1f, 0.5f }, { -0.2f, -1.0f, 0.8f, 0.1f, 0.5f },
+			{ -0.3f, -1.0f, 0.8f, 0.5f, 0.5f }, { -0.3f, 3.0f, 0.8f, 0.5f, 0.5f }, {  0.5f, -1.0f, 0.8f, 0.5f, 0.5f },
+			{  0.3f, -1.0f, 0.8f, 0.9f, 0.5f }, {  0.3f, 3.0f, 0.8f, 0.9f, 0.5f }, {  1.5f, -1.0f, 0.8f, 0.9f, 0.5f },
+		};
+		const uint32_t indices[9] = { 0, 1, 2, 3, 4, 5, 6, 7, 8 };
+
+		D3D12_HEAP_PROPERTIES hpUp{ D3D12_HEAP_TYPE_UPLOAD };
+		auto makeUploadBuf = [&](const void *src, UINT bytes) {
+			D3D12_RESOURCE_DESC bd{};
+			bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+			bd.Width = bytes;
+			bd.Height = 1;
+			bd.DepthOrArraySize = 1;
+			bd.MipLevels = 1;
+			bd.SampleDesc.Count = 1;
+			bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+			ComPtr<ID3D12Resource> b;
+			GapCheckHr(ctx.wrappedDevice->CreateCommittedResource(&hpUp, D3D12_HEAP_FLAG_NONE, &bd,
+				D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&b)), "G4 S8 upload buf");
+			void *p = nullptr;
+			GapCheckHr(b->Map(0, nullptr, &p), "G4 S8 map buf");
+			std::memcpy(p, src, bytes);
+			b->Unmap(0, nullptr);
+			return b;
+		};
+		auto vb = makeUploadBuf(verts, sizeof(verts));
+		auto ib = makeUploadBuf(indices, sizeof(indices));
+
+		// Write 1x1 uncompressed DDS textures on disk for Diffuse (blue: 0,0,200,255), FXMask (opaque white), Glow (0,50,0,0 -> zero alpha like 4.dds!)
+		auto write1x1RgbaDds = [&](const std::filesystem::path &p, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+			uint32_t hdr[32]{};
+			hdr[0] = 0x20534444; // 'DDS '
+			hdr[1] = 124;
+			hdr[2] = 0x1 | 0x2 | 0x4 | 0x1000;
+			hdr[3] = 1; // height
+			hdr[4] = 1; // width
+			hdr[5] = 4; // pitch
+			hdr[7] = 1; // mips
+			hdr[19] = 32; // ddspf.size
+			hdr[20] = 0x41; // DDPF_RGB | DDPF_ALPHAPIXELS
+			hdr[22] = 32;
+			hdr[23] = 0x000000ff;
+			hdr[24] = 0x0000ff00;
+			hdr[25] = 0x00ff0000;
+			hdr[26] = 0xff000000;
+			hdr[27] = 0x1000;
+			std::ofstream f(p, std::ios::binary);
+			f.write(reinterpret_cast<const char *>(hdr), sizeof(hdr));
+			const uint8_t px[4] = { r, g, b, a };
+			f.write(reinterpret_cast<const char *>(px), 4);
+		};
+		write1x1RgbaDds(dir / L"g4_diff.dds", 40, 80, 200, 255);
+		write1x1RgbaDds(dir / L"g4_mask.dds", 255, 255, 255, 255);
+		write1x1RgbaDds(dir / L"g4_glow.dds", 0, 0, 0, 0);
+		write1x1RgbaDds(dir / L"g4_glow_lit.dds", 50, 10, 0, 128);
+
+		// Create game SRV heap with 8 default 1x1 white SRVs
+		D3D12_RESOURCE_DESC td{};
+		td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+		td.Width = 1; td.Height = 1; td.DepthOrArraySize = 1; td.MipLevels = 1;
+		td.Format = DXGI_FORMAT_R8G8B8A8_UNORM; td.SampleDesc.Count = 1;
+		ComPtr<ID3D12Resource> gameTex;
+		GapCheckHr(ctx.wrappedDevice->CreateCommittedResource(&hpDef, D3D12_HEAP_FLAG_NONE, &td,
+			D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&gameTex)), "G4 S8 gameTex");
+		D3D12_DESCRIPTOR_HEAP_DESC shDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 8, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+		ComPtr<ID3D12DescriptorHeap> gameSrvHeap;
+		GapCheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&shDesc, IID_PPV_ARGS(&gameSrvHeap)), "G4 S8 gameSrvHeap");
+		const UINT srvInc = ctx.wrappedDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+		for (UINT i = 0; i < 8; ++i) {
+			D3D12_CPU_DESCRIPTOR_HANDLE h{ gameSrvHeap->GetCPUDescriptorHandleForHeapStart().ptr + i * srvInc };
+			ctx.wrappedDevice->CreateShaderResourceView(gameTex.Get(), nullptr, h);
+		}
+
+		const uint64_t psGameHash = DX12ModHashShaderBytecode(psBin.data, psBin.size);
+		D3D12_VERTEX_BUFFER_VIEW vbv{ vb->GetGPUVirtualAddress(), sizeof(verts), sizeof(Vtx) };
+		D3D12_INDEX_BUFFER_VIEW ibv{ ib->GetGPUVirtualAddress(), sizeof(indices), DXGI_FORMAT_R32_UINT };
+		const uint32_t ibHash = DX12HashIaBufferContentView(
+			ibv.BufferLocation, ibv.SizeInBytes, 0, static_cast<UINT>(ibv.Format), 0);
+		GapRequire(ibHash != 0, "G4 S8 compute IB hash");
+
+		for (int mode = 0; mode < 2; ++mode) {
+			std::ostringstream ini;
+			ini << "namespace = TestPB\n"
+				<< "[Constants]\nglobal $cnt = 0\nglobal $st = 0\n"
+				<< "[ResourceDiff]\nfilename = g4_diff.dds\n"
+				<< "[ResourceMask]\nfilename = g4_mask.dds\n"
+				<< "[ResourceGlowTex]\nfilename = " << (mode == 1 ? "g4_glow_lit.dds" : "g4_glow.dds") << "\n"
+				<< "[ResourceCurDiff]\nalias_scope = draw\n"
+				<< "[ResourceRFXGlow]\nbind_flags = render_target\nformat = DXGI_FORMAT_R16G16B16A16_FLOAT\n"
+				<< "[CustomShaderCutDepth]\nscope = caller\nps = g4_rfx_cut_ps.hlsl\ndepth_write_mask = all\n"
+				<< "blend[0] = disable\nwrite_mask[0] = 0\nwrite_mask[1] = 0\ndrawindexed = $cnt, $st, 0\n"
+				<< "[CustomShaderCutColor]\nscope = caller\ndepth_func = equal\ndepth_write_mask = zero\ndrawindexed = $cnt, $st, 0\n"
+				<< "[CustomShaderCapGlow]\nscope = caller\nps = g4_rfx_glow_cap_ps.hlsl\ndepth_write_mask = zero\n"
+				<< "blend[0] = disable\nwrite_mask[0] = all\no0 = ResourceRFXGlow\no1 = null\n"
+				<< "clear = ResourceRFXGlow 0 0 0 0\ndrawindexed = $cnt, $st, 0\no0 = default\no1 = default\n"
+				<< "[CustomShaderGlowComp]\nscope = inline\nvs = g4_rfx_comp_vs.hlsl\nps = g4_rfx_glow_comp_ps.hlsl\n"
+				<< "blend[0] = add one inv_src_alpha\nalpha[0] = add zero one\nwrite_mask[1] = 0\n"
+				<< "depth_enable = false\ndepth_write_mask = zero\ncull = none\ntopology = triangle_list\n"
+				<< "root_const[0] = 2.0\nroot_const[1] = 1.0\nps-t0 = ref ResourceRFXGlow\ndraw = 3, 0\n"
+				<< "[CommandListOneSubmesh]\n"
+				<< "ps-t3 = ref ResourceMask\nrun = CustomShaderCutDepth\n"
+				<< "ps-t3 = ref ResourceCurDiff\nrun = CustomShaderCutColor\n"
+				<< "if ResourceRFXGlow->width != o0->width || ResourceRFXGlow->height != o0->height\n"
+				<< "  ResourceRFXGlow = copy_desc o0\nendif\n"
+				<< "if ResourceRFXGlow->width > 0\n"
+				<< "  ps-t3 = ref ResourceGlowTex\n  run = CustomShaderCapGlow\n"
+				<< "  ps-t3 = ref ResourceCurDiff\n  run = CustomShaderGlowComp\n"
+				<< "endif\n"
+				<< "[ShaderOverrideArmIb]\nhash = " << HexHash16Gap(psGameHash) << "\nchecktextureoverride = ib\n"
+				<< "[TextureOverrideMultiRfx]\nhash = " << HexHash8Gap(ibHash) << "\nhandling = skip\n"
+				<< "ps-t3 = ref ResourceDiff\nResourceCurDiff = ref ResourceDiff\n"
+				<< "$cnt = 3\n$st = 0\nrun = CommandListOneSubmesh\n"
+				<< "$cnt = 3\n$st = 3\nrun = CommandListOneSubmesh\n"
+				<< "$cnt = 3\n$st = 6\nrun = CommandListOneSubmesh\n";
+			bool hasWarnings = false;
+			reloadIni(ini.str(), &hasWarnings);
+			GapRequire(!hasWarnings, "G4 S8 INI parsed without warnings");
+
+			for (int frame = 0; frame < 2; ++frame) {
+				ctx.Reset();
+				ctx.list->ClearRenderTargetView(rtvs[0], black, 0, nullptr);
+				ctx.list->ClearRenderTargetView(rtvs[1], black, 0, nullptr);
+				ctx.list->ClearDepthStencilView(dsv0, D3D12_CLEAR_FLAG_DEPTH, 0.0f, 0, 0, nullptr);
+				ctx.list->OMSetRenderTargets(2, rtvs, FALSE, &dsv0);
+				ctx.list->RSSetViewports(1, &vp8);
+				ctx.list->RSSetScissorRects(1, &sc8);
+				ID3D12DescriptorHeap *heaps[1] = { gameSrvHeap.Get() };
+				ctx.list->SetDescriptorHeaps(1, heaps);
+				ctx.list->SetGraphicsRootSignature(srvRs.Get());
+				ctx.list->SetGraphicsRootDescriptorTable(0, gameSrvHeap->GetGPUDescriptorHandleForHeapStart());
+				ctx.list->SetPipelineState(psoRfxGame.Get());
+				ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+				ctx.list->IASetVertexBuffers(0, 1, &vbv);
+				ctx.list->IASetIndexBuffer(&ibv);
+				ctx.list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+				ctx.SubmitAndWait();
+				ctx.DumpDebugMessages();
+			}
+
+			const auto px0 = ReadRgba8Pixel(ctx, rt0.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 1, 4);
+			const auto px1 = ReadRgba8Pixel(ctx, rt0.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 4, 4);
+			const auto px2 = ReadRgba8Pixel(ctx, rt0.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 6, 4);
+			const auto n1 = ReadRgba8Pixel(ctx, rt1.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 4, 4);
+			const auto n2 = ReadRgba8Pixel(ctx, rt1.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 6, 4);
+			if (mode == 0) {
+				GapRequire(px0[0] == 40 && px0[1] == 80 && px0[2] == 200, "G4 S8 submesh 0 rendered with zero-alpha glow");
+				GapRequire(px1[0] == 40 && px1[1] == 80 && px1[2] == 200, "G4 S8 submesh 1 rendered after namespaced o0=default restore");
+				GapRequire(px2[0] == 40 && px2[1] == 80 && px2[2] == 200, "G4 S8 submesh 2 rendered after namespaced o0=default restore");
+				GapRequire(n1[1] == 255 && n2[1] == 255, "G4 S8 MRT slot 1 restored by namespaced o1=default on submeshes 1 and 2");
+			} else {
+				GapRequire(px0[0] >= 68 && px0[0] <= 72 && px0[2] >= 98 && px0[2] <= 102, "G4 S8 submesh 0 blended base diffuse + glow");
+				GapRequire(px1[0] >= 68 && px1[0] <= 72 && px1[2] >= 98 && px1[2] <= 102, "G4 S8 submesh 1 blended base diffuse + glow");
+				GapRequire(px2[0] >= 68 && px2[0] <= 72 && px2[2] >= 98 && px2[2] <= 102, "G4 S8 submesh 2 blended base diffuse + glow");
+				GapRequire(n1[1] == 255 && n2[1] == 255, "G4 S8 inline GlowComp write_mask[1]=0 preserved MRT slot 1");
+			}
+		}
+	}
+
 	reloadIni("[Constants]\n");
 	ctx.DumpDebugMessages();
 	GapRequire(ctx.debugErrorCount == 0, "G4 zero D3D12 Debug Layer errors across [CustomShader] merge/flags/SO tests");

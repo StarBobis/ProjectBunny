@@ -2805,6 +2805,12 @@ void DX12CommandListExecutor::RunDynamicDrawPhase(const Bunny::DynamicShaderDraw
 					std::swap(mVm, caller);
 					return completed;
 				}
+				if (spec->second.inlineGraphics && spec->second.hasStage[0] && spec->second.hasStage[4]) {
+					std::swap(mVm, caller);
+					const bool recorded = RecordInlineGraphicsElement(*config, spec->second);
+					std::swap(mVm, caller);
+					return recorded || true;
+				}
 				if (!spec->second.callerGraphics && spec->second.gameDrawBody) {
 					std::swap(mVm, caller);
 					const bool completed = PrepareGameShader(spec->second);
@@ -3213,6 +3219,36 @@ DX12CallerPipelineEntry DX12ResolveCallerGraphicsPipelineFull(
 			}
 		}
 		createHr = DX12CreateDerivedGraphicsPipeline(snapshot, desc, resolvedEntry.pipeline.GetAddressOf(), overrides);
+		if (!resolvedEntry.pipeline && createHr == E_INVALIDARG && stageOverrides[4] &&
+			desc.PS.pShaderBytecode && desc.PS.BytecodeLength) {
+			const D3D12_SHADER_BYTECODE &feedStage =
+				desc.GS.BytecodeLength ? desc.GS :
+				(desc.DS.BytecodeLength ? desc.DS : desc.VS);
+			const auto psPath = Bunny::DX12CustomShaderCompile::ResolveStageFilePath(
+				stageOverrides[4]->stageFiles[4], stageOverrides[4]->sourceDir, L"");
+			if (feedStage.pShaderBytecode && feedStage.BytecodeLength &&
+				!psPath.empty() && _wcsicmp(std::filesystem::path(psPath).extension().c_str(), L".hlsl") == 0) {
+				std::wstring adaptErr;
+				auto adaptedPs = Bunny::DX12CustomShaderCompile::CompilePsAdaptedToUpstreamStage(
+					psPath, desc.PS.pShaderBytecode, desc.PS.BytecodeLength,
+					feedStage.pShaderBytecode, feedStage.BytecodeLength,
+					targetMajorModel, &adaptErr, stageOverrides[4]->compileFlags);
+				if (!adaptedPs && targetMajorModel == 5) {
+					adaptedPs = Bunny::DX12CustomShaderCompile::CompilePsAdaptedToUpstreamStage(
+						psPath, desc.PS.pShaderBytecode, desc.PS.BytecodeLength,
+						feedStage.pShaderBytecode, feedStage.BytecodeLength,
+						6, &adaptErr, stageOverrides[4]->compileFlags);
+				}
+				if (adaptedPs) {
+					compiled[4] = std::move(adaptedPs);
+					desc.PS = { compiled[4].data, compiled[4].size };
+					createHr = DX12CreateDerivedGraphicsPipeline(
+						snapshot, desc, resolvedEntry.pipeline.GetAddressOf(), overrides);
+				} else if (!adaptErr.empty() && lastStageError.empty()) {
+					lastStageError = adaptErr;
+				}
+			}
+		}
 	}
 	if (!resolvedEntry.pipeline) {
 		resolvedEntry = {};

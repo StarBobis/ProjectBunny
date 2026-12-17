@@ -3348,6 +3348,7 @@ bool DX12ModExecuteInlineCustomDraw(
 	DX12RetainRecordedPipelineObject(commandList, state, pipeline.state);
 	DX12RetainRecordedPipelineObject(commandList, state, rootSignature);
 
+	DX12ModFlushDrawSrvReplacement(commandList);
 	DX12InternalReplayScope replay;
 	ID3D12DescriptorHeap *bindHeaps[1] = { visibleHeap };
 	commandList->SetDescriptorHeaps(1, bindHeaps);
