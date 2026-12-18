@@ -3,9 +3,9 @@
 ## 捕获流程
 
 1. 进入目标可见且动作稳定的场景，按小键盘 0 开启 Hunting。
-2. 按 F8 一次，等待完成提示。
+2. 按 F8 一次，等待完成提示（抓帧进行中再次按 F8 可立即中止当前抓取）。
 3. 打开 DLL 旁的 `FrameAnalysis-日期-时间`。
-4. 按 draw/dispatch 编号对照资源、绑定和着色器信息。
+4. 按 draw/dispatch 编号对照资源、绑定和着色器信息（3D 纹理自动导出 3D DDS，MSAA 渲染目标自动先解析为单采样再导出 DDS，启用 `[Rendering] dump_usage = 1` 时生成 `ShaderUsage.txt`）。
 
 按绘制导出资源时（启用了任一资源导出标志且未启用 `hold`），只有 Present、没有提交 Draw 或 Dispatch 的插帧会延后本次 F8。若连续 8 次实际呈现都没有可捕获的绘制或派发，抓取会结束，`log.jsonl` 会记录 `FrameCaptureNoSubmittedWork`。测试呈现不计入这 8 次。若未请求任何绘制资源导出标志，则在首个 Present 结束。
 
@@ -182,13 +182,13 @@ F9 抓取帧内着色器，输出目录由 `[Rendering] override_directory` 控�
 
 ## 性能面板
 
-F11 循环切换 Off、Overview、Buckets、Counters。F12 冻结或恢复当前显示。TIMING 版提供详细计时，数据可用性取决于构建。
+F11 循环切换 `Off`、`Overview`、`Buckets`、`Counters`、`TopCommandLists`、`TopCommands`（共 5 页）。F12 冻结或恢复当前显示，冻结时若日志已开启则同步将当前报告快照写入 `d3d12_log.txt`。TIMING 版额外提供热路径逐项 API 计时。
 
 定位工具与抓帧会引入额外开销。比较 Mod 性能时保持同场景、同 DLL 构建与相同面板/工具状态，不把抓取期间的停顿当作正常帧率。
 
 ## 日志
 
-通过 [DX12 MCP 日志监控](./mcp#启动、卡死和闪退日志)，可以在启动前开启采集，并在卡死或退出后读取已收到的诊断记录。
+Release 与 TIMING 全构建均支持 `[Logging] log_level = disabled|warning|info|debug`（Release 默认 `disabled` 保持零开销，按 INI 开启即可生成 `d3d12_log.txt`）；也可通过 [DX12 MCP 日志监控](./mcp#启动、卡死和闪退日志) 在启动前开启采集，并在卡死或退出后读取已收到的诊断记录。
 
 ```powershell
 Get-Content .\d3d12_log.txt -Tail 200

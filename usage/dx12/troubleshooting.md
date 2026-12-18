@@ -2,11 +2,12 @@
 
 ## 配置没有生效
 
-1. 确认游戏使用 DX12，加载的是 `d3d12.dll`。
-2. 检查进程工作目录与 DLL 目录是否各有一份 `d3dx.ini`；前者优先。
-3. 检查 `[Include]` 与 `DISABLED*` 排除规则。
-4. 按 F10，查看完成提示及错误数量。
-5. 确认 Mod 已适配当前游戏的 DX12 版本。
+1. 确认游戏使用 DX12，加载的是 `d3d12.dll`（文件属性包含嵌入式版本号与产品名）。
+2. 检查进程工作目录与 DLL 目录是否各有一份 `d3dx.ini`；前者优先，两处存在冲突文件时启动会自动发出告警。
+3. 检查 INI 编码是否为 UTF-8：UTF-16 BOM 文件会被直接拒绝并报错，非法 UTF-8 字节会输出带行号的警告。
+4. 检查 `[Include]` 与 `DISABLED*` 排除规则，以及 `[Loader] target` / `targets` 门控是否匹配当前进程名。
+5. 按 F10，查看完成提示及错误数量（叠加层最多堆叠显示 10 条 5 级通知）。
+6. 确认 Mod 已适配当前游戏的 DX12 版本。
 
 更新 DLL 后必须重启游戏。
 
@@ -41,12 +42,14 @@ Mod 自定义按键还需检查重复绑定和 `condition`。
 
 提供游戏版本、DLL 版本、加载方式、触发步骤、相关 INI，并说明禁用 Mod 后的结果。
 
-`d3d12_log.txt` 与 `d3d12_crash_*.dmp`/`.txt` 仅在 **TIMING 构建**中生成，固定位于 `d3d12.dll` 部署目录。日志较大时先读取尾部：
+`d3d12_log.txt` 与崩溃转储在 **Release 与 TIMING 全构建**均已支持：
+- **日志**：TIMING 构建默认开启日志；Release 构建默认 `log_level = disabled`（零开销），在 `[Logging]` 设置 `log_level = warning` / `info` / `debug`（或 `unbuffered = 1` / `debug_locks = 1`）后即可输出到 `d3d12.dll` 目录的 `d3d12_log.txt`。日志较大时先读取尾部：
 
 ```powershell
 Get-Content .\d3d12_log.txt -Tail 200
 ```
 
-崩溃时如生成 `d3d12_crash_*.dmp` 或 `d3d12_crash_*.txt`，一并保留，也可用 [DX12 MCP 崩溃转储与日志监控](./mcp#启动、卡死和闪退日志) 在启动前采集并在退出后读取。并非每次崩溃都能生成报告。
+- **崩溃转储**：崩溃时自动通过独立工作线程在 `<d3d12.dll 目录>\CrashDumps`（不可写时回退 `%TEMP%\3Dmigoto-DX12-CrashDumps`）生成 `d3d12_crash_*.dmp` 与含 DLL 版本号的 `d3d12_crash_*.txt`；也可通过 [DX12 MCP 崩溃转储与日志监控](./mcp#启动、卡死和闪退日志) 在启动前采集并在退出后读取。并非每次崩溃都能生成报告。
+- **锁顺序死锁检测**：在 `[Logging]` 开启 `debug_locks = 1` 可检测直接 AB-BA 与传递性锁顺序环，命中时立即写日志并弹出叠字警告。
 
-每次复现后及时另存日志，避免下一次启动或部署覆盖：TIMING 版 DLL 启动时会把上一份日志轮转为 `d3d12_log_<时间戳tick>.txt`，构建脚本部署时则会轮转为 `d3d12_log.before_*.txt`。
+每次复现后及时另存日志，避免下一次启动或部署覆盖：DLL 启动时会把上一份日志轮转为 `d3d12_log_<时间戳tick>.txt`，构建脚本部署时则会轮转为 `d3d12_log.before_*.txt`。

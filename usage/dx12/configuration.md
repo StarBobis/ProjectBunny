@@ -1,6 +1,6 @@
 # INI 与命名空间
 
-DX12 优先读取进程工作目录的 `d3dx.ini`，其次读取 DLL 目录。配置路径确定后，include 与资源以所属文件的位置解析。
+DX12 优先读取进程工作目录的 `d3dx.ini`，其次读取 DLL 目录（若两处存在内容不同的 `d3dx.ini`，启动时会发出冲突警告）。INI 文件推荐使用 UTF-8（带或不带 BOM 均可）；UTF-16 BOM 文件会被直接拒绝并报错，含非法 UTF-8 字节的文件会输出带具体行号的警告后回退到系统 ANSI 代码页。配置路径确定后，include 与资源以所属文件的位置解析。
 
 ```ini
 [Include]
@@ -33,13 +33,13 @@ global $enabled = 1
 
 | 节 | 用途 |
 | --- | --- |
-| `[Loader]` | 外部加载器与进程门控（`target`、`module`、`loader` 等） |
-| `[Device]` | 交换链分辨率、刷新率过滤、全屏切换、窗口消息控制与自定义缩放（`upscaling`） |
-| `[System]` | 前台输入检查、MCP 服务、启动模式、直绑预留槽与色彩空间检测 |
-| `[Rendering]` | 着色器目录、缓存、`IniParams` 寄存器与运行期求值优化 |
-| `[Logging]` | 日志级别（`log_level = debug` 控制调试诊断与表达式短路） |
-| `[Hunting]` | Hunting 模式、F8 帧分析选项、性能 HUD 与内置快捷键 |
-| `[Input]` | 快捷键的初始状态、开关键和禁用范围 |
+| `[Loader]` | 外部加载器与进程门控（`target` / `targets = A.exe \| B.exe`、`check_target_even_without_loader`、`module`、`loader` 等） |
+| `[Device]` | 交换链分辨率、刷新率过滤、全屏切换、窗口消息控制与自定义缩放（`upscaling`、`upscale_mode = 1` 次级交换链） |
+| `[System]` | 代理链（`proxy_d3d12`）、前台输入检查、MCP 服务、启动模式、直绑预留槽与色彩空间检测 |
+| `[Rendering]` | 着色器目录、缓存、贴图自动检测（`auto_check_texture_slots`）、更新跟踪（`track_texture_updates`）、`IniParams` 寄存器与运行期求值优化 |
+| `[Logging]` | Release 与 TIMING 通用 4 级日志（`log_level = disabled\|warning\|info\|debug`）、`show_warnings`、`unbuffered`、`debug_locks` 锁顺序死锁环检测与 `crash_dump` |
+| `[Hunting]` | Hunting 模式、F8 帧分析选项、5 页性能 HUD 与内置快捷键 |
+| `[Input]` | 快捷键的初始状态、开关键、禁用范围与轮询优化（`optimize_hotkey_dispatch`） |
 | `[DX12Gates]` | 按阶段启停 Mod 管线、描述符记录与物理镜像（详见[MCP 逐阶段性能测试](./mcp#逐阶段性能测试)） |
 | `[Constants]` | 全局变量、持久声明与 IniParams 初始化 |
 | `[Present]` | 每帧命令 |
@@ -58,7 +58,7 @@ global $enabled = 1
 
 ## 临时禁用快捷键
 
-`[Input]` 的 `input` 决定首次加载时是否启用快捷键，默认为 `on`。可以配置一个始终可用的开关键。
+`[Input]` 的 `input` 决定首次加载时是否启用快捷键，默认为 `on`。可以配置一个始终可用的开关键；`optimize_hotkey_dispatch`（默认 `1`）控制是否在单帧内对同一虚拟键共享一次轮询快照（设为 `0` 恢复逐绑定轮询）。`[Key*]` 写入只读 `locked` 全局变量或未声明 `$var` 时，加载期会输出配置警告。
 
 ```ini
 [Input]
@@ -104,18 +104,19 @@ additional_foreground_window = My Controller
 
 切到其他窗口时，正在进行的变量过渡会继续。已按下的 `hold` 会保持，回到允许的窗口后才检查按键是否已经松开。窗口标题最多可配置 259 个 UTF-16 代码单元。更换标题后按 F10 即可生效。删除标题再按 F10 会沿用上次的标题，重启游戏后才会清除该例外。
 
-模板中的 `[Loader] target/module/loader` 描述外部加载方式；`module` 为 `d3d12.dll`。`launch`、`require_admin`、`delay` 等是否生效由所用加载器决定。
+模板中的 `[Loader] target/targets/loader/check_target_even_without_loader` 驱动进程门控（`targets` 可用 `|` 分隔多个可执行文件名，自动规范化 `\\?\` 与 UNC 路径并放行 `rundll32.exe` 引导）；`module` 为 `d3d12.dll`，`launch`、`require_admin`、`delay` 等是否生效由外部加载器决定。
 
 `[System]` 还支持以下运行期控制项（标“需重启”的项只在进程启动时读取）：
 
 | 键 | 默认值 | 说明 |
 | --- | --- | --- |
+| `proxy_d3d12` | 空（默认 `System32\d3d12.dll`，需重启） | 自定义代理链下游 `d3d12` DLL 路径（支持相对 DLL 目录或绝对路径），带自加载递归保护并在失败时自动回退至 `System32\d3d12.dll` |
 | `clear_unknown_settings` | `1`（模板显式设为 `0`） | `0` 保留未加载 Mod 的已保存变量；`1` 在连续两次显式重载观察到相同未知项后清理 |
 | `settings_auto_save_interval` | `60` | 持久设置自动保存间隔（秒）；负值禁用周期自动保存 |
 | `screen_width` / `screen_height` | 自动探测（无效范围回退 `1920`/`1080`） | 窗口/后备缓冲尺寸无效时的 `window_width`/`window_height` 回退值（有效范围 `640..15360` / `480..8640`） |
 | `dll_initialization_delay` | `0`（需重启） | 启动初始化延迟毫秒数 |
-| `skip_early_includes_load` | `1`（需重启） | 启动阶段是否跳过早期延迟加载等待 |
-| `config_initialization_delay` | 省略时 `2` 秒（需重启） | 首次延迟加载等待秒数（`0` 表示首帧立即加载，负值不等待） |
+| `skip_early_includes_load` | `1`（需重启） | 启动阶段是否等待前 2 次 Present 后再加载 Mod（`0` 取消帧数等待） |
+| `config_initialization_delay` | 省略时 `2` 秒（需重启） | 首次加载等待秒数（负值启动时同步立即加载、`0` 取消延迟与帧数等待、正值等待对应秒数） |
 | `force_detect_color_space` | `0` | 设为 `1` 时对未声明 `color_space` 的 PNG/JPG/WIC 纹理自动检测 sRGB（见[资源与引用](./resources)） |
 | `mcp_enabled` | `0` | 设为 `1` 开启本机 DX12 MCP 命名管道，支持 F10 重载开关 |
 | `mcp_trace_startup_frames` | `0`（需重启） | 范围 `1`–`300`；在首个 Present 前即自动开启资源上传追踪窗口 |
@@ -147,6 +148,8 @@ additional_foreground_window = My Controller
 | `patch_assembly_cb_offsets` | `0` | F9 反汇编 DXBC 时修补常量缓冲偏移注释 |
 | `recursive_include` | `1` | `ShaderFixes` 编译 HLSL 时是否允许递归查找头文件 |
 | `draw_has_override_slots` | 空 | 为 `draw_has_override` 配置参与检测的绑定槽位列表（支持 `ib`/`vb0..31`/`o0..7`/`oD`/`so0..3` 及 6 阶段 `-t`/`-cb`/`ps-u`/`cs-u` 与区间） |
+| `auto_check_texture_slots` | 空 | 为每次图形绘制与计算派发自动执行 `CheckTextureOverride` 的固定槽位列表（如 `ps-t0 cs-t0`，支持无 `ShaderOverride` 触发、同绘制去重与 `handling = skip`） |
+| `track_texture_updates` | `1` | 纹理更新内容哈希策略：`0` 保持首次哈希不随更新重算；`1` 在 `CopyTextureRegion`/`WriteToSubresource` 等更新时重算并在 `Clear*`/`ResolveSubresource*`/`DiscardResource` 时失效；`2` 完整更新追踪 |
 | `cache_resource_data` | `none` | 控制允许 `->HashRegion` / `->SpatialHash` 读取的缓冲类别（`none`/`vertex_buffer`/`index_buffer`/`constant_buffer`/`all`，空格分隔；无效项告警并复位为 `none`） |
 | `track_region_hashes` | `0` | 设为 `1` 时启用全部缓冲数据缓存（覆盖 `cache_resource_data` 为 `all`）并放宽 `draw_has_override` 对已绑定 IB/VB 的快速放行 |
 | `dhash_mip_size` | `256` | GPU 感知哈希（dHash）计算优先选取的最小 mip 尺寸（`0` 表示始终使用 mip 0） |
@@ -165,7 +168,7 @@ expression_short_circuit = 1
 
 例如在 `if $enabled && vertex_count > 0` 中，若 `$enabled` 为 0，就会跳过右侧比较。整个逻辑子表达式都满足 DX11 的可跳过条件时才会短路。`0 && random(1)` 仍会取一次随机数，含有时间读取或普通加减法的逻辑子表达式也会对两侧求值。
 
-任一开关关闭、正在捕获帧或主 INI 的 `[Logging] log_level = debug` 生效时，逻辑运算对两侧求值。旧式 `calls = 1` 和 `debug = 1` 同时生效时也使用此规则。`[Logging]` 还支持 `show_warnings`（默认 `1`，控制警告叠加层提示）、`unbuffered`（TIMING 构建实时刷新日志）、`debug_locks`（锁争用诊断开关）、`force_cpu_affinity`、`waitfordebugger` 与 `crash_dump`/`crash`（TIMING 构建崩溃转储控制）。
+任一开关关闭、正在捕获帧或主 INI 的 `[Logging] log_level = debug` 生效时，逻辑运算对两侧求值。旧式 `calls = 1` 和 `debug = 1` 同时生效时也使用此规则。`[Logging]` 在 **Release 与 TIMING 全构建**均支持 4 级 `log_level`（`disabled`/`warning`/`info`/`debug`，Release 默认 `disabled` 保持零开销）、`show_warnings`（默认 `1`，设为 `0` 抑制全部非 Info 级告警叠字）、`unbuffered`（实时刷新日志）、`debug_locks`（运行期锁顺序死锁环检测，发现 AB-BA 或传递成环时写日志并弹出叠字告警）、`force_cpu_affinity`、`waitfordebugger` 与 `crash_dump`/`crash`（控制 `CrashDumps/` 专用工作线程 minidump）。
 
 ### 显示器与交换链（`[Device]`）
 
@@ -180,7 +183,7 @@ expression_short_circuit = 1
 | `allow_windowcommands` | `0` | 设为 `1` 时允许 `Alt+Enter` 等 DXGI 窗口切换命令（拦截屏蔽 `DXGI_MWA_NO_WINDOW_CHANGES`/`NO_ALT_ENTER` 的标志） |
 | `get_resolution_from` | `swap_chain` | 指定 `res_width`/`res_height` 来源：`swap_chain`、`depth_stencil`、`display_mode` 或 `window` |
 | `upscaling` | `0` | 设为 `1` 时向游戏暴露虚拟缩放后备缓冲（`f_bb`），并在呈现阶段与真实交换链后备缓冲（`r_bb`）分离，可配合 `special = upscaling_switch_bb` 切换 |
-| `upscale_mode` | `0` | 配合 `upscaling = 1` 与窗口尺寸钩子选择缩放模式（`0` 默认缩放、`1` 居中/`2` 拉伸窗口适配） |
+| `upscale_mode` | `0` | 配合 `upscaling = 1` 与窗口尺寸钩子选择缩放模式：`0` 使用虚拟纹理后备缓冲；`1` 创建隐藏窗口真实次级 `IDXGISwapChain3`（支持就地 `ResizeBuffers`，创建失败自动回退模式 `0`） |
 | `toggle_full_screen` / `force_full_screen_on_key` | 空 | 绑定快捷键以切换全屏状态或强制进入全屏 |
 
 `[Hunting]` 支持 `hunting`（`0`/`1`/`2`，省略时重载保留当前状态；`0` 禁用 Hunting 热键且运行时值 `hunting` 保持为 `2`）、`repeat_rate`（默认 `6` 次/秒，`0` 关闭长按连发）、`overlay_buffer_hash_lifetime`（默认 `-1` 不自动过期，非负整数按未出现帧数淘汰 IB/VB 候选）、`dump_mips`（默认 `1`）、`analyse_options`、`verbose_overlay`、`monitor_performance_interval`（性能 HUD 刷新间隔秒数）、`tune_enable`/`tune_step`/`tune1_up`–`tune4_down` 及各内置热键（详见[定位与导出](./hunting)与[帧分析](./frame-analysis)）。`[Include] exclude_recursive` 支持与 DX11 一致的 PCRE2 通配符（`*`、`?`、中间与后缀通配）。

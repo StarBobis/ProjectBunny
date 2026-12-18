@@ -34,7 +34,7 @@ run = CommandListApply
 | `run = CustomShader名称` | 调用自定义着色器。普通计算覆盖可运行带独立 CS 的段，调用后通过 `compute_dispatch_succeeded` 读取结果。[计算示例](./shaders.md#计算派发的前后命令) |
 | `reset_per_frame_limits = CustomShader名称` 或 `reset_per_frame_limits = Resource名称` | 清零该着色器的本帧调用次数或该资源的本帧赋值次数。包含文件优先匹配同一命名空间的目标，其次匹配全局目标。 |
 | `preset = 名称`、`exclude_preset = 名称` | 向命名 `[Preset*]` 发出本帧触发或排除信号 |
-| `CheckTextureOverride = ps-t0` / `ps-t[$i]` / `ps-t[0:2]` / `PoolX[0:2]` / `o0` / `oD` / `so0` / `this` | 检查固定槽、动态槽、槽范围、资源池区间或输出目标的覆盖规则；在四个 `[Clear*]` 事件段中可用 `this` 匹配当前被清除的视图 |
+| `CheckTextureOverride = ps-t0` / `ps-t[$i]` / `ps-t[0:2]` / `PoolX[0:2]` / `Resource*` / `o0` / `oD` / `so0` / `this` | 检查固定槽、动态槽、槽范围、资源池区间、命名资源或输出目标的覆盖规则；在四个 `[Clear*]` 事件段中可用 `this` 匹配当前被清除的视图 |
 | `special = draw_3dmigoto_overlay` | 在 `[Present]` 或命令列表中手动指定 3DMigoto 叠字/HUD 的绘制顺序，并抑制帧尾重复绘制 |
 | `special = upscaling_switch_bb` | 启用 `[Device] upscaling = 1` 时在真实后备缓冲（`r_bb`）与虚拟后备缓冲（`f_bb`）之间切换默认 `bb` 指向 |
 | `gpu_draw_gate = Resource名称` | 读取同次计算写入的录制缓冲，由 GPU 决定提交替换绘制或保留原绘制 |
@@ -49,23 +49,23 @@ run = CommandListApply
 | `handling = abort`、`pre`/`post handling = abort` | 结束按键回调、`[Constants]`、独立与游戏绑定 `[Present]`、Clear 事件、`TextureOverride`/`CheckTextureOverride`、普通计算覆盖或图形覆盖当前阶段的调用链并向上传播 |
 | `drawinstanced = 顶点数, 实例数, 首顶点, 首实例` | 以给定实例范围绘制 |
 | `drawindexedinstanced = 索引数, 实例数, 首索引, 基顶点, 首实例` | 使用当前索引绑定绘制，基顶点可为负数 |
-| `draw = auto`、`drawindexed = auto` | 按 VB0 或索引视图的容量绘制一个实例 |
+| `draw = auto`、`drawindexed = auto`、`drawauto` | `draw`/`drawindexed = auto` 按 VB0 或索引视图容量绘制一个实例；`drawauto` 读取当前 Stream-Out 缓冲的 GPU 填充字节数通过原生 GPU 间接绘制提交 |
 | `drawindexedinstanced = auto` | 按索引视图容量绘制，保留调用者实例范围 |
-| `ib/vbN/vb[$i] = Resource名称` | 模型缓冲绑定（支持动态槽表达式） |
+| `ib/vbN/vb[$i] = Resource名称\|null`（支持 `unless_null`） | 模型缓冲绑定、显式解绑或可选绑定（支持动态槽表达式） |
 | `o0..o7`/`o[$i]`/`oD`/`so0..so3`/`so[$i] = Resource名称\|null` | 渲染目标（RTV）、深度模板目标（DSV）与流输出目标（SO）重绑与绘制后自动恢复（支持 `post soN` 持久化与 `copy oN/oD/soN`） |
 | `vbN->elementformat(语义, 索引) = 格式`、`vbN->elementoffset(语义, 索引) = 字节偏移` | 在游戏 `ShaderOverride` 作用域内修改顶点输入布局 |
 | `this = Resource名称`、`<vs\|hs\|ds\|gs\|ps\|cs>-tN/t[$i]/t[a:b] = ...` | 命中贴图、全部 6 个着色阶段 SRV、动态槽与闭区间槽范围绑定（支持广播、Pool↔槽区间、重叠槽到槽快照、`bb`/`iniparams`/`cursor_*` 源及 `unless_null`） |
-| `<vs\|hs\|ds\|gs\|ps\|cs>-cbN/cb[$i]/cb[a:b]`、`ps-uN/cs-uN`（含动态槽/范围） | 全 6 阶段 CBV 与 PS/CS UAV 绑定 |
-| `ResourceA = ref/copy/resolve_msaa/sample ...`、`->Region(偏移, 长度)` | 资源别名、纹理或缓冲快照、MSAA 解析、IA 采样与缓冲区段复制（详见[资源与引用](./resources)） |
-| `Pool名称[索引] = ref ...`、`Pool名称[*] = null/ref ...`、`PoolA[a:b] = ref PoolB[c:d]` | 文件纹理池单槽读写、整池清空/广播与区间引用（详见[资源与引用](./resources#按索引保存纹理引用)） |
-| `store = $变量\|$Pool[$i], Resource/管线槽, 下标` | 从驻留上传缓冲、已提交默认堆 UAV/SO 缓冲或绑定的 `*-cbN`/`*-tN`/`*-uN`/`vbN`/`ib`/`soN` 同步读回 float32 到标量或池变量 `$Pool[$i]` |
-| `clear = 目标 [int\|depth\|stencil] [值...]` | 清除命名 RTV/DSV/UAV 纹理（1D/2D/2DArray/3D）、RW/Raw 缓冲、可写 `->Region` 引用，以及 `o0`–`o7`/`o[$i]`/`oD`/`bb`/`ps-uN`/`cs-uN` 管线槽 |
+| `<vs\|hs\|ds\|gs\|ps\|cs>-cbN/cb[$i]/cb[a:b]`、`ps-uN`/`o-uN`/`cs-uN`（含动态槽/范围） | 全 6 阶段 CBV 与 PS/输出（`o-uN` 别名）/CS UAV 绑定 |
+| `ResourceA = ref/copy/resolve_msaa/sample ...`、`->Region(偏移, 长度)` | 资源别名、纹理或缓冲快照（含 `copy ib\|ps-tN\|ps-uN\|o-uN`）、MSAA 解析、IA 采样与缓冲区段复制（详见[资源与引用](./resources)） |
+| `Pool名称[索引] = ref ...`、`Pool名称[*] = null/ref/copy ...`、`PoolA[a:b] = ref PoolB[c:d]` | 通用/文件资源池单槽读写、整池清空/广播与区间引用（详见[资源与引用](./resources#按索引保存纹理引用)） |
+| `store = $变量\|$Pool[$i], Resource/管线槽/this, 下标` | 从驻留上传缓冲、已提交默认堆 UAV/SO 缓冲、`this` 或绑定的 `*-cbN`/`*-tN`/`*-uN`/`vbN`/`ib`/`soN` 同步读回 float32 到标量或池变量 `$Pool[$i]` |
+| `clear = 目标/this [int\|depth\|stencil] [值...]` | 清除命名 RTV/DSV/UAV 纹理（1D/2D/2DArray/3D）、RW/Raw 缓冲、可写 `->Region` 引用、`this`，以及 `o0`–`o7`/`o[$i]`/`oD`/`bb`/`ps-uN`/`o-uN`/`cs-uN` 管线槽 |
 | `analyse_options = ...`、`dump = [格式...] Resource名称` | F8 帧分析期间按调用选择导出项或导出命名资源 |
 | `xN/yN/zN/wN = 表达式` | IniParams 分量 |
 
 ### Clear 事件与内置命令列表
 
-- 支持 `[ClearRenderTargetView]`、`[ClearDepthStencilView]`、`[ClearUnorderedAccessViewUint]` 和 `[ClearUnorderedAccessViewFloat]` 四个事件段，支持 `pre`/`post`、局部变量、`handling = skip`（跳过原生清除）、`handling = abort`、`CheckTextureOverride = this`、命令列表调用与计算/资源操作。
+- 支持 `[ClearRenderTargetView]`、`[ClearDepthStencilView]`、`[ClearUnorderedAccessViewUint]` 和 `[ClearUnorderedAccessViewFloat]` 四个事件段，支持 `pre`/`post`、局部变量、`handling = skip`（跳过原生清除）、`handling = abort`、`CheckTextureOverride = this`、命令列表调用、裸 `dispatch`/`dispatchindirect` 与计算/资源操作。
 - `CheckTextureOverride = this` 检查正在清除的视图。每个阶段先执行哈希匹配段，再执行资源描述匹配段。组内按 `match_priority` 从小到大执行，同优先级按段名排序。Clear 没有绘制上下文，带绘制数量或起点条件的段会跳过，即使条件写成 `match_index_count = 0`。
 - `match_uav_bytes` 检查缓冲区 UAV 的视图大小，搭配 `hash` 时也生效。例如，512 字节的缓冲区只向 UAV 暴露 64 个 R32 元素时，匹配值为 256。无法获得有效视图大小、清除纹理或清除 RTV、DSV 时，该条件不会命中。
 - 默认在清除前运行匹配段的 `pre`，清除后运行它们的 `post`。显式写 `pre CheckTextureOverride = this` 时，清除前就会依次运行所有匹配段的 `pre`，再运行所有匹配段的 `post`。显式写 `post CheckTextureOverride = this` 时，两轮都在清除后执行，此时 `skip` 无法撤销已完成的清除。`abort` 会停止后续匹配和调用方当前阶段的剩余命令。

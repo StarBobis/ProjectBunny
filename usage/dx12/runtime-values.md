@@ -15,11 +15,11 @@
 | `scissor_left/top/right/bottom` | 当前游戏命令列表上第 0 个裁剪矩形的四条边，按像素读取 |
 | `window_width/window_height` | 窗口尺寸 |
 | `res_width/res_height` | 后备缓冲尺寸，必要时回退窗口尺寸 |
-| `rt_width/rt_height` | 帧快照中的后备缓冲/窗口尺寸，并非每次 draw 的真实目标 |
+| `rt_width/rt_height` | 当前命令列表实时绑定的首张 RTV/DSV 尺寸，未绑定时回退后备缓冲/窗口尺寸 |
 | `cursor_screen_x/cursor_screen_y` | 屏幕坐标 |
 | `cursor_window_x/cursor_window_y` | 窗口内坐标 |
 | `cursor_x/cursor_y` | 归一化位置 |
-| `cursor_showing/cursor_visible` | 光标显示状态 |
+| `cursor_showing/cursor_visible` | 实时光标显示状态（实时查询 `GetCursorInfo`，兼容 `hide_cursor`） |
 | `cursor_hotspot_x/cursor_hotspot_y` | 光标热点 |
 | `effective_dpi` | 游戏窗口所在显示器的有效 DPI。100% 缩放为 96，150% 为 144。首次取得窗口前读取主显示器，查询失败时取 96 |
 | `frame_analysis` | 帧分析会话开启时为 1，关闭时为 0 |
@@ -69,17 +69,15 @@ endif
 
 `indirect_offset` 取自游戏传入的 `ArgumentBufferOffset`，与计数缓冲区的偏移无关。即使一次调用包含多条命令，读取的也是整个数组的起点。表达式将 64 位字节偏移转换为 float32，较大的偏移可能发生舍入。
 
-### 普通着色器命令
+### 着色器覆盖与完整命令执行
 
-上述三种已登记的签名支持 ShaderOverride 和 ShaderRegex 中的标量赋值、条件分支和 `run = CommandList…`。默认在每次录制时运行一次 pre，在游戏 API 返回后运行一次 post。即使实际执行零条命令，这两个阶段也会运行。签名未知时，两者都跳过。
+上述三种已登记的签名支持 `ShaderOverride` 和 `ShaderRegex` 中的完整命令列表语义，包括标量赋值、条件分支、`run = CommandList…`、SRV/CBV/UAV/IA 改绑与绘制后自动恢复、`handling = skip` / `handling = abort`、`CheckTextureOverride` 及自定义绘制/派发（`CustomShader`）。默认在每次录制时运行一次 pre，在游戏 API 返回后运行一次 post（未跳过原调用时）。即使实际执行零条命令，这两个阶段也会运行。签名未知时，两者都跳过。
 
 表达式可读取变量、`draw_type`、`draw_number`、`dispatch_number` 和 `indirect_offset`。间接派发还可读取 `cs` 和三个线程组数。间接绘制可用 `vs`、`hs`、`ds`、`gs`、`ps` 读取[当前图形阶段的着色器索引](./shaders#在命令列表中读取另一个阶段的着色器)，也可读取 `vertex_count`、`index_count`、`instance_count`、`first_vertex`、`first_index` 和 `first_instance`。录制时不回读 GPU 参数，因此这些几何参数和线程组数均为 0。
 
 间接调用中的命名列表也遵守[命令列表](./command-lists.md)的变量作用域。赋值只能写入当前可见的局部变量或已声明且未锁定的全局变量。pre 和 post 分别判断条件，局部变量在 post 中从声明处开始可见，仅在本次调用的两个阶段之间传递。
 
 显式着色器替换只遮蔽对应阶段的正则命令，哈希命令仍可执行。同一正则组命中多个未被遮蔽的图形阶段时，本次调用只运行一次该组的 pre 和一次 post。关闭 `mod_draw_post` 时，间接绘制也跳过 post。
-
-若生效的匹配段或其命名列表中含有 `handling`（包括 `handling = skip`）、资源操作、绘制、派发、重放、CustomShader、`random()` 等不支持的命令，整组普通 pre 和 post 都会跳过。未进入的条件分支也参与检查。游戏的原始 `ExecuteIndirect` 始终照常执行一次。
 
 ### 蒙皮覆盖
 

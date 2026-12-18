@@ -39,7 +39,8 @@
 | `Mods/` | 递归加载目录（`include_recursive`） | 相对 `d3dx.ini` 所在目录 |
 | `ShaderFixes/` | 内置着色器修复与 F9 导出目录 | 由 `[Rendering] override_directory` 控制；省略时默认 `<d3dx.ini 所在目录>\ShaderFixes`（无主配置时回退 DLL 目录），显式留空则禁用 |
 | `d3dx_user.ini` | 持久化文件 | 默认名；可用 `[Include] user_config` 改名，相对根 `d3dx.ini` 目录 |
-| `d3d12_log.txt` | 诊断日志 | **仅诊断/TIMING 构建**；位于 DLL 模块所在目录 |
+| `d3d12_log.txt` | 诊断日志 | Release 与 TIMING 构建均支持（由 `[Logging] log_level` 控制，默认 Release 关闭、TIMING 开启）；位于 DLL 模块所在目录 |
+| `CrashDumps/` | 崩溃 minidump 与文本报告 | Release 与 TIMING 构建均支持（无写权限时回退 `%TEMP%\3Dmigoto-DX12-CrashDumps`） |
 
 配置模板见 [`config/d3dx.ini`](../config/d3dx.ini)（该文件是 DX12 专用模板，包含 DX12 可用的 `[System]`、`[DX12Gates]`、`[Rendering]`、`[Input]` 与 `[Hunting]` 配置项）。
 
@@ -54,7 +55,7 @@
 判定输入：
 
 - 模块路径 = 本 DLL 的完整路径；进程路径 = 主可执行文件的完整路径。
-- 门控读的配置是 **`<DLL 模块所在目录>\d3dx.ini`**（不是当前工作目录那份），且只解析 `[Loader]` 的 `target` 与 `loader` 两个键（字节级 lite 解析器 `src/common/ini_parser_lite.cpp`）。
+- 门控读的配置是 **`<DLL 模块所在目录>\d3dx.ini`**（不是当前工作目录那份），支持 `[Loader]` 的 `target` / `targets`（可用 `|` 分隔多个目标，如 `targets = Alpha.exe | Beta.exe`）、`loader`、`check_target_even_without_loader`（字节级 lite 解析器 `src/common/ini_parser_lite.cpp`）。路径比较会自动规范化 `\\?\` 与 `\\?\UNC\` 前缀；未配置 `loader` 且 `check_target_even_without_loader = 0` 时允许 DLL 目录及子目录内的进程，并放行 `rundll32.exe` 作为 `bootstrap` 角色。
 
 判定规则：
 
@@ -112,7 +113,7 @@ extern "C" LRESULT CALLBACK CBTProc(_In_ int nCode, _In_ WPARAM wParam, _In_ LPA
 
 ### 1.4 代理与真实 `d3d12.dll`
 
-- 真实库从 **`%SystemRoot%\System32\d3d12.dll`** 加载（`GetSystemDirectoryW` + `d3d12.dll`），不是从游戏目录，也不是从本代理所在目录。
+- 真实库默认从 **`%SystemRoot%\System32\d3d12.dll`** 加载（`GetSystemDirectoryW` + `d3d12.dll`）；若 `[System] proxy_d3d12` 配置了自定义代理链路径（支持相对 DLL 目录或绝对路径），则转发到该目标，并自带**自加载递归保护**（指向自身路径或加载失败时自动回退至 `System32\d3d12.dll`）。
 - 代理转发 `D3D12CreateDevice`、`D3D12GetDebugInterface`、`D3D12GetInterface`、`D3D12SerializeRootSignature` 等导出到真实库。
 - `RedirectMainD3D12Imports()` 会改写**主可执行文件** IAT 中指向系统 `d3d12.dll` 的三个创建入口（按名称或序号 `101` / `102` / `110`）。若该 IAT 槽位已被其它 Hook 占用，则**保留对方的 Hook** 并记录 `foreign_hook_preserved`，不覆盖；改写成功会记录 `installed`。
 
@@ -123,7 +124,7 @@ extern "C" LRESULT CALLBACK CBTProc(_In_ int nCode, _In_ WPARAM wParam, _In_ LPA
    - 定位并 `Config.Load()` 读取 `d3dx.ini`。**读取失败不阻断进程启动**，只记录 `DX12Config status=missing_or_invalid`。
    - 读取成功 → `DX12ModScheduleInitialLoad()`：登记路径，把首次 Mod 加载**推迟**。
    - 状态提示：`DX12 mod load deferred until startup reload`。
-3. 首次 Mod 加载在 Present 边界触发，条件为 `present > 2` 且 `elapsedMs >= 2000`（`kDeferredInitialModLoadDelayMs = 2000`）。不满足则下一帧重试；加载失败状态回到"待加载"，继续重试。
+3. 首次 Mod 加载默认在 Present 边界触发，条件为 `present > 2` 且 `elapsedMs >= 2000`（`kDeferredInitialModLoadDelayMs = 2000`）。可通过 `[System] config_initialization_delay`（负值启动时同步立即加载、`0` 取消时间与帧数等待、正值等待对应秒数）及 `skip_early_includes_load`（控制是否要求 `minPresent = 2`）调整；不满足条件则下一帧重试。
 
 > 源码依据：`src/DirectX12/Proxy/D3D12Proxy.cpp`、`src/DirectX12/Proxy/D3D12ProcessGate.h`、`src/DirectX12/Resources/DX12RuntimeControl.h`、`src/DirectX12/Config/DX12ConfigLoader.h`、`src/DirectX12/ModRuntime/DX12ModRuntimeLoad.cpp`、`src/DirectX12/ModRuntime/DX12PreSkinRuntime.cpp`（`SetBasePaths`）、`src/DirectX12/ModRuntime/DX12ModRuntimeInternal.h`（`kDeferredInitialModLoadDelayMs`）。
 
@@ -139,15 +140,14 @@ extern "C" LRESULT CALLBACK CBTProc(_In_ int nCode, _In_ WPARAM wParam, _In_ LPA
 2. **DLL 所在目录**下的 `d3dx.ini`（`GetModuleFileNameW` + `d3dx.ini`）；
 3. 两者都不存在 → 返回字面量 `d3dx.ini`，即相对当前工作目录。
 
-**易踩的坑**：门控读的是**模块目录**那份 `d3dx.ini`（§1.2），配置读的是**当前工作目录优先**那份。两者不是同一文件时，会出现"按 A 文件判角色、按 B 文件取配置"的错配。排查配置无效时，先确认这两处是否存在不同的 `d3dx.ini`。
+**易踩的坑**：门控读的是**模块目录**那份 `d3dx.ini`（§1.2），配置读的是**当前工作目录优先**那份。两者同时存在且指向不同文件时，启动时会自动通过 `DetectConflictingConfigPath` 在日志与叠加层发出冲突告警，提示检查两处 `d3dx.ini`。
 
 ### 2.2 编码
 
 | 场景 | 处理 |
 | --- | --- |
-| 根文件 | `IniDocument::LoadFromFile`：剥离 UTF-8 BOM；以 `CP_UTF8` + `MB_ERR_INVALID_CHARS` 解码，失败回退 `CP_ACP` |
-| 被 include 的文件 | `MigotoIniLoaderPath::ReadFileText`：同样的 UTF-8 → ACP 回退 |
-| 行首 | 第 1 行的 `\xfeff` 与 UTF-8 BOM 字节序列也会被去掉 |
+| 根文件与被 include 的文件 | 剥离 UTF-8 BOM；**检测到 UTF-16 LE/BE BOM（`FF FE`/`FE FF`）时直接拒绝加载并报告 UTF-16 错误**；以 `CP_UTF8` + `MB_ERR_INVALID_CHARS` 解码，若含非法 UTF-8 字节则输出带具体行号（`path:line`）的警告后再回退 `CP_ACP` |
+| 行首 | 第 1 行的 `\xfeff` 与 UTF-8 BOM 字节序列会被去掉 |
 
 GBK / ANSI 编码的 ini 可以读，但其中的非 ASCII 路径与变量名依赖系统 ACP，跨机器不可移植；建议统一用 UTF-8（不带 BOM 亦可）。
 
@@ -322,27 +322,27 @@ CommandList\Mods\Sub\foo.ini\Bar
 | `[Key*]` | `MigotoKeyBindingUtils::ParseSections` | 按键绑定（§9） |
 | `[Preset*]` | `DX12Presets`（`src/DirectX12/ModRuntime/DX12Presets.cpp`） | 按帧触发/排除的标量覆盖与过渡预设（§9.5） |
 | `[Resource*]` | `MigotoResourceParser::ParseSections` | 资源声明（文件、内联、录制缓冲、持久 `RWTexture2D` UAV） |
-| `[Pool*]` | `MigotoResourceParser` / `DX12TextureFifo.h` | 文件纹理池（`ring`、`fifo`、`static`） |
-| `[TextureOverride*]` | `MigotoTextureOverrideParser::ParseSections` | 资源 / 绘制 / 蒙皮匹配与替换 |
-| `[ShaderOverride*]` | `MigotoShaderOverrideParser::ParseSections` | 着色器 Hash 匹配 |
+| `[Pool*]` | `MigotoResourceParser` / `DX12TextureFifo.h` / `DX12ModRuntimeLoad.cpp` | 通用资源池与变量池（`ring`、`fifo`、`static`、`spatial` 空间池，支持任意缓冲/纹理、过期淘汰、持久化与整池代理） |
+| `[Filter*]` | `MigotoFilterParser` | GPU 感知哈希（dHash）与格式/置信度过滤器及代理链 |
+| `[ClearRenderTargetView]` / `[ClearDepthStencilView]` / `[ClearUnorderedAccessViewUint]` / `[ClearUnorderedAccessViewFloat]` | 命令列表解析器 / `DX12ClearCommandLists.cpp` | 4 类原生 Clear 事件命令列表（含 `pre`/`post`、`handling = skip/abort`、`CheckTextureOverride = this`、裸 `dispatch`/`dispatchindirect`） |
+| `[Device]` | `DX12DeviceConfig.h` / `DX12FactoryWrappers.h` / `DX12DeviceWindowHooks.cpp` | 交换链分辨率、刷新率过滤、全屏与窗口命令控制、`get_resolution_from`、`upscaling`、`upscale_mode`（`1` 为真实次级交换链）与全屏热键 |
+| `[TextureOverride*]` | `MigotoTextureOverrideParser::ParseSections` | 资源 / 绘制 / 创建期覆写 / 模糊描述 / 蒙皮匹配与替换 |
+| `[ShaderOverride*]` | `MigotoShaderOverrideParser::ParseSections` | 着色器 Hash 匹配（含 `allow_duplicate_hash` 多段合并、`depth_filter`、`disable_scissor`） |
 | `[ShaderRegex*]` | `MigotoShaderRegexParser::ParseSections` | DXBC 与 SM6 DXIL 着色器模式匹配与改写 |
-| `[System]` | `DX12RuntimeControl.h`、`DX12HuntingHotkeys.h`、`DX12ConstantsVmUtils.h`、`DX12Config.h`、`DX12ModRuntimeLoad.cpp` | 运行期/启动控制键（`native_passthrough`、`hunting_hud_only`、`reserve_direct_draw_slots`、`recording_variants`、`mcp_enabled`、`timing_background`、`mcp_trace_startup_frames`、`check_foreground_window`、`additional_foreground_window`、`clear_unknown_settings`、`force_detect_color_space`、`settings_auto_save_interval`、`screen_width`/`screen_height`、`dll_initialization_delay`、`skip_early_includes_load`、`config_initialization_delay`） |
+| `[System]` | `DX12RuntimeControl.h`、`D3D12ProxyRuntime.h`、`DX12HuntingHotkeys.h`、`DX12ConstantsVmUtils.h`、`DX12Config.h`、`DX12ModRuntimeLoad.cpp` | 运行期/启动控制键（`proxy_d3d12`、`native_passthrough`、`hunting_hud_only`、`reserve_direct_draw_slots`、`recording_variants`、`mcp_enabled`、`timing_background`、`mcp_trace_startup_frames`、`check_foreground_window`、`additional_foreground_window`、`clear_unknown_settings`、`force_detect_color_space`、`settings_auto_save_interval`、`screen_width`/`screen_height`、`dll_initialization_delay`、`skip_early_includes_load`、`config_initialization_delay`） |
 | `[DX12Gates]` | `DX12StageGates::Configure`（`src/DirectX12/Core/DX12StageGates.h`） | 46 个逐阶段门控开关（Mod 管线、描述符逻辑记录、物理镜像、`texture_hash_eager`、`descriptor_native_palette_views`），支持 F10 刷新与 MCP `dx12_stage_gates` 查询 |
-| `[Rendering]` | `DX12ModRuntimeLoad.cpp`、`DX12ShaderRegexCache.cpp` | 13 个配置键：`override_directory`、`cache_directory`、`cache_shaders`、`ini_params`、`export_fixed`、`assemble_signature_comments`、`disassemble_undecipherable_custom_data`、`patch_assembly_cb_offsets`、`recursive_include`、`draw_has_override_slots`、`track_region_hashes`、`mod_runtime_optimizations`、`expression_short_circuit` |
-| `[Logging]` | `migoto::ReadIniLogVerbosity`、`DX12RuntimeControl.h`、`DX12ModRuntimeLoad.cpp` | `log_level`/`calls`/`debug`、`show_warnings`（控制警告叠加层）、`unbuffered`（TIMING 实时刷盘）、`force_cpu_affinity`、`waitfordebugger`、`crash_dump`/`crash`（TIMING 崩溃转储控制） |
-| `[Input]` | `DX12HuntingHotkeys.h` | 热键初始状态 `input`（`on`/`off`）、禁用范围 `input_disable_mode`（`mods`/`all`）与切换键 `toggle_input` |
-| `[Hunting]` | `DX12HuntingHotkeys.h`、`DX12ModRuntimeLoad.cpp` | `hunting`（`0`/`1`/`2`）、`overlay_buffer_hash_lifetime`、`repeat_rate`、`dump_mips`、`analyse_options`、`verbose_overlay`、`monitor_performance_interval`、`tune_enable`/`tune_step`/`tune1_up`–`tune4_down` 及 22 个可重绑热键 |
+| `[Rendering]` | `DX12ModRuntimeLoad.cpp`、`DX12ShaderRegexCache.cpp` | 完整渲染配置：`override_directory`、`cache_directory`、`cache_shaders`、`shader_hash`、`texture_hash`、`ini_params`、`export_fixed`、`export_shaders`、`export_hlsl`、`export_binary`、`dump_usage`、`assemble_signature_comments`、`disassemble_undecipherable_custom_data`、`patch_assembly_cb_offsets`、`recursive_include`、`draw_has_override_slots`、`cache_resource_data`、`track_region_hashes`、`auto_check_texture_slots`、`track_implicit_index_buffers`、`track_texture_updates`、`dhash_mip_size`、`dhash_allow_rehash`、`allow_buffer_resize`、`rasterizer_disable_scissor`、`mod_runtime_optimizations`、`expression_short_circuit` |
+| `[Logging]` | `migoto::ReadIniLogVerbosity`、`DX12Diag.h`、`DX12LockOrderChecker.h`、`DX12RuntimeControl.h`、`DX12ModRuntimeLoad.cpp` | Release 与 TIMING 通用 4 级日志（`log_level = disabled\|warning\|info\|debug` 与旧式 `calls`/`debug`）、`show_warnings`、`unbuffered`、`debug_locks`（锁顺序死锁环检测）、`force_cpu_affinity`、`waitfordebugger`、`crash_dump`/`crash` |
+| `[Input]` | `DX12HuntingHotkeys.h`、`MigotoKeyBindingUtils.hpp` | 热键初始状态 `input`（`on`/`off`）、禁用范围 `input_disable_mode`（`mods`/`all`）、切换键 `toggle_input` 与 `optimize_hotkey_dispatch`（默认 `1`，每帧共享 VK 快照） |
+| `[Hunting]` | `DX12HuntingHotkeys.h`、`DX12ModRuntimeLoad.cpp` | `hunting`（`0`/`1`/`2`）、`overlay_buffer_hash_lifetime`、`repeat_rate`、`dump_mips`、`analyse_options`、`verbose_overlay`、`marking_mode`/`marking_actions`、`monitor_performance_interval`、`tune_enable`/`tune_step`/`tune1_up`–`tune4_down` 及全部可重绑热键（含 `show_original`/`toggle_mods`/`reload_fixes`/`next_marking_mode`/GS/DS/HS/RT/VB 槽位导航） |
 
 自定义着色器元素是从**同一份命令列表**重建出来的（`BuildRegistry`），因此注册表与命令体不会不一致。
 
-### 5.2 只登记前缀或精确节名、**没有**消费者的节
+### 5.2 只登记节名、不适用于 DX12 的 3D Vision 专有节
 
 | 节 | 说明 |
 | --- | --- |
-| `[Device]`、`[Profile]`、`[Stereo]`、`[ConvergenceMap]` | 精确匹配节，保持全局但 DX12 无消费者 |
-| `[ClearRenderTargetView]`、`[ClearDepthStencilView]`、`[ClearUnorderedAccessViewUint]`、`[ClearUnorderedAccessViewFloat]` | 同上 |
-
-注意 `[Constants]` 与 `[Present]` 被纳入命令列表解析器的判定集合（`IsExplicitCommandListSection`），而 `[Clear*]` 四个节**不在**其中——即使它们在命名空间前缀表里与 `[Constants]` 并列。
+| `[Profile]`、`[Stereo]`、`[ConvergenceMap]` | NVAPI 3D Vision 立体硬件专有节，保持全局解析兼容但 DX12 不执行 |
 
 ### 5.3 `[Loader]`
 
@@ -421,7 +421,10 @@ CommandList\Mods\Sub\foo.ini\Bar
 
 ### 7.1 何时会有日志文件
 
-**只有诊断 / TIMING 构建会写文件日志。** `DX12DiagLog::Open()` 在非 `DX12_TIMING_BUILD` 下直接返回成功，`sLog` 为空指针，于是所有日志写入路径都是空操作：Release 构建既不创建 `d3d12_log.txt`，也不创建写日志的线程。
+**Release 与 TIMING 构建均支持 4 级文件日志（`[Logging] log_level = disabled | warning | info | debug`）**，并兼容旧式 `calls`/`debug` 键：
+- **Release 构建**：默认 `disabled`，`DX12DiagLog` 通过放松原子门槛零开销短路，不创建 `d3d12_log.txt` 也不启动写线程；在 `d3dx.ini` 配置 `log_level = warning` / `info` / `debug`（或启用 `calls`/`debug`）后即可在启动或 F10 重载时动态打开日志并落盘。
+- **TIMING 构建**：默认自动打开日志并附带高频 API 分段耗时、卡死看门狗与长等待见证。
+- 崩溃自诊断（`CrashDumps/` 专用工作线程 minidump 与文本报告）与 `[Logging] debug_locks` 锁顺序环检测同样在 Release 与 TIMING 全构建可用。
 
 ### 7.2 日志位置与轮转
 
@@ -584,8 +587,8 @@ endif
 | `F9` | 着色器导出 |
 | `F10` | 保存并重载 Mod 配置 |
 | Ctrl + Alt + F10 | 随包绑定。清空当前用户设置并重载 |
-| `F11` | 性能 HUD 循环（4 模式）：Off → Overview → Buckets → Counters |
-| `F12` | 冻结 / 解冻当前 HUD 报告 |
+| `F11` | 性能 HUD 循环（6 模式 / 5 页）：Off → Overview → Buckets → Counters → TopCommandLists → TopCommands |
+| `F12` | 冻结 / 解冻当前 HUD 报告（冻结时若日志已开启，同时将当前报告快照写入 `d3d12_log.txt`） |
 
 `[Hunting]` 中可重绑 `toggle_hunting`、`done_hunting`、`analyse_frame`、`monitor_performance`、`freeze_performance_monitor`、`reload_config` 和 `wipe_user_config`（另在 `[Input]` 中可配置 `toggle_input`）。导航与标记使用 `previous_`、`next_`、`mark_` 加目标名（`vertexshader`、`pixelshader`、`computeshader`、`vertexbuffer`、`indexbuffer`）。F9 保留为 DX12 固定的着色器导出键（不可重绑）。
 
@@ -616,11 +619,11 @@ DX12 已实现按帧触发的标量预设（`src/DirectX12/ModRuntime/DX12Preset
 | `[Include]` | `include` / `include_recursive` / `exclude_recursive` / `user_config` | 同名键均可用；文件头 `condition` 已支持；`include` 缺文件是 error，目录缺失是 warning |
 | 递归命名空间 | 目录级 | **文件相对路径级**（含 `.ini` 后缀），跨文件引用需写全名 |
 | `[Preset*]` | 有预设系统 | 支持按帧触发/排除、条件、去重、标量/IniParams 过渡与回调（§9.5） |
-| `[Pool*]` | 通用资源池与变量池 | 支持文件纹理的 `ring`/`fifo`/`static` 池、容量/物理槽号/匹配格式查询与区间操作；非文件纹理池与变量池待扩展 |
-| `[Hunting]` / `[System]` / `[Input]` | 有完整实现 | 已接入 Hunting 快捷键与 F8 选项、11 个 `[System]` 键与 `[Input]` 暂停模式（§5.1、§9.4） |
+| `[Pool*]` | 通用资源池与变量池 | 完整支持通用资源池与变量池（`ring`/`fifo`/`static`/`spatial` 空间池、任意缓冲/纹理模板、`$Pool[i]` 持久化、超时淘汰、整池代理与区间操作） |
+| `[Hunting]` / `[System]` / `[Input]` | 有完整实现 | 已接入多目标 Hunting 快捷键/标记模式/F8 选项、完整 `[System]`（含 `proxy_d3d12`）与 `[Input]`（含暂停模式与 `optimize_hotkey_dispatch`） |
 | `[DX12Gates]` | 无 | DX12 专有，46 个逐阶段门控开关（§5.1） |
-| `[Logging]` | 完整 4 级文件日志与崩溃转储 | 读取 `log_level`/`calls`/`debug`，但仅区分 `DEBUG`（控制 TIMING 调试诊断与短路）；日志文件与崩溃转储仅 TIMING 构建生成 |
-| `[Rendering]` | 完整设备与着色器渲染配置 | 已接入 13 项着色器目录/缓存/`ini_params`/短路优化键（§5.1）；`[Device]`/`[Profile]`/`[Stereo]`/`[ConvergenceMap]` 不适用 |
+| `[Logging]` | 完整 4 级文件日志与崩溃转储 | Release 与 TIMING 均已对齐 4 级 `log_level`、`unbuffered`、`show_warnings`、`debug_locks` 锁顺序环检测与 `CrashDumps/` 专用工作线程崩溃转储 |
+| `[Rendering]` / `[Device]` / `[Clear*]` | 完整设备、渲染与 Clear 回调 | 已接入完整 `[Rendering]`（含 `auto_check_texture_slots`/`track_texture_updates`/`cache_resource_data`/`dhash_*`/`allow_buffer_resize`/`export_*` 等）、`[Device]`（含 `upscale_mode = 1` 次级交换链）与 4 个 `[Clear*]` 事件段；3D Vision `[Profile]`/`[Stereo]`/`[ConvergenceMap]` 不适用 |
 | `[System] settings_auto_save_interval` | 生效（默认 60） | 生效（默认 60，负值禁用周期保存） |
 | 布尔值解析 | 宽松 | 非法布尔值**解析失败**，保留原默认值 |
 | 整数解析 | 宽松 | 尾部残留字符 → 解析失败；支持 `0x` / 八进制 |
@@ -640,15 +643,14 @@ DX12 已实现按帧触发的标量预设（`src/DirectX12/ModRuntime/DX12Preset
 
 1. **门控与配置可能读不同的 `d3dx.ini`**。门控读 `<DLL 目录>\d3dx.ini` 的 `[Loader] target` / `loader`；配置读当前工作目录优先的 `d3dx.ini`。两处并存且内容不同时，行为难以推断。
 2. **`[Loader]` 的多数字段在 DX12 无效**。`launch`、`require_admin`、`delay`、`module`、`entry_point` 只描述外部加载器；DX12 运行时不会执行它们。
-3. **全局配置支持范围依后端而异**。`[Device]`、`[Profile]`、`[Stereo]`、`[ConvergenceMap]` 与 `[Clear*]` 在 DX12 无消费者；`[System]`/`[Rendering]`/`[Hunting]`/`[Input]`/`[Logging]` 仅 §5.1 列出的键生效。
+3. **3D Vision 专有配置在 DX12 不适用**。`[Profile]`、`[Stereo]`、`[ConvergenceMap]` 仅保留解析兼容而不生效；`[Device]`、`[Clear*]`、`[Filter*]`、`[Pool*]`、`[System]`/`[Rendering]`/`[Hunting]`/`[Input]`/`[Logging]` 均已接入（详见 §5.1）。
 4. **`override_directory` 留空会停用着色器替换与 F9**。省略时默认 `<d3dx.ini 所在目录>\ShaderFixes`；修改后按 F10 切换目录并清空旧替换历史。
-5. **`[Pool*]` 当前仅支持文件纹理池**。非文件纹理池、`spatial` 池、超时淘汰与变量池尚未在 DX12 实现。
-6. **跨文件的命令列表引用需要全名**（§4.4）。隐式命名空间是文件相对路径，不是目录名；`Key`/`Preset` 回调遵循同命名空间优先、全局回退规则。
-7. **跨 Mod 访问变量**时写出命名空间，见 §4.5。
-8. **区分组合键和替代按键**。一行 `key = Z XB_A` 要求同时按下两键。拆成两行 `key`，任一设备均可触发。
-9. **重载不能重建钩子、设备与启动期锁定项**（§6.3）。改 `[Loader]`、`native_passthrough`、`hunting_hud_only`、`reserve_direct_draw_slots`、`mcp_trace_startup_frames`、`descriptor_native_palette_views` 或换 DLL 都需要重启游戏。
-10. **首次加载有 2 秒 + 3 帧的延迟**（§6.4）。刚进游戏时配置未生效属正常。
-11. **日志只在诊断 / TIMING 构建存在**，且位置跟随 DLL 目录（§7.2）。Release 构建不会有 `d3d12_log.txt`。
+5. **跨文件的命令列表引用需要全名**（§4.4）。隐式命名空间是文件相对路径，不是目录名；`Key`/`Preset` 回调遵循同命名空间优先、全局回退规则。
+6. **跨 Mod 访问变量**时写出命名空间，见 §4.5。
+7. **区分组合键和替代按键**。一行 `key = Z XB_A` 要求同时按下两键。拆成两行 `key`，任一设备均可触发。
+8. **重载不能重建钩子、设备与启动期锁定项**（§6.3）。改 `[Loader]`、`proxy_d3d12`、`native_passthrough`、`hunting_hud_only`、`reserve_direct_draw_slots`、`mcp_trace_startup_frames`、`descriptor_native_palette_views` 或换 DLL 都需要重启游戏。
+9. **首次加载默认有 2 秒 + 3 帧的延迟**（§6.4），可通过 `config_initialization_delay` 调整（`0` 取消等待，负值同步立即加载）。
+10. **日志文件与崩溃转储在 Release 与 TIMING 均可用**（§7.1–7.2）：Release 默认关闭日志以保持零开销，按 `[Logging] log_level` 开启；高频 API 计时、看门狗与长等待见证仍仅限 TIMING 构建。
 12. **持久化文件采用原子整体重写**（§8.5）。手工编辑会在下一次保存时被覆盖。
 13. **布尔 / 整数的严格解析**（§2.3）。`enabled = maybe` 不会当成 false，而是"保留默认值"——排查时容易被误认为"值生效了"。
 14. **`MAX_PATH` 上限**（§2.4）。深层目录或超长文件名会被拒绝，报 `path too long`。

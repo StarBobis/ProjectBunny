@@ -29,7 +29,7 @@ IB 和 VB 的分母是本轮定位已发现的缓冲区布局数。相同布局�
 | 渲染目标 RT | `previous_rendertarget` | `next_rendertarget` | `mark_rendertarget` |
 | VB 槽位过滤（`vb0`–`vb31` / 全部） | `previous_vertexbuffer_slot` | `next_vertexbuffer_slot` | — |
 
-按**小键盘 `+`**（`done_hunting`）清除当前选中状态，并清空全部类别候选列表重新积累。DX12 支持**同时锁定多类目标**（例如同时选中 PS、IB、VB、GS/DS/HS 与 RT），切换新类别时保留先前已选中的类别与位置；未激活任何类别时保持闲置零额外开销。使用 `previous_vertexbuffer_slot` / `next_vertexbuffer_slot` 可将 VB 搜索范围限定到单个槽位（`vb0`–`vb31`），叠字以 `VB:1/1[slot0]` 标示。
+按**小键盘 `+`**（`done_hunting`）清除当前选中状态，并清空全部类别候选列表重新积累；无操作 60 秒后自动超时退回未选中状态以释放跟踪开销。DX12 支持**同时锁定多类目标**（例如同时选中 PS、IB、VB、GS/DS/HS 与 RT），切换新类别时保留先前已选中的类别与位置，步进采用 `lower_bound` 有序定位；未激活任何类别时保持闲置零额外开销。使用 `previous_vertexbuffer_slot` / `next_vertexbuffer_slot` 可将 VB 搜索范围限定到单个槽位（`vb0`–`vb31`），叠字以 `VB:1/1[slot0]` 标示；`mark_*` 时自动输出关联的 Peer Shader / Buffer 标记日志，若同哈希文件已存在且被外部修改会发出冲突警告。叠加层支持 10 槽堆叠 5 级通知（`Dire`/`Warning`/`WarningMonospace`/`Notice`/`Info`）、半透明底框、狩猎文字描边以及 208 槽动态 Unicode/CJK 字形渲染。
 
 ## 标记模式、标记动作与原画面对比
 
@@ -95,6 +95,6 @@ F9 的汇编或分析输出不等于可直接编辑的 HLSL。导出失败时检
 
 ## 性能面板
 
-默认按 F11 循环切换性能面板，按 F12 冻结或恢复显示。对应的配置键为 `monitor_performance` 和 `freeze_performance_monitor`。数据是否可用取决于构建版本；需要详细诊断时使用 TIMING 版。
+默认按 F11 循环切换性能面板（`Off` → `Overview` → `Buckets` → `Counters` → `TopCommandLists` → `TopCommands` 共 5 页），按 F12 冻结或恢复显示（冻结瞬间若 `[Logging]` 日志已开启，同时将当前报告快照写入 `d3d12_log.txt`）。对应的配置键为 `monitor_performance` 和 `freeze_performance_monitor`。`TopCommandLists` 与 `TopCommands` 采用全宽行按总耗时降序排行，仅在切到对应页时启用命令采样（其余页零开销）；更细粒度的 API 逐项计时需使用 TIMING 版。
 
 `Overview` 顶部显示最近一帧的游戏 FPS、帧间隔和采样窗口平均 FPS。阶段表汇总绘制、派发、`ExecuteIndirect`、网格/光追/工作图、管线状态、图形/计算根参数、描述符堆、资源屏障、命令列表 Reset/Close、Draw/Dispatch 钩子、队列提交/等待/信号、系统等待、Present 与覆盖层文字，列出每帧调用次数、每帧 CPU 耗时和平均单次耗时。各行的 CPU 墙钟时间可能重叠，横杠表示当前窗口没有该行的样本。

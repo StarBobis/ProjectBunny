@@ -72,14 +72,14 @@ hunting = 2
 | 发现进程并读取运行时状态、帧号、抓帧与重载结果 | `dx12_discover`、`dx12_status` |
 | 查询或调用内置键、Mod 键和 cycle 的 back 键 | `dx12_hotkeys`、`dx12_hotkey` |
 | 重载配置与刷新运行时状态 | `dx12_reload` 或 `dx12_hotkey(action="reload_config")` |
-| 查询 Hunting 或性能 HUD | `dx12_hunting`、`dx12_profiling` |
+| 查询 Hunting 或性能 HUD（含 `PROFILE_BEGIN`/`META`/`READ` 分片流式快照） | `dx12_hunting`、`dx12_profiling` |
 | 读取名字空间中的命令列表和命令原文 | `dx12_command_lists`、`dx12_command_list` |
 | 抓取一帧并筛选绘制、计算和资源 | `dx12_capture`、`dx12_capture_status`、`dx12_capture_cancel`、`dx12_calls`、`dx12_bindings` |
 | 读取或另存导出的 buffer、DDS 和其他 F8 文件 | `dx12_capture_bytes`、`dx12_capture_save`、`dx12_frame_analysis_files`、`dx12_frame_analysis_read` |
-| 读取 Mod 资源及其已缓存字节 | `dx12_custom_buffers`、`dx12_custom_buffer` |
-| 导出和读取 DXIL/DXBC，也可读取 ShaderFixes 编译的 `_replace.bin` | `dx12_hotkey(action="F9")`、`dx12_shaders`、`dx12_shader` |
+| 读取 Mod 资源及其已缓存字节（协议 `CUSTOMS`/`CUSTOM` 返回结构化错误码） | `dx12_custom_buffers`、`dx12_custom_buffer` |
+| 导出和读取运行时捕获或 ShaderFixes 编译的 DXIL/DXBC（协议 `SHADERS`/`SHADER`） | `dx12_hotkey(action="F9")`、`dx12_shaders`、`dx12_shader` |
 
-`dx12_status` 返回进程、模块、模式标志、当前 Present 与渲染帧计数、Hunting/F8 状态、`shader_fixes_path`、`shader_dump_busy`、`reload_busy` 和 `reload_result`。F10 重载 `[Rendering] override_directory` 后，`dx12_shaders` 和 `dx12_shader` 随之切换。目录为空时，列表为空，单文件读取会报告目录已停用，`F9`/`dump_shaders` 也不会启动导出。注意 `dx12_shaders` 只枚举目录中的 `*.bin` 文件，`dx12_shader` 可按 `<16位哈希>-<阶段>.bin`、`_replace.bin` 或 `.asm.txt` 名称读取单文件。
+`dx12_status` 返回进程、模块、DLL 版本号（`version`）、模式标志、当前 Present 与渲染帧计数、Hunting/F8 状态、`shader_fixes_path`、`shader_dump_busy`、`reload_busy` 和 `reload_result`。F10 重载 `[Rendering] override_directory` 后，`dx12_shaders` 和 `dx12_shader` 随之切换；底层管道还支持直接查询运行期捕获的着色器目录与原始字节码（`SHADERS` / `SHADER <id>`），`CUSTOM` 在资源缺失或尚未 GPU 实例化时分别返回结构化错误码 `CUSTOM_RESOURCE_NOT_FOUND` / `CUSTOM_RESOURCE_UNINITIALIZED`，`PROFILE_BEGIN` / `PROFILE_META` / `PROFILE_READ` 支持对性能报告分片流式读取（过期 ID 返回 `PROFILE_SNAPSHOT_EXPIRED`）。
 
 `dx12_hotkey` 的内置动作（包括 `toggle_hunting`、`previous_*`/`next_*`/`mark_*`、`done_hunting`、`analyse_frame`/`F8`、`dump_shaders`/`F9`、`reload_config`/`F10`、`wipe_user_config`、`monitor_performance`/`F11`、`freeze_performance_monitor`/`F12`、`toggle_input`）只接受 `phase="tap"`；当 `[Input] input_disable_mode = all` 且输入已暂停时，远程热键除 `toggle_input` 外均被拦截。Mod 键可以用 `tap`、`press` 和 `release`（对 Hold 键使用一对 `press`/`release`）。`trigger` 是 `dx12_hotkeys` 返回的 `triggers` 数组中从 0 开始的索引，该数组元素带有 `reverse: true` 标记对应 cycle `back` 触发项。MCP 直接投递动作边沿，条件、变量过渡与命令列表仍使用当前运行时逻辑。物理输入的按下与释放延时用于本机轮询。清空用户设置需要显式传 `confirm_wipe: true`。
 
@@ -87,7 +87,7 @@ hunting = 2
 
 ## 定点 GPU 采集
 
-`dx12_live_capture` 在下一次匹配的应用 draw、draw_indexed 或 dispatch 周围录制 GPU 复制。可以选择 IB、VB、CBV、SRV 或 UAV，指定槽位/寄存器、space、字节范围，以及 before、after 或 both。也可以用着色器 hash、命令列表地址、元素数量和匹配序号缩小范围。对于 DrawIndexed 的 IB，`indexed_range: true` 先缩到本次 draw 消耗的索引范围。
+`dx12_live_capture` 在下一次匹配的应用 `draw`、`draw_indexed`、`dispatch` 或 `execute_indirect` 周围录制 GPU 复制。可以选择 `ib`、`vb`、`cbv`、`srv`、`uav`、`so`（Stream Output 目标缓冲）或 `indirect`（`ExecuteIndirect` 参数缓冲），指定槽位/寄存器、space、字节范围，以及 before、after 或 both。也可以用着色器 hash、命令列表地址、元素数量和匹配序号缩小范围。对于 DrawIndexed 的 IB，`indexed_range: true` 先缩到本次 draw 消耗的索引范围。`ib`、`vb`、`so` 与 `indirect` 在关闭逻辑描述符追踪时同样可用。
 
 `dx12_gpu_readback` 按目前仍存活的 buffer GPU 虚拟地址，在主 direct 队列上提交独立的复制列表（单次最大 16 MiB，数据写入 `phase="before"`）。可以使用实时抓取返回的 `gpu_address`，或 F8 绑定中实际需要的 GPU 地址。请在读取前完成其他队列对同一资源的写入。两个入口都通过 `dx12_live_capture_status` 等待 GPU fence，用 `dx12_live_capture_bytes` 分页取回字节（每片最大 60 KiB，返回 Base64），或用 `dx12_live_capture_cancel` 取消尚未完成的定点任务。
 

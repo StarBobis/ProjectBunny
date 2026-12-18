@@ -19,13 +19,13 @@
 | 抓帧（FrameAnalysis） | `F8`（`analyse_frame`） | `FrameAnalysis-<日期-时间>\` 目录 | 全部构建 | **必须先开启 Hunting** 且 `[DX12Gates] descriptor_history` 与持续视图记录有效 |
 | 着色器导出 | `F9`（固定键） | `[Rendering] override_directory`（默认 `<d3dx.ini 目录>\ShaderFixes\`） | 全部构建 | `override_directory` 非空（Hunting 可关） |
 | 重载 Mod 配置 / 清空用户设置 | `F10` / `Ctrl+Alt+F10`（可重绑） | 覆盖层提示 | 全部构建 | 无（`[Input] input_disable_mode = all` 暂停时需先 `toggle_input`） |
-| 性能面板（HUD） | `F11` 切换（4 模式）/ `F12` 冻结 | 游戏内叠加文本 | 全部构建 | 无 |
-| 本机 MCP 自动化与探针 | `[System] mcp_enabled = 1` + `scripts/dx12-mcp.py` | 62 个 MCP 工具（快捷键、F8、定点抓取、资源溯源、蒙皮探针、GPU 时间线、转储解析、共享内存监控） | 全部构建（唤醒追踪与日志仅 TIMING 版） | 本机同账户；监控支持启动前开启 |
-| 诊断日志 | 自动 | `d3d12_log.txt` | **仅 TIMING 版** | `native_passthrough = 0` |
+| 性能面板（HUD） | `F11` 切换（5 页）/ `F12` 冻结并写日志 | 游戏内叠加文本 + 冻结快照写入 `d3d12_log.txt` | 全部构建 | 无 |
+| 本机 MCP 自动化与探针 | `[System] mcp_enabled = 1` + `scripts/dx12-mcp.py` | 完整 MCP 工具集（快捷键、F8、`SHADERS`/`SHADER`、`CUSTOMS`/`CUSTOM`、`PROFILE_*`、`TEXTURE_DHASH`、`LIVE_ARM` 含 `so`/`indirect`、`TRACE_EVENT`/`CHAIN`、蒙皮探针、GPU 时间线、转储解析、共享内存监控） | 全部构建（唤醒追踪与 TIMING 细节仅 TIMING 版） | 本机同账户；监控支持启动前开启 |
+| 诊断日志与锁顺序检测 | `[Logging] log_level` / `debug_locks` | `d3d12_log.txt`（4 级日志）+ 叠字/日志锁环告警 | **全部构建**（Release 默认关闭，按 INI 开启；TIMING 默认开启） | `native_passthrough = 0` |
 | 卡死看门狗 / DRED / 长等待见证 | 自动 | 日志 | **仅 TIMING 版** | `native_passthrough = 0` |
-| 崩溃自诊断 | 崩溃时自动 | 日志尾部 / `d3d12_crash_*.txt` + `.dmp` | **仅 TIMING 版** | `native_passthrough = 0` |
+| 崩溃自诊断 | 崩溃时自动 | `CrashDumps/`（或 `%TEMP%\3Dmigoto-DX12-CrashDumps`）`d3d12_crash_*.txt` + 专用线程 `.dmp` | **全部构建**（TIMING 额外带面包屑环） | `native_passthrough = 0` |
 
-> TIMING 版 = 用 `scripts/build_release_timing_x64.ps1` 构建的 Release（定义 `DX12_RELEASE_TIMING`）。普通 Release 版**不产生日志文件**，唯一的可见诊断是 HUD 叠加层。
+> TIMING 版 = 用 `scripts/build_release_timing_x64.ps1` 构建的 Release（定义 `DX12_RELEASE_TIMING`）。普通 Release 版也已支持 4 级 `[Logging]` 日志、`debug_locks` 死锁环检测、`CrashDumps/` 崩溃转储与 5 页性能 HUD（默认关闭日志以保持零开销）；TIMING 版在此基础上增加热路径 API 分段计时、面包屑环、卡死看门狗与长等待见证。
 
 ---
 
@@ -36,7 +36,8 @@
 - `toggle_hunting`（默认小键盘 `0`）切换 Hunting。开关与游戏内绿色文字是**同一个状态**：不存在"Hunting 开着但文字被隐藏"的中间态（`DX12HuntToggle` 同时翻转 `gHuntingActive` 与运行模式 `DX12RuntimeMode::Hunting` / `Mod`）。
 - 打开 Hunting 会清空先前累积的候选集合并提升跟踪代次（`DX12CommandListRuntime::BumpTrackingGeneration`）；日志 `DX12HuntToggle` 记录 `stage=state|hotpath_update|bump_generation`（`DX12PrimeDescriptorHistoryForHunting` 仅在 F8 帧分析路径调用，不在 Hunting 开关处调用）。
 - 关闭 Hunting 会清掉热路径开关，但**不会**清理描述符/资源跟踪队列里已经记录的条目。
-- **单目标跟踪状态机**：Hunting 同一时刻只跟踪**一个**类别（`gSearchTarget`: `None | VS | PS | CS | IB | VB`）。通过导航键切换到另一类别时，`SetSearchTargetLocked` 会清空全部 5 类候选并重置选择，首个按键挂起方向并在下一帧收集候选后选中。
+- **多目标同时锁定状态机**：Hunting 支持同时锁定多个类别（VS / PS / CS / GS / DS / HS / IB / VB / VB 槽位筛选 / RT），切到新类别时保留先前类别的选中位置，闲置时保持零额外开销；默认启用 60 秒无操作自动超时退回、同文件修改冲突告警、Peer Shader/Buffer 标记日志与 `lower_bound` 索引步进。
+- 支持完整的 `marking_mode`（`skip`/`original`/`pink`/`mono`/`zero`）、`next_marking_mode`、`marking_actions`（`clipboard`/`hlsl`/`asm`/`regex`/`mono_snapshot`/`snapshot_if_pink`）、`show_original`、`toggle_mods`（F6）与 `reload_fixes`。
 
 DX12 **已完整实现 `[Hunting]` 配置段**（见 `config/d3dx.ini` 与 `src/DirectX12/Config/DX12HuntingHotkeys.h`）：支持 `hunting`（`0`/`1`/`2`，`0` 禁用定位热键并将运行时值设为 `2`）、`overlay_buffer_hash_lifetime`（默认 `-1` 不淘汰，非负整数按未提交帧数过期 IB/VB 候选）、`repeat_rate`（默认 `6` 次/秒，`0` 关闭连发）、`dump_mips`、`analyse_options` 以及 22 个可重绑热键（另含固定不可重绑的 `F9` 着色器导出键，以及 `[Input] toggle_input`）。
 
@@ -241,7 +242,7 @@ Hunting 相关的日志行（TIMING 版）：
 
 ### 5.1 位置与轮转
 
-- **只有 TIMING 版会写日志**：`DX12DiagLog::Open()` 在 `DX12Runtime::Initialize` 里被 `#if DX12_TIMING_BUILD` 包住。普通 Release 版既不建文件也不建写线程（除非你打开 HUD）。
+- **Release 与 TIMING 全构建均支持 4 级日志**：`DX12DiagLog::ConfigureFromIni` 读取 `[Logging] log_level = disabled | warning | info | debug`（兼容旧式 `calls`/`debug`）。Release 版默认 `disabled`（零开销放松原子短路，不建文件不启写线程），配置非 `disabled` 后即可动态打开写日志；TIMING 版默认开启并附带高频 API 分段耗时与脉冲输出。
 - 文件位置 = **已加载的 `d3d12.dll` 所在目录** + `d3d12_log.txt`（`GetModuleFileNameW(DX12RuntimeState::GetModule())` 取目录）。例如把 DLL 放在 `D:\MMTCacheFolder\3Dmigoto\ZZMIDX12\`，日志就在该目录。
 - **运行期轮转**：启动时若已存在 `d3d12_log.txt`，先复制成 `d3d12_log_<GetTickCount64()>.txt` 再覆盖（best-effort，两个名字任一构造失败就跳过复制，不动截断路径）。
 - **构建期轮转**：构建脚本会把上一份日志轮转为同目录的 `d3d12_log.before_<时间戳>.txt`（见 `AGENTS.md` 与 [交接文档](DX12-DLSSFG-交接文档.md)）。
@@ -313,16 +314,20 @@ Select-String -Path .\d3d12_log.txt -Pattern 'func=DX12SwapChainCreate'
 
 TIMING 版在热路径上插入了 QPC 计时、每帧计数、看门狗、wait 钩子等。**不要用 TIMING 版测帧率**，它只用来读分段耗时日志；游戏内体验请用普通 Release 版。
 
-TIMING 专属（普通 Release 里根本没有这些符号/线程）：
+TIMING 专属（普通 Release 里不编译或零开销关闭）：
 
-- 崩溃自诊断：`Core/Diag/DX12CrashReport.cpp` 只在 `DX12_RELEASE_TIMING=ON` 时编进 target；`DX12CrashBreadcrumb()` 在非 TIMING 版是空内联，编译器会把调用整个折掉。
+- 高频 API 分段计时与面包屑环（`DX12CrashBreadcrumb()` 在非 TIMING 版为空内联）。
 - wait 钩子（`DX12WaitHooks`）、卡死看门狗（`DX12FreezeWatchdog`）、长等待见证线程。
-- 日志文件与写线程。
+
+Release 与 TIMING 共享：
+
+- 崩溃自诊断：`Core/Diag/DX12CrashReport.cpp` 已在全部构建中编译，包含模块版本（`MigotoDx12FileVersionString()`）、DLL 钉住与独立工作线程 `MiniDumpWriteDump`（优先落盘 `<DLL 目录>\CrashDumps`，不可写时回退 `%TEMP%\3Dmigoto-DX12-CrashDumps`）。
+- 4 级 `[Logging]` 文件日志与 `[Logging] debug_locks` 锁顺序环检测。
 
 ### 6.2 性能面板（F11 / F12）
 
-- `F11` 循环切换模式。当前源码的页面是 **Off → Overview → Buckets → Counters** 三页（`DX12ProfilingHud::Mode` 枚举：`Off / Overview / Buckets / Counters`），页码写在标题行里，截图即可自证是哪一页。
-- `F12` 冻结/恢复显示：探针继续采样、日志继续写，只有屏幕上的数字停住，方便读数。
+- `F11` 循环切换模式。当前源码共 5 页：**Off → Overview → Buckets → Counters → TopCommandLists → TopCommands**（`DX12ProfilingHud::Mode` 枚举），页码写在标题行里，截图即可自证是哪一页；`TopCommandLists` 与 `TopCommands` 采用全宽行按总耗时降序排行，仅在切到对应页时才开启命令列表采样（其他页零开销）。
+- `F12` 冻结/恢复显示：探针继续采样，屏幕上数字停住方便读数；**冻结瞬间若日志已开启，会自动把当前完整报告快照写入 `d3d12_log.txt`**。
 - 聚合窗口按**帧数**而不是墙钟计（`kWindowFrames = 60`，下限 30 帧，20 fps 兜底约 3 秒）。按帧计数是刻意的：按毫秒计会让 `max` 随帧率漂移。
 - 面板是 **Release 也有的功能**。在 **TIMING 版**中，仅 `FrameTelemetryEnabled()`（帧时间遥测）无条件开启；逐调用 API 明细采样由 `DX12DiagProf::Enabled()`（即 `DX12ProfilingHud::IsEnabled() || sBackgroundTimings`）门控，HUD 关闭时需通过 `[System] timing_background = 1` 或 MCP `dx12_timing_background` 开启才会采集明细。
 - HUD 首行会写明当前构建的时间戳（`DX12BuildStamp`），用来判断"截图是不是带修复的那个构建"。
@@ -433,11 +438,11 @@ DX12 内置本机命名管道 MCP 服务（`\\.\pipe\ProjectBunny-DX12-<pid>`，
 
 路径发现失败（模块路径过长、进程路径过长、缺少分隔符等）一律按**拒绝**处理——宁可拒绝，也不要拿截断路径去比目录。
 
-**进程门实际只读两个字段**：`target` 与 `loader`（`D3D12ProcessGateUtils::ReadLoaderConfig` 在 `[Loader]` 段里只取这两项）。`config/d3dx.ini` 的 `[Loader]` 段里还有 `module`、`launch`、`require_admin`、`delay`，但它们**只给外部加载器（XXMI Launcher）使用，本仓库不解析**——例如 `module` 告诉加载器去哪里找代理 DLL（必须与加载器同目录，并以同名加载进目标进程）。
+**进程门读取的字段**：`target` / `targets`（支持 `|` 分隔多个目标）、`loader` 与 `check_target_even_without_loader`（自动规范化 `\\?\` 与 `\\?\UNC\` 路径前缀，未配置 `loader` 且 `check_target_even_without_loader = 0` 时放行 DLL 目录及其子目录进程，并放行 `rundll32.exe` 为 `bootstrap`）。`config/d3dx.ini` 的 `[Loader]` 段里还有 `module`、`launch`、`require_admin`、`delay`，它们**只给外部加载器（XXMI Launcher）使用，本仓库不解析**。
 
 ### 7.2 D3D12 代理
 
-- 真实实现从 `%SystemRoot%\System32\d3d12.dll` 加载（`D3D12ProxyRuntime::LoadRealD3D12`），并缓存 `D3D12CreateDevice`、`D3D12GetDebugInterface`、根签名序列化等导出。
+- 真实实现默认从 `%SystemRoot%\System32\d3d12.dll` 加载（`D3D12ProxyRuntime::LoadRealD3D12`）；若 `[System] proxy_d3d12` 配置了自定义代理 DLL（如挂链的其它 `d3d12` 包装器），会优先解析并转发到该路径，同时具备**自加载递归保护**（指向本 DLL 自身或加载失败时自动回退至 `System32\d3d12.dll`）。并缓存 `D3D12CreateDevice`、`D3D12GetDebugInterface`、根签名序列化等导出。
 - `D3D12CreateDevice` 成功之后才包装设备；失败时原样返回 HRESULT。
 - 代理导出函数本身也是打点对象（日志里 `D3D12CreateDevice,event=enter|leave,…,wrapped=true|false`），可以直接判断"设备到底有没有被拦截"。
 
