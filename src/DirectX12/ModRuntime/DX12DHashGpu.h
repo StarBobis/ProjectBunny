@@ -3,6 +3,12 @@
 #include <d3d12.h>
 #include <cstdint>
 
+enum class DX12DHashReadPolicy
+{
+	Cached = 0,
+	Live = 1,
+};
+
 struct DX12DHashSettings
 {
 	UINT mipSize = 256;
@@ -24,4 +30,7 @@ bool DX12DHashGetForTexture(
 	bool hasFallbackState,
 	UINT preferMipSize,
 	bool allowRehash,
-	uint64_t *outHash);
+	uint64_t *outHash,
+	UINT mostDetailedMip = 0,
+	UINT mipLevels = UINT_MAX,
+	DX12DHashReadPolicy readPolicy = DX12DHashReadPolicy::Cached);

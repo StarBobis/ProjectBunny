@@ -138,7 +138,10 @@ bool DX12CommandListStateCapture::ShouldTrackPsoState()
 	const bool shaderDumpActive = DX12ShaderDumpIsBusy();
 	return DX12HuntIsEnabled() || DX12ModHasActiveShaderOverrides() || DX12ModHasShaderFixes() ||
 		DX12ModNeedsPreSkinningUavProbe() ||
-		DX12HotPathState::HasAnyFlag(DX12HotPathState::HookWorkFlags, DX12HotPathState::FLAG_CUSTOM_COMPUTE) ||
+		DX12HotPathState::HasAnyFlag(DX12HotPathState::HookWorkFlags,
+			DX12HotPathState::FLAG_CUSTOM_COMPUTE |
+			DX12HotPathState::FLAG_AUTO_CHECK_GRAPHICS |
+			DX12HotPathState::FLAG_AUTO_CHECK_COMPUTE) ||
 		shaderDumpActive;
 }
 

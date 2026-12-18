@@ -21,14 +21,19 @@ class DeviceWrapper
 		// Keeping both sides paired mirrors DX11's CreateBuffer-time ByteWidth
 		// override and preserves one resource identity for UAV and IA use.
 		static void ReadPlacedHeapInfo(
-			ID3D12Heap *heap, UINT *heapType, D3D12_HEAP_FLAGS *heapFlags)
+			ID3D12Heap *heap, UINT *heapType, D3D12_HEAP_FLAGS *heapFlags,
+			D3D12_CPU_PAGE_PROPERTY *cpuPageProperty = nullptr)
 		{
 			*heapType = 0;
 			*heapFlags = D3D12_HEAP_FLAG_NONE;
+			if (cpuPageProperty)
+				*cpuPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
 			if (heap && DX12HasCreationResourceOverrides()) {
 				const D3D12_HEAP_DESC heapDesc = heap->GetDesc();
 				*heapType = static_cast<UINT>(heapDesc.Properties.Type);
 				*heapFlags = heapDesc.Flags;
+				if (cpuPageProperty)
+					*cpuPageProperty = heapDesc.Properties.CPUPageProperty;
 			}
 		}
 
@@ -938,7 +943,8 @@ class DeviceWrapper
 					pDesc, &adjustedDesc,
 					pHeapProperties ? static_cast<UINT>(pHeapProperties->Type) : 0u,
 					HeapFlags, pOptimizedClearValue, &adjustedClearValue,
-					&clearValueToUse, "CreateCommittedResource", &prepared);
+					&clearValueToUse, "CreateCommittedResource", &prepared,
+					pHeapProperties ? pHeapProperties->CPUPageProperty : D3D12_CPU_PAGE_PROPERTY_UNKNOWN);
 			}
 			HRESULT hr = E_FAIL;
 			{
@@ -946,6 +952,17 @@ class DeviceWrapper
 				hr = mDevice->CreateCommittedResource(
 					pHeapProperties, HeapFlags, descToUse, InitialResourceState,
 					clearValueToUse, riidResource, ppvResource);
+				if (FAILED(hr) && prepared.descModified) {
+					DX12_LOG("DX12CreateResource", "event=override_fallback,api=CreateCommittedResource,hr=0x%08lx",
+						static_cast<unsigned long>(hr));
+					descToUse = pDesc;
+					clearValueToUse = pOptimizedClearValue;
+					prepared.descModified = false;
+					prepared.clearValueModified = false;
+					hr = mDevice->CreateCommittedResource(
+						pHeapProperties, HeapFlags, pDesc, InitialResourceState,
+						pOptimizedClearValue, riidResource, ppvResource);
+				}
 			}
 			{
 				DX12_PROF_CREATE_SCOPE(ResourceCommittedWrapper, Record);
@@ -997,12 +1014,13 @@ class DeviceWrapper
 				heap = DX12WrapperRuntimeUtils::UnwrapHeap(pHeap);
 				UINT heapType = 0;
 				D3D12_HEAP_FLAGS heapFlags = D3D12_HEAP_FLAG_NONE;
-				DeviceWrapper::ReadPlacedHeapInfo(heap, &heapType, &heapFlags);
+				D3D12_CPU_PAGE_PROPERTY cpuPage = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
+				DeviceWrapper::ReadPlacedHeapInfo(heap, &heapType, &heapFlags, &cpuPage);
 				// Must remain paired with GetResourceAllocationInfo above.
 				descToUse = DX12ResourceTrackerHookRuntime::PrepareResourceDescForCreation(
 					pDesc, &adjustedDesc, heapType, heapFlags,
 					pOptimizedClearValue, &adjustedClearValue, &clearValueToUse,
-					"CreatePlacedResource", &prepared);
+					"CreatePlacedResource", &prepared, cpuPage);
 			}
 			HRESULT hr = E_FAIL;
 			{
@@ -1010,6 +1028,17 @@ class DeviceWrapper
 				hr = mDevice->CreatePlacedResource(
 					heap, HeapOffset, descToUse, InitialState,
 					clearValueToUse, riid, ppvResource);
+				if (FAILED(hr) && prepared.descModified) {
+					DX12_LOG("DX12CreateResource", "event=override_fallback,api=CreatePlacedResource,hr=0x%08lx",
+						static_cast<unsigned long>(hr));
+					descToUse = pDesc;
+					clearValueToUse = pOptimizedClearValue;
+					prepared.descModified = false;
+					prepared.clearValueModified = false;
+					hr = mDevice->CreatePlacedResource(
+						heap, HeapOffset, pDesc, InitialState,
+						pOptimizedClearValue, riid, ppvResource);
+				}
 			}
 			{
 				DX12_PROF_CREATE_SCOPE(ResourcePlacedWrapper, Record);
@@ -1053,6 +1082,16 @@ class DeviceWrapper
 				DX12_PROF_CREATE_SCOPE(ResourceReservedWrapper, Original);
 				hr = mDevice->CreateReservedResource(
 					descToUse, InitialState, clearValueToUse, riid, ppvResource);
+				if (FAILED(hr) && prepared.descModified) {
+					DX12_LOG("DX12CreateResource", "event=override_fallback,api=CreateReservedResource,hr=0x%08lx",
+						static_cast<unsigned long>(hr));
+					descToUse = pDesc;
+					clearValueToUse = pOptimizedClearValue;
+					prepared.descModified = false;
+					prepared.clearValueModified = false;
+					hr = mDevice->CreateReservedResource(
+						pDesc, InitialState, pOptimizedClearValue, riid, ppvResource);
+				}
 			}
 			{
 				DX12_PROF_CREATE_SCOPE(ResourceReservedWrapper, Record);
@@ -1455,7 +1494,8 @@ class DeviceWrapper
 					pDesc, &adjustedDesc,
 					pHeapProperties ? static_cast<UINT>(pHeapProperties->Type) : 0u,
 					HeapFlags, pOptimizedClearValue, &adjustedClearValue,
-					&clearValueToUse, "CreateCommittedResource1", &prepared);
+					&clearValueToUse, "CreateCommittedResource1", &prepared,
+					pHeapProperties ? pHeapProperties->CPUPageProperty : D3D12_CPU_PAGE_PROPERTY_UNKNOWN);
 				protectedSession =
 					DX12WrapperRuntimeUtils::UnwrapProtectedResourceSession(pProtectedSession);
 			}
@@ -1464,6 +1504,17 @@ class DeviceWrapper
 				hr = device4->CreateCommittedResource1(
 					pHeapProperties, HeapFlags, descToUse, InitialResourceState,
 					clearValueToUse, protectedSession, riidResource, ppvResource);
+				if (FAILED(hr) && prepared.descModified) {
+					DX12_LOG("DX12CreateResource", "event=override_fallback,api=CreateCommittedResource1,hr=0x%08lx",
+						static_cast<unsigned long>(hr));
+					descToUse = pDesc;
+					clearValueToUse = pOptimizedClearValue;
+					prepared.descModified = false;
+					prepared.clearValueModified = false;
+					hr = device4->CreateCommittedResource1(
+						pHeapProperties, HeapFlags, pDesc, InitialResourceState,
+						pOptimizedClearValue, protectedSession, riidResource, ppvResource);
+				}
 			}
 			{
 				DX12_PROF_CREATE_SCOPE(ResourceCommittedWrapper, Record);
@@ -1532,6 +1583,17 @@ class DeviceWrapper
 				hr = device4->CreateReservedResource1(
 					descToUse, InitialState, clearValueToUse,
 					protectedSession, riid, ppvResource);
+				if (FAILED(hr) && prepared.descModified) {
+					DX12_LOG("DX12CreateResource", "event=override_fallback,api=CreateReservedResource1,hr=0x%08lx",
+						static_cast<unsigned long>(hr));
+					descToUse = pDesc;
+					clearValueToUse = pOptimizedClearValue;
+					prepared.descModified = false;
+					prepared.clearValueModified = false;
+					hr = device4->CreateReservedResource1(
+						pDesc, InitialState, pOptimizedClearValue,
+						protectedSession, riid, ppvResource);
+				}
 			}
 			{
 				DX12_PROF_CREATE_SCOPE(ResourceReservedWrapper, Record);
@@ -1812,7 +1874,8 @@ class DeviceWrapper
 					pDesc, &adjustedDesc,
 					pHeapProperties ? static_cast<UINT>(pHeapProperties->Type) : 0u,
 					HeapFlags, pOptimizedClearValue, &adjustedClearValue,
-					&clearValueToUse, "CreateCommittedResource2", &prepared);
+					&clearValueToUse, "CreateCommittedResource2", &prepared,
+					pHeapProperties ? pHeapProperties->CPUPageProperty : D3D12_CPU_PAGE_PROPERTY_UNKNOWN);
 				protectedSession =
 					DX12WrapperRuntimeUtils::UnwrapProtectedResourceSession(pProtectedSession);
 			}
@@ -1821,6 +1884,17 @@ class DeviceWrapper
 				hr = device8->CreateCommittedResource2(
 					pHeapProperties, HeapFlags, descToUse, InitialResourceState,
 					clearValueToUse, protectedSession, riidResource, ppvResource);
+				if (FAILED(hr) && prepared.descModified) {
+					DX12_LOG("DX12CreateResource", "event=override_fallback,api=CreateCommittedResource2,hr=0x%08lx",
+						static_cast<unsigned long>(hr));
+					descToUse = pDesc;
+					clearValueToUse = pOptimizedClearValue;
+					prepared.descModified = false;
+					prepared.clearValueModified = false;
+					hr = device8->CreateCommittedResource2(
+						pHeapProperties, HeapFlags, pDesc, InitialResourceState,
+						pOptimizedClearValue, protectedSession, riidResource, ppvResource);
+				}
 			}
 			{
 				DX12_PROF_CREATE_SCOPE(ResourceCommittedWrapper, Record);
@@ -1861,18 +1935,30 @@ class DeviceWrapper
 				heap = DX12WrapperRuntimeUtils::UnwrapHeap(pHeap);
 				UINT heapType = 0;
 				D3D12_HEAP_FLAGS heapFlags = D3D12_HEAP_FLAG_NONE;
-				DeviceWrapper::ReadPlacedHeapInfo(heap, &heapType, &heapFlags);
+				D3D12_CPU_PAGE_PROPERTY cpuPage = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
+				DeviceWrapper::ReadPlacedHeapInfo(heap, &heapType, &heapFlags, &cpuPage);
 				// Must remain paired with GetResourceAllocationInfo2.
 				descToUse = DX12ResourceTrackerHookRuntime::PrepareResourceDesc1ForCreation(
 					pDesc, &adjustedDesc, heapType, heapFlags,
 					pOptimizedClearValue, &adjustedClearValue, &clearValueToUse,
-					"CreatePlacedResource1", &prepared);
+					"CreatePlacedResource1", &prepared, cpuPage);
 			}
 			{
 				DX12_PROF_CREATE_SCOPE(ResourcePlacedWrapper, Original);
 				hr = device8->CreatePlacedResource1(
 					heap, HeapOffset, descToUse, InitialState,
 					clearValueToUse, riid, ppvResource);
+				if (FAILED(hr) && prepared.descModified) {
+					DX12_LOG("DX12CreateResource", "event=override_fallback,api=CreatePlacedResource1,hr=0x%08lx",
+						static_cast<unsigned long>(hr));
+					descToUse = pDesc;
+					clearValueToUse = pOptimizedClearValue;
+					prepared.descModified = false;
+					prepared.clearValueModified = false;
+					hr = device8->CreatePlacedResource1(
+						heap, HeapOffset, pDesc, InitialState,
+						pOptimizedClearValue, riid, ppvResource);
+				}
 			}
 			{
 				DX12_PROF_CREATE_SCOPE(ResourcePlacedWrapper, Record);
@@ -2001,7 +2087,8 @@ class DeviceWrapper
 					pDesc, &adjustedDesc,
 					pHeapProperties ? static_cast<UINT>(pHeapProperties->Type) : 0u,
 					HeapFlags, pOptimizedClearValue, &adjustedClearValue,
-					&clearValueToUse, "CreateCommittedResource3", &prepared);
+					&clearValueToUse, "CreateCommittedResource3", &prepared,
+					pHeapProperties ? pHeapProperties->CPUPageProperty : D3D12_CPU_PAGE_PROPERTY_UNKNOWN);
 				protectedSession =
 					DX12WrapperRuntimeUtils::UnwrapProtectedResourceSession(pProtectedSession);
 			}
@@ -2011,6 +2098,18 @@ class DeviceWrapper
 					pHeapProperties, HeapFlags, descToUse, InitialLayout, clearValueToUse,
 					protectedSession, NumCastableFormats, pCastableFormats,
 					riidResource, ppvResource);
+				if (FAILED(hr) && prepared.descModified) {
+					DX12_LOG("DX12CreateResource", "event=override_fallback,api=CreateCommittedResource3,hr=0x%08lx",
+						static_cast<unsigned long>(hr));
+					descToUse = pDesc;
+					clearValueToUse = pOptimizedClearValue;
+					prepared.descModified = false;
+					prepared.clearValueModified = false;
+					hr = device10->CreateCommittedResource3(
+						pHeapProperties, HeapFlags, pDesc, InitialLayout, pOptimizedClearValue,
+						protectedSession, NumCastableFormats, pCastableFormats,
+						riidResource, ppvResource);
+				}
 			}
 			{
 				DX12_PROF_CREATE_SCOPE(ResourceCommittedWrapper, Record);
@@ -2052,18 +2151,30 @@ class DeviceWrapper
 				heap = DX12WrapperRuntimeUtils::UnwrapHeap(pHeap);
 				UINT heapType = 0;
 				D3D12_HEAP_FLAGS heapFlags = D3D12_HEAP_FLAG_NONE;
-				DeviceWrapper::ReadPlacedHeapInfo(heap, &heapType, &heapFlags);
+				D3D12_CPU_PAGE_PROPERTY cpuPage = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
+				DeviceWrapper::ReadPlacedHeapInfo(heap, &heapType, &heapFlags, &cpuPage);
 				// Must remain paired with GetResourceAllocationInfo3.
 				descToUse = DX12ResourceTrackerHookRuntime::PrepareResourceDesc1ForCreation(
 					pDesc, &adjustedDesc, heapType, heapFlags,
 					pOptimizedClearValue, &adjustedClearValue, &clearValueToUse,
-					"CreatePlacedResource2", &prepared);
+					"CreatePlacedResource2", &prepared, cpuPage);
 			}
 			{
 				DX12_PROF_CREATE_SCOPE(ResourcePlacedWrapper, Original);
 				hr = device10->CreatePlacedResource2(
 					heap, HeapOffset, descToUse, InitialLayout, clearValueToUse,
 					NumCastableFormats, pCastableFormats, riid, ppvResource);
+				if (FAILED(hr) && prepared.descModified) {
+					DX12_LOG("DX12CreateResource", "event=override_fallback,api=CreatePlacedResource2,hr=0x%08lx",
+						static_cast<unsigned long>(hr));
+					descToUse = pDesc;
+					clearValueToUse = pOptimizedClearValue;
+					prepared.descModified = false;
+					prepared.clearValueModified = false;
+					hr = device10->CreatePlacedResource2(
+						heap, HeapOffset, pDesc, InitialLayout, pOptimizedClearValue,
+						NumCastableFormats, pCastableFormats, riid, ppvResource);
+				}
 			}
 			{
 				DX12_PROF_CREATE_SCOPE(ResourcePlacedWrapper, Record);
@@ -2117,6 +2228,17 @@ class DeviceWrapper
 				hr = device10->CreateReservedResource2(
 					descToUse, InitialLayout, clearValueToUse, protectedSession,
 					NumCastableFormats, pCastableFormats, riid, ppvResource);
+				if (FAILED(hr) && prepared.descModified) {
+					DX12_LOG("DX12CreateResource", "event=override_fallback,api=CreateReservedResource2,hr=0x%08lx",
+						static_cast<unsigned long>(hr));
+					descToUse = pDesc;
+					clearValueToUse = pOptimizedClearValue;
+					prepared.descModified = false;
+					prepared.clearValueModified = false;
+					hr = device10->CreateReservedResource2(
+						pDesc, InitialLayout, pOptimizedClearValue, protectedSession,
+						NumCastableFormats, pCastableFormats, riid, ppvResource);
+				}
 			}
 			{
 				DX12_PROF_CREATE_SCOPE(ResourceReservedWrapper, Record);

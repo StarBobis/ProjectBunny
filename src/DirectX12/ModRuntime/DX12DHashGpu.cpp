@@ -404,6 +404,8 @@ struct TextureDHashCacheEntry
 	UINT dhashMipLevel = 0;
 	DXGI_FORMAT dhashFormat = DXGI_FORMAT_UNKNOWN;
 	UINT dhashPreferMipSize = 0;
+	UINT dhashMostDetailedMip = 0;
+	UINT dhashMipLevels = UINT_MAX;
 };
 
 std::atomic<bool> gDHashActive{ false };
@@ -429,27 +431,45 @@ struct DHashCacheLifecycleGuard
 DHashCacheLifecycleGuard gDHashCacheLifecycleGuard;
 
 UINT SelectOptimalMip(const D3D12_RESOURCE_DESC &desc, const TextureDHashCacheEntry &entry,
-	UINT preferMipSize, uint64_t minGeneration)
+	UINT preferMipSize, uint64_t minGeneration, UINT mostDetailedMip, UINT mipLevels)
 {
 	const UINT mipCount = desc.MipLevels;
 	if (!mipCount)
 		return 0;
+	const UINT firstMip = (std::min)(mostDetailedMip, mipCount - 1u);
+	const UINT availMips = mipCount - firstMip;
+	const UINT clampedCount = (mipLevels == 0 || mipLevels == UINT_MAX) ?
+		availMips : (std::min)(mipLevels, availMips);
+	const UINT endMip = firstMip + clampedCount;
 	auto subGen = [&](UINT mip) -> uint64_t {
 		if (mip < entry.subresourceGenerations.size())
 			return entry.subresourceGenerations[mip];
 		return 1;
 	};
-	for (UINT i = 0; i < mipCount; ++i) {
-		const UINT mip = preferMipSize ? (mipCount - 1u - i) : i;
+	bool anyUploaded = false;
+	UINT fallbackMip = firstMip;
+	uint64_t bestFallbackGen = 0;
+	for (UINT m = firstMip; m < endMip; ++m) {
+		const uint64_t g = subGen(m);
+		if (g > 0)
+			anyUploaded = true;
+		if (g > bestFallbackGen) {
+			bestFallbackGen = g;
+			fallbackMip = m;
+		}
+	}
+	const uint64_t effectiveMinGen = anyUploaded ? (std::max)(minGeneration, uint64_t{1}) : minGeneration;
+	for (UINT i = 0; i < clampedCount; ++i) {
+		const UINT mip = preferMipSize ? (endMip - 1u - i) : (firstMip + i);
 		const UINT64 mipW = (std::max)(UINT64{1}, desc.Width >> mip);
 		const UINT64 mipH = (std::max)(UINT64{1}, static_cast<UINT64>(desc.Height) >> mip);
-		if (preferMipSize && mip != 0 && (std::min)(mipW, mipH) < preferMipSize)
+		if (preferMipSize && mip != firstMip && (std::min)(mipW, mipH) < preferMipSize)
 			continue;
 		const uint64_t gen = subGen(mip);
-		if (gen >= minGeneration)
+		if (gen >= effectiveMinGen)
 			return mip;
 	}
-	return 0;
+	return fallbackMip;
 }
 
 } // namespace
@@ -490,6 +510,26 @@ void DX12DHashResetDeviceContext()
 	gDHashDeviceContext.reset();
 }
 
+void DX12DHashMarkTextureCreated(ID3D12Resource *resource, const D3D12_RESOURCE_DESC *desc)
+{
+	if (!resource || !DX12DHashIsActive())
+		return;
+	auto *raw = DX12WrapperRuntimeUtils::UnwrapResource(resource);
+	const D3D12_RESOURCE_DESC d = desc ? *desc : raw->GetDesc();
+	if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.DepthOrArraySize != 1 ||
+		d.SampleDesc.Count != 1 || d.MipLevels == 0)
+		return;
+	std::lock_guard lock(gDHashCacheMutex);
+	auto &entry = gDHashCache[raw];
+	gDHashCacheCount.store(gDHashCache.size(), std::memory_order_release);
+	entry = TextureDHashCacheEntry{};
+	entry.width = d.Width;
+	entry.height = d.Height;
+	entry.mipLevels = d.MipLevels;
+	entry.resourceGeneration = 0;
+	entry.subresourceGenerations.assign(d.MipLevels, 0);
+}
+
 void DX12DHashMarkSubresourceUpdated(ID3D12Resource *resource, UINT subresource)
 {
 	if (!resource || !DX12DHashIsActive())
@@ -506,7 +546,8 @@ void DX12DHashMarkSubresourceUpdated(ID3D12Resource *resource, UINT subresource)
 		entry.width = desc.Width;
 		entry.height = desc.Height;
 		entry.mipLevels = desc.MipLevels;
-		entry.subresourceGenerations.assign(desc.MipLevels, 1);
+		entry.resourceGeneration = 0;
+		entry.subresourceGenerations.assign(desc.MipLevels, 0);
 	}
 	++entry.resourceGeneration;
 	if (subresource < entry.subresourceGenerations.size())
@@ -529,7 +570,8 @@ void DX12DHashMarkAllSubresourcesUpdated(ID3D12Resource *resource)
 		entry.width = desc.Width;
 		entry.height = desc.Height;
 		entry.mipLevels = desc.MipLevels;
-		entry.subresourceGenerations.assign(desc.MipLevels, 1);
+		entry.resourceGeneration = 0;
+		entry.subresourceGenerations.assign(desc.MipLevels, 0);
 	}
 	++entry.resourceGeneration;
 	std::fill(entry.subresourceGenerations.begin(), entry.subresourceGenerations.end(), entry.resourceGeneration);
@@ -555,7 +597,10 @@ bool DX12DHashGetForTexture(
 	bool hasFallbackState,
 	UINT preferMipSize,
 	bool allowRehash,
-	uint64_t *outHash)
+	uint64_t *outHash,
+	UINT mostDetailedMip,
+	UINT mipLevels,
+	DX12DHashReadPolicy readPolicy)
 {
 	if (outHash)
 		*outHash = 0;
@@ -578,7 +623,12 @@ bool DX12DHashGetForTexture(
 	if (format == DXGI_FORMAT_UNKNOWN)
 		return false;
 
-	UINT mipToSample = 0;
+	const UINT clampedFirstMip = (std::min)(mostDetailedMip, static_cast<UINT>(desc.MipLevels - 1u));
+	const UINT availMips = static_cast<UINT>(desc.MipLevels) - clampedFirstMip;
+	const UINT normalizedMipLevels = (mipLevels == 0 || mipLevels == UINT_MAX) ?
+		availMips : (std::min)(mipLevels, availMips);
+
+	UINT mipToSample = clampedFirstMip;
 	uint64_t observedGen = 1;
 	{
 		std::lock_guard lock(gDHashCacheMutex);
@@ -588,18 +638,22 @@ bool DX12DHashGetForTexture(
 			entry.width = desc.Width;
 			entry.height = desc.Height;
 			entry.mipLevels = desc.MipLevels;
+			entry.resourceGeneration = 1;
 			entry.subresourceGenerations.assign(desc.MipLevels, 1);
 		}
 		const bool sameKey = entry.dhashValid && entry.dhashFormat == format &&
-			entry.dhashPreferMipSize == preferMipSize;
+			entry.dhashPreferMipSize == preferMipSize &&
+			entry.dhashMostDetailedMip == clampedFirstMip &&
+			entry.dhashMipLevels == normalizedMipLevels;
 		const bool currentGen = entry.dhashGeneration == entry.resourceGeneration;
-		if (sameKey && (currentGen || !allowRehash)) {
+		if (readPolicy != DX12DHashReadPolicy::Live && sameKey && (currentGen || !allowRehash)) {
 			*outHash = entry.dhash;
 			return true;
 		}
-		const bool needLatest = entry.dhashValid && allowRehash && !currentGen;
+		const bool needLatest = readPolicy == DX12DHashReadPolicy::Live ||
+			(entry.dhashValid && allowRehash && !currentGen);
 		const uint64_t requiredGen = needLatest ? entry.resourceGeneration : 0;
-		mipToSample = SelectOptimalMip(desc, entry, preferMipSize, requiredGen);
+		mipToSample = SelectOptimalMip(desc, entry, preferMipSize, requiredGen, clampedFirstMip, normalizedMipLevels);
 		observedGen = entry.resourceGeneration;
 	}
 
@@ -647,6 +701,8 @@ bool DX12DHashGetForTexture(
 			it->second.dhashMipLevel = mipToSample;
 			it->second.dhashFormat = format;
 			it->second.dhashPreferMipSize = preferMipSize;
+			it->second.dhashMostDetailedMip = clampedFirstMip;
+			it->second.dhashMipLevels = normalizedMipLevels;
 		}
 	}
 

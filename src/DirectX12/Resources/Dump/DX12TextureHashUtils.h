@@ -241,6 +241,88 @@ public:
 		return true;
 	}
 
+	static bool Texture1DTopMipHashFromRows(
+		const D3D12_RESOURCE_DESC &desc,
+		const uint8_t *base,
+		UINT64 sourceRowBytes,
+		uint32_t *hashOut)
+	{
+		if (!hashOut)
+			return false;
+		*hashOut = 0;
+		if (!base || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE1D || desc.Width > UINT_MAX)
+			return false;
+		const UINT width = static_cast<UINT>(desc.Width);
+		const UINT64 rowBytes = Texture2DTopMipRowBytes(desc.Format, width);
+		if (!rowBytes || sourceRowBytes < rowBytes)
+			return false;
+		uint32_t hash = crc32c_append(0, base, static_cast<size_t>(rowBytes));
+		hash = Dx11StyleTexture1DDescHash(desc, hash);
+		*hashOut = hash;
+		return hash != 0;
+	}
+
+	static bool Texture3DTopMipHashFromSlices(
+		const D3D12_RESOURCE_DESC &desc,
+		const uint8_t *base,
+		UINT64 sourceRowPitch,
+		UINT64 sourceSlicePitch,
+		UINT64 sourceRowBytes,
+		UINT64 sourceRowCount,
+		uint32_t *hashOut)
+	{
+		if (!hashOut)
+			return false;
+		*hashOut = 0;
+		if (!base || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D || desc.Width > UINT_MAX)
+			return false;
+		const UINT width = static_cast<UINT>(desc.Width);
+		const UINT depth = desc.DepthOrArraySize ? static_cast<UINT>(desc.DepthOrArraySize) : 1u;
+		const UINT rowCount = Texture2DTopMipRowCount(desc.Format, desc.Height);
+		const UINT64 rowBytes = Texture2DTopMipRowBytes(desc.Format, width);
+		if (!rowCount || !rowBytes || !depth)
+			return false;
+		if (sourceRowCount < rowCount || sourceRowBytes < rowBytes || sourceRowPitch < rowBytes)
+			return false;
+		const UINT64 minSlicePitch = static_cast<UINT64>(rowCount) * sourceRowPitch;
+		const UINT64 slicePitch = sourceSlicePitch >= minSlicePitch ? sourceSlicePitch : minSlicePitch;
+		uint32_t hash = 0;
+		for (UINT z = 0; z < depth; ++z) {
+			const uint8_t *sliceBase = base + static_cast<size_t>(z) * slicePitch;
+			for (UINT row = 0; row < rowCount; ++row) {
+				const uint8_t *src = sliceBase + static_cast<size_t>(row) * sourceRowPitch;
+				hash = crc32c_append(hash, src, static_cast<size_t>(rowBytes));
+			}
+		}
+		hash = Dx11StyleTexture3DDescHash(desc, hash);
+		*hashOut = hash;
+		return hash != 0;
+	}
+
+	static bool TextureTopMipHashFromLayout(
+		const D3D12_RESOURCE_DESC &desc,
+		const uint8_t *base,
+		UINT64 sourceRowPitch,
+		UINT64 sourceSlicePitch,
+		UINT64 sourceRowBytes,
+		UINT64 sourceRowCount,
+		uint32_t *hashOut)
+	{
+		switch (desc.Dimension) {
+		case D3D12_RESOURCE_DIMENSION_TEXTURE1D:
+			return Texture1DTopMipHashFromRows(desc, base, sourceRowBytes, hashOut);
+		case D3D12_RESOURCE_DIMENSION_TEXTURE2D:
+			return Texture2DTopMipHashFromRows(desc, base, sourceRowPitch, sourceRowBytes, sourceRowCount, hashOut);
+		case D3D12_RESOURCE_DIMENSION_TEXTURE3D:
+			return Texture3DTopMipHashFromSlices(
+				desc, base, sourceRowPitch, sourceSlicePitch, sourceRowBytes, sourceRowCount, hashOut);
+		default:
+			if (hashOut)
+				*hashOut = 0;
+			return false;
+		}
+	}
+
 	static bool Texture2DTopMipHashFromPlacedFootprint(
 		const D3D12_RESOURCE_DESC &desc,
 		const D3D12_PLACED_SUBRESOURCE_FOOTPRINT &layout,
@@ -388,6 +470,81 @@ public:
 			DescriptorTextureHashFallbackSize(device, descriptor);
 		return DX12HashDescriptorBufferView(
 			&descriptor, descriptor.gpuVirtualAddress, fallbackSize);
+	}
+
+	static bool FillD3D11Texture1DDesc(
+		const D3D12_RESOURCE_DESC &desc,
+		D3D11_TEXTURE1D_DESC *outDesc)
+	{
+		if (!outDesc || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE1D)
+			return false;
+		D3D11_TEXTURE1D_DESC dx11Desc = {};
+		dx11Desc.Width = static_cast<UINT>(desc.Width);
+		dx11Desc.MipLevels = desc.MipLevels;
+		dx11Desc.ArraySize = desc.DepthOrArraySize;
+		dx11Desc.Format = desc.Format;
+		dx11Desc.Usage = D3D11_USAGE_DEFAULT;
+		dx11Desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+		if ((desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0)
+			dx11Desc.BindFlags |= D3D11_BIND_RENDER_TARGET;
+		if ((desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0)
+			dx11Desc.BindFlags |= D3D11_BIND_DEPTH_STENCIL;
+		if ((desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0)
+			dx11Desc.BindFlags |= D3D11_BIND_UNORDERED_ACCESS;
+		dx11Desc.CPUAccessFlags = 0;
+		dx11Desc.MiscFlags = 0;
+		*outDesc = dx11Desc;
+		return true;
+	}
+
+	static uint32_t Dx11StyleTexture1DDescHash(
+		const D3D12_RESOURCE_DESC &desc,
+		uint32_t initialHash)
+	{
+		D3D11_TEXTURE1D_DESC dx11Desc = {};
+		if (!FillD3D11Texture1DDesc(desc, &dx11Desc))
+			return 0;
+		return crc32c_append(
+			initialHash,
+			reinterpret_cast<const uint8_t*>(&dx11Desc),
+			sizeof(dx11Desc));
+	}
+
+	static bool FillD3D11Texture3DDesc(
+		const D3D12_RESOURCE_DESC &desc,
+		D3D11_TEXTURE3D_DESC *outDesc)
+	{
+		if (!outDesc || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+			return false;
+		D3D11_TEXTURE3D_DESC dx11Desc = {};
+		dx11Desc.Width = static_cast<UINT>(desc.Width);
+		dx11Desc.Height = desc.Height;
+		dx11Desc.Depth = desc.DepthOrArraySize;
+		dx11Desc.MipLevels = desc.MipLevels;
+		dx11Desc.Format = desc.Format;
+		dx11Desc.Usage = D3D11_USAGE_DEFAULT;
+		dx11Desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+		if ((desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0)
+			dx11Desc.BindFlags |= D3D11_BIND_RENDER_TARGET;
+		if ((desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0)
+			dx11Desc.BindFlags |= D3D11_BIND_UNORDERED_ACCESS;
+		dx11Desc.CPUAccessFlags = 0;
+		dx11Desc.MiscFlags = 0;
+		*outDesc = dx11Desc;
+		return true;
+	}
+
+	static uint32_t Dx11StyleTexture3DDescHash(
+		const D3D12_RESOURCE_DESC &desc,
+		uint32_t initialHash)
+	{
+		D3D11_TEXTURE3D_DESC dx11Desc = {};
+		if (!FillD3D11Texture3DDesc(desc, &dx11Desc))
+			return 0;
+		return crc32c_append(
+			initialHash,
+			reinterpret_cast<const uint8_t*>(&dx11Desc),
+			sizeof(dx11Desc));
 	}
 
 	static bool FillD3D11Texture2DDesc(

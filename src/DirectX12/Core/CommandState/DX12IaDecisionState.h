@@ -26,6 +26,7 @@ public:
 	}
 
 	bool hasIndexBuffer = false;
+	bool indexBufferExplicit = false;
 	D3D12_INDEX_BUFFER_VIEW indexBuffer = {};
 	bool indexBufferHashValid = false;
 	uint32_t indexBufferHash = 0;

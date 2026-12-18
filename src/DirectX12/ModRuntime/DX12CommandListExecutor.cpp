@@ -3823,8 +3823,11 @@ bool DX12ResolveTextureMatchMetadata(
 }
 
 bool DX12CollectDeclaredPixelSrvSlots(
-	ID3D12GraphicsCommandList *list, uint64_t psHash, std::array<bool, 128> &outDeclared)
+	ID3D12GraphicsCommandList *list, uint64_t psHash, std::array<bool, 128> &outDeclared,
+	bool *outFromReflection)
 {
+	if (outFromReflection)
+		*outFromReflection = false;
 	outDeclared.fill(false);
 	if (!psHash && list) {
 		const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(list);
@@ -3842,8 +3845,11 @@ bool DX12CollectDeclaredPixelSrvSlots(
 					any = true;
 				}
 			}
-			if (any)
+			if (any) {
+				if (outFromReflection)
+					*outFromReflection = true;
 				return true;
+			}
 		}
 	}
 	if (!list)
@@ -3891,6 +3897,10 @@ bool DX12SnapshotObservedPixelSrv(
 			} else {
 				outSnapshot.resource.Attach(DX12AcquireTrackedViewResource(record.resource, record.viewResourceGeneration));
 				outSnapshot.srvFormat = record.hasDesc ? record.srv.Format : DXGI_FORMAT_UNKNOWN;
+				if (record.hasDesc && record.srv.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D) {
+					outSnapshot.mostDetailedMip = record.srv.Texture2D.MostDetailedMip;
+					outSnapshot.mipLevels = record.srv.Texture2D.MipLevels;
+				}
 				outSnapshot.fallbackState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 				outSnapshot.hasFallbackState = true;
 			}

@@ -315,7 +315,8 @@ public:
 		DX12_PROF_STAGE_SCOPE(DispatchHook);
 
 		const bool hasShaderOverrides =
-			(flagsWord & DX12HotPathState::FLAG_SHADER_OVERRIDES) != 0 &&
+			((flagsWord & (DX12HotPathState::FLAG_SHADER_OVERRIDES |
+				DX12HotPathState::FLAG_AUTO_CHECK_COMPUTE)) != 0) &&
 			DX12StageGates::Enabled(DX12StageGates::Gate::ModDispatch);
 		const bool needsPreSkinProbe = (flagsWord & DX12HotPathState::FLAG_PRE_SKIN_PROBE) != 0;
 		const bool shouldRecordBindingEvents =
@@ -455,7 +456,8 @@ public:
 			return;
 		const UINT64 flagsWord = DX12HotPathState::HookWorkFlags;
 		const bool hasShaderOverrides =
-			(flagsWord & DX12HotPathState::FLAG_SHADER_OVERRIDES) != 0 &&
+			((flagsWord & (DX12HotPathState::FLAG_SHADER_OVERRIDES |
+				DX12HotPathState::FLAG_AUTO_CHECK_COMPUTE)) != 0) &&
 			DX12StageGates::Enabled(DX12StageGates::Gate::ModDispatch);
 		const bool needsPreSkinProbe =
 			(flagsWord & DX12HotPathState::FLAG_PRE_SKIN_PROBE) != 0;

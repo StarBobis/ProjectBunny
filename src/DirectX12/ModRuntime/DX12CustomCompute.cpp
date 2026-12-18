@@ -7136,7 +7136,8 @@ float DX12EvaluateBufferRegionOrSpatialHash(ID3D12Device *device, ID3D12Graphics
 		if (stage == Bunny::CommandListShaderStage::Unknown ||
 			!MigotoIniCommandListUtils::ParseUnsignedSuffix(key, cbv ? 5 : 4, &slot))
 			return ResourcePropertyResult::RESOURCE_NOT_FOUND;
-		requiredCacheFlag = cbv ? DX12DataCacheBindFlags::ConstantBuffer : DX12DataCacheBindFlags::All;
+		requiredCacheFlag = cbv ? DX12DataCacheBindFlags::ConstantBuffer :
+			(uav ? DX12DataCacheBindFlags::UnorderedAccess : DX12DataCacheBindFlags::ShaderResource);
 		const auto rangeType = cbv ? D3D12_DESCRIPTOR_RANGE_TYPE_CBV :
 			(uav ? D3D12_DESCRIPTOR_RANGE_TYPE_UAV : D3D12_DESCRIPTOR_RANGE_TYPE_SRV);
 		std::vector<DX12CurrentShaderResourceBinding> bindings;
@@ -7193,7 +7194,7 @@ float DX12EvaluateBufferRegionOrSpatialHash(ID3D12Device *device, ID3D12Graphics
 			isUpload = inspectHeap(buffer.Get());
 		}
 	} else if (list && key.size() >= 3 && key.starts_with(L"so")) {
-		requiredCacheFlag = DX12DataCacheBindFlags::All;
+		requiredCacheFlag = DX12DataCacheBindFlags::StreamOutput;
 		uint32_t slot = 0;
 		const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(list);
 		if (!runtime || !MigotoIniCommandListUtils::ParseUnsignedSuffix(key, 2, &slot) ||
@@ -7251,10 +7252,16 @@ float DX12EvaluateBufferRegionOrSpatialHash(ID3D12Device *device, ID3D12Graphics
 		const UINT64 clampedSize = (std::min)(static_cast<UINT64>(reqSize), availableBytes - uRel);
 		if (!clampedSize || clampedSize > 64ull * 1024ull * 1024ull)
 			return ResourcePropertyResult::UNKNOWN;
+		const UINT64 absOffset = baseOffset + uRel;
+		uint32_t crc = 0;
+		if (!cpuBytes && DX12TryGetCachedBufferRegionCrc32c(buffer.Get(), absOffset, clampedSize, &crc))
+			return crc ? migoto::EncodeFloat30(migoto::HashUnsigned32(crc)) : ResourcePropertyResult::UNKNOWN;
 		std::vector<uint8_t> bytes(static_cast<size_t>(clampedSize));
-		if (!ReadBufferBytesForHash(device, buffer.Get(), baseOffset + uRel, bytes.size(), restingState, isUpload, bytes.data(), cpuBytes.get()))
+		if (!ReadBufferBytesForHash(device, buffer.Get(), absOffset, bytes.size(), restingState, isUpload, bytes.data(), cpuBytes.get()))
 			return ResourcePropertyResult::UNKNOWN;
-		const uint32_t crc = crc32c_hw(0, bytes.data(), static_cast<size_t>(bytes.size()));
+		crc = crc32c_hw(0, bytes.data(), static_cast<size_t>(bytes.size()));
+		if (!cpuBytes)
+			DX12StoreCachedBufferRegionCrc32c(buffer.Get(), absOffset, clampedSize, crc);
 		return crc ? migoto::EncodeFloat30(migoto::HashUnsigned32(crc)) : ResourcePropertyResult::UNKNOWN;
 	}
 
@@ -7403,7 +7410,8 @@ static bool ResolveReferenceDHash(std::wstring_view argName, std::wstring_view i
 
 float DX12EvaluateHammingDistanceForTexture(ID3D12Device *device, ID3D12Resource *texture,
 	DXGI_FORMAT srvFormat, D3D12_RESOURCE_STATES fallbackState, bool hasFallbackState,
-	std::wstring_view iniNamespace, std::wstring_view argName)
+	std::wstring_view iniNamespace, std::wstring_view argName,
+	UINT mostDetailedMip, UINT mipLevels)
 {
 	if (!texture)
 		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
@@ -7413,7 +7421,7 @@ float DX12EvaluateHammingDistanceForTexture(ID3D12Device *device, ID3D12Resource
 	const auto settings = DX12DHashGetSettings();
 	uint64_t hash = 0;
 	if (!DX12DHashGetForTexture(device, texture, srvFormat, fallbackState, hasFallbackState,
-			settings.mipSize, settings.allowRehash, &hash))
+			settings.mipSize, settings.allowRehash, &hash, mostDetailedMip, mipLevels))
 		return ResourcePropertyResult::UNKNOWN;
 	return static_cast<float>(migoto::HammingDistance64(referenceHash, hash));
 }
@@ -7432,6 +7440,8 @@ float DX12EvaluateHammingDistance(ID3D12Device *device, ID3D12GraphicsCommandLis
 
 	ComPtr<ID3D12Resource> targetTex;
 	DXGI_FORMAT targetFmt = DXGI_FORMAT_UNKNOWN;
+	UINT targetMostDetailedMip = 0;
+	UINT targetMipLevels = UINT_MAX;
 	D3D12_RESOURCE_STATES fallbackState = D3D12_RESOURCE_STATE_COMMON;
 	bool hasFallbackState = false;
 
@@ -7625,6 +7635,10 @@ float DX12EvaluateHammingDistance(ID3D12Device *device, ID3D12GraphicsCommandLis
 									} else {
 										targetTex.Attach(DX12AcquireTrackedViewResource(record.resource, record.viewResourceGeneration));
 										targetFmt = record.hasDesc ? record.srv.Format : DXGI_FORMAT_UNKNOWN;
+										if (record.hasDesc && record.srv.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D) {
+											targetMostDetailedMip = record.srv.Texture2D.MostDetailedMip;
+											targetMipLevels = record.srv.Texture2D.MipLevels;
+										}
 										fallbackState = stage == Bunny::CommandListShaderStage::Compute ?
 											D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 										hasFallbackState = true;
@@ -7648,7 +7662,8 @@ float DX12EvaluateHammingDistance(ID3D12Device *device, ID3D12GraphicsCommandLis
 		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
 
 	return DX12EvaluateHammingDistanceForTexture(device, targetTex.Get(), targetFmt,
-		fallbackState, hasFallbackState, iniNamespace, argName);
+		fallbackState, hasFallbackState, iniNamespace, argName,
+		targetMostDetailedMip, targetMipLevels);
 }
 
 static float MatchResourceTextureFilterValue(const DX12CommandExecutionRuntimeSnapshot &snapshot,

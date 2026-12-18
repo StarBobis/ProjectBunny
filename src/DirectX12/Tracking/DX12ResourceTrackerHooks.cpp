@@ -66,7 +66,8 @@ const D3D12_RESOURCE_DESC *DX12ResourceTrackerHookRuntime::PrepareResourceDescFo
 	D3D12_CLEAR_VALUE *outClearValue,
 	const D3D12_CLEAR_VALUE **clearValueOut,
 	const char *source,
-	DX12PreparedResourceCreation *preparedOut)
+	DX12PreparedResourceCreation *preparedOut,
+	D3D12_CPU_PAGE_PROPERTY cpuPageProperty)
 {
 	if (clearValueOut)
 		*clearValueOut = inClearValue;
@@ -78,7 +79,7 @@ const D3D12_RESOURCE_DESC *DX12ResourceTrackerHookRuntime::PrepareResourceDescFo
 	DX12PreparedResourceCreation prepared{};
 	const bool modified = DX12ModAdjustResourceDesc(
 		storage, heapType, heapFlags, inClearValue, outClearValue,
-		true, source, &prepared);
+		true, source, &prepared, cpuPageProperty);
 	if (preparedOut)
 		*preparedOut = prepared;
 	if (clearValueOut && prepared.clearValueModified && outClearValue)
@@ -95,7 +96,8 @@ const D3D12_RESOURCE_DESC1 *DX12ResourceTrackerHookRuntime::PrepareResourceDesc1
 	D3D12_CLEAR_VALUE *outClearValue,
 	const D3D12_CLEAR_VALUE **clearValueOut,
 	const char *source,
-	DX12PreparedResourceCreation *preparedOut)
+	DX12PreparedResourceCreation *preparedOut,
+	D3D12_CPU_PAGE_PROPERTY cpuPageProperty)
 {
 	if (clearValueOut)
 		*clearValueOut = inClearValue;
@@ -107,7 +109,7 @@ const D3D12_RESOURCE_DESC1 *DX12ResourceTrackerHookRuntime::PrepareResourceDesc1
 	DX12PreparedResourceCreation prepared{};
 	const bool modified = DX12ModAdjustResourceDesc1(
 		storage, heapType, heapFlags, inClearValue, outClearValue,
-		true, source, &prepared);
+		true, source, &prepared, cpuPageProperty);
 	if (preparedOut)
 		*preparedOut = prepared;
 	if (clearValueOut && prepared.clearValueModified && outClearValue)
@@ -1449,6 +1451,9 @@ void DX12ResourceTrackerHookRuntime::RecordCreatedResource(
 			static_cast<unsigned long>(hr), static_cast<unsigned>(desc->Dimension), desc->Width,
 			desc->Height, static_cast<unsigned>(desc->Flags), placedInfo && placedInfo->hasPlacedHeap ? 1 : 0,
 			placedInfo ? placedInfo->heapOffset : 0ull);
+	}
+	if (SUCCEEDED(hr) && resource && *resource && desc && desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+		DX12DHashMarkTextureCreated(static_cast<ID3D12Resource *>(*resource), desc);
 	}
 	const bool shouldTrack = !FAILED(hr) && resource && *resource && ShouldRecordCreatedResource(desc);
 	if (!shouldTrack)

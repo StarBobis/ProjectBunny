@@ -25,6 +25,8 @@ struct DX12TextureMatchSlotSnapshot
 {
 	Microsoft::WRL::ComPtr<ID3D12Resource> resource;
 	DXGI_FORMAT srvFormat = DXGI_FORMAT_UNKNOWN;
+	UINT mostDetailedMip = 0;
+	UINT mipLevels = UINT_MAX;
 	D3D12_RESOURCE_STATES fallbackState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 	bool hasFallbackState = false;
 	bool wasLocalOverride = false;
@@ -36,6 +38,8 @@ struct DX12TextureMatchSlotSnapshot
 struct DX12TextureMatchCache
 {
 	bool snapshotActive = false;
+	uint64_t psHash = 0;
+	uint64_t reloadGeneration = 0;
 	std::array<bool, 128> declared{};
 	std::array<DX12TextureMatchSlotSnapshot, 128> slots{};
 	std::array<uint8_t, 128> bestHammingDistance{};

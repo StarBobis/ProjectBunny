@@ -2397,6 +2397,22 @@ bool DX12ModResolveExpandedPreSkinBufferWidth(
 		}
 	}
 	ReleaseSRWLockShared(&gModLock);
+	if (!configured) {
+		if (const auto creationTable = gCreationTextureOverrideTable.load(std::memory_order_acquire)) {
+			for (const auto &rule : creationTable->rules) {
+				if (!rule || !rule->config)
+					continue;
+				const auto &cfg = *rule->config;
+				if (!cfg.hasVertexLimitRaise)
+					continue;
+				if (cfg.overrideByteWidth == info.outputByteWidth &&
+				    (!info.vertexStride || cfg.overrideByteStride == info.vertexStride)) {
+					configured = true;
+					break;
+				}
+			}
+		}
+	}
 	if (!configured)
 		return false;
 
@@ -2410,12 +2426,16 @@ bool DX12ModAdjustUavDesc(
 {
 	if (!resource || !desc || desc->ViewDimension != D3D12_UAV_DIMENSION_BUFFER)
 		return false;
-	if (gHasVertexLimitRaiseConfigs == 0)
+	const auto creationTable = gCreationTextureOverrideTable.load(std::memory_order_acquire);
+	const bool hasCreationRules = creationTable && !creationTable->rules.empty();
+	if (gHasVertexLimitRaiseConfigs == 0 && !hasCreationRules)
 		return false;
 
 	UINT bytesPerElement = desc->Buffer.StructureByteStride;
 	if (!bytesPerElement && (desc->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW))
 		bytesPerElement = 4;
+	if (!bytesPerElement && desc->Format != DXGI_FORMAT_UNKNOWN)
+		bytesPerElement = DX12PsoInputLayoutUtils::FormatSize(desc->Format);
 	if (!bytesPerElement)
 		return false;
 
@@ -2425,25 +2445,52 @@ bool DX12ModAdjustUavDesc(
 
 	DX12VertexLimitRaiseConfig match;
 	bool found = false;
-	if (!TryAcquireSRWLockShared(&gModLock))
-		return false;
-	for (const DX12VertexLimitRaiseConfig &vlr : gVertexLimitRaiseConfigs) {
-		if (!vlr.overrideNumElements || !vlr.uavByteStride)
-			continue;
-		if (bytesPerElement != vlr.uavByteStride)
-			continue;
-		if (desc->Buffer.NumElements >= vlr.overrideNumElements)
-			continue;
+	auto considerCandidate = [&](uint32_t overrideByteStride,
+	                             uint32_t uavByteStride,
+	                             UINT64 overrideByteWidth,
+	                             UINT64 overrideNumElements) {
+		const uint32_t targetStride = uavByteStride ? uavByteStride : overrideByteStride;
+		if (!overrideNumElements || !targetStride)
+			return;
+		if (bytesPerElement != targetStride)
+			return;
+		if (desc->Buffer.NumElements >= overrideNumElements)
+			return;
 		const UINT64 requiredBytes =
-			(desc->Buffer.FirstElement + vlr.overrideNumElements) * bytesPerElement;
+			(desc->Buffer.FirstElement + overrideNumElements) * bytesPerElement;
 		if (resourceDesc.Width < requiredBytes)
-			continue;
-		if (!found || vlr.overrideNumElements > match.overrideNumElements) {
-			match = vlr;
+			return;
+		if (!found || overrideNumElements > match.overrideNumElements) {
+			match.overrideByteStride = overrideByteStride;
+			match.uavByteStride = targetStride;
+			match.overrideByteWidth = overrideByteWidth;
+			match.overrideNumElements = overrideNumElements;
 			found = true;
 		}
+	};
+
+	if (gHasVertexLimitRaiseConfigs != 0) {
+		if (!TryAcquireSRWLockShared(&gModLock))
+			return false;
+		for (const DX12VertexLimitRaiseConfig &vlr : gVertexLimitRaiseConfigs) {
+			considerCandidate(
+				vlr.overrideByteStride, vlr.uavByteStride,
+				vlr.overrideByteWidth, vlr.overrideNumElements);
+		}
+		ReleaseSRWLockShared(&gModLock);
 	}
-	ReleaseSRWLockShared(&gModLock);
+	if (hasCreationRules) {
+		for (const auto &rule : creationTable->rules) {
+			if (!rule || !rule->config)
+				continue;
+			const auto &cfg = *rule->config;
+			if (!cfg.hasVertexLimitRaise)
+				continue;
+			considerCandidate(
+				cfg.overrideByteStride, cfg.uavByteStride,
+				cfg.overrideByteWidth, cfg.overrideNumElements);
+		}
+	}
 
 	if (!found)
 		return false;

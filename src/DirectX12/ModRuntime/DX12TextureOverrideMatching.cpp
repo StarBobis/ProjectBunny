@@ -837,7 +837,10 @@ uint32_t HashDescriptorBindingResource(const DX12CurrentShaderResourceBinding &b
 {
 	if (!binding.hasDescriptor || !binding.descriptor.hasResourceDesc)
 		return 0;
-	if (binding.descriptor.resourceDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+	const D3D12_RESOURCE_DIMENSION dim = binding.descriptor.resourceDesc.Dimension;
+	if (dim == D3D12_RESOURCE_DIMENSION_TEXTURE1D ||
+		dim == D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+		dim == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
 		uint32_t hash = 0;
 		if (DX12TryGetTextureHash(binding.descriptor.resource, &hash))
 			return hash;

@@ -108,6 +108,9 @@ inline bool DX12ModMayHaveIndependentIndexedDraw(UINT first, UINT count)
 bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 	const DX12SimulateContext &runtime, const DrawCallParameters &call,
 	std::optional<DX12ModIaReplacement> &replacement);
+bool DX12ModPrepareAutoCheckDrawReplacement(ID3D12GraphicsCommandList *list,
+	const DX12SimulateContext &runtime, const DrawCallParameters &call,
+	DX12ModIaReplacement *replacement, DX12IaHashState *outIa = nullptr);
 
 bool DX12ModPrepareShaderOverrideReplacement(
 	ID3D12GraphicsCommandList *commandList, ID3D12PipelineState *pipelineState,
@@ -351,7 +354,8 @@ bool DX12ModAdjustResourceDesc(
 	D3D12_CLEAR_VALUE *outClearValue,
 	bool consumeIteration,
 	const char *source,
-	DX12PreparedResourceCreation *outResult = nullptr);
+	DX12PreparedResourceCreation *outResult = nullptr,
+	D3D12_CPU_PAGE_PROPERTY cpuPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN);
 bool DX12ModAdjustResourceDesc1(
 	D3D12_RESOURCE_DESC1 *desc,
 	UINT heapType,
@@ -360,7 +364,8 @@ bool DX12ModAdjustResourceDesc1(
 	D3D12_CLEAR_VALUE *outClearValue,
 	bool consumeIteration,
 	const char *source,
-	DX12PreparedResourceCreation *outResult = nullptr);
+	DX12PreparedResourceCreation *outResult = nullptr,
+	D3D12_CPU_PAGE_PROPERTY cpuPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN);
 void DX12ModRecordCreatedResourceBehavior(
 	ID3D12Resource *resource, bool denyCpuRead, bool expandRegionCopy);
 void DX12ModForgetCreatedResourceBehavior(ID3D12Resource *resource);
@@ -505,12 +510,20 @@ bool DX12CopyBufferContent(
 bool DX12TryGetBufferContent(UINT64 gpuVirtualAddress, UINT64 size, const uint8_t **data, size_t *dataSize);
 bool DX12ReadCachedBufferBytes(ID3D12Resource *resource, UINT64 offset, size_t size, void *outData);
 void DX12ClearBufferContentCache();
+bool DX12TryGetCachedBufferRegionCrc32c(
+	ID3D12Resource *resource, UINT64 offset, UINT64 size, uint32_t *outCrc);
+void DX12StoreCachedBufferRegionCrc32c(
+	ID3D12Resource *resource, UINT64 offset, UINT64 size, uint32_t crc);
+void DX12ClearBufferRegionCrcCache();
 namespace DX12DataCacheBindFlags {
-	constexpr uint32_t None           = 0x0;
-	constexpr uint32_t VertexBuffer   = 0x1;
-	constexpr uint32_t IndexBuffer    = 0x2;
-	constexpr uint32_t ConstantBuffer = 0x4;
-	constexpr uint32_t All            = 0x7;
+	constexpr uint32_t None            = 0x0;
+	constexpr uint32_t VertexBuffer    = 0x1;
+	constexpr uint32_t IndexBuffer     = 0x2;
+	constexpr uint32_t ConstantBuffer  = 0x4;
+	constexpr uint32_t ShaderResource  = 0x8;
+	constexpr uint32_t StreamOutput    = 0x10;
+	constexpr uint32_t UnorderedAccess = 0x20;
+	constexpr uint32_t All             = 0x3F;
 }
 uint32_t DX12GetDataCacheBindFlags();
 void DX12SetDataCacheBindFlags(uint32_t flags);
@@ -521,6 +534,7 @@ void DX12InvalidateBufferContent(ID3D12Resource *resource);
 bool DX12CacheTextureHash(
 	ID3D12Resource *resource, uint32_t hash, const D3D12_RESOURCE_DESC *desc, const char *source);
 bool DX12TryGetTextureHash(ID3D12Resource *resource, uint32_t *hash);
+bool DX12HasCachedTextureHash(ID3D12Resource *resource);
 // Descriptor match caches depend on both published content hashes and the
 // primary swap chain dimensions used by res_width / res_height.
 UINT64 DX12GetTextureMatchGeneration();
@@ -560,6 +574,7 @@ void DX12ReadbackPublishReady();
 // Runtime perceptual dHash cache tracking hooks (implemented in ModRuntime/DX12DHashGpu.cpp).
 bool DX12DHashIsActive();
 void DX12DHashSetActive(bool active);
+void DX12DHashMarkTextureCreated(ID3D12Resource *resource, const D3D12_RESOURCE_DESC *desc = nullptr);
 void DX12DHashMarkSubresourceUpdated(ID3D12Resource *resource, UINT subresource);
 void DX12DHashMarkAllSubresourcesUpdated(ID3D12Resource *resource);
 void DX12DHashForgetResource(ID3D12Resource *resource);

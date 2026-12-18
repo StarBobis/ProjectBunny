@@ -55,7 +55,8 @@ bool DX12ResolveTextureMatchMetadata(
 	const Bunny::TextureMatchCommand &tm, const std::wstring &iniNamespace,
 	MigotoCommandVmUtils::State &vm, UINT64 generation, Bunny::ResourceFilterMetadata &outMeta);
 bool DX12CollectDeclaredPixelSrvSlots(
-	ID3D12GraphicsCommandList *list, uint64_t psHash, std::array<bool, 128> &outDeclared);
+	ID3D12GraphicsCommandList *list, uint64_t psHash, std::array<bool, 128> &outDeclared,
+	bool *outFromReflection = nullptr);
 bool DX12SnapshotObservedPixelSrv(
 	ID3D12GraphicsCommandList *list, UINT slot, DX12TextureMatchSlotSnapshot &outSnapshot);
 
@@ -2428,6 +2429,11 @@ public:
 		bool includePost,
 		bool explicitPostBoth = false)
 	{
+		mCheckedTextureOverrideSlots.insert(DX12TextureOverrideTargetCacheKey{
+			static_cast<uint32_t>(target.kind),
+			static_cast<uint32_t>(target.stage),
+			target.slot
+		});
 		if (!explicitPostBoth && !HasTextureOverrideRuntimeEffect(includePost))
 			return true;
 		if (explicitPostBoth && !HasTextureOverrideRuntimeEffect(false) && !HasTextureOverrideRuntimeEffect(true))
@@ -3777,6 +3783,43 @@ public:
 			targetName, iniNamespace, argName);
 	}
 
+	bool RunAutoCheckTextureSlots(bool compute)
+	{
+		const auto &snapshot = GetTextureOverrideRuntimeSnapshot();
+		if (!snapshot)
+			return true;
+		const auto &slots = compute ? snapshot->autoCheckComputeSlots : snapshot->autoCheckGraphicsSlots;
+		if (slots.empty())
+			return true;
+		for (const auto &target : slots) {
+			if (mReplacement && mReplacement->skip)
+				break;
+			const DX12TextureOverrideTargetCacheKey key{
+				static_cast<uint32_t>(target.kind),
+				static_cast<uint32_t>(target.stage),
+				target.slot
+			};
+			if (mCheckedTextureOverrideSlots.contains(key))
+				continue;
+			if (!RunCheckTextureOverrideTarget(target, 1, false, false))
+				return false;
+		}
+		return true;
+	}
+
+	uint64_t ResolveCurrentPixelShaderHash() const
+	{
+		if (mVm.call.PixelShaderHash)
+			return mVm.call.PixelShaderHash;
+		if (mCommandList) {
+			const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(mCommandList);
+			DX12PsoShaderInfo shaders{};
+			if (runtime && DX12GetPipelineStateShaderInfo(runtime->pipelineState, &shaders) && shaders.hasPS)
+				return shaders.ps;
+		}
+		return 0;
+	}
+
 	void SnapshotOriginalTextures()
 	{
 		if (!mReplacement || !mCommandList)
@@ -3785,13 +3828,18 @@ public:
 		if (!mReplacement->textureMatchCache)
 			mReplacement->textureMatchCache = std::make_shared<DX12TextureMatchCache>();
 		auto &cache = *mReplacement->textureMatchCache;
-		if (cache.snapshotActive)
+		const uint64_t currentPsHash = ResolveCurrentPixelShaderHash();
+		if (cache.snapshotActive && cache.psHash == currentPsHash && cache.reloadGeneration == mReloadGeneration)
 			return;
+		cache = DX12TextureMatchCache{};
+		cache.psHash = currentPsHash;
+		cache.reloadGeneration = mReloadGeneration;
 
 		std::array<bool, 128> declared{};
-		const bool hasDeclared = DX12CollectDeclaredPixelSrvSlots(mCommandList, mVm.call.PixelShaderHash, declared);
-		// Include any locally overridden PS SRV slots if shader reflection was unavailable.
-		if (!hasDeclared) {
+		bool fromReflection = false;
+		DX12CollectDeclaredPixelSrvSlots(mCommandList, currentPsHash, declared, &fromReflection);
+		// Include any locally overridden PS SRV slots whenever shader reflection was unavailable.
+		if (!fromReflection) {
 			if (mOrderedGraphicsSrvPatches) {
 				for (const auto &patch : *mOrderedGraphicsSrvPatches) {
 					if (patch.binding.shaderRegister < 128 &&
@@ -3868,8 +3916,13 @@ public:
 	{
 		if (!mReplacement || !mReplacement->textureMatchCache || !mReplacement->textureMatchCache->snapshotActive)
 			return;
-		observedDynamicCommandState = true;
 		auto &cache = *mReplacement->textureMatchCache;
+		const uint64_t currentPsHash = ResolveCurrentPixelShaderHash();
+		if (cache.psHash != currentPsHash || cache.reloadGeneration != mReloadGeneration) {
+			cache = DX12TextureMatchCache{};
+			return;
+		}
+		observedDynamicCommandState = true;
 		for (UINT slot = 0; slot < 128; ++slot) {
 			if (!cache.declared[slot])
 				continue;
@@ -3942,7 +3995,8 @@ public:
 				continue;
 			uint64_t hash = 0;
 			if (!DX12DHashGetForTexture(mDevice, snap.resource.Get(), snap.srvFormat,
-					snap.fallbackState, snap.hasFallbackState, settings.mipSize, settings.allowRehash, &hash))
+					snap.fallbackState, snap.hasFallbackState, settings.mipSize, settings.allowRehash, &hash,
+					snap.mostDetailedMip, snap.mipLevels))
 				continue;
 			const unsigned dist = migoto::HammingDistance64(filterMeta.dhash, hash);
 			distances[slot] = dist;
@@ -6513,6 +6567,9 @@ public:
 	std::array<float, 4> mDynamicBlendFactor{1.f, 1.f, 1.f, 1.f};
 	unsigned mDynamicBlendFactorMask = 0;
 	std::shared_ptr<std::vector<DX12ModIaReplacement::DrawSrvTablePatch>> mOrderedGraphicsSrvPatches;
+	std::unordered_set<
+		DX12TextureOverrideTargetCacheKey,
+		DX12TextureOverrideTargetCacheKeyHash> mCheckedTextureOverrideSlots;
 	const DX12TextureOverrideMatch *mCurrentThisMatch = nullptr;
 	MigotoCommandVmUtils::State mVm;
 };

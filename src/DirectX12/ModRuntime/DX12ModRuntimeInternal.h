@@ -2081,11 +2081,15 @@ BuildDx12CommandExecutionRuntimeSnapshot(
 	const std::unordered_map<uint32_t, DX12CompiledTextureOverridePlan> &compiledTextureOverridePlans,
 	const std::unordered_map<std::wstring, DX12CompiledShaderOverridePlan> &compiledShaderOverridePlans,
 	std::shared_ptr<const Bunny::CommandFrameLimits> frameLimits = {},
-	std::unordered_set<std::wstring> commandListProxyDestinations = {})
+	std::unordered_set<std::wstring> commandListProxyDestinations = {},
+	std::vector<Bunny::CommandListTarget> autoCheckGraphicsSlots = {},
+	std::vector<Bunny::CommandListTarget> autoCheckComputeSlots = {})
 {
 	std::shared_ptr<DX12CommandExecutionRuntimeSnapshot> snapshot =
 		std::make_shared<DX12CommandExecutionRuntimeSnapshot>();
 	snapshot->drawOverrideGate = std::move(drawOverrideGate);
+	snapshot->autoCheckGraphicsSlots = std::move(autoCheckGraphicsSlots);
+	snapshot->autoCheckComputeSlots = std::move(autoCheckComputeSlots);
 	snapshot->frameLimits = std::move(frameLimits);
 	snapshot->commandListProxyDestinations = std::move(commandListProxyDestinations);
 	snapshot->tracksMatchFormat = std::ranges::any_of(pools, [](const auto &pool) { return pool.second->resource.matchFormat != UINT32_MAX; });

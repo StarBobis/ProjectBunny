@@ -475,11 +475,49 @@ struct CachedBufferContent
 	UINT64 generation = 1;
 };
 
+struct DX12CachedBufferRegionCrcEntry
+{
+	UINT64 offset = 0;
+	UINT64 size = 0;
+	uint32_t crc = 0;
+};
+
 static std::unordered_map<ID3D12Resource*, CachedBufferContent> gBufferContentByResource;
+static std::unordered_map<ID3D12Resource*, std::vector<DX12CachedBufferRegionCrcEntry>> gBufferRegionCrcByResource;
+static size_t gBufferRegionCrcTotalEntries = 0;
+static constexpr size_t kMaxBufferRegionCrcTotalEntries = 4096;
+static constexpr size_t kMaxBufferRegionCrcPerResource = 64;
 static std::unordered_map<ID3D12Resource*, size_t> gPendingGpuBufferWrites;
 static SRWLOCK gBufferContentLock = SRWLOCK_INIT;
 static std::atomic<UINT64> gBufferContentGeneration{1};
 static std::atomic<uint32_t> gDataCacheBindFlags{DX12DataCacheBindFlags::None};
+
+static void InvalidateBufferRegionCrcLocked(ID3D12Resource *resource)
+{
+	auto it = gBufferRegionCrcByResource.find(resource);
+	if (it != gBufferRegionCrcByResource.end()) {
+		gBufferRegionCrcTotalEntries -= (std::min)(gBufferRegionCrcTotalEntries, it->second.size());
+		gBufferRegionCrcByResource.erase(it);
+	}
+}
+
+static void InvalidateBufferRegionCrcRangeLocked(ID3D12Resource *resource, UINT64 offset, UINT64 size)
+{
+	auto it = gBufferRegionCrcByResource.find(resource);
+	if (it == gBufferRegionCrcByResource.end())
+		return;
+	const UINT64 end = size > UINT64_MAX - offset ? UINT64_MAX : offset + size;
+	auto &entries = it->second;
+	const size_t before = entries.size();
+	std::erase_if(entries, [offset, end](const DX12CachedBufferRegionCrcEntry &e) {
+		const UINT64 eEnd = e.size > UINT64_MAX - e.offset ? UINT64_MAX : e.offset + e.size;
+		return e.offset < end && offset < eEnd;
+	});
+	const size_t removed = before - entries.size();
+	gBufferRegionCrcTotalEntries -= (std::min)(gBufferRegionCrcTotalEntries, removed);
+	if (entries.empty())
+		gBufferRegionCrcByResource.erase(it);
+}
 
 uint32_t DX12GetDataCacheBindFlags()
 {
@@ -491,10 +529,79 @@ void DX12SetDataCacheBindFlags(uint32_t flags)
 	gDataCacheBindFlags.store(flags & DX12DataCacheBindFlags::All, std::memory_order_release);
 }
 
+void DX12ClearBufferRegionCrcCache()
+{
+	AcquireSRWLockExclusive(&gBufferContentLock);
+	gBufferRegionCrcByResource.clear();
+	gBufferRegionCrcTotalEntries = 0;
+	ReleaseSRWLockExclusive(&gBufferContentLock);
+}
+
+bool DX12TryGetCachedBufferRegionCrc32c(
+	ID3D12Resource *resource, UINT64 offset, UINT64 size, uint32_t *outCrc)
+{
+	if (!resource || !size || !outCrc)
+		return false;
+	auto *rawRes = DX12WrapperRuntimeUtils::UnwrapResource(resource);
+	AcquireSRWLockShared(&gBufferContentLock);
+	if (gPendingGpuBufferWrites.contains(rawRes)) {
+		ReleaseSRWLockShared(&gBufferContentLock);
+		return false;
+	}
+	const auto it = gBufferRegionCrcByResource.find(rawRes);
+	if (it != gBufferRegionCrcByResource.end()) {
+		for (const auto &entry : it->second) {
+			if (entry.offset == offset && entry.size == size) {
+				*outCrc = entry.crc;
+				ReleaseSRWLockShared(&gBufferContentLock);
+				return true;
+			}
+		}
+	}
+	ReleaseSRWLockShared(&gBufferContentLock);
+	return false;
+}
+
+void DX12StoreCachedBufferRegionCrc32c(
+	ID3D12Resource *resource, UINT64 offset, UINT64 size, uint32_t crc)
+{
+	if (!resource || !size)
+		return;
+	auto *rawRes = DX12WrapperRuntimeUtils::UnwrapResource(resource);
+	AcquireSRWLockExclusive(&gBufferContentLock);
+	if (gPendingGpuBufferWrites.contains(rawRes)) {
+		ReleaseSRWLockExclusive(&gBufferContentLock);
+		return;
+	}
+	auto &entries = gBufferRegionCrcByResource[rawRes];
+	for (auto &entry : entries) {
+		if (entry.offset == offset && entry.size == size) {
+			entry.crc = crc;
+			ReleaseSRWLockExclusive(&gBufferContentLock);
+			return;
+		}
+	}
+	if (gBufferRegionCrcTotalEntries >= kMaxBufferRegionCrcTotalEntries) {
+		gBufferRegionCrcByResource.clear();
+		gBufferRegionCrcTotalEntries = 0;
+	}
+	auto &target = gBufferRegionCrcByResource[rawRes];
+	if (target.size() >= kMaxBufferRegionCrcPerResource) {
+		target.erase(target.begin());
+		if (gBufferRegionCrcTotalEntries > 0)
+			--gBufferRegionCrcTotalEntries;
+	}
+	target.push_back({offset, size, crc});
+	++gBufferRegionCrcTotalEntries;
+	ReleaseSRWLockExclusive(&gBufferContentLock);
+}
+
 void DX12ClearBufferContentCache()
 {
 	AcquireSRWLockExclusive(&gBufferContentLock);
 	gBufferContentByResource.clear();
+	gBufferRegionCrcByResource.clear();
+	gBufferRegionCrcTotalEntries = 0;
 	ReleaseSRWLockExclusive(&gBufferContentLock);
 	gBufferContentGeneration.fetch_add(1, std::memory_order_release);
 }
@@ -763,9 +870,11 @@ bool DX12CacheBufferContentRange(
 				(update.copyBegin == pageBegin && update.copyEnd == pageEnd);
 		}
 		changedPages = changed.size();
-		if (changedPages != 0)
+		if (changedPages != 0) {
 			entry.generation = gBufferContentGeneration.fetch_add(
 				1, std::memory_order_release) + 1;
+			InvalidateBufferRegionCrcRangeLocked(resource, resourceOffset, static_cast<UINT64>(dataSize));
+		}
 		ReleaseSRWLockExclusive(&gBufferContentLock);
 		committed = true;
 		break;
@@ -871,6 +980,7 @@ void DX12InvalidateBufferContentRange(
 	if (!resource || !size)
 		return;
 	AcquireSRWLockExclusive(&gBufferContentLock);
+	InvalidateBufferRegionCrcRangeLocked(resource, offset, size);
 	auto found = gBufferContentByResource.find(resource);
 	if (found != gBufferContentByResource.end() &&
 	    offset < found->second.dataSize) {
@@ -891,6 +1001,7 @@ void DX12InvalidateBufferContent(ID3D12Resource *resource)
 		return;
 	AcquireSRWLockExclusive(&gBufferContentLock);
 	gBufferContentByResource.erase(resource);
+	InvalidateBufferRegionCrcLocked(resource);
 	ReleaseSRWLockExclusive(&gBufferContentLock);
 	// Thread-local IA caches use this epoch as the cheap indication that a
 	// per-resource generation must be re-read. Without it, a released or
@@ -985,6 +1096,7 @@ void DX12SetReadbackPending(ID3D12Resource *resource, bool texture, bool begin)
 		if (texture) {
 			gTextureMatchGeneration.fetch_add(1, std::memory_order_release);
 		} else {
+			InvalidateBufferRegionCrcLocked(resource);
 			const UINT64 generation = gBufferContentGeneration.fetch_add(1, std::memory_order_release) + 1;
 			auto it = gBufferContentByResource.find(resource);
 			if (it != gBufferContentByResource.end())
@@ -1046,6 +1158,17 @@ bool DX12TryGetTextureHash(ID3D12Resource *resource, uint32_t *hash)
 	*hash = it->second.hash;
 	ReleaseSRWLockShared(&gTextureHashLock);
 	return *hash != 0;
+}
+
+bool DX12HasCachedTextureHash(ID3D12Resource *resource)
+{
+	if (!resource)
+		return false;
+	AcquireSRWLockShared(&gTextureHashLock);
+	const auto it = gTextureHashByResource.find(resource);
+	const bool found = it != gTextureHashByResource.end() && it->second.hash != 0;
+	ReleaseSRWLockShared(&gTextureHashLock);
+	return found;
 }
 
 static std::atomic<UINT64> gTextureMatchResolution{0};

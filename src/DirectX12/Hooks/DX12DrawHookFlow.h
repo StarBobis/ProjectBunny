@@ -32,9 +32,12 @@ public:
 		constexpr UINT64 blocked = DX12HotPathState::FLAG_HUNT_ENABLED |
 			DX12HotPathState::FLAG_FRAME_ANALYSIS_ACTIVE | DX12HotPathState::FLAG_SHADER_DUMP_ACTIVE |
 			DX12HotPathState::FLAG_LIVE_READBACK | DX12HotPathState::FLAG_PRESENT_REPLACEMENT |
-			DX12HotPathState::FLAG_DRAWSRV_PENDING_RESTORE;
+			DX12HotPathState::FLAG_DRAWSRV_PENDING_RESTORE | DX12HotPathState::FLAG_AUTO_CHECK_GRAPHICS;
 		if ((flags & blocked) || !(flags & DX12HotPathState::FLAG_SHADER_OVERRIDES) ||
 			DX12FrameAnalysisState::IsCaptureRequested() || DX12IaReplacementDrawScope::IsExecuting())
+			return false;
+		if (DX12HotPathState::trackImplicitIndexBuffers.load(std::memory_order_relaxed) &&
+			state->ia.hasIndexBuffer && !state->ia.indexBufferExplicit)
 			return false;
 
 		const auto &ia = state->ia;
@@ -87,11 +90,15 @@ public:
 				DX12HotPathState::FLAG_FRAME_ANALYSIS_ACTIVE |
 				DX12HotPathState::FLAG_SHADER_DUMP_ACTIVE |
 				DX12HotPathState::FLAG_SHADER_DESCRIPTOR_TRACK |
-				DX12HotPathState::FLAG_LIVE_READBACK))
+				DX12HotPathState::FLAG_LIVE_READBACK |
+				DX12HotPathState::FLAG_AUTO_CHECK_GRAPHICS))
 			return false;
 		if (DX12FrameAnalysisState::IsCaptureRequested())
 			return false;
 		const DX12ActiveIaState &ia = runtimeState->ia;
+		if (DX12HotPathState::trackImplicitIndexBuffers.load(std::memory_order_relaxed) &&
+			indexed && ia.hasIndexBuffer && !ia.indexBufferExplicit)
+			return false;
 		if (ia.indexBufferStaticReplaced || ia.vertexBufferStaticReplacedMask)
 			return false;
 		if (runtimeState->staticTemplateIaApplied)
@@ -172,6 +179,21 @@ public:
 			return;
 		}
 
+		// [Rendering] track_implicit_index_buffers: re-bind a previously set IB
+		// when an indexed draw reuses it without an explicit IASetIndexBuffer.
+		if (runtimeState && DX12HotPathState::trackImplicitIndexBuffers.load(std::memory_order_relaxed)) {
+			if (draw.indexed && draw.indexCount > 0 &&
+				runtimeState->ia.hasIndexBuffer && !runtimeState->ia.indexBufferExplicit) {
+				runtimeState->resolvedDraw.boundDrawResult.valid = false;
+				DX12InternalReplayScope replay;
+				if (callbacks.setIndexBuffer)
+					callbacks.setIndexBuffer(commandList, &runtimeState->ia.indexBuffer);
+				else
+					commandList->IASetIndexBuffer(&runtimeState->ia.indexBuffer);
+			}
+			runtimeState->ia.indexBufferExplicit = false;
+		}
+
 		if (DX12HuntIsShowingOriginal() ||
 			(!DX12RuntimeState::IsModsMasterEnabled() && !frameCapturePendingOrActive)) {
 			if (huntEnabled && DX12HuntIsEnabled())
@@ -198,7 +220,8 @@ public:
 				DX12_PROF_COUNT("Rm.DrawNoopFastPathShaderDumpBlocked");
 			} else if (!runtimeState) {
 				DX12_PROF_COUNT("Rm.DrawNoopFastPathNoRuntime");
-			} else if (!draw.indexed || !DX12ModMayHaveIndependentIndexedDraw(draw.firstIndex, draw.indexCount)) {
+			} else if (!(flagsWord & DX12HotPathState::FLAG_AUTO_CHECK_GRAPHICS) &&
+				(!draw.indexed || !DX12ModMayHaveIndependentIndexedDraw(draw.firstIndex, draw.indexCount))) {
 				const bool activeShaderOverrides =
 					(flagsWord & DX12HotPathState::FLAG_SHADER_OVERRIDES) != 0;
 				const DX12CompiledDrawDecision *decision =

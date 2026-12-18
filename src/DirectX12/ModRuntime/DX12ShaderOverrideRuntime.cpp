@@ -2187,6 +2187,63 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 	return DX12ModGetReloadGenerationFast() == generation && (executor.Changed() || ReplacementHasAnyEffect(output));
 }
 
+bool DX12ModPrepareAutoCheckDrawReplacement(ID3D12GraphicsCommandList *list,
+	const DX12SimulateContext &runtime, const DrawCallParameters &call,
+	DX12ModIaReplacement *replacement, DX12IaHashState *outIa)
+{
+	if (!list || !replacement ||
+		!DX12HotPathState::autoCheckGraphicsActive.load(std::memory_order_relaxed) ||
+		!DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawMatch) ||
+		!DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawCommands))
+		return false;
+	const auto generation = DX12ModGetReloadGenerationFast();
+	const auto snapshot = CommandExecutionRuntimeSnapshotTlsRef();
+	if (!snapshot || snapshot->autoCheckGraphicsSlots.empty())
+		return false;
+	Microsoft::WRL::ComPtr<ID3D12Device> queried;
+	auto *device = runtime.device;
+	if (!device) {
+		queried.Attach(AcquireModDevice(list));
+		device = queried.Get();
+	}
+	if (!device)
+		return false;
+	DX12IaHashState ia;
+	if (runtime.ia.hasIndexBuffer) {
+		ia.hasIndexBuffer = true;
+		ia.indexView = runtime.ia.indexBuffer;
+		ia.indexHash = DX12HashIaBufferContentView(
+			ia.indexView.BufferLocation, ia.indexView.SizeInBytes, 0, ia.indexView.Format, 0);
+	}
+	for (UINT slot = 0; slot < D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT; ++slot) {
+		if (!runtime.ia.hasVertexBuffer[slot])
+			continue;
+		const auto &vb = runtime.ia.vertexBuffers[slot];
+		const uint32_t vbHash = DX12HashIaBufferContentView(
+			vb.BufferLocation, vb.SizeInBytes, vb.StrideInBytes, 0, slot);
+		ia.vertexBuffers.push_back({slot, vbHash, vb});
+	}
+	DrawCallParameters vmCall = call;
+	DX12PsoShaderInfo shaders{};
+	if (runtime.pipelineState && DX12GetPipelineStateShaderInfo(runtime.pipelineState, &shaders) && shaders.hasPS)
+		vmCall.PixelShaderHash = shaders.ps;
+	std::vector<DX12PendingResourceViewRequest> pendingResourceViews;
+	DX12CommandListExecutor executor(device, list, ia, vmCall, replacement, &pendingResourceViews);
+	executor.SetExecutionMode(true, true);
+	executor.EnableGameShaderOverrides();
+	executor.RunAutoCheckTextureSlots(false);
+	executor.PrepareOriginalDraw();
+	if (!pendingResourceViews.empty() && !DX12StageGates::Enabled(DX12StageGates::Gate::ModResourceViews))
+		return false;
+	const bool resourcesChanged = ApplyPendingResourceViewsForCommandList(
+		device, list, ia, pendingResourceViews, replacement);
+	if (resourcesChanged)
+		executor.MarkExternalChange();
+	if (outIa)
+		*outIa = std::move(ia);
+	return DX12ModGetReloadGenerationFast() == generation && (executor.Changed() || ReplacementHasAnyEffect(*replacement));
+}
+
 bool DX12ModPrepareShaderOverrideReplacement(
 	ID3D12GraphicsCommandList *commandList, ID3D12PipelineState *pipelineState,
 	bool hasActiveShaderOverrides,
@@ -2339,6 +2396,10 @@ bool DX12ModPrepareShaderOverrideReplacement(
 				break;
 			}
 		}
+	}
+	if (!replacement->skip && DX12HotPathState::autoCheckGraphicsActive.load(std::memory_order_relaxed)) {
+		executor.observedDynamicCommandState = true;
+		executor.RunAutoCheckTextureSlots(false);
 	}
 	executor.PrepareOriginalDraw();
 	if (!pendingResourceViews.empty() && !DX12StageGates::Enabled(DX12StageGates::Gate::ModResourceViews)) {

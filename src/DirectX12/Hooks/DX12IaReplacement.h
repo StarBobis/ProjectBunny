@@ -3183,7 +3183,10 @@ public:
 				DX12IaReplacementExecutor::RestoreStaticTemplateIa(
 					commandList, mutableRuntimeState, callbacks);
 			}
-			if (DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawApply) &&
+			const bool autoCheckGraphics =
+				(flagsWord & DX12HotPathState::FLAG_AUTO_CHECK_GRAPHICS) != 0;
+			if (!autoCheckGraphics &&
+			    DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawApply) &&
 			    drawDecision->staticReplacementReady &&
 			    drawDecision->staticReplacementSnapshot) {
 				DX12_PROF_CPU_STAGE(
@@ -3237,6 +3240,23 @@ public:
 			DX12_PROF_STAGE_END(DrawApplyAndExecute);
 		}
 		if (drawDecision->kind == DX12CompiledDrawDecisionKind::NoopNeverMatches) {
+			if (autoCheckGraphics) {
+				DX12_PROF_STAGE_END(DrawPsoEarlyExit);
+				DX12ModIaReplacement &iaReplacement =
+					DX12IaReplacementExecutor::DrawReplacementScratch();
+				DX12IaHashState autoIa;
+				if (DX12ModPrepareAutoCheckDrawReplacement(
+						commandList, runtimeState, draw.Parameters(), &iaReplacement, &autoIa) &&
+					DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawApply)) {
+					if (DX12IaReplacementExecutor::ApplyAndExecute(
+							commandList, draw, autoIa, &iaReplacement, runtimeState, callbacks)) {
+						DX12_PROF_STAGE_END(DrawOverride);
+						return true;
+					}
+				}
+				DX12_PROF_STAGE_END(DrawOverride);
+				return false;
+			}
 			// Plan step 3.3: the decision was compiled with no IA targets, no
 			// descriptor targets and no skip, so no draw on this PSO can ever
 			// match. Return before building any negative-cache key (bound-draw,
@@ -3293,7 +3313,7 @@ public:
 		DX12_DIAG_QPC(boundCacheBegin);
 		DX12BoundDrawResultCache::MissReason boundCacheMissReason =
 			DX12BoundDrawResultCache::MissReason::None;
-		const bool boundCacheHit = boundDrawCache.Matches(
+		const bool boundCacheHit = !autoCheckGraphics && boundDrawCache.Matches(
 				runtimeState.iaEpoch,
 				runtimeState.iaContentEpoch,
 				DX12GetIaHashContentGeneration(),
@@ -3379,7 +3399,8 @@ public:
 		// DrawOverride budget must be readable without the hash/probe work below.
 		{
 			DX12_PROF_STAGE_SCOPE(DrawOvIaStateNegCache);
-		if (drawDecision->directTextureChecksOnly &&
+		if (!autoCheckGraphics &&
+		    drawDecision->directTextureChecksOnly &&
 		    drawDecision->directTargetPlanResolved &&
 		    directTargetPlan.hasTextureOverrideChecks &&
 		    directTargetPlan.HasIaTargets() &&
@@ -3501,7 +3522,8 @@ public:
 		// resident-cache probe, and its miss path ends the draw before hashing.
 		{
 			DX12_PROF_STAGE_SCOPE(DrawOvDirectCheckTarget);
-		if (drawDecision->directTextureChecksOnly && drawDecision->directTargetPlanResolved &&
+		if (!autoCheckGraphics &&
+		    drawDecision->directTextureChecksOnly && drawDecision->directTargetPlanResolved &&
 		    directTargetPlan.hasTextureOverrideChecks &&
 		    !DX12IaReplacementExecutor::HasCachedIaTextureOverrideCheckTarget(
 			    mutableRuntimeState, directTargetPlan, draw.indexed, true)) {
@@ -3522,7 +3544,8 @@ public:
 		// descriptor-only plan has besides the full match path.
 		{
 			DX12_PROF_STAGE_SCOPE(DrawOvDirectDescriptorPrefilter);
-		if (drawDecision->directTextureChecksOnly &&
+		if (!autoCheckGraphics &&
+		    drawDecision->directTextureChecksOnly &&
 		    drawDecision->directTargetPlanResolved &&
 		    directTargetPlan.hasDescriptorTargets &&
 		    !directTargetPlan.descriptorTargets.empty() &&
@@ -3841,7 +3864,8 @@ public:
 		// so the IA prefilter is the last cheap reject before full hashing.
 		{
 			DX12_PROF_STAGE_SCOPE(DrawOvMixedPrefilter);
-		if (drawDecision->directTextureChecksOnly &&
+		if (!autoCheckGraphics &&
+		    drawDecision->directTextureChecksOnly &&
 		    drawDecision->directTargetPlanResolved &&
 		    directTargetPlan.hasTextureOverrideChecks &&
 		    directTargetPlan.hasDescriptorTargets &&
@@ -4027,11 +4051,20 @@ public:
 			else
 				DX12_PROF_COUNT("IaHashStateMiss");
 		}
-		if (!drawDecision->directTextureChecksOnly || hasIaHashState || !targetPlanHasIaTargets ||
+		if (autoCheckGraphics || !drawDecision->directTextureChecksOnly || hasIaHashState || !targetPlanHasIaTargets ||
 		    drawDecision->targetPlanHasDescriptorTargets) {
+			if (autoCheckGraphics && (!hasIaHashState || !targetPlan.requireAllIaBuffers)) {
+				DX12IaHashTargetPlan fullIaPlan;
+				fullIaPlan.requireAllIaBuffers = true;
+				hasIaHashState = DX12CommandListRuntime::BuildIaHashStateForTargetsCached(
+					&mutableRuntimeState->ia, fullIaPlan, draw.indexed, draw.vertexCount, draw.indexCount,
+					draw.firstVertex, draw.firstIndex, draw.baseVertex, &iaState);
+				activeIaState = &iaState;
+			}
 			const bool canUsePsoIaNegativeCache =
-				psoIaNegativeCacheSafe && (!targetPlanHasIaTargets || hasIaHashState);
+				!autoCheckGraphics && psoIaNegativeCacheSafe && (!targetPlanHasIaTargets || hasIaHashState);
 			const bool skipDirectDescriptorTargets =
+				!autoCheckGraphics &&
 				drawDecision->directTextureChecksOnly &&
 				directDescriptorCandidateKnown &&
 				!hasDirectDescriptorCandidate;
@@ -4095,7 +4128,7 @@ public:
 				*activeIaState, draw.Parameters(),
 				*drawDecision,
 				&iaReplacement, evaluatedDynamicCommands,
-				shaderOverrideNegativeCacheAllowed,
+				!autoCheckGraphics && shaderOverrideNegativeCacheAllowed,
 				runtimeState.device,
 				skipDirectDescriptorTargets,
 				&generatedStaticReplacement);

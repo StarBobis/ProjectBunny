@@ -76,6 +76,8 @@ class DX12CommandExecutionRuntimeSnapshot
 
 public:
 	DX12DrawOverrideGateConfig drawOverrideGate;
+	std::vector<Bunny::CommandListTarget> autoCheckGraphicsSlots;
+	std::vector<Bunny::CommandListTarget> autoCheckComputeSlots;
 	std::shared_ptr<const Bunny::CommandFrameLimits> frameLimits;
 	std::unordered_map<std::wstring, DX12NamedResourcePropertyConfig> resourceProperties;
 	// Resource metadata is copied at assignment. The declarations and their storage live for this reload.

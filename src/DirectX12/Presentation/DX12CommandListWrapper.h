@@ -1089,21 +1089,39 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				DX12StoreCbv::MarkDefaultBufferGpuWritten(dst);
 			// Revoke a prior regional snapshot for a whole-resource overwrite.
 			DX12ModRecordNativePaletteCopy(mCommandList, dst, 0, src, 0, 0);
-			if (DX12Mcp::Tracing.load(std::memory_order_relaxed) && dst && src) {
-				const auto desc = dst->GetDesc();
-				DX12Mcp::Record(DX12Mcp::Operation::CopyResource, mCommandList, dst, src,
-					0, 0, desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? desc.Width : 0);
+			D3D12_RESOURCE_DESC dstDesc = {};
+			D3D12_RESOURCE_DESC srcDesc = {};
+			const bool haveBoth = dst && src;
+			if (haveBoth) {
+				dstDesc = dst->GetDesc();
+				srcDesc = src->GetDesc();
 			}
-			mCommandList->CopyResource(dst, src);
+			const bool bufferWidthMismatch = haveBoth &&
+				dstDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+				srcDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+				srcDesc.Width != dstDesc.Width;
+			const UINT64 effectiveBufferBytes = bufferWidthMismatch ?
+				(std::min)(srcDesc.Width, dstDesc.Width) : dstDesc.Width;
+			if (DX12Mcp::Tracing.load(std::memory_order_relaxed) && haveBoth) {
+				DX12Mcp::Record(DX12Mcp::Operation::CopyResource, mCommandList, dst, src,
+					0, 0, dstDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? effectiveBufferBytes : 0);
+			}
+			if (bufferWidthMismatch) {
+				if (effectiveBufferBytes)
+					mCommandList->CopyBufferRegion(dst, 0, src, 0, effectiveBufferBytes);
+			} else {
+				mCommandList->CopyResource(dst, src);
+			}
 			if (dst)
 				DX12DHashMarkAllSubresourcesUpdated(dst);
 			const bool buffers = DX12HotPathState::NeedsIaBufferContentTracking(flags);
 			const bool textures = DX12HotPathState::NeedsTextureHashTracking(flags);
-			if (dst && src && (buffers || textures)) {
-				const auto desc = dst->GetDesc();
-				if (buffers && desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
-					DX12ReadbackRecordBuffer(mCommandList, dst, 0, CanReadback() ? src : nullptr, 0, desc.Width);
-				else if (textures && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D)
+			if (haveBoth && (buffers || textures)) {
+				if (buffers && dstDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && effectiveBufferBytes)
+					DX12ReadbackRecordBuffer(mCommandList, dst, 0, CanReadback() ? src : nullptr, 0, effectiveBufferBytes);
+				else if (textures && (dstDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D ||
+					dstDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+					dstDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D))
 					DX12ReadbackRecordTexture(mCommandList, dst, CanReadback() ? src : nullptr);
 			}
 			if (!DX12InternalReplayState::IsActive() && dst &&
@@ -1177,12 +1195,18 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		{
 			const auto gpu = MarkGpu(DX12GpuTimeline::Kind::Resolve, DstSubresource, SrcSubresource);
 			DX12_PROF_API_SCOPE(ResolveSubresource);
-			if (DX12HotPathState::NeedsPreSkinProbe(
-					DX12HotPathState::HookWorkFlags))
+			const UINT64 flags = DX12HotPathState::HookWorkFlags;
+			if (DX12HotPathState::NeedsPreSkinProbe(flags))
 				DX12CommandListRuntime::BumpIaContentEpoch(&mRuntimeState);
-			mCommandList->ResolveSubresource(
-				DX12WrapperRuntimeUtils::UnwrapResource(pDstResource), DstSubresource,
-				DX12WrapperRuntimeUtils::UnwrapResource(pSrcResource), SrcSubresource, Format);
+			auto *dst = DX12WrapperRuntimeUtils::UnwrapResource(pDstResource);
+			auto *src = DX12WrapperRuntimeUtils::UnwrapResource(pSrcResource);
+			InvalidateIaSamples(dst);
+			mCommandList->ResolveSubresource(dst, DstSubresource, src, SrcSubresource, Format);
+			if (dst) {
+				DX12DHashMarkSubresourceUpdated(dst, DstSubresource);
+				if (DstSubresource == 0 && DX12HotPathState::NeedsTextureHashTracking(flags))
+					DX12ReadbackRecordTexture(mCommandList, dst, nullptr);
+			}
 		}
 
 		void STDMETHODCALLTYPE IASetPrimitiveTopology(D3D12_PRIMITIVE_TOPOLOGY PrimitiveTopology) override
@@ -1673,7 +1697,9 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		{
 			RestoreReloadedIaBindings();
 			DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::InputAssembly);
-			if (DX12HotPathState::skipAll && mOrigIASetIndexBuffer) {
+			if (DX12HotPathState::skipAll &&
+				!DX12HotPathState::trackImplicitIndexBuffers.load(std::memory_order_relaxed) &&
+				mOrigIASetIndexBuffer) {
 				DX12_PROF_API_SCOPE(IASetIndexBuffer);
 				mOrigIASetIndexBuffer(mCommandList, pView);
 				return;
@@ -1806,6 +1832,15 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				++mRuntimeState.depthWriteVersion;
 				mCommandList->ClearDepthStencilView(
 					DepthStencilView, ClearFlags, Depth, Stencil, NumRects, pRects);
+				const UINT64 flags = DX12HotPathState::HookWorkFlags;
+				if (DX12DHashIsActive() || DX12HotPathState::NeedsTextureHashTracking(flags)) {
+					DX12DescriptorSummary viewSummary{};
+					if (DX12LookupLightOutputView(DepthStencilView.ptr, &viewSummary) && viewSummary.resource) {
+						DX12DHashMarkAllSubresourcesUpdated(viewSummary.resource);
+						if (DX12HotPathState::trackTextureUpdates.load(std::memory_order_relaxed) != 0)
+							DX12InvalidateTextureHash(viewSummary.resource);
+					}
+				}
 			}
 			if (clearEvent)
 				DX12RunClearEventPost(clearEvent);
@@ -1826,8 +1861,18 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			DX12ClearEventHandle clearEvent;
 			const bool skipClear = DX12HasActiveClearEvent(DX12ClearEventKind::RenderTargetView) &&
 				DX12RunClearEventPre(DX12ClearEventKind::RenderTargetView, mCommandList, RenderTargetView, nullptr, clearEvent);
-			if (!skipClear)
+			if (!skipClear) {
 				mCommandList->ClearRenderTargetView(RenderTargetView, ColorRGBA, NumRects, pRects);
+				const UINT64 flags = DX12HotPathState::HookWorkFlags;
+				if (DX12DHashIsActive() || DX12HotPathState::NeedsTextureHashTracking(flags)) {
+					DX12DescriptorSummary viewSummary{};
+					if (DX12LookupLightOutputView(RenderTargetView.ptr, &viewSummary) && viewSummary.resource) {
+						DX12DHashMarkAllSubresourcesUpdated(viewSummary.resource);
+						if (DX12HotPathState::trackTextureUpdates.load(std::memory_order_relaxed) != 0)
+							DX12InvalidateTextureHash(viewSummary.resource);
+					}
+				}
+			}
 			if (clearEvent)
 				DX12RunClearEventPost(clearEvent);
 		}
@@ -1854,6 +1899,17 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				mCommandList->ClearUnorderedAccessViewUint(
 					ViewGPUHandleInCurrentHeap, ViewCPUHandle,
 					resource, Values, NumRects, pRects);
+				if (resource) {
+					const auto desc = resource->GetDesc();
+					if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+						DX12InvalidateBufferContent(resource);
+						DX12StoreCbv::MarkDefaultBufferGpuWritten(resource);
+					} else {
+						DX12DHashMarkAllSubresourcesUpdated(resource);
+						if (DX12HotPathState::trackTextureUpdates.load(std::memory_order_relaxed) != 0)
+							DX12InvalidateTextureHash(resource);
+					}
+				}
 			}
 			if (clearEvent)
 				DX12RunClearEventPost(clearEvent);
@@ -1881,6 +1937,17 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				mCommandList->ClearUnorderedAccessViewFloat(
 					ViewGPUHandleInCurrentHeap, ViewCPUHandle,
 					resource, Values, NumRects, pRects);
+				if (resource) {
+					const auto desc = resource->GetDesc();
+					if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+						DX12InvalidateBufferContent(resource);
+						DX12StoreCbv::MarkDefaultBufferGpuWritten(resource);
+					} else {
+						DX12DHashMarkAllSubresourcesUpdated(resource);
+						if (DX12HotPathState::trackTextureUpdates.load(std::memory_order_relaxed) != 0)
+							DX12InvalidateTextureHash(resource);
+					}
+				}
 			}
 			if (clearEvent)
 				DX12RunClearEventPost(clearEvent);
@@ -1897,6 +1964,16 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			}
 			InvalidateIaSamples(resource);
 			mCommandList->DiscardResource(resource, pRegion);
+			if (resource) {
+				const auto desc = resource->GetDesc();
+				if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+					DX12InvalidateBufferContent(resource);
+				} else {
+					DX12DHashMarkAllSubresourcesUpdated(resource);
+					if (DX12HotPathState::trackTextureUpdates.load(std::memory_order_relaxed) != 0)
+						DX12InvalidateTextureHash(resource);
+				}
+			}
 		DX12_PROF_STAGE_END(DiscardResource);
 		}
 
@@ -2058,10 +2135,20 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			ID3D12GraphicsCommandList1 *commandList1 = CommandList1Raw();
 			if (!commandList1)
 				return;
+			const UINT64 flags = DX12HotPathState::HookWorkFlags;
+			if (DX12HotPathState::NeedsPreSkinProbe(flags))
+				DX12CommandListRuntime::BumpIaContentEpoch(&mRuntimeState);
+			auto *dst = DX12WrapperRuntimeUtils::UnwrapResource(pDstResource);
+			auto *src = DX12WrapperRuntimeUtils::UnwrapResource(pSrcResource);
+			InvalidateIaSamples(dst);
 			commandList1->ResolveSubresourceRegion(
-				DX12WrapperRuntimeUtils::UnwrapResource(pDstResource), DstSubresource, DstX, DstY,
-				DX12WrapperRuntimeUtils::UnwrapResource(pSrcResource), SrcSubresource,
+				dst, DstSubresource, DstX, DstY, src, SrcSubresource,
 				pSrcRect, Format, ResolveMode);
+			if (dst) {
+				DX12DHashMarkSubresourceUpdated(dst, DstSubresource);
+				if (DstSubresource == 0 && DX12HotPathState::NeedsTextureHashTracking(flags))
+					DX12ReadbackRecordTexture(mCommandList, dst, nullptr);
+			}
 		}
 
 		void STDMETHODCALLTYPE SetViewInstanceMask(UINT Mask) override
@@ -2083,6 +2170,15 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			if (commandList2) {
 				InvalidateIaSamples();
 				commandList2->WriteBufferImmediate(Count, pParams, pModes);
+				if (pParams && Count) {
+					for (UINT i = 0; i < Count; ++i) {
+						DX12BufferResourceSummary summary{};
+						if (DX12ResolveBufferResourceByGpuVa(pParams[i].Dest, sizeof(UINT32), &summary) && summary.resource) {
+							DX12InvalidateBufferContentRange(summary.resource, summary.resourceOffset, sizeof(UINT32));
+							DX12StoreCbv::MarkDefaultBufferGpuWritten(summary.resource);
+						}
+					}
+				}
 			}
 		}
 

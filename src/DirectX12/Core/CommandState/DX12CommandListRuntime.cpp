@@ -1077,6 +1077,7 @@ bool DX12CommandListRuntime::RememberIndexBuffer(
 	const bool firstObserved = state->ia.ObservePropertySlots(DX12HotPathState::iaPropertyEpoch.load(std::memory_order_relaxed),
 		DX12ActiveIaState::IndexPropertyBit);
 	const bool newValid = view != nullptr;
+	state->ia.indexBufferExplicit = newValid && view->BufferLocation != 0;
 	const bool same =
 		state->ia.hasIndexBuffer == newValid &&
 		(!newValid ||

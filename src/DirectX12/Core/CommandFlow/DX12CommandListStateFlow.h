@@ -99,7 +99,8 @@ public:
 		const UINT64 flags = DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed);
 		if (DX12HotPathState::HasAnyFlag(flags, DX12HotPathState::FLAG_HUNT_ENABLED))
 			DX12_PROF_COUNT("IaHuntIaUpdate");
-		if (DX12HotPathState::HasAnyFlag(flags, DX12HotPathState::FLAG_IA_RESIDENT_STATE | DX12HotPathState::FLAG_IA_PROPERTY | DX12HotPathState::FLAG_SKIN_PROBE)) {
+		if (DX12HotPathState::HasAnyFlag(flags, DX12HotPathState::FLAG_IA_RESIDENT_STATE | DX12HotPathState::FLAG_IA_PROPERTY | DX12HotPathState::FLAG_SKIN_PROBE) ||
+			DX12HotPathState::trackImplicitIndexBuffers.load(std::memory_order_relaxed)) {
 			if (runtimeState)
 				return DX12CommandListRuntime::RememberIndexBuffer(runtimeState, view);
 			return DX12CommandListRuntime::RememberIndexBuffer(commandList, view);

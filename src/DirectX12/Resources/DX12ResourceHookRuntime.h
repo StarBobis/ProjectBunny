@@ -30,7 +30,8 @@ public:
 		D3D12_CLEAR_VALUE *outClearValue,
 		const D3D12_CLEAR_VALUE **clearValueOut,
 		const char *source,
-		DX12PreparedResourceCreation *preparedOut);
+		DX12PreparedResourceCreation *preparedOut,
+		D3D12_CPU_PAGE_PROPERTY cpuPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN);
 	static const D3D12_RESOURCE_DESC1 *PrepareResourceDesc1ForCreation(
 		const D3D12_RESOURCE_DESC1 *desc,
 		D3D12_RESOURCE_DESC1 *storage,
@@ -40,7 +41,8 @@ public:
 		D3D12_CLEAR_VALUE *outClearValue,
 		const D3D12_CLEAR_VALUE **clearValueOut,
 		const char *source,
-		DX12PreparedResourceCreation *preparedOut);
+		DX12PreparedResourceCreation *preparedOut,
+		D3D12_CPU_PAGE_PROPERTY cpuPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN);
 	static bool ShouldRecordCreatedResource(const D3D12_RESOURCE_DESC *desc);
 	static void RecordCreatedDescriptorHeap(
 		HRESULT hr, ID3D12Device *device, const D3D12_DESCRIPTOR_HEAP_DESC *desc, void **heap);

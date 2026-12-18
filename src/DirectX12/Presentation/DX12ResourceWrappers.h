@@ -232,11 +232,43 @@ namespace DX12WrapperDetail
 					} else {
 						DX12InvalidateBufferContent(mResource);
 					}
-				} else if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && DstSubresource == 0 &&
-					DX12FrameAnalysisState::IsCapturing() &&
-					(DX12AnalysisOptions::ActiveOptionsFast() & DX12AnalysisOptions::DumpOnUpdate)) {
-					DX12FrameAnalysis::WriteImmediateUpdateTexture(
-						L"update", mResource, desc, pSrcData, SrcRowPitch, DX12AnalysisOptions::ActiveOptionsFast());
+				} else if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D ||
+					desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+					desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
+					DX12DHashMarkSubresourceUpdated(mResource, DstSubresource);
+					if (DstSubresource == 0) {
+						const UINT64 flags = DX12HotPathState::HookWorkFlags;
+						if (DX12HotPathState::NeedsTextureHashTracking(flags)) {
+							const int trackUpdates = DX12HotPathState::trackTextureUpdates.load(std::memory_order_relaxed);
+							if (trackUpdates != 0 || !DX12HasCachedTextureHash(mResource)) {
+								if (!pDstBox) {
+									const UINT width = static_cast<UINT>(desc.Width);
+									const UINT64 rowBytes = DX12TextureHashUtils::Texture2DTopMipRowBytes(desc.Format, width);
+									const UINT rowCount = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D ?
+										1u : DX12TextureHashUtils::Texture2DTopMipRowCount(desc.Format, desc.Height);
+									const UINT64 rowPitch = SrcRowPitch ? static_cast<UINT64>(SrcRowPitch) : rowBytes;
+									const UINT64 slicePitch = SrcDepthPitch ? static_cast<UINT64>(SrcDepthPitch) :
+										rowPitch * rowCount;
+									uint32_t hash = 0;
+									if (DX12TextureHashUtils::TextureTopMipHashFromLayout(
+										desc, static_cast<const uint8_t *>(pSrcData),
+										rowPitch, slicePitch, rowBytes, rowCount, &hash)) {
+										DX12CacheTextureHash(mResource, hash, &desc, "write_to_subresource");
+									} else {
+										DX12InvalidateTextureHash(mResource);
+									}
+								} else {
+									DX12InvalidateTextureHash(mResource);
+								}
+							}
+						}
+						if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+							DX12FrameAnalysisState::IsCapturing() &&
+							(DX12AnalysisOptions::ActiveOptionsFast() & DX12AnalysisOptions::DumpOnUpdate)) {
+							DX12FrameAnalysis::WriteImmediateUpdateTexture(
+								L"update", mResource, desc, pSrcData, SrcRowPitch, DX12AnalysisOptions::ActiveOptionsFast());
+						}
+					}
 				}
 			}
 			return hr;

@@ -836,12 +836,13 @@ static bool IsTypelessDxgiFormat(DXGI_FORMAT fmt)
 }
 
 static bool CreationRuleMatchesUsage(
-	const Bunny::TextureDimensionMatch &dim, UINT heapType, const D3D12_RESOURCE_DESC &desc)
+	const Bunny::TextureDimensionMatch &dim, UINT heapType, const D3D12_RESOURCE_DESC &desc,
+	D3D12_CPU_PAGE_PROPERTY cpuPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN)
 {
 	if (heapType == 0)
 		return dim.SupportsType(desc.Dimension);
 	Bunny::TextureDimensionMatch::Usage usages[2];
-	const size_t count = Bunny::TextureDimensionMatch::UsagesForResource(heapType, desc, usages);
+	const size_t count = Bunny::TextureDimensionMatch::UsagesForResource(heapType, desc, usages, cpuPageProperty);
 	for (size_t i = 0; i < count; ++i) {
 		if (usages[i] == dim.usage)
 			return true;
@@ -900,7 +901,8 @@ bool DX12ModAdjustResourceDesc(
 	D3D12_CLEAR_VALUE *outClearValue,
 	bool consumeIteration,
 	const char *source,
-	DX12PreparedResourceCreation *outResult)
+	DX12PreparedResourceCreation *outResult,
+	D3D12_CPU_PAGE_PROPERTY cpuPageProperty)
 {
 	if (outResult)
 		*outResult = {};
@@ -922,6 +924,16 @@ bool DX12ModAdjustResourceDesc(
 		Bunny::TextureMatchViewContext viewCtx{};
 		if (heapFlags & D3D12_HEAP_FLAG_SHARED)
 			viewCtx.extraMiscFlags |= static_cast<uint32_t>(Bunny::ResourceMiscFlags::Shared);
+		if (heapType == static_cast<UINT>(D3D12_HEAP_TYPE_CUSTOM)) {
+			viewCtx.hasExtraCpuAccessFlags = true;
+			if (cpuPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE)
+				viewCtx.extraCpuAccessFlags = static_cast<uint32_t>(ResourceCPUAccessFlags::WRITE);
+			else if (cpuPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK)
+				viewCtx.extraCpuAccessFlags = static_cast<uint32_t>(ResourceCPUAccessFlags::READ) |
+					static_cast<uint32_t>(ResourceCPUAccessFlags::WRITE);
+			else
+				viewCtx.extraCpuAccessFlags = 0u;
+		}
 		const UINT matchHeapType = heapType ? heapType : static_cast<UINT>(D3D12_HEAP_TYPE_DEFAULT);
 
 		bool abortedDescOverride = false;
@@ -929,7 +941,7 @@ bool DX12ModAdjustResourceDesc(
 			if (!rule || !rule->config || !rule->config->dimensions)
 				continue;
 			const auto &cfg = *rule->config;
-			if (!CreationRuleMatchesUsage(*cfg.dimensions, heapType, origDesc))
+			if (!CreationRuleMatchesUsage(*cfg.dimensions, heapType, origDesc, cpuPageProperty))
 				continue;
 			if (!cfg.dimensions->Matches(origDesc, resolution, matchHeapType, viewCtx))
 				continue;
@@ -1039,7 +1051,8 @@ bool DX12ModAdjustResourceDesc1(
 	D3D12_CLEAR_VALUE *outClearValue,
 	bool consumeIteration,
 	const char *source,
-	DX12PreparedResourceCreation *outResult)
+	DX12PreparedResourceCreation *outResult,
+	D3D12_CPU_PAGE_PROPERTY cpuPageProperty)
 {
 	if (outResult)
 		*outResult = {};
@@ -1058,7 +1071,7 @@ bool DX12ModAdjustResourceDesc1(
 	desc0.Flags = desc->Flags;
 	const bool changed = DX12ModAdjustResourceDesc(
 		&desc0, heapType, heapFlags, inClearValue, outClearValue,
-		consumeIteration, source, outResult);
+		consumeIteration, source, outResult, cpuPageProperty);
 	if (!changed)
 		return false;
 	desc->Width = desc0.Width;
@@ -2597,6 +2610,12 @@ static uint32_t ReadDataCacheBindFlags(const Bunny::IniDocument &ini, std::vecto
 				flags |= DX12DataCacheBindFlags::IndexBuffer;
 			else if (tok == L"constant_buffer")
 				flags |= DX12DataCacheBindFlags::ConstantBuffer;
+			else if (tok == L"shader_resource")
+				flags |= DX12DataCacheBindFlags::ShaderResource;
+			else if (tok == L"stream_output")
+				flags |= DX12DataCacheBindFlags::StreamOutput;
+			else if (tok == L"unordered_access")
+				flags |= DX12DataCacheBindFlags::UnorderedAccess;
 			else if (tok == L"all")
 				flags |= DX12DataCacheBindFlags::All;
 			else if (tok != L"none")
@@ -2609,6 +2628,234 @@ static uint32_t ReadDataCacheBindFlags(const Bunny::IniDocument &ini, std::vecto
 			flags |= DX12DataCacheBindFlags::All;
 	}
 	return flags;
+}
+
+struct DX12BindHazardSlot
+{
+	std::wstring name;
+	bool output = false;
+};
+
+struct DX12BindHazardBinding
+{
+	std::wstring resource;
+	bool output = false;
+};
+
+struct DX12BindHazardConflict
+{
+	std::wstring resource;
+	std::wstring inputSlot;
+	std::wstring outputSlot;
+};
+
+class DX12BindHazardTracker
+{
+public:
+	void Reset()
+	{
+		mBindings.clear();
+	}
+
+	std::optional<DX12BindHazardConflict> Observe(const Bunny::CommandListAction &action)
+	{
+		using Kind = Bunny::CommandListActionKind;
+		switch (action.kind) {
+		case Kind::SetShaderConstant:
+		case Kind::VariableAssignment:
+		case Kind::PostVariableAssignment:
+		case Kind::LocalVariableAssignment:
+			return std::nullopt;
+		case Kind::ResourceAssignment: {
+			if (action.poolReference || action.target.IsRange() || action.target.IsDynamicSlot()) {
+				Reset();
+				return std::nullopt;
+			}
+			const std::wstring assigned = Bunny::IniDocumentText::ToLower(
+				Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(action.resource));
+			if (!assigned.empty()) {
+				for (auto it = mBindings.begin(); it != mBindings.end();) {
+					if (it->second.resource == assigned)
+						it = mBindings.erase(it);
+					else
+						++it;
+				}
+			}
+			return std::nullopt;
+		}
+		case Kind::SetShaderResource:
+		case Kind::SetConstantBuffer:
+		case Kind::SetVertexBuffer:
+		case Kind::SetIndexBuffer:
+		case Kind::SetRenderTarget:
+		case Kind::SetDepthStencil:
+		case Kind::SetUnorderedAccessView:
+		case Kind::SetStreamOutput:
+			break;
+		default:
+			Reset();
+			return std::nullopt;
+		}
+		if (action.target.HasDynamicTarget() || action.target.IsRange() || action.poolReference ||
+			action.preserveSrvOnNull || action.sourceTarget || action.bufferRegion) {
+			Reset();
+			return std::nullopt;
+		}
+		const auto slot = PipelineSlotForAction(action);
+		if (!slot)
+			return std::nullopt;
+		mBindings.erase(slot->name);
+		const bool isCopy = Bunny::HasCopyOption(action.copyOptions, Bunny::ResourceCopyOptionFlags::Copy) ||
+			Bunny::HasCopyOption(action.copyOptions, Bunny::ResourceCopyOptionFlags::CopyDesc) ||
+			Bunny::HasCopyOption(action.copyOptions, Bunny::ResourceCopyOptionFlags::ResolveMsaa);
+		const std::wstring raw = Bunny::IniDocumentText::Trim(action.resource);
+		const bool isExplicitRef = Bunny::HasCopyOption(action.copyOptions, Bunny::ResourceCopyOptionFlags::Reference) ||
+			MigotoIniCommandListUtils::StartsWithI(raw, L"ref ");
+		const std::wstring resName = Bunny::IniDocumentText::ToLower(
+			Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(raw));
+		if (isCopy || resName.empty() || resName == L"null" || resName == L"this" ||
+			!resName.starts_with(L"resource")) {
+			return std::nullopt;
+		}
+		// Plain `ps-t0 = ResourceX` / `o0 = ResourceX` binds by reference unless copy_* is specified.
+		(void)isExplicitRef;
+		std::optional<DX12BindHazardConflict> conflict;
+		for (auto it = mBindings.begin(); it != mBindings.end();) {
+			if (it->second.resource != resName || it->second.output == slot->output) {
+				++it;
+				continue;
+			}
+			if (!conflict) {
+				conflict = DX12BindHazardConflict{
+					resName,
+					slot->output ? it->first : slot->name,
+					slot->output ? slot->name : it->first
+				};
+			}
+			if (!slot->output)
+				return conflict;
+			it = mBindings.erase(it);
+		}
+		mBindings.emplace(slot->name, DX12BindHazardBinding{resName, slot->output});
+		return conflict;
+	}
+
+private:
+	static std::wstring StagePrefix(Bunny::CommandListShaderStage stage)
+	{
+		switch (stage) {
+		case Bunny::CommandListShaderStage::Vertex: return L"vs-";
+		case Bunny::CommandListShaderStage::Hull: return L"hs-";
+		case Bunny::CommandListShaderStage::Domain: return L"ds-";
+		case Bunny::CommandListShaderStage::Geometry: return L"gs-";
+		case Bunny::CommandListShaderStage::Pixel: return L"ps-";
+		case Bunny::CommandListShaderStage::Compute: return L"cs-";
+		default: return L"";
+		}
+	}
+
+	static std::optional<DX12BindHazardSlot> PipelineSlotForAction(const Bunny::CommandListAction &action)
+	{
+		using Kind = Bunny::CommandListActionKind;
+		const std::wstring idx = std::to_wstring(action.target.slot);
+		switch (action.kind) {
+		case Kind::SetShaderResource: {
+			const auto p = StagePrefix(action.target.stage);
+			if (p.empty()) return std::nullopt;
+			return DX12BindHazardSlot{p + L"t" + idx, false};
+		}
+		case Kind::SetConstantBuffer: {
+			const auto p = StagePrefix(action.target.stage);
+			if (p.empty()) return std::nullopt;
+			return DX12BindHazardSlot{p + L"cb" + idx, false};
+		}
+		case Kind::SetVertexBuffer:
+			return DX12BindHazardSlot{L"vb" + idx, false};
+		case Kind::SetIndexBuffer:
+			return DX12BindHazardSlot{L"ib", false};
+		case Kind::SetRenderTarget:
+			return DX12BindHazardSlot{L"o" + idx, true};
+		case Kind::SetDepthStencil:
+			return DX12BindHazardSlot{L"od", true};
+		case Kind::SetUnorderedAccessView: {
+			const auto p = StagePrefix(action.target.stage);
+			return DX12BindHazardSlot{(p.empty() ? L"o-" : p) + L"u" + idx, true};
+		}
+		case Kind::SetStreamOutput:
+			return DX12BindHazardSlot{L"so" + idx, true};
+		default:
+			return std::nullopt;
+		}
+	}
+
+	std::unordered_map<std::wstring, DX12BindHazardBinding> mBindings;
+};
+
+static void AuditActionListBindHazards(
+	const std::wstring &sectionName,
+	const std::vector<Bunny::CommandListAction> &actions,
+	std::vector<std::wstring> &warnings)
+{
+	for (const bool checkPost : { false, true }) {
+		DX12BindHazardTracker tracker;
+		for (const auto &action : actions) {
+			const bool isPost = action.phase == Bunny::CommandListActionPhase::PostOnly;
+			if (isPost != checkPost)
+				continue;
+			if (const auto conflict = tracker.Observe(action)) {
+				warnings.push_back(L"Bind hazard in [" + sectionName + L"]: " +
+					conflict->resource + L" bound simultaneously to " +
+					conflict->inputSlot + L" and " + conflict->outputSlot);
+			}
+		}
+	}
+}
+
+static void ReadAutoCheckTextureSlots(
+	const Bunny::IniDocument &ini,
+	std::vector<Bunny::CommandListTarget> &graphicsOut,
+	std::vector<Bunny::CommandListTarget> &computeOut,
+	std::vector<std::wstring> &warnings)
+{
+	graphicsOut.clear();
+	computeOut.clear();
+	const auto *rendering = ini.FindSection(L"Rendering");
+	if (!rendering)
+		return;
+	const auto *entry = rendering->FindGlobalSetting(L"auto_check_texture_slots");
+	if (!entry)
+		return;
+	const std::wstring trimmed = Bunny::IniDocumentText::Trim(entry->value);
+	if (trimmed.empty())
+		return;
+	std::vector<migoto::ConfiguredTextureSlot> parsed;
+	std::wstring invalidToken;
+	if (!migoto::ParseConfiguredTextureSlots(trimmed, parsed, invalidToken)) {
+		warnings.push_back(entry->sourcePath + L":" + std::to_wstring(entry->lineNumber) +
+			L" invalid auto_check_texture_slots token: " + invalidToken);
+		return;
+	}
+	using Kind = Bunny::CommandListTargetKind;
+	using Stage = Bunny::CommandListShaderStage;
+	for (const auto &slot : parsed) {
+		switch (slot.kind) {
+		case migoto::TextureSlotKind::IndexBuffer:
+			graphicsOut.push_back({Kind::IndexBuffer, Stage::Unknown, 0});
+			break;
+		case migoto::TextureSlotKind::VertexBuffer:
+			graphicsOut.push_back({Kind::VertexBuffer, Stage::Unknown, slot.slot});
+			break;
+		case migoto::TextureSlotKind::PixelSrv:
+			graphicsOut.push_back({Kind::ShaderResource, Stage::Pixel, slot.slot});
+			break;
+		case migoto::TextureSlotKind::VertexSrv:
+			graphicsOut.push_back({Kind::ShaderResource, Stage::Vertex, slot.slot});
+			break;
+		case migoto::TextureSlotKind::ComputeSrv:
+			computeOut.push_back({Kind::ShaderResource, Stage::Compute, slot.slot});
+			break;
+		}
+	}
 }
 
 static DX12DHashSettings ReadDHashSettings(const Bunny::IniDocument &ini, std::vector<std::wstring> &warnings)
@@ -3141,6 +3388,19 @@ bool DX12ModRuntimeLoad(
 			iniLoad.warnings.push_back(L"Invalid [Rendering] track_implicit_index_buffers: " + option);
 	}
 	DX12HotPathState::trackImplicitIndexBuffers.store(trackImplicitIndexBuffers, std::memory_order_relaxed);
+	int trackTextureUpdates = 1;
+	if (iniLoad.document.GetString(L"Rendering", L"track_texture_updates", &option)) {
+		bool alias = false;
+		const auto lower = Bunny::IniDocumentText::ToLower(Bunny::IniDocumentText::Trim(option));
+		if (migoto::ReadIniBooleanAlias(lower, alias)) {
+			trackTextureUpdates = alias ? 1 : 0;
+		} else if (const auto v = Vm::ReadEarlyIniInteger(lower); v && *v >= 0 && *v <= 2) {
+			trackTextureUpdates = *v;
+		} else {
+			iniLoad.warnings.push_back(L"Invalid [Rendering] track_texture_updates: " + option);
+		}
+	}
+	DX12HotPathState::trackTextureUpdates.store(trackTextureUpdates, std::memory_order_relaxed);
 	huntingKeys.ReadHuntingSettings(iniLoad.document, iniLoad.warnings);
 	huntingKeys.ReadDeviceSettings(iniLoad.document, iniLoad.warnings);
 	const auto configuredHunting = huntingKeys.configuredMode;
@@ -3404,6 +3664,16 @@ bool DX12ModRuntimeLoad(
 		Bunny::MigotoShaderOverrideParser::ParseSections(iniLoad.document, &shaderOverrides, &iniLoad.warnings, context);
 		Bunny::MigotoShaderRegexParser::ParseSections(iniLoad.document, &shaderRegexes, iniLoad.warnings, context);
 		Bunny::MigotoTextureOverrideParser::ParseSections(iniLoad.document, &textureOverrides, &iniLoad.warnings, context);
+		for (const auto &[name, cl] : commandLists)
+			AuditActionListBindHazards(cl.originalSection.empty() ? name : cl.originalSection, cl.actions, iniLoad.warnings);
+		for (const auto &[h, so] : shaderOverrides)
+			AuditActionListBindHazards(so.section, so.actions, iniLoad.warnings);
+		for (const auto &[name, sr] : shaderRegexes)
+			AuditActionListBindHazards(sr.section.empty() ? name : sr.section, sr.actions, iniLoad.warnings);
+		for (const auto &[h, list] : textureOverrides) {
+			for (const auto &to : list)
+				AuditActionListBindHazards(to.originalSection.empty() ? to.section : to.originalSection, to.actions, iniLoad.warnings);
+		}
 		gameGraphics = !shaderOverrides.empty() ||
 			std::ranges::any_of(shaderRegexes, [](const auto &entry) { return MatchesGraphicsShader(entry.second); });
 		// Only declarations can grant write access. Constants replay and later
@@ -3754,10 +4024,13 @@ bool DX12ModRuntimeLoad(
 	if (dataCacheBindFlags & DX12DataCacheBindFlags::ConstantBuffer)
 		storeCbv = true;
 	auto drawOverrideGate = ReadDrawOverrideGate(iniLoad.document, iniLoad.warnings);
+	std::vector<Bunny::CommandListTarget> autoCheckGraphicsSlots;
+	std::vector<Bunny::CommandListTarget> autoCheckComputeSlots;
+	ReadAutoCheckTextureSlots(iniLoad.document, autoCheckGraphicsSlots, autoCheckComputeSlots, iniLoad.warnings);
 	bool gateNeedsIa = false;
 	bool gateNeedsCallerOutputs = false;
-	if (!textureOverrides.empty() && !drawOverrideGate.slots.empty() && ReferencesDrawOverrideOperand(iniLoad.document)) {
-		for (const auto &target : drawOverrideGate.slots) {
+	if (!textureOverrides.empty()) {
+		const auto registerTargetNeeds = [&](const Bunny::CommandListTarget &target) {
 			using Target = Bunny::CommandListTargetKind;
 			if (target.kind == Target::IndexBuffer || target.kind == Target::VertexBuffer) {
 				gateNeedsIa = true;
@@ -3774,9 +4047,22 @@ bool DX12ModRuntimeLoad(
 					requirements.bindingProperties |= DX12GraphicsSrvTableAccess | MigotoCommandVmUtils::GraphicsSrvProperties;
 				}
 			}
+		};
+		if (!drawOverrideGate.slots.empty() && ReferencesDrawOverrideOperand(iniLoad.document)) {
+			for (const auto &target : drawOverrideGate.slots)
+				registerTargetNeeds(target);
 		}
+		for (const auto &target : autoCheckGraphicsSlots)
+			registerTargetNeeds(target);
+		for (const auto &target : autoCheckComputeSlots)
+			registerTargetNeeds(target);
 	}
+	const bool hasActiveAutoCheckGraphics = !textureOverrides.empty() && !autoCheckGraphicsSlots.empty();
+	const bool hasActiveAutoCheckCompute = !textureOverrides.empty() && !autoCheckComputeSlots.empty();
+	if (hasActiveAutoCheckGraphics || hasActiveAutoCheckCompute)
+		hasShaderTriggeredTextureOverrides = true;
 	bool hasIaResidentStateRequirements = gateNeedsIa ||
+		trackImplicitIndexBuffers ||
 		nativePaletteTracking ||
 		hasShaderIaTextureOverrideTriggers ||
 		CompiledShaderOverridePlansNeedResidentIaState(compiledShaderOverridePlans) ||
@@ -3792,7 +4078,8 @@ bool DX12ModRuntimeLoad(
 		textureOverrideSectionIds,
 		compiledCommandListPlans,
 		compiledTextureOverridePlans,
-		compiledShaderOverridePlans, frameLimits, proxyGraph.destinations);
+		compiledShaderOverridePlans, frameLimits, proxyGraph.destinations,
+		std::move(autoCheckGraphicsSlots), std::move(autoCheckComputeSlots));
 	// Only exact filters consume the texture hash cache maintained on copies.
 	if (commandExecutionRuntimeSnapshot->textureOverridesByHash.empty())
 		requirements.bindingProperties &= ~MigotoCommandVmUtils::TextureFilterProperty;
@@ -3883,6 +4170,9 @@ bool DX12ModRuntimeLoad(
 	InterlockedExchange(&gIaPrefilterCountSensitive,
 		iaPrefilterCountSensitive ? 1 : 0);
 	DX12ModClearIaReplacementRuntimeCaches();
+	DX12ClearBufferRegionCrcCache();
+	DX12HotPathState::autoCheckGraphicsActive.store(hasActiveAutoCheckGraphics, std::memory_order_release);
+	DX12HotPathState::autoCheckComputeActive.store(hasActiveAutoCheckCompute, std::memory_order_release);
 	gCompiledCommandListPlans.swap(compiledCommandListPlans);
 	gCommandExecutionRuntimeSnapshot.store(
 		commandExecutionRuntimeSnapshot,

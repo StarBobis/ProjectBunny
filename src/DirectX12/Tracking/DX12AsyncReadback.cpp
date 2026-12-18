@@ -344,8 +344,9 @@ void Publish(const SubmittedRecording &submitted)
 				capture.sampleFormat, footprint.Width, footprint.Height, footprint.RowPitch);
 		} else if (capture.rows) {
 			uint32_t hash = 0;
-			if (DX12TextureHashUtils::Texture2DTopMipHashFromRows(capture.desc,
-				bytes, capture.footprint.Footprint.RowPitch, capture.rowBytes, capture.rows, &hash))
+			const UINT64 slicePitch = static_cast<UINT64>(capture.footprint.Footprint.RowPitch) * capture.rows;
+			if (DX12TextureHashUtils::TextureTopMipHashFromLayout(capture.desc,
+				bytes, capture.footprint.Footprint.RowPitch, slicePitch, capture.rowBytes, capture.rows, &hash))
 				DX12CacheTextureHash(capture.target, hash, &capture.desc, "async_readback");
 		} else {
 			if (!DX12CacheBufferContentRange(capture.target, capture.targetOffset,
@@ -497,9 +498,15 @@ bool IsWanted(ID3D12Resource *resource)
 
 bool IsHashableTopMip(const D3D12_RESOURCE_DESC &desc)
 {
-	return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
-		desc.SampleDesc.Count == 1 &&
-		DX12TextureHashUtils::Texture2DTopMipRowBytes(desc.Format, static_cast<UINT>(desc.Width));
+	if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D)
+		return DX12TextureHashUtils::Texture2DTopMipRowBytes(desc.Format, static_cast<UINT>(desc.Width)) != 0;
+	if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D)
+		return desc.SampleDesc.Count == 1 &&
+			DX12TextureHashUtils::Texture2DTopMipRowBytes(desc.Format, static_cast<UINT>(desc.Width)) != 0;
+	if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+		return desc.DepthOrArraySize > 0 &&
+			DX12TextureHashUtils::Texture2DTopMipRowBytes(desc.Format, static_cast<UINT>(desc.Width)) != 0;
+	return false;
 }
 
 // Sample the same source bytes as the game's top-mip write. For a partial
@@ -519,7 +526,11 @@ bool CaptureTexture(ID3D12GraphicsCommandList *list, ID3D12Resource *target,
 		if (sourcePitch < capture.rowBytes || !capture.rows)
 			return false;
 		capture.footprint.Footprint.RowPitch = sourcePitch;
-		capture.size = static_cast<UINT64>(capture.rows - 1) * sourcePitch + capture.rowBytes;
+		const UINT depth = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D && desc.DepthOrArraySize ?
+			static_cast<UINT>(desc.DepthOrArraySize) : 1u;
+		const UINT64 slicePitch = static_cast<UINT64>(capture.rows) * sourcePitch;
+		capture.size = static_cast<UINT64>(depth - 1) * slicePitch +
+			static_cast<UINT64>(capture.rows - 1) * sourcePitch + capture.rowBytes;
 	}
 	if (!Reserve(*record, capture))
 		return false;
@@ -568,6 +579,11 @@ void DX12ReadbackRecordTextureCopy(ID3D12GraphicsCommandList *list, ID3D12Resour
 	const auto desc = target->GetDesc();
 	if (!IsHashableTopMip(desc))
 		return;
+	// [Rendering] track_texture_updates=0 preserves the initial texture hash once
+	// established, while still hashing the initial D3D12 upload (no pInitialData).
+	if (DX12HotPathState::trackTextureUpdates.load(std::memory_order_relaxed) == 0 &&
+		DX12HasCachedTextureHash(target))
+		return;
 	constexpr UINT64 captureFlags = DX12HotPathState::FLAG_HUNT_ENABLED |
 		DX12HotPathState::FLAG_FRAME_ANALYSIS_ACTIVE | DX12HotPathState::FLAG_SHADER_DUMP_ACTIVE;
 	if (!DX12StageGates::Enabled(DX12StageGates::Gate::TextureHashEager) &&
@@ -596,16 +612,23 @@ void DX12ReadbackRecordTextureCopy(ID3D12GraphicsCommandList *list, ID3D12Resour
 		depth = source.PlacedFootprint.Footprint.Depth;
 	} else {
 		const auto srcDesc = source.pResource->GetDesc();
-		if (srcDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || !srcDesc.MipLevels) {
+		if ((srcDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE1D &&
+		     srcDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+		     srcDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D) || !srcDesc.MipLevels) {
 			DeferTexture(list, target);
 			return;
 		}
 		const UINT mip = source.SubresourceIndex % srcDesc.MipLevels;
 		width = (std::max)(UINT64(1), srcDesc.Width >> mip);
-		height = (std::max)(1u, srcDesc.Height >> mip);
-		depth = 1;
+		height = srcDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D ?
+			1u : (std::max)(1u, srcDesc.Height >> mip);
+		depth = srcDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ?
+			(std::max)(1u, static_cast<UINT>(srcDesc.DepthOrArraySize) >> mip) : 1u;
 	}
-	if (!x && !y && !z && width == desc.Width && height == desc.Height && depth == 1 &&
+	const UINT expectedHeight = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D ? 1u : desc.Height;
+	const UINT expectedDepth = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ?
+		static_cast<UINT>(desc.DepthOrArraySize) : 1u;
+	if (!x && !y && !z && width == desc.Width && height == expectedHeight && depth == expectedDepth &&
 		(!buffer || !box || (!box->left && !box->top && !box->front))) {
 		const UINT pitch = buffer ? source.PlacedFootprint.Footprint.RowPitch : 0;
 		if (CaptureTexture(list, target, desc, pitch, [&](const auto &dst, UINT64 size) {

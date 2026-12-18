@@ -730,10 +730,11 @@ std::shared_ptr<const DX12DispatchCommandPlan> DX12ModCompileDispatchCommands(
 			plan.direct = nullptr;
 	}
 	// Pin the rules from the same publication as the command lists through both phases.
-	if (plan.direct || hasRegex)
+	const bool hasAutoCheck = DX12HotPathState::autoCheckComputeActive.load(std::memory_order_relaxed);
+	if (plan.direct || hasRegex || hasAutoCheck)
 		plan.textureRules = SnapshotCommandExecutionRuntimeShared();
 	ReleaseSRWLockExclusive(&gModLock);
-	if (!plan.direct && !hasRegex)
+	if (!plan.direct && !hasRegex && !hasAutoCheck)
 		return {};
 	return std::make_shared<const DX12DispatchCommandPlan>(std::move(plan));
 }
@@ -862,7 +863,8 @@ static void RunDispatchCommandsInternal(const DX12DispatchCommandPlan &plan, ID3
 	const std::function<void()> *issueIndirectGame)
 {
 	const auto *regex = plan.LinkedRegex(explicitStages);
-	if ((!plan.direct && (!regex || regex->roots.empty())) || !DX12CommandPhaseCurrent(plan.generation)) {
+	const bool hasAutoCheck = plan.textureRules && !plan.textureRules->autoCheckComputeSlots.empty();
+	if ((!plan.direct && (!regex || regex->roots.empty()) && !hasAutoCheck) || !DX12CommandPhaseCurrent(plan.generation)) {
 		issueGame(nullptr);
 		return;
 	}
@@ -1190,6 +1192,22 @@ static void RunDispatchCommandsInternal(const DX12DispatchCommandPlan &plan, ID3
 					break;
 	};
 	phase(false);
+	if (!skip && hasAutoCheck) {
+		DrawCallParameters autoCall{callType};
+		autoCall.IndirectOffset = argumentOffset;
+		autoCall.ThreadGroupCountX = x;
+		autoCall.ThreadGroupCountY = y;
+		autoCall.ThreadGroupCountZ = z;
+		auto &executor = recording.Executor(autoCall);
+		recording.dummyReplacement.skip = false;
+		executor.RunAutoCheckTextureSlots(true);
+		if (recording.dummyReplacement.skip)
+			skip = true;
+		if (!shader && !executor.mComputeResources.empty()) {
+			for (const auto &[slotKey, ref] : executor.mComputeResources)
+				callerResources.insert_or_assign(slotKey, ref);
+		}
+	}
 	if (!skip) {
 		if (pendingUavWrites) {
 			OrderCallerUavs(list);
@@ -1208,8 +1226,20 @@ static void RunDispatchCommandsInternal(const DX12DispatchCommandPlan &plan, ID3
 			issueGame(&bound);
 		}
 	}
-	if (DX12CommandPhaseCurrent(plan.generation))
+	if (DX12CommandPhaseCurrent(plan.generation)) {
 		phase(true);
+		if (!recording.dummyReplacement.queuedPostTextureOverrides.empty()) {
+			DrawCallParameters postCall{callType};
+			postCall.IndirectOffset = argumentOffset;
+			postCall.ThreadGroupCountX = x;
+			postCall.ThreadGroupCountY = y;
+			postCall.ThreadGroupCountZ = z;
+			auto &executor = recording.Executor(postCall);
+			const auto queued = std::move(recording.dummyReplacement.queuedPostTextureOverrides);
+			for (const auto &item : queued)
+				executor.RunQueuedPostTextureOverride(item);
+		}
+	}
 	if (plan.preSkin && preSkinFailed)
 		plan.preSkin->output = {};
 	if (pendingUavWrites)

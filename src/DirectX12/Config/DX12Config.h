@@ -3554,6 +3554,8 @@ struct TextureMatchViewContext
 {
 	uint32_t extraBindFlags = 0;
 	uint32_t extraMiscFlags = 0;
+	uint32_t extraCpuAccessFlags = 0;
+	bool hasExtraCpuAccessFlags = false;
 	uint32_t structureByteStride = 0;
 	uint64_t uavByteWidth = 0;
 	bool hasUavByteWidth = false;
@@ -3575,7 +3577,8 @@ public:
 		}
 	}
 
-	static size_t UsagesForResource(UINT heapType, const D3D12_RESOURCE_DESC &desc, Usage (&out)[2])
+	static size_t UsagesForResource(UINT heapType, const D3D12_RESOURCE_DESC &desc, Usage (&out)[2],
+		D3D12_CPU_PAGE_PROPERTY cpuPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN)
 	{
 		switch (heapType) {
 		case D3D12_HEAP_TYPE_DEFAULT: {
@@ -3596,8 +3599,34 @@ public:
 		case D3D12_HEAP_TYPE_READBACK:
 			out[0] = Staging;
 			return 1;
+		case D3D12_HEAP_TYPE_CUSTOM:
+			if (cpuPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK) {
+				out[0] = Staging;
+				out[1] = Dynamic;
+				return 2;
+			}
+			if (cpuPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE) {
+				out[0] = Dynamic;
+				return 1;
+			}
+			return 0;
 		default:
 			return 0;
+		}
+	}
+
+	static uint32_t InferCpuAccessFlags(UINT heapType, const TextureMatchViewContext &viewCtx)
+	{
+		if (viewCtx.hasExtraCpuAccessFlags)
+			return viewCtx.extraCpuAccessFlags;
+		switch (heapType) {
+		case D3D12_HEAP_TYPE_UPLOAD:
+		case D3D12_HEAP_TYPE_GPU_UPLOAD:
+			return static_cast<uint32_t>(ResourceCPUAccessFlags::WRITE);
+		case D3D12_HEAP_TYPE_READBACK:
+			return static_cast<uint32_t>(ResourceCPUAccessFlags::READ);
+		default:
+			return 0u;
 		}
 	}
 
@@ -3638,6 +3667,8 @@ public:
 	uint32_t bindValue = 0;
 	uint32_t miscMask = 0;
 	uint32_t miscValue = 0;
+	uint32_t cpuAccessMask = 0;
+	uint32_t cpuAccessValue = 0;
 
 	bool SetBindFlags(const std::wstring &setting)
 	{
@@ -3679,8 +3710,6 @@ public:
 
 	bool SupportsType(D3D12_RESOURCE_DIMENSION dimension) const
 	{
-		if ((usage == Dynamic || usage == Staging) && dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
-			return false;
 		if (type != D3D12_RESOURCE_DIMENSION_UNKNOWN && dimension != type)
 			return false;
 		using Op = migoto::FuzzyMatchOp;
@@ -3710,6 +3739,8 @@ public:
 		if (bindMask && (InferBindFlags(desc, heapType, viewCtx.extraBindFlags) & bindMask) != bindValue)
 			return false;
 		if (miscMask && (InferMiscFlags(desc, viewCtx) & miscMask) != miscValue)
+			return false;
+		if (cpuAccessMask && (InferCpuAccessFlags(heapType, viewCtx) & cpuAccessMask) != cpuAccessValue)
 			return false;
 		const auto operand = [&](migoto::FuzzyMatchOperandType field, unsigned value) {
 			using Field = migoto::FuzzyMatchOperandType;
@@ -4626,13 +4657,14 @@ inline void MigotoTextureOverrideParser::ParseSections(
 					warnings->push_back(cpuAccessEntry->sourcePath + L":" + std::to_wstring(cpuAccessEntry->lineNumber) +
 						L" invalid match_cpu_access_flags=" + cpuAccessEntry->value + L" in [" + config.originalSection + L"]");
 			} else {
-				// Each heap usage has fixed CPU access semantics. Eliminate an
-				// impossible mask before building the draw-time candidate lists.
-				const unsigned access =
-					dimensions.usage == TextureDimensionMatch::Dynamic ? static_cast<unsigned>(ResourceCPUAccessFlags::WRITE) :
-					dimensions.usage == TextureDimensionMatch::Staging ? static_cast<unsigned>(ResourceCPUAccessFlags::READ) : 0u;
-				if ((access & mask) != value)
+				dimensions.cpuAccessMask = mask;
+				dimensions.cpuAccessValue = value;
+				// Default and Immutable heaps never grant CPU access.
+				if ((dimensions.usage == TextureDimensionMatch::Default ||
+				     dimensions.usage == TextureDimensionMatch::Immutable) &&
+				    (0u & mask) != value) {
 					validDimensions = false;
+				}
 			}
 		} else if (cpuAccessEntry && hasHash && warnings) {
 			warnings->push_back(L"Both hash and match_cpu_access_flags in [" + config.originalSection + L"]; using hash");
@@ -4690,6 +4722,11 @@ inline void MigotoTextureOverrideParser::ParseSections(
 			config.uavByteStride = 0;
 			config.overrideNumElements = 0;
 		} else {
+			if (!config.overrideByteWidth && config.overrideVertexCount && !config.overrideByteStride && warnings) {
+				warnings->push_back(L"Failed to detect stride for override_vertex_count=" +
+					std::to_wstring(config.overrideVertexCount) +
+					L", please set override_byte_stride in [" + config.originalSection + L"]");
+			}
 			if (!config.overrideByteWidth && config.overrideByteStride && config.overrideVertexCount) {
 				config.overrideByteWidth =
 					static_cast<uint64_t>(config.overrideByteStride) * config.overrideVertexCount;
@@ -4702,6 +4739,8 @@ inline void MigotoTextureOverrideParser::ParseSections(
 				config.overrideNumElements = config.overrideByteWidth / config.uavByteStride;
 			else if (config.overrideVertexCount && config.overrideByteWidth)
 				config.overrideNumElements = config.overrideVertexCount;
+			else if (config.overrideByteStride && config.overrideByteWidth)
+				config.overrideNumElements = config.overrideByteWidth / config.overrideByteStride;
 		}
 		const bool hasDrawContextMatch =
 			config.hasMatchVertexCount || config.hasMatchIndexCount ||

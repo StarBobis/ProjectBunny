@@ -251,7 +251,8 @@ float DX12EvaluateBufferRegionOrSpatialHash(ID3D12Device *device, ID3D12Graphics
 	const migoto::BufferHashQuery &query, const DrawCallParameters *call, const DX12ThisTargetInfo *thisTarget = nullptr);
 float DX12EvaluateHammingDistanceForTexture(ID3D12Device *device, ID3D12Resource *texture,
 	DXGI_FORMAT srvFormat, D3D12_RESOURCE_STATES fallbackState, bool hasFallbackState,
-	std::wstring_view iniNamespace, std::wstring_view argName);
+	std::wstring_view iniNamespace, std::wstring_view argName,
+	UINT mostDetailedMip = 0, UINT mipLevels = UINT_MAX);
 float DX12EvaluateHammingDistance(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	const DX12CustomComputeSession *session, const DX12DispatchSlotMap *computeResources,
 	std::wstring_view targetName, std::wstring_view iniNamespace, std::wstring_view argName,
