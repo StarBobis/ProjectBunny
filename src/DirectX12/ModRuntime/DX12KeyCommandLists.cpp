@@ -1,5 +1,91 @@
 #include "DX12ModRuntimeInternal.h"
 
+namespace {
+class DX12KeyEvalContext
+{
+public:
+	explicit DX12KeyEvalContext(IDXGISwapChain *chain) : mSwapChain(chain) {}
+
+	ID3D12Device *EnsureDevice()
+	{
+		if (!mDevice && mSwapChain)
+			mSwapChain->GetDevice(IID_PPV_ARGS(&mDevice));
+		return mDevice.Get();
+	}
+
+	static std::optional<float> ResourceProperty(const void *context, const std::wstring &name,
+		std::wstring_view iniNamespace, migoto::ResourceProperty property)
+	{
+		auto *ctx = const_cast<DX12KeyEvalContext *>(static_cast<const DX12KeyEvalContext *>(context));
+		if (property == migoto::ResourceProperty::MatchFormat)
+			return DX12CpuResourceMatchFormat(context, name, iniNamespace, property);
+		return DX12ReadNamedResourceProperty(ctx ? ctx->EnsureDevice() : nullptr, nullptr, nullptr, name, iniNamespace, property);
+	}
+
+	static float TargetIdentity(const void *context, std::wstring_view targetName, std::wstring_view iniNamespace)
+	{
+		auto *ctx = const_cast<DX12KeyEvalContext *>(static_cast<const DX12KeyEvalContext *>(context));
+		return DX12EvaluateTargetIdentity(ctx ? ctx->EnsureDevice() : nullptr, nullptr, nullptr, nullptr, targetName, iniNamespace);
+	}
+
+	static float OutputProperty(const void *, std::wstring_view targetName, migoto::ResourceProperty property)
+	{
+		return DX12EvaluateOutputProperty(nullptr, targetName, property);
+	}
+
+	static float RegionHash(const void *context, std::wstring_view targetName, std::wstring_view iniNamespace,
+		const migoto::BufferHashQuery &query, const DrawCallParameters *call)
+	{
+		auto *ctx = const_cast<DX12KeyEvalContext *>(static_cast<const DX12KeyEvalContext *>(context));
+		return DX12EvaluateBufferRegionOrSpatialHash(ctx ? ctx->EnsureDevice() : nullptr, nullptr, nullptr, nullptr,
+			targetName, iniNamespace, query, call);
+	}
+
+	static float HammingDistance(const void *context, std::wstring_view targetName, std::wstring_view iniNamespace,
+		std::wstring_view argName, const DrawCallParameters *)
+	{
+		auto *ctx = const_cast<DX12KeyEvalContext *>(static_cast<const DX12KeyEvalContext *>(context));
+		return DX12EvaluateHammingDistance(ctx ? ctx->EnsureDevice() : nullptr, nullptr, nullptr, nullptr,
+			targetName, iniNamespace, argName);
+	}
+
+	static float TargetTextureFilter(void *context, std::wstring_view targetName, std::wstring_view iniNamespace, bool candidateOnly)
+	{
+		auto *ctx = static_cast<DX12KeyEvalContext *>(context);
+		const DrawCallParameters emptyCall{};
+		return DX12EvaluateTargetTextureFilter(ctx ? ctx->EnsureDevice() : nullptr, nullptr, nullptr, nullptr,
+			targetName, iniNamespace, emptyCall, candidateOnly);
+	}
+
+private:
+	IDXGISwapChain *mSwapChain = nullptr;
+	Microsoft::WRL::ComPtr<ID3D12Device> mDevice;
+};
+
+class DX12KeyVmContextScope
+{
+public:
+	DX12KeyVmContextScope(Bunny::CpuCommandLists &lists, DX12KeyEvalContext *ctx) : mLists(lists)
+	{
+		for (auto &[name, list] : mLists) {
+			list.vm.resourceContext = ctx;
+			list.vm.drawContext = ctx;
+		}
+	}
+
+	~DX12KeyVmContextScope()
+	{
+		for (auto &[name, list] : mLists) {
+			list.vm.resourceContext = nullptr;
+			list.vm.drawContext = nullptr;
+		}
+	}
+
+private:
+	Bunny::CpuCommandLists &mLists;
+};
+} // namespace
+
 Bunny::CpuCommandLists BuildKeyCommandLists(const Bunny::IniDocument &ini,
 	const std::vector<Bunny::MigotoKeyBindingUtils::Binding> &bindings, const Bunny::Presets &presets)
 {
@@ -20,8 +106,14 @@ Bunny::CpuCommandLists BuildKeyCommandLists(const Bunny::IniDocument &ini,
 		return std::ranges::any_of(item.second.pre, setsStage) || std::ranges::any_of(item.second.post, setsStage);
 	});
 	for (auto &[name, list] : lists) {
-		list.vm.resourceDeclared = DX12CpuResourceMatchFormatDeclared;
-		list.vm.resourceProperty = DX12CpuResourceMatchFormat;
+		list.vm.resourceDeclared = DX12NamedResourceDeclared;
+		list.vm.resourceProperty = DX12KeyEvalContext::ResourceProperty;
+		list.vm.targetIdentity = DX12KeyEvalContext::TargetIdentity;
+		list.vm.outputProperty = DX12KeyEvalContext::OutputProperty;
+		list.vm.regionHash = DX12KeyEvalContext::RegionHash;
+		list.vm.hammingDistance = DX12KeyEvalContext::HammingDistance;
+		list.vm.targetTextureFilter = DX12KeyEvalContext::TargetTextureFilter;
+		list.vm.targetPoolIndex = DX12EvaluateTargetPoolIndex;
 	}
 	return lists;
 }
@@ -29,6 +121,8 @@ Bunny::CpuCommandLists BuildKeyCommandLists(const Bunny::IniDocument &ini,
 bool DX12CommandListExecutor::RunKeyCommandPhase(const std::wstring &name, bool post, unsigned depth, IDXGISwapChain *swapChain)
 {
 	Microsoft::WRL::ComPtr<ID3D12Device> device;
+	DX12KeyEvalContext evalCtx(swapChain);
+	DX12KeyVmContextScope ctxScope(gKeyCommandLists, &evalCtx);
 	const auto generation = DX12ModGetReloadGenerationFast();
 	const auto *snapshot = LoadCommandExecutionRuntimeSnapshot();
 	const auto *limits = snapshot ? snapshot->frameLimits.get() : nullptr;

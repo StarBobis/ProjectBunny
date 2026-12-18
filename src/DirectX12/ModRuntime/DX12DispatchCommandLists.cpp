@@ -700,6 +700,10 @@ static void RunIndirectScalarCommands(UINT64 generation, ID3D12GraphicsCommandLi
 				vm.shaderReflection = [](const void *ctx, MigotoCommandVmUtils::SrvStage stage, migoto::ShaderReflectionProperty property, int slot) {
 					return DX12ReadBoundShaderReflection(*static_cast<ID3D12GraphicsCommandList *const *>(ctx), stage, property, slot);
 				};
+				vm.rtDimension = [](const void *ctx, bool height) {
+					return DX12ReadBoundRtDimension(*static_cast<ID3D12GraphicsCommandList *const *>(ctx), nullptr, false, height);
+				};
+				vm.targetPoolIndex = DX12EvaluateTargetPoolIndex;
 			}
 		}
 		return it->second;
@@ -810,9 +814,19 @@ static void RunDispatchCommandsInternal(const DX12DispatchCommandPlan &plan, ID3
 			vm.call.ThreadGroupCountZ = z;
 			vm.resourceContext = &recording;
 			vm.drawContext = &recording;
+			vm.rtDimension = [](const void *ctx, bool height) {
+				return DX12ReadBoundRtDimension(static_cast<const DispatchRecording *>(ctx)->list, nullptr, false, height);
+			};
 			vm.textureFilter = [](void *ctx, MigotoCommandVmUtils::SrvStage stage, unsigned slot, bool candidateOnly) {
 				return static_cast<DispatchRecording *>(ctx)->TextureFilter(stage, slot, candidateOnly);
 			};
+			vm.targetTextureFilter = [](void *ctx, std::wstring_view targetName, std::wstring_view iniNamespace, bool candidateOnly) {
+				const auto &rec = *static_cast<const DispatchRecording *>(ctx);
+				const DrawCallParameters call{DrawCall::Dispatch};
+				return DX12EvaluateTargetTextureFilter(rec.Device(), rec.list, rec.CurrentSession(), &rec.callerResources,
+					targetName, iniNamespace, call, candidateOnly);
+			};
+			vm.targetPoolIndex = DX12EvaluateTargetPoolIndex;
 			vm.shaderFilter = [](const void *ctx, size_t stage) {
 				return DX12ReadBoundShaderFilter(static_cast<const DispatchRecording *>(ctx)->list, stage);
 			};

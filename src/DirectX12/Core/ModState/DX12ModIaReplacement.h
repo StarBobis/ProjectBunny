@@ -235,6 +235,10 @@ public:
 		uint32_t matchedHash = 0;
 		uint32_t resourceHash = 0;
 		uint32_t descriptorHash = 0;
+		std::optional<Bunny::CommandListTarget> thisTarget;
+		Microsoft::WRL::ComPtr<ID3D12Resource> thisResource;
+		DXGI_FORMAT thisFormat = DXGI_FORMAT_UNKNOWN;
+		uint32_t thisExtraBindFlags = 0;
 	};
 	void AddQueuedPostTextureOverride(const QueuedTextureOverridePost &queued)
 	{
@@ -246,7 +250,15 @@ public:
 			    existing.compute != queued.compute ||
 			    existing.matchedHash != queued.matchedHash ||
 			    existing.resourceHash != queued.resourceHash ||
-			    existing.descriptorHash != queued.descriptorHash) {
+			    existing.descriptorHash != queued.descriptorHash ||
+			    existing.thisResource.Get() != queued.thisResource.Get() ||
+			    existing.thisTarget.has_value() != queued.thisTarget.has_value()) {
+				continue;
+			}
+			if (existing.thisTarget && queued.thisTarget &&
+			    (existing.thisTarget->kind != queued.thisTarget->kind ||
+			     existing.thisTarget->stage != queued.thisTarget->stage ||
+			     existing.thisTarget->slot != queued.thisTarget->slot)) {
 				continue;
 			}
 			if (!existing.hasThisSrvTarget)

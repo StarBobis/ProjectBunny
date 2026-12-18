@@ -38,6 +38,9 @@ enum class BufferRegionHashKind { RegionHash, SpatialHash };
 struct BufferHashQuery {
 	BufferRegionHashKind kind = BufferRegionHashKind::RegionHash;
 	double args[4] = {};
+	bool hasRegion = false;
+	double regionOffset = 0.0;
+	double regionLength = 0.0;
 };
 enum class FilterProperty : std::uint8_t { Identity = 0, Format = 1, Confidence = 2 };
 

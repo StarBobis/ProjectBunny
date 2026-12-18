@@ -215,7 +215,7 @@ void TestPresentTextureRingPool(ID3D12Device *device, ID3D12CommandQueue *queue,
 		commands += "[PoolFirst]\nmatch_format=\nmatch_format=DXGI_FORMAT_R32_UINT\nmatch_format=R16_UINT\n"
 			"[PoolInvalid]\noriginal_format=R16_UINT\nmatch_format=INVALID_FORMAT\n"
 			"[PoolOmitted]\npool_size=1\n"
-			"[Present]\n$releases=PoolShape[0]->offset\n$releases=PoolPaint[0]->unknownprop\n"
+			"[Present]\n$releases=PoolShape[0]->badprop\n$releases=PoolPaint[0]->unknownprop\n"
 			"ResourceSelected=ref PoolShape[-1]\npost run=CustomShaderShow\n";
 		load(commands.c_str(), DX12ModLoadReason::UserReload);
 		const auto capacity = changed ? 7 : 2;

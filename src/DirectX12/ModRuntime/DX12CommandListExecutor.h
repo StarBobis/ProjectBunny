@@ -416,6 +416,28 @@ public:
 		bool saved = false;
 	};
 
+	class ThisMatchScope
+	{
+	public:
+		ThisMatchScope(const DX12TextureOverrideMatch **slot, const DX12TextureOverrideMatch *next)
+			: mSlot(slot),
+			  mPrevious(slot ? *slot : nullptr)
+		{
+			if (mSlot)
+				*mSlot = next;
+		}
+
+		~ThisMatchScope()
+		{
+			if (mSlot)
+				*mSlot = mPrevious;
+		}
+
+	private:
+		const DX12TextureOverrideMatch **mSlot = nullptr;
+		const DX12TextureOverrideMatch *mPrevious = nullptr;
+	};
+
 	class CallerGraphicsScope
 	{
 	public:
@@ -516,8 +538,17 @@ public:
 			return static_cast<const DX12CommandListExecutor *>(context)->ReadHammingDistance(targetName, iniNamespace, argName);
 		};
 		mVm.drawContext = this;
+		mVm.rtDimension = [](const void *context, bool height) {
+			return static_cast<const DX12CommandListExecutor *>(context)->ReadRtDimension(height);
+		};
 		mVm.textureFilter = [](void *context, MigotoCommandVmUtils::SrvStage stage, unsigned slot, bool candidateOnly) {
 			return static_cast<DX12CommandListExecutor *>(context)->ReadTextureFilter(stage, slot, candidateOnly);
+		};
+		mVm.targetTextureFilter = [](void *context, std::wstring_view targetName, std::wstring_view iniNamespace, bool candidateOnly) {
+			return static_cast<DX12CommandListExecutor *>(context)->ReadTargetTextureFilter(targetName, iniNamespace, candidateOnly);
+		};
+		mVm.targetPoolIndex = [](const void *context, std::wstring_view targetName, std::wstring_view iniNamespace) {
+			return static_cast<const DX12CommandListExecutor *>(context)->ReadTargetPoolIndex(targetName, iniNamespace);
 		};
 		mVm.drawHasOverride = [](void *context) {
 			return static_cast<DX12CommandListExecutor *>(context)->ReadDrawHasOverride();
@@ -709,6 +740,10 @@ public:
 		queued.matchedHash = match.matchedHash;
 		queued.resourceHash = match.resourceHash;
 		queued.descriptorHash = match.descriptorHash;
+		queued.thisTarget = match.thisTarget;
+		queued.thisResource = match.thisResource;
+		queued.thisFormat = match.thisFormat;
+		queued.thisExtraBindFlags = match.thisExtraBindFlags;
 		mReplacement->AddQueuedPostTextureOverride(queued);
 	}
 
@@ -741,6 +776,11 @@ public:
 		match.matchedHash = queued.matchedHash;
 		match.resourceHash = queued.resourceHash;
 		match.descriptorHash = queued.descriptorHash;
+		match.thisTarget = queued.thisTarget;
+		match.thisResource = queued.thisResource;
+		match.thisFormat = queued.thisFormat;
+		match.thisExtraBindFlags = queued.thisExtraBindFlags;
+		ThisMatchScope thisScope(&mCurrentThisMatch, &match);
 		if (!queued.config->actions.empty()) {
 			if (!RunActions(queued.config->actions, 0, true, &match, nullptr, true))
 				return false;
@@ -1689,6 +1729,10 @@ public:
 		}
 		if (hash == 0 && summary && summary->huntHash)
 			hash = summary->huntHash;
+		if (hash == 0 && resource)
+			DX12TryGetTextureHash(DX12WrapperRuntimeUtils::UnwrapResource(resource), &hash);
+		if (hash == 0 && summary && summary->resource && summary->hasResourceDesc && mDevice)
+			hash = DX12TextureHashUtils::DescriptorHuntHash(mDevice, *summary);
 		if (hash == 0 && hasDesc && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D)
 			hash = DX12TextureHashUtils::Dx11StyleTexture2DDescHash(desc, 0);
 		const auto &call = mVm.call;
@@ -1795,6 +1839,8 @@ public:
 			m.postRuntimeEffect = true;
 			m.matchedHash = hash;
 			m.descriptorHash = hash;
+			m.thisResource = resource;
+			m.thisFormat = summary ? static_cast<DXGI_FORMAT>(summary->viewFormat) : DXGI_FORMAT_UNKNOWN;
 			matches->push_back(std::move(m));
 		}
 		return !matches->empty();
@@ -1939,6 +1985,7 @@ public:
 		const Bunny::TextureOverrideConfig *config = match.config;
 		if (!mReplacement || depth > 16 || !config)
 			return true;
+		ThisMatchScope thisScope(&mCurrentThisMatch, &match);
 		BoolScope directDescriptorSkipScope(
 			&mSkipDirectDescriptorTargetsActive,
 			false);
@@ -2226,7 +2273,9 @@ public:
 		matches.swap(mTargetMatchScratch);
 		DX12_PROF_STAGE_SCOPE(DrawTextureOverrideMatchedCommands);
 		bool completed = true;
-		for (const DX12TextureOverrideMatch &match : matches) {
+		for (DX12TextureOverrideMatch &match : matches) {
+			if (!match.thisTarget)
+				match.thisTarget = target;
 			if (explicitPostBoth) {
 				if (!RunTextureOverride(match, depth + 1, false, false) ||
 					!RunTextureOverride(match, depth + 1, true, true)) {
@@ -2360,6 +2409,33 @@ public:
 
 	bool ReadDrawHasOverride();
 	float ReadTextureFilter(Bunny::CommandListShaderStage stage, unsigned slot, bool candidateOnly);
+	float ReadTargetTextureFilter(std::wstring_view targetName, std::wstring_view iniNamespace, bool candidateOnly);
+	float ReadRtDimension(bool height) const
+	{
+		if (mUnbindRenderTargets)
+			return -1.0f;
+		if ((mOutputOverride.rtMask & 1u) != 0)
+			return DX12ReadBoundRtDimension(mCommandList, mOutputOverride.rtResources[0].Get(), true, height);
+		const bool hasOverride = mReplacement && mReplacement->outputOverride &&
+			(mReplacement->outputOverride->rtMask & 1u) != 0;
+		ID3D12Resource *overrideRt0 = hasOverride ? mReplacement->outputOverride->rtResources[0].Get() : nullptr;
+		return DX12ReadBoundRtDimension(mCommandList, overrideRt0, hasOverride, height);
+	}
+	float ReadTargetPoolIndex(std::wstring_view targetName, std::wstring_view iniNamespace) const
+	{
+		if (targetName.size() >= 8 && _wcsnicmp(targetName.data(), L"resource", 8) == 0) {
+			const auto scoped = Bunny::MigotoCommandListParserText::ResolveResourceReference(
+				std::wstring(targetName), std::wstring(iniNamespace));
+			bool wasDrawLocal = false;
+			const auto resolved = ResolveLocalResourceAlias(scoped, &wasDrawLocal);
+			if (wasDrawLocal) {
+				if (!resolved.empty() && resolved.front() == L'\x1f')
+					return DX12EvaluateTargetPoolIndex(this, resolved, {});
+				return -2.0f;
+			}
+		}
+		return DX12EvaluateTargetPoolIndex(this, targetName, iniNamespace);
+	}
 	bool SlotHasDrawOverride(const DX12CommandExecutionRuntimeSnapshot &snapshot, const Bunny::CommandListTarget &target);
 	const std::vector<DX12ResolvedGraphicsSrvBinding> *ResolveTargetBindings(
 		const DX12CommandExecutionRuntimeSnapshot &snapshot, const Bunny::CommandListTarget &target,
@@ -3056,11 +3132,135 @@ public:
 		return DX12BoundSrvProperty(mCommandList, stage, slot, property);
 	}
 
+	static std::wstring FormatCommandListTargetName(const Bunny::CommandListTarget &target)
+	{
+		switch (target.kind) {
+		case Bunny::CommandListTargetKind::IndexBuffer:
+			return L"ib";
+		case Bunny::CommandListTargetKind::VertexBuffer:
+			return L"vb" + std::to_wstring(target.slot);
+		case Bunny::CommandListTargetKind::RenderTarget:
+			return L"o" + std::to_wstring(target.slot);
+		case Bunny::CommandListTargetKind::DepthStencil:
+			return L"od";
+		case Bunny::CommandListTargetKind::StreamOutput:
+			return L"so" + std::to_wstring(target.slot);
+		case Bunny::CommandListTargetKind::ShaderResource:
+		case Bunny::CommandListTargetKind::ConstantBuffer:
+		case Bunny::CommandListTargetKind::UnorderedAccessView: {
+			const wchar_t *stagePrefix = nullptr;
+			switch (target.stage) {
+			case Bunny::CommandListShaderStage::Vertex: stagePrefix = L"vs-"; break;
+			case Bunny::CommandListShaderStage::Hull: stagePrefix = L"hs-"; break;
+			case Bunny::CommandListShaderStage::Domain: stagePrefix = L"ds-"; break;
+			case Bunny::CommandListShaderStage::Geometry: stagePrefix = L"gs-"; break;
+			case Bunny::CommandListShaderStage::Pixel: stagePrefix = L"ps-"; break;
+			case Bunny::CommandListShaderStage::Compute: stagePrefix = L"cs-"; break;
+			default: return {};
+			}
+			const wchar_t *slotPrefix = target.kind == Bunny::CommandListTargetKind::ConstantBuffer ? L"cb" :
+				(target.kind == Bunny::CommandListTargetKind::UnorderedAccessView ? L"u" : L"t");
+			return std::wstring(stagePrefix) + slotPrefix + std::to_wstring(target.slot);
+		}
+		default:
+			return {};
+		}
+	}
+
+	bool ResolveCurrentThisInfo(Microsoft::WRL::ComPtr<ID3D12Resource> &retained,
+		DX12ThisTargetInfo &outInfo, std::wstring &outTargetAlias) const
+	{
+		outInfo = {};
+		outTargetAlias.clear();
+		if (!mCurrentThisMatch)
+			return false;
+		if (mCurrentThisMatch->thisTarget) {
+			outTargetAlias = FormatCommandListTargetName(*mCurrentThisMatch->thisTarget);
+			if (!outTargetAlias.empty())
+				return true;
+		}
+		if (mCurrentThisMatch->thisResource) {
+			retained = mCurrentThisMatch->thisResource;
+			outInfo.resource = retained.Get();
+			outInfo.viewFormat = mCurrentThisMatch->thisFormat;
+			outInfo.extraBindFlags = mCurrentThisMatch->thisExtraBindFlags;
+			outInfo.huntHash = mCurrentThisMatch->matchedHash;
+			return true;
+		}
+		if (mCurrentThisMatch->hasThisSrvTarget) {
+			const auto &b = mCurrentThisMatch->thisSrvBinding;
+			if (b.rootDescriptor && b.gpuVirtualAddress) {
+				DX12BufferResourceSummary alloc{};
+				retained = DX12AcquireObservedBuffer(mDevice, mCommandList, b.gpuVirtualAddress, alloc);
+				if (!retained)
+					return false;
+				outInfo.resource = retained.Get();
+				outInfo.bufferOffset = alloc.resourceOffset;
+				outInfo.hasBufferOffset = true;
+				outInfo.extraBindFlags = static_cast<uint32_t>(CustomResourceBindFlags::SHADER_RESOURCE);
+				outInfo.huntHash = mCurrentThisMatch->matchedHash;
+				return true;
+			}
+			if (b.hasDescriptor && b.descriptor.resource) {
+				retained.Attach(DX12AcquireTrackedViewResource(b.descriptor.resource, b.descriptor.viewResourceGeneration));
+				if (!retained)
+					return false;
+				outInfo.resource = retained.Get();
+				outInfo.viewFormat = static_cast<DXGI_FORMAT>(b.descriptor.viewFormat);
+				outInfo.structureStride = b.descriptor.structureByteStride;
+				outInfo.bufferOffset = b.descriptor.bufferViewOffset;
+				outInfo.bufferBytes = b.descriptor.bufferViewBytes ? b.descriptor.bufferViewBytes : b.descriptor.viewSize;
+				outInfo.hasBufferOffset = b.descriptor.hasResourceDesc &&
+					b.descriptor.resourceDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+				outInfo.descriptorSummary = &b.descriptor;
+				outInfo.extraBindFlags = static_cast<uint32_t>(CustomResourceBindFlags::SHADER_RESOURCE);
+				outInfo.huntHash = mCurrentThisMatch->matchedHash ? mCurrentThisMatch->matchedHash : b.descriptor.huntHash;
+				outInfo.fallbackState = mCurrentThisMatch->compute ?
+					D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+				outInfo.hasFallbackState = true;
+				return true;
+			}
+		}
+		return false;
+	}
+
 	float ReadOutputProperty(std::wstring_view targetName, migoto::ResourceProperty property) const
 	{
 		const std::wstring key = Bunny::IniDocumentText::ToLower(std::wstring(targetName));
-		if (mReplacement && mReplacement->outputOverride) {
-			const auto &out = *mReplacement->outputOverride;
+		if (key == L"this") {
+			Microsoft::WRL::ComPtr<ID3D12Resource> retained;
+			DX12ThisTargetInfo thisInfo{};
+			std::wstring targetAlias;
+			const bool hasThis = ResolveCurrentThisInfo(retained, thisInfo, targetAlias);
+			if (hasThis && !targetAlias.empty()) {
+				if (targetAlias == L"ib")
+					return ReadIaProperty(std::nullopt, property, mVm.call);
+				if (targetAlias.size() > 2 && targetAlias.starts_with(L"vb")) {
+					uint32_t slot = 0;
+					if (MigotoIniCommandListUtils::ParseUnsignedSuffix(targetAlias, 2, &slot))
+						return ReadIaProperty(slot, property, mVm.call);
+				}
+				if (targetAlias.size() > 4 && targetAlias[2] == L'-') {
+					const bool cbv = targetAlias.compare(3, 2, L"cb") == 0;
+					const bool uav = targetAlias[3] == L'u';
+					const auto stage = Bunny::ShaderStageFromInitial(targetAlias[0]);
+					uint32_t slot = 0;
+					if (stage != MigotoCommandVmUtils::SrvStage::Unknown &&
+						MigotoIniCommandListUtils::ParseUnsignedSuffix(targetAlias, cbv ? 5 : 4, &slot)) {
+						if (!cbv && !uav)
+							return ReadBoundSrvProperty(stage, slot, property);
+						return DX12BoundCbvOrUavProperty(mDevice, mCommandList, stage, slot, property,
+							cbv ? migoto::BoundView::Cbv : migoto::BoundView::Uav, mComputeResources);
+					}
+				}
+				return ReadOutputProperty(targetAlias, property);
+			}
+			return DX12EvaluateOutputProperty(mCommandList, key, property, hasThis ? &thisInfo : nullptr);
+		}
+		const DX12ModIaReplacement::OutputOverrideState *activeOut = mOutputOverride.Any() ? &mOutputOverride :
+			(mReplacement && mReplacement->outputOverride ? mReplacement->outputOverride.get() : nullptr);
+		if (activeOut) {
+			const auto &out = *activeOut;
 			if (key == L"od" && out.hasDepth) {
 				ID3D12Resource *res = out.dsvResource.Get();
 				if (property == migoto::ResourceProperty::BindFlags)
@@ -3076,8 +3276,10 @@ public:
 				return DX12ViewProperty(res, DXGI_FORMAT_UNKNOWN, property);
 			}
 		}
-		if (mReplacement && mReplacement->streamOutputOverride && key.size() >= 3 && key.starts_with(L"so")) {
-			const auto &so = *mReplacement->streamOutputOverride;
+		const DX12ModIaReplacement::StreamOutputOverrideState *activeSo = mStreamOutputOverride.Any() ? &mStreamOutputOverride :
+			(mReplacement && mReplacement->streamOutputOverride ? mReplacement->streamOutputOverride.get() : nullptr);
+		if (activeSo && key.size() >= 3 && key.starts_with(L"so")) {
+			const auto &so = *activeSo;
 			uint32_t slot = 0;
 			if (MigotoIniCommandListUtils::ParseUnsignedSuffix(key, 2, &slot) &&
 				slot < D3D12_SO_BUFFER_SLOT_COUNT && (so.slotMask & (1u << slot))) {
@@ -3095,6 +3297,8 @@ public:
 		const std::wstring key = Bunny::IniDocumentText::ToLower(std::wstring(targetName));
 		if (key == L"null")
 			return 0.0f;
+		if (key == L"this")
+			return ReadOutputProperty(key, migoto::ResourceProperty::Identity);
 		if (key == L"ib")
 			return ReadIaProperty(std::nullopt, migoto::ResourceProperty::Identity, mVm.call);
 		if (key.size() > 2 && key.starts_with(L"vb")) {
@@ -3111,12 +3315,26 @@ public:
 		if (key == L"od" || (key.size() >= 2 && key[0] == L'o' && iswdigit(key[1])) ||
 			(key.size() >= 3 && key.starts_with(L"so") && iswdigit(key[2])))
 			return ReadOutputProperty(key, migoto::ResourceProperty::Identity);
+		if (MigotoIniCommandListUtils::StartsWithI(key, L"resource")) {
+			return ReadNamedResourceProperty(std::wstring(targetName), iniNamespace, migoto::ResourceProperty::Identity).value_or(0.0f);
+		}
 		return DX12EvaluateTargetIdentity(mDevice, mCommandList, mComputeSession.get(), &mComputeResources, targetName, iniNamespace);
 	}
 
 	float ReadRegionHash(std::wstring_view targetName, std::wstring_view iniNamespace,
 		const migoto::BufferHashQuery &query, const DrawCallParameters *call) const
 	{
+		const std::wstring key = Bunny::IniDocumentText::ToLower(std::wstring(targetName));
+		if (key == L"this") {
+			Microsoft::WRL::ComPtr<ID3D12Resource> retained;
+			DX12ThisTargetInfo thisInfo{};
+			std::wstring targetAlias;
+			const bool hasThis = ResolveCurrentThisInfo(retained, thisInfo, targetAlias);
+			if (hasThis && !targetAlias.empty())
+				return ReadRegionHash(targetAlias, iniNamespace, query, call);
+			return DX12EvaluateBufferRegionOrSpatialHash(mDevice, mCommandList, mComputeSession.get(), &mComputeResources,
+				key, iniNamespace, query, call ? call : &mVm.call, hasThis ? &thisInfo : nullptr);
+		}
 		return DX12EvaluateBufferRegionOrSpatialHash(mDevice, mCommandList, mComputeSession.get(), &mComputeResources,
 			targetName, iniNamespace, query, call ? call : &mVm.call);
 	}
@@ -3129,6 +3347,16 @@ public:
 		const std::wstring key = Bunny::IniDocumentText::ToLower(std::wstring(targetName));
 		if (key == L"null")
 			return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+		if (key == L"this") {
+			Microsoft::WRL::ComPtr<ID3D12Resource> retained;
+			DX12ThisTargetInfo thisInfo{};
+			std::wstring targetAlias;
+			const bool hasThis = ResolveCurrentThisInfo(retained, thisInfo, targetAlias);
+			if (hasThis && !targetAlias.empty())
+				return ReadHammingDistance(targetAlias, iniNamespace, argName);
+			return DX12EvaluateHammingDistance(mDevice, mCommandList, mComputeSession.get(), &mComputeResources,
+				key, iniNamespace, argName, hasThis ? &thisInfo : nullptr);
+		}
 		// Check local graphics SRV overrides first so ps-t0 = ResourceX; ps-t0->HammingDistance(...) sees ResourceX.
 		if (key.size() > 4 && key[2] == L'-' && key[3] == L't') {
 			const auto stage = Bunny::ShaderStageFromInitial(key[0]);
@@ -3157,23 +3385,25 @@ public:
 			}
 		}
 		// Check local render-target / depth-stencil overrides.
-		if (mReplacement && mReplacement->outputOverride) {
-			if (key == L"od" && mReplacement->outputOverride->hasDepth) {
-				if (!mReplacement->outputOverride->dsvResource)
+		const DX12ModIaReplacement::OutputOverrideState *activeOut = mOutputOverride.Any() ? &mOutputOverride :
+			(mReplacement && mReplacement->outputOverride ? mReplacement->outputOverride.get() : nullptr);
+		if (activeOut) {
+			if (key == L"od" && activeOut->hasDepth) {
+				if (!activeOut->dsvResource)
 					return ResourcePropertyResult::RESOURCE_NOT_FOUND;
-				return DX12EvaluateHammingDistanceForTexture(mDevice, mReplacement->outputOverride->dsvResource.Get(),
-					DXGI_FORMAT_UNKNOWN, mReplacement->outputOverride->dsvRestoreState, true, iniNamespace, argName);
+				return DX12EvaluateHammingDistanceForTexture(mDevice, activeOut->dsvResource.Get(),
+					DXGI_FORMAT_UNKNOWN, activeOut->dsvRestoreState, true, iniNamespace, argName);
 			}
 			if (key.size() >= 2 && key[0] == L'o' && iswdigit(key[1])) {
 				uint32_t slot = 0;
 				if (MigotoIniCommandListUtils::ParseUnsignedSuffix(key, 1, &slot) &&
 					slot < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT &&
-					(mReplacement->outputOverride->rtMask & (1u << slot)) != 0) {
-					auto *res = mReplacement->outputOverride->rtResources[slot].Get();
+					(activeOut->rtMask & (1u << slot)) != 0) {
+					auto *res = activeOut->rtResources[slot].Get();
 					if (!res)
 						return ResourcePropertyResult::RESOURCE_NOT_FOUND;
 					return DX12EvaluateHammingDistanceForTexture(mDevice, res,
-						DXGI_FORMAT_UNKNOWN, mReplacement->outputOverride->rtRestoreStates[slot], true, iniNamespace, argName);
+						DXGI_FORMAT_UNKNOWN, activeOut->rtRestoreStates[slot], true, iniNamespace, argName);
 				}
 			}
 		}
@@ -5407,5 +5637,6 @@ public:
 	std::array<float, 4> mDynamicBlendFactor{1.f, 1.f, 1.f, 1.f};
 	unsigned mDynamicBlendFactorMask = 0;
 	std::shared_ptr<std::vector<DX12ModIaReplacement::DrawSrvTablePatch>> mOrderedGraphicsSrvPatches;
+	const DX12TextureOverrideMatch *mCurrentThisMatch = nullptr;
 	MigotoCommandVmUtils::State mVm;
 };

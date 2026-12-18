@@ -31,6 +31,7 @@ enum class CommandListShaderStage;
 
 namespace migoto { struct UavClearValues; }
 
+class DX12DescriptorSummary;
 struct DX12TextureView;
 class DX12CustomComputeSession;
 struct DX12GpuDrawGate;
@@ -202,20 +203,43 @@ float DX12BoundCbvOrUavProperty(ID3D12Device *device, ID3D12GraphicsCommandList 
 float DX12BoundSrvProperty(ID3D12GraphicsCommandList *list, Bunny::CommandListShaderStage stage, UINT slot, migoto::ResourceProperty property);
 float DX12AssignedComputeSrvProperty(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	const DX12CustomComputeSession *session, const DX12ComputeResourceRef &reference, migoto::ResourceProperty property, UINT callerSlot = UINT_MAX);
-float DX12EvaluateOutputProperty(ID3D12GraphicsCommandList *list, std::wstring_view targetName, migoto::ResourceProperty property);
+struct DX12ThisTargetInfo
+{
+	ID3D12Resource *resource = nullptr;
+	DXGI_FORMAT viewFormat = DXGI_FORMAT_UNKNOWN;
+	UINT structureStride = 0;
+	UINT64 bufferOffset = 0;
+	UINT64 bufferBytes = 0;
+	bool hasBufferOffset = false;
+	uint32_t extraBindFlags = 0;
+	uint32_t huntHash = 0;
+	const DX12DescriptorSummary *descriptorSummary = nullptr;
+	D3D12_RESOURCE_STATES fallbackState = D3D12_RESOURCE_STATE_COMMON;
+	bool hasFallbackState = false;
+};
+
+float DX12ReadBoundRtDimension(ID3D12GraphicsCommandList *list, ID3D12Resource *overrideRt0, bool hasOverrideRt0, bool height);
+float DX12EvaluateTargetPoolIndex(const void *, std::wstring_view targetName, std::wstring_view iniNamespace);
+float DX12EvaluateTargetTextureFilter(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	const DX12CustomComputeSession *session, const DX12DispatchSlotMap *computeResources,
+	std::wstring_view targetName, std::wstring_view iniNamespace,
+	const DrawCallParameters &call, bool candidateOnly, const DX12ThisTargetInfo *thisTarget = nullptr);
+float DX12EvaluateOutputProperty(ID3D12GraphicsCommandList *list, std::wstring_view targetName, migoto::ResourceProperty property,
+	const DX12ThisTargetInfo *thisTarget = nullptr);
 float DX12EvaluateTargetIdentity(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	const DX12CustomComputeSession *session, const DX12DispatchSlotMap *computeResources,
-	std::wstring_view targetName, std::wstring_view iniNamespace);
+	std::wstring_view targetName, std::wstring_view iniNamespace, const DX12ThisTargetInfo *thisTarget = nullptr);
 float DX12EvaluateBufferRegionOrSpatialHash(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	const DX12CustomComputeSession *session, const DX12DispatchSlotMap *computeResources,
 	std::wstring_view targetName, std::wstring_view iniNamespace,
-	const migoto::BufferHashQuery &query, const DrawCallParameters *call);
+	const migoto::BufferHashQuery &query, const DrawCallParameters *call, const DX12ThisTargetInfo *thisTarget = nullptr);
 float DX12EvaluateHammingDistanceForTexture(ID3D12Device *device, ID3D12Resource *texture,
 	DXGI_FORMAT srvFormat, D3D12_RESOURCE_STATES fallbackState, bool hasFallbackState,
 	std::wstring_view iniNamespace, std::wstring_view argName);
 float DX12EvaluateHammingDistance(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	const DX12CustomComputeSession *session, const DX12DispatchSlotMap *computeResources,
-	std::wstring_view targetName, std::wstring_view iniNamespace, std::wstring_view argName);
+	std::wstring_view targetName, std::wstring_view iniNamespace, std::wstring_view argName,
+	const DX12ThisTargetInfo *thisTarget = nullptr);
 
 bool DX12NamedResourceDeclared(const void *, const std::wstring &name, std::wstring_view iniNamespace, bool matchFormatOnly);
 bool DX12CpuResourceMatchFormatDeclared(const void *, const std::wstring &name, std::wstring_view iniNamespace, bool matchFormatOnly);

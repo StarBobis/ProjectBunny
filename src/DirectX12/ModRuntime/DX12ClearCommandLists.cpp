@@ -133,6 +133,19 @@ void ResolveClearViewSummary(
 	}
 }
 
+Microsoft::WRL::ComPtr<ID3D12Resource> AcquireClearViewResource(const DX12DescriptorSummary &summary)
+{
+	Microsoft::WRL::ComPtr<ID3D12Resource> res;
+	if (!summary.resource)
+		return res;
+	if (summary.viewResourceGeneration != 0) {
+		res.Attach(DX12AcquireTrackedViewResource(summary.resource, summary.viewResourceGeneration));
+	} else if (DX12RetainResource(summary.resource)) {
+		res.Attach(summary.resource);
+	}
+	return res;
+}
+
 bool RunClearThisTextureOverrides(
 	DX12ClearEventInvocation &inv,
 	bool eventPost,
@@ -214,6 +227,16 @@ bool RunClearThisTextureOverrides(
 	});
 	auto &executor = inv.EnsureExecutor({});
 	const auto runMatches = [&](bool overridePost) {
+		Microsoft::WRL::ComPtr<ID3D12Resource> retainedTarget;
+		if (inv.hasViewSummary)
+			retainedTarget = AcquireClearViewResource(inv.viewSummary);
+		uint32_t clearExtraFlags = 0;
+		if (inv.kind == DX12ClearEventKind::RenderTargetView)
+			clearExtraFlags = static_cast<uint32_t>(CustomResourceBindFlags::RENDER_TARGET);
+		else if (inv.kind == DX12ClearEventKind::DepthStencilView)
+			clearExtraFlags = static_cast<uint32_t>(CustomResourceBindFlags::DEPTH_STENCIL);
+		else
+			clearExtraFlags = static_cast<uint32_t>(CustomResourceBindFlags::UNORDERED_ACCESS);
 		for (const auto *config : matched) {
 			DX12TextureOverrideMatch match;
 			match.config = config;
@@ -221,6 +244,9 @@ bool RunClearThisTextureOverrides(
 			match.postRuntimeEffect = true;
 			match.matchedHash = inv.viewSummary.huntHash;
 			match.descriptorHash = inv.viewSummary.huntHash;
+			match.thisResource = retainedTarget;
+			match.thisFormat = static_cast<DXGI_FORMAT>(inv.viewSummary.viewFormat);
+			match.thisExtraBindFlags = clearExtraFlags;
 			inv.dummyReplacement.skip = false;
 			const bool completed = executor.RunTextureOverride(match, 1, overridePost, overridePost);
 			if (!eventPost && inv.dummyReplacement.skip)
@@ -236,6 +262,39 @@ bool RunClearThisTextureOverrides(
 	return runMatches(false) && runMatches(true);
 }
 
+bool FillClearThisTarget(const DX12ClearEventInvocation &inv, Microsoft::WRL::ComPtr<ID3D12Resource> &retained, DX12ThisTargetInfo &info)
+{
+	info = {};
+	if (!inv.hasViewSummary || !inv.viewSummary.resource)
+		return false;
+	retained = AcquireClearViewResource(inv.viewSummary);
+	if (!retained)
+		return false;
+	info.resource = retained.Get();
+	info.viewFormat = static_cast<DXGI_FORMAT>(inv.viewSummary.viewFormat);
+	info.structureStride = inv.viewSummary.structureByteStride;
+	info.bufferOffset = inv.viewSummary.bufferViewOffset;
+	info.bufferBytes = inv.viewSummary.bufferViewBytes ? inv.viewSummary.bufferViewBytes : inv.viewSummary.viewSize;
+	info.hasBufferOffset = inv.viewSummary.hasResourceDesc &&
+		inv.viewSummary.resourceDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+	info.descriptorSummary = &inv.viewSummary;
+	info.huntHash = inv.viewSummary.huntHash;
+	if (inv.kind == DX12ClearEventKind::RenderTargetView) {
+		info.extraBindFlags = static_cast<uint32_t>(CustomResourceBindFlags::RENDER_TARGET);
+		info.fallbackState = D3D12_RESOURCE_STATE_RENDER_TARGET;
+		info.hasFallbackState = true;
+	} else if (inv.kind == DX12ClearEventKind::DepthStencilView) {
+		info.extraBindFlags = static_cast<uint32_t>(CustomResourceBindFlags::DEPTH_STENCIL);
+		info.fallbackState = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+		info.hasFallbackState = true;
+	} else {
+		info.extraBindFlags = static_cast<uint32_t>(CustomResourceBindFlags::UNORDERED_ACCESS);
+		info.fallbackState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+		info.hasFallbackState = true;
+	}
+	return true;
+}
+
 void RunClearEventPhase(DX12ClearEventInvocation &inv, bool post, bool &skip)
 {
 	const auto &programs = *inv.programs;
@@ -247,6 +306,10 @@ void RunClearEventPhase(DX12ClearEventInvocation &inv, bool post, bool &skip)
 			vm.PushLocalScope();
 			vm.callNumbers = DX12CommandListRuntime::GetCallNumbers(inv.commandList);
 			vm.resourceContext = &inv;
+			vm.drawContext = &inv;
+			vm.rtDimension = [](const void *ctx, bool height) {
+				return DX12ReadBoundRtDimension(static_cast<const DX12ClearEventInvocation *>(ctx)->commandList, nullptr, false, height);
+			};
 			vm.shaderFilter = [](const void *ctx, size_t stage) {
 				return DX12ReadBoundShaderFilter(static_cast<const DX12ClearEventInvocation *>(ctx)->commandList, stage);
 			};
@@ -257,27 +320,68 @@ void RunClearEventPhase(DX12ClearEventInvocation &inv, bool post, bool &skip)
 				return DX12ReadBoundInputLayoutElement(static_cast<const DX12ClearEventInvocation *>(ctx)->commandList, nullptr, nullptr,
 					vbSlot, semantic, semanticIndex, isOffset);
 			};
+			vm.boundProperty = [](const void *ctx, MigotoCommandVmUtils::SrvStage stage, unsigned slot, migoto::ResourceProperty property, migoto::BoundView view) {
+				auto *invocation = const_cast<DX12ClearEventInvocation *>(static_cast<const DX12ClearEventInvocation *>(ctx));
+				if (view == migoto::BoundView::Srv)
+					return DX12BoundSrvProperty(invocation->commandList, stage, slot, property);
+				static const DX12DispatchSlotMap emptySlots;
+				return DX12BoundCbvOrUavProperty(invocation->EnsureDevice(), invocation->commandList, stage, slot, property, view, emptySlots);
+			};
+			vm.textureFilter = [](void *ctx, MigotoCommandVmUtils::SrvStage stage, unsigned slot, bool candidateOnly) {
+				auto *invocation = static_cast<DX12ClearEventInvocation *>(ctx);
+				if (!invocation->snapshot)
+					return candidateOnly ? 0.0f : -0.0f;
+				const Bunny::CommandListTarget target{Bunny::CommandListTargetKind::ShaderResource, stage, slot};
+				const DrawCallParameters emptyCall{};
+				const DX12TextureFilterQuery query{*invocation->snapshot, target, emptyCall, candidateOnly};
+				return query.Observed(invocation->EnsureDevice(), invocation->commandList);
+			};
+			vm.targetTextureFilter = [](void *ctx, std::wstring_view targetName, std::wstring_view iniNamespace, bool candidateOnly) {
+				auto *invocation = static_cast<DX12ClearEventInvocation *>(ctx);
+				Microsoft::WRL::ComPtr<ID3D12Resource> retained;
+				DX12ThisTargetInfo thisInfo{};
+				const bool hasThis = FillClearThisTarget(*invocation, retained, thisInfo);
+				const DrawCallParameters emptyCall{};
+				return DX12EvaluateTargetTextureFilter(invocation->EnsureDevice(), invocation->commandList,
+					invocation->executor ? invocation->executor->mComputeSession.get() : nullptr, nullptr,
+					targetName, iniNamespace, emptyCall, candidateOnly, hasThis ? &thisInfo : nullptr);
+			};
+			vm.targetPoolIndex = DX12EvaluateTargetPoolIndex;
 			vm.targetIdentity = [](const void *ctx, std::wstring_view targetName, std::wstring_view iniNamespace) {
 				auto *invocation = const_cast<DX12ClearEventInvocation *>(static_cast<const DX12ClearEventInvocation *>(ctx));
+				Microsoft::WRL::ComPtr<ID3D12Resource> retained;
+				DX12ThisTargetInfo thisInfo{};
+				const bool hasThis = FillClearThisTarget(*invocation, retained, thisInfo);
 				return DX12EvaluateTargetIdentity(invocation->EnsureDevice(), invocation->commandList,
-					invocation->executor ? invocation->executor->mComputeSession.get() : nullptr, nullptr, targetName, iniNamespace);
+					invocation->executor ? invocation->executor->mComputeSession.get() : nullptr, nullptr,
+					targetName, iniNamespace, hasThis ? &thisInfo : nullptr);
 			};
 			vm.regionHash = [](const void *ctx, std::wstring_view targetName, std::wstring_view iniNamespace,
 				const migoto::BufferHashQuery &query, const DrawCallParameters *call) {
 				auto *invocation = const_cast<DX12ClearEventInvocation *>(static_cast<const DX12ClearEventInvocation *>(ctx));
+				Microsoft::WRL::ComPtr<ID3D12Resource> retained;
+				DX12ThisTargetInfo thisInfo{};
+				const bool hasThis = FillClearThisTarget(*invocation, retained, thisInfo);
 				return DX12EvaluateBufferRegionOrSpatialHash(invocation->EnsureDevice(), invocation->commandList,
 					invocation->executor ? invocation->executor->mComputeSession.get() : nullptr, nullptr,
-					targetName, iniNamespace, query, call);
+					targetName, iniNamespace, query, call, hasThis ? &thisInfo : nullptr);
 			};
 			vm.outputProperty = [](const void *ctx, std::wstring_view targetName, migoto::ResourceProperty property) {
-				return DX12EvaluateOutputProperty(static_cast<const DX12ClearEventInvocation *>(ctx)->commandList, targetName, property);
+				const auto *invocation = static_cast<const DX12ClearEventInvocation *>(ctx);
+				Microsoft::WRL::ComPtr<ID3D12Resource> retained;
+				DX12ThisTargetInfo thisInfo{};
+				const bool hasThis = FillClearThisTarget(*invocation, retained, thisInfo);
+				return DX12EvaluateOutputProperty(invocation->commandList, targetName, property, hasThis ? &thisInfo : nullptr);
 			};
 			vm.hammingDistance = [](const void *ctx, std::wstring_view targetName, std::wstring_view iniNamespace,
 				std::wstring_view argName, const DrawCallParameters *) {
 				auto *invocation = const_cast<DX12ClearEventInvocation *>(static_cast<const DX12ClearEventInvocation *>(ctx));
+				Microsoft::WRL::ComPtr<ID3D12Resource> retained;
+				DX12ThisTargetInfo thisInfo{};
+				const bool hasThis = FillClearThisTarget(*invocation, retained, thisInfo);
 				return DX12EvaluateHammingDistance(invocation->EnsureDevice(), invocation->commandList,
 					invocation->executor ? invocation->executor->mComputeSession.get() : nullptr, nullptr,
-					targetName, iniNamespace, argName);
+					targetName, iniNamespace, argName, hasThis ? &thisInfo : nullptr);
 			};
 			vm.scissor = [](const void *ctx, unsigned slot, ParamOverrideType edge) {
 				return DX12CommandListExecutor::ReadGameScissor(

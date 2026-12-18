@@ -5055,6 +5055,54 @@ struct FileTexturePool {
 			onPersistVariableChanged(*slot, value);
 		return true;
 	}
+
+	bool WriteAllVariables(float value, uint32_t currentFrame = 0, float frameTime = 0.0f)
+	{
+		FileTexturePool *root = ResolveRoot();
+		if (root != this)
+			return root->WriteAllVariables(value, currentFrame, frameTime);
+		if (!size)
+			return false;
+		ExpireElements(currentFrame);
+		if (indexTable.size() < size)
+			indexTable.resize(size);
+		if (variables.size() < size)
+			variables.resize(size, variableDefault);
+		for (size_t i = 0; i < size; ++i) {
+			SwitchElementType(i, PoolElementType::Variable);
+			variables[i] = value;
+			PostponeExpiration(i, true, currentFrame);
+			if (persistVariables && onPersistVariableChanged)
+				onPersistVariableChanged(i, value);
+		}
+		(void)frameTime;
+		return true;
+	}
+
+	bool ClearVariables(std::optional<float> index, uint32_t currentFrame = 0, float frameTime = 0.0f)
+	{
+		FileTexturePool *root = ResolveRoot();
+		if (root != this)
+			return root->ClearVariables(index, currentFrame, frameTime);
+		if (!size)
+			return false;
+		ExpireElements(currentFrame);
+		if (!index) {
+			for (size_t i = 0; i < size; ++i) {
+				ResetSlotVariable(i);
+				if (i < indexTable.size() && indexTable[i].elementType == PoolElementType::Variable)
+					indexTable[i].elementType = PoolElementType::None;
+			}
+			return true;
+		}
+		const auto slot = SelectSlot(*index, true, false, currentFrame, frameTime);
+		if (!slot || *slot >= size)
+			return false;
+		ResetSlotVariable(*slot);
+		if (*slot < indexTable.size() && indexTable[*slot].elementType == PoolElementType::Variable)
+			indexTable[*slot].elementType = PoolElementType::None;
+		return true;
+	}
 };
 
 using FileTexturePoolMap = std::unordered_map<std::wstring, std::shared_ptr<FileTexturePool>>;

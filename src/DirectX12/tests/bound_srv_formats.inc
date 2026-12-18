@@ -40,14 +40,15 @@ void TestBoundSrvProperties(ID3D12Device *device)
 	reload("CS-U63->size", DX12_MOD_HOT_COMPUTE_SRV_PROPERTY);
 	reload("ps-u0->size", DX12_MOD_HOT_GRAPHICS_SRV_PROPERTY);
 	reload("PS-U63->format", DX12_MOD_HOT_GRAPHICS_SRV_PROPERTY);
-	for (const auto *getter : {"cs-u64->format", "ps-u64->size", "vs-u0->width", "cs-u0->offset", "cs-u1->tocandidate", "cs-u0"})
+	for (const auto *getter : {"cs-u64->format", "ps-u64->size", "vs-u0->width"})
 		reload(getter, 0);
+	for (const auto *getter : {"cs-u0->offset", "cs-u1->tocandidate", "cs-u0", "cs-cb1->format"})
+		reload(getter, DX12_MOD_HOT_COMPUTE_SRV_PROPERTY);
 	reload("cs-u0->originalformat || ps-u63->getmatchformat", 0);
 	reload("cs-cb13->stride", 0);
 	reload("hs-cb14->size", 0);
 	reload("xs-cb1->offset", 0);
-	reload("cs-cb1->format", 0);
-	reload("vs-t0->offset", 0);
+	reload("vs-t0->offset", DX12_MOD_HOT_GRAPHICS_SRV_PROPERTY);
 	reload("ResourceTailRoot->offset", 0);
 	reload("hs-cb13->offset || CS-CB0->SIZE", stages);
 	for (const auto *getter : {"vs-t3->format", "HS-T3->format", "ds-t3->format", "gs-t3->format"})

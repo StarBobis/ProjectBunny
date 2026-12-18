@@ -2975,7 +2975,7 @@ bool DX12ModRuntimeLoad(
 	
 	using Vm = MigotoCommandVmUtils;
 	static constexpr Vm::RuntimeDiagnostics diagnostics{DX12HuntGetMode, DX12FrameAnalysisState::IsActive,
-		DX12VmFrameVariablesUtils::ReadEffectiveDpi};
+		DX12VmFrameVariablesUtils::ReadEffectiveDpi, DX12VmFrameVariablesUtils::ReadCursorShowing};
 	Vm::runtimeDiagnostics.store(&diagnostics, std::memory_order_release);
 	const bool wipe = reason == DX12ModLoadReason::WipeUserConfig;
 	const bool runConstants = DX12StageGates::Enabled(DX12StageGates::Gate::ModConstants);
@@ -3352,10 +3352,37 @@ bool DX12ModRuntimeLoad(
 							0.0f : ResourcePropertyResult::RESOURCE_NOT_FOUND;
 					return DX12ViewProperty(view->resource.Get(), view->desc.Format, property);
 				};
+				auto writeAll = [weak = std::weak_ptr(pool), generation = poolGeneration](float value) -> bool {
+					const auto current = weak.lock();
+					if (!current)
+						return false;
+					const auto timing = Vm::frameTiming.load(std::memory_order_acquire);
+					const uint32_t frameNo = timing.frameNumber >= 0.0f ? static_cast<uint32_t>(timing.frameNumber) : 0u;
+					AcquireSRWLockExclusive(&gModLock);
+					bool written = false;
+					if (generation == gReloadGeneration || generation == gReloadGeneration + 1)
+						written = current->WriteAllVariables(value, frameNo, timing.frameTime);
+					ReleaseSRWLockExclusive(&gModLock);
+					return written;
+				};
+				auto clearVars = [weak = std::weak_ptr(pool), generation = poolGeneration](std::optional<float> index) -> bool {
+					const auto current = weak.lock();
+					if (!current)
+						return false;
+					const auto timing = Vm::frameTiming.load(std::memory_order_acquire);
+					const uint32_t frameNo = timing.frameNumber >= 0.0f ? static_cast<uint32_t>(timing.frameNumber) : 0u;
+					AcquireSRWLockExclusive(&gModLock);
+					bool cleared = false;
+					if (generation == gReloadGeneration || generation == gReloadGeneration + 1)
+						cleared = current->ClearVariables(index, frameNo, timing.frameTime);
+					ReleaseSRWLockExclusive(&gModLock);
+					return cleared;
+				};
 				registry->emplace(name, Vm::PoolDeclaration{
 					pool->size, pool->staticDestinations != nullptr,
 					std::move(read), std::move(write), std::move(readSize),
-					std::move(readIdentity), std::move(resolveSlotName), std::move(readTextureProperty)});
+					std::move(readIdentity), std::move(resolveSlotName), std::move(readTextureProperty),
+					std::move(writeAll), std::move(clearVars)});
 			}
 			poolRegistry = std::move(registry);
 		}

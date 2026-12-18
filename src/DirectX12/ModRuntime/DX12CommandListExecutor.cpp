@@ -1761,8 +1761,18 @@ float DX12CommandListExecutor::ReadTextureFilter(Bunny::CommandListShaderStage s
 	observedDynamicCommandState = true;
 	const auto &call = mVm.call;
 	const auto &snapshot = GetTextureOverrideRuntimeSnapshot();
-	if (!mCommandList || !snapshot || stage == Bunny::CommandListShaderStage::Compute || call.type == DrawCall::Invalid ||
-		call.type == DrawCall::Dispatch || call.type == DrawCall::DispatchIndirect)
+	if (!mCommandList || !snapshot)
+		return candidateOnly ? 0.0f : std::numeric_limits<float>::quiet_NaN();
+	if (stage == Bunny::CommandListShaderStage::Compute) {
+		const Bunny::CommandListTarget target{Bunny::CommandListTargetKind::ShaderResource, stage, slot};
+		const DX12TextureFilterQuery query{*snapshot, target, call, candidateOnly};
+		if (const auto found = mComputeResources.find({D3D12_DESCRIPTOR_RANGE_TYPE_SRV, slot});
+			found != mComputeResources.end()) {
+			return query.Observed(mDevice, mCommandList, &found->second, mComputeSession.get(), mReloadGeneration);
+		}
+		return query.Observed(mDevice, mCommandList);
+	}
+	if (call.type == DrawCall::Invalid || call.type == DrawCall::Dispatch || call.type == DrawCall::DispatchIndirect)
 		return candidateOnly ? 0.0f : std::numeric_limits<float>::quiet_NaN();
 
 	const Bunny::CommandListTarget target{Bunny::CommandListTargetKind::ShaderResource, stage, slot};
@@ -1787,6 +1797,138 @@ float DX12CommandListExecutor::ReadTextureFilter(Bunny::CommandListShaderStage s
 		}
 	}
 	return query.Observed(mDevice, mCommandList);
+}
+
+float DX12CommandListExecutor::ReadTargetTextureFilter(std::wstring_view targetName, std::wstring_view iniNamespace, bool candidateOnly)
+{
+	observedDynamicCommandState = true;
+	const float unbound = candidateOnly ? 0.0f : -0.0f;
+	if (targetName.empty())
+		return unbound;
+	const std::wstring key = Bunny::IniDocumentText::ToLower(std::wstring(targetName));
+	if (key == L"null")
+		return unbound;
+	if (key == L"this") {
+		Microsoft::WRL::ComPtr<ID3D12Resource> retained;
+		DX12ThisTargetInfo thisInfo{};
+		std::wstring targetAlias;
+		const bool hasThis = ResolveCurrentThisInfo(retained, thisInfo, targetAlias);
+		if (!hasThis)
+			return unbound;
+		if (!targetAlias.empty())
+			return ReadTargetTextureFilter(targetAlias, iniNamespace, candidateOnly);
+		return DX12EvaluateTargetTextureFilter(mDevice, mCommandList, mComputeSession.get(), &mComputeResources,
+			key, iniNamespace, mVm.call, candidateOnly, &thisInfo);
+	}
+	if (key.size() > 4 && key[2] == L'-' && key[3] == L't') {
+		const auto stage = Bunny::ShaderStageFromInitial(key[0]);
+		uint32_t slot = 0;
+		if (stage != Bunny::CommandListShaderStage::Unknown && MigotoIniCommandListUtils::ParseUnsignedSuffix(key, 4, &slot))
+			return ReadTextureFilter(stage, slot, candidateOnly);
+	}
+	if (key == L"ib" || (key.size() > 2 && key.starts_with(L"vb"))) {
+		const bool isIb = key == L"ib";
+		uint32_t slot = 0;
+		if (!isIb && (!MigotoIniCommandListUtils::ParseUnsignedSuffix(key, 2, &slot) || slot >= D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT))
+			return unbound;
+		bool bound = false;
+		if (isIb) {
+			bound = mCurrentIaState.hasIndexBuffer && mCurrentIaState.indexView.BufferLocation != 0;
+			if (!bound) {
+				const auto *ia = ObservedGameIa(mCommandList);
+				bound = ia && ia->hasIndexBuffer && ia->indexBuffer.BufferLocation != 0;
+			}
+		} else {
+			if (const auto *v = FindIaVertexSlot(mCurrentIaState, slot); v && v->vertexView.BufferLocation)
+				bound = true;
+			if (!bound) {
+				const auto *ia = ObservedGameIa(mCommandList);
+				bound = ia && ia->hasVertexBuffer[slot] && ia->vertexBuffers[slot].BufferLocation != 0;
+			}
+		}
+		if (!bound)
+			return unbound;
+		const Bunny::CommandListTarget target{
+			isIb ? Bunny::CommandListTargetKind::IndexBuffer : Bunny::CommandListTargetKind::VertexBuffer,
+			Bunny::CommandListShaderStage::Unknown,
+			isIb ? 0u : slot
+		};
+		std::vector<DX12TextureOverrideMatch> matches;
+		if (!FindTargetTextureOverride(target, &matches) || matches.empty())
+			return 0.0f;
+		if (candidateOnly)
+			return 1.0f;
+		const auto later = [](const Bunny::TextureOverrideConfig &left, const Bunny::TextureOverrideConfig &right) {
+			if (bool(left.dimensions) != bool(right.dimensions))
+				return bool(left.dimensions);
+			if (left.matchPriority != right.matchPriority)
+				return left.matchPriority > right.matchPriority;
+			return left.section > right.section;
+		};
+		const Bunny::TextureOverrideConfig *selected = nullptr;
+		for (const auto &match : matches) {
+			if (!match.config || match.config->filterIndex == migoto::UnsetShaderFilterIndex)
+				continue;
+			if (!selected || later(*match.config, *selected))
+				selected = match.config;
+		}
+		return migoto::MatchedShaderFilterValue(selected ? selected->filterIndex : migoto::UnsetShaderFilterIndex);
+	}
+	const DX12ModIaReplacement::OutputOverrideState *activeOut = mOutputOverride.Any() ? &mOutputOverride :
+		(mReplacement && mReplacement->outputOverride ? mReplacement->outputOverride.get() : nullptr);
+	if (activeOut) {
+		const auto &out = *activeOut;
+		if (key == L"od" && out.hasDepth) {
+			if (!out.dsvResource)
+				return unbound;
+			DX12ThisTargetInfo info{};
+			info.resource = out.dsvResource.Get();
+			info.extraBindFlags = static_cast<uint32_t>(CustomResourceBindFlags::DEPTH_STENCIL);
+			return DX12EvaluateTargetTextureFilter(mDevice, mCommandList, mComputeSession.get(), &mComputeResources,
+				L"this", iniNamespace, mVm.call, candidateOnly, &info);
+		}
+		uint32_t slot = 0;
+		if (key.size() >= 2 && key[0] == L'o' && MigotoIniCommandListUtils::ParseUnsignedSuffix(key, 1, &slot) &&
+			slot < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT && (out.rtMask & (1u << slot))) {
+			if (!out.rtResources[slot])
+				return unbound;
+			DX12ThisTargetInfo info{};
+			info.resource = out.rtResources[slot].Get();
+			info.extraBindFlags = static_cast<uint32_t>(CustomResourceBindFlags::RENDER_TARGET);
+			return DX12EvaluateTargetTextureFilter(mDevice, mCommandList, mComputeSession.get(), &mComputeResources,
+				L"this", iniNamespace, mVm.call, candidateOnly, &info);
+		}
+	}
+	const DX12ModIaReplacement::StreamOutputOverrideState *activeSo = mStreamOutputOverride.Any() ? &mStreamOutputOverride :
+		(mReplacement && mReplacement->streamOutputOverride ? mReplacement->streamOutputOverride.get() : nullptr);
+	if (activeSo && key.size() >= 3 && key.starts_with(L"so")) {
+		const auto &so = *activeSo;
+		uint32_t slot = 0;
+		if (MigotoIniCommandListUtils::ParseUnsignedSuffix(key, 2, &slot) &&
+			slot < D3D12_SO_BUFFER_SLOT_COUNT && (so.slotMask & (1u << slot))) {
+			if (!so.resources[slot])
+				return unbound;
+			DX12ThisTargetInfo info{};
+			info.resource = so.resources[slot].Get();
+			info.extraBindFlags = static_cast<uint32_t>(CustomResourceBindFlags::STREAM_OUTPUT);
+			return DX12EvaluateTargetTextureFilter(mDevice, mCommandList, mComputeSession.get(), &mComputeResources,
+				L"this", iniNamespace, mVm.call, candidateOnly, &info);
+		}
+	}
+	if (MigotoIniCommandListUtils::StartsWithI(key, L"resource")) {
+		const auto scoped = Bunny::MigotoCommandListParserText::ResolveResourceReference(
+			std::wstring(targetName), std::wstring(iniNamespace));
+		bool wasDrawLocal = false;
+		const auto resolved = ResolveLocalResourceAlias(scoped, &wasDrawLocal);
+		if (wasDrawLocal) {
+			if (resolved.empty() || !_wcsicmp(resolved.c_str(), L"null"))
+				return unbound;
+			return DX12EvaluateTargetTextureFilter(mDevice, mCommandList, mComputeSession.get(), &mComputeResources,
+				resolved, {}, mVm.call, candidateOnly);
+		}
+	}
+	return DX12EvaluateTargetTextureFilter(mDevice, mCommandList, mComputeSession.get(), &mComputeResources,
+		targetName, iniNamespace, mVm.call, candidateOnly);
 }
 
 bool DX12CommandListExecutor::ReadDrawHasOverride()

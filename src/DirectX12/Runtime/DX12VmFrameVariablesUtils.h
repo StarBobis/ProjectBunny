@@ -56,6 +56,14 @@ public:
 		return dpi ? dpi : migoto::EffectiveDpiApi::System().Read(nullptr);
 	}
 
+	static bool ReadCursorShowing()
+	{
+		CURSORINFO cursorInfo = {};
+		cursorInfo.cbSize = sizeof(cursorInfo);
+		return DX12DeviceWindowHooks::GetCursorInfoBypass(&cursorInfo) &&
+			((cursorInfo.flags & CURSOR_SHOWING) != 0);
+	}
+
 	static void UpdateForSwapChain(IDXGISwapChain *swapChain, bool firstSample = false)
 	{
 		// DX11 evaluates frame variables lazily at match time. DX12 pre-collects

@@ -62,6 +62,34 @@ public:
 			targetName, iniNamespace, argName);
 	}
 
+	static float TargetIdentity(const void *context, std::wstring_view targetName, std::wstring_view iniNamespace)
+	{
+		auto *inputs = context ? static_cast<const DX12PresentProgram *>(context)->inputs : nullptr;
+		return DX12EvaluateTargetIdentity(inputs ? inputs->Device() : nullptr, nullptr, nullptr, nullptr,
+			targetName, iniNamespace);
+	}
+
+	static float OutputProperty(const void *, std::wstring_view targetName, migoto::ResourceProperty property)
+	{
+		return DX12EvaluateOutputProperty(nullptr, targetName, property);
+	}
+
+	static float RegionHash(const void *context, std::wstring_view targetName, std::wstring_view iniNamespace,
+		const migoto::BufferHashQuery &query, const DrawCallParameters *call)
+	{
+		auto *inputs = context ? static_cast<const DX12PresentProgram *>(context)->inputs : nullptr;
+		return DX12EvaluateBufferRegionOrSpatialHash(inputs ? inputs->Device() : nullptr, nullptr, nullptr, nullptr,
+			targetName, iniNamespace, query, call);
+	}
+
+	static float TargetTextureFilter(void *context, std::wstring_view targetName, std::wstring_view iniNamespace, bool candidateOnly)
+	{
+		auto *inputs = context ? static_cast<const DX12PresentProgram *>(context)->inputs : nullptr;
+		const DrawCallParameters emptyCall{};
+		return DX12EvaluateTargetTextureFilter(inputs ? inputs->Device() : nullptr, nullptr, nullptr, nullptr,
+			targetName, iniNamespace, emptyCall, candidateOnly);
+	}
+
 private:
 	DX12PresentProgram &program;
 	const DX12PresentCall &bindings;
@@ -464,9 +492,15 @@ std::shared_ptr<DX12PresentProgram> BuildDx12PresentProgram(const Bunny::IniDocu
 	readsGameIa = false;
 	for (auto &[name, list] : lists) {
 		list.vm.resourceContext = program.get();
+		list.vm.drawContext = program.get();
 		list.vm.resourceDeclared = DX12NamedResourceDeclared;
 		list.vm.resourceProperty = DX12PresentInputs::ResourceProperty;
 		list.vm.hammingDistance = DX12PresentInputs::HammingDistance;
+		list.vm.targetIdentity = DX12PresentInputs::TargetIdentity;
+		list.vm.outputProperty = DX12PresentInputs::OutputProperty;
+		list.vm.regionHash = DX12PresentInputs::RegionHash;
+		list.vm.targetTextureFilter = DX12PresentInputs::TargetTextureFilter;
+		list.vm.targetPoolIndex = DX12EvaluateTargetPoolIndex;
 	}
 	program->iniParamsRegister = iniParamsRegister;
 	program->frameLimits = std::move(frameLimits);

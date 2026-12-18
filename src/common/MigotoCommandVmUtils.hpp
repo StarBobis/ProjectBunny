@@ -50,6 +50,8 @@ public:
 		std::function<float()> readIdentity;
 		std::function<std::optional<std::wstring>(float)> resolveSlotName;
 		std::function<std::optional<float>(float, migoto::ResourceProperty)> readTextureProperty;
+		std::function<bool(float)> writeAllVariables;
+		std::function<bool(std::optional<float>)> clearVariables;
 	};
 	static bool ParsePoolVariableSyntax(const std::wstring &text, std::wstring &outPoolName, std::wstring &outIndexExpr)
 	{
@@ -120,6 +122,7 @@ public:
 		unsigned (*huntingMode)();
 		bool (*frameAnalysis)();
 		unsigned (*effectiveDpi)();
+		bool (*cursorShowing)() = nullptr;
 	};
 	inline static std::atomic<const RuntimeDiagnostics *> runtimeDiagnostics{nullptr};
 
@@ -199,6 +202,9 @@ public:
 	using OutputPropertyReader = float (*)(const void *, std::wstring_view targetName, migoto::ResourceProperty);
 	using HammingDistanceReader = float (*)(const void *, std::wstring_view targetName, std::wstring_view iniNamespace,
 		std::wstring_view argName, const DrawCallParameters *);
+	using RtDimensionReader = float (*)(const void *, bool height);
+	using TargetTextureFilterReader = float (*)(void *, std::wstring_view targetName, std::wstring_view iniNamespace, bool candidateOnly);
+	using TargetPoolIndexReader = float (*)(const void *, std::wstring_view targetName, std::wstring_view iniNamespace);
 
 	class ExpressionContext
 	{
@@ -216,6 +222,9 @@ public:
 		ResourcePropertyReader resourceProperty = nullptr;
 		BoundPropertyReader boundProperty = nullptr;
 		TextureFilterReader textureFilter = nullptr;
+		TargetTextureFilterReader targetTextureFilter = nullptr;
+		TargetPoolIndexReader targetPoolIndex = nullptr;
+		RtDimensionReader rtDimension = nullptr;
 		IaPropertyReader iaProperty = nullptr;
 		ScissorReader scissor = nullptr;
 		ShaderReflectionReader shaderReflection = nullptr;
@@ -689,6 +698,7 @@ public:
 			if (member == L"getmatchformat" || member == L"originalformat") return Property::MatchFormat;
 			if (member == L"size") return Property::ByteSize;
 			if (member == L"stride") return Property::Stride;
+			if (member == L"offset") return Property::Offset;
 			if (member == L"bindflags") return Property::BindFlags;
 			if (member == L"sourcestride") return Property::SourceStride;
 			return {};
@@ -784,10 +794,63 @@ public:
 			return found == filterRegistry->end() ? nullptr : &found->second;
 		}
 
-		bool ParseHammingArg(std::wstring &outArg, bool &outIsFilter, bool &outIsResource, bool &outIsPool,
-			std::wstring &outPoolName, float &outPoolIndex, bool &outPoolDynamic)
+		bool TryConsumeDynamicSlot(std::wstring &name, bool &outDynamicSlot, bool &outOutOfRange)
 		{
-			outIsFilter = outIsResource = outIsPool = outPoolDynamic = false;
+			outDynamicSlot = false;
+			outOutOfRange = false;
+			if (pos >= text->size() || (*text)[pos] != L'[')
+				return false;
+			const std::wstring prefix = MigotoIniCommandListUtils::ToLower(name);
+			uint32_t maxSlot = 0;
+			bool isVb = false;
+			if (prefix == L"vb") {
+				maxSlot = 32;
+				isVb = true;
+			} else if (prefix == L"o") {
+				maxSlot = 8;
+			} else if (prefix == L"so") {
+				maxSlot = 4;
+			} else if (prefix.size() >= 4 && prefix[2] == L'-') {
+				const auto stage = Bunny::ShaderStageFromInitial(prefix[0]);
+				if (stage == SrvStage::Unknown || prefix[1] != L's')
+					return false;
+				if (prefix.size() == 4 && prefix[3] == L't')
+					maxSlot = 128;
+				else if (prefix.size() == 4 && prefix[3] == L'u' && (stage == SrvStage::Compute || stage == SrvStage::Pixel))
+					maxSlot = 64;
+				else if (prefix.size() == 5 && prefix.compare(3, 2, L"cb") == 0)
+					maxSlot = 14;
+				else
+					return false;
+			} else {
+				return false;
+			}
+			++pos;
+			const float slotVal = ParseOr();
+			if (!Match(L"]")) {
+				ok = false;
+				return true;
+			}
+			outDynamicSlot = true;
+			if (mode == Mode::Validate) {
+				if (isVb)
+					iaSlots |= (std::uint64_t{1} << 32) - 1;
+				name = prefix + L"0";
+				return true;
+			}
+			if (std::isfinite(slotVal) && slotVal >= 0.0f && slotVal < static_cast<float>(maxSlot)) {
+				name = prefix + std::to_wstring(static_cast<uint32_t>(slotVal));
+			} else {
+				outOutOfRange = true;
+				name = prefix + L"0";
+			}
+			return true;
+		}
+
+		bool ParseHammingArg(std::wstring &outArg, bool &outIsFilter, bool &outIsResource, bool &outIsPool,
+			std::wstring &outPoolName, float &outPoolIndex, bool &outPoolDynamic, bool &outIsSlotTarget, bool &outSlotOutOfRange)
+		{
+			outIsFilter = outIsResource = outIsPool = outPoolDynamic = outIsSlotTarget = outSlotOutOfRange = false;
 			outPoolIndex = 0.0f;
 			if (!Match(L"("))
 				return false;
@@ -804,7 +867,7 @@ public:
 					break;
 			}
 			outArg = text->substr(start, pos - start);
-			const std::wstring key = MigotoIniCommandListUtils::ToLower(outArg);
+			std::wstring key = MigotoIniCommandListUtils::ToLower(outArg);
 			if (key.size() > 6 && key.compare(0, 6, L"filter") == 0) {
 				outIsFilter = true;
 			} else if (key.size() > 8 && key.compare(0, 8, L"resource") == 0) {
@@ -822,7 +885,28 @@ public:
 						return false;
 				}
 			} else {
-				return false;
+				bool dynSlot = false;
+				TryConsumeDynamicSlot(outArg, dynSlot, outSlotOutOfRange);
+				if (!ok)
+					return false;
+				key = MigotoIniCommandListUtils::ToLower(outArg);
+				uint32_t slot = 0;
+				const bool isNull = key == L"null";
+				const bool isOutputOrSpecial = IsOutputOrSpecialTargetName(key);
+				bool validStageSlot = false;
+				if (key.size() > 4 && key[2] == L'-') {
+					const bool uav = key[3] == L'u';
+					const bool srv = key[3] == L't';
+					const auto stage = Bunny::ShaderStageFromInitial(key[0]);
+					validStageSlot = stage != SrvStage::Unknown && (uav || srv) &&
+						(!uav || stage == SrvStage::Compute || stage == SrvStage::Pixel) &&
+						MigotoIniCommandListUtils::ParseUnsignedSuffix(key, 4, &slot) &&
+						slot < (uav ? 64u : 128u);
+				}
+				if (!isNull && !isOutputOrSpecial && !validStageSlot)
+					return false;
+				outArg = key;
+				outIsSlotTarget = true;
 			}
 			return Match(L")");
 		}
@@ -895,6 +979,8 @@ public:
 			std::optional<migoto::BufferHashQuery> hashQuery;
 			std::optional<std::wstring> hammingArg;
 			bool hammingArgIsFilter = false, hammingArgIsResource = false, hammingArgIsPool = false, hammingArgPoolDynamic = false;
+			bool hammingArgIsSlot = false, hammingArgSlotOutOfRange = false;
+			bool poolTextureFilter = false, poolCandidateOnly = false;
 			std::wstring hammingArgPoolName;
 			float hammingArgPoolIndex = 0.0f;
 			float index = 0.f;
@@ -921,41 +1007,74 @@ public:
 					resourceProp = migoto::ResourceProperty::Identity;
 				} else if (!shorthand && !variableAccess) {
 					if (!Match(L"->")) {
-						ok = false;
-						return 0.f;
-					}
-					const size_t member = pos;
-					while (pos < text->size() && IsIdentifierChar((*text)[pos]))
-						++pos;
-					const auto key = MigotoIniCommandListUtils::ToLower(text->substr(member, pos - member));
-					if (key == L"hashregion" || key == L"spatialhash") {
-						migoto::BufferHashQuery q{};
-						if (!ParseHashQueryArgs(key == L"hashregion" ?
-								migoto::BufferRegionHashKind::RegionHash : migoto::BufferRegionHashKind::SpatialHash, q)) {
-							ok = false;
-							return 0.f;
-						}
-						hashQuery = q;
-					} else if (key == L"hammingdistance") {
-						std::wstring hArg;
-						if (!ParseHammingArg(hArg, hammingArgIsFilter, hammingArgIsResource, hammingArgIsPool,
-								hammingArgPoolName, hammingArgPoolIndex, hammingArgPoolDynamic)) {
-							ok = false;
-							return 0.f;
-						}
-						hammingArg = std::move(hArg);
-					} else if (key == L"lastframe") {
-						property = PoolProperty::LastFrame;
-					} else if (key == L"index") {
-						property = PoolProperty::Index;
-					} else if (const auto rp = ParseResourceProperty(key)) {
-						if (*rp == migoto::ResourceProperty::MatchFormat)
-							property = PoolProperty::MatchFormat;
-						else
-							resourceProp = *rp;
+						poolTextureFilter = true;
 					} else {
-						ok = false;
-						return 0.f;
+						const size_t member = pos;
+						while (pos < text->size() && IsIdentifierChar((*text)[pos]))
+							++pos;
+						auto key = MigotoIniCommandListUtils::ToLower(text->substr(member, pos - member));
+						bool hasRegionPrefix = false;
+						double regOff = 0.0, regLen = 0.0;
+						if (key == L"region") {
+							if (!Match(L"(")) {
+								ok = false;
+								return 0.f;
+							}
+							regOff = static_cast<double>(ParseOr());
+							if (!Match(L",")) {
+								ok = false;
+								return 0.f;
+							}
+							regLen = static_cast<double>(ParseOr());
+							if (!Match(L")") || !Match(L"->")) {
+								ok = false;
+								return 0.f;
+							}
+							const size_t nextStart = pos;
+							while (pos < text->size() && IsIdentifierChar((*text)[pos]))
+								++pos;
+							key = MigotoIniCommandListUtils::ToLower(text->substr(nextStart, pos - nextStart));
+							if (key != L"hashregion" && key != L"spatialhash") {
+								ok = false;
+								return 0.f;
+							}
+							hasRegionPrefix = true;
+						}
+						if (key == L"tocandidate") {
+							poolTextureFilter = true;
+							poolCandidateOnly = true;
+						} else if (key == L"hashregion" || key == L"spatialhash") {
+							migoto::BufferHashQuery q{};
+							if (!ParseHashQueryArgs(key == L"hashregion" ?
+									migoto::BufferRegionHashKind::RegionHash : migoto::BufferRegionHashKind::SpatialHash, q)) {
+								ok = false;
+								return 0.f;
+							}
+							q.hasRegion = hasRegionPrefix;
+							q.regionOffset = regOff;
+							q.regionLength = regLen;
+							hashQuery = q;
+						} else if (key == L"hammingdistance") {
+							std::wstring hArg;
+							if (!ParseHammingArg(hArg, hammingArgIsFilter, hammingArgIsResource, hammingArgIsPool,
+									hammingArgPoolName, hammingArgPoolIndex, hammingArgPoolDynamic, hammingArgIsSlot, hammingArgSlotOutOfRange)) {
+								ok = false;
+								return 0.f;
+							}
+							hammingArg = std::move(hArg);
+						} else if (key == L"lastframe") {
+							property = PoolProperty::LastFrame;
+						} else if (key == L"index") {
+							property = PoolProperty::Index;
+						} else if (const auto rp = ParseResourceProperty(key)) {
+							if (*rp == migoto::ResourceProperty::MatchFormat)
+								property = PoolProperty::MatchFormat;
+							else
+								resourceProp = *rp;
+						} else {
+							ok = false;
+							return 0.f;
+						}
 					}
 				}
 			} else if (!shorthand && !identityAccess) {
@@ -972,7 +1091,7 @@ public:
 			if (mode == Mode::Validate) {
 				if (analysis) {
 					analysis->plan.namedPools.push_back({name, dynamic});
-					if (identityAccess || resourceProp || hashQuery || hammingArg)
+					if (identityAccess || resourceProp || hashQuery || hammingArg || poolTextureFilter)
 						analysis->Operator(L"pool");
 					if (hammingArg) {
 						const std::wstring argKey = MigotoIniCommandListUtils::ToLower(*hammingArg);
@@ -985,9 +1104,14 @@ public:
 								analysis->plan.namedResources.push_back(argKey);
 						} else if (hammingArgIsPool) {
 							analysis->plan.namedPools.push_back({hammingArgPoolName, hammingArgPoolDynamic});
+						} else if (hammingArgIsSlot && argKey.size() > 4 && argKey[2] == L'-') {
+							const auto stage = Bunny::ShaderStageFromInitial(argKey[0]);
+							bindingProperties |= stage == SrvStage::Compute ? ComputeSrvProperties : GraphicsSrvProperties;
 						}
 					}
 				}
+				if (poolTextureFilter)
+					bindingProperties |= TextureFilterProperty;
 				if (binding) {
 					poolRegistry = context.initializing->poolRegistry;
 					const auto *pool = FindPool(name);
@@ -1011,7 +1135,26 @@ public:
 						return pool->readIdentity ? pool->readIdentity() : 0.0f;
 					return static_cast<float>(pool->readSize ? pool->readSize() : pool->size);
 				}
+				if (poolTextureFilter) {
+					if (!context.targetTextureFilter)
+						return poolCandidateOnly ? 0.0f : std::numeric_limits<float>::quiet_NaN();
+					std::wstring targetSpec;
+					if (pool->resolveSlotName) {
+						if (const auto sn = pool->resolveSlotName(index); sn && !sn->empty())
+							targetSpec = *sn;
+					}
+					if (targetSpec.empty()) {
+						const auto physSlot = pool->readProperty(index, PoolProperty::Index);
+						if (physSlot && *physSlot >= 0.0f)
+							targetSpec = L"\x1epool:" + name + L":" + std::to_wstring(static_cast<unsigned>(*physSlot));
+					}
+					if (targetSpec.empty())
+						return poolCandidateOnly ? 0.0f : -0.0f;
+					return context.targetTextureFilter(context.drawContext, targetSpec, context.iniNamespace, poolCandidateOnly);
+				}
 				if (hammingArg) {
+					if (hammingArgSlotOutOfRange)
+						return ResourcePropertyResult::RESOURCE_NOT_FOUND;
 					if (!context.hammingDistance)
 						return ResourcePropertyResult::UNKNOWN;
 					std::wstring targetSpec;
@@ -1062,27 +1205,127 @@ public:
 			return 0.f;
 		}
 
-		float ParseTextureFilter(const std::wstring &name, bool candidateOnly)
+		bool ValidateGenericTargetName(const std::wstring &key, bool &isIb, bool &isVb, bool &isStageSlot,
+			bool &isResource, bool &isOutputOrSpecial, uint32_t &slot, SrvStage &stage, bool &isCbv, bool &isUav, bool &isSrv) const
 		{
-			const auto stage = Bunny::ShaderStageFromInitial(towlower(name.front()));
-			uint32_t slot;
-			if (context.iniEvaluation != IniEvaluation::Runtime || stage == SrvStage::Unknown ||
-				name.size() < 5 || _wcsnicmp(name.c_str() + 1, L"s-t", 3) ||
-				!MigotoIniCommandListUtils::ParseUnsignedSuffix(name, 4, &slot) || slot >= 128) {
+			isIb = key == L"ib";
+			isVb = key.size() > 2 && key.compare(0, 2, L"vb") == 0;
+			isStageSlot = key.size() > 4 && key[2] == L'-';
+			isResource = key.size() > 8 && MigotoIniCommandListUtils::StartsWithI(key, L"resource");
+			isOutputOrSpecial = IsOutputOrSpecialTargetName(key);
+			slot = 0;
+			stage = SrvStage::Unknown;
+			isCbv = isUav = isSrv = false;
+			if (isVb)
+				return MigotoIniCommandListUtils::ParseUnsignedSuffix(key, 2, &slot) && slot < 32;
+			if (isStageSlot) {
+				isCbv = key.compare(3, 2, L"cb") == 0;
+				isUav = key[3] == L'u';
+				isSrv = key[3] == L't';
+				stage = Bunny::ShaderStageFromInitial(key[0]);
+				return stage != SrvStage::Unknown && (isCbv || isUav || isSrv) &&
+					(!isUav || stage == SrvStage::Compute || stage == SrvStage::Pixel) &&
+					MigotoIniCommandListUtils::ParseUnsignedSuffix(key, isCbv ? 5 : 4, &slot) &&
+					slot < (isCbv ? 14u : isUav ? 64u : 128u);
+			}
+			return isIb || isResource || isOutputOrSpecial;
+		}
+
+		float EvaluateTargetPoolIndex(const std::wstring &target, bool dynOutOfRange)
+		{
+			const std::wstring key = MigotoIniCommandListUtils::ToLower(target);
+			if (key == L"null") {
+				if (analysis)
+					analysis->Literal(-3.0f);
+				return -3.0f;
+			}
+			bool isIb, isVb, isStageSlot, isResource, isOutputOrSpecial, isCbv, isUav, isSrv;
+			uint32_t slot = 0;
+			SrvStage stage = SrvStage::Unknown;
+			if (!ValidateGenericTargetName(key, isIb, isVb, isStageSlot, isResource, isOutputOrSpecial, slot, stage, isCbv, isUav, isSrv)) {
+				ok = false;
+				return 0.0f;
+			}
+			if (mode == Mode::Validate) {
+				if (analysis) {
+					analysis->Operator(L"#");
+					if (isResource) {
+						analysis->plan.namedPropertiesAreMatchFormats = false;
+						auto &names = analysis->plan.namedResources;
+						if (std::find(names.begin(), names.end(), key) == names.end())
+							names.push_back(key);
+					}
+				}
+				return 0.0f;
+			}
+			if (dynOutOfRange)
+				return -3.0f;
+			if (context.targetPoolIndex)
+				return context.targetPoolIndex(context.resourceContext, isResource ? std::wstring_view(target) : std::wstring_view(key), context.iniNamespace);
+			return isResource ? -2.0f : -3.0f;
+		}
+
+		float ParseTextureFilter(const std::wstring &name, bool candidateOnly, bool dynOutOfRange = false)
+		{
+			if (context.iniEvaluation != IniEvaluation::Runtime) {
 				ok = false;
 				return 0;
 			}
-			if (mode == Mode::Validate) {
-				// Dispatch supports filters only on CS slots. Ordinary view and IA properties
-				// in the same expression are independent of this restriction.
-				if (stage == SrvStage::Compute || bindingScope == BindingScope::All)
-					bindingProperties |= TextureFilterProperty | (stage == SrvStage::Compute ? ComputeSrvProperties : GraphicsSrvProperties);
+			const std::wstring key = MigotoIniCommandListUtils::ToLower(name);
+			if (key == L"null") {
 				if (analysis)
-					analysis->Identifier(name, !candidateOnly);
+					analysis->Identifier(key, !candidateOnly);
+				return candidateOnly ? 0.0f : -0.0f;
+			}
+			bool isIb, isVb, isStageSlot, isResource, isOutputOrSpecial, isCbv, isUav, isSrv;
+			uint32_t slot = 0;
+			SrvStage stage = SrvStage::Unknown;
+			if (!ValidateGenericTargetName(key, isIb, isVb, isStageSlot, isResource, isOutputOrSpecial, slot, stage, isCbv, isUav, isSrv)) {
+				ok = false;
 				return 0;
 			}
-			if (context.textureFilter)
-				return context.textureFilter(context.drawContext, stage, slot, candidateOnly);
+			if (isStageSlot && isSrv) {
+				if (mode == Mode::Validate) {
+					if (stage == SrvStage::Compute || bindingScope == BindingScope::All)
+						bindingProperties |= TextureFilterProperty | (stage == SrvStage::Compute ? ComputeSrvProperties : GraphicsSrvProperties);
+					if (analysis)
+						analysis->Identifier(name, !candidateOnly);
+					return 0;
+				}
+				if (dynOutOfRange)
+					return candidateOnly ? 0.0f : -0.0f;
+				if (context.textureFilter)
+					return context.textureFilter(context.drawContext, stage, slot, candidateOnly);
+				if (context.targetTextureFilter)
+					return context.targetTextureFilter(context.drawContext, key, context.iniNamespace, candidateOnly);
+				return candidateOnly ? 0.0f : std::numeric_limits<float>::quiet_NaN();
+			}
+			if (mode == Mode::Validate) {
+				if (isIb || isVb) {
+					bindingProperties |= TextureFilterProperty | IaProperties;
+					iaSlots |= std::uint64_t{1} << (isIb ? 32u : slot);
+				} else if (isStageSlot) {
+					if (stage == SrvStage::Compute || bindingScope == BindingScope::All)
+						bindingProperties |= TextureFilterProperty | (stage == SrvStage::Compute ? ComputeSrvProperties : GraphicsSrvProperties);
+				} else {
+					bindingProperties |= TextureFilterProperty;
+				}
+				if (analysis) {
+					analysis->Identifier(name, !candidateOnly);
+					if (isResource) {
+						analysis->plan.namedPropertiesAreMatchFormats = false;
+						auto &names = analysis->plan.namedResources;
+						if (std::find(names.begin(), names.end(), key) == names.end())
+							names.push_back(key);
+					}
+				}
+				return 0;
+			}
+			if (dynOutOfRange)
+				return candidateOnly ? 0.0f : -0.0f;
+			if (context.targetTextureFilter)
+				return context.targetTextureFilter(context.drawContext, isResource ? std::wstring_view(name) : std::wstring_view(key),
+					context.iniNamespace, candidateOnly);
 			return candidateOnly ? 0.0f : std::numeric_limits<float>::quiet_NaN();
 		}
 
@@ -1099,7 +1342,23 @@ public:
 				return ParseNumber();
 			if (pos < text->size() && (*text)[pos] == L'#') {
 				++pos;
-				return ParsePoolOperand(true);
+				if (context.iniEvaluation != IniEvaluation::Runtime || pos >= text->size()) {
+					ok = false;
+					return 0.0f;
+				}
+				if (pos + 4 <= text->size() && ((*text)[pos] == L'p' || (*text)[pos] == L'P') &&
+					!_wcsnicmp(text->data() + pos, L"pool", 4))
+					return ParsePoolOperand(true);
+				if (!IsIdentifierStart((*text)[pos]) || (*text)[pos] == L'$') {
+					ok = false;
+					return 0.0f;
+				}
+				std::wstring target = ParseIdentifier(true);
+				bool dynSlot = false, dynOutOfRange = false;
+				TryConsumeDynamicSlot(target, dynSlot, dynOutOfRange);
+				if (!ok)
+					return 0.0f;
+				return EvaluateTargetPoolIndex(target, dynOutOfRange);
 			}
 			if (pos < text->size() && (*text)[pos] == L'@') {
 				++pos;
@@ -1114,20 +1373,18 @@ public:
 					ok = false;
 					return 0.0f;
 				}
-				const std::wstring target = ParseIdentifier(true);
+				std::wstring target = ParseIdentifier(true);
+				bool dynSlot = false, dynOutOfRange = false;
+				TryConsumeDynamicSlot(target, dynSlot, dynOutOfRange);
+				if (!ok)
+					return 0.0f;
 				const std::wstring key = MigotoIniCommandListUtils::ToLower(target);
 				if (key == L"null") {
 					if (analysis)
 						analysis->Literal(0.0f);
 					return 0.0f;
 				}
-				const bool isIb = key == L"ib";
-				const bool isVb = key.size() > 2 && key.compare(0, 2, L"vb") == 0;
-				const bool isStageSlot = key.size() > 4 && key[2] == L'-';
-				const bool isResource = MigotoIniCommandListUtils::StartsWithI(key, L"resource");
 				const bool isFilter = key.size() > 6 && key.compare(0, 6, L"filter") == 0;
-				const bool isOutputOrSpecial = IsOutputOrSpecialTargetName(key);
-				uint32_t slot = 0;
 				if (isFilter) {
 					if (mode == Mode::Validate) {
 						if (analysis) {
@@ -1156,24 +1413,10 @@ public:
 					}
 					return filter->readProperty(migoto::FilterProperty::Identity);
 				}
-				if (isVb) {
-					if (!MigotoIniCommandListUtils::ParseUnsignedSuffix(key, 2, &slot) || slot >= 32) {
-						ok = false;
-						return 0.0f;
-					}
-				} else if (isStageSlot) {
-					const bool cbv = key.compare(3, 2, L"cb") == 0;
-					const bool uav = key[3] == L'u';
-					const bool srv = key[3] == L't';
-					const auto stage = Bunny::ShaderStageFromInitial(key[0]);
-					if (stage == SrvStage::Unknown || (!cbv && !uav && !srv) ||
-						(uav && stage != SrvStage::Compute && stage != SrvStage::Pixel) ||
-						!MigotoIniCommandListUtils::ParseUnsignedSuffix(key, cbv ? 5 : 4, &slot) ||
-						slot >= (cbv ? 14u : uav ? 64u : 128u)) {
-						ok = false;
-						return 0.0f;
-					}
-				} else if (!isIb && !isResource && !isOutputOrSpecial) {
+				bool isIb, isVb, isStageSlot, isResource, isOutputOrSpecial, isCbv, isUav, isSrv;
+				uint32_t slot = 0;
+				SrvStage stage = SrvStage::Unknown;
+				if (!ValidateGenericTargetName(key, isIb, isVb, isStageSlot, isResource, isOutputOrSpecial, slot, stage, isCbv, isUav, isSrv)) {
 					ok = false;
 					return 0.0f;
 				}
@@ -1189,13 +1432,15 @@ public:
 					}
 					if (isIb || isVb) {
 						bindingProperties |= IaProperties;
-						iaSlots |= std::uint64_t{1} << (isIb ? 32u : slot);
+						if (!dynSlot)
+							iaSlots |= std::uint64_t{1} << (isIb ? 32u : slot);
 					} else if (isStageSlot) {
-						const auto stage = Bunny::ShaderStageFromInitial(key[0]);
 						bindingProperties |= stage == SrvStage::Compute ? ComputeSrvProperties : GraphicsSrvProperties;
 					}
 					return 0.0f;
 				}
+				if (dynOutOfRange)
+					return 0.0f;
 				if (isResource) {
 					if (ok && context.resourceProperty) {
 						if (const auto value = context.resourceProperty(context.resourceContext, target, context.iniNamespace, migoto::ResourceProperty::Identity))
@@ -1229,7 +1474,11 @@ public:
 				!_wcsnicmp(text->data() + pos, L"pool", 4))
 				return ParsePoolOperand(false);
 			if (pos < text->size() && IsIdentifierStart((*text)[pos])) {
-				const std::wstring name = ParseIdentifier();
+				std::wstring name = ParseIdentifier();
+				bool dynSlot = false, dynOutOfRange = false;
+				TryConsumeDynamicSlot(name, dynSlot, dynOutOfRange);
+				if (!ok)
+					return 0.0f;
 				if (!Match(L"(")) {
 					if (pos < text->size() && (*text)[pos] == L'-' && Match(L"->")) {
 						if (context.iniEvaluation != IniEvaluation::Runtime || name.front() == L'$') {
@@ -1239,9 +1488,54 @@ public:
 						const size_t memberStart = pos;
 						while (pos < text->size() && IsIdentifierChar((*text)[pos]))
 							++pos;
-						const auto member = MigotoIniCommandListUtils::ToLower(text->substr(memberStart, pos - memberStart));
+						auto member = MigotoIniCommandListUtils::ToLower(text->substr(memberStart, pos - memberStart));
+						bool hasRegionPrefix = false;
+						double regOff = 0.0, regLen = 0.0;
+						if (member == L"region") {
+							if (!Match(L"(")) {
+								ok = false;
+								return 0.f;
+							}
+							regOff = static_cast<double>(ParseOr());
+							if (!Match(L",")) {
+								ok = false;
+								return 0.f;
+							}
+							regLen = static_cast<double>(ParseOr());
+							if (!Match(L")") || !Match(L"->")) {
+								ok = false;
+								return 0.f;
+							}
+							const size_t nextStart = pos;
+							while (pos < text->size() && IsIdentifierChar((*text)[pos]))
+								++pos;
+							member = MigotoIniCommandListUtils::ToLower(text->substr(nextStart, pos - nextStart));
+							if (member != L"hashregion" && member != L"spatialhash") {
+								ok = false;
+								return 0.f;
+							}
+							hasRegionPrefix = true;
+						}
 						if (member == L"tocandidate")
-							return ParseTextureFilter(name, true);
+							return ParseTextureFilter(name, true, dynOutOfRange);
+						if (member == L"index")
+							return EvaluateTargetPoolIndex(name, dynOutOfRange);
+						if (member == L"lastframe") {
+							const std::wstring key = MigotoIniCommandListUtils::ToLower(name);
+							bool isIb, isVb, isStageSlot, isResource, isOutputOrSpecial, isCbv, isUav, isSrv;
+							uint32_t slot = 0;
+							SrvStage stage = SrvStage::Unknown;
+							if (key != L"null" && !ValidateGenericTargetName(key, isIb, isVb, isStageSlot, isResource, isOutputOrSpecial, slot, stage, isCbv, isUav, isSrv)) {
+								ok = false;
+								return 0.0f;
+							}
+							if (mode == Mode::Validate) {
+								if (analysis)
+									analysis->Operator(member);
+								return 0.0f;
+							}
+							return -1.0f;
+						}
 						if (name.size() > 6 && !_wcsnicmp(name.c_str(), L"filter", 6)) {
 							migoto::FilterProperty fProp{};
 							if (member == L"format")
@@ -1283,8 +1577,9 @@ public:
 						if (member == L"hammingdistance") {
 							std::wstring hArg, hArgPoolName;
 							bool hIsFilter = false, hIsResource = false, hIsPool = false, hPoolDyn = false;
+							bool hIsSlot = false, hSlotOutOfRange = false;
 							float hArgPoolIdx = 0.0f;
-							if (!ParseHammingArg(hArg, hIsFilter, hIsResource, hIsPool, hArgPoolName, hArgPoolIdx, hPoolDyn)) {
+							if (!ParseHammingArg(hArg, hIsFilter, hIsResource, hIsPool, hArgPoolName, hArgPoolIdx, hPoolDyn, hIsSlot, hSlotOutOfRange)) {
 								ok = false;
 								return 0.0f;
 							}
@@ -1292,12 +1587,8 @@ public:
 							const bool isNull = key == L"null";
 							const bool isStageSlot = key.size() > 4 && key[2] == L'-';
 							const bool isResource = MigotoIniCommandListUtils::StartsWithI(key, L"resource");
-							const bool isOutput = key == L"od" || (key.size() >= 2 && key[0] == L'o' && iswdigit(key[1]));
+							const bool isOutputOrSpecial = IsOutputOrSpecialTargetName(key);
 							uint32_t slot = 0;
-							if (isOutput && key != L"od" && (!MigotoIniCommandListUtils::ParseUnsignedSuffix(key, 1, &slot) || slot >= 8)) {
-								ok = false;
-								return 0.0f;
-							}
 							if (isStageSlot) {
 								const bool uav = key[3] == L'u';
 								const bool srv = key[3] == L't';
@@ -1310,7 +1601,7 @@ public:
 									return 0.0f;
 								}
 							}
-							if (!isNull && !isStageSlot && !isResource && !isOutput) {
+							if (!isNull && !isStageSlot && !isResource && !isOutputOrSpecial) {
 								ok = false;
 								return 0.0f;
 							}
@@ -1333,6 +1624,9 @@ public:
 											analysis->plan.namedResources.push_back(argKey);
 									} else if (hIsPool) {
 										analysis->plan.namedPools.push_back({hArgPoolName, hPoolDyn});
+									} else if (hIsSlot && argKey.size() > 4 && argKey[2] == L'-') {
+										const auto argStage = Bunny::ShaderStageFromInitial(argKey[0]);
+										bindingProperties |= argStage == SrvStage::Compute ? ComputeSrvProperties : GraphicsSrvProperties;
 									}
 								}
 								if (isStageSlot) {
@@ -1353,7 +1647,7 @@ public:
 								}
 								return 0.0f;
 							}
-							if (isNull)
+							if (isNull || dynOutOfRange || hSlotOutOfRange)
 								return ResourcePropertyResult::RESOURCE_NOT_FOUND;
 							const std::wstring resolvedArg = hIsPool ?
 								ResolvePoolHammingArg(hArgPoolName, hArgPoolIdx) : hArg;
@@ -1410,7 +1704,7 @@ public:
 									analysis->Operator(member);
 								return 0.0f;
 							}
-							if (!context.layoutElement || !std::isfinite(semanticIndex) || semanticIndex < 0.0f ||
+							if (dynOutOfRange || !context.layoutElement || !std::isfinite(semanticIndex) || semanticIndex < 0.0f ||
 								semanticIndex >= 4294967296.0f || std::floor(semanticIndex) != semanticIndex)
 								return ResourcePropertyResult::UNKNOWN;
 							return context.layoutElement(context.resourceContext, vbSlot, semantic,
@@ -1423,8 +1717,12 @@ public:
 								ok = false;
 								return 0.0f;
 							}
+							query.hasRegion = hasRegionPrefix;
+							query.regionOffset = regOff;
+							query.regionLength = regLen;
 							const std::wstring key = MigotoIniCommandListUtils::ToLower(name);
 							const bool isNull = key == L"null";
+							const bool isThis = key == L"this";
 							const bool isIb = key == L"ib";
 							const bool isVb = key.size() > 2 && key.compare(0, 2, L"vb") == 0;
 							const bool isStageSlot = key.size() > 4 && key[2] == L'-';
@@ -1452,7 +1750,7 @@ public:
 									return 0.0f;
 								}
 							}
-							if (!isNull && !isIb && !isVb && !isStageSlot && !isSo && !isResource) {
+							if (!isNull && !isThis && !isIb && !isVb && !isStageSlot && !isSo && !isResource) {
 								ok = false;
 								return 0.0f;
 							}
@@ -1468,14 +1766,15 @@ public:
 								}
 								if (isIb || isVb) {
 									bindingProperties |= IaProperties;
-									iaSlots |= std::uint64_t{1} << (isIb ? 32u : slot);
+									if (!dynSlot)
+										iaSlots |= std::uint64_t{1} << (isIb ? 32u : slot);
 								} else if (isStageSlot) {
 									const auto stage = Bunny::ShaderStageFromInitial(key[0]);
 									bindingProperties |= stage == SrvStage::Compute ? ComputeSrvProperties : GraphicsSrvProperties;
 								}
 								return 0.0f;
 							}
-							if (isNull)
+							if (isNull || dynOutOfRange)
 								return ResourcePropertyResult::RESOURCE_NOT_FOUND;
 							return context.regionHash ?
 								context.regionHash(context.resourceContext, isResource ? std::wstring_view(name) : std::wstring_view(key),
@@ -1494,6 +1793,8 @@ public:
 										analysis->Operator(member);
 									return 0.0f;
 								}
+								if (dynOutOfRange)
+									return *property == migoto::ResourceProperty::BindFlags ? 0.0f : ResourcePropertyResult::RESOURCE_NOT_FOUND;
 								return context.outputProperty ?
 									context.outputProperty(context.resourceContext, key, *property) :
 									(*property == migoto::ResourceProperty::BindFlags ? 0.0f : ResourcePropertyResult::RESOURCE_NOT_FOUND);
@@ -1502,55 +1803,50 @@ public:
 						const bool index = !_wcsicmp(name.c_str(), L"ib");
 						if (index || !_wcsnicmp(name.c_str(), L"vb", 2)) {
 							uint32_t slot = 0;
-							const auto iaMember = member == L"offset" ? migoto::ResourceProperty::Offset : property;
-							if (!iaMember || (!index && (!MigotoIniCommandListUtils::ParseUnsignedSuffix(name, 2, &slot) || slot >= 32))) {
+							if (!property || (!index && (!MigotoIniCommandListUtils::ParseUnsignedSuffix(name, 2, &slot) || slot >= 32))) {
 								ok = false;
 								return 0;
 							}
-							if (*iaMember == migoto::ResourceProperty::MatchFormat ||
-								*iaMember == migoto::ResourceProperty::SourceStride)
+							if (*property == migoto::ResourceProperty::MatchFormat ||
+								*property == migoto::ResourceProperty::SourceStride)
 								return ResourcePropertyResult::UNKNOWN;
 							if (mode == Mode::Validate) {
 								bindingProperties |= IaProperties;
-								iaSlots |= std::uint64_t{1} << (index ? 32u : slot);
+								if (!dynSlot)
+									iaSlots |= std::uint64_t{1} << (index ? 32u : slot);
 								return 0;
 							}
+							if (dynOutOfRange)
+								return *property == migoto::ResourceProperty::BindFlags ? 0.0f : ResourcePropertyResult::RESOURCE_NOT_FOUND;
 							return context.iaProperty && context.call ? context.iaProperty(context.resourceContext,
-								index ? std::nullopt : std::optional<unsigned>(slot), *iaMember, *context.call) :
-								(*iaMember == migoto::ResourceProperty::BindFlags ? 0.0f : ResourcePropertyResult::RESOURCE_NOT_FOUND);
+								index ? std::nullopt : std::optional<unsigned>(slot), *property, *context.call) :
+								(*property == migoto::ResourceProperty::BindFlags ? 0.0f : ResourcePropertyResult::RESOURCE_NOT_FOUND);
 						}
 						if (name.size() > 4 && name[2] == L'-') {
 							const bool cbv = !_wcsnicmp(name.c_str() + 3, L"cb", 2);
 							const bool uav = towlower(name[3]) == L'u';
 							const auto stage = Bunny::ShaderStageFromInitial(towlower(name[0]));
-							const auto slotProperty = cbv && member == L"offset" ? migoto::ResourceProperty::Offset : property;
 							uint32_t slot;
-							if (!slotProperty || !MigotoIniCommandListUtils::ParseUnsignedSuffix(name, cbv ? 5 : 4, &slot) ||
+							if (!property || !MigotoIniCommandListUtils::ParseUnsignedSuffix(name, cbv ? 5 : 4, &slot) ||
 								(uav && stage != SrvStage::Compute && stage != SrvStage::Pixel) ||
 								slot >= (cbv ? 14u : uav ? 64u : 128u)) {
 								ok = false;
 								return 0;
 							}
-							if (*slotProperty == migoto::ResourceProperty::MatchFormat ||
-								*slotProperty == migoto::ResourceProperty::SourceStride)
+							if (*property == migoto::ResourceProperty::MatchFormat ||
+								*property == migoto::ResourceProperty::SourceStride)
 								return ResourcePropertyResult::UNKNOWN;
-							if (cbv) {
-								if (*slotProperty == migoto::ResourceProperty::Stride)
-									return ResourcePropertyResult::ConstantBufferStride;
-								if (*slotProperty != migoto::ResourceProperty::ByteSize &&
-									*slotProperty != migoto::ResourceProperty::Offset &&
-									*slotProperty != migoto::ResourceProperty::BindFlags) {
-									ok = false;
-									return 0;
-								}
-							}
+							if (cbv && *property == migoto::ResourceProperty::Stride)
+								return ResourcePropertyResult::ConstantBufferStride;
 							if (mode == Mode::Validate) {
 								bindingProperties |= stage == SrvStage::Compute ? ComputeSrvProperties : GraphicsSrvProperties;
 								return 0;
 							}
+							if (dynOutOfRange)
+								return *property == migoto::ResourceProperty::BindFlags ? 0.0f : ResourcePropertyResult::RESOURCE_NOT_FOUND;
 							const auto view = cbv ? migoto::BoundView::Cbv : uav ? migoto::BoundView::Uav : migoto::BoundView::Srv;
-							return context.boundProperty ? context.boundProperty(context.resourceContext, stage, slot, *slotProperty, view) :
-								(*slotProperty == migoto::ResourceProperty::BindFlags ? 0.0f : ResourcePropertyResult::RESOURCE_NOT_FOUND);
+							return context.boundProperty ? context.boundProperty(context.resourceContext, stage, slot, *property, view) :
+								(*property == migoto::ResourceProperty::BindFlags ? 0.0f : ResourcePropertyResult::RESOURCE_NOT_FOUND);
 						}
 						if (!property ||
 							(!MigotoIniCommandListUtils::StartsWithI(name, L"Resource") && _wcsicmp(name.c_str(), L"null"))) {
@@ -1582,8 +1878,24 @@ public:
 						ok = false;
 						return 0.f;
 					}
-					if (name.size() > 4 && name[0] != L'$' && name[2] == L'-')
-						return ParseTextureFilter(name, false);
+					if (name.front() != L'$') {
+						const std::wstring lowerBare = MigotoIniCommandListUtils::ToLower(name);
+						bool isIb, isVb, isStageSlot, isResource, isOutputOrSpecial, isCbv, isUav, isSrv;
+						uint32_t bareSlot = 0;
+						SrvStage bareStage = SrvStage::Unknown;
+						if (ValidateGenericTargetName(lowerBare, isIb, isVb, isStageSlot, isResource, isOutputOrSpecial, bareSlot, bareStage, isCbv, isUav, isSrv)) {
+							if (isResource && mode == Mode::Validate && context.requireDeclaredVariables && context.resourceDeclared &&
+								!context.resourceDeclared(context.resourceContext, name, context.iniNamespace, false)) {
+								ok = false;
+								return 0.0f;
+							}
+							return ParseTextureFilter(name, false, dynOutOfRange);
+						}
+						if ((name.size() > 4 && name[2] == L'-') || dynSlot) {
+							ok = false;
+							return 0.0f;
+						}
+					}
 					float constant;
 					switch (migoto::ReadGraphicsConstant(name, constant)) {
 					case migoto::GraphicsConstant::Value:
@@ -1758,10 +2070,12 @@ public:
 				size_t end = digits;
 				while (end < text->size() && (*text)[end] >= L'0' && (*text)[end] <= L'9')
 					++end;
-				const bool texture = towlower((*text)[pos + 1]) == L't';
-				if (digits > pos + 1 && end > digits && (text->compare(end, 2, L"->") == 0 ||
-					((texture || allowIdentityTarget) && (end == text->size() || !IsIdentifierChar((*text)[end])))))
+				if (digits > pos + 1 && end == digits && end < text->size() && (*text)[end] == L'[') {
+					pos = digits;
+				} else if (digits > pos + 1 && end > digits && (text->compare(end, 2, L"->") == 0 ||
+					end == text->size() || !IsIdentifierChar((*text)[end]))) {
 					pos = end;
+				}
 			}
 			// DX11 permits UTF and hyphens in resource section names. Consume
 			// an extended spelling only when it is followed by member access.
@@ -1818,8 +2132,11 @@ public:
 					name == L"compute_dispatch_succeeded" ||
 					(name.size() == 8 && name.compare(0, 7, L"ps_hash") == 0 && name.back() >= L'0' && name.back() <= L'3');
 			}
-			if (type == ParamOverrideType::RES_WIDTH || type == ParamOverrideType::RES_HEIGHT || type == ParamOverrideType::EFFECTIVE_DPI)
+			if (type == ParamOverrideType::RES_WIDTH || type == ParamOverrideType::RES_HEIGHT ||
+				type == ParamOverrideType::EFFECTIVE_DPI || type == ParamOverrideType::CURSOR_VISIBLE)
 				usesWindowSnapshot = true;
+			if (context.iniEvaluation == IniEvaluation::KeyCondition && type == ParamOverrideType::CURSOR_VISIBLE)
+				return true;
 			return migoto::AllowedOutsideCommandList(type);
 		}
 
@@ -1992,6 +2309,9 @@ public:
 		ResourcePropertyReader resourceProperty = nullptr;
 		BoundPropertyReader boundProperty = nullptr;
 		TextureFilterReader textureFilter = nullptr;
+		TargetTextureFilterReader targetTextureFilter = nullptr;
+		TargetPoolIndexReader targetPoolIndex = nullptr;
+		RtDimensionReader rtDimension = nullptr;
 		IaPropertyReader iaProperty = nullptr;
 		ScissorReader scissor = nullptr;
 		ShaderReflectionReader shaderReflection = nullptr;
@@ -2074,6 +2394,9 @@ public:
 			context.resourceProperty = resourceProperty;
 			context.boundProperty = boundProperty;
 			context.textureFilter = textureFilter;
+			context.targetTextureFilter = targetTextureFilter;
+			context.targetPoolIndex = targetPoolIndex;
+			context.rtDimension = rtDimension;
 			context.iaProperty = iaProperty;
 			context.scissor = scissor;
 			context.shaderReflection = shaderReflection;
@@ -2162,10 +2485,30 @@ public:
 			const auto context = Context(iniNamespace);
 			std::wstring poolName, poolIndexExpr;
 			if (ParsePoolVariableSyntax(name, poolName, poolIndexExpr)) {
+				const std::wstring trimmedVal = MigotoIniCommandListUtils::Trim(expression);
+				const bool isNullVal = !_wcsicmp(trimmedVal.c_str(), L"null");
+				if (poolIndexExpr == L"*") {
+					if (isNullVal) {
+						ClearPoolVariables(context, poolName, std::nullopt, queuedPools);
+						return;
+					}
+					ExpressionParser valParser(expression, context);
+					const float val = expression.empty() ? 0.f : valParser.Parse(queuedPools);
+					if (!valParser.ok || valParser.RejectedPoolOperand())
+						return;
+					const PoolBinding *pools = queuedPools ? queuedPools : valParser.BoundPools();
+					WriteAllPoolVariables(context, poolName, val, pools);
+					return;
+				}
 				ExpressionParser idxParser(poolIndexExpr, context);
 				const float idxVal = idxParser.Parse(queuedPools);
 				if (!idxParser.ok || idxParser.RejectedPoolOperand())
 					return;
+				if (isNullVal) {
+					const PoolBinding *pools = queuedPools ? queuedPools : idxParser.BoundPools();
+					ClearPoolVariables(context, poolName, idxVal, pools);
+					return;
+				}
 				ExpressionParser valParser(expression, context);
 				const float val = expression.empty() ? 0.f : valParser.Parse(queuedPools);
 				if (!valParser.ok || valParser.RejectedPoolOperand())
@@ -2413,6 +2756,15 @@ public:
 			const auto *read = runtimeDiagnostics.load(std::memory_order_acquire);
 			return read ? read->effectiveDpi() : 96;
 		}
+		if ((normalized == L"cursor_showing" || normalized == L"cursor_visible") && !context.initializing) {
+			MarkFrameVariableReferenced(normalized, context.initializing);
+			const auto *read = runtimeDiagnostics.load(std::memory_order_acquire);
+			if (read && read->cursorShowing)
+				return read->cursorShowing() ? 1.0 : 0.0;
+		}
+		if ((normalized == L"rt_width" || normalized == L"rt_height") && context.rtDimension) {
+			return context.rtDimension(context.resourceContext, normalized == L"rt_height");
+		}
 		if (normalized == L"frame_analysis") {
 			const auto *read = runtimeDiagnostics.load(std::memory_order_acquire);
 			return read && read->frameAnalysis();
@@ -2590,6 +2942,60 @@ public:
 		if (found == registry->end() || !found->second.writeVariable)
 			return false;
 		return found->second.writeVariable(indexValue, value);
+	}
+
+	static bool WriteAllPoolVariables(const ExpressionContext &context, const std::wstring &poolName,
+		float value, const PoolBinding *boundPools = nullptr)
+	{
+		PoolBinding registry;
+		if (context.initializing) {
+			registry = context.initializing->poolRegistry;
+		} else if (boundPools && *boundPools) {
+			registry = *boundPools;
+		} else {
+			std::lock_guard<std::mutex> lock(poolRegistryMutex);
+			registry = runtimePoolRegistry;
+		}
+		if (!registry || poolName.size() <= 4)
+			return false;
+		auto found = registry->end();
+		if (!context.iniNamespace.empty() && poolName[4] != L'\\') {
+			const auto scoped = L"pool\\" + MigotoIniCommandListUtils::ToLower(std::wstring(context.iniNamespace)) +
+				L"\\" + poolName.substr(4);
+			found = registry->find(scoped);
+		}
+		if (found == registry->end())
+			found = registry->find(poolName);
+		if (found == registry->end() || !found->second.writeAllVariables)
+			return false;
+		return found->second.writeAllVariables(value);
+	}
+
+	static bool ClearPoolVariables(const ExpressionContext &context, const std::wstring &poolName,
+		std::optional<float> indexValue, const PoolBinding *boundPools = nullptr)
+	{
+		PoolBinding registry;
+		if (context.initializing) {
+			registry = context.initializing->poolRegistry;
+		} else if (boundPools && *boundPools) {
+			registry = *boundPools;
+		} else {
+			std::lock_guard<std::mutex> lock(poolRegistryMutex);
+			registry = runtimePoolRegistry;
+		}
+		if (!registry || poolName.size() <= 4)
+			return false;
+		auto found = registry->end();
+		if (!context.iniNamespace.empty() && poolName[4] != L'\\') {
+			const auto scoped = L"pool\\" + MigotoIniCommandListUtils::ToLower(std::wstring(context.iniNamespace)) +
+				L"\\" + poolName.substr(4);
+			found = registry->find(scoped);
+		}
+		if (found == registry->end())
+			found = registry->find(poolName);
+		if (found == registry->end() || !found->second.clearVariables)
+			return false;
+		return found->second.clearVariables(indexValue);
 	}
 
 	static void SyncPersistentPoolVariable(const std::wstring &fullKey, double value, GlobalVariables *initializing = nullptr)
