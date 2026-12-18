@@ -257,6 +257,40 @@ bool WriteHTempTextFile(const std::filesystem::path &path, const std::string &co
 	return out.good();
 }
 
+void WriteHSolidRgba8Dds(const std::filesystem::path &path, UINT width, UINT height,
+	uint8_t r, uint8_t g, uint8_t b, uint8_t a)
+{
+	std::vector<uint8_t> bytes(128 + static_cast<size_t>(width) * height * 4, 0);
+	std::memcpy(bytes.data(), "DDS ", 4);
+	auto put32 = [&](size_t offset, uint32_t value) {
+		std::memcpy(bytes.data() + offset, &value, sizeof(value));
+	};
+	put32(4, 124);         // dwSize
+	put32(8, 0x0002100Fu); // DDSD_CAPS | HEIGHT | WIDTH | PITCH | PIXELFORMAT | MIPMAPCOUNT
+	put32(12, height);
+	put32(16, width);
+	put32(20, width * 4);  // dwPitchOrLinearSize
+	put32(28, 1);          // dwMipMapCount
+	put32(76, 32);         // ddspf.dwSize
+	put32(80, 0x41u);      // DDPF_RGB | DDPF_ALPHAPIXELS
+	put32(88, 32);         // dwRGBBitCount
+	put32(92, 0x000000FFu);
+	put32(96, 0x0000FF00u);
+	put32(100, 0x00FF0000u);
+	put32(104, 0xFF000000u);
+	put32(108, 0x00001000u); // DDSCAPS_TEXTURE
+	for (size_t i = 0; i < static_cast<size_t>(width) * height; ++i) {
+		bytes[128 + i * 4 + 0] = r;
+		bytes[128 + i * 4 + 1] = g;
+		bytes[128 + i * 4 + 2] = b;
+		bytes[128 + i * 4 + 3] = a;
+	}
+	std::ofstream out(path, std::ios::binary | std::ios::trunc);
+	HRequire(static_cast<bool>(out), "open DDS file for writing");
+	out.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+	HRequire(out.good(), "write DDS file");
+}
+
 void TestH1ExpressionsParity(IDXGIFactory4 *factory, ID3D12Device *device)
 {
 	HGpuContext ctx(device);
@@ -1810,6 +1844,1006 @@ void TestH2CommandListDrawAutoParity(IDXGIFactory4 *, ID3D12Device *device)
 	std::puts("PASS DX12 H2 CommandList, Priority, Local Scoping, Direct Targets, Indirect & Stream-Out DrawAuto");
 }
 
+void TestH3PoolsResourcesParity(IDXGIFactory4 *, ID3D12Device *device)
+{
+	HGpuContext ctx(device);
+	const auto dir = std::filesystem::temp_directory_path() /
+		(L"dx12_h3_parity_" + std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(GetTickCount64()));
+	std::error_code ec;
+	std::filesystem::create_directories(dir, ec);
+	const auto iniPath = dir / L"d3dx.ini";
+
+	auto reloadIni = [&](const std::string &content) {
+		{
+			std::ofstream f(iniPath, std::ios::binary | std::ios::trunc);
+			f.write(content.data(), static_cast<std::streamsize>(content.size()));
+		}
+		HRequire(DX12ModRuntimeLoad(iniPath.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload),
+			"H3 reload INI");
+		DX12ModRefreshRuntimeStateAfterReload();
+	};
+	auto writeBin = [&](const std::wstring &rel, const void *data, size_t bytes) {
+		std::ofstream f(dir / rel, std::ios::binary | std::ios::trunc);
+		f.write(static_cast<const char *>(data), static_cast<std::streamsize>(bytes));
+	};
+	auto hex16 = [](uint64_t h) {
+		char b[32];
+		std::snprintf(b, sizeof(b), "%016llx", static_cast<unsigned long long>(h));
+		return std::string(b);
+	};
+	auto hex8 = [](uint32_t h) {
+		char b[16];
+		std::snprintf(b, sizeof(b), "%08x", h);
+		return std::string(b);
+	};
+
+	// --- Part A: Pure config/pool/resource metadata & unit-level production logic checks ---
+	{
+		// 1. ResourceConfigLooksLikeTexture supports .ico/.jxr/.wdp/.webp & 1D/3D/Cube/RWTexture*
+		Bunny::ResourceConfig rc;
+		for (const wchar_t *ext : { L"a.ico", L"b.jxr", L"c.wdp", L"d.webp", L"e.dds" }) {
+			rc = {};
+			rc.filename = ext;
+			HRequire(DX12DdsTextureLoadUtils::ResourceConfigLooksLikeTexture(rc),
+				"H3 ResourceConfigLooksLikeTexture recognizes image extension");
+		}
+		for (const wchar_t *ty : { L"Texture1D", L"Texture1DArray", L"Texture3D", L"TextureCube", L"TextureCubeArray",
+			L"RWTexture1D", L"RWTexture1DArray", L"RWTexture2DArray", L"RWTexture3D" }) {
+			rc = {};
+			rc.type = ty;
+			HRequire(DX12DdsTextureLoadUtils::ResourceConfigLooksLikeTexture(rc),
+				"H3 ResourceConfigLooksLikeTexture recognizes texture type");
+		}
+
+		// 2. FileTexturePool: CopyMetadataFrom copies persistVariables, ExpireElements preserves Mixed, ReadProperty NaN vs FIFO missing
+		Bunny::FileTexturePool srcPool;
+		srcPool.size = 4;
+		srcPool.indexType = Bunny::PoolIndexType::Ring;
+		srcPool.persistVariables = true;
+		srcPool.resetElementType = false;
+		srcPool.keepAliveFrames = 2;
+		srcPool.resetExpiredElements = true;
+		srcPool.variableDefault = -3.0f;
+		srcPool.InitializeIndexState();
+
+		Bunny::FileTexturePool dstPool;
+		dstPool.CopyMetadataFrom(srcPool);
+		HRequire(dstPool.persistVariables, "H3 CopyMetadataFrom copies persistVariables");
+
+		// Mixed slot survives ExpireElements without clobbering elementType to None
+		dstPool.SwitchElementType(0, Bunny::PoolElementType::Resource);
+		HRequire(dstPool.indexTable[0].elementType == Bunny::PoolElementType::Mixed, "H3 Mixed slot initialized");
+		dstPool.PostponeExpiration(0, true, 1);
+		dstPool.ExpireElements(10);
+		HRequire(dstPool.indexTable[0].elementType == Bunny::PoolElementType::Mixed,
+			"H3 ExpireElements preserves Mixed elementType");
+
+		// ReadProperty(Variable) on Ring pool with NaN returns NaN, while FIFO missing key returns variableDefault
+		const float nanVal = dstPool.ReadProperty(std::numeric_limits<float>::quiet_NaN(),
+			MigotoCommandVmUtils::PoolProperty::Variable, 10, 1.0f / 60.0f);
+		HRequire(std::isnan(nanVal), "H3 Ring pool ReadProperty(Variable, NaN) returns NaN");
+
+		Bunny::FileTexturePool fifoPool;
+		fifoPool.size = 2;
+		fifoPool.indexType = Bunny::PoolIndexType::Fifo;
+		fifoPool.variableDefault = -7.0f;
+		fifoPool.allocateOnRead = false;
+		fifoPool.InitializeIndexState();
+		const float fifoMissing = fifoPool.ReadProperty(99.0f,
+			MigotoCommandVmUtils::PoolProperty::Variable, 1, 1.0f / 60.0f);
+		HRequire(fifoMissing == -7.0f, "H3 FIFO pool ReadProperty(Variable, missing) returns variableDefault");
+
+		// 3. BuildViewContractSrvDesc supports Texture1D and Texture3D
+		D3D12_HEAP_PROPERTIES defaultHeap{ D3D12_HEAP_TYPE_DEFAULT };
+		defaultHeap.CreationNodeMask = defaultHeap.VisibleNodeMask = 1;
+		D3D12_RESOURCE_DESC tex1dDesc{};
+		tex1dDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE1D;
+		tex1dDesc.Width = 8;
+		tex1dDesc.Height = 1;
+		tex1dDesc.DepthOrArraySize = 2;
+		tex1dDesc.MipLevels = 2;
+		tex1dDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		tex1dDesc.SampleDesc.Count = 1;
+		ComPtr<ID3D12Resource> tex1d;
+		HCheckHr(ctx.nativeDevice->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &tex1dDesc,
+			DX12ModTextureReadState, nullptr, IID_PPV_ARGS(&tex1d)), "H3 create tex1d");
+		DX12LoadedResource lr1d{};
+		lr1d.drawSrvTextureResource = tex1d.Get();
+		lr1d.drawSrvFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+		DX12DescriptorSummary orig1d{};
+		orig1d.hasResourceDesc = true;
+		orig1d.resourceDesc = tex1dDesc;
+		D3D12_SHADER_RESOURCE_VIEW_DESC out1d{};
+		HRequire(DX12DrawTextureSrvViewUtils::BuildViewContractSrvDesc(&lr1d, orig1d, &out1d, nullptr) &&
+			out1d.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE1DARRAY && out1d.Texture1DArray.ArraySize == 2,
+			"H3 BuildViewContractSrvDesc accepts Texture1DArray");
+
+		D3D12_RESOURCE_DESC tex3dDesc{};
+		tex3dDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+		tex3dDesc.Width = 4;
+		tex3dDesc.Height = 4;
+		tex3dDesc.DepthOrArraySize = 4;
+		tex3dDesc.MipLevels = 2;
+		tex3dDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		tex3dDesc.SampleDesc.Count = 1;
+		ComPtr<ID3D12Resource> tex3d;
+		HCheckHr(ctx.nativeDevice->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &tex3dDesc,
+			DX12ModTextureReadState, nullptr, IID_PPV_ARGS(&tex3d)), "H3 create tex3d");
+		DX12LoadedResource lr3d{};
+		lr3d.drawSrvTextureResource = tex3d.Get();
+		lr3d.drawSrvFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+		DX12DescriptorSummary orig3d{};
+		orig3d.hasResourceDesc = true;
+		orig3d.resourceDesc = tex3dDesc;
+		D3D12_SHADER_RESOURCE_VIEW_DESC out3d{};
+		HRequire(DX12DrawTextureSrvViewUtils::BuildViewContractSrvDesc(&lr3d, orig3d, &out3d, nullptr) &&
+			out3d.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE3D && out3d.Texture3D.MipLevels == 2,
+			"H3 BuildViewContractSrvDesc accepts Texture3D");
+	}
+
+	// --- Part B: Real WARP GPU end-to-end verification ---
+	// 1. Write DDS files & initial buffer data
+	WriteHSolidRgba8Dds(dir / L"red4.dds", 4, 4, 255, 0, 0, 255);
+	WriteHSolidRgba8Dds(dir / L"green4.dds", 4, 4, 0, 255, 0, 255);
+	const float seedWords[4] = { 10.0f, 20.0f, 30.0f, 40.0f };
+	writeBin(L"seed16.bin", seedWords, sizeof(seedWords));
+
+	// Shaders:
+	// - VS with POSITION + COLOR (so vb0->ElementOffset(COLOR, 0) == 16 tests comma-in-parens Region!)
+	const auto vsLayout = CompileHShader(
+		"struct VSIn { float4 pos : POSITION0; float4 col : COLOR0; };\n"
+		"struct VSOut { float4 pos : SV_Position; float4 col : COLOR0; };\n"
+		"VSOut main(VSIn i) { VSOut o; o.pos = i.pos; o.col = i.col; return o; }\n",
+		"main", "vs_5_0");
+	// - PS reading cb0 + cb1 + t0 (Texture2D) + t1 (StructuredBuffer<uint>) + u0 (RWStructuredBuffer<uint>)
+	const auto psMain = CompileHShader(
+		"cbuffer CB0 : register(b0) { float4 c0; };\n"
+		"cbuffer CB1 : register(b1) { float4 c1; };\n"
+		"Texture2D<float4> tex0 : register(t0);\n"
+		"StructuredBuffer<uint> bufSrv : register(t1);\n"
+		"RWStructuredBuffer<uint> psUav : register(u1);\n"
+		"float4 main(float4 pos : SV_Position, float4 col : COLOR0) : SV_Target {\n"
+		"  uint dummy = bufSrv[0];\n"
+		"  if (dummy == 0xFFFFFFFFu) psUav[0] = 1u;\n"
+		"  return c0 + c1 + tex0.Load(int3(0,0,0)) * 0.0f + col * 0.0f;\n"
+		"}\n",
+		"main", "ps_5_0");
+	// - PS sampling t0 directly (for rendering resolved MSAA, inline data texture, etc.)
+	const auto psSampleT0 = CompileHShader(
+		"Texture2D<float4> tex0 : register(t0);\n"
+		"float4 main(float4 pos : SV_Position, float4 col : COLOR0) : SV_Target {\n"
+		"  return tex0.Load(int3(0,0,0));\n"
+		"}\n",
+		"main", "ps_5_0");
+	// - PS passing vertex color (for testing ib/vb0 unless_null)
+	const auto psVertCol = CompileHShader(
+		"float4 main(float4 pos : SV_Position, float4 col : COLOR0) : SV_Target { return col; }\n",
+		"main", "ps_5_0");
+	// - CS adding initial data in u0 (RWStructuredBuffer<uint>) + reading cb0/cb1 -> writing to u1
+	const auto csInitAdd = CompileHShader(
+		"cbuffer CB0 : register(b0) { uint4 a0; };\n"
+		"cbuffer CB1 : register(b1) { uint4 a1; };\n"
+		"RWStructuredBuffer<uint> u0 : register(u0);\n"
+		"RWStructuredBuffer<uint> u1 : register(u1);\n"
+		"[numthreads(1,1,1)] void main() {\n"
+		"  u0[0] = u0[0] + 100u;\n"
+		"  u1[0] = a0.x + a1.x;\n"
+		"}\n",
+		"main", "cs_5_0");
+	// - CS using AppendStructuredBuffer (u0) and ConsumeStructuredBuffer (u0 in second CS)
+	const auto csAppend = CompileHShader(
+		"AppendStructuredBuffer<uint> app : register(u0);\n"
+		"[numthreads(1,1,1)] void main() {\n"
+		"  app.Append(0x11110001u);\n"
+		"  app.Append(0x22220002u);\n"
+		"}\n",
+		"main", "cs_5_0");
+	const auto csConsume = CompileHShader(
+		"ConsumeStructuredBuffer<uint> con : register(u0);\n"
+		"RWStructuredBuffer<uint> outBuf : register(u1);\n"
+		"[numthreads(1,1,1)] void main() {\n"
+		"  outBuf[0] = con.Consume();\n"
+		"  outBuf[1] = con.Consume();\n"
+		"}\n",
+		"main", "cs_5_0");
+	// - Caller CS reading t0/t1 (StructuredBuffer<uint>) and writing u0 (RWStructuredBuffer<uint>)
+	const auto csCallerRange = CompileHShader(
+		"StructuredBuffer<uint> t0 : register(t0);\n"
+		"StructuredBuffer<uint> t1 : register(t1);\n"
+		"StructuredBuffer<uint> t2 : register(t2);\n"
+		"StructuredBuffer<uint> t3 : register(t3);\n"
+		"RWStructuredBuffer<uint> u0 : register(u0);\n"
+		"[numthreads(1,1,1)] void main() {\n"
+		"  u0[0] = t0[0] + t1[0] + (t2[0] & 0u) + (t3[0] & 0u);\n"
+		"}\n",
+		"main", "cs_5_0");
+
+	writeBin(L"cs_init_add.cso", csInitAdd->GetBufferPointer(), csInitAdd->GetBufferSize());
+	writeBin(L"cs_append.cso", csAppend->GetBufferPointer(), csAppend->GetBufferSize());
+	writeBin(L"cs_consume.cso", csConsume->GetBufferPointer(), csConsume->GetBufferSize());
+
+	const uint64_t psMainHash = DX12ModHashShaderBytecode(psMain->GetBufferPointer(), psMain->GetBufferSize());
+	const uint64_t psSampleHash = DX12ModHashShaderBytecode(psSampleT0->GetBufferPointer(), psSampleT0->GetBufferSize());
+	const uint64_t psVertColHash = DX12ModHashShaderBytecode(psVertCol->GetBufferPointer(), psVertCol->GetBufferSize());
+	const uint64_t csCallerHash = DX12ModHashShaderBytecode(csCallerRange->GetBufferPointer(), csCallerRange->GetBufferSize());
+
+	// Root signature for graphics:
+	// param 0: CBV table b0..b1 (PIXEL)
+	// param 1: SRV table t0..t1 (PIXEL)
+	// param 2: UAV table u0 (PIXEL)
+	D3D12_DESCRIPTOR_RANGE gfxRanges[3]{};
+	gfxRanges[0] = { D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 2, 0, 0, 0 };
+	gfxRanges[1] = { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 0, 0, 0 };
+	gfxRanges[2] = { D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 1, 0, 0 };
+	D3D12_ROOT_PARAMETER gfxParams[3]{};
+	for (int i = 0; i < 3; ++i) {
+		gfxParams[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+		gfxParams[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+		gfxParams[i].DescriptorTable = { 1, &gfxRanges[i] };
+	}
+	D3D12_ROOT_SIGNATURE_DESC gfxRsDesc{ 3, gfxParams, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT };
+	ComPtr<ID3DBlob> sigBlob, errBlob;
+	HCheckHr(D3D12SerializeRootSignature(&gfxRsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &sigBlob, &errBlob), "H3 gfx RS");
+	ComPtr<ID3D12RootSignature> gfxRs;
+	HCheckHr(ctx.wrappedDevice->CreateRootSignature(0, sigBlob->GetBufferPointer(), sigBlob->GetBufferSize(), IID_PPV_ARGS(&gfxRs)), "H3 create gfx RS");
+
+	D3D12_INPUT_ELEMENT_DESC inElems[2] = {
+		{ "POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+		{ "COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 16, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 }
+	};
+	auto makeGfxPso = [&](ID3DBlob *ps) {
+		D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
+		d.pRootSignature = gfxRs.Get();
+		d.VS = { vsLayout->GetBufferPointer(), vsLayout->GetBufferSize() };
+		d.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
+		d.InputLayout = { inElems, 2 };
+		d.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+		d.SampleMask = UINT_MAX;
+		d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+		d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+		d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+		d.NumRenderTargets = 1;
+		d.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+		d.SampleDesc.Count = 1;
+		ComPtr<ID3D12PipelineState> pso;
+		HCheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pso)), "H3 gfx PSO");
+		return pso;
+	};
+	const auto psoMain = makeGfxPso(psMain.Get());
+	const auto psoSample = makeGfxPso(psSampleT0.Get());
+	const auto psoVertCol = makeGfxPso(psVertCol.Get());
+
+	// Root signature for caller CS: t0..t3 + u0
+	D3D12_DESCRIPTOR_RANGE csRanges[2]{};
+	csRanges[0] = { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 4, 0, 0, 0 };
+	csRanges[1] = { D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 0 };
+	D3D12_ROOT_PARAMETER csParams[2]{};
+	for (int i = 0; i < 2; ++i) {
+		csParams[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+		csParams[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+		csParams[i].DescriptorTable = { 1, &csRanges[i] };
+	}
+	D3D12_ROOT_SIGNATURE_DESC csRsDesc{ 2, csParams, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+	sigBlob.Reset();
+	HCheckHr(D3D12SerializeRootSignature(&csRsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &sigBlob, &errBlob), "H3 cs RS");
+	ComPtr<ID3D12RootSignature> csRs;
+	HCheckHr(ctx.wrappedDevice->CreateRootSignature(0, sigBlob->GetBufferPointer(), sigBlob->GetBufferSize(), IID_PPV_ARGS(&csRs)), "H3 create cs RS");
+	D3D12_COMPUTE_PIPELINE_STATE_DESC csPsoDesc{ csRs.Get(), { csCallerRange->GetBufferPointer(), csCallerRange->GetBufferSize() } };
+	ComPtr<ID3D12PipelineState> csPso;
+	HCheckHr(ctx.wrappedDevice->CreateComputePipelineState(&csPsoDesc, IID_PPV_ARGS(&csPso)), "H3 cs PSO");
+
+	D3D12_HEAP_PROPERTIES defaultHeap{ D3D12_HEAP_TYPE_DEFAULT };
+	defaultHeap.CreationNodeMask = defaultHeap.VisibleNodeMask = 1;
+	D3D12_HEAP_PROPERTIES uploadHeap{ D3D12_HEAP_TYPE_UPLOAD };
+	uploadHeap.CreationNodeMask = uploadHeap.VisibleNodeMask = 1;
+
+	auto createDefaultBuf = [&](UINT64 bytes, D3D12_RESOURCE_FLAGS flags, const void *initData, D3D12_RESOURCE_STATES finalState) {
+		D3D12_RESOURCE_DESC bd{};
+		bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+		bd.Width = bytes;
+		bd.Height = bd.DepthOrArraySize = bd.MipLevels = bd.SampleDesc.Count = 1;
+		bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+		bd.Flags = flags;
+		ComPtr<ID3D12Resource> res;
+		HCheckHr(ctx.wrappedDevice->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &bd,
+			D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&res)), "H3 create def buf");
+		if (initData)
+			UploadHBufferBytes(ctx, res.Get(), initData, bytes, D3D12_RESOURCE_STATE_COMMON, finalState);
+		return res;
+	};
+
+	// Geometry: full-screen triangle with green vertex color, plus IB {0, 1, 2}
+	const float verts[24] = {
+		-1.0f, -1.0f, 0.0f, 1.0f,   0.0f, 1.0f, 0.0f, 1.0f,
+		-1.0f,  3.0f, 0.0f, 1.0f,   0.0f, 1.0f, 0.0f, 1.0f,
+		 3.0f, -1.0f, 0.0f, 1.0f,   0.0f, 1.0f, 0.0f, 1.0f,
+	};
+	const uint32_t indices[3] = { 0u, 1u, 2u };
+	const auto gameVb = createDefaultBuf(sizeof(verts), D3D12_RESOURCE_FLAG_NONE, verts, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+	const auto gameIb = createDefaultBuf(sizeof(indices), D3D12_RESOURCE_FLAG_NONE, indices, D3D12_RESOURCE_STATE_INDEX_BUFFER);
+
+	// Game CBVs (b0 = red {1,0,0,0}, b1 = blue {0,0,1,0})
+	std::array<float, 64> cb0Vals{}; cb0Vals[0] = 1.0f; cb0Vals[3] = 1.0f;
+	std::array<float, 64> cb1Vals{}; cb1Vals[2] = 1.0f;
+	const auto gameCb0 = createDefaultBuf(256, D3D12_RESOURCE_FLAG_NONE, cb0Vals.data(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+	const auto gameCb1 = createDefaultBuf(256, D3D12_RESOURCE_FLAG_NONE, cb1Vals.data(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+
+	// Game buffer SRV (ps-t1) and UAV (ps-u1) and compute buffers
+	const float srvBufWords[4] = { 101.0f, 102.0f, 103.0f, 104.0f };
+	const float psUavWords[4] = { 201.0f, 202.0f, 203.0f, 204.0f };
+	const float csUavInitWords[4] = { 301.0f, 302.0f, 303.0f, 304.0f };
+	const uint32_t csSrc2Words[4] = { 500u, 0u, 0u, 0u };
+	const uint32_t csSrc3Words[4] = { 700u, 0u, 0u, 0u };
+	const uint32_t zeroWords[4] = { 0u, 0u, 0u, 0u };
+	const auto gameSrvBuf = createDefaultBuf(16, D3D12_RESOURCE_FLAG_NONE, srvBufWords, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+	const auto gamePsUavBuf = createDefaultBuf(16, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, psUavWords, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+	const auto gameCsT0 = createDefaultBuf(16, D3D12_RESOURCE_FLAG_NONE, zeroWords, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+	const auto gameCsT1 = createDefaultBuf(16, D3D12_RESOURCE_FLAG_NONE, zeroWords, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+	const auto gameCsT2 = createDefaultBuf(16, D3D12_RESOURCE_FLAG_NONE, csSrc2Words, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+	const auto gameCsT3 = createDefaultBuf(16, D3D12_RESOURCE_FLAG_NONE, csSrc3Words, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+	const auto gameCsUav = createDefaultBuf(16, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, csUavInitWords, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+	// Game RT + single-sample cyan texture + 2x MSAA yellow texture
+	auto createTex2D = [&](UINT w, UINT h, UINT sampleCount, D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES initState) {
+		D3D12_RESOURCE_DESC td{};
+		td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+		td.Width = w; td.Height = h; td.DepthOrArraySize = 1; td.MipLevels = 1;
+		td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		td.SampleDesc.Count = sampleCount;
+		td.Flags = flags;
+		ComPtr<ID3D12Resource> t;
+		HCheckHr(ctx.wrappedDevice->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &td,
+			initState, nullptr, IID_PPV_ARGS(&t)), "H3 create tex2d");
+		return t;
+	};
+	const auto rtMain = createTex2D(8, 8, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+	const auto texSingle = createTex2D(4, 4, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+	const auto texMsaa = createTex2D(4, 4, 2, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+
+	D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 3, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	ComPtr<ID3D12DescriptorHeap> rtvHeap;
+	HCheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHeapDesc, IID_PPV_ARGS(&rtvHeap)), "H3 rtvHeap");
+	const UINT rtvInc = ctx.wrappedDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+	const D3D12_CPU_DESCRIPTOR_HANDLE rtvMain = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+	const D3D12_CPU_DESCRIPTOR_HANDLE rtvSingle{ rtvMain.ptr + rtvInc };
+	const D3D12_CPU_DESCRIPTOR_HANDLE rtvMsaa{ rtvMain.ptr + 2 * rtvInc };
+	ctx.wrappedDevice->CreateRenderTargetView(rtMain.Get(), nullptr, rtvMain);
+	ctx.wrappedDevice->CreateRenderTargetView(texSingle.Get(), nullptr, rtvSingle);
+	ctx.wrappedDevice->CreateRenderTargetView(texMsaa.Get(), nullptr, rtvMsaa);
+
+	// Clear texSingle to CYAN (0, 255, 255, 255) and texMsaa to YELLOW (255, 255, 0, 255).
+	// Keep both in RENDER_TARGET between submissions so each draw recording transitions them
+	// explicitly and DX12TextureTransitions observes their exact live states.
+	{
+		ctx.Reset();
+		const float cyan[4] = { 0.0f, 1.0f, 1.0f, 1.0f };
+		const float yellow[4] = { 1.0f, 1.0f, 0.0f, 1.0f };
+		ctx.list->ClearRenderTargetView(rtvSingle, cyan, 0, nullptr);
+		ctx.list->ClearRenderTargetView(rtvMsaa, yellow, 0, nullptr);
+		ctx.ExecuteAndWait();
+	}
+
+	// Compute real dHash of texSingle so FilterCyan matches it
+	uint64_t singleDhash = 0;
+	HRequire(DX12DHashGetForTexture(ctx.wrappedDevice.Get(), texSingle.Get(), DXGI_FORMAT_R8G8B8A8_UNORM,
+		D3D12_RESOURCE_STATE_RENDER_TARGET, true, 0, true, &singleDhash), "H3 dhash texSingle");
+
+	// Shader-visible heap:
+	// 0: CBV gameCb0, 1: CBV gameCb1
+	// 2: SRV texSingle, 3: SRV gameSrvBuf
+	// 4: UAV gamePsUavBuf
+	// 5: SRV texMsaa
+	// 6..9: SRV gameCsT0..T3, 10: UAV gameCsUav
+	D3D12_DESCRIPTOR_HEAP_DESC shDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 12, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+	ComPtr<ID3D12DescriptorHeap> shHeap;
+	HCheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&shDesc, IID_PPV_ARGS(&shHeap)), "H3 shHeap");
+	const UINT shInc = ctx.wrappedDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+	auto cpuAt = [&](UINT idx) { return D3D12_CPU_DESCRIPTOR_HANDLE{ shHeap->GetCPUDescriptorHandleForHeapStart().ptr + SIZE_T(idx) * shInc }; };
+	auto gpuAt = [&](UINT idx) { return D3D12_GPU_DESCRIPTOR_HANDLE{ shHeap->GetGPUDescriptorHandleForHeapStart().ptr + UINT64(idx) * shInc }; };
+
+	D3D12_CONSTANT_BUFFER_VIEW_DESC cbvD{ gameCb0->GetGPUVirtualAddress(), 256 };
+	ctx.wrappedDevice->CreateConstantBufferView(&cbvD, cpuAt(0));
+	cbvD.BufferLocation = gameCb1->GetGPUVirtualAddress();
+	ctx.wrappedDevice->CreateConstantBufferView(&cbvD, cpuAt(1));
+	ctx.wrappedDevice->CreateShaderResourceView(texSingle.Get(), nullptr, cpuAt(2));
+
+	D3D12_SHADER_RESOURCE_VIEW_DESC bufSrvD{};
+	bufSrvD.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+	bufSrvD.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	bufSrvD.Buffer.NumElements = 4;
+	bufSrvD.Buffer.StructureByteStride = 4;
+	ctx.wrappedDevice->CreateShaderResourceView(gameSrvBuf.Get(), &bufSrvD, cpuAt(3));
+
+	D3D12_UNORDERED_ACCESS_VIEW_DESC bufUavD{};
+	bufUavD.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+	bufUavD.Buffer.NumElements = 4;
+	bufUavD.Buffer.StructureByteStride = 4;
+	ctx.wrappedDevice->CreateUnorderedAccessView(gamePsUavBuf.Get(), nullptr, &bufUavD, cpuAt(4));
+
+	D3D12_SHADER_RESOURCE_VIEW_DESC msaaSrvD{};
+	msaaSrvD.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	msaaSrvD.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
+	msaaSrvD.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	ctx.wrappedDevice->CreateShaderResourceView(texMsaa.Get(), &msaaSrvD, cpuAt(5));
+
+	ctx.wrappedDevice->CreateShaderResourceView(gameCsT0.Get(), &bufSrvD, cpuAt(6));
+	ctx.wrappedDevice->CreateShaderResourceView(gameCsT1.Get(), &bufSrvD, cpuAt(7));
+	ctx.wrappedDevice->CreateShaderResourceView(gameCsT2.Get(), &bufSrvD, cpuAt(8));
+	ctx.wrappedDevice->CreateShaderResourceView(gameCsT3.Get(), &bufSrvD, cpuAt(9));
+	ctx.wrappedDevice->CreateUnorderedAccessView(gameCsUav.Get(), nullptr, &bufUavD, cpuAt(10));
+
+	// Compute IB hash for [TextureOverrideIbThis]
+	const D3D12_INDEX_BUFFER_VIEW gameIbv{ gameIb->GetGPUVirtualAddress(), sizeof(indices), DXGI_FORMAT_R32_UINT };
+	const D3D12_VERTEX_BUFFER_VIEW gameVbv{ gameVb->GetGPUVirtualAddress(), sizeof(verts), 32 };
+	DX12BufferResourceSummary ibSummary{};
+	HRequire(DX12ResolveBufferResourceByGpuVa(gameIbv.BufferLocation, gameIbv.SizeInBytes, &ibSummary), "H3 resolve IB");
+	const uint32_t ibHash = DX12HashIaBufferContentView(
+		gameIbv.BufferLocation, gameIbv.SizeInBytes, 0, DXGI_FORMAT_R32_UINT, 0);
+
+	std::ostringstream ini;
+	ini << "[Constants]\n"
+		<< "global $stage = 0\n"
+		<< "global $bcast0 = 0\n"
+		<< "global $bcast2 = 0\n"
+		<< "global $bcast_cleared = 99\n"
+		<< "global $uav_pool_ps = 0\n"
+		<< "global $uav_pool_cs = 0\n"
+		<< "global $region_paren_val = 0\n"
+		<< "global $region_from_pool = 0\n"
+		<< "global $region_to_pool = 0\n"
+		<< "global $region_from_this = 0\n"
+		<< "global $region_from_srv = 0\n"
+		<< "global $region_from_uav = 0\n"
+		<< "global $copy_ib_val = 0\n"
+		<< "global $copy_srv_val = 0\n"
+		<< "global $copy_psuav_val = 0\n"
+		<< "global $copy_ouav_val = 0\n"
+		<< "global $ham_unbound_pool = 99\n"
+		<< "global $ham_empty_pool_tgt = 99\n"
+		<< "global $ham_empty_pool_arg = 99\n"
+		<< "global $pool_ring_nan = 0\n"
+		<< "global $cb_range_pool0 = 0\n"
+		<< "global $cb_range_pool1 = 0\n"
+		<< "global $cs_init_result = 0\n"
+		<< "global $cs_cb_range_sum = 0\n"
+		<< "global $append_out0 = 0\n"
+		<< "global $append_out1 = 0\n"
+
+		<< "[FilterCyan]\n"
+		<< "match_dhash = " << hex16(singleDhash) << "\n"
+		<< "match_format = R8G8B8A8_UNORM\n"
+
+		// Seed buffer, empty alias, and custom CBVs
+		<< "[ResourceSeedBuf]\n"
+		<< "type = StructuredBuffer\n"
+		<< "stride = 4\n"
+		<< "filename = seed16.bin\n"
+		<< "[ResourceNullAlias]\n"
+		<< "[ResourceCbA]\n"
+		<< "type = Buffer\n"
+		<< "format = R32G32B32A32_UINT\n"
+		<< "byte_width = 256\n"
+		<< "data = R32_UINT 11 0 0 0\n"
+		<< "[ResourceCbB]\n"
+		<< "type = Buffer\n"
+		<< "format = R32G32B32A32_UINT\n"
+		<< "byte_width = 256\n"
+		<< "data = R32_UINT 22 0 0 0\n"
+
+		// RWStructuredBuffer with initial data= (must copy initial data into uavResource!)
+		<< "[ResourceRwInit]\n"
+		<< "type = RWStructuredBuffer\n"
+		<< "stride = 4\n"
+		<< "data = R32_UINT 42 7 0 0\n"
+		<< "[ResourceCsCbSumOut]\n"
+		<< "type = RWStructuredBuffer\n"
+		<< "stride = 4\n"
+		<< "byte_width = 16\n"
+
+		// AppendStructuredBuffer / ConsumeStructuredBuffer with UAV counter
+		<< "[ResourceAppendBuf]\n"
+		<< "type = AppendStructuredBuffer\n"
+		<< "stride = 4\n"
+		<< "byte_width = 64\n"
+		<< "[ResourceAppendReadOut]\n"
+		<< "type = RWStructuredBuffer\n"
+		<< "stride = 4\n"
+		<< "byte_width = 16\n"
+
+		// Inline data= on Texture2D (solid MAGENTA 2x2 RGBA8)
+		<< "[ResourceInlineTex]\n"
+		<< "type = Texture2D\n"
+		<< "width = 2\n"
+		<< "height = 2\n"
+		<< "format = R8G8B8A8_UNORM\n"
+		<< "data = R8G8B8A8_UNORM 1 0 1 1  1 0 1 1  1 0 1 1  1 0 1 1\n"
+
+		// File-backed texture with bind_flags = render_target unordered_access
+		<< "[ResourceFileRtUav]\n"
+		<< "filename = red4.dds\n"
+		<< "bind_flags = render_target unordered_access shader_resource\n"
+
+		// Copy destination with bind_flags = render_target (for Copy override + reuse pool check)
+		<< "[ResourceCopyWithRt]\n"
+		<< "bind_flags = render_target shader_resource\n"
+
+		// Persistent textures: Cube, CubeArray, 1DArray, mips=0 full chain, RTV 3D, DSV 2DArray
+		<< "[ResourceCubeTex]\n"
+		<< "type = TextureCube\n"
+		<< "width = 4\n"
+		<< "height = 4\n"
+		<< "mips = 0\n"
+		<< "format = R8G8B8A8_UNORM\n"
+		<< "[ResourceCubeArrTex]\n"
+		<< "type = TextureCubeArray\n"
+		<< "width = 4\n"
+		<< "height = 4\n"
+		<< "array = 2\n"
+		<< "format = R8G8B8A8_UNORM\n"
+		<< "[Resource1DArrRw]\n"
+		<< "type = RWTexture1DArray\n"
+		<< "width = 8\n"
+		<< "array = 3\n"
+		<< "format = R32_UINT\n"
+		<< "[ResourceRt3D]\n"
+		<< "type = Texture3D\n"
+		<< "width = 4\n"
+		<< "height = 4\n"
+		<< "depth = 2\n"
+		<< "mips = 0\n"
+		<< "format = R8G8B8A8_UNORM\n"
+		<< "bind_flags = render_target shader_resource\n"
+		<< "[ResourceDsArr]\n"
+		<< "type = Texture2DArray\n"
+		<< "width = 4\n"
+		<< "height = 4\n"
+		<< "array = 2\n"
+		<< "format = D32_FLOAT\n"
+		<< "bind_flags = depth_stencil\n"
+
+		// Pools
+		<< "[PoolBuf]\n"
+		<< "type = StructuredBuffer\n"
+		<< "stride = 4\n"
+		<< "byte_width = 16\n"
+		<< "pool_size = 3\n"
+		<< "[PoolUavCap]\n"
+		<< "type = RWStructuredBuffer\n"
+		<< "stride = 4\n"
+		<< "byte_width = 16\n"
+		<< "pool_size = 3\n"
+		<< "[PoolCb]\n"
+		<< "type = Buffer\n"
+		<< "byte_width = 256\n"
+		<< "pool_size = 4\n"
+		<< "[PoolMsaa]\n"
+		<< "pool_size = 2\n"
+		<< "[PoolRefTex]\n"
+		<< "type = Texture2D\n"
+		<< "pool_size = 2\n"
+		<< "filename = green4.dds\n"
+		<< "match_dhash = " << hex16(singleDhash) << "\n"
+		<< "[PoolEmpty]\n"
+		<< "type = Texture2D\n"
+		<< "pool_size = 2\n"
+
+		// Copy/Region destination buffers
+		<< "[ResourceRegParen]\n"
+		<< "[ResourceRegFromPool]\n"
+		<< "[ResourceRegFromThis]\n"
+		<< "[ResourceRegFromSrv]\n"
+		<< "[ResourceRegFromUav]\n"
+		<< "[ResourceCopyIb]\n"
+		<< "[ResourceCopySrv]\n"
+		<< "[ResourceCopyPsUav]\n"
+		<< "[ResourceCopyOUav]\n"
+		<< "[ResourceSingleResolve]\n"
+
+		// Custom compute shaders
+		<< "[CustomShaderInitAndCbRange]\n"
+		<< "cs = cs_init_add.cso\n"
+		<< "PoolCb[2] = ref ResourceCbA\n"
+		<< "PoolCb[3] = ref ResourceCbB\n"
+		<< "cs-cb[0:1] = ref PoolCb[2:3]\n"
+		<< "cs-u0 = ResourceRwInit\n"
+		<< "cs-u1 = ResourceCsCbSumOut\n"
+		<< "dispatch = 1, 1, 1\n"
+
+		<< "[CustomShaderAppendTest]\n"
+		<< "cs = cs_append.cso\n"
+		<< "cs-u0 = ResourceAppendBuf\n"
+		<< "dispatch = 1, 1, 1\n"
+
+		<< "[CustomShaderConsumeTest]\n"
+		<< "cs = cs_consume.cso\n"
+		<< "cs-u0 = ResourceAppendBuf\n"
+		<< "cs-u1 = ResourceAppendReadOut\n"
+		<< "dispatch = 1, 1, 1\n"
+
+		// TextureOverride on IB to test `this->Region(...)`
+		<< "[TextureOverrideIbThis]\n"
+		<< "hash = " << hex8(ibHash) << "\n"
+		<< "ResourceRegFromThis = this->Region(4, 8)\n"
+
+		// Main graphics override (stage 1: GPU copies/regions/pools/custom shaders; stage 11: post-submit store readbacks)
+		<< "[ShaderOverrideMain]\n"
+		<< "hash = " << hex16(psMainHash) << "\n"
+		<< "if $stage == 1\n"
+		<< "  ResourceNullAlias = null\n"
+		// 1. General pool broadcast PoolBuf[*] = copy ResourceSeedBuf
+		<< "  PoolBuf[*] = copy ResourceSeedBuf\n"
+		// 2. Pool[i] = ps-u1
+		<< "  PoolUavCap[0] = copy ps-u1\n"
+		// 3. ->Region with comma-in-parens, Pool source, Pool dest, this source, SRV/UAV buffer source
+		<< "  ResourceRegParen = ResourceSeedBuf->Region(vb0->ElementOffset(COLOR, 0) - 12, 8)\n"
+		<< "  ResourceRegFromPool = PoolBuf[0]->Region(8, 8)\n"
+		<< "  PoolBuf[1] = ResourceSeedBuf->Region(12, 4)\n"
+		<< "  checktextureoverride = ib\n"
+		<< "  ResourceRegFromSrv = ps-t1->Region(4, 8)\n"
+		<< "  ResourceRegFromUav = ps-u1->Region(4, 8)\n"
+		// 4. Resource = copy ib / ps-t1 (buffer SRV) / ps-u1 / o-u1
+		<< "  ResourceCopyIb = copy ib\n"
+		<< "  ResourceCopySrv = copy ps-t1\n"
+		<< "  ResourceCopyPsUav = copy ps-u1\n"
+		<< "  ResourceCopyOUav = copy o-u1\n"
+		// 5. CBV slot range <-> Pool range copy
+		<< "  PoolCb[0:1] = ps-cb[0:1]\n"
+		// 6. HammingDistance Pool unbound/empty fallback + Ring NaN read
+		<< "  PoolRefTex[0] = null\n"
+		<< "  $ham_unbound_pool = PoolRefTex[0]->HammingDistance(FilterCyan)\n"
+		<< "  $ham_empty_pool_tgt = PoolEmpty[0]->HammingDistance(FilterCyan)\n"
+		<< "  $ham_empty_pool_arg = ps-t0->HammingDistance(PoolEmpty[0])\n"
+		<< "  $pool_ring_nan = $PoolBuf[0/0]\n"
+		// 7. resolve_msaa on single-sample texture preserves prior destination (matching DX11 ResolveSubresource)
+		<< "  ResourceSingleResolve = copy ps-t0\n"
+		<< "  ResourceSingleResolve = resolve_msaa ps-t0\n"
+		// 8. Copy with destination bind_flags = render_target
+		<< "  ResourceCopyWithRt = copy ps-t0\n"
+		// 9. Custom shaders: initial-data UAV + cs-cb[0:1] = ref PoolCb[2:3] + Append/Consume UAV counter
+		<< "  run = CustomShaderInitAndCbRange\n"
+		<< "  run = CustomShaderAppendTest\n"
+		<< "  run = CustomShaderConsumeTest\n"
+		<< "elif $stage == 11\n"
+		// Read back GPU-copied buffers after Stage 1 submission completed, then test PoolBuf[*] = null
+		<< "  store = $bcast0, PoolBuf[0], 1\n"
+		<< "  store = $bcast2, PoolBuf[2], 3\n"
+		<< "  store = $uav_pool_ps, PoolUavCap[0], 0\n"
+		<< "  store = $uav_pool_cs, PoolUavCap[1], 3\n"
+		<< "  store = $region_paren_val, ResourceRegParen, 0\n"
+		<< "  store = $region_from_pool, ResourceRegFromPool, 0\n"
+		<< "  store = $region_to_pool, PoolBuf[1], 0\n"
+		<< "  store = $region_from_this, ResourceRegFromThis, 0\n"
+		<< "  store = $region_from_srv, ResourceRegFromSrv, 0\n"
+		<< "  store = $region_from_uav, ResourceRegFromUav, 0\n"
+		<< "  store = $copy_ib_val, ResourceCopyIb, 2\n"
+		<< "  store = $copy_srv_val, ResourceCopySrv, 2\n"
+		<< "  store = $copy_psuav_val, ResourceCopyPsUav, 1\n"
+		<< "  store = $copy_ouav_val, ResourceCopyOUav, 2\n"
+		<< "  store = $cb_range_pool0, PoolCb[0], 0\n"
+		<< "  store = $cb_range_pool1, PoolCb[1], 2\n"
+		<< "  PoolBuf[*] = null\n"
+		<< "  store = $bcast_cleared, PoolBuf[0], 0\n"
+		<< "elif $stage == 2\n"
+		// Stage 2: ps-t0 is 2x MSAA yellow -> PoolMsaa[0] = resolve_msaa ps-t0!
+		<< "  PoolMsaa[0] = resolve_msaa ps-t0\n"
+		<< "elif $stage == 5\n"
+		// Stage 5: re-copy into ResourceCopyWithRt to verify texture reuse pool!
+		<< "  ResourceCopyWithRt = copy ps-t0\n"
+		<< "endif\n"
+
+		// Sample override for rendering resolved MSAA, single-sample resolve, and inline data texture
+		<< "[ShaderOverrideSample]\n"
+		<< "hash = " << hex16(psSampleHash) << "\n"
+		<< "if $stage == 3\n"
+		<< "  ps-t0 = PoolMsaa[0]\n"
+		<< "elif $stage == 4\n"
+		<< "  ps-t0 = ResourceSingleResolve\n"
+		<< "elif $stage == 6\n"
+		<< "  ps-t0 = ResourceInlineTex\n"
+		<< "endif\n"
+
+		// Vertex color override for testing ib/vb0 unless_null
+		<< "[ShaderOverrideUnlessNull]\n"
+		<< "hash = " << hex16(psVertColHash) << "\n"
+		<< "if $stage == 7\n"
+		<< "  ib = unless_null ResourceNullAlias\n"
+		<< "  vb0 = unless_null ResourceNullAlias\n"
+		<< "endif\n"
+
+		// Caller compute override testing cs-t[0:1] = cs-t[2:3] range zip AND PoolUavCap[1] = cs-u0!
+		<< "[ShaderOverrideCallerCs]\n"
+		<< "hash = " << hex16(csCallerHash) << "\n"
+		<< "PoolUavCap[1] = copy cs-u0\n"
+		<< "cs-t[0:1] = cs-t[2:3]\n";
+
+	reloadIni(ini.str());
+
+	const D3D12_VIEWPORT vp8{ 0.0f, 0.0f, 8.0f, 8.0f, 0.0f, 1.0f };
+	const D3D12_RECT sc8{ 0, 0, 8, 8 };
+	const float black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+
+	auto transitionTex = [&](ID3D12Resource *res, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+		D3D12_RESOURCE_BARRIER b{};
+		b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		b.Transition = { res, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after };
+		ctx.list->ResourceBarrier(1, &b);
+	};
+
+	// Submit Stage 1: Main draw + Stage 2 MSAA resolve + Caller CS dispatch
+	{
+		ctx.Reset();
+		transitionTex(texSingle.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+		transitionTex(texMsaa.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+		transitionTex(gameIb.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_INDEX_BUFFER);
+		transitionTex(gameCb0.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+		transitionTex(gameCb1.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+		ID3D12DescriptorHeap *heaps[] = { shHeap.Get() };
+		ctx.list->SetDescriptorHeaps(1, heaps);
+		ctx.list->SetGraphicsRootSignature(gfxRs.Get());
+		ctx.list->SetGraphicsRootDescriptorTable(0, gpuAt(0));
+		ctx.list->SetGraphicsRootDescriptorTable(1, gpuAt(2));
+		ctx.list->SetGraphicsRootDescriptorTable(2, gpuAt(4));
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->IASetVertexBuffers(0, 1, &gameVbv);
+		ctx.list->IASetIndexBuffer(&gameIbv);
+		ctx.list->RSSetViewports(1, &vp8);
+		ctx.list->RSSetScissorRects(1, &sc8);
+		ctx.list->OMSetRenderTargets(1, &rtvMain, FALSE, nullptr);
+		ctx.list->ClearRenderTargetView(rtvMain, black, 0, nullptr);
+
+		MigotoCommandVmUtils::SetGlobal(L"$stage", 1.0);
+		ctx.list->SetPipelineState(psoMain.Get());
+		ctx.list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+
+		// Stage 2: bind 2x MSAA texMsaa at t0 and resolve_msaa into PoolMsaa[0]
+		MigotoCommandVmUtils::SetGlobal(L"$stage", 2.0);
+		ctx.list->SetGraphicsRootDescriptorTable(1, gpuAt(5));
+		ctx.list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+
+		// Caller CS dispatch: cs-t[0:1] = cs-t[2:3] (500 + 700 = 1200) + PoolUavCap[1] = copy cs-u0
+		ctx.list->SetComputeRootSignature(csRs.Get());
+		ctx.list->SetComputeRootDescriptorTable(0, gpuAt(6));
+		ctx.list->SetComputeRootDescriptorTable(1, gpuAt(10));
+		ctx.list->SetPipelineState(csPso.Get());
+		ctx.list->Dispatch(1, 1, 1);
+
+		transitionTex(texSingle.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+		transitionTex(texMsaa.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+		ctx.ExecuteAndWait();
+	}
+
+	// Stage 11: post-submit store readbacks on GPU-copied buffers + PoolBuf[*] = null clear check
+	{
+		ctx.Reset();
+		transitionTex(texSingle.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+		ID3D12DescriptorHeap *heaps[] = { shHeap.Get() };
+		ctx.list->SetDescriptorHeaps(1, heaps);
+		ctx.list->SetGraphicsRootSignature(gfxRs.Get());
+		ctx.list->SetGraphicsRootDescriptorTable(0, gpuAt(0));
+		ctx.list->SetGraphicsRootDescriptorTable(1, gpuAt(2));
+		ctx.list->SetGraphicsRootDescriptorTable(2, gpuAt(4));
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->IASetVertexBuffers(0, 1, &gameVbv);
+		ctx.list->IASetIndexBuffer(&gameIbv);
+		ctx.list->RSSetViewports(1, &vp8);
+		ctx.list->RSSetScissorRects(1, &sc8);
+		ctx.list->OMSetRenderTargets(1, &rtvMain, FALSE, nullptr);
+		MigotoCommandVmUtils::SetGlobal(L"$stage", 11.0);
+		ctx.list->SetPipelineState(psoMain.Get());
+		ctx.list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+		transitionTex(texSingle.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+		ctx.ExecuteAndWait();
+	}
+
+	// Verify ResourceCopyWithRt got ALLOW_RENDER_TARGET and capture its resource pointer for reuse test
+	ID3D12Resource *firstCopyPtr = nullptr;
+	{
+		std::shared_ptr<const DX12TextureView> copyView;
+		HRequire(DX12DrawTextureCaptureUtils::ReadNamedView(ctx.nativeDevice.Get(), nullptr, nullptr,
+			L"ResourceCopyWithRt", copyView) == DX12NamedTextureResult::Resolved && copyView && copyView->resource,
+			"H3 ResourceCopyWithRt captured");
+		const auto d = copyView->resource->GetDesc();
+		HRequire((d.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0,
+			"H3 Copy applied destination bind_flags = render_target");
+		firstCopyPtr = copyView->resource.Get();
+	}
+
+	// Clear ResourceCopyWithRt reference, retire deferred GPU refs across a completed frame boundary,
+	// and run Stage 5 (after Reset drops retainedObjects) -> verify reuse pool!
+	DX12DrawTextureCaptureUtils::Save(L"ResourceCopyWithRt", {}, DX12ModGetReloadGenerationFast());
+	ctx.Reset();
+	ctx.ExecuteAndWait();
+	DX12ModRunPresentMaintenance();
+	{
+		ctx.Reset();
+		transitionTex(texSingle.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+		ID3D12DescriptorHeap *heaps[] = { shHeap.Get() };
+		ctx.list->SetDescriptorHeaps(1, heaps);
+		ctx.list->SetGraphicsRootSignature(gfxRs.Get());
+		ctx.list->SetGraphicsRootDescriptorTable(0, gpuAt(0));
+		ctx.list->SetGraphicsRootDescriptorTable(1, gpuAt(2));
+		ctx.list->SetGraphicsRootDescriptorTable(2, gpuAt(4));
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->IASetVertexBuffers(0, 1, &gameVbv);
+		ctx.list->IASetIndexBuffer(&gameIbv);
+		ctx.list->RSSetViewports(1, &vp8);
+		ctx.list->RSSetScissorRects(1, &sc8);
+		ctx.list->OMSetRenderTargets(1, &rtvMain, FALSE, nullptr);
+		MigotoCommandVmUtils::SetGlobal(L"$stage", 5.0);
+		ctx.list->SetPipelineState(psoMain.Get());
+		ctx.list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+		transitionTex(texSingle.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+		ctx.ExecuteAndWait();
+	}
+	{
+		std::shared_ptr<const DX12TextureView> copyView2;
+		HRequire(DX12DrawTextureCaptureUtils::ReadNamedView(ctx.nativeDevice.Get(), nullptr, nullptr,
+			L"ResourceCopyWithRt", copyView2) == DX12NamedTextureResult::Resolved && copyView2 && copyView2->resource,
+			"H3 ResourceCopyWithRt second copy captured");
+		HRequire(copyView2->resource.Get() == firstCopyPtr,
+			"H3 compatible texture copy reused pooled ID3D12Resource allocation");
+	}
+
+	// Render Stages 3 (resolved MSAA PoolMsaa[0] -> YELLOW), 4 (single-sample resolve -> CYAN),
+	// 6 (inline data= texture -> MAGENTA), and 7 (ib/vb0 unless_null -> GREEN)!
+	auto runRenderCheck = [&](int stageNum, ID3D12PipelineState *pso) {
+		ctx.Reset();
+		transitionTex(texSingle.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+		ID3D12DescriptorHeap *heaps[] = { shHeap.Get() };
+		ctx.list->SetDescriptorHeaps(1, heaps);
+		ctx.list->SetGraphicsRootSignature(gfxRs.Get());
+		ctx.list->SetGraphicsRootDescriptorTable(0, gpuAt(0));
+		ctx.list->SetGraphicsRootDescriptorTable(1, gpuAt(2));
+		ctx.list->SetGraphicsRootDescriptorTable(2, gpuAt(4));
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->IASetVertexBuffers(0, 1, &gameVbv);
+		ctx.list->IASetIndexBuffer(&gameIbv);
+		ctx.list->RSSetViewports(1, &vp8);
+		ctx.list->RSSetScissorRects(1, &sc8);
+		ctx.list->OMSetRenderTargets(1, &rtvMain, FALSE, nullptr);
+		ctx.list->ClearRenderTargetView(rtvMain, black, 0, nullptr);
+		MigotoCommandVmUtils::SetGlobal(L"$stage", static_cast<double>(stageNum));
+		ctx.list->SetPipelineState(pso);
+		ctx.list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+		transitionTex(texSingle.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+		ctx.ExecuteAndWait();
+		return ReadbackHTexturePixelRgba8(ctx, rtMain.Get(), 4, 4,
+			D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+	};
+
+	const auto pxMsaa = runRenderCheck(3, psoSample.Get());
+	HRequire(pxMsaa[0] == 255 && pxMsaa[1] == 255 && pxMsaa[2] == 0 && pxMsaa[3] == 255,
+		"H3 PoolMsaa[0] = resolve_msaa ps-t0 resolved 2x MSAA YELLOW texture");
+
+	const auto pxSingleResolve = runRenderCheck(4, psoSample.Get());
+	HRequire(pxSingleResolve[0] == 0 && pxSingleResolve[1] == 255 && pxSingleResolve[2] == 255 && pxSingleResolve[3] == 255,
+		"H3 resolve_msaa on single-sample texture preserved prior destination (CYAN)");
+
+	const auto pxInlineTex = runRenderCheck(6, psoSample.Get());
+	HRequire(pxInlineTex[0] == 255 && pxInlineTex[1] == 0 && pxInlineTex[2] == 255 && pxInlineTex[3] == 255,
+		"H3 inline data= on Texture2D uploaded and rendered MAGENTA");
+
+	const auto pxUnlessNull = runRenderCheck(7, psoVertCol.Get());
+	HRequire(pxUnlessNull[0] == 0 && pxUnlessNull[1] == 255 && pxUnlessNull[2] == 0 && pxUnlessNull[3] == 255,
+		"H3 ib/vb0 = unless_null ResourceNullAlias preserved game IB/VB and rendered GREEN");
+
+	// Verify file-backed texture bind_flags, Cube/CubeArray/1DArray/mips=0, RTV 3D, DSV 2DArray
+	{
+		std::shared_ptr<const DX12TextureView> fileView;
+		HRequire(DX12DdsTextureLoadUtils::EnsureResidentTexture(ctx.nativeDevice.Get(), L"ResourceFileRtUav", false, &fileView) != nullptr &&
+			fileView && fileView->resource, "H3 file-backed ResourceFileRtUav loaded");
+		const auto fd = fileView->resource->GetDesc();
+		HRequire((fd.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) ==
+			(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+			"H3 file-backed texture honored bind_flags = render_target unordered_access");
+
+		std::shared_ptr<const DX12TextureView> cubeView, cubeArrView, arr1dView;
+		HRequire(EnsurePersistentRwTexture(ctx.nativeDevice.Get(), L"ResourceCubeTex", &cubeView) && cubeView &&
+			cubeView->desc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBE &&
+			cubeView->resource->GetDesc().DepthOrArraySize == 6 &&
+			cubeView->resource->GetDesc().MipLevels == 3,
+			"H3 TextureCube created 6 slices and mips=0 computed full chain (3 mips for 4x4)");
+		HRequire(EnsurePersistentRwTexture(ctx.nativeDevice.Get(), L"ResourceCubeArrTex", &cubeArrView) && cubeArrView &&
+			cubeArrView->desc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBEARRAY &&
+			cubeArrView->resource->GetDesc().DepthOrArraySize == 12,
+			"H3 TextureCubeArray array=2 created 12 slices (2 cubes)");
+		HRequire(EnsurePersistentRwTexture(ctx.nativeDevice.Get(), L"Resource1DArrRw", &arr1dView) && arr1dView &&
+			arr1dView->desc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE1DARRAY &&
+			arr1dView->resource->GetDesc().DepthOrArraySize == 3,
+			"H3 RWTexture1DArray array=3 created Texture1DArray");
+
+		ComPtr<ID3D12Resource> rt3dRes, dsArrRes;
+		ComPtr<ID3D12DescriptorHeap> rt3dHeap, dsArrHeap;
+		D3D12_CPU_DESCRIPTOR_HANDLE rt3dCpu{}, dsArrCpu{};
+		D3D12_RESOURCE_STATES rt3dState{}, dsArrState{};
+		HRequire(DX12EnsureNamedRenderTargetView(ctx.nativeDevice.Get(), L"ResourceRt3D", rt3dRes, rt3dCpu, rt3dHeap, rt3dState) &&
+			rt3dRes && rt3dRes->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D &&
+			rt3dRes->GetDesc().DepthOrArraySize == 2 && rt3dRes->GetDesc().MipLevels == 3,
+			"H3 DX12EnsureNamedRenderTargetView created Texture3D with mips=0 full chain");
+		HRequire(DX12EnsureNamedDepthStencilView(ctx.nativeDevice.Get(), L"ResourceDsArr", dsArrRes, dsArrCpu, dsArrHeap, dsArrState) &&
+			dsArrRes && dsArrRes->GetDesc().DepthOrArraySize == 2,
+			"H3 DX12EnsureNamedDepthStencilView created Texture2DArray DSV");
+	}
+
+	// Verify GPU compute outputs:
+	// 1. ResourceRwInit had initial data=42 copied into uavResource, CS added 100 -> 142!
+	// 2. ResourceCsCbSumOut received 11 + 22 = 33 from cs-cb[0:1] = ref PoolCb[2:3]!
+	// 3. ResourceAppendReadOut received LIFO/FIFO consumed values {0x11110001, 0x22220002} via Append/Consume UAV counter!
+	// 4. gameCsUav received 500 + 700 = 1200 from caller CS cs-t[0:1] = cs-t[2:3] range zip!
+	{
+		DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.h3GpuRead");
+		ID3D12Resource *rwInitRes = gLoadedResources.contains(L"ResourceRwInit") ? gLoadedResources[L"ResourceRwInit"].uavResource : nullptr;
+		ID3D12Resource *cbSumRes = gLoadedResources.contains(L"ResourceCsCbSumOut") ? gLoadedResources[L"ResourceCsCbSumOut"].uavResource : nullptr;
+		ID3D12Resource *appBufCounter = gLoadedResources.contains(L"ResourceAppendBuf") ? gLoadedResources[L"ResourceAppendBuf"].uavCounterResource : nullptr;
+		ID3D12Resource *appOutRes = gLoadedResources.contains(L"ResourceAppendReadOut") ? gLoadedResources[L"ResourceAppendReadOut"].uavResource : nullptr;
+		ReleaseSRWLockShared(&gModLock);
+
+		HRequire(rwInitRes && cbSumRes && appBufCounter && appOutRes, "H3 GPU compute UAV buffers & counter allocated");
+		const auto rwInitBytes = ReadbackHBuffer(ctx, rwInitRes, 16, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+		uint32_t rw0 = 0, rw1 = 0;
+		std::memcpy(&rw0, rwInitBytes.data(), 4);
+		std::memcpy(&rw1, rwInitBytes.data() + 4, 4);
+		HRequire(rw0 == 142u && rw1 == 7u, "H3 EnsureResourceUavLocked copied initial data= (42, 7) and CS incremented to 142");
+
+		const auto cbSumBytes = ReadbackHBuffer(ctx, cbSumRes, 16, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+		uint32_t cbSum = 0;
+		std::memcpy(&cbSum, cbSumBytes.data(), 4);
+		HRequire(cbSum == 33u, "H3 cs-cb[0:1] = ref PoolCb[2:3] bound 11 and 22 (sum=33)");
+
+		const auto appBytes = ReadbackHBuffer(ctx, appOutRes, 16, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+		uint32_t a0 = 0, a1 = 0;
+		std::memcpy(&a0, appBytes.data(), 4);
+		std::memcpy(&a1, appBytes.data() + 4, 4);
+		HRequire((a0 == 0x22220002u && a1 == 0x11110001u) || (a0 == 0x11110001u && a1 == 0x22220002u),
+			"H3 AppendStructuredBuffer/ConsumeStructuredBuffer UAV counter appended & consumed both markers");
+
+		const auto csRangeBytes = ReadbackHBuffer(ctx, gameCsUav.Get(), 16, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+		uint32_t csSum = 0;
+		std::memcpy(&csSum, csRangeBytes.data(), 4);
+		HRequire(csSum == 1200u, "H3 caller CS cs-t[0:1] = cs-t[2:3] zipped range (500 + 700 = 1200)");
+	}
+
+	// Verify VM variable results from Stage 1 / Stage 11
+	auto asU32 = [](double v) {
+		const float f = static_cast<float>(v);
+		uint32_t u = 0;
+		std::memcpy(&u, &f, 4);
+		return u;
+	};
+	MigotoCommandVmUtils::State vm;
+	auto val = [&](const wchar_t *name) { return vm.Evaluate(name); };
+
+	HRequire(std::fabs(val(L"$bcast0") - 20.0) < 1e-4 && std::fabs(val(L"$bcast2") - 40.0) < 1e-4,
+		"H3 PoolBuf[*] = copy ResourceSeedBuf broadcast to all general pool slots");
+	HRequire(std::fabs(val(L"$bcast_cleared") - 99.0) < 1e-4,
+		"H3 PoolBuf[*] = null cleared general pool slots (store left sentinel 99 intact)");
+	HRequire(std::fabs(val(L"$uav_pool_ps") - 201.0) < 1e-4 && std::fabs(val(L"$uav_pool_cs") - 304.0) < 1e-4,
+		"H3 PoolUavCap[0] = ps-u1 and PoolUavCap[1] = cs-u0 captured live UAV buffers");
+	HRequire(std::fabs(val(L"$region_paren_val") - 20.0) < 1e-4,
+		"H3 ->Region(vb0->ElementOffset(COLOR, 0) - 12, 8) parsed comma inside parens");
+	HRequire(std::fabs(val(L"$region_from_pool") - 30.0) < 1e-4, "H3 Resource = PoolBuf[0]->Region(8, 8)");
+	HRequire(std::fabs(val(L"$region_to_pool") - 40.0) < 1e-4, "H3 PoolBuf[1] = ResourceSeedBuf->Region(12, 4)");
+	HRequire(asU32(val(L"$region_from_this")) == 1u, "H3 Resource = this->Region(4, 8) inside IB TextureOverride");
+	HRequire(std::fabs(val(L"$region_from_srv") - 102.0) < 1e-4, "H3 Resource = ps-t1->Region(4, 8) from buffer SRV");
+	HRequire(std::fabs(val(L"$region_from_uav") - 202.0) < 1e-4, "H3 Resource = ps-u1->Region(4, 8) from buffer UAV");
+	HRequire(asU32(val(L"$copy_ib_val")) == 2u, "H3 Resource = copy ib copied index buffer");
+	HRequire(std::fabs(val(L"$copy_srv_val") - 103.0) < 1e-4, "H3 Resource = copy ps-t1 copied buffer SRV");
+	HRequire(std::fabs(val(L"$copy_psuav_val") - 202.0) < 1e-4, "H3 Resource = copy ps-u1 copied pixel UAV");
+	HRequire(std::fabs(val(L"$copy_ouav_val") - 203.0) < 1e-4, "H3 Resource = copy o-u1 copied output UAV");
+	HRequire(std::fabs(val(L"$cb_range_pool0") - 1.0) < 1e-4 && std::fabs(val(L"$cb_range_pool1") - 1.0) < 1e-4,
+		"H3 PoolCb[0:1] = ps-cb[0:1] copied CBV slot range into pool range");
+	HRequire(val(L"$ham_unbound_pool") == -2.0, "H3 PoolRefTex[0] = null -> HammingDistance returns RESOURCE_NOT_FOUND (-2)");
+	HRequire(val(L"$ham_empty_pool_tgt") == -2.0, "H3 empty PoolEmpty[0]->HammingDistance returns -2");
+	HRequire(val(L"$ham_empty_pool_arg") == -1.0, "H3 ps-t0->HammingDistance(PoolEmpty[0]) returns UNKNOWN (-1)");
+	HRequire(std::isnan(val(L"$pool_ring_nan")), "H3 $PoolBuf[0/0] returns NaN matching DX11");
+
+	reloadIni("[Constants]\n");
+	ctx.DumpDebugMessages();
+	HRequire(ctx.debugErrorCount == 0, "H3 zero D3D12 Debug Layer errors");
+	std::filesystem::remove_all(dir, ec);
+	std::puts("PASS DX12 H3 Pools, Slot Ranges, Region, Resource Loading, UAV Counter & resolve_msaa Parity");
+}
+
 } // namespace
 
 bool RunDx12ParityHAuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -1820,6 +2854,10 @@ bool RunDx12ParityHAuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h2-commandlist-drawauto-parity") == 0) {
 		TestH2CommandListDrawAutoParity(factory, device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h3-pools-resources-parity") == 0) {
+		TestH3PoolsResourcesParity(factory, device);
 		return true;
 	}
 	return false;

@@ -53,6 +53,7 @@ public:
 	static std::shared_ptr<const DX12TextureView> NullView(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 		const Bunny::CommandListTarget &target, const DX12DescriptorSummary *native, UINT64 generation);
 	static void ClearNullViewsLocked();
+	static void ClearCopyReusePool();
 	static DX12NamedTextureResult ReadNamedView(ID3D12Device *device, ID3D12GraphicsCommandList *list, const DX12CustomComputeSession *session,
 		const std::wstring &name, std::shared_ptr<const DX12TextureView> &view,
 		uint32_t *matchFormat = nullptr, const std::wstring *sourceName = nullptr);

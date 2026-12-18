@@ -34,6 +34,7 @@ class DX12LoadedResource
 public:
 	ID3D12Resource *resource = nullptr;
 	ID3D12Resource *uavResource = nullptr;
+	ID3D12Resource *uavCounterResource = nullptr;
 	ID3D12Resource *srvResource = nullptr;
 	ID3D12Resource *drawSrvTextureResource = nullptr;
 	ID3D12Resource *drawSrvUploadResource = nullptr;
@@ -51,6 +52,8 @@ public:
 	bool failed = false;
 	bool allowBufferUav = true;
 	bool allowRawBuffer = false;
+	bool isAppendConsumeUav = false;
+	bool hasInitialData = false;
 	bool uavRaw = false;
 	bool srvRaw = false;
 	UINT64 byteWidth = 0;

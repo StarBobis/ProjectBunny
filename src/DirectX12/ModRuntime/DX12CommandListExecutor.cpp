@@ -2795,19 +2795,23 @@ static std::optional<TexturePoolRange> ResolveTexturePoolRange(const Bunny::Text
 
 static void CopyGeneralPoolSlot(const std::wstring &dstName, const std::wstring &srcName,
 	bool isCopy, bool isCopyDesc, bool unlessNull, ID3D12Device *device, ID3D12GraphicsCommandList *list,
-	DX12CustomComputeSession *session, UINT64 generation, Bunny::ResourceCopyAdmission *admission)
+	DX12CustomComputeSession *session, UINT64 generation, Bunny::ResourceCopyAdmission *admission,
+	bool isResolveMsaa = false)
 {
 	if (dstName.empty())
 		return;
 	if (srcName.empty()) {
-		// Null assignment clears alias and GPU backing for this slot.
-		gResourceAliases.Remove(dstName);
+		// Null assignment binds an explicit null alias and clears GPU/snapshot backing for this slot.
+		gResourceAliases.Add(dstName, L"null");
 		AcquireSRWLockExclusive(&gModLock);
 		if (const auto lit = gLoadedResources.find(dstName); lit != gLoadedResources.end()) {
 			ReleaseLoadedResourceObjects(&lit->second);
 			gLoadedResources.erase(lit);
 		}
 		ReleaseSRWLockExclusive(&gModLock);
+		if (session)
+			session->snapshots.erase(Bunny::IniDocumentText::ToLower(dstName));
+		DX12ForgetRecordingBufferSnapshot(list, dstName);
 		return;
 	}
 	// Check if source is a texture view first
@@ -2818,8 +2822,9 @@ static void CopyGeneralPoolSlot(const std::wstring &dstName, const std::wstring 
 	if (texResult == DX12NamedTextureResult::Resolved) {
 		if (!texView && unlessNull)
 			return;
-		if (texView && (isCopy || isCopyDesc) && device && list) {
-			const auto op = isCopyDesc ? DX12GraphicsTextureSource::Operation::CopyDesc : DX12GraphicsTextureSource::Operation::Copy;
+		if (texView && (isCopy || isCopyDesc || isResolveMsaa) && device && list) {
+			const auto op = isCopyDesc ? DX12GraphicsTextureSource::Operation::CopyDesc :
+				(isResolveMsaa ? DX12GraphicsTextureSource::Operation::ResolveMsaa : DX12GraphicsTextureSource::Operation::Copy);
 			texView = DX12DrawTextureCaptureUtils::Copy(device, list, *texView, generation, op, &dstName);
 			if (!texView)
 				return;
@@ -2828,6 +2833,7 @@ static void CopyGeneralPoolSlot(const std::wstring &dstName, const std::wstring 
 			return;
 		gResourceAliases.Remove(dstName);
 		DX12DrawTextureCaptureUtils::Save(dstName, texView, generation, matchFormat);
+		DX12ForgetRecordingBufferSnapshot(list, dstName);
 		return;
 	}
 	if ((isCopy || isCopyDesc) && device && list && session) {
@@ -2837,7 +2843,90 @@ static void CopyGeneralPoolSlot(const std::wstring &dstName, const std::wstring 
 	}
 	if (admission && !admission->Enter())
 		return;
+	DX12ForgetRecordingBufferSnapshot(list, dstName);
 	gResourceAliases.Add(dstName, resolvedSrc);
+}
+
+bool DX12ResolveGeneralPoolRangeNames(const Bunny::TexturePoolOperand &operand, const std::wstring &iniNamespace,
+	MigotoCommandVmUtils::State &vm, UINT64 generation, bool write,
+	std::vector<std::wstring> &outResourceNames,
+	std::vector<std::shared_ptr<Bunny::CommandFrameLimit>> *outSlotLimits)
+{
+	outResourceNames.clear();
+	if (outSlotLimits)
+		outSlotLimits->clear();
+	const auto range = ResolveTexturePoolRange(operand, iniNamespace, vm, generation);
+	if (!range)
+		return false;
+	uint32_t frameNo = 0;
+	float frameTime = 0.0f;
+	CurrentPoolFrameTiming(frameNo, frameTime);
+	outResourceNames.resize(range->count);
+	if (outSlotLimits)
+		outSlotLimits->resize(range->count);
+	AcquireSRWLockExclusive(&gModLock);
+	auto *root = FindPoolRootLocked(range->name, range->name, generation);
+	if (!root || !root->size) {
+		ReleaseSRWLockExclusive(&gModLock);
+		outResourceNames.clear();
+		if (outSlotLimits)
+			outSlotLimits->clear();
+		return false;
+	}
+	root->ExpireElements(frameNo);
+	for (uint32_t i = 0; i < range->count; ++i) {
+		const size_t physSlot = range->PhysicalSlot(i);
+		root->PostponeExpiration(physSlot, write, frameNo);
+		if (write)
+			root->SwitchElementType(physSlot, Bunny::PoolElementType::Resource);
+		const std::wstring slotName = L"\x1f" + range->name + L"[" + std::to_wstring(physSlot) + L"]";
+		RegisterTexturePoolDefaultLocked(slotName, root->resource);
+		outResourceNames[i] = slotName;
+		if (outSlotLimits)
+			(*outSlotLimits)[i] = root->SlotFrameLimit(physSlot);
+	}
+	ReleaseSRWLockExclusive(&gModLock);
+	return true;
+}
+
+static void ApplyWholeGeneralPool(const Bunny::TexturePoolReference &ref, const std::wstring &iniNamespace,
+	MigotoCommandVmUtils::State &vm, ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	DX12CustomComputeSession *session, UINT64 generation)
+{
+	std::wstring srcName;
+	if (!ref.source.name.empty()) {
+		if (!DX12ResolveGeneralPoolSlotName(ref.source, iniNamespace, vm, generation, false, false, srcName))
+			return;
+	}
+	uint32_t frameNo = 0;
+	float frameTime = 0.0f;
+	CurrentPoolFrameTiming(frameNo, frameTime);
+	std::wstring rootName;
+	std::vector<std::wstring> dstSlotNames;
+	std::vector<std::shared_ptr<Bunny::CommandFrameLimit>> slotLimits;
+	AcquireSRWLockExclusive(&gModLock);
+	auto *root = FindPoolRootLocked(ref.destination.scopedPool, ref.destination.name, generation, &rootName);
+	if (root && root->size) {
+		root->ExpireElements(frameNo);
+		dstSlotNames.reserve(root->size);
+		slotLimits.reserve(root->size);
+		for (size_t i = 0; i < root->size; ++i) {
+			if (!srcName.empty() && !root->BroadcastReaches(i))
+				continue;
+			root->PostponeExpiration(i, true, frameNo);
+			root->SwitchElementType(i, Bunny::PoolElementType::Resource);
+			const std::wstring slotRes = L"\x1f" + rootName + L"[" + std::to_wstring(i) + L"]";
+			RegisterTexturePoolDefaultLocked(slotRes, root->resource);
+			dstSlotNames.push_back(slotRes);
+			slotLimits.push_back(root->SlotFrameLimit(i));
+		}
+	}
+	ReleaseSRWLockExclusive(&gModLock);
+	for (size_t i = 0; i < dstSlotNames.size(); ++i) {
+		Bunny::ResourceCopyAdmission slotAdm(slotLimits[i].get());
+		CopyGeneralPoolSlot(dstSlotNames[i], srcName, ref.isCopy, ref.isCopyDesc, ref.unlessNull,
+			device, list, session, generation, &slotAdm, ref.isResolveMsaa);
+	}
 }
 
 static void CopyTexturePoolRange(const Bunny::CommandListAction &action, MigotoCommandVmUtils::State &vm,
@@ -3010,7 +3099,11 @@ static void ApplyTexturePoolReference(const Bunny::CommandListAction &action, Mi
 		return;
 	}
 	const bool generalOp = DX12IsGeneralResourcePool(ref.destination, generation) ||
-		DX12IsGeneralResourcePool(ref.source, generation) || ref.isCopy || ref.isCopyDesc;
+		DX12IsGeneralResourcePool(ref.source, generation) || ref.isCopy || ref.isCopyDesc || ref.isResolveMsaa;
+	if (generalOp && ref.destination.allSlots) {
+		ApplyWholeGeneralPool(ref, action.iniNamespace, vm, device, list, session, generation);
+		return;
+	}
 	if (generalOp && !ref.destination.allSlots) {
 		std::wstring srcName;
 		if (!ref.source.name.empty()) {
@@ -3024,7 +3117,7 @@ static void ApplyTexturePoolReference(const Bunny::CommandListAction &action, Mi
 		Bunny::ResourceCopyAdmission slotAdm(slotLimit.get());
 		Bunny::ResourceCopyAdmission *effectiveAdm = !ref.destination.scopedPool.empty() ? &slotAdm : admission;
 		CopyGeneralPoolSlot(dstName, srcName, ref.isCopy, ref.isCopyDesc, ref.unlessNull,
-			device, list, session, generation, effectiveAdm);
+			device, list, session, generation, effectiveAdm, ref.isResolveMsaa);
 		return;
 	}
 	std::shared_ptr<const DX12TextureView> view;

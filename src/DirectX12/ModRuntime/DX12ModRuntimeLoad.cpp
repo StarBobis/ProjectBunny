@@ -3236,14 +3236,12 @@ bool DX12ModRuntimeLoad(
 						gLoadedResources.erase(lit);
 					}
 				};
-				if (pool->persistVariables) {
-					pool->onPersistVariableChanged = [poolName = name, generation = poolGeneration](size_t slotIndex, float value) {
-						if (generation == gReloadGeneration) {
-							const std::wstring varKey = L"$" + poolName + L"[" + std::to_wstring(slotIndex) + L"]";
-							Vm::SyncPersistentPoolVariable(varKey, value);
-						}
-					};
-				}
+				pool->onPersistVariableChanged = [poolName = name, generation = poolGeneration](size_t slotIndex, float value) {
+					if (generation == gReloadGeneration) {
+						const std::wstring varKey = L"$" + poolName + L"[" + std::to_wstring(slotIndex) + L"]";
+						Vm::SyncPersistentPoolVariable(varKey, value);
+					}
+				};
 				// Constants and runtime queries share this generation's actual FIFO/Spatial state.
 				// A cached declaration cannot keep retired GPU views alive after F10.
 				auto read = [weak = std::weak_ptr(pool), generation = poolGeneration](
@@ -4440,10 +4438,12 @@ bool LoadResourceBytes(
 	if (config.data.empty())
 		return false;
 
+	const bool inlineDataAllowed = ResourceConfigLooksLikeBuffer(config) ||
+		DX12DdsTextureLoadUtils::ResourceConfigLooksLikeTexture(config);
 	const auto data = Bunny::IniDocumentText::Trim(config.data);
 	if (migoto::IsQuotedResourceData(data)) {
 		const auto format = config.format.empty() ? DXGI_FORMAT_R8_UINT : ParseDx12ResourceFormat(config.format);
-		return ResourceConfigLooksLikeBuffer(config) && migoto::ParseQuotedResourceData(data, format, *bytes);
+		return inlineDataAllowed && migoto::ParseQuotedResourceData(data, format, *bytes);
 	}
 
 	const size_t separator = data.find_first_of(L" \t");
@@ -4455,7 +4455,7 @@ bool LoadResourceBytes(
 	if (!inlineFormat && !signedValue && ParseResourceHexBytes(data, *bytes))
 		return true;
 
-	if (!ResourceConfigLooksLikeBuffer(config) || (!inlineFormat && config.format.empty()))
+	if (!inlineDataAllowed || (!inlineFormat && config.format.empty()))
 		return false;
 	const auto format = inlineFormat ? ParseFormatString(data.substr(0, separator).c_str(), false) :
 		ParseDx12ResourceFormat(config.format);
@@ -4519,7 +4519,7 @@ bool AppendActionToCompiledPlan(
 		}
 		return true;
 	case Bunny::CommandListActionKind::SetIndexBuffer:
-		if (MigotoIniCommandListUtils::EqualsI(action.resource, L"null"))
+		if (action.preserveIaOnNull || MigotoIniCommandListUtils::EqualsI(action.resource, L"null"))
 			return false;
 		plan->indexResource = action.resource;
 		{
@@ -4530,7 +4530,7 @@ bool AppendActionToCompiledPlan(
 		}
 		return true;
 	case Bunny::CommandListActionKind::SetVertexBuffer:
-		if (MigotoIniCommandListUtils::EqualsI(action.resource, L"null"))
+		if (action.preserveIaOnNull || MigotoIniCommandListUtils::EqualsI(action.resource, L"null"))
 			return false;
 		SetCompiledVertexResourceBinding(
 			&plan->vertexResources, action.target.slot, action.resource);

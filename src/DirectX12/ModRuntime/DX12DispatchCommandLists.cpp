@@ -415,21 +415,83 @@ public:
 				srcTarget.slot = dynSlot;
 				srcTarget.slotExpression.clear();
 			}
+			std::wstring regionSrc = copy.source;
+			if (copy.sourcePool) {
+				if (!DX12ResolveGeneralPoolSlotName(*copy.sourcePool, action.iniNamespace, vm,
+						plan.generation, false, false, regionSrc))
+					return {};
+			}
 			DX12ComputeBufferSnapshot snap;
 			const bool cbvAlign = type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
-			if (!DX12ResolveBufferRegionRef(Device(), list, copy.source, srcTarget, *region,
-					cbvAlign, rawView || copy.IsRaw(), Session(), snap))
+			const auto *activeSlots = shader && executor ? &executor->mComputeResources : &callerResources;
+			if (!DX12ResolveBufferRegionRef(Device(), list, regionSrc, srcTarget, *region,
+					cbvAlign, rawView || copy.IsRaw(), Session(), snap, nullptr, nullptr, nullptr,
+					D3D12_RESOURCE_STATE_GENERIC_READ, activeSlots))
 				return {};
 			DX12ComputeResourceRef ref;
 			ref.directRegion = std::move(snap);
 			ref.rawView = rawView || ref.directRegion->rawView;
 			return ref;
 		}
+		if (action.poolReference && action.poolReference->source.rangeEnd.empty()) {
+			std::wstring slotName;
+			if (!DX12ResolveGeneralPoolSlotName(action.poolReference->source, action.iniNamespace, vm,
+					plan.generation, false, false, slotName))
+				return {};
+			auto ref = DX12ComputeResourceRef::CaptureSlot(type, slotName, type == D3D12_DESCRIPTOR_RANGE_TYPE_SRV ? Device() : nullptr,
+				list, executor ? executor->mComputeSession.get() : compute.get(), action.preserveSrvOnNull);
+			if (ref)
+				ref->rawView = rawView;
+			return ref;
+		}
+		if (action.sourceTarget && !action.sourceTarget->IsRange()) {
+			Bunny::CommandListTarget srcTarget = *action.sourceTarget;
+			if (srcTarget.IsDynamicSlot()) {
+				uint32_t dynSlot = 0;
+				if (!DX12ResolveDynamicSlot(vm, srcTarget, action.iniNamespace, &dynSlot))
+					return {};
+				srcTarget.slot = dynSlot;
+				srcTarget.slotExpression.clear();
+			}
+			return CaptureSourceSlotTarget(type, srcTarget, rawView, vm);
+		}
 		auto ref = DX12ComputeResourceRef::CaptureSlot(type, action.resource, type == D3D12_DESCRIPTOR_RANGE_TYPE_SRV ? Device() : nullptr,
 			list, executor ? executor->mComputeSession.get() : compute.get(), action.preserveSrvOnNull);
 		if (ref)
 			ref->rawView = rawView;
 		return ref;
+	}
+
+	std::optional<DX12ComputeResourceRef> CaptureSourceSlotTarget(D3D12_DESCRIPTOR_RANGE_TYPE dstType,
+		const Bunny::CommandListTarget &srcTarget, bool rawView, MigotoCommandVmUtils::State &vm)
+	{
+		const auto *activeSlots = shader && executor ? &executor->mComputeResources : &callerResources;
+		if (srcTarget.stage == Bunny::CommandListShaderStage::Compute) {
+			const auto srcRangeType = srcTarget.kind == Bunny::CommandListTargetKind::ConstantBuffer ? D3D12_DESCRIPTOR_RANGE_TYPE_CBV :
+				(srcTarget.kind == Bunny::CommandListTargetKind::UnorderedAccessView ? D3D12_DESCRIPTOR_RANGE_TYPE_UAV : D3D12_DESCRIPTOR_RANGE_TYPE_SRV);
+			if (const auto it = activeSlots->find({ srcRangeType, srcTarget.slot }); it != activeSlots->end()) {
+				auto copyRef = it->second;
+				copyRef.rawView = copyRef.rawView || rawView;
+				return copyRef;
+			}
+		}
+		DX12ComputeBufferSnapshot snap;
+		if (DX12CaptureBoundSlotBufferSnapshot(Device(), list, srcTarget, activeSlots, Session(), snap) &&
+			snap.resource && snap.byteWidth) {
+			DX12ComputeResourceRef ref;
+			ref.directRegion = std::move(snap);
+			ref.rawView = rawView || ref.directRegion->rawView;
+			return ref;
+		}
+		if (dstType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV) {
+			std::shared_ptr<const DX12TextureView> view;
+			if (Executor(vm.call).ReadGraphicsTexture(srcTarget, view)) {
+				DX12ComputeResourceRef ref;
+				ref.texture = std::move(view);
+				return ref;
+			}
+		}
+		return {};
 	}
 
 	std::optional<float> ResourceProperty(const std::wstring &name, std::wstring_view ns, migoto::ResourceProperty property) const
@@ -915,21 +977,54 @@ static void RunDispatchCommandsInternal(const DX12DispatchCommandPlan &plan, ID3
 		case Kind::SetShaderResource:
 		case Kind::SetUnorderedAccessView: {
 			const auto type = DescriptorRangeTypeForTarget(action.target.kind);
-			auto applySingleSlot = [&](uint32_t slotIndex) {
-				const auto slot = std::make_pair(type, slotIndex);
-				auto reference = recording.CaptureSlot(type, action, vm);
+			const bool rawView = Bunny::HasCopyOption(action.copyOptions, Bunny::ResourceCopyOptionFlags::RawView);
+			auto assignSlotRef = [&](uint32_t slotIndex, std::optional<DX12ComputeResourceRef> reference) {
 				if (!reference)
 					return;
+				const auto slot = std::make_pair(type, slotIndex);
 				if (!plan.programs->shaders.empty())
 					recording.Executor(vm.call).mComputeResources.insert_or_assign(slot, *reference);
 				if (!shader)
 					callerResources.insert_or_assign(slot, std::move(*reference));
 			};
+			auto applySingleSlot = [&](uint32_t slotIndex) {
+				assignSlotRef(slotIndex, recording.CaptureSlot(type, action, vm));
+			};
 			if (action.target.IsRange()) {
 				uint32_t first = 0, count = 0;
 				if (DX12ResolveSlotRange(vm, action.target, action.iniNamespace, &first, &count)) {
-					for (uint32_t i = 0; i < count; ++i)
-						applySingleSlot(first + i);
+					if (action.poolReference && !action.poolReference->source.rangeEnd.empty()) {
+						std::vector<std::wstring> srcNames;
+						if (DX12ResolveGeneralPoolRangeNames(action.poolReference->source, action.iniNamespace,
+								vm, plan.generation, false, srcNames) && srcNames.size() == count) {
+							for (uint32_t i = 0; i < count; ++i) {
+								auto ref = DX12ComputeResourceRef::CaptureSlot(type, srcNames[i],
+									type == D3D12_DESCRIPTOR_RANGE_TYPE_SRV ? recording.Device() : nullptr,
+									list, recording.CurrentSession(), action.preserveSrvOnNull);
+								if (ref)
+									ref->rawView = rawView;
+								assignSlotRef(first + i, std::move(ref));
+							}
+						}
+					} else if (action.sourceTarget && action.sourceTarget->IsRange()) {
+						uint32_t srcFirst = 0, srcCount = 0;
+						if (DX12ResolveSlotRange(vm, *action.sourceTarget, action.iniNamespace, &srcFirst, &srcCount) &&
+							srcCount == count) {
+							std::vector<std::optional<DX12ComputeResourceRef>> refs(count);
+							for (uint32_t i = 0; i < count; ++i) {
+								Bunny::CommandListTarget s = *action.sourceTarget;
+								s.slot = srcFirst + i;
+								s.rangeStartExpression.clear();
+								s.rangeEndExpression.clear();
+								refs[i] = recording.CaptureSourceSlotTarget(type, s, rawView, vm);
+							}
+							for (uint32_t i = 0; i < count; ++i)
+								assignSlotRef(first + i, std::move(refs[i]));
+						}
+					} else {
+						for (uint32_t i = 0; i < count; ++i)
+							applySingleSlot(first + i);
+					}
 				}
 			} else if (action.target.IsDynamicSlot()) {
 				uint32_t dynSlot = 0;

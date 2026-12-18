@@ -91,25 +91,42 @@ public:
 			return false;
 		const auto physical = resource->drawSrvTextureResource->GetDesc();
 		const auto &game = original.hasResourceDesc ? original.resourceDesc : physical;
-		if (physical.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
-			game.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || game.SampleDesc.Count != physical.SampleDesc.Count)
+		const bool validDim =
+			physical.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D ||
+			physical.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+			physical.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+		if (!validDim || game.Dimension != physical.Dimension || game.SampleDesc.Count != physical.SampleDesc.Count)
 			return false;
 		auto view = original.hasSrvDesc ? original.srvDesc : D3D12_SHADER_RESOURCE_VIEW_DESC{};
 		if (fallback)
 			*fallback = !original.hasSrvDesc;
 		if (!original.hasSrvDesc) {
-			const bool array = game.DepthOrArraySize > 1;
-			if (game.SampleDesc.Count > 1) {
-				view.ViewDimension = array ? D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY : D3D12_SRV_DIMENSION_TEXTURE2DMS;
-				if (array)
-					view.Texture2DMSArray.ArraySize = game.DepthOrArraySize;
-			} else if (array) {
-				view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
-				view.Texture2DArray.ArraySize = game.DepthOrArraySize;
-				view.Texture2DArray.MipLevels = game.MipLevels;
+			if (physical.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D) {
+				if (game.DepthOrArraySize > 1) {
+					view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1DARRAY;
+					view.Texture1DArray.ArraySize = game.DepthOrArraySize;
+					view.Texture1DArray.MipLevels = game.MipLevels;
+				} else {
+					view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1D;
+					view.Texture1D.MipLevels = game.MipLevels;
+				}
+			} else if (physical.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
+				view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+				view.Texture3D.MipLevels = game.MipLevels;
 			} else {
-				view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-				view.Texture2D.MipLevels = game.MipLevels;
+				const bool array = game.DepthOrArraySize > 1;
+				if (game.SampleDesc.Count > 1) {
+					view.ViewDimension = array ? D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY : D3D12_SRV_DIMENSION_TEXTURE2DMS;
+					if (array)
+						view.Texture2DMSArray.ArraySize = game.DepthOrArraySize;
+				} else if (array) {
+					view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+					view.Texture2DArray.ArraySize = game.DepthOrArraySize;
+					view.Texture2DArray.MipLevels = game.MipLevels;
+				} else {
+					view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+					view.Texture2D.MipLevels = game.MipLevels;
+				}
 			}
 		}
 		const auto mips = [&](auto &range) {
@@ -123,34 +140,56 @@ public:
 			return true;
 		};
 		switch (view.ViewDimension) {
+		case D3D12_SRV_DIMENSION_TEXTURE1D:
+			if (physical.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE1D || physical.DepthOrArraySize != 1)
+				return false;
+			mips(view.Texture1D);
+			break;
+		case D3D12_SRV_DIMENSION_TEXTURE1DARRAY:
+			if (physical.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE1D ||
+				!slices(view.Texture1DArray.FirstArraySlice, view.Texture1DArray.ArraySize))
+				return false;
+			mips(view.Texture1DArray);
+			break;
+		case D3D12_SRV_DIMENSION_TEXTURE3D:
+			if (physical.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+				return false;
+			mips(view.Texture3D);
+			break;
 		case D3D12_SRV_DIMENSION_TEXTURE2D:
-			if (physical.DepthOrArraySize != 1 || physical.SampleDesc.Count != 1)
+			if (physical.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+				physical.DepthOrArraySize != 1 || physical.SampleDesc.Count != 1)
 				return false;
 			mips(view.Texture2D);
 			view.Texture2D.PlaneSlice = 0;
 			break;
 		case D3D12_SRV_DIMENSION_TEXTURE2DARRAY:
-			if (physical.SampleDesc.Count != 1 || !slices(view.Texture2DArray.FirstArraySlice, view.Texture2DArray.ArraySize))
+			if (physical.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+				physical.SampleDesc.Count != 1 || !slices(view.Texture2DArray.FirstArraySlice, view.Texture2DArray.ArraySize))
 				return false;
 			mips(view.Texture2DArray);
 			view.Texture2DArray.PlaneSlice = 0;
 			break;
 		case D3D12_SRV_DIMENSION_TEXTURE2DMS:
-			if (physical.DepthOrArraySize != 1 || physical.SampleDesc.Count <= 1)
+			if (physical.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+				physical.DepthOrArraySize != 1 || physical.SampleDesc.Count <= 1)
 				return false;
 			break;
 		case D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY:
-			if (physical.SampleDesc.Count <= 1 || !slices(view.Texture2DMSArray.FirstArraySlice, view.Texture2DMSArray.ArraySize))
+			if (physical.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+				physical.SampleDesc.Count <= 1 || !slices(view.Texture2DMSArray.FirstArraySlice, view.Texture2DMSArray.ArraySize))
 				return false;
 			break;
 		case D3D12_SRV_DIMENSION_TEXTURECUBE:
-			if (physical.SampleDesc.Count != 1 || physical.DepthOrArraySize < 6 || physical.Height != physical.Width)
+			if (physical.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+				physical.SampleDesc.Count != 1 || physical.DepthOrArraySize < 6 || physical.Height != physical.Width)
 				return false;
 			mips(view.TextureCube);
 			break;
 		case D3D12_SRV_DIMENSION_TEXTURECUBEARRAY: {
 			auto &cube = view.TextureCubeArray;
-			if (physical.SampleDesc.Count != 1 || physical.Height != physical.Width ||
+			if (physical.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+				physical.SampleDesc.Count != 1 || physical.Height != physical.Width ||
 				cube.First2DArrayFace >= physical.DepthOrArraySize)
 				return false;
 			cube.NumCubes = (std::min)(cube.NumCubes, (physical.DepthOrArraySize - cube.First2DArrayFace) / 6);

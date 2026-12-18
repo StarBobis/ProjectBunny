@@ -38,7 +38,8 @@ public:
 			return true;
 		std::wstring lower = Bunny::IniDocumentText::ToLower(path);
 		static const wchar_t *const kWicExtensions[] = {
-			L".png", L".jpg", L".jpeg", L".bmp", L".gif", L".tif", L".tiff"
+			L".png", L".jpg", L".jpeg", L".bmp", L".gif", L".tif", L".tiff",
+			L".ico", L".jxr", L".wdp", L".webp"
 		};
 		for (const wchar_t *ext : kWicExtensions) {
 			const size_t len = wcslen(ext);
@@ -51,7 +52,11 @@ public:
 	static bool ResourceConfigLooksLikeTexture(const Bunny::ResourceConfig &config)
 	{
 		std::wstring type = Bunny::IniDocumentText::ToLower(Bunny::IniDocumentText::Trim(config.type));
-		if (type == L"texture" || type == L"texture2d")
+		if (type == L"texture" || type == L"texture1d" || type == L"texture1darray" ||
+			type == L"texture2d" || type == L"texture2darray" || type == L"texture3d" ||
+			type == L"texturecube" || type == L"texturecubearray" ||
+			type == L"rwtexture1d" || type == L"rwtexture1darray" ||
+			type == L"rwtexture2d" || type == L"rwtexture2darray" || type == L"rwtexture3d")
 			return true;
 		return DX12DdsTextureLoadUtils::PathLooksLikeLoadableImage(config.filename);
 	}
@@ -671,6 +676,31 @@ public:
 			FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) ||
 			!(support.Support1 & (D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE | D3D12_FORMAT_SUPPORT1_SHADER_LOAD)))
 			return false;
+
+		{
+			Bunny::ResourceConfig cfg;
+			bool hasCfg = false;
+			DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+			if (const auto it = gModResources.find(resource->name); it != gModResources.end()) {
+				cfg = it->second;
+				hasCfg = true;
+			}
+			ReleaseSRWLockShared(&gModLock);
+			if (hasCfg) {
+				const bool wantRt = (cfg.bindFlagsMask & static_cast<uint32_t>(CustomResourceBindFlags::RENDER_TARGET)) != 0;
+				const bool wantUav = cfg.modeUav ||
+					(cfg.bindFlagsMask & static_cast<uint32_t>(CustomResourceBindFlags::UNORDERED_ACCESS)) != 0;
+				const bool wantDs = (cfg.bindFlagsMask & static_cast<uint32_t>(CustomResourceBindFlags::DEPTH_STENCIL)) != 0;
+				if (wantDs && (support.Support1 & D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL)) {
+					textureDesc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+				} else {
+					if (wantRt && (support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET))
+						textureDesc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+					if (wantUav && (support.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW))
+						textureDesc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+				}
+			}
+		}
 
 		D3D12_HEAP_PROPERTIES defaultHeap = {};
 		defaultHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
