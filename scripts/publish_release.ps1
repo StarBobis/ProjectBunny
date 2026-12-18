@@ -281,6 +281,26 @@ Write-Host "===== Publishing $tag to $releaseRepoUrl =====" -ForegroundColor Cya
 # the version never requires touching this switch.
 $releaseBody = "ProjectBunny $tag - DirectX 11 + DirectX 12, Release x64."
 switch ($tag) {
+    'v1.3.44' {
+        $releaseBody = @'
+## DX12 修复与兼容性增强（PR #27）
+
+- **自定义 HLSL 像素着色器上游签名自动适配**：在 `scope = caller` 的 `.hlsl` 像素着色器构建派生 PSO 前，自动对比上游阶段（VS/DS/GS）输出签名，按需生成并缓存匹配上游寄存器编号与分量掩码的包装变体，解决同一游戏多种 VS 输出布局（如 `SV_Position@Reg0 + float2 TEXCOORD0@Reg1` 与 `float4 TEXCOORD0@Reg0` 混用）导致的 PSO 创建失败。
+- **命名空间下输出恢复关键字修复与回退恢复**：修复带 `namespace = ...` 的 INI 中 `o0..o7`、`oD`、`so0..so3 = default|caller` 与 `bb` 被错误加上命名空间前缀的问题；在 `callerOutputs` 不可用时通过命令列表已记录的 `OMSetRenderTargets` 视图回退恢复；将含 `outputOverride`/`streamOutputOverride` 的绘制移出直接批处理路径，避免覆盖与屏障顺序错乱。
+- **内联绘制与通道末延迟绘制根参数恢复保护**：在 `DX12ModExecuteInlineCustomDraw` 与 `FlushDeferredRenderPassDraws` 中，基于当前根签名摘要校验根描述符表、根描述符与 32 位根常量槽位类型、堆有效性与常量字数上限；内联绘制执行前先刷出延迟 SRV 替换，并在动态绘制阶段（`RunDynamicDrawPhase`）补齐内联图形自定义着色器调度。
+- **SkinProbe 共享四边形索引缓冲过滤**：在 PreSkin 链接阶段采用通用启发式过滤大尺寸（≥ 64 KB）共享动态四边形索引缓冲（`firstIndex = 0` 且 `indexCount ≤ 6`，且该 IB 仅绘制 ≤ 6 索引、全为 `firstIndex = 0` 的四边形倍数或跨多个 VB0 共享），避免后处理/UI 残余 `VB0` 误关联到角色蒙皮派发。
+
+## 审核修复与加固
+
+- 将 `CompilePsAdaptedToUpstreamStage` 提前至 `CreateGraphicsPipelineState` 之前执行，并对适配后字节码做反射校验（寄存器编号 + 分量掩码子集匹配），消除首次失配触发的 D3D12 Debug Layer `[660]`/`[662]` 报错与 HLSL 打包错位隐患；补充 `SV_RenderTargetArrayIndex`/`SV_ViewportArrayIndex` 语义处理与无失配时免重复反射优化；规避 MSVC 14.52 在 lambda 内的内部编译器错误（C1001）。
+- 将输出恢复关键字保护扩展到 `so0..so3 = default|caller`，并在两处根常量恢复循环中按根签名声明的 `num32BitValues` 与上限 64 做截断保护；移除 SkinProbe 中的游戏专属硬编码 IB 哈希，改用跨游戏通用的共享四边形缓冲池判定，并补充多四边形批次共存时的回归验证与文档更新。
+
+## 验证
+
+- DX12 Release x64 全量 CTest **65/65** 通过（含 WARP + D3D12 Debug Layer 零报错专项回归、`G4 S7/S8` 及 `dx12_skin_probe` 新增回归），DX11 Release x64 C++17 全量 CTest **20/20** 通过，VitePress 2 文档构建通过。
+- 目标游戏实机运行与复杂后处理/多 Mod 组合场景尚待目标环境复测；DX11 保持现有实现未作功能改动。
+'@
+    }
     'v1.3.43' {
         $releaseBody = @'
 ## DX12 新特性（PR #26）
