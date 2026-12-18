@@ -6,6 +6,13 @@
 #include "DX12Presentation.h"
 #include "ModRuntime/DX12ModRuntimeInternal.h"
 #include "Presentation/DX12DeviceWindowHooks.h"
+#include "Core/DX12Version.h"
+#include "Runtime/DX12McpReadback.h"
+
+#if defined(PROJECTBUNNY_DX12_AUDIT)
+bool DX12NativeOverlayRasterizeGlyphForAudit(
+	wchar_t ch, UINT *outWidth, UINT *outHeight, UINT *outNonZeroPixels);
+#endif
 
 #include <d3dcompiler.h>
 #include <wrl/client.h>
@@ -30,6 +37,7 @@ void HRequire(bool ok, const char *message)
 {
 	if (!ok) {
 		std::fprintf(stderr, "FAIL parity-h: %s\n", message ? message : "(null)");
+		std::fflush(stderr);
 		throw std::runtime_error(message ? message : "parity-h assertion failed");
 	}
 }
@@ -39,6 +47,7 @@ void HCheckHr(HRESULT hr, const char *message)
 	if (FAILED(hr)) {
 		std::fprintf(stderr, "FAIL parity-h hr=0x%08lx: %s\n",
 			static_cast<unsigned long>(hr), message ? message : "(null)");
+		std::fflush(stderr);
 		throw std::runtime_error(message ? message : "HRESULT failure");
 	}
 }
@@ -4634,6 +4643,959 @@ void TestH5aShadersAnalysisHuntingParity(IDXGIFactory4 *, ID3D12Device *device)
 	std::puts("PASS DX12 H5a Shaders, CustomShaders, FrameAnalysis & Hunting Parity");
 }
 
+static std::string gH5bLastLockCycleWarning;
+static void H5bLockCycleCallback(const char *msg)
+{
+	gH5bLastLockCycleWarning = msg ? msg : "";
+}
+
+static UINT64 ParseJsonUint64Field(const std::string &json, const char *key)
+{
+	const std::string needle = std::string("\"") + key + "\":";
+	const size_t pos = json.find(needle);
+	if (pos == std::string::npos)
+		return 0;
+	size_t i = pos + needle.size();
+	while (i < json.size() && (json[i] == ' ' || json[i] == '\t'))
+		++i;
+	UINT64 value = 0;
+	while (i < json.size() && json[i] >= '0' && json[i] <= '9') {
+		value = value * 10 + static_cast<UINT64>(json[i] - '0');
+		++i;
+	}
+	return value;
+}
+
+void TestH5bRuntimeOverlayMcpParity(IDXGIFactory4 *factory, ID3D12Device *device)
+{
+	HGpuContext ctx(device);
+	auto waitIdle = [&]() {
+		++ctx.fenceValue;
+		HCheckHr(ctx.queue->Signal(ctx.fence.Get(), ctx.fenceValue), "H5b waitIdle signal");
+		if (ctx.fence->GetCompletedValue() < ctx.fenceValue) {
+			HCheckHr(ctx.fence->SetEventOnCompletion(ctx.fenceValue, ctx.fenceEvent), "H5b waitIdle event");
+			HRequire(WaitForSingleObject(ctx.fenceEvent, 15000) == WAIT_OBJECT_0, "H5b waitIdle wait");
+		}
+	};
+	ID3D12CommandQueue *nativeQueue =
+		reinterpret_cast<ID3D12CommandQueue *>(DX12Wrapper::Unwrap(ctx.queue.Get()));
+	ID3D12GraphicsCommandList *nativeList =
+		reinterpret_cast<ID3D12GraphicsCommandList *>(DX12Wrapper::Unwrap(ctx.list.Get()));
+
+	const auto dir = std::filesystem::temp_directory_path() /
+		("dx12_h5b_parity_" + std::to_string(GetCurrentProcessId()) + "_" + std::to_string(GetTickCount64()));
+	std::error_code ec;
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	auto writeBytes = [](const std::filesystem::path &path, const void *data, size_t len) {
+		std::error_code mkEc;
+		std::filesystem::create_directories(path.parent_path(), mkEc);
+		std::ofstream out(path, std::ios::binary | std::ios::trunc);
+		HRequire(out.good(), "H5b writeBytes open");
+		if (len > 0)
+			out.write(static_cast<const char *>(data), static_cast<std::streamsize>(len));
+		out.close();
+		HRequire(out.good(), "H5b writeBytes flush");
+	};
+	auto writeText = [&](const std::filesystem::path &path, const std::string &text) {
+		writeBytes(path, text.data(), text.size());
+	};
+	auto readText = [](const std::filesystem::path &path) -> std::string {
+		std::ifstream in(path, std::ios::binary);
+		if (!in.good())
+			return {};
+		std::ostringstream ss;
+		ss << in.rdbuf();
+		return ss.str();
+	};
+	auto loadIni = [&](const std::string &body, std::wstring *statusOut = nullptr,
+		bool *warnOut = nullptr, bool *errOut = nullptr) -> bool {
+		const auto iniPath = dir / "d3dx.ini";
+		writeText(iniPath, body);
+		const bool ok = DX12ModRuntimeLoad(iniPath.c_str(), statusOut, warnOut, errOut, DX12ModLoadReason::UserReload);
+		if (ok)
+			DX12ModRefreshRuntimeStateAfterReload();
+		return ok;
+	};
+
+	// =========================================================================
+	// 1. DLL Version Resource & Version String
+	// =========================================================================
+	{
+		const char *ver = MigotoDx12FileVersionString();
+		HRequire(ver && ver[0] != '\0', "H5b version string non-empty");
+		int dots = 0;
+		for (const char *p = ver; *p; ++p) {
+			if (*p == '.')
+				++dots;
+			else
+				HRequire(*p >= '0' && *p <= '9', "H5b version string digits and dots");
+		}
+		HRequire(dots == 3, "H5b version string has 4 numeric components (X.Y.Z.W)");
+	}
+
+	// =========================================================================
+	// 2. 4-Tier Logging in Release & TIMING
+	// =========================================================================
+	{
+		const auto logDir = dir / "log_test";
+		std::filesystem::create_directories(logDir, ec);
+		const auto logFile = logDir / "d3d12_log.txt";
+		const auto iniPath = logDir / "d3dx.ini";
+
+		// 2a. Disabled: opens no log file, emits nothing
+		writeText(iniPath, "[Logging]\nlog_level = disabled\n");
+		HRequire(DX12DiagLog::ConfigureFromIni(iniPath.c_str(), logDir.c_str()), "H5b log disabled configure");
+		HRequire(DX12DiagLog::GetVerbosity() == migoto::LogVerbosity::DISABLED, "H5b log verbosity DISABLED");
+		HRequire(!DX12DiagLog::IsLogOpen(), "H5b log disabled does not open file");
+		HRequire(!DX12DiagLog::CanEmit(migoto::LogVerbosity::WARNING), "H5b disabled suppresses WARNING");
+		HRequire(!std::filesystem::exists(logFile), "H5b disabled creates no d3d12_log.txt");
+
+		// 2b. Warning tier: emits WARNING, suppresses INFO and DEBUG
+		writeText(iniPath, "[Logging]\nlog_level = warning\nunbuffered = 1\n");
+		DX12DiagLog::SetUnbuffered(true);
+		HRequire(DX12DiagLog::ConfigureFromIni(iniPath.c_str(), logDir.c_str()), "H5b log warning configure");
+		HRequire(DX12DiagLog::GetVerbosity() == migoto::LogVerbosity::WARNING, "H5b log verbosity WARNING");
+		HRequire(DX12DiagLog::IsLogOpen(), "H5b warning opens d3d12_log.txt");
+		DX12_LOG_WARNING("H5bWarnTier", "\"marker\":\"warn_only_visible\"");
+		DX12_LOG("H5bInfoTier", "\"marker\":\"info_must_be_suppressed\"");
+		DX12_LOG_DEBUG("H5bDebugTier", "\"marker\":\"debug_must_be_suppressed\"");
+		DX12DiagLog::Close();
+		const std::string warnLog = readText(logFile);
+		HRequire(warnLog.find("warn_only_visible") != std::string::npos, "H5b WARNING tier emits warning line");
+		HRequire(warnLog.find("info_must_be_suppressed") == std::string::npos, "H5b WARNING tier suppresses INFO line");
+		HRequire(warnLog.find("debug_must_be_suppressed") == std::string::npos, "H5b WARNING tier suppresses DEBUG line");
+
+		// 2c. Info tier (legacy calls=1): emits WARNING & INFO, suppresses DEBUG
+		writeText(iniPath, "[Logging]\ncalls = 1\ndebug = 0\n");
+		HRequire(DX12DiagLog::ConfigureFromIni(iniPath.c_str(), logDir.c_str()), "H5b log info configure");
+		HRequire(DX12DiagLog::GetVerbosity() == migoto::LogVerbosity::INFO, "H5b calls=1 resolves to INFO");
+		DX12_LOG_WARNING("H5bWarnTier", "\"marker\":\"info_tier_warn\"");
+		DX12_LOG("H5bInfoTier", "\"marker\":\"info_tier_info\"");
+		DX12_LOG_DEBUG("H5bDebugTier", "\"marker\":\"info_tier_debug_suppressed\"");
+		DX12DiagLog::Close();
+		const std::string infoLog = readText(logFile);
+		HRequire(infoLog.find("info_tier_warn") != std::string::npos, "H5b INFO tier emits warning");
+		HRequire(infoLog.find("info_tier_info") != std::string::npos, "H5b INFO tier emits info");
+		HRequire(infoLog.find("info_tier_debug_suppressed") == std::string::npos, "H5b INFO tier suppresses debug");
+
+		// 2d. Debug tier: emits WARNING, INFO, and DEBUG
+		writeText(iniPath, "[Logging]\nlog_level = debug\n");
+		HRequire(DX12DiagLog::ConfigureFromIni(iniPath.c_str(), logDir.c_str()), "H5b log debug configure");
+		HRequire(DX12DiagLog::GetVerbosity() == migoto::LogVerbosity::DEBUG, "H5b log_level=debug resolves to DEBUG");
+		DX12_LOG_DEBUG("H5bDebugTier", "\"marker\":\"debug_tier_visible\"");
+		DX12DiagLog::Close();
+		const std::string dbgLog = readText(logFile);
+		HRequire(dbgLog.find("debug_tier_visible") != std::string::npos, "H5b DEBUG tier emits debug line");
+
+		DX12DiagLog::SetUnbuffered(false);
+		DX12DiagLog::ApplyVerbosity(migoto::LogVerbosity::DISABLED);
+	}
+
+	// =========================================================================
+	// 3. Crash Diagnostics (CrashDumps directory, %TEMP% fallback, worker-thread MiniDump)
+	// =========================================================================
+	{
+		const auto crashBase = dir / "crash_base";
+		std::filesystem::create_directories(crashBase, ec);
+		wchar_t resolvedDir[MAX_PATH] = {};
+		HRequire(DX12CrashReportResolveDumpDirectory(crashBase.c_str(), resolvedDir, ARRAYSIZE(resolvedDir)),
+			"H5b CrashDumps directory resolved");
+		HRequire(std::wstring(resolvedDir).find(L"CrashDumps") != std::wstring::npos,
+			"H5b CrashDumps path contains CrashDumps");
+
+		// Unwritable / impossible base path must fall back to %TEMP%\3Dmigoto-DX12-CrashDumps
+		wchar_t fallbackDir[MAX_PATH] = {};
+		HRequire(DX12CrashReportResolveDumpDirectory(L"?:\\nonexistent_invalid_dir\\<>|", fallbackDir, ARRAYSIZE(fallbackDir)),
+			"H5b unwritable base dir falls back to %TEMP% CrashDumps");
+		HRequire(std::wstring(fallbackDir).find(L"3Dmigoto-DX12-CrashDumps") != std::wstring::npos,
+			"H5b fallback path uses 3Dmigoto-DX12-CrashDumps");
+
+		// Worker-thread MiniDumpWriteDump produces a real MDMP file
+		wchar_t dumpPath[MAX_PATH] = {};
+		HRequire(DX12CrashReportWriteMinidumpToDirectory(crashBase.c_str(), dumpPath, ARRAYSIZE(dumpPath)),
+			"H5b worker-thread MiniDumpWriteDump succeeded");
+		const std::string dumpBytes = readText(dumpPath);
+		HRequire(dumpBytes.size() >= 64 && dumpBytes.compare(0, 4, "MDMP") == 0,
+			"H5b minidump starts with valid MDMP magic header");
+	}
+
+	// =========================================================================
+	// 4. [Logging] debug_locks Lock-Order Cycle Detector
+	// =========================================================================
+	{
+		DX12LockOrderChecker::Reset();
+		gH5bLastLockCycleWarning.clear();
+		DX12LockOrderChecker::SetWarningCallback(&H5bLockCycleCallback);
+
+		SRWLOCK lockA = SRWLOCK_INIT;
+		SRWLOCK lockB = SRWLOCK_INIT;
+		SRWLOCK lockC = SRWLOCK_INIT;
+
+		// Disabled: zero-cost path reports no cycles even on AB-BA
+		DX12LockOrderChecker::SetEnabled(false);
+		{
+			DX12ScopedSrwExclusiveLock a(&lockA, "LockA");
+			DX12ScopedSrwExclusiveLock b(&lockB, "LockB");
+		}
+		{
+			DX12ScopedSrwExclusiveLock b(&lockB, "LockB");
+			DX12ScopedSrwExclusiveLock a(&lockA, "LockA");
+		}
+		HRequire(DX12LockOrderChecker::CycleCount() == 0, "H5b debug_locks=0 reports 0 cycles");
+
+		// Enabled via d3dx.ini reload
+		HRequire(loadIni("[Logging]\ndebug_locks = 1\n[Constants]\n"), "H5b reload with debug_locks=1");
+		HRequire(DX12LockOrderChecker::IsEnabled(), "H5b debug_locks=1 enables DX12LockOrderChecker");
+
+		// Direct AB-BA cycle detection
+		{
+			DX12ScopedSrwExclusiveLock a(&lockA, "LockA");
+			DX12ScopedSrwExclusiveLock b(&lockB, "LockB");
+		}
+		HRequire(DX12LockOrderChecker::CycleCount() == 0, "H5b consistent A->B order has 0 cycles");
+		{
+			DX12ScopedSrwExclusiveLock b(&lockB, "LockB");
+			DX12ScopedSrwExclusiveLock a(&lockA, "LockA");
+		}
+		HRequire(DX12LockOrderChecker::CycleCount() == 1, "H5b direct B->A inversion detected");
+		HRequire(gH5bLastLockCycleWarning.find("LockA") != std::string::npos &&
+			gH5bLastLockCycleWarning.find("LockB") != std::string::npos,
+			"H5b lock cycle warning names both locks");
+
+		// Transitive A -> B -> C -> A cycle detection
+		{
+			DX12ScopedSrwExclusiveLock b(&lockB, "LockB");
+			DX12ScopedSrwExclusiveLock c(&lockC, "LockC");
+		}
+		HRequire(DX12LockOrderChecker::CycleCount() == 1, "H5b B->C introduces no cycle");
+		{
+			DX12ScopedSrwExclusiveLock c(&lockC, "LockC");
+			DX12ScopedSrwExclusiveLock a(&lockA, "LockA");
+		}
+		HRequire(DX12LockOrderChecker::CycleCount() == 2, "H5b transitive C->A->B->C cycle detected");
+
+		HRequire(loadIni("[Logging]\ndebug_locks = 0\n[Constants]\n"), "H5b reload with debug_locks=0");
+		HRequire(!DX12LockOrderChecker::IsEnabled(), "H5b debug_locks=0 disables DX12LockOrderChecker");
+		DX12LockOrderChecker::SetWarningCallback(nullptr);
+		DX12LockOrderChecker::Reset();
+	}
+
+	// =========================================================================
+	// 5. [Device] upscale_mode = 1, Window Hooks Lifecycle, force_full_screen_on_key
+	// =========================================================================
+	{
+		// 5a. upscale_mode = 1 secondary swap chain on real WARP device
+		WNDCLASSEXW wc{};
+		wc.cbSize = sizeof(wc);
+		wc.lpfnWndProc = DefWindowProcW;
+		wc.hInstance = GetModuleHandleW(nullptr);
+		wc.hCursor = LoadCursorW(nullptr, IDC_HAND);
+		wc.lpszClassName = L"DX12H5bUpscaleTestWnd";
+		RegisterClassExW(&wc);
+		HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"H5b", WS_POPUP, 0, 0, 128, 128,
+			nullptr, nullptr, wc.hInstance, nullptr);
+		HRequire(hwnd != nullptr, "H5b test HWND created");
+
+		DX12DeviceSettings devSettings{};
+		devSettings.upscaling = 1;
+		devSettings.upscaleMode = 1;
+		devSettings.width = 128;
+		devSettings.height = 128;
+		DX12DeviceConfig::Apply(devSettings);
+
+		ComPtr<IDXGIFactory4> rawFactory = factory;
+		void *wrappedFactoryPtr = rawFactory.Detach();
+		HRequire(DX12Wrapper::WrapDXGIFactoryResult(__uuidof(IDXGIFactory4), &wrappedFactoryPtr),
+			"H5b wrap factory for upscale_mode=1");
+		ComPtr<IDXGIFactory4> wf;
+		wf.Attach(static_cast<IDXGIFactory4 *>(wrappedFactoryPtr));
+
+		DXGI_SWAP_CHAIN_DESC1 scDesc{};
+		scDesc.Width = 64;
+		scDesc.Height = 64;
+		scDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		scDesc.SampleDesc.Count = 1;
+		scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+		scDesc.BufferCount = 2;
+		scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+
+		ComPtr<IDXGISwapChain1> sc1;
+		HCheckHr(wf->CreateSwapChainForHwnd(ctx.queue.Get(), hwnd, &scDesc, nullptr, nullptr, &sc1),
+			"H5b CreateSwapChainForHwnd with upscale_mode=1");
+		ComPtr<IDXGISwapChain3> sc3;
+		HCheckHr(sc1.As(&sc3), "H5b QI IDXGISwapChain3");
+		IDXGISwapChain *nativeSc = reinterpret_cast<IDXGISwapChain *>(DX12Wrapper::Unwrap(sc3.Get()));
+		HRequire(DX12DeviceConfig::IsFakeSwapChainActive(nativeSc),
+			"H5b upscale_mode=1 created real secondary swap chain");
+
+		ComPtr<ID3D12Resource> fakeBb0;
+		HCheckHr(sc3->GetBuffer(0, IID_PPV_ARGS(&fakeBb0)), "H5b GetBuffer(0) from secondary swapchain");
+		HRequire(fakeBb0->GetDesc().Width == 64 && fakeBb0->GetDesc().Height == 64,
+			"H5b secondary swapchain backbuffer matches game size 64x64");
+		fakeBb0.Reset();
+
+		HCheckHr(sc3->Present(0, 0), "H5b Present with upscale_mode=1 secondary swapchain");
+		waitIdle();
+		HCheckHr(sc3->ResizeBuffers(2, 96, 96, DXGI_FORMAT_R8G8B8A8_UNORM, 0),
+			"H5b ResizeBuffers with upscale_mode=1 secondary swapchain");
+		HRequire(DX12DeviceConfig::IsFakeSwapChainActive(nativeSc),
+			"H5b secondary swapchain stays active after ResizeBuffers");
+		ComPtr<ID3D12Resource> fakeBbResized;
+		HCheckHr(sc3->GetBuffer(0, IID_PPV_ARGS(&fakeBbResized)), "H5b GetBuffer(0) after ResizeBuffers");
+		HRequire(fakeBbResized->GetDesc().Width == 96 && fakeBbResized->GetDesc().Height == 96,
+			"H5b resized secondary swapchain backbuffer is 96x96");
+		fakeBbResized.Reset();
+		waitIdle();
+		sc3.Reset();
+		sc1.Reset();
+		wf.Reset();
+		DX12DeviceConfig::Reset();
+
+		// 5b. Window hooks: WM_SETCURSOR tracks cursor when hide_cursor=0, Shutdown unhooks cleanly
+		DX12DeviceWindowHooks::InstallMouseHooksIfNeeded(false);
+		HRequire(DX12DeviceWindowHooks::AreMouseHooksInstalled(), "H5b mouse hooks installed");
+		DefWindowProcW(hwnd, WM_SETCURSOR, reinterpret_cast<WPARAM>(hwnd), MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+		HRequire(DX12DeviceWindowHooks::TrackedCursor() == wc.hCursor,
+			"H5b DefWindowProcW WM_SETCURSOR tracks class cursor even with hide_cursor=0");
+		DX12DeviceWindowHooks::Shutdown();
+		HRequire(!DX12DeviceWindowHooks::AreMouseHooksInstalled(), "H5b Shutdown removes mouse hooks");
+		HRequire(!DX12DeviceWindowHooks::IsSetWindowPosHooked(), "H5b Shutdown removes SetWindowPos hook");
+
+		DestroyWindow(hwnd);
+		UnregisterClassW(wc.lpszClassName, wc.hInstance);
+
+		// 5c. force_full_screen_on_key posts error notice when no active swap chain exists
+		DX12RuntimeState::SetActiveSwapChain(nullptr);
+		DX12OverlayStatusState::SetShowWarnings(true);
+		DX12OverlayStatusState::ClearNotices();
+		DX12UiActions::Apply(static_cast<LONG64>(DX12UiActionBits::ForceFullScreen));
+		wchar_t fsNotice[256] = {};
+		HRequire(DX12OverlayStatusState::GetTransientStatus(fsNotice, ARRAYSIZE(fsNotice), nullptr),
+			"H5b force_full_screen_on_key posts notice when swapchain absent");
+		HRequire(std::wstring(fsNotice).find(L"no active swap chain") != std::wstring::npos,
+			"H5b force_full_screen_on_key error explains missing swapchain");
+		DX12OverlayStatusState::ClearNotices();
+	}
+
+	// =========================================================================
+	// 6. [Loader], [System] proxy_d3d12, Conflicting d3dx.ini, UTF-16/UTF-8, [Input], [Key*]
+	// =========================================================================
+	{
+		// 6a. ProcessGate: pipe-separated targets, UNC/\\?\ normalization, check_target_even_without_loader, subtree, rundll32
+		const auto gateIni = dir / "gate_d3dx.ini";
+		writeText(gateIni,
+			"[Loader]\n"
+			"targets = Alpha.exe | Beta.exe\n"
+			"check_target_even_without_loader = 1\n");
+		const auto dMatch = D3D12ProcessGateUtils::EvaluateForPaths(
+			L"\\\\?\\C:\\Game\\d3d12.dll", L"\\\\?\\C:\\Game\\Bin\\Beta.exe", gateIni.c_str());
+		HRequire(dMatch.allowed && dMatch.role == D3D12ProcessGateRoleTargetRuntime,
+			"H5b ProcessGate matches pipe-separated targets with \\\\?\\ prefix");
+		const auto dReject = D3D12ProcessGateUtils::EvaluateForPaths(
+			L"C:\\Game\\d3d12.dll", L"C:\\Game\\Gamma.exe", gateIni.c_str());
+		HRequire(!dReject.allowed,
+			"H5b ProcessGate check_target_even_without_loader=1 rejects non-target without loader=");
+		const auto dRundll = D3D12ProcessGateUtils::EvaluateForPaths(
+			L"C:\\Game\\d3d12.dll", L"C:\\Windows\\System32\\rundll32.exe", gateIni.c_str());
+		HRequire(dRundll.allowed && dRundll.role == D3D12ProcessGateRoleBootstrapOnly,
+			"H5b ProcessGate allows rundll32.exe as bootstrap");
+
+		writeText(gateIni, "[Loader]\ntarget = Alpha.exe\ncheck_target_even_without_loader = 0\n");
+		const auto dSubtree = D3D12ProcessGateUtils::EvaluateForPaths(
+			L"C:\\Game\\d3d12.dll", L"C:\\Game\\Bin\\Win64\\Other.exe", gateIni.c_str());
+		HRequire(dSubtree.allowed && dSubtree.role == D3D12ProcessGateRoleTargetRuntime,
+			"H5b ProcessGate without loader allows subdirectory process");
+
+		// 6b. [System] proxy_d3d12 resolution + self-load recursion guard
+		const auto proxyDir = dir / "proxy_test";
+		std::filesystem::create_directories(proxyDir, ec);
+		const auto fakeSelfDll = proxyDir / "d3d12.dll";
+		const auto customChainDll = proxyDir / "d3d12_chain.dll";
+		const auto proxyIni = proxyDir / "d3dx.ini";
+		writeText(fakeSelfDll, "stub");
+		writeText(customChainDll, "stub");
+
+		writeText(proxyIni, "[System]\nproxy_d3d12 = d3d12_chain.dll\n");
+		std::wstring resolvedProxy;
+		bool usedCustom = false;
+		bool blockedSelf = false;
+		HRequire(D3D12ProxyRuntime::ResolveTargetPath(
+			fakeSelfDll.c_str(), proxyIni.c_str(), &resolvedProxy, &usedCustom, &blockedSelf),
+			"H5b ResolveTargetPath custom proxy_d3d12");
+		HRequire(usedCustom && !blockedSelf &&
+			_wcsicmp(resolvedProxy.c_str(), customChainDll.c_str()) == 0,
+			"H5b proxy_d3d12 resolves relative path next to module");
+
+		writeText(proxyIni, "[System]\nproxy_d3d12 = d3d12.dll\n");
+		HRequire(D3D12ProxyRuntime::ResolveTargetPath(
+			fakeSelfDll.c_str(), proxyIni.c_str(), &resolvedProxy, &usedCustom, &blockedSelf),
+			"H5b ResolveTargetPath self-load guard");
+		HRequire(!usedCustom && blockedSelf &&
+			resolvedProxy.find(L"d3d12.dll") != std::wstring::npos &&
+			_wcsicmp(resolvedProxy.c_str(), fakeSelfDll.c_str()) != 0,
+			"H5b proxy_d3d12 blocks self-load and falls back to System32\\d3d12.dll");
+
+		// 6c. Conflicting d3dx.ini detection
+		const auto dirA = dir / "conflict_a";
+		const auto dirB = dir / "conflict_b";
+		writeText(dirA / "d3dx.ini", "[Constants]\n");
+		writeText(dirB / "d3dx.ini", "[Constants]\n");
+		const std::wstring conflict = Bunny::MigotoConfigLocator::DetectConflictingConfigPaths(
+			(dirA / "d3dx.ini").c_str(), dirA.c_str(), dirB.c_str());
+		HRequire(!conflict.empty() && conflict.find(L"conflict_b") != std::wstring::npos,
+			"H5b DetectConflictingConfigPaths flags second d3dx.ini");
+		const std::wstring noConflict = Bunny::MigotoConfigLocator::DetectConflictingConfigPaths(
+			(dirA / "d3dx.ini").c_str(), dirA.c_str(), dirA.c_str());
+		HRequire(noConflict.empty(), "H5b DetectConflictingConfigPaths returns empty for same canonical ini");
+
+		// 6d. UTF-16 BOM rejection & invalid UTF-8 line-number warning
+		const auto utf16Path = dir / "utf16.ini";
+		const unsigned char utf16Bytes[] = { 0xFF, 0xFE, '[', 0, 'C', 0, ']', 0 };
+		writeBytes(utf16Path, utf16Bytes, sizeof(utf16Bytes));
+		Bunny::MigotoIniLoadResult utf16Res;
+		HRequire(Bunny::MigotoIniLoader::LoadWithIncludes(utf16Path.c_str(), &utf16Res),
+			"H5b UTF-16 BOM load call returned");
+		HRequire(utf16Res.loadedFiles.empty(), "H5b UTF-16 BOM ini rejected (not loaded)");
+		HRequire(!utf16Res.errors.empty() &&
+			utf16Res.errors.front().find(L"UTF-16") != std::wstring::npos,
+			"H5b UTF-16 rejection reports UTF-16 error");
+
+		const auto badUtf8Path = dir / "bad_utf8.ini";
+		const std::string badUtf8 = "[Constants]\nglobal $ok = 1\n; line 3 invalid utf8 \xC3\x28\n";
+		writeBytes(badUtf8Path, badUtf8.data(), badUtf8.size());
+		Bunny::MigotoIniLoadResult badUtf8Res;
+		HRequire(Bunny::MigotoIniLoader::LoadWithIncludes(badUtf8Path.c_str(), &badUtf8Res),
+			"H5b invalid UTF-8 falls back cleanly to ANSI");
+		bool sawLine3Warn = false;
+		for (const auto &w : badUtf8Res.warnings) {
+			if (w.find(L":3") != std::wstring::npos && w.find(L"UTF-8") != std::wstring::npos)
+				sawLine3Warn = true;
+		}
+		HRequire(sawLine3Warn, "H5b invalid UTF-8 emits line-number warning (:3)");
+
+		// 6e. [Input] optimize_hotkey_dispatch & [Key*] locked/undeclared $var warnings
+		const auto keyIniPath = dir / "keys_test.ini";
+		writeText(keyIniPath,
+			"[Constants]\n"
+			"global $cond = 0\n"
+			"global $val = 0\n"
+			"global $locked = 5\n"
+			"[Input]\n"
+			"optimize_hotkey_dispatch = 0\n"
+			"[KeyOptTest]\n"
+			"key = F2\n"
+			"condition = $cond == 1\n"
+			"$val = 1\n"
+			"$locked = 9\n"
+			"$undeclared_var = 7\n"
+			"[KeyOptTest2]\n"
+			"key = F2\n"
+			"$val = 2\n");
+		Bunny::MigotoIniLoadResult keyLoad;
+		HRequire(Bunny::MigotoIniLoader::LoadWithIncludes(keyIniPath.c_str(), &keyLoad), "H5b keys_test load");
+		std::vector<std::wstring> inputWarnings;
+		DX12HuntingHotkeys::Bindings parsedInput;
+		parsedInput.ReadInputSettings(keyLoad.document, inputWarnings, true);
+		HRequire(!parsedInput.optimizeHotkeyDispatch, "H5b optimize_hotkey_dispatch = 0 parsed as false");
+
+		MigotoCommandVmUtils::GlobalVariables testDecls;
+		testDecls.values[L"$cond"] = 0.0;
+		testDecls.values[L"$val"] = 0.0;
+		testDecls.values[L"$locked"] = 5.0;
+		testDecls.locked.insert(L"$locked");
+		std::vector<std::wstring> keyWarnings;
+		auto keyBindings = Bunny::MigotoKeyBindingUtils::ReadIniParamOverrides(
+			keyLoad.document, &keyWarnings, 0, &testDecls);
+		Bunny::MigotoKeyBindingUtils::ReadInputBindings(
+			keyLoad.document, keyBindings, &keyWarnings, &testDecls);
+		HRequire(keyBindings.size() == 2 && !keyBindings[0].condition.empty(),
+			"H5b [Key*] condition validated against declaredGlobals");
+		bool sawLockedWarn = false;
+		bool sawUndeclaredWarn = false;
+		bool sawFalseValWarn = false;
+		for (const auto &w : keyWarnings) {
+			HRequire(w.find(L"$$") == std::wstring::npos, "H5b [Key*] warning has no duplicate $$ prefix");
+			if (w.find(L"locked global") != std::wstring::npos && w.find(L"$locked") != std::wstring::npos)
+				sawLockedWarn = true;
+			if (w.find(L"undeclared variable") != std::wstring::npos && w.find(L"$undeclared_var") != std::wstring::npos)
+				sawUndeclaredWarn = true;
+			if (w.find(L"$val") != std::wstring::npos)
+				sawFalseValWarn = true;
+		}
+		HRequire(sawLockedWarn, "H5b [Key*] warns on locked global $locked");
+		HRequire(sawUndeclaredWarn, "H5b [Key*] warns on undeclared $undeclared_var");
+		HRequire(!sawFalseValWarn, "H5b [Key*] does not warn on declared unlocked $val");
+
+		// Test ProcessBindings optimizeDispatch=true (1 VK read shared across both F2 bindings)
+		// vs optimizeDispatch=false (2 per-binding VK reads), matching DX11 semantics.
+		MigotoCommandVmUtils::SetGlobal(L"$cond", 0.0);
+		Bunny::MigotoKeyBindingUtils::FrameState frameState;
+		int pollCountOptOn = 0;
+		Bunny::MigotoKeyBindingUtils::ProcessBindings(
+			keyBindings, frameState,
+			[&](int) { ++pollCountOptOn; return false; },
+			{}, [](const std::wstring &, bool) {}, GetTickCount64,
+			migoto::InputDisableScope::NONE, nullptr, true);
+		HRequire(pollCountOptOn == 1, "H5b optimize_hotkey_dispatch=1 shares one VK read per frame across bindings");
+
+		int pollCountOptOff = 0;
+		Bunny::MigotoKeyBindingUtils::ProcessBindings(
+			keyBindings, frameState,
+			[&](int) { ++pollCountOptOff; return false; },
+			{}, [](const std::wstring &, bool) {}, GetTickCount64,
+			migoto::InputDisableScope::NONE, nullptr, false);
+		HRequire(pollCountOptOff == 2, "H5b optimize_hotkey_dispatch=0 performs per-binding VK reads");
+	}
+
+	// =========================================================================
+	// 7. Overlay: Stacked 10-Notice Queue, 5 Severities, show_warnings=0, First-Present Timer, CJK WARP Render
+	// =========================================================================
+	{
+		DX12OverlayStatusState::SetShowWarnings(true);
+		DX12OverlayStatusState::ClearNotices();
+
+		// 7a. 10-slot cap
+		for (int i = 0; i < 12; ++i) {
+			const std::wstring msg = L"Notice #" + std::to_wstring(i);
+			DX12OverlayStatusState::PostNotice(DX12OverlayNoticeSeverity::Notice, msg.c_str(), 5000);
+		}
+		std::vector<DX12OverlayNotice> active;
+		HRequire(DX12OverlayStatusState::CollectActiveNotices(active, 10000ULL), "H5b stacked notices collected");
+		HRequire(active.size() == DX12OverlayStatusState::kMaxNotices, "H5b notice queue capped at 10 slots");
+		HRequire(active.front().text == L"Notice #2" && active.back().text == L"Notice #11",
+			"H5b notice queue retains newest 10 entries in FIFO order");
+
+		// 7b. First-Present timer start & expiration
+		DX12OverlayStatusState::ClearNotices();
+		DX12OverlayStatusState::PostNotice(DX12OverlayNoticeSeverity::Notice, L"Startup notice", 5000);
+		// HasActiveNotices does NOT start timer; even far later before first Present it stays alive
+		HRequire(DX12OverlayStatusState::HasActiveNotices(90000ULL), "H5b notice stays alive before first Present");
+		HRequire(DX12OverlayStatusState::CollectActiveNotices(active, 100000ULL) && active.size() == 1,
+			"H5b first Present starts expiration timer");
+		HRequire(active[0].expireTick == 105000ULL, "H5b expiration tick = firstPresent + durationMs");
+		HRequire(DX12OverlayStatusState::CollectActiveNotices(active, 104000ULL) && active.size() == 1,
+			"H5b notice remains active before expiry");
+		HRequire(!DX12OverlayStatusState::CollectActiveNotices(active, 105001ULL) && active.empty(),
+			"H5b notice expires after durationMs");
+
+		// 7c. show_warnings = 0 suppresses Dire/Warning/WarningMonospace/Notice but allows Info
+		DX12OverlayStatusState::SetShowWarnings(false);
+		DX12OverlayStatusState::SetError(L"Dire suppressed");
+		DX12OverlayStatusState::SetWarning(L"Warning suppressed");
+		DX12OverlayStatusState::PostNotice(DX12OverlayNoticeSeverity::WarningMonospace, L"Mono suppressed");
+		DX12OverlayStatusState::PostNotice(DX12OverlayNoticeSeverity::Notice, L"Notice suppressed");
+		HRequire(!DX12OverlayStatusState::HasActiveNotices(), "H5b show_warnings=0 suppresses Dire/Warning/Mono/Notice");
+		DX12OverlayStatusState::PostNotice(DX12OverlayNoticeSeverity::Info, L"Info allowed");
+		HRequire(DX12OverlayStatusState::CollectActiveNotices(active, 200000ULL) && active.size() == 1 &&
+			active[0].text == L"Info allowed", "H5b show_warnings=0 still shows Info");
+		DX12OverlayStatusState::SetShowWarnings(true);
+
+		// 7d. ClearNotices() on reload
+		HRequire(loadIni("[Constants]\n"), "H5b reload clears stale overlay notices");
+		HRequire(!DX12OverlayStatusState::HasActiveNotices(), "H5b reload cleared prior overlay notices");
+
+		// 7e. CJK glyph rasterization + real WARP overlay render with CJK + outlined hunting HUD
+		UINT glyphW = 0, glyphH = 0, glyphNonZero = 0;
+		HRequire(DX12NativeOverlayRasterizeGlyphForAudit(L'\u4E2D', &glyphW, &glyphH, &glyphNonZero),
+			"H5b CJK glyph rasterization succeeded");
+		HRequire(glyphW > 0 && glyphH > 0 && glyphNonZero > 8,
+			"H5b CJK glyph '中' rasterized non-zero alpha pixels");
+
+		WNDCLASSEXW owc{};
+		owc.cbSize = sizeof(owc);
+		owc.lpfnWndProc = DefWindowProcW;
+		owc.hInstance = GetModuleHandleW(nullptr);
+		owc.lpszClassName = L"DX12H5bOverlayWnd";
+		RegisterClassExW(&owc);
+		HWND ohwnd = CreateWindowExW(0, owc.lpszClassName, L"H5bOverlay", WS_POPUP, 0, 0, 256, 256,
+			nullptr, nullptr, owc.hInstance, nullptr);
+		HRequire(ohwnd != nullptr, "H5b overlay HWND created");
+		DXGI_SWAP_CHAIN_DESC1 oscDesc{};
+		oscDesc.Width = 256;
+		oscDesc.Height = 256;
+		oscDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		oscDesc.SampleDesc.Count = 1;
+		oscDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+		oscDesc.BufferCount = 2;
+		oscDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+		ComPtr<IDXGISwapChain1> osc1;
+		HCheckHr(factory->CreateSwapChainForHwnd(nativeQueue, ohwnd, &oscDesc, nullptr, nullptr, &osc1),
+			"H5b overlay native swapchain");
+		ComPtr<IDXGISwapChain3> osc3;
+		HCheckHr(osc1.As(&osc3), "H5b overlay QI swapchain3");
+
+		ComPtr<ID3D12Resource> rt;
+		HCheckHr(osc3->GetBuffer(0, IID_PPV_ARGS(&rt)), "H5b overlay swapchain buffer 0");
+		ComPtr<ID3D12DescriptorHeap> rtvHeap;
+		D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc{};
+		rtvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+		rtvHeapDesc.NumDescriptors = 1;
+		HCheckHr(ctx.nativeDevice->CreateDescriptorHeap(&rtvHeapDesc, IID_PPV_ARGS(&rtvHeap)), "H5b overlay RTV heap");
+		const D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+		ctx.nativeDevice->CreateRenderTargetView(rt.Get(), nullptr, rtv);
+
+		DX12HuntApplyConfiguration(HUNTING_MODE_ENABLED);
+		DX12OverlayStatusState::ClearNotices();
+		DX12OverlayStatusState::PostNotice(DX12OverlayNoticeSeverity::Warning, L"H5b \u4E2D\u6587\u6D4B\u8BD5 Warning");
+		DX12OverlayStatusState::PostNotice(DX12OverlayNoticeSeverity::Info, L"H5b Second Stacked Notice");
+		HRequire(DX12NativeOverlayPrepare(osc3.Get(), nativeQueue, DXGI_FORMAT_R8G8B8A8_UNORM),
+			"H5b DX12NativeOverlayPrepare succeeded on WARP");
+
+		ctx.Reset();
+		D3D12_RESOURCE_BARRIER toRt{};
+		toRt.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		toRt.Transition = { rt.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET };
+		nativeList->ResourceBarrier(1, &toRt);
+		const UINT drawnIndices = DX12NativeOverlayRecord(
+			nativeList, osc3.Get(), nativeQueue, rtv,
+			DXGI_FORMAT_R8G8B8A8_UNORM, 256, 256);
+		HRequire(drawnIndices > 0, "H5b DX12NativeOverlayRecord emitted quads for outlined HUD + CJK notices");
+		D3D12_RESOURCE_BARRIER toPres{};
+		toPres.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		toPres.Transition = { rt.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT };
+		nativeList->ResourceBarrier(1, &toPres);
+		ctx.ExecuteAndWait();
+		DX12NativeOverlayOnSubmitted(osc3.Get(), nativeQueue);
+		waitIdle();
+
+		DX12NativeOverlayShutdown();
+		DX12HuntApplyConfiguration(HUNTING_MODE_DISABLED);
+		DX12OverlayStatusState::ClearNotices();
+		rt.Reset();
+		osc3.Reset();
+		osc1.Reset();
+		DestroyWindow(ohwnd);
+		UnregisterClassW(owc.lpszClassName, owc.hInstance);
+	}
+
+	// =========================================================================
+	// 8. Profiler: TopCommandLists & TopCommands Modes + Freeze-to-Log
+	// =========================================================================
+	{
+		DX12ProfilingHud::PublishBudget(DX12ProfilingBudget{});
+		DX12ProfilingHud::ClearCommandSamples();
+		DX12ProfilingHud::SetMode(DX12ProfilingHud::Mode::Off);
+		HRequire(!DX12ProfilingHud::IsCommandProfilingActive(), "H5b command profiling inactive in Off mode");
+		DX12ProfilingHud::RecordCommandListSample(L"CommandListIgnored", 999);
+
+		DX12ProfilingHud::SetMode(DX12ProfilingHud::Mode::TopCommandLists);
+		HRequire(DX12ProfilingHud::IsCommandProfilingActive(), "H5b command profiling active in TopCommandLists");
+		DX12ProfilingHud::RecordCommandListSample(L"CommandListSlow", 1200);
+		DX12ProfilingHud::RecordCommandListSample(L"CommandListFast", 50);
+		DX12ProfilingHud::RecordCommandSample(L"CommandListSlow", L"ps-t0 = ResourceTex", 900);
+		DX12ProfilingHud::RecordCommandSample(L"CommandListFast", L"$x = 1", 20);
+
+		std::vector<DX12ProfilingCommandEntry> cmdLists;
+		std::vector<DX12ProfilingCommandEntry> cmds;
+		DX12ProfilingHud::DrainCommandLists(cmdLists);
+		DX12ProfilingHud::DrainCommands(cmds);
+		HRequire(cmdLists.size() == 2 && cmdLists[0].label == "CommandListSlow" && cmdLists[0].totalUs == 1200,
+			"H5b TopCommandLists drains sorted descending by totalUs");
+		HRequire(cmds.size() == 2 && cmds[0].label.find("ps-t0 = ResourceTex") != std::string::npos,
+			"H5b TopCommands drains sorted descending by totalUs");
+
+		DX12ProfilingWindow win{};
+		win.frames = 60;
+		win.frameIntervalUs = 1000000;
+		char formatted[DX12ProfilingHud::kTextBytes] = {};
+		const size_t listLen = DX12ProfilingText::Format(
+			formatted, sizeof(formatted), DX12ProfilingHud::Mode::TopCommandLists,
+			win, nullptr, 0, cmdLists.data(), static_cast<UINT>(cmdLists.size()),
+			cmds.data(), static_cast<UINT>(cmds.size()));
+		HRequire(listLen > 0 && std::string(formatted, listLen).find("CommandListSlow") != std::string::npos,
+			"H5b TopCommandLists formatted output contains ranked command list");
+
+		const size_t cmdLen = DX12ProfilingText::Format(
+			formatted, sizeof(formatted), DX12ProfilingHud::Mode::TopCommands,
+			win, nullptr, 0, cmdLists.data(), static_cast<UINT>(cmdLists.size()),
+			cmds.data(), static_cast<UINT>(cmds.size()));
+		HRequire(cmdLen > 0 && std::string(formatted, cmdLen).find("ps-t0 = ResourceTex") != std::string::npos,
+			"H5b TopCommands formatted output contains ranked command line");
+
+		// Freeze writes current published report into d3d12_log.txt
+		DX12ProfilingHud::Publish(formatted, cmdLen);
+		const auto profLogDir = dir / "prof_freeze_log";
+		std::filesystem::create_directories(profLogDir, ec);
+		DX12DiagLog::SetUnbuffered(true);
+		HRequire(DX12DiagLog::ApplyVerbosity(migoto::LogVerbosity::INFO, profLogDir.c_str()),
+			"H5b open log for profiling freeze");
+		if (DX12ProfilingHud::IsFrozen())
+			DX12ProfilingHud::ToggleFreeze();
+		DX12UiActions::HandleProfilingHudFreeze();
+		HRequire(DX12ProfilingHud::IsFrozen(), "H5b HandleProfilingHudFreeze toggled freeze on");
+		DX12DiagLog::Close();
+		const std::string frozenLog = readText(profLogDir / "d3d12_log.txt");
+		HRequire(frozenLog.find("ps-t0 = ResourceTex") != std::string::npos,
+			"H5b HandleProfilingHudFreeze wrote frozen profiling snapshot to d3d12_log.txt");
+		DX12UiActions::HandleProfilingHudFreeze(); // unfreeze
+		DX12ProfilingHud::SetMode(DX12ProfilingHud::Mode::Off);
+		DX12DiagLog::SetUnbuffered(false);
+		DX12DiagLog::ApplyVerbosity(migoto::LogVerbosity::DISABLED);
+	}
+
+	// =========================================================================
+	// 9. MCP Cross-Game Commands (SHADERS, SHADER, CUSTOMS, CUSTOM, PROFILE_*, TEXTURE_DHASH, LIVE_ARM so/indirect, TRACE_EVENT/CHAIN)
+	// =========================================================================
+	{
+		// 9a. STATUS includes version
+		const std::string statusResp = DX12Mcp::DispatchForAudit("STATUS");
+		HRequire(statusResp.find("\"version\":\"") != std::string::npos, "H5b MCP STATUS includes version");
+
+		// 9b. Compile a real VS+PS PSO so DX12ShaderDump records shaders -> test SHADERS & SHADER
+		const char *vsSrc = "float4 main(uint id : SV_VertexID) : SV_Position { return float4(0,0,0,1); }";
+		const char *psSrc = "float4 main() : SV_Target { return float4(1,0,0,1); }";
+		ComPtr<ID3DBlob> vsBlob, psBlob, errBlob, rsBlob;
+		HCheckHr(D3DCompile(vsSrc, strlen(vsSrc), nullptr, nullptr, nullptr, "main", "vs_5_0", 0, 0, &vsBlob, &errBlob),
+			"H5b compile VS for MCP SHADERS");
+		HCheckHr(D3DCompile(psSrc, strlen(psSrc), nullptr, nullptr, nullptr, "main", "ps_5_0", 0, 0, &psBlob, &errBlob),
+			"H5b compile PS for MCP SHADERS");
+		D3D12_ROOT_SIGNATURE_DESC rsDesc{};
+		rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT;
+		HCheckHr(D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, &errBlob),
+			"H5b serialize RS for MCP");
+		ComPtr<ID3D12RootSignature> testRs;
+		HCheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(),
+			IID_PPV_ARGS(&testRs)), "H5b create RS for MCP");
+		D3D12_GRAPHICS_PIPELINE_STATE_DESC psoDesc{};
+		psoDesc.pRootSignature = testRs.Get();
+		psoDesc.VS = { vsBlob->GetBufferPointer(), vsBlob->GetBufferSize() };
+		psoDesc.PS = { psBlob->GetBufferPointer(), psBlob->GetBufferSize() };
+		psoDesc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+		psoDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+		psoDesc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+		psoDesc.SampleMask = UINT_MAX;
+		psoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+		psoDesc.NumRenderTargets = 1;
+		psoDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+		psoDesc.SampleDesc.Count = 1;
+		ComPtr<ID3D12PipelineState> testPso;
+		HCheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&testPso)),
+			"H5b create PSO for MCP SHADERS");
+
+		const std::string shadersResp = DX12Mcp::DispatchForAudit("SHADERS\t0");
+		HRequire(shadersResp.find("\"shaders\":[") != std::string::npos &&
+			shadersResp.find("\"shader_id\":1") != std::string::npos,
+			"H5b MCP SHADERS lists recorded shaders");
+		const std::string shader1Resp = DX12Mcp::DispatchForAudit("SHADER\t1");
+		HRequire(shader1Resp.find("\"bytecode_hex\":\"") != std::string::npos &&
+			shader1Resp.find("\"error\"") == std::string::npos,
+			"H5b MCP SHADER 1 returns shader metadata and bytecode hex");
+
+		// 9c. CUSTOMS & CUSTOM structured errors + live buffer readback
+		const auto binFile = dir / "custom_buf.bin";
+		const uint32_t customPayload[4] = { 0x11223344u, 0x55667788u, 0x99AABBCCu, 0xDDEEFF00u };
+		writeBytes(binFile, customPayload, sizeof(customPayload));
+		HRequire(loadIni(
+			"[Constants]\n"
+			"[ResourceMcpBuf]\n"
+			"type = Buffer\n"
+			"stride = 4\n"
+			"filename = custom_buf.bin\n"
+			"[ResourceMcpTex]\n"
+			"type = Texture2D\n"
+			"width = 4\n"
+			"height = 4\n"
+			"format = DXGI_FORMAT_R8G8B8A8_UNORM\n"),
+			"H5b load INI with custom resources for MCP");
+		const std::string customsResp = DX12Mcp::DispatchForAudit("CUSTOMS\t0");
+		HRequire(customsResp.find("ResourceMcpBuf") != std::string::npos &&
+			customsResp.find("ResourceMcpTex") != std::string::npos,
+			"H5b MCP CUSTOMS lists declared mod resources");
+		const std::string customMissing = DX12Mcp::DispatchForAudit("CUSTOM\tResourceDoesNotExist\t0\t16");
+		HRequire(customMissing.find("CUSTOM_RESOURCE_NOT_FOUND") != std::string::npos,
+			"H5b MCP CUSTOM returns CUSTOM_RESOURCE_NOT_FOUND");
+		const std::string customUninit = DX12Mcp::DispatchForAudit("CUSTOM\tResourceMcpBuf\t0\t16");
+		HRequire(customUninit.find("CUSTOM_RESOURCE_UNINITIALIZED") != std::string::npos,
+			"H5b MCP CUSTOM returns CUSTOM_RESOURCE_UNINITIALIZED before GPU realization");
+
+		// 9d. PROFILE_BEGIN / PROFILE_META / PROFILE_READ chunked streaming
+		const std::string sampleReport = "H5b-Profile-Line-01\nH5b-Profile-Line-02\nH5b-Profile-Line-03\n";
+		if (DX12ProfilingHud::IsFrozen())
+			DX12ProfilingHud::ToggleFreeze();
+		DX12ProfilingHud::Publish(sampleReport.data(), sampleReport.size());
+		const std::string profBegin = DX12Mcp::DispatchForAudit("PROFILE_BEGIN");
+		const UINT64 snapId = ParseJsonUint64Field(profBegin, "snapshot_id");
+		HRequire(snapId > 0 && ParseJsonUint64Field(profBegin, "bytes") == sampleReport.size(),
+			"H5b MCP PROFILE_BEGIN returns snapshot_id and byte length");
+		const std::string profMeta = DX12Mcp::DispatchForAudit("PROFILE_META\t" + std::to_string(snapId));
+		HRequire(ParseJsonUint64Field(profMeta, "snapshot_id") == snapId,
+			"H5b MCP PROFILE_META returns matching metadata");
+		const std::string profChunk = DX12Mcp::DispatchForAudit("PROFILE_READ\t" + std::to_string(snapId) + "\t0\t20");
+		HRequire(profChunk.size() == 21 && profChunk[0] == 'B' &&
+			profChunk.substr(1) == sampleReport.substr(0, 20),
+			"H5b MCP PROFILE_READ streams exact binary chunk");
+		const std::string profExpired = DX12Mcp::DispatchForAudit("PROFILE_META\t999999");
+		HRequire(profExpired.find("PROFILE_SNAPSHOT_EXPIRED") != std::string::npos,
+			"H5b MCP PROFILE_META rejects unknown snapshot_id with PROFILE_SNAPSHOT_EXPIRED");
+
+		// 9e. Standalone TEXTURE_DHASH command
+		const std::string dhashArm = DX12Mcp::DispatchForAudit("TEXTURE_DHASH\tdraw_indexed\t0\t0\t1\t5\t0");
+		const UINT64 dhashId = ParseJsonUint64Field(dhashArm, "capture_id");
+		HRequire(dhashId > 0 && dhashArm.find("\"state\":\"searching\"") != std::string::npos,
+			"H5b MCP TEXTURE_DHASH arms texture dHash capture");
+		const std::string dhashCancel = DX12Mcp::DispatchForAudit("LIVE_CANCEL\t" + std::to_string(dhashId));
+		HRequire(dhashCancel.find("\"state\":\"cancelled\"") != std::string::npos,
+			"H5b MCP TEXTURE_DHASH cancelled cleanly");
+
+		// 9f. LIVE_ARM with `indirect` (ExecuteIndirect) and `so` (Stream Output) targets on real WARP!
+		{
+			// Small 4x4 render target so testPso (NumRenderTargets = 1) passes D3D12 Debug Layer cleanly.
+			D3D12_HEAP_PROPERTIES defaultHeap{ D3D12_HEAP_TYPE_DEFAULT };
+			D3D12_RESOURCE_DESC rtDesc{};
+			rtDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+			rtDesc.Width = 4;
+			rtDesc.Height = 4;
+			rtDesc.DepthOrArraySize = 1;
+			rtDesc.MipLevels = 1;
+			rtDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+			rtDesc.SampleDesc.Count = 1;
+			rtDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+			ComPtr<ID3D12Resource> mcpRt;
+			HCheckHr(ctx.wrappedDevice->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &rtDesc,
+				D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&mcpRt)), "H5b MCP RT");
+			D3D12_DESCRIPTOR_HEAP_DESC mcpRtvHDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+			ComPtr<ID3D12DescriptorHeap> mcpRtvHeap;
+			HCheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&mcpRtvHDesc, IID_PPV_ARGS(&mcpRtvHeap)), "H5b MCP RTV heap");
+			const D3D12_CPU_DESCRIPTOR_HANDLE mcpRtv = mcpRtvHeap->GetCPUDescriptorHandleForHeapStart();
+			ctx.wrappedDevice->CreateRenderTargetView(mcpRt.Get(), nullptr, mcpRtv);
+			const D3D12_VIEWPORT mcpVp{ 0.0f, 0.0f, 4.0f, 4.0f, 0.0f, 1.0f };
+			const D3D12_RECT mcpSc{ 0, 0, 4, 4 };
+
+			D3D12_DRAW_ARGUMENTS drawArgs{ 3, 1, 0, 0 };
+			auto argBuf = CreateHUploadBuffer(ctx.wrappedDevice.Get(), sizeof(drawArgs), &drawArgs);
+			// Stream-output buffer must be in DEFAULT heap and transitioned to STREAM_OUT, with a valid
+			// 4-byte-aligned BufferFilledSizeLocation.
+			uint8_t soSeed[128] = {};
+			std::memcpy(soSeed, customPayload, sizeof(customPayload));
+			auto soUpload = CreateHUploadBuffer(ctx.wrappedDevice.Get(), sizeof(soSeed), soSeed);
+			D3D12_RESOURCE_DESC soBufDesc{};
+			soBufDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+			soBufDesc.Width = sizeof(soSeed);
+			soBufDesc.Height = 1;
+			soBufDesc.DepthOrArraySize = 1;
+			soBufDesc.MipLevels = 1;
+			soBufDesc.SampleDesc.Count = 1;
+			soBufDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+			ComPtr<ID3D12Resource> soBuf;
+			HCheckHr(ctx.wrappedDevice->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &soBufDesc,
+				D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&soBuf)), "H5b MCP SO default buffer");
+
+			D3D12_INDIRECT_ARGUMENT_DESC indArg{};
+			indArg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
+			D3D12_COMMAND_SIGNATURE_DESC cmdSigDesc{};
+			cmdSigDesc.ByteStride = sizeof(D3D12_DRAW_ARGUMENTS);
+			cmdSigDesc.NumArgumentDescs = 1;
+			cmdSigDesc.pArgumentDescs = &indArg;
+			ComPtr<ID3D12CommandSignature> cmdSig;
+			HCheckHr(ctx.wrappedDevice->CreateCommandSignature(&cmdSigDesc, nullptr, IID_PPV_ARGS(&cmdSig)),
+				"H5b CreateCommandSignature for MCP indirect readback");
+
+			// Arm indirect readback
+			const std::string armInd = DX12Mcp::DispatchForAudit(
+				"LIVE_ARM\texecute_indirect\tindirect\t0\t0\t1\t10\tbefore\t0\t16\t0\t0\t0\t0\t0\t256");
+			const UINT64 indId = ParseJsonUint64Field(armInd, "capture_id");
+			HRequire(indId > 0 && armInd.find("\"state\":\"searching\"") != std::string::npos,
+				"H5b MCP LIVE_ARM execute_indirect/indirect armed");
+
+			ctx.Reset();
+			ctx.list->SetGraphicsRootSignature(testRs.Get());
+			ctx.list->SetPipelineState(testPso.Get());
+			ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+			ctx.list->RSSetViewports(1, &mcpVp);
+			ctx.list->RSSetScissorRects(1, &mcpSc);
+			ctx.list->OMSetRenderTargets(1, &mcpRtv, FALSE, nullptr);
+			ctx.list->ExecuteIndirect(cmdSig.Get(), 1, argBuf.Get(), 0, nullptr, 0);
+			ctx.ExecuteAndWait();
+			DX12ReadbackPublishReady();
+			DX12Mcp::LivePresent();
+			const std::string indStatus = DX12Mcp::DispatchForAudit("LIVE_STATUS\t" + std::to_string(indId));
+			HRequire(indStatus.find("\"state\":\"ready\"") != std::string::npos &&
+				ParseJsonUint64Field(indStatus, "before_bytes") == 16,
+				"H5b MCP LIVE_ARM indirect captured 16-byte DrawArguments on WARP");
+			const std::string indBytes = DX12Mcp::DispatchForAudit(
+				"LIVE_BYTES\t" + std::to_string(indId) + "\t0\t0\t16");
+			HRequire(indBytes.size() == 17 && indBytes[0] == 'B' &&
+				std::memcmp(indBytes.data() + 1, &drawArgs, sizeof(drawArgs)) == 0,
+				"H5b MCP LIVE_BYTES indirect matches D3D12_DRAW_ARGUMENTS bytes");
+
+			// Arm Stream-Out (`so`) readback
+			const std::string armSo = DX12Mcp::DispatchForAudit(
+				"LIVE_ARM\tdraw\tso\t0\t0\t1\t10\tbefore\t0\t16\t0\t0\t0\t0\t0\t256");
+			const UINT64 soId = ParseJsonUint64Field(armSo, "capture_id");
+			HRequire(soId > 0 && armSo.find("\"state\":\"searching\"") != std::string::npos,
+				"H5b MCP LIVE_ARM draw/so armed");
+
+			ctx.Reset();
+			ctx.list->CopyBufferRegion(soBuf.Get(), 0, soUpload.Get(), 0, sizeof(soSeed));
+			D3D12_RESOURCE_BARRIER soBarrier{};
+			soBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+			soBarrier.Transition = { soBuf.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+				D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_STREAM_OUT };
+			ctx.list->ResourceBarrier(1, &soBarrier);
+			ctx.list->SetGraphicsRootSignature(testRs.Get());
+			ctx.list->SetPipelineState(testPso.Get());
+			ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+			ctx.list->RSSetViewports(1, &mcpVp);
+			ctx.list->RSSetScissorRects(1, &mcpSc);
+			ctx.list->OMSetRenderTargets(1, &mcpRtv, FALSE, nullptr);
+			D3D12_STREAM_OUTPUT_BUFFER_VIEW soView{};
+			soView.BufferLocation = soBuf->GetGPUVirtualAddress();
+			soView.SizeInBytes = 64;
+			soView.BufferFilledSizeLocation = soBuf->GetGPUVirtualAddress() + 64;
+			ctx.list->SOSetTargets(0, 1, &soView);
+			ctx.list->DrawInstanced(3, 1, 0, 0);
+			ctx.ExecuteAndWait();
+			DX12ReadbackPublishReady();
+			DX12Mcp::LivePresent();
+			const std::string soStatus = DX12Mcp::DispatchForAudit("LIVE_STATUS\t" + std::to_string(soId));
+			HRequire(soStatus.find("\"state\":\"ready\"") != std::string::npos &&
+				ParseJsonUint64Field(soStatus, "before_bytes") == 16,
+				"H5b MCP LIVE_ARM so captured 16-byte stream-out buffer on WARP");
+			const std::string soBytes = DX12Mcp::DispatchForAudit(
+				"LIVE_BYTES\t" + std::to_string(soId) + "\t0\t0\t16");
+			HRequire(soBytes.size() == 17 && soBytes[0] == 'B' &&
+				std::memcmp(soBytes.data() + 1, customPayload, 16) == 0,
+				"H5b MCP LIVE_BYTES so matches bound stream-out buffer payload");
+		}
+
+		// 9g. TRACE_EVENT & TRACE_CHAIN dependency lineage
+		{
+			const std::string armTrace = DX12Mcp::DispatchForAudit("TRACE_ARM\t2\t0\t0");
+			const UINT64 traceId = ParseJsonUint64Field(armTrace, "trace_id");
+			HRequire(traceId > 0, "H5b MCP TRACE_ARM succeeded");
+			const void *fakeBufA = reinterpret_cast<const void *>(0x10000);
+			const void *fakeBufB = reinterpret_cast<const void *>(0x20000);
+			const void *fakeList = reinterpret_cast<const void *>(0x30000);
+			DX12Mcp::Record(DX12Mcp::Operation::Create, nullptr, fakeBufA, nullptr, 0, 0, 256);
+			DX12Mcp::Record(DX12Mcp::Operation::CopyBuffer, fakeList, fakeBufB, fakeBufA, 0, 0, 256);
+			DX12Mcp::Record(DX12Mcp::Operation::Draw, fakeList, fakeBufB, nullptr, 0, 0, 0, 3, 1);
+			DX12Mcp::DispatchForAudit("TRACE_CANCEL");
+
+			const std::string ev2 = DX12Mcp::DispatchForAudit("TRACE_EVENT\t" + std::to_string(traceId) + "\t2");
+			HRequire(ev2.find("\"kind\":\"copy_buffer\"") != std::string::npos &&
+				ev2.find("\"event\":2") != std::string::npos,
+				"H5b MCP TRACE_EVENT returns exact event JSON");
+			const std::string chain3 = DX12Mcp::DispatchForAudit("TRACE_CHAIN\t" + std::to_string(traceId) + "\t3");
+			HRequire(chain3.find("\"anchor\":3") != std::string::npos &&
+				chain3.find("\"from\":1,\"to\":2") != std::string::npos &&
+				chain3.find("\"from\":2,\"to\":3") != std::string::npos,
+				"H5b MCP TRACE_CHAIN reconstructs causal lineage 1 -> 2 -> 3");
+		}
+	}
+
+	DX12Mcp::LiveStop();
+	DX12Mcp::StopTrace();
+	loadIni("[Constants]\n");
+	ctx.DumpDebugMessages();
+	HRequire(ctx.debugErrorCount == 0, "H5b zero D3D12 Debug Layer errors");
+	std::filesystem::remove_all(dir, ec);
+	std::puts("PASS DX12 H5b Runtime, Overlay, Profiler, Version & MCP Parity");
+}
+
 } // namespace
 
 bool RunDx12ParityHAuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -4656,6 +5618,10 @@ bool RunDx12ParityHAuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h5a-shaders-analysis-hunting-parity") == 0) {
 		TestH5aShadersAnalysisHuntingParity(factory, device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h5b-runtime-overlay-mcp-parity") == 0) {
+		TestH5bRuntimeOverlayMcpParity(factory, device);
 		return true;
 	}
 	return false;

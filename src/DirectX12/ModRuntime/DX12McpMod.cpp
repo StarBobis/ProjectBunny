@@ -161,4 +161,52 @@ std::string CustomBuffer(std::wstring_view name, UINT64 offset, unsigned length)
 		return Error("Current bytes are absent from the CPU content cache. Use a captured binding for GPU readback.");
 	return "B" + std::string(reinterpret_cast<const char *>(bytes), static_cast<size_t>(size));
 }
+
+std::string Customs(unsigned offset)
+{
+	SharedModLock lock;
+	std::vector<std::wstring_view> names;
+	names.reserve(gModResources.size());
+	for (const auto &[name, cfg] : gModResources)
+		names.push_back(name);
+	std::sort(names.begin(), names.end());
+	const size_t total = names.size();
+	size_t end = (std::min)(size_t{ offset }, total);
+	std::string out = "{\"total\":" + std::to_string(total) + ",\"resources\":[";
+	for (const size_t limit = (std::min)(total, end + 48); end < limit; ++end) {
+		if (end != offset)
+			out += ',';
+		out += Quote(names[end]);
+	}
+	return out + "],\"next_offset\":" + std::to_string(end) + "}";
+}
+
+std::string Custom(std::wstring_view name, UINT64 offset, unsigned length)
+{
+	SharedModLock lock;
+	auto protocolError = [](std::string_view code, std::string_view message) {
+		return "{\"error_code\":" + Quote(code) + ",\"error\":" + Quote(message) + "}";
+	};
+	const auto declaredIt = std::find_if(gModResources.begin(), gModResources.end(),
+		[&](const auto &entry) { return _wcsicmp(entry.first.c_str(), std::wstring(name).c_str()) == 0; });
+	if (declaredIt == gModResources.end())
+		return protocolError("CUSTOM_RESOURCE_NOT_FOUND", "No loaded Resource section has this name.");
+	const auto loadedIt = gLoadedResources.find(declaredIt->first);
+	if (loadedIt == gLoadedResources.end() || !loadedIt->second.resource)
+		return protocolError("CUSTOM_RESOURCE_UNINITIALIZED", "Resource declaration has no initialized instance.");
+	const auto &resource = loadedIt->second;
+	const auto desc = resource.resource->GetDesc();
+	if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+		return protocolError("CUSTOM_RESOURCE_NOT_BUFFER", "Live resource is not a D3D12 buffer.");
+	if (offset >= desc.Width || !length || length > 60 * 1024)
+		return protocolError("CUSTOM_RANGE_INVALID", "Expected a valid buffer byte range.");
+	const UINT64 size = (std::min)(desc.Width - offset, UINT64{ length });
+	const uint8_t *bytes = nullptr;
+	size_t available = 0;
+	if (!DX12TryGetBufferContent(resource.resource->GetGPUVirtualAddress() + offset, size, &bytes, &available) ||
+		available < size)
+		return protocolError("CUSTOM_RESOURCE_CPU_UNAVAILABLE",
+			"Current bytes are absent from the CPU content cache; use LIVE_ARM for GPU readback.");
+	return "B" + std::string(reinterpret_cast<const char *>(bytes), static_cast<size_t>(size));
+}
 }

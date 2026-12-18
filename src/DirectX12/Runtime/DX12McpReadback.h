@@ -11,8 +11,8 @@ class DX12SimulateContext;
 
 namespace DX12Mcp
 {
-enum class Call { Draw, DrawIndexed, Dispatch };
-enum class Binding { Ib, Vb, Cbv, Srv, Uav, Texture };
+enum class Call { Draw, DrawIndexed, Dispatch, ExecuteIndirect };
+enum class Binding { Ib, Vb, Cbv, Srv, Uav, Texture, So, Indirect };
 enum class ReadPhase : unsigned { Before, After };
 
 struct LiveSelector
@@ -86,7 +86,8 @@ class LiveCall
 public:
 	LiveCall() = default;
 	LiveCall(ID3D12GraphicsCommandList *list, const DX12SimulateContext &runtime,
-		const ReadbackRecording &recording, Call call, unsigned count, unsigned first, bool allowed);
+		const ReadbackRecording &recording, Call call, unsigned count, unsigned first, bool allowed,
+		ID3D12Resource *indirectArgumentBuffer = nullptr, UINT64 indirectArgumentOffset = 0);
 	~LiveCall();
 	LiveCall(const LiveCall &) = delete;
 	LiveCall &operator=(const LiveCall &) = delete;

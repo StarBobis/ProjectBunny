@@ -247,7 +247,9 @@ public:
 		return bindings;
 	}
 
-	static void ReadInputBindings(const IniDocument &ini, std::vector<Binding> &bindings, std::vector<std::wstring> *warnings)
+	static void ReadInputBindings(const IniDocument &ini, std::vector<Binding> &bindings,
+		std::vector<std::wstring> *warnings,
+		MigotoCommandVmUtils::GlobalVariables *declaredGlobals = nullptr)
 	{
 		for (auto &binding : bindings) {
 			const auto &section = *ini.FindSection(binding.section.c_str());
@@ -265,7 +267,7 @@ public:
 					binding.conditionNamespace = entry.iniNamespace;
 					binding.condition = IniDocumentText::ToLower(value);
 					auto validate = [&](std::wstring &condition) {
-						if (!condition.empty() && !MigotoCommandVmUtils::ValidKeyCondition(condition, entry.iniNamespace, usesWindowSnapshot)) {
+						if (!condition.empty() && !MigotoCommandVmUtils::ValidKeyCondition(condition, entry.iniNamespace, usesWindowSnapshot, declaredGlobals)) {
 							if (warnings)
 								warnings->push_back(section.name + L": invalid condition: " + condition);
 							condition.clear();
@@ -318,8 +320,16 @@ public:
 					variable.iniNamespace = entry.iniNamespace;
 					MigotoCommandVmUtils::ExpressionContext context;
 					context.iniNamespace = variable.iniNamespace;
-					if (MigotoCommandVmUtils::IsLockedGlobal(context, variable.name))
+					context.initializing = declaredGlobals;
+					if (MigotoCommandVmUtils::IsLockedGlobal(context, variable.name)) {
+						if (warnings)
+							warnings->push_back(binding.section + L": locked global cannot be modified by key binding: " + variable.name);
 						continue;
+					}
+					if (declaredGlobals && !variable.name.empty() && !MigotoCommandVmUtils::IsDeclaredGlobal(context, variable.name)) {
+						if (warnings)
+							warnings->push_back(binding.section + L": undeclared variable " + variable.name);
+					}
 					variable.target = MigotoCommandVmUtils::ResolveGlobalName(variable.name, variable.iniNamespace);
 					for (auto &field : SplitCommaValues(value))
 						variable.values.push_back({std::move(field), {}});
@@ -357,11 +367,23 @@ public:
 	template <class ReadKey, class Run, class Clock = decltype(&GetTickCount64), class BeforeTransitions = std::nullptr_t>
 	static void ProcessBindings(std::vector<Binding> &bindings, FrameState &state,
 		ReadKey read, const migoto::XInputSnapshot &controllers, Run run, Clock clock = GetTickCount64,
-		migoto::InputDisableScope blocked = migoto::InputDisableScope::NONE, BeforeTransitions beforeTransitions = nullptr)
+		migoto::InputDisableScope blocked = migoto::InputDisableScope::NONE, BeforeTransitions beforeTransitions = nullptr,
+		bool optimizeDispatch = true)
 	{
 		std::vector<const std::wstring *> post;
 		migoto::VirtualKeySnapshot keyboard;
-		auto downKey = [&](int vk) { return ReadCombinedKey(keyboard, read, vk); };
+		auto downKey = [&](int vk) {
+			if (optimizeDispatch)
+				return ReadCombinedKey(keyboard, read, vk);
+			if (read(vk))
+				return true;
+			switch (vk) {
+			case VK_CONTROL: return read(VK_LCONTROL) || read(VK_RCONTROL);
+			case VK_SHIFT: return read(VK_LSHIFT) || read(VK_RSHIFT);
+			case VK_MENU: return read(VK_LMENU) || read(VK_RMENU);
+			default: return false;
+			}
+		};
 		for (Binding &binding : bindings) {
 			if (migoto::InputBindingSuppressed(blocked, binding.inputScope))
 				continue;

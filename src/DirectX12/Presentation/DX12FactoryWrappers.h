@@ -1397,7 +1397,10 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 
 		HRESULT STDMETHODCALLTYPE Present(UINT SyncInterval, UINT Flags) override
 		{
-			return DX12WrapperRuntimeUtils::Present(mSwapChain, SyncInterval, Flags);
+			const HRESULT hr = DX12WrapperRuntimeUtils::Present(mSwapChain, SyncInterval, Flags);
+			if (SUCCEEDED(hr) && mUpscalingActive && mFakeSwapChain)
+				mFakeSwapChain->Present(0, 0);
+			return hr;
 		}
 
 		HRESULT STDMETHODCALLTYPE GetBuffer(UINT Buffer, REFIID riid, void **ppSurface) override
@@ -1574,8 +1577,11 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 		{
 			if (!mSwapChain1)
 				return DXGI_ERROR_UNSUPPORTED;
-			return DX12WrapperRuntimeUtils::Present1(
+			const HRESULT hr = DX12WrapperRuntimeUtils::Present1(
 				mSwapChain1, SyncInterval, PresentFlags, pPresentParameters);
+			if (SUCCEEDED(hr) && mUpscalingActive && mFakeSwapChain)
+				mFakeSwapChain->Present(0, 0);
+			return hr;
 		}
 
 		BOOL STDMETHODCALLTYPE IsTemporaryMonoSupported() override
@@ -1732,6 +1738,8 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 
 		UINT STDMETHODCALLTYPE GetCurrentBackBufferIndex() override
 		{
+			if (mUpscalingActive && mFakeSwapChain)
+				return mFakeSwapChain->GetCurrentBackBufferIndex();
 			IDXGISwapChain3 *swapChain3 = nullptr;
 			if (FAILED(QuerySwapChain3(&swapChain3)))
 				return 0;
@@ -1851,10 +1859,159 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 			return true;
 		}
 
+		bool TryCreateSecondarySwapChain(
+			UINT count, UINT width, UINT height, DXGI_FORMAT format,
+			std::vector<ID3D12Resource*> &outBuffers,
+			IDXGISwapChain3 **outSwapChain, HWND *outWindow)
+		{
+			if (!mSwapChain || !outSwapChain || !outWindow)
+				return false;
+			*outSwapChain = nullptr;
+			*outWindow = nullptr;
+			outBuffers.clear();
+
+			ID3D12CommandQueue *queue = DX12SwapChainQueues::Acquire(mSwapChain);
+			if (!queue)
+				return false;
+			IDXGIFactory4 *factory4 = nullptr;
+			if (FAILED(mSwapChain->GetParent(IID_PPV_ARGS(&factory4))) || !factory4) {
+				queue->Release();
+				return false;
+			}
+
+			static ATOM sFakeClassAtom = 0;
+			if (!sFakeClassAtom) {
+				WNDCLASSEXW wc{};
+				wc.cbSize = sizeof(wc);
+				wc.lpfnWndProc = DefWindowProcW;
+				wc.hInstance = GetModuleHandleW(nullptr);
+				wc.lpszClassName = L"DX12MigotoFakeSwapChainWnd";
+				sFakeClassAtom = RegisterClassExW(&wc);
+				if (!sFakeClassAtom && GetLastError() == ERROR_CLASS_ALREADY_EXISTS)
+					sFakeClassAtom = 1;
+			}
+
+			HWND dummyHwnd = CreateWindowExW(
+				0, L"DX12MigotoFakeSwapChainWnd", L"", WS_POPUP,
+				0, 0, static_cast<int>(width), static_cast<int>(height),
+				nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+			if (!dummyHwnd) {
+				factory4->Release();
+				queue->Release();
+				return false;
+			}
+
+			DXGI_SWAP_CHAIN_DESC1 scDesc{};
+			scDesc.Width = width;
+			scDesc.Height = height;
+			scDesc.Format = format;
+			scDesc.Stereo = FALSE;
+			scDesc.SampleDesc.Count = 1;
+			scDesc.SampleDesc.Quality = 0;
+			scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+			scDesc.BufferCount = count < 2 ? 2 : count;
+			scDesc.Scaling = DXGI_SCALING_STRETCH;
+			scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+			scDesc.AlphaMode = DXGI_ALPHA_MODE_UNSPECIFIED;
+			scDesc.Flags = 0;
+
+			IDXGISwapChain1 *sc1 = nullptr;
+			HRESULT hr = factory4->CreateSwapChainForHwnd(queue, dummyHwnd, &scDesc, nullptr, nullptr, &sc1);
+			factory4->Release();
+			queue->Release();
+			if (FAILED(hr) || !sc1) {
+				DestroyWindow(dummyHwnd);
+				return false;
+			}
+			IDXGISwapChain3 *sc3 = nullptr;
+			hr = sc1->QueryInterface(IID_PPV_ARGS(&sc3));
+			sc1->Release();
+			if (FAILED(hr) || !sc3) {
+				DestroyWindow(dummyHwnd);
+				return false;
+			}
+
+			outBuffers.reserve(scDesc.BufferCount);
+			for (UINT i = 0; i < scDesc.BufferCount; ++i) {
+				ID3D12Resource *buf = nullptr;
+				hr = sc3->GetBuffer(i, IID_PPV_ARGS(&buf));
+				if (FAILED(hr) || !buf) {
+					for (ID3D12Resource *r : outBuffers)
+						r->Release();
+					outBuffers.clear();
+					sc3->Release();
+					DestroyWindow(dummyHwnd);
+					return false;
+				}
+				outBuffers.push_back(buf);
+			}
+			*outSwapChain = sc3;
+			*outWindow = dummyHwnd;
+			return true;
+		}
+
 		HRESULT RecreateFakeBackBuffers(UINT count, UINT width, UINT height, DXGI_FORMAT format)
 		{
 			if (!mSwapChain || !count || !width || !height)
 				return E_INVALIDARG;
+
+			if (DX12DeviceConfig::UpscaleMode() == 1) {
+				const UINT scCount = count < 2 ? 2 : count;
+				if (mFakeSwapChain) {
+					// Release all back-buffer references before ResizeBuffers (DXGI requirement).
+					DX12DeviceConfig::UnregisterFakeBackBuffers(mSwapChain);
+					for (ID3D12Resource *r : mFakeBackBuffers) {
+						if (r)
+							r->Release();
+					}
+					mFakeBackBuffers.clear();
+					const HRESULT resizeHr = mFakeSwapChain->ResizeBuffers(scCount, width, height, format, 0);
+					if (SUCCEEDED(resizeHr)) {
+						std::vector<ID3D12Resource*> resized;
+						resized.reserve(scCount);
+						bool ok = true;
+						for (UINT i = 0; i < scCount; ++i) {
+							ID3D12Resource *buf = nullptr;
+							if (FAILED(mFakeSwapChain->GetBuffer(i, IID_PPV_ARGS(&buf))) || !buf) {
+								ok = false;
+								break;
+							}
+							resized.push_back(buf);
+						}
+						if (ok) {
+							mFakeBackBuffers = std::move(resized);
+							mGameWidth = width;
+							mGameHeight = height;
+							mFakeFormat = format;
+							DX12DeviceConfig::RegisterFakeBackBuffers(mSwapChain, mFakeBackBuffers);
+							DX12DeviceConfig::SetFakeSwapChainActive(mSwapChain, true);
+							return S_OK;
+						}
+						for (ID3D12Resource *r : resized)
+							r->Release();
+					}
+					// In-place ResizeBuffers failed — tear down secondary swap chain and recreate.
+					ReleaseFakeBackBuffers();
+				} else {
+					ReleaseFakeBackBuffers();
+				}
+				std::vector<ID3D12Resource*> secondaryBuffers;
+				IDXGISwapChain3 *secondarySc = nullptr;
+				HWND secondaryHwnd = nullptr;
+				if (TryCreateSecondarySwapChain(scCount, width, height, format, secondaryBuffers, &secondarySc, &secondaryHwnd)) {
+					mFakeSwapChain = secondarySc;
+					mFakeWindow = secondaryHwnd;
+					mFakeBackBuffers = std::move(secondaryBuffers);
+					mGameWidth = width;
+					mGameHeight = height;
+					mFakeFormat = format;
+					DX12DeviceConfig::RegisterFakeBackBuffers(mSwapChain, mFakeBackBuffers);
+					DX12DeviceConfig::SetFakeSwapChainActive(mSwapChain, true);
+					return S_OK;
+				}
+				// Graceful fallback to upscale_mode = 0 fake textures if secondary swap chain fails.
+			}
+
 			ID3D12Device *nativeDevice = nullptr;
 			HRESULT hr = mSwapChain->GetDevice(IID_PPV_ARGS(&nativeDevice));
 			if (FAILED(hr) || !nativeDevice)
@@ -1895,6 +2052,7 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 			mGameHeight = height;
 			mFakeFormat = format;
 			DX12DeviceConfig::RegisterFakeBackBuffers(mSwapChain, mFakeBackBuffers);
+			DX12DeviceConfig::SetFakeSwapChainActive(mSwapChain, false);
 			return S_OK;
 		}
 
@@ -1907,6 +2065,14 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 					r->Release();
 			}
 			mFakeBackBuffers.clear();
+			if (mFakeSwapChain) {
+				mFakeSwapChain->Release();
+				mFakeSwapChain = nullptr;
+			}
+			if (mFakeWindow) {
+				DestroyWindow(mFakeWindow);
+				mFakeWindow = nullptr;
+			}
 		}
 
 	public:
@@ -1916,6 +2082,8 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 		IDXGISwapChain2 *mSwapChain2 = nullptr;
 		IDXGISwapChain3 *mSwapChain3 = nullptr;
 		IDXGISwapChain4 *mSwapChain4 = nullptr;
+		IDXGISwapChain3 *mFakeSwapChain = nullptr;
+		HWND mFakeWindow = nullptr;
 		bool mUpscalingActive = false;
 		UINT mGameWidth = 0;
 		UINT mGameHeight = 0;

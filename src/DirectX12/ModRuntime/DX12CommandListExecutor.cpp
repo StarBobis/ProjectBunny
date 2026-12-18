@@ -3393,7 +3393,8 @@ void ProcessDx12KeyBindingsForFrame(IDXGISwapChain *swapChain, const std::option
 			const auto presets = [&] { Bunny::UpdatePresets(gPresets, gKeyFrame, run, clock); };
 			if (input && input->generation == gReloadGeneration) {
 				Bunny::MigotoKeyBindingUtils::ProcessBindings(gKeyBindings, gKeyFrame, keyDown, input->controllers,
-					run, clock, input->blocked, presets);
+					run, clock, input->blocked, presets,
+					DX12HuntingHotkeys::Instance().OptimizeHotkeyDispatch());
 			} else {
 				// Blocked or pre-reload input cannot deliver edges. Presets and transitions still advance.
 				presets();

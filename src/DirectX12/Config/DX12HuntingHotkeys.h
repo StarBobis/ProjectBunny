@@ -236,6 +236,12 @@ public:
 					warnings.push_back(L"Invalid [Input] toggle_input: " + setting->value);
 				IncludeDevices(toggleInput);
 			}
+			if (const auto *setting = section->FindGlobalSetting(L"optimize_hotkey_dispatch")) {
+				const auto flag = MigotoCommandVmUtils::ReadEarlyIniBoolean(setting->value);
+				optimizeHotkeyDispatch = flag.value_or(true);
+				if (!flag)
+					warnings.push_back(L"Invalid [Input] optimize_hotkey_dispatch: " + setting->value);
+			}
 		}
 
 		void ReadDeviceSettings(const Bunny::IniDocument &ini, std::vector<std::wstring> &warnings)
@@ -275,6 +281,7 @@ public:
 		std::optional<DX12HuntMarkingMode> markingMode;
 		uint32_t markingActions = DX12HuntMarkingAction::Default;
 		std::optional<float> monitorPerformanceInterval;
+		bool optimizeHotkeyDispatch = true;
 
 		static std::optional<DX12HuntMarkingMode> ParseMarkingMode(const std::wstring &raw)
 		{
@@ -525,6 +532,12 @@ public:
 	{
 		std::lock_guard lock(mutex);
 		return !inputInitialized;
+	}
+
+	bool OptimizeHotkeyDispatch()
+	{
+		std::lock_guard lock(mutex);
+		return current.optimizeHotkeyDispatch;
 	}
 
 	const wchar_t *InputStatus()

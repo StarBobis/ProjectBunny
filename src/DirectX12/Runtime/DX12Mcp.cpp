@@ -6,6 +6,7 @@
 #include "Runtime/DX12GpuTimeline.h"
 #include "Runtime/DX12SkinProbe.h"
 #include "Core/DX12RecordingVariants.h"
+#include "Core/DX12Version.h"
 
 #include <sddl.h>
 #include <charconv>
@@ -27,6 +28,31 @@ ULONGLONG activity = 0;
 std::string pendingReply;
 std::mutex frameModeLock;
 std::wstring metadataFrame;
+
+struct ProfileSnapshotState
+{
+	UINT64 id = 0;
+	UINT64 version = 0;
+	std::string mode;
+	bool frozen = false;
+	std::string text;
+};
+ProfileSnapshotState profileSnapshot;
+UINT64 nextProfileSnapshotId = 1;
+
+std::string ProtocolError(std::string_view code, std::string_view text)
+{
+	return "{\"error_code\":" + Quote(code) + ",\"error\":" + Quote(text) + "}";
+}
+
+std::string DescribeProfileSnapshot(const ProfileSnapshotState &snap)
+{
+	return "{\"snapshot_id\":" + std::to_string(snap.id) +
+		",\"version\":" + std::to_string(snap.version) +
+		",\"mode\":" + Quote(snap.mode) +
+		",\"frozen\":" + (snap.frozen ? "true" : "false") +
+		",\"bytes\":" + std::to_string(snap.text.size()) + "}";
+}
 
 void CloseLocked()
 {
@@ -104,6 +130,7 @@ std::string Status()
 	const int reload = DX12Input::LastReload.load(std::memory_order_acquire);
 	return "{\"pid\":" + std::to_string(pid) + ",\"target_id\":" +
 		Quote(std::to_string(pid) + ":" + startHex) +
+		",\"version\":" + Quote(MigotoDx12FileVersionString()) +
 		",\"exe\":" + Quote(image) + ",\"module\":" + Quote(module) +
 		",\"index_binding_passthrough\":true" +
 		",\"hunting_hud_only\":" + (DX12RuntimeState::IsHuntingHudOnly() ? "true" : "false") +
@@ -268,11 +295,75 @@ std::string Dispatch(std::string_view request, IDXGISwapChain *swapChain)
 		char report[DX12ProfilingHud::kTextBytes]{};
 		size_t bytes = 0;
 		UINT64 version = 0;
-		DX12ProfilingHud::AcquireLatest(&version, report, sizeof(report), &bytes);
+		if (!DX12ProfilingHud::AcquireLatest(&version, report, sizeof(report), &bytes)) {
+			bytes = DX12ProfilingHud::CopyCurrentReport(report, sizeof(report));
+			version = DX12ProfilingHud::CurrentVersion();
+		}
 		return "{\"version\":" + std::to_string(version) + ",\"mode\":" +
 			Quote(DX12ProfilingHud::ModeName(DX12ProfilingHud::GetMode())) +
 			",\"frozen\":" + (DX12ProfilingHud::IsFrozen() ? "true" : "false") +
 			",\"text\":" + Quote(std::string_view(report, bytes)) + "}";
+	}
+	if (command == "PROFILE_BEGIN" && fields.size() == 1) {
+		char report[DX12ProfilingHud::kTextBytes]{};
+		const size_t bytes = DX12ProfilingHud::CopyCurrentReport(report, sizeof(report));
+		profileSnapshot.id = nextProfileSnapshotId++;
+		profileSnapshot.version = DX12ProfilingHud::CurrentVersion();
+		profileSnapshot.mode = DX12ProfilingHud::ModeName(DX12ProfilingHud::GetMode());
+		profileSnapshot.frozen = DX12ProfilingHud::IsFrozen();
+		profileSnapshot.text.assign(report, bytes);
+		return DescribeProfileSnapshot(profileSnapshot);
+	}
+	if (command == "PROFILE_META" && fields.size() == 2 && Number(fields[1], id)) {
+		if (!id || id != profileSnapshot.id)
+			return ProtocolError("PROFILE_SNAPSHOT_EXPIRED", "Profiling snapshot was replaced or missing.");
+		return DescribeProfileSnapshot(profileSnapshot);
+	}
+	if (command == "PROFILE_READ" && fields.size() == 4 && Number(fields[1], id) &&
+		unsignedArg(2, offset) && unsignedArg(3, argument)) {
+		if (!id || id != profileSnapshot.id)
+			return ProtocolError("PROFILE_SNAPSHOT_EXPIRED", "Profiling snapshot was replaced or missing.");
+		const size_t size = profileSnapshot.text.size();
+		if (offset > size || argument < 4 || argument > 48 * 1024)
+			return ProtocolError("PROFILE_RANGE_INVALID", "Invalid profiling offset or chunk size.");
+		auto isUtf8Cont = [&](size_t idx) {
+			return idx < size && (static_cast<unsigned char>(profileSnapshot.text[idx]) & 0xc0) == 0x80;
+		};
+		if (isUtf8Cont(offset))
+			return ProtocolError("PROFILE_RANGE_INVALID", "Offset must start on a UTF-8 character boundary.");
+		size_t end = static_cast<size_t>(offset) + (std::min)(static_cast<size_t>(argument), size - offset);
+		while (end > offset && isUtf8Cont(end))
+			--end;
+		return "B" + profileSnapshot.text.substr(offset, end - offset);
+	}
+	if (command == "SHADERS" && fields.size() == 2 && unsignedArg(1, offset))
+		return Shaders(offset);
+	if (command == "SHADER" && fields.size() == 2 && Number(fields[1], id))
+		return Shader(id);
+	if (command == "CUSTOMS" && fields.size() == 2 && unsignedArg(1, offset))
+		return Customs(offset);
+	if (command == "CUSTOM" && fields.size() == 4 && Number(fields[2], id) && unsignedArg(3, offset))
+		return Custom(Wide(fields[1]), id, offset);
+	if (command == "TEXTURE_DHASH" && (fields.size() == 7 || fields.size() == 8)) {
+		LiveSelector selector;
+		constexpr std::string_view calls[]{ "draw", "draw_indexed", "dispatch", "execute_indirect" };
+		const auto call = std::find(std::begin(calls), std::end(calls), fields[1]);
+		if (call == std::end(calls))
+			return ProtocolError("TEXTURE_DHASH_SELECTOR_INVALID", "Unknown call for TEXTURE_DHASH.");
+		selector.call = static_cast<Call>(call - std::begin(calls));
+		selector.binding = Binding::Texture;
+		selector.before = true;
+		selector.after = false;
+		if (!unsignedArg(2, selector.slot) || !unsignedArg(3, selector.space) ||
+			!unsignedArg(4, selector.ordinal) || !unsignedArg(5, selector.frames) ||
+			!Number(fields[6], selector.shader, 16))
+			return ProtocolError("TEXTURE_DHASH_SELECTOR_INVALID", "Invalid TEXTURE_DHASH selector.");
+		if (fields.size() == 8 && !unsignedArg(7, selector.mipMin))
+			return ProtocolError("TEXTURE_DHASH_SELECTOR_INVALID", "Invalid TEXTURE_DHASH mip_min.");
+		auto result = LiveArm(selector);
+		DX12HotPathState::Update();
+		DX12CommandListRuntime::BumpTrackingGeneration();
+		return result;
 	}
 	if (command == "COMMAND_LISTS" && fields.size() == 2 && unsignedArg(1, offset))
 		return CommandLists(offset);
@@ -284,8 +375,8 @@ std::string Dispatch(std::string_view request, IDXGISwapChain *swapChain)
 		return CustomBuffer(Wide(fields[1]), id, offset);
 	if (command == "LIVE_ARM" && fields.size() == 16) {
 		LiveSelector selector;
-		constexpr std::string_view calls[]{"draw", "draw_indexed", "dispatch"};
-		constexpr std::string_view bindings[]{"ib", "vb", "cbv", "srv", "uav", "texture"};
+		constexpr std::string_view calls[]{"draw", "draw_indexed", "dispatch", "execute_indirect"};
+		constexpr std::string_view bindings[]{"ib", "vb", "cbv", "srv", "uav", "texture", "so", "indirect"};
 		const auto call = std::find(std::begin(calls), std::end(calls), fields[1]);
 		const auto binding = std::find(std::begin(bindings), std::end(bindings), fields[2]);
 		if (call == std::end(calls) || binding == std::end(bindings))
@@ -330,6 +421,10 @@ std::string Dispatch(std::string_view request, IDXGISwapChain *swapChain)
 		return StopTrace();
 	if (command == "TRACE_LIST" && fields.size() == 3 && Number(fields[1], id) && unsignedArg(2, offset))
 		return TraceEvents(id, offset);
+	if (command == "TRACE_EVENT" && fields.size() == 3 && Number(fields[1], id) && unsignedArg(2, offset))
+		return TraceEvent(id, offset);
+	if (command == "TRACE_CHAIN" && fields.size() == 3 && Number(fields[1], id) && unsignedArg(2, offset))
+		return TraceChain(id, offset);
 	if (command == "TRACE_BYTES" && fields.size() == 3 && Number(fields[1], id) && unsignedArg(2, offset))
 		return TraceBytes(id, offset);
 	if (command == "SUBMIT_WAKE_ARM" && fields.size() >= 3 && fields.size() <= 7 && unsignedArg(2, argument) &&
@@ -540,4 +635,11 @@ void ServicePresent(IDXGISwapChain *swapChain)
 	if (!enabled.load(std::memory_order_acquire))
 		CloseLocked();
 }
+
+#if defined(PROJECTBUNNY_DX12_AUDIT)
+std::string DispatchForAudit(std::string_view request, IDXGISwapChain *swapChain)
+{
+	return Dispatch(request, swapChain);
+}
+#endif
 }

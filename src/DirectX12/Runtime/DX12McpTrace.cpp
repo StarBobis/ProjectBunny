@@ -269,6 +269,78 @@ std::string TraceEvents(UINT64 id, unsigned offset)
 	return result + "]}";
 }
 
+std::string TraceEvent(UINT64 id, unsigned event)
+{
+	std::lock_guard lock(traceLock);
+	if (!id || id != traceId || !event || event > events.size())
+		return Error("Unknown trace or event ID.");
+	return DescribeEvent(events[event - 1], event);
+}
+
+std::string TraceChain(UINT64 id, unsigned event)
+{
+	std::lock_guard lock(traceLock);
+	if (!id || id != traceId || !event || event > events.size())
+		return Error("Unknown trace or event ID.");
+	// Walk backwards from the anchor event to collect causal lineage edges
+	// (shared resource / source buffers and command-list submission parents).
+	constexpr size_t kMaxChainNodes = 64;
+	std::vector<unsigned> queue;
+	std::unordered_map<unsigned, bool> seen;
+	std::vector<std::pair<unsigned, unsigned>> edges; // producer -> consumer
+	queue.push_back(event);
+	seen[event] = true;
+
+	for (size_t cursor = 0; cursor < queue.size() && seen.size() < kMaxChainNodes; ++cursor) {
+		const unsigned curId = queue[cursor];
+		const Event &cur = events[curId - 1];
+		const void *wantedA = cur.source;
+		const void *wantedB = cur.resource;
+		const void *wantedList = cur.list;
+
+		auto linkIfNew = [&](unsigned producerId) {
+			edges.emplace_back(producerId, curId);
+			if (seen.size() < kMaxChainNodes && seen.emplace(producerId, true).second)
+				queue.push_back(producerId);
+		};
+
+		bool foundSource = (wantedA == nullptr);
+		bool foundResource = (wantedB == nullptr);
+		bool foundListOrigin = (wantedList == nullptr || cur.submission == 0);
+
+		for (unsigned prev = curId - 1; prev >= 1 && (!foundSource || !foundResource || !foundListOrigin); --prev) {
+			const Event &cand = events[prev - 1];
+			if (!foundSource && wantedA && cand.resource == wantedA) {
+				foundSource = true;
+				linkIfNew(prev);
+			} else if (!foundResource && wantedB && cand.resource == wantedB && cand.operation != Operation::Submit) {
+				foundResource = true;
+				linkIfNew(prev);
+			} else if (!foundListOrigin && cur.submission == prev) {
+				foundListOrigin = true;
+				linkIfNew(prev);
+			}
+		}
+	}
+
+	std::sort(queue.begin(), queue.end());
+	std::string out = "{\"trace_id\":" + std::to_string(id) +
+		",\"anchor\":" + std::to_string(event) + ",\"nodes\":[";
+	for (size_t i = 0; i < queue.size(); ++i) {
+		if (i)
+			out += ',';
+		out += DescribeEvent(events[queue[i] - 1], queue[i]);
+	}
+	out += "],\"edges\":[";
+	for (size_t i = 0; i < edges.size(); ++i) {
+		if (i)
+			out += ',';
+		out += "{\"from\":" + std::to_string(edges[i].first) +
+			",\"to\":" + std::to_string(edges[i].second) + "}";
+	}
+	return out + "]}";
+}
+
 std::string TraceBytes(UINT64 id, unsigned event)
 {
 	std::lock_guard lock(traceLock);

@@ -692,13 +692,13 @@ void DX12ModScheduleInitialLoad(const wchar_t *configPath,
 	gPendingInitialConfigPath = configPath ? configPath : L"";
 	gDeferredInitialModLoadStartTick = GetTickCount();
 	if (configInitDelaySeconds.has_value()) {
-		if (*configInitDelaySeconds < 0) {
+		if (*configInitDelaySeconds <= 0) {
 			gDeferredInitialModLoadDelayMs = 0;
 			gDeferredInitialModLoadMinPresent = 0;
 		} else {
 			const uint64_t ms = static_cast<uint64_t>(*configInitDelaySeconds) * 1000ull;
 			gDeferredInitialModLoadDelayMs = ms > MAXDWORD ? MAXDWORD : static_cast<DWORD>(ms);
-			gDeferredInitialModLoadMinPresent = skipEarlyIncludes ? 0 : 0;
+			gDeferredInitialModLoadMinPresent = skipEarlyIncludes ? 2 : 0;
 		}
 	} else {
 		gDeferredInitialModLoadDelayMs = skipEarlyIncludes ? kDeferredInitialModLoadDelayMs : 0;
@@ -3250,6 +3250,7 @@ bool DX12ModRuntimeLoad(
 	static constexpr Vm::RuntimeDiagnostics diagnostics{DX12HuntGetMode, DX12FrameAnalysisState::IsActive,
 		DX12VmFrameVariablesUtils::ReadEffectiveDpi, DX12VmFrameVariablesUtils::ReadCursorShowing};
 	Vm::runtimeDiagnostics.store(&diagnostics, std::memory_order_release);
+	DX12OverlayStatusState::ClearNotices();
 	const bool wipe = reason == DX12ModLoadReason::WipeUserConfig;
 	const bool runConstants = DX12StageGates::Enabled(DX12StageGates::Gate::ModConstants);
 	const auto reload = reason == DX12ModLoadReason::Initial || !runConstants ?
@@ -3325,6 +3326,7 @@ bool DX12ModRuntimeLoad(
 		}
 	}
 	DX12HotPathState::debugLocks.store(debugLocks, std::memory_order_relaxed);
+	DX12LockOrderChecker::SetEnabled(debugLocks);
 	huntingKeys.ReadForegroundSettings(iniLoad.document, iniLoad.warnings);
 	int autoSaveInterval = 60;
 	int fallbackScreenWidth = 0;
@@ -3698,7 +3700,7 @@ bool DX12ModRuntimeLoad(
 			std::ranges::any_of(shaderRegexes, [](const auto &entry) { return MatchesGraphicsShader(entry.second); });
 		// Only declarations can grant write access. Constants replay and later
 		// command lists can also populate the live VM with undeclared names.
-		if (gameGraphics || !shaderRegexes.empty()) {
+		if (gameGraphics || !shaderRegexes.empty() || !keyBindings.empty()) {
 			gameDeclarations.values = declarations.values;
 			gameDeclarations.locked = declarations.locked;
 			gameDeclarations.poolRegistry = declarations.poolRegistry;
@@ -3795,7 +3797,8 @@ bool DX12ModRuntimeLoad(
 	shaderFixes.Scan();
 	if (shaderFixes.scanError)
 		DX12_LOG("DX12ShaderFixes", "scan_error=%d directory=%S", shaderFixes.scanError.value(), shaderFixes.directory.c_str());
-	Bunny::MigotoKeyBindingUtils::ReadInputBindings(iniLoad.document, keyBindings, &iniLoad.warnings);
+	Bunny::MigotoKeyBindingUtils::ReadInputBindings(iniLoad.document, keyBindings, &iniLoad.warnings,
+		runConstants ? &gameDeclarations : nullptr);
 	auto keyCommandLists = BuildKeyCommandLists(iniLoad.document, keyBindings, presets);
 	for (const auto &binding : keyBindings) {
 		for (const auto &trigger : binding.triggers)
@@ -4449,11 +4452,14 @@ bool DX12ModRuntimeLoad(
 	DX12VmFrameVariablesUtils::SetFallbackScreenSize(fallbackScreenWidth, fallbackScreenHeight);
 	DX12OverlayStatusState::SetShowWarnings(showWarnings);
 	DX12DiagLog::SetUnbuffered(unbufferedLog);
+	if (DX12Runtime::Initialized)
+		DX12DiagLog::ConfigureFromIni(configPath);
+	else
+		DX12DiagLog::SetVerbosity(DX12DiagLog::ResolveVerbosityFromIni(configPath));
 	DX12ProfilingHud::SetRefreshIntervalSeconds(perfInterval.value_or(0.0f));
 	bool mcpEnabled = false;
 	iniLoad.document.GetBool(L"System", L"mcp_enabled", &mcpEnabled);
 	DX12Mcp::Configure(mcpEnabled);
-	DX12DiagLog::SetDebugEnabled(migoto::ReadIniLogVerbosity(configPath) == migoto::LogVerbosity::DEBUG);
 	DX12McpMonitor::Emit(DX12McpMonitor::Kind::Info, "mod_config_loaded");
 	int bufferHashLifetime = -1;
 	iniLoad.document.GetInt(L"Hunting", L"overlay_buffer_hash_lifetime", &bufferHashLifetime);

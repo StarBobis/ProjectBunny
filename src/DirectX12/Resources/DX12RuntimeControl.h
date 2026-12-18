@@ -9,6 +9,7 @@
 #include "../Runtime/DX12McpMonitor.h"
 #include "../Config/DX12HuntingHotkeys.h"
 #include "../Core/DX12Diagnostics.h"
+#include "../Core/DX12Version.h"
 #include "../Core/DX12DirectDrawConfig.h"
 #include "../Core/DX12RecordingVariants.h"
 #include "../Core/Diag/DX12CrashReport.h"
@@ -142,6 +143,7 @@ public:
 			DX12RecordingVariants::Set(static_cast<unsigned>(recordingVariants));
 		bool unbufferedLog = false;
 		bool showWarnings = true;
+		bool debugLocks = false;
 		bool forceCpuAffinity = false;
 		int waitForDebugger = 0;
 		bool crashDumpEnabled = true;
@@ -152,6 +154,7 @@ public:
 		if (ConfigLoaded) {
 			Config.Ini().GetBool(L"Logging", L"unbuffered", &unbufferedLog);
 			Config.Ini().GetBool(L"Logging", L"show_warnings", &showWarnings);
+			Config.Ini().GetBool(L"Logging", L"debug_locks", &debugLocks);
 			Config.Ini().GetBool(L"Logging", L"force_cpu_affinity", &forceCpuAffinity);
 			Config.Ini().GetInt(L"Logging", L"waitfordebugger", &waitForDebugger);
 			Config.Ini().GetBool(L"Logging", L"crash_dump", &crashDumpEnabled);
@@ -164,6 +167,16 @@ public:
 		}
 		DX12DiagLog::SetUnbuffered(unbufferedLog);
 		DX12OverlayStatusState::SetShowWarnings(showWarnings);
+		DX12HotPathState::debugLocks.store(debugLocks, std::memory_order_relaxed);
+		DX12LockOrderChecker::SetEnabled(debugLocks);
+		DX12LockOrderChecker::SetWarningCallback([](const char *msg) {
+			if (!msg || !msg[0])
+				return;
+			DX12_LOG_WARNING("DX12LockOrder", "\"message\":\"%s\"", msg);
+			wchar_t wide[512] = {};
+			if (MultiByteToWideChar(CP_UTF8, 0, msg, -1, wide, ARRAYSIZE(wide)) > 0)
+				DX12OverlayStatusState::SetWarning(wide);
+		});
 		if (forceCpuAffinity)
 			SetProcessAffinityMask(GetCurrentProcess(), 1);
 		if (waitForDebugger > 0) {
@@ -174,20 +187,30 @@ public:
 		}
 		if (dllInitDelayMs > 0)
 			Sleep(static_cast<DWORD>(dllInitDelayMs));
-#if DX12_TIMING_BUILD
-		DX12DiagLog::Open();
+		DX12DiagLog::ConfigureFromIni(ConfigLoaded ? Config.Path().c_str() : nullptr);
 		if (!NativePassthrough && (crashDumpEnabled || legacyCrashHandler != 0)) {
-			// The tracked runtime parks the log writer before appending a crash report.
+			// Works in both Release and TIMING builds; parks async log writer when active.
 			DX12CrashReportInstall();
 			DX12CrashReportSetLogQuiesce(&DX12DiagLog::QuiesceForCrash);
 		}
-#endif
 		if (NativePassthrough) {
 			DX12_LOG_FLUSH("DX12NativePassthrough", "\"mode\":\"native\",\"config\":\"%S\"", Config.Path().c_str());
 			return;
 		}
 		DX12_LOG_TEXT(
-			"\n*** 3DMigoto DX12 runtime initialized - build swapchain-boundary-v1+crash-code-v2+pso-owned-storage-v3 ***\n");
+			"\n*** 3DMigoto DX12 runtime initialized - version %s (swapchain-boundary-v1+crash-code-v2+pso-owned-storage-v3) ***\n",
+			MigotoDx12FileVersionString());
+
+		if (ConfigLoaded) {
+			const std::wstring conflictingIni =
+				Bunny::MigotoConfigLocator::DetectConflictingConfigPath(Config.Path().c_str(), module);
+			if (!conflictingIni.empty()) {
+				const std::wstring warn = L"WARNING: Conflicting d3dx.ini detected: " + conflictingIni +
+					L" (using " + Config.Path() + L")";
+				DX12_LOG_WARNING("DX12Config", "\"warning\":\"%S\"", warn.c_str());
+				DX12OverlayStatusState::SetWarning(warn.c_str());
+			}
+		}
 
 		DX12SetShaderDumpDirectory(Config.Ini(), ConfigLoaded ? Config.Path().c_str() : nullptr,
 			!DX12StageGates::Enabled(DX12StageGates::Gate::ModLoad));
@@ -209,6 +232,26 @@ public:
 				HuntingHudSetupPending.store(true, std::memory_order_release);
 				DX12_LOG_FLUSH("DX12HuntingHudOnly", "status=scheduled,descriptor_tracking=%s",
 					DX12StageGates::CompleteLogical() ? "full" : "partial_or_off");
+			} else if (configInitDelaySeconds.has_value() && *configInitDelaySeconds < 0) {
+				// Negative config_initialization_delay loads synchronously during initialization.
+				std::wstring initStatus;
+				bool initWarn = false;
+				bool initErr = false;
+				if (DX12ModRuntimeLoad(Config.Path().c_str(), &initStatus, &initWarn, &initErr, DX12ModLoadReason::Initial)) {
+					DX12ModRefreshRuntimeStateAfterReload();
+					if (!initStatus.empty()) {
+						if (initErr)
+							DX12OverlayStatusState::SetError(initStatus.c_str());
+						else if (initWarn)
+							DX12OverlayStatusState::SetWarning(initStatus.c_str());
+						else
+							DX12OverlayStatusState::SetStatus(initStatus.c_str());
+					}
+					DX12_LOG("DX12ModRuntimeImmediateLoad", "\"status\":\"ok\",\"path\":\"%S\"", Config.Path().c_str());
+				} else {
+					DX12ModScheduleInitialLoad(Config.Path().c_str(), configInitDelaySeconds, skipEarlyIncludesLoad);
+					DX12_LOG_WARNING("DX12ModRuntimeImmediateLoad", "\"status\":\"failed_deferred\",\"path\":\"%S\"", Config.Path().c_str());
+				}
 			} else {
 				DX12ModScheduleInitialLoad(Config.Path().c_str(), configInitDelaySeconds, skipEarlyIncludesLoad);
 				DX12OverlayStatusState::SetStatus(L"DX12 mod load deferred until startup reload");
@@ -282,6 +325,7 @@ public:
 		}
 		DX12Mcp::Close();
 		DX12NativeOverlayShutdown();
+		DX12DeviceWindowHooks::Shutdown();
 #if DX12_TIMING_BUILD
 		DX12WaitHooks::Shutdown();
 #endif
@@ -358,7 +402,8 @@ public:
 				activeSwapChain->ResizeBuffers(0, 0, 0, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH);
 				activeSwapChain->Release();
 			} else {
-				DX12_LOG("DX12Device", "\"event\":\"force_full_screen_on_key\",\"status\":\"no_swapchain\"");
+				DX12_LOG_WARNING("DX12Device", "\"event\":\"force_full_screen_on_key\",\"status\":\"no_swapchain\"");
+				DX12OverlayStatusState::SetError(L"force_full_screen_on_key failed: no active swap chain");
 			}
 		}
 
@@ -492,6 +537,15 @@ public:
 		if (!DX12ProfilingHud::IsEnabled())
 			return;
 		DX12ProfilingHud::ToggleFreeze();
+		if (DX12ProfilingHud::IsFrozen() && DX12DiagLog::CanEmit(migoto::LogVerbosity::INFO)) {
+			char snapshot[DX12ProfilingHud::kTextBytes] = {};
+			const size_t len = DX12ProfilingHud::CopyCurrentReport(snapshot, sizeof(snapshot));
+			if (len > 0) {
+				DX12_LOG_TEXT("*** Profiling HUD frozen (%s) ***\n",
+					DX12ProfilingHud::ModeName(DX12ProfilingHud::GetMode()));
+				DX12DiagLog::EnqueueRawBlock(snapshot, len);
+			}
+		}
 		DX12OverlayStatusState::SetTemporary(
 			DX12ProfilingHudStatus(), 1500);
 	}

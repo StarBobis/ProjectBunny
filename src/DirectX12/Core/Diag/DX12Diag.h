@@ -27,8 +27,10 @@
 
 #include "../DX12RuntimeState.h"
 #include "DX12CrashReport.h"
+#include "DX12LockOrderChecker.h"
 #include "Runtime/DX12McpMonitor.h"
 #include "DX12ProfilingText.h"
+#include "IniLogSettings.h"
 #include "bounded_path_format.h"
 
 #include <algorithm>
@@ -73,19 +75,89 @@
 class DX12DiagLog
 {
 public:
-	static bool Open();
+	using Verbosity = migoto::LogVerbosity;
+
+	static bool Open(const wchar_t *overrideDirectory = nullptr);
 	static void Close();
 	// Creates the aggregation/writer thread on first use. A TIMING build gets
-	// it from Open(); any other build only starts it when the profiler is
-	// switched on, so a Release binary that never opens the HUD runs no extra
-	// thread at all.
+	// it from Open(); a Release build only starts it when file logging or the
+	// profiling HUD is enabled, so an idle Release session runs no extra thread.
 	static bool EnsurePumpThread();
 	// Publishes the calling thread's buffered lines and wakes the writer.
 	static void Flush();
-	static void SetDebugEnabled(bool enabled) { sDebugEnabled.store(enabled, std::memory_order_relaxed); }
+
+	static Verbosity GetVerbosity() noexcept
+	{
+		return static_cast<Verbosity>(sVerbosity.load(std::memory_order_relaxed));
+	}
+
+	static void SetVerbosity(Verbosity level) noexcept
+	{
+		sVerbosity.store(static_cast<int>(level), std::memory_order_relaxed);
+		sDebugEnabled.store(level == Verbosity::DEBUG, std::memory_order_relaxed);
+	}
+
+	static bool IsLogOpen() noexcept
+	{
+		return sFileOpen.load(std::memory_order_relaxed);
+	}
+
+	static bool CanEmit(Verbosity level) noexcept
+	{
+		if (sFileOpen.load(std::memory_order_relaxed) &&
+			sVerbosity.load(std::memory_order_relaxed) >= static_cast<int>(level)) {
+			return true;
+		}
+		if (DX12McpMonitor::WantsLog()) {
+			return level != Verbosity::DEBUG || DX12McpMonitor::WantsDebugLog();
+		}
+		return false;
+	}
+
+	static Verbosity ResolveVerbosityFromIni(const wchar_t *configPath) noexcept
+	{
+		if (!configPath || !configPath[0]) {
+#if DX12_TIMING_BUILD
+			return Verbosity::INFO;
+#else
+			return Verbosity::DISABLED;
+#endif
+		}
+		wchar_t level[256] = {};
+		GetPrivateProfileStringW(L"Logging", L"log_level", L"", level, ARRAYSIZE(level), configPath);
+		const bool calls = GetPrivateProfileIntW(L"Logging", L"calls", 0, configPath) != 0;
+		const bool debug = GetPrivateProfileIntW(L"Logging", L"debug", 0, configPath) != 0;
+		if (level[0]) {
+			if (!_wcsicmp(level, L"disabled")) return Verbosity::DISABLED;
+			if (!_wcsicmp(level, L"warning"))  return Verbosity::WARNING;
+			if (!_wcsicmp(level, L"info"))     return Verbosity::INFO;
+			if (!_wcsicmp(level, L"debug"))    return Verbosity::DEBUG;
+		}
+#if DX12_TIMING_BUILD
+		return debug ? Verbosity::DEBUG : Verbosity::INFO;
+#else
+		return migoto::ParseLogVerbosity(level, calls, debug);
+#endif
+	}
+
+	static bool ApplyVerbosity(Verbosity level, const wchar_t *overrideDirectory = nullptr);
+	static bool ConfigureFromIni(const wchar_t *configPath, const wchar_t *overrideDirectory = nullptr)
+	{
+		return ApplyVerbosity(ResolveVerbosityFromIni(configPath), overrideDirectory);
+	}
+
+	static void SetDebugEnabled(bool enabled)
+	{
+		sDebugEnabled.store(enabled, std::memory_order_relaxed);
+		const Verbosity cur = GetVerbosity();
+		if (enabled && cur != Verbosity::DISABLED)
+			sVerbosity.store(static_cast<int>(Verbosity::DEBUG), std::memory_order_relaxed);
+		else if (!enabled && cur == Verbosity::DEBUG)
+			sVerbosity.store(static_cast<int>(Verbosity::INFO), std::memory_order_relaxed);
+	}
 	static bool DebugEnabled()
 	{
-		return sDebugEnabled.load(std::memory_order_relaxed) || DX12McpMonitor::WantsDebugLog();
+		return CanEmit(Verbosity::DEBUG);
 	}
 	static void SetUnbuffered(bool enabled)
 	{
@@ -102,6 +174,7 @@ public:
 	static void FieldsV(const char *func, const char *fmt, va_list args, bool flush);
 	static void FieldsFlush(const char *func, const char *fmt, ...);
 	static void Text(const char *fmt, ...);
+	static void EnqueueRawBlock(const char *text, size_t length);
 	// Submission-gap probe for the ExecuteCommandLists hook: wall clock and
 	// this thread's CPU time since the previous submit on this thread.
 	static void LogExecuteGap()
@@ -195,6 +268,9 @@ private:
 	static constexpr DWORD kCrashQuiesceWaitMs = 500;
 
 	inline static FILE *sLog = nullptr;
+	inline static std::atomic<bool> sFileOpen{false};
+	inline static std::atomic<int> sVerbosity{
+		DX12_TIMING_BUILD ? static_cast<int>(Verbosity::INFO) : static_cast<int>(Verbosity::DISABLED) };
 	inline static std::atomic<bool> sDebugEnabled{false};
 	inline static std::atomic<bool> sUnbuffered{false};
 	inline static HANDLE sThread = nullptr;
@@ -1051,46 +1127,44 @@ inline void DX12ProfilingCycleMode()
 // DX12DiagLog implementation
 // ============================================================================
 
-inline bool DX12DiagLog::Open()
+inline bool DX12DiagLog::Open(const wchar_t *overrideDirectory)
 {
-#if !DX12_TIMING_BUILD
-	// Profiling without the log: the pump thread is started on demand by
-	// DX12DiagProf::SetEnabled, and sLog stays null so every write path is a
-	// no-op. A Release binary that never enables the HUD therefore opens no
-	// file and creates no thread.
-	return true;
-#else
+	if (GetVerbosity() == Verbosity::DISABLED)
+		return true;
+
 	if (sThread && InterlockedCompareExchange(&sStopRequested, 0, 0)) {
 		Close();
 		if (sThread)
 			return false;
 	}
-	if (sLog)
-		return true;
+	if (sLog) {
+		sFileOpen.store(true, std::memory_order_release);
+		return EnsurePumpThread();
+	}
 
-	wchar_t path[MAX_PATH];
-	const DWORD pathLength = GetModuleFileNameW(DX12RuntimeState::GetModule(), path, MAX_PATH);
-	if (pathLength == 0 || pathLength >= MAX_PATH)
-		return false;
-
-	PathRemoveFileSpecW(path);
-	// Keep a timestamped copy of every run so normal vs broken sessions can
-	// be compared: the log is overwritten on each launch otherwise. This
-	// rotation is diagnostic-only and best-effort: if either name cannot be
-	// built completely, skip the copy rather than touching a truncated path.
-	// FormatPathBounded uses the truncating CRT form internally but reports a
-	// truncation as failure, so the partial name is never consumed here.
-	wchar_t logPath[MAX_PATH];
-	wchar_t historyPath[MAX_PATH];
-	const bool logPathComplete = FormatPathBounded(logPath, ARRAYSIZE(logPath),
-		L"%s\\d3d12_log.txt", path);
-	const bool historyPathComplete = FormatPathBounded(historyPath, ARRAYSIZE(historyPath),
-		L"%s\\d3d12_log_%llu.txt", path,
-		static_cast<unsigned long long>(GetTickCount64()));
-	if (logPathComplete && historyPathComplete && PathFileExistsW(logPath))
-		CopyFileW(logPath, historyPath, FALSE);
-	// The current log is opened through the bounded Shlwapi append, not through
-	// either diagnostic name above. Failure here is a clean no-log return.
+	wchar_t path[MAX_PATH] = {};
+	if (overrideDirectory && overrideDirectory[0]) {
+		if (!CopyPathBounded(path, ARRAYSIZE(path), overrideDirectory))
+			return false;
+	} else {
+		const DWORD pathLength = GetModuleFileNameW(DX12RuntimeState::GetModule(), path, MAX_PATH);
+		if (pathLength == 0 || pathLength >= MAX_PATH)
+			return false;
+		PathRemoveFileSpecW(path);
+	}
+#if DX12_TIMING_BUILD
+	if (!overrideDirectory || !overrideDirectory[0]) {
+		wchar_t logPath[MAX_PATH];
+		wchar_t historyPath[MAX_PATH];
+		const bool logPathComplete = FormatPathBounded(logPath, ARRAYSIZE(logPath),
+			L"%s\\d3d12_log.txt", path);
+		const bool historyPathComplete = FormatPathBounded(historyPath, ARRAYSIZE(historyPath),
+			L"%s\\d3d12_log_%llu.txt", path,
+			static_cast<unsigned long long>(GetTickCount64()));
+		if (logPathComplete && historyPathComplete && PathFileExistsW(logPath))
+			CopyFileW(logPath, historyPath, FALSE);
+	}
+#endif
 	if (!PathAppendW(path, L"d3d12_log.txt"))
 		return false;
 	sLog = _wfsopen(path, L"w", _SH_DENYNO);
@@ -1098,9 +1172,28 @@ inline bool DX12DiagLog::Open()
 		return false;
 	if (sUnbuffered.load(std::memory_order_relaxed))
 		setvbuf(sLog, nullptr, _IONBF, 0);
+	sFileOpen.store(true, std::memory_order_release);
 
-	return EnsurePumpThread();
-#endif
+	if (!EnsurePumpThread()) {
+		sFileOpen.store(false, std::memory_order_release);
+		return false;
+	}
+	return true;
+}
+
+inline bool DX12DiagLog::ApplyVerbosity(Verbosity level, const wchar_t *overrideDirectory)
+{
+	SetVerbosity(level);
+	if (level == Verbosity::DISABLED) {
+		sFileOpen.store(false, std::memory_order_release);
+		if (sLog) {
+			Close();
+			if (DX12ProfilingHud::IsEnabled())
+				EnsurePumpThread();
+		}
+		return true;
+	}
+	return Open(overrideDirectory);
 }
 
 inline bool DX12DiagLog::EnsurePumpThread()
@@ -1136,6 +1229,8 @@ inline bool DX12DiagLog::EnsurePumpThread()
 
 inline void DX12DiagLog::Close()
 {
+	sFileOpen.store(false, std::memory_order_release);
+	PublishTlsBuffer();
 	InterlockedExchange(&sStopRequested, 1);
 	if (sEvent)
 		SetEvent(sEvent);
@@ -1386,6 +1481,17 @@ inline void DX12DiagLog::Text(const char *fmt, ...)
 	char fields[2304];
 	snprintf(fields, sizeof(fields), "message=%s", message);
 	WriteFormatted("Log", fields, false);
+}
+
+inline void DX12DiagLog::EnqueueRawBlock(const char *text, size_t length)
+{
+	if (!text || !length || !sLog)
+		return;
+	std::string &buffer = TlsLineBuffer();
+	buffer.append(text, length);
+	if (text[length - 1] != '\n')
+		buffer.push_back('\n');
+	Flush();
 }
 
 inline void DX12DiagLog::FieldsV(const char *func, const char *fmt, va_list args, bool flush)
@@ -2170,6 +2276,12 @@ inline void DX12DiagProf::EmitSummary()
 
 	// On-screen sink. The ranking is only needed by the HUD, so the log path
 	// does not pay for it.
+	std::vector<DX12ProfilingCommandEntry> cmdLists;
+	std::vector<DX12ProfilingCommandEntry> cmds;
+	if (DX12ProfilingHud::IsCommandProfilingActive()) {
+		DX12ProfilingHud::DrainCommandLists(cmdLists);
+		DX12ProfilingHud::DrainCommands(cmds);
+	}
 	if (DX12ProfilingHud::IsEnabled()) {
 		DX12ProfilingRow ranked[kMergedBuckets];
 		const UINT rankedCount = BuildRankedRows(
@@ -2177,7 +2289,9 @@ inline void DX12DiagProf::EmitSummary()
 		char text[DX12ProfilingHud::kTextBytes];
 		const size_t length = DX12ProfilingText::Format(
 			text, sizeof(text), DX12ProfilingHud::GetMode(),
-			window, ranked, rankedCount);
+			window, ranked, rankedCount,
+			cmdLists.data(), static_cast<UINT>(cmdLists.size()),
+			cmds.data(), static_cast<UINT>(cmds.size()));
 		if (length)
 			DX12ProfilingHud::Publish(text, length);
 	}
@@ -2241,27 +2355,17 @@ inline UINT DX12DiagProf::BuildRankedRows(
 // Detailed recording macros are present in every build. The HUD and explicit
 // TIMING background capture share the same sampling gate.
 //
-// Log macros stay TIMING-only: a non-TIMING build never formats a line and
-// never opens a file.
+// Log macros gate on DX12DiagLog::CanEmit(level) in both Release and TIMING
+// builds: when [Logging] is disabled in Release, CanEmit returns false via
+// relaxed atomic checks without formatting, allocating, or opening a file.
 // ============================================================================
 
-#if DX12_TIMING_BUILD
-
-#define DX12_LOG(func, ...)             DX12DiagLog::Fields(func, __VA_ARGS__)
-#define DX12_LOG_DEBUG(func, ...)       do { if (DX12DiagLog::DebugEnabled()) DX12_LOG(func, __VA_ARGS__); } while (0)
-#define DX12_LOG_FLUSH(func, ...)       DX12DiagLog::FieldsFlush(func, __VA_ARGS__)
-#define DX12_LOG_TEXT(...)              DX12DiagLog::Text(__VA_ARGS__)
-#define DX12_LOG_EXECUTE_GAP()          do { if (DX12DiagLog::DebugEnabled()) DX12DiagLog::LogExecuteGap(); } while (0)
-
-#else
-
-#define DX12_LOG(func, ...)             do {} while (0)
-#define DX12_LOG_DEBUG(func, ...)       do {} while (0)
-#define DX12_LOG_FLUSH(func, ...)       do {} while (0)
-#define DX12_LOG_TEXT(...)              do {} while (0)
-#define DX12_LOG_EXECUTE_GAP()          do {} while (0)
-
-#endif // DX12_TIMING_BUILD
+#define DX12_LOG(func, ...)             do { if (DX12DiagLog::CanEmit(migoto::LogVerbosity::INFO)) DX12DiagLog::Fields(func, __VA_ARGS__); } while (0)
+#define DX12_LOG_WARNING(func, ...)     do { if (DX12DiagLog::CanEmit(migoto::LogVerbosity::WARNING)) DX12DiagLog::Fields(func, __VA_ARGS__); } while (0)
+#define DX12_LOG_DEBUG(func, ...)       do { if (DX12DiagLog::CanEmit(migoto::LogVerbosity::DEBUG)) DX12DiagLog::Fields(func, __VA_ARGS__); } while (0)
+#define DX12_LOG_FLUSH(func, ...)       do { if (DX12DiagLog::CanEmit(migoto::LogVerbosity::INFO)) DX12DiagLog::FieldsFlush(func, __VA_ARGS__); } while (0)
+#define DX12_LOG_TEXT(...)              do { if (DX12DiagLog::CanEmit(migoto::LogVerbosity::INFO)) DX12DiagLog::Text(__VA_ARGS__); } while (0)
+#define DX12_LOG_EXECUTE_GAP()          do { if (DX12DiagLog::CanEmit(migoto::LogVerbosity::DEBUG)) DX12DiagLog::LogExecuteGap(); } while (0)
 
 // RAII scopes self-gate in their constructor, so the declaration stays a
 // declaration and the name is always in scope for a later Pause/Resume.

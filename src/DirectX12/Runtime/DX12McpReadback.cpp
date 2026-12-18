@@ -124,8 +124,32 @@ bool MatchShader(const LiveSelector &selector, const DX12PsoShaderInfo &shaders)
 }
 
 const char *FindBinding(ID3D12GraphicsCommandList *list, const DX12SimulateContext &runtime,
-	const LiveSelector &selector, Call call, unsigned count, unsigned first, LiveSource &source)
+	const LiveSelector &selector, Call call, unsigned count, unsigned first, LiveSource &source,
+	ID3D12Resource *indirectArgumentBuffer = nullptr, UINT64 indirectArgumentOffset = 0)
 {
+	if (selector.binding == Binding::Indirect) {
+		if (call != Call::ExecuteIndirect || !indirectArgumentBuffer)
+			return "no_binding";
+		const D3D12_RESOURCE_DESC desc = indirectArgumentBuffer->GetDesc();
+		if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || indirectArgumentOffset >= desc.Width)
+			return "buffer_range_unresolved";
+		const UINT64 available = desc.Width - indirectArgumentOffset;
+		if (selector.offset >= available || (selector.resource && selector.resource != indirectArgumentBuffer) ||
+			!Retain(indirectArgumentBuffer, source))
+			return "buffer_range_unresolved";
+		source.offset = indirectArgumentOffset + selector.offset;
+		source.bytes = selector.length
+			? (std::min)(UINT64{ selector.length }, available - selector.offset)
+			: (available - selector.offset);
+		return nullptr;
+	}
+	if (selector.binding == Binding::So) {
+		if (call == Call::Dispatch || selector.slot >= D3D12_SO_BUFFER_SLOT_COUNT ||
+			(runtime.streamOutputMask & (1u << selector.slot)) == 0)
+			return "no_binding";
+		const D3D12_STREAM_OUTPUT_BUFFER_VIEW &so = runtime.streamOutputViews[selector.slot];
+		return BufferRange(so.BufferLocation, so.SizeInBytes, selector, source) ? nullptr : "buffer_range_unresolved";
+	}
 	if (selector.binding == Binding::Ib) {
 		const auto &ia = runtime.ia;
 		if (call != Call::DrawIndexed || !ia.hasIndexBuffer)
@@ -307,7 +331,8 @@ bool ReadbackRecording::TryState(UINT64 request, ID3D12Resource *resource, UINT 
 }
 
 LiveCall::LiveCall(ID3D12GraphicsCommandList *target, const DX12SimulateContext &runtime,
-	const ReadbackRecording &recording, Call call, unsigned count, unsigned first, bool allowed)
+	const ReadbackRecording &recording, Call call, unsigned count, unsigned first, bool allowed,
+	ID3D12Resource *indirectArgumentBuffer, UINT64 indirectArgumentOffset)
 {
 	const UINT64 id = LiveCaptureId.load(std::memory_order_acquire);
 	if (!id)
@@ -333,7 +358,8 @@ LiveCall::LiveCall(ID3D12GraphicsCommandList *target, const DX12SimulateContext 
 	else if (!allowed || target->GetType() == D3D12_COMMAND_LIST_TYPE_BUNDLE)
 		failure = "copy_forbidden_in_recording";
 	else
-		failure = FindBinding(target, runtime, selector, call, count, first, source);
+		failure = FindBinding(target, runtime, selector, call, count, first, source,
+			indirectArgumentBuffer, indirectArgumentOffset);
 	D3D12_HEAP_TYPE heap{};
 	if (!failure && !HeapAllowsCopy(source.resource.Get(), heap))
 		failure = "unsupported_heap";
@@ -385,8 +411,9 @@ LiveCall::~LiveCall()
 std::string LiveArm(const LiveSelector &selector)
 {
 	if (!DX12StageGates::CompleteLogical() &&
-		selector.binding != Binding::Ib && selector.binding != Binding::Vb)
-		return Error("This binding requires descriptor tracking. IB and VB capture are available.");
+		selector.binding != Binding::Ib && selector.binding != Binding::Vb &&
+		selector.binding != Binding::So && selector.binding != Binding::Indirect)
+		return Error("This binding requires descriptor tracking. IB, VB, SO, and indirect capture are available.");
 	std::lock_guard lock(liveLock);
 	if (InFlight())
 		return Error("A live GPU capture is already in flight.");

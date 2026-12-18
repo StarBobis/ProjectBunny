@@ -106,7 +106,7 @@ public:
 		D3D12_CPU_DESCRIPTOR_HANDLE rtv,
 		DXGI_FORMAT format, UINT width, UINT height,
 		const wchar_t *text, bool hunting,
-		const wchar_t *notice, COLORREF noticeColor)
+		const std::vector<DX12OverlayNotice> &notices)
 	{
 		(void)swapChain;
 		(void)queue;
@@ -115,22 +115,12 @@ public:
 			return 0;
 		if (!rtv.ptr || width == 0 || height == 0)
 			return 0;
-		// Nothing to draw from until Prepare() has run; in particular this must
-		// not fall back to EnsureFontTexture, which would re-enter the channel.
 		if (!Ready())
 			return 0;
-		// One recording thread at a time: the vertex ring, the layout vector
-		// and the content cache are shared state.
 		std::lock_guard<std::mutex> renderLock(mRenderLock);
 		mBackW = static_cast<float>(width);
 		mBackH = static_cast<float>(height);
 
-		// The HUD snapshot lives in a member rather than a stack buffer: it is
-		// read only when the writer published a new version (once per profiling
-		// interval), while the geometry that was built from it is reused on
-		// every frame in between - including frames whose content key moved for
-		// another reason, which must not blank the panel.
-		//
 		const UINT64 reportVersion = DX12ProfilingHud::CurrentVersion();
 		const bool hudEnabled = DX12ProfilingHud::IsEnabled();
 		if (hudEnabled && reportVersion != mHudTextVersion) {
@@ -145,17 +135,14 @@ public:
 		const size_t reportLength = hudEnabled ? mHudReportLength : 0;
 
 		const UINT64 contentKey = ContentKey(
-			text, hunting, notice, noticeColor, reportVersion, width, height);
+			text, hunting, notices, reportVersion, width, height);
 		if (contentKey != mRenderedContentKey) {
 			mVertices.clear();
 			const UINT indexCount = BuildVertices(
-				text, hunting, notice, noticeColor, report, reportLength);
+				text, hunting, notices, report, reportLength);
 			if (indexCount) {
 				void *vertexData = AcquireVertexSlot();
 				if (!vertexData) {
-					// Its previous submission has not retired yet: drop this
-					// frame's text rather than rewriting memory the GPU is
-					// reading.
 					const LONG present = DX12RuntimeState::GetPresentCount();
 					const LONG skippedFor = present - mSlotBusyLogPresent;
 					if (skippedFor >= kSkipLogFrames) {
@@ -179,6 +166,8 @@ public:
 		}
 		if (!mRenderedIndexCount)
 			return 0;
+
+		FlushPendingGlyphUploads(commandList);
 
 		ID3D12DescriptorHeap *heaps[] = { mSrvHeap };
 		commandList->SetDescriptorHeaps(1, heaps);
@@ -308,14 +297,32 @@ private:
 	static constexpr wchar_t kFirstGlyph = 32;
 	static constexpr UINT kGlyphCount = 95; // printable ASCII 32..126
 	static constexpr UINT kAtlasCols = 16;
-	// The atlas grid is kAtlasCols wide, so 95 glyphs leave exactly one cell
-	// over in the last row. It is filled opaque white and reserved for solid
-	// quads (the HUD backdrop): sampling a texel of value 1.0 lets a rectangle
-	// reuse the text pipeline verbatim instead of needing a second PSO.
-	static constexpr UINT kAtlasRows = (kGlyphCount + kAtlasCols - 1) / kAtlasCols;
-	static constexpr UINT kSolidCell = kGlyphCount; // first free cell
-	static_assert(kSolidCell < kAtlasRows * kAtlasCols,
-		"the solid-quad cell must exist inside the atlas grid");
+	static constexpr UINT kAsciiAtlasRows = (kGlyphCount + kAtlasCols - 1) / kAtlasCols; // 6 rows
+	static constexpr UINT kDynamicAtlasRows = 26; // 26 rows * 8 double-wide slots = 208 dynamic Unicode/CJK slots
+	static constexpr UINT kAtlasRows = kAsciiAtlasRows + kDynamicAtlasRows; // 32 rows total
+	static constexpr UINT kDynamicCols = kAtlasCols / 2;
+	static constexpr UINT kDynamicSlotCount = kDynamicAtlasRows * kDynamicCols;
+	static constexpr UINT kSolidCell = kGlyphCount; // first free cell (row 5, col 15)
+	static_assert(kSolidCell < kAsciiAtlasRows * kAtlasCols,
+		"the solid-quad cell must exist inside the ASCII atlas grid");
+	static constexpr float kOutlineColor[4] = { 0.0f, 0.0f, 0.0f, 0.92f };
+	static constexpr float kNoticePadding = 2.0f;
+
+	struct DynamicGlyphEntry
+	{
+		UINT slot = 0;
+		UINT pxX = 0;
+		UINT pxY = 0;
+		float advanceW = 0.0f;
+	};
+
+	struct PendingGlyphUpload
+	{
+		UINT pxX = 0;
+		UINT pxY = 0;
+		UINT width = 0;
+		UINT height = 0;
+	};
 	// HUD panel geometry. All of it is derived from the layout constants in
 	// DX12ProfilingHud.h - font scale, row gap and column x fractions - so the
 	// on-screen result is described in exactly one place.
@@ -372,8 +379,17 @@ private:
 			mIndexBuffer->Unmap(0, nullptr);
 			mIndexBuffer->Release();
 		}
-		if (mFontUploadBuffer)
+		if (mFontUploadBuffer) {
+			if (mFontUploadData)
+				mFontUploadBuffer->Unmap(0, nullptr);
 			mFontUploadBuffer->Release();
+		}
+		if (mDynamicBitmap)
+			DeleteObject(mDynamicBitmap);
+		if (mDynamicFont)
+			DeleteObject(mDynamicFont);
+		if (mDynamicDc)
+			DeleteDC(mDynamicDc);
 		if (mFontTexture)
 			mFontTexture->Release();
 		if (mSrvHeap)
@@ -696,9 +712,10 @@ float4 PSMain(PSIn input) : SV_TARGET
 		mCellH = static_cast<float>(metrics.tmHeight + metrics.tmExternalLeading);
 		const UINT cellW = static_cast<UINT>(mCellW);
 		const UINT cellH = static_cast<UINT>(mCellH);
-		const UINT rows = (kGlyphCount + kAtlasCols - 1) / kAtlasCols;
 		const UINT atlasW = cellW * kAtlasCols;
-		const UINT atlasH = cellH * rows;
+		const UINT atlasH = cellH * kAtlasRows;
+		mDynCellW = cellW * 2;
+		mDynCellH = cellH;
 
 		BITMAPINFO bmi = {};
 		bmi.bmiHeader.biSize = sizeof(bmi.bmiHeader);
@@ -824,12 +841,18 @@ float4 PSMain(PSIn input) : SV_TARGET
 		for (UINT row = 0; row < mAtlasH; ++row)
 			memcpy(mapped + static_cast<size_t>(row) * rowPitch,
 				alpha.data() + static_cast<size_t>(row) * mAtlasW, mAtlasW);
-		upload->Unmap(0, nullptr);
-		// The recorded copy reads this buffer on the GPU: hand it to the object
-		// instead of releasing it right after the submission.
-		if (mFontUploadBuffer)
+		// Keep mFontUploadBuffer persistently mapped for on-demand Unicode/CJK glyph uploads.
+		if (mFontUploadBuffer) {
+			if (mFontUploadData)
+				mFontUploadBuffer->Unmap(0, nullptr);
 			mFontUploadBuffer->Release();
+		}
 		mFontUploadBuffer = upload;
+		mFontUploadData = mapped;
+		mFontUploadRowPitch = rowPitch;
+		mDynamicGlyphs.clear();
+		mPendingGlyphUploads.clear();
+		mNextDynamicSlot = 0;
 
 		Bunny::DX12PresentOverlayChannel *channel =
 			Bunny::DX12PresentOverlayChannel::ForDevice(mDevice);
@@ -961,12 +984,173 @@ float4 PSMain(PSIn input) : SV_TARGET
 		mVertices.push_back({ px, y1, u0, v1, color[0], color[1], color[2], color[3] });
 	}
 
-	void EmitChar(wchar_t ch, float px, float py, const float color[4])
+	bool EnsureDynamicGdiResources()
 	{
-		if (ch < kFirstGlyph || ch >= kFirstGlyph + kGlyphCount)
-			ch = L'?';
+		if (mDynamicDc && mDynamicFont && mDynamicBitmap && mDynamicBits)
+			return true;
+		if (!mDynCellW || !mDynCellH)
+			return false;
+		HDC screen = GetDC(nullptr);
+		mDynamicDc = CreateCompatibleDC(screen);
+		ReleaseDC(nullptr, screen);
+		if (!mDynamicDc)
+			return false;
+		mDynamicFont = CreateFontW(
+			-16, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+			OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+			DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
+		if (!mDynamicFont) {
+			mDynamicFont = CreateFontW(
+				-16, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+				OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+				DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+		}
+		if (!mDynamicFont)
+			return false;
+		BITMAPINFO bmi = {};
+		bmi.bmiHeader.biSize = sizeof(bmi.bmiHeader);
+		bmi.bmiHeader.biWidth = static_cast<LONG>(mDynCellW);
+		bmi.bmiHeader.biHeight = -static_cast<LONG>(mDynCellH);
+		bmi.bmiHeader.biPlanes = 1;
+		bmi.bmiHeader.biBitCount = 32;
+		bmi.bmiHeader.biCompression = BI_RGB;
+		mDynamicBitmap = CreateDIBSection(mDynamicDc, &bmi, DIB_RGB_COLORS, &mDynamicBits, nullptr, 0);
+		if (!mDynamicBitmap || !mDynamicBits)
+			return false;
+		SelectObject(mDynamicDc, mDynamicBitmap);
+		SelectObject(mDynamicDc, mDynamicFont);
+		SetTextColor(mDynamicDc, RGB(255, 255, 255));
+		SetBkMode(mDynamicDc, TRANSPARENT);
+		return true;
+	}
+
+	const DynamicGlyphEntry *ResolveDynamicGlyph(wchar_t ch)
+	{
+		auto it = mDynamicGlyphs.find(ch);
+		if (it != mDynamicGlyphs.end())
+			return &it->second;
+		if (!mFontUploadData || !mDynCellW || !mDynCellH || !EnsureDynamicGdiResources())
+			return nullptr;
+		const UINT slot = mNextDynamicSlot % kDynamicSlotCount;
+		++mNextDynamicSlot;
+		if (mDynamicGlyphs.size() >= kDynamicSlotCount) {
+			for (auto evictIt = mDynamicGlyphs.begin(); evictIt != mDynamicGlyphs.end(); ++evictIt) {
+				if (evictIt->second.slot == slot) {
+					mDynamicGlyphs.erase(evictIt);
+					break;
+				}
+			}
+		}
+
+		HBRUSH black = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
+		RECT fill = { 0, 0, static_cast<LONG>(mDynCellW), static_cast<LONG>(mDynCellH) };
+		FillRect(mDynamicDc, &fill, black);
+		SIZE extent = {};
+		GetTextExtentPoint32W(mDynamicDc, &ch, 1, &extent);
+		ExtTextOutW(mDynamicDc, 0, 0, ETO_CLIPPED, &fill, &ch, 1, nullptr);
+
+		const UINT dynCol = slot % kDynamicCols;
+		const UINT dynRow = slot / kDynamicCols;
+		const UINT pxX = dynCol * mDynCellW;
+		const UINT pxY = (kAsciiAtlasRows + dynRow) * mDynCellH;
+		const uint8_t *pixels = static_cast<const uint8_t *>(mDynamicBits);
+		for (UINT row = 0; row < mDynCellH; ++row) {
+			uint8_t *dst = mFontUploadData + static_cast<size_t>(pxY + row) * mFontUploadRowPitch + pxX;
+			const uint8_t *src = pixels + static_cast<size_t>(row) * mDynCellW * 4;
+			for (UINT col = 0; col < mDynCellW; ++col)
+				dst[col] = src[col * 4 + 2];
+		}
+
+		DynamicGlyphEntry entry;
+		entry.slot = slot;
+		entry.pxX = pxX;
+		entry.pxY = pxY;
+		float adv = static_cast<float>(extent.cx > 0 ? extent.cx : static_cast<LONG>(mCellW));
+		if (adv < mCellW)
+			adv = mCellW;
+		if (adv > static_cast<float>(mDynCellW))
+			adv = static_cast<float>(mDynCellW);
+		entry.advanceW = adv;
+
+		mPendingGlyphUploads.push_back({ pxX, pxY, mDynCellW, mDynCellH });
+		auto [inserted, _] = mDynamicGlyphs.emplace(ch, entry);
+		return &inserted->second;
+	}
+
+	void FlushPendingGlyphUploads(ID3D12GraphicsCommandList *commandList)
+	{
+		if (mPendingGlyphUploads.empty() || !mFontTexture || !mFontUploadBuffer || !commandList)
+			return;
+		ResourceTransition(commandList, mFontTexture,
+			D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+		D3D12_TEXTURE_COPY_LOCATION dst = {};
+		dst.pResource = mFontTexture;
+		dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+		dst.SubresourceIndex = 0;
+		D3D12_TEXTURE_COPY_LOCATION src = {};
+		src.pResource = mFontUploadBuffer;
+		src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+		src.PlacedFootprint.Offset = 0;
+		src.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8_UNORM;
+		src.PlacedFootprint.Footprint.Width = mAtlasW;
+		src.PlacedFootprint.Footprint.Height = mAtlasH;
+		src.PlacedFootprint.Footprint.Depth = 1;
+		src.PlacedFootprint.Footprint.RowPitch = mFontUploadRowPitch;
+		for (const PendingGlyphUpload &tile : mPendingGlyphUploads) {
+			D3D12_BOX box = {};
+			box.left = tile.pxX;
+			box.top = tile.pxY;
+			box.front = 0;
+			box.right = tile.pxX + tile.width;
+			box.bottom = tile.pxY + tile.height;
+			box.back = 1;
+			commandList->CopyTextureRegion(&dst, tile.pxX, tile.pxY, 0, &src, &box);
+		}
+		ResourceTransition(commandList, mFontTexture,
+			D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+		mPendingGlyphUploads.clear();
+	}
+
+	float EmitChar(wchar_t ch, float px, float py, const float color[4])
+	{
+		if (ch >= kFirstGlyph && ch < kFirstGlyph + kGlyphCount) {
+			EmitQuad(px, py, mCellW, mCellH,
+				static_cast<UINT>(ch - kFirstGlyph), color);
+			return mCellW;
+		}
+		if (ch >= 127) {
+			if (const DynamicGlyphEntry *dyn = ResolveDynamicGlyph(ch)) {
+				const float atlasW = static_cast<float>(mAtlasW);
+				const float atlasH = static_cast<float>(mAtlasH);
+				const float u0 = static_cast<float>(dyn->pxX) / atlasW;
+				const float v0 = static_cast<float>(dyn->pxY) / atlasH;
+				const float u1 = static_cast<float>(dyn->pxX + mDynCellW) / atlasW;
+				const float v1 = static_cast<float>(dyn->pxY + mDynCellH) / atlasH;
+				EmitQuadUv(px, py, static_cast<float>(mDynCellW), static_cast<float>(mDynCellH),
+					u0, v0, u1, v1, color);
+				return dyn->advanceW;
+			}
+		}
 		EmitQuad(px, py, mCellW, mCellH,
-			static_cast<UINT>(ch - kFirstGlyph), color);
+			static_cast<UINT>(L'?' - kFirstGlyph), color);
+		return mCellW;
+	}
+
+	float MeasureLineWidth(const wchar_t *line, size_t length)
+	{
+		float total = 0.0f;
+		for (size_t i = 0; i < length; ++i) {
+			const wchar_t ch = line[i];
+			if (ch >= kFirstGlyph && ch < kFirstGlyph + kGlyphCount) {
+				total += mCellW;
+			} else if (ch >= 127) {
+				const DynamicGlyphEntry *dyn = ResolveDynamicGlyph(ch);
+				total += dyn ? dyn->advanceW : mCellW;
+			} else {
+				total += mCellW;
+			}
+		}
+		return total;
 	}
 
 	// A glyph drawn at a fraction of its atlas cell. The HUD uses this to fit
@@ -1018,8 +1202,15 @@ float4 PSMain(PSIn input) : SV_TARGET
 
 	void EmitLine(const wchar_t *line, size_t length, float px, float py, const float color[4])
 	{
+		float cursorX = px;
 		for (size_t i = 0; i < length; ++i)
-			EmitChar(line[i], px + i * mCellW, py, color);
+			cursorX += EmitChar(line[i], cursorX, py, color);
+	}
+
+	void EmitLineOutlined(const wchar_t *line, size_t length, float px, float py, const float color[4])
+	{
+		EmitLine(line, length, px + 1.0f, py + 1.0f, kOutlineColor);
+		EmitLine(line, length, px, py, color);
 	}
 
 	// The report is ASCII, so a byte maps straight onto a glyph.
@@ -1034,25 +1225,33 @@ float4 PSMain(PSIn input) : SV_TARGET
 				px + i * cellW, py, scale, color);
 	}
 
-	float EmitLineCentered(const wchar_t *line, float py, const float color[4])
+	float EmitLineCentered(const wchar_t *line, float py, const float color[4], bool outlined = false)
 	{
 		const size_t length = line ? wcslen(line) : 0;
-		float px = (mBackW - length * mCellW) * 0.5f;
+		const float width = MeasureLineWidth(line, length);
+		float px = (mBackW - width) * 0.5f;
 		if (px < kTextMarginX)
 			px = kTextMarginX;
-		EmitLine(line, length, px, py, color);
+		if (outlined)
+			EmitLineOutlined(line, length, px, py, color);
+		else
+			EmitLine(line, length, px, py, color);
 		return py + mCellH + kLineGap;
 	}
 
-	float EmitLinesCentered(const wchar_t *text, float py, const float color[4])
+	float EmitLinesCentered(const wchar_t *text, float py, const float color[4], bool outlined = false)
 	{
 		for (const wchar_t *line = text; line && *line;) {
 			const wchar_t *end = wcschr(line, L'\n');
 			const size_t length = end ? static_cast<size_t>(end - line) : wcslen(line);
-			float px = (mBackW - length * mCellW) * 0.5f;
+			const float width = MeasureLineWidth(line, length);
+			float px = (mBackW - width) * 0.5f;
 			if (px < kTextMarginX)
 				px = kTextMarginX;
-			EmitLine(line, length, px, py, color);
+			if (outlined)
+				EmitLineOutlined(line, length, px, py, color);
+			else
+				EmitLine(line, length, px, py, color);
 			py += mCellH + kLineGap;
 			line = end ? end + 1 : nullptr;
 		}
@@ -1069,6 +1268,39 @@ float4 PSMain(PSIn input) : SV_TARGET
 			line = end ? end + 1 : nullptr;
 		}
 		return py;
+	}
+
+	float EmitNoticeStack(const std::vector<DX12OverlayNotice> &notices, float py)
+	{
+		if (notices.empty())
+			return py;
+		float maxWidth = 0.0f;
+		size_t totalLines = 0;
+		for (const DX12OverlayNotice &entry : notices) {
+			for (const wchar_t *line = entry.text.c_str(); line && *line;) {
+				const wchar_t *end = wcschr(line, L'\n');
+				const size_t len = end ? static_cast<size_t>(end - line) : wcslen(line);
+				const float w = MeasureLineWidth(line, len);
+				if (w > maxWidth)
+					maxWidth = w;
+				++totalLines;
+				line = end ? end + 1 : nullptr;
+			}
+		}
+		if (totalLines == 0)
+			return py;
+		const float boxX = (std::max)(0.0f, kTextMarginX - kNoticePadding);
+		const float boxY = (std::max)(0.0f, py - kNoticePadding);
+		const float boxW = (std::min)(maxWidth + 2.0f * kNoticePadding, mBackW - boxX - kNoticePadding);
+		const float boxH = static_cast<float>(totalLines) * (mCellH + kLineGap) - kLineGap + 2.0f * kNoticePadding;
+		EmitSolid(boxX, boxY, boxW, boxH, kHudBackdrop);
+		float textY = py;
+		for (const DX12OverlayNotice &entry : notices) {
+			float color4[4];
+			ColorFromRef(entry.color, color4);
+			textY = EmitLinesLeft(entry.text.c_str(), textY, color4, kTextMarginX);
+		}
+		return boxY + boxH + kLineGap;
 	}
 
 	// ------------------------------------------------------------------
@@ -1267,18 +1499,17 @@ float4 PSMain(PSIn input) : SV_TARGET
 
 	UINT64 ContentKey(
 		const wchar_t *text, bool hunting,
-		const wchar_t *notice, COLORREF noticeColor,
+		const std::vector<DX12OverlayNotice> &notices,
 		UINT64 reportVersion, UINT width, UINT height) const
 	{
 		UINT64 key = HashText(text);
 		key = Mix(key, hunting ? 1u : 0u);
-		key = Mix(key, HashText(notice));
-		key = Mix(key, static_cast<UINT64>(noticeColor));
-		// The HUD contributes its version, not its bytes: the version only
-		// moves when the writer published a different report.
+		key = Mix(key, static_cast<UINT64>(notices.size()));
+		for (const DX12OverlayNotice &n : notices) {
+			key = Mix(key, HashText(n.text.c_str()));
+			key = Mix(key, static_cast<UINT64>(n.color));
+		}
 		key = Mix(key, DX12ProfilingHud::IsEnabled() ? reportVersion + 1 : 0);
-		// Width and height matter even though the geometry is in pixels: the
-		// centred hunting text is laid out from the back-buffer width.
 		key = Mix(key, (static_cast<UINT64>(width) << 32) | height);
 		key = Mix(key, static_cast<UINT64>(mHudRowPad));
 		return key;
@@ -1287,37 +1518,30 @@ float4 PSMain(PSIn input) : SV_TARGET
 	// Emits the whole frame's geometry and returns the index count to draw.
 	UINT BuildVertices(
 		const wchar_t *text, bool hunting,
-		const wchar_t *notice, COLORREF noticeColor,
+		const std::vector<DX12OverlayNotice> &notices,
 		const char *report, size_t reportLength)
 	{
 		float y = kTextMarginY;
 
-		// The panel is drawn first so the text it carries lands on top, and so
-		// the hunting text below it can start after the panel's full height.
 		if (reportLength)
 			y = EmitProfilingPanel(report, reportLength, kTextMarginY, hunting);
 
 		if (hunting) {
 			if (y > kTextMarginY)
 				y += kLineGap;
-			y = EmitLinesCentered(text, y, kHuntGreen);
-			if (notice && notice[0]) {
-				float noticeColor4[4];
-				ColorFromRef(noticeColor, noticeColor4);
-				y = EmitLinesLeft(notice, y + kLineGap, noticeColor4);
-			}
+			y = EmitLinesCentered(text, y, kHuntGreen, true);
+			if (!notices.empty())
+				y = EmitNoticeStack(notices, y + kLineGap);
 			EmitLineCentered(L"Shader Hunting Mode (DX12)",
-				mBackH - 2.0f * (mCellH + kLineGap) - kTextMarginY, kHuntGreen);
+				mBackH - 2.0f * (mCellH + kLineGap) - kTextMarginY, kHuntGreen, true);
 			EmitLineCentered(
 				L"Num0 off | 1/2 4/5 7/8 / * prev/next PS VS IB VB | 3 6 9 - copy hash | "
 				L".+1/2/3 CS | Num+ done | F8 frame F9 shaders F10 reload | F11 profiling",
-				mBackH - (mCellH + kLineGap) - kTextMarginY, kHuntDim);
-		} else if (notice && notice[0]) {
+				mBackH - (mCellH + kLineGap) - kTextMarginY, kHuntDim, true);
+		} else if (!notices.empty()) {
 			if (y > kTextMarginY)
 				y += kLineGap;
-			float noticeColor4[4];
-			ColorFromRef(noticeColor, noticeColor4);
-			EmitLinesLeft(notice, y, noticeColor4);
+			EmitNoticeStack(notices, y);
 		}
 
 		return mVertices.empty()
@@ -1333,7 +1557,18 @@ float4 PSMain(PSIn input) : SV_TARGET
 	// Kept alive for the object's lifetime on purpose: the atlas copy reads it
 	// on the GPU, so it must outlive the submission that retired the fence.
 	ID3D12Resource *mFontUploadBuffer = nullptr;
+	uint8_t *mFontUploadData = nullptr;
+	UINT mFontUploadRowPitch = 0;
 	ID3D12Resource *mFontTexture = nullptr;
+	HDC mDynamicDc = nullptr;
+	HFONT mDynamicFont = nullptr;
+	HBITMAP mDynamicBitmap = nullptr;
+	void *mDynamicBits = nullptr;
+	UINT mDynCellW = 0;
+	UINT mDynCellH = 0;
+	UINT mNextDynamicSlot = 0;
+	std::unordered_map<wchar_t, DynamicGlyphEntry> mDynamicGlyphs;
+	std::vector<PendingGlyphUpload> mPendingGlyphUploads;
 	ID3D12DescriptorHeap *mSrvHeap = nullptr;
 	ID3D12Fence *mFence = nullptr;
 	void *mVertexData = nullptr;
@@ -1402,13 +1637,8 @@ float4 PSMain(PSIn input) : SV_TARGET
 
 bool DX12NativeOverlayHasContent()
 {
-	// Two atomic reads: the hunting flag and the notice slot. Callers use this
-	// to skip resolving a device, a queue and a command list on a frame that
-	// would draw nothing.
 	const bool hunting = DX12HuntIsEnabled();
-	wchar_t notice[512] = {};
-	const bool hasNotice =
-		DX12OverlayStatusState::GetTransientStatus(notice, ARRAYSIZE(notice), nullptr);
+	const bool hasNotice = DX12OverlayStatusState::HasActiveNotices();
 	return DX12InGameTextOverlay::HasContent(hunting, hasNotice);
 }
 
@@ -1443,15 +1673,11 @@ UINT DX12NativeOverlayRecord(
 		return 0;
 
 	const bool hunting = DX12HuntIsEnabled();
-	wchar_t notice[512] = {};
-	COLORREF noticeColor = RGB(0, 255, 0);
-	const bool hasNotice =
-		DX12OverlayStatusState::GetTransientStatus(notice, ARRAYSIZE(notice), &noticeColor);
+	std::vector<DX12OverlayNotice> notices;
+	const bool hasNotice = DX12OverlayStatusState::CollectActiveNotices(notices);
 	if (!DX12InGameTextOverlay::HasContent(hunting, hasNotice))
 		return 0;
 
-	// Frame-boundary breadcrumb: the freeze watchdog reports the last stage
-	// this process entered, so an overlay-side stall names itself in the log.
 	DX12MarkStage("hunt_overlay_begin");
 
 	ID3D12Device *device = nullptr;
@@ -1468,10 +1694,74 @@ UINT DX12NativeOverlayRecord(
 
 	const UINT drawn = overlay->Record(
 		commandList, swapChain, queue, rtv, format, width, height,
-		text, hunting, hasNotice ? notice : nullptr, noticeColor);
+		text, hunting, notices);
 	DX12MarkStage("hunt_overlay_done");
 	return drawn;
 }
+
+#if defined(PROJECTBUNNY_DX12_AUDIT)
+bool DX12NativeOverlayRasterizeGlyphForAudit(
+	wchar_t ch, UINT *outWidth, UINT *outHeight, UINT *outNonZeroPixels)
+{
+	HDC screen = GetDC(nullptr);
+	HDC dc = CreateCompatibleDC(screen);
+	ReleaseDC(nullptr, screen);
+	if (!dc)
+		return false;
+	HFONT font = CreateFontW(
+		-16, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+		OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+		DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
+	if (!font) {
+		DeleteDC(dc);
+		return false;
+	}
+	HGDIOBJ oldFont = SelectObject(dc, font);
+	TEXTMETRICW tm = {};
+	GetTextMetricsW(dc, &tm);
+	const UINT w = static_cast<UINT>(tm.tmAveCharWidth > 0 ? tm.tmAveCharWidth * 2 : 16);
+	const UINT h = static_cast<UINT>(tm.tmHeight + tm.tmExternalLeading > 0 ? tm.tmHeight + tm.tmExternalLeading : 16);
+	BITMAPINFO bmi = {};
+	bmi.bmiHeader.biSize = sizeof(bmi.bmiHeader);
+	bmi.bmiHeader.biWidth = static_cast<LONG>(w);
+	bmi.bmiHeader.biHeight = -static_cast<LONG>(h);
+	bmi.bmiHeader.biPlanes = 1;
+	bmi.bmiHeader.biBitCount = 32;
+	bmi.bmiHeader.biCompression = BI_RGB;
+	void *bits = nullptr;
+	HBITMAP bmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+	if (!bmp || !bits) {
+		SelectObject(dc, oldFont);
+		DeleteObject(font);
+		DeleteDC(dc);
+		return false;
+	}
+	HGDIOBJ oldBmp = SelectObject(dc, bmp);
+	RECT fill = { 0, 0, static_cast<LONG>(w), static_cast<LONG>(h) };
+	FillRect(dc, &fill, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+	SetTextColor(dc, RGB(255, 255, 255));
+	SetBkMode(dc, TRANSPARENT);
+	ExtTextOutW(dc, 0, 0, ETO_CLIPPED, &fill, &ch, 1, nullptr);
+	const uint8_t *px = static_cast<const uint8_t *>(bits);
+	UINT nonZero = 0;
+	for (UINT i = 0; i < w * h; ++i) {
+		if (px[i * 4 + 2] > 0)
+			++nonZero;
+	}
+	if (outWidth)
+		*outWidth = w;
+	if (outHeight)
+		*outHeight = h;
+	if (outNonZeroPixels)
+		*outNonZeroPixels = nonZero;
+	SelectObject(dc, oldBmp);
+	DeleteObject(bmp);
+	SelectObject(dc, oldFont);
+	DeleteObject(font);
+	DeleteDC(dc);
+	return true;
+}
+#endif
 
 void DX12NativeOverlayOnSubmitted(IDXGISwapChain *swapChain, ID3D12CommandQueue *queue)
 {

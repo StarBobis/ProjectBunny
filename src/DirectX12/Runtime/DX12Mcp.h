@@ -28,6 +28,13 @@ std::string CommandLists(unsigned offset);
 std::string CommandList(std::wstring_view name, unsigned offset);
 std::string ModResources(unsigned offset);
 std::string CustomBuffer(std::wstring_view name, UINT64 offset, unsigned length);
+std::string Shaders(unsigned offset);
+std::string Shader(UINT64 id);
+std::string Customs(unsigned offset);
+std::string Custom(std::wstring_view name, UINT64 offset, unsigned length);
+#if defined(PROJECTBUNNY_DX12_AUDIT)
+std::string DispatchForAudit(std::string_view request, IDXGISwapChain *swapChain = nullptr);
+#endif
 
 extern std::atomic<bool> Tracing;
 extern std::atomic<UINT64> LiveCaptureId;
@@ -53,5 +60,7 @@ std::string ArmTrace(unsigned frames, bool stacks, bool samples);
 std::string TraceStatus();
 std::string StopTrace();
 std::string TraceEvents(UINT64 id, unsigned offset);
+std::string TraceEvent(UINT64 id, unsigned event);
+std::string TraceChain(UINT64 id, unsigned event);
 std::string TraceBytes(UINT64 id, unsigned event);
 }

@@ -166,11 +166,15 @@ static bool ShouldExcludeRecursive(const std::wstring &name, const std::vector<s
 	return compiled.Matches(name);
 }
 
-static bool ReadFileText(const std::wstring &path, std::wstring *text)
+static bool ReadFileText(
+	const std::wstring &path, std::wstring *text,
+	std::wstring *outError = nullptr, std::vector<std::wstring> *outWarnings = nullptr)
 {
 	if (!text)
 		return false;
 	text->clear();
+	if (outError)
+		outError->clear();
 
 	FILE *file = _wfsopen(path.c_str(), L"rb", _SH_DENYNO);
 	if (!file)
@@ -190,6 +194,14 @@ static bool ReadFileText(const std::wstring &path, std::wstring *text)
 	if (fclose(file) != 0 || read != bytes.size())
 		return false;
 
+	if (bytes.size() >= 2 &&
+		((static_cast<unsigned char>(bytes[0]) == 0xff && static_cast<unsigned char>(bytes[1]) == 0xfe) ||
+		 (static_cast<unsigned char>(bytes[0]) == 0xfe && static_cast<unsigned char>(bytes[1]) == 0xff))) {
+		if (outError)
+			*outError = L"UTF-16 encoded ini files are not supported (re-save as UTF-8): " + path;
+		return false;
+	}
+
 	if (bytes.size() >= 3 &&
 	    static_cast<unsigned char>(bytes[0]) == 0xef &&
 	    static_cast<unsigned char>(bytes[1]) == 0xbb &&
@@ -204,6 +216,25 @@ static bool ReadFileText(const std::wstring &path, std::wstring *text)
 		codePage, MB_ERR_INVALID_CHARS, bytes.data(),
 		static_cast<int>(bytes.size()), nullptr, 0);
 	if (length <= 0) {
+		if (outWarnings) {
+			size_t invalidLine = 1;
+			size_t lineStart = 0;
+			for (size_t lineNum = 1; lineStart < bytes.size(); ++lineNum) {
+				size_t lineEnd = bytes.find('\n', lineStart);
+				if (lineEnd == std::string::npos)
+					lineEnd = bytes.size();
+				const size_t lineLen = lineEnd - lineStart;
+				if (lineLen > 0 && MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+						bytes.data() + lineStart, static_cast<int>(lineLen), nullptr, 0) <= 0) {
+					invalidLine = lineNum;
+					break;
+				}
+				lineStart = lineEnd < bytes.size() ? lineEnd + 1 : bytes.size();
+			}
+			outWarnings->push_back(
+				path + L":" + std::to_wstring(invalidLine) +
+				L" invalid UTF-8 byte sequence; falling back to system ANSI code page");
+		}
 		codePage = CP_ACP;
 		length = MultiByteToWideChar(
 			codePage, 0, bytes.data(), static_cast<int>(bytes.size()),
@@ -371,8 +402,9 @@ static void LoadFile(const std::wstring &path, const std::wstring &iniNamespace,
 	}
 
 	std::wstring text;
-	if (!MigotoIniLoaderPath::ReadFileText(path, &text)) {
-		state->errors.push_back(L"unable to load ini: " + path);
+	std::wstring readError;
+	if (!MigotoIniLoaderPath::ReadFileText(path, &text, &readError, &state->warnings)) {
+		state->errors.push_back(!readError.empty() ? std::move(readError) : (L"unable to load ini: " + path));
 		return;
 	}
 
@@ -659,6 +691,9 @@ class MigotoConfigLocator
 {
 public:
 	static std::wstring FindDefaultConfigPath(HINSTANCE module);
+	static std::wstring DetectConflictingConfigPath(const wchar_t *activeConfigPath, HINSTANCE module);
+	static std::wstring DetectConflictingConfigPaths(
+		const wchar_t *activeConfigPath, const wchar_t *exeDir, const wchar_t *moduleDir);
 };
 
 
@@ -744,6 +779,42 @@ inline std::wstring MigotoConfigLocator::FindDefaultConfigPath(HINSTANCE module)
 	}
 
 	return L"d3dx.ini";
+}
+
+inline std::wstring MigotoConfigLocator::DetectConflictingConfigPaths(
+	const wchar_t *activeConfigPath, const wchar_t *exeDir, const wchar_t *moduleDir)
+{
+	if (!activeConfigPath || !activeConfigPath[0])
+		return {};
+	const std::wstring activeCanonical = MigotoIniLoaderPath::CanonicalPath(activeConfigPath);
+	auto checkDir = [&](const wchar_t *dir) -> std::wstring {
+		if (!dir || !dir[0])
+			return {};
+		std::wstring candidate = MigotoIniLoaderPath::JoinPath(dir, L"d3dx.ini");
+		if (candidate.empty() || !PathFileExistsW(candidate.c_str()))
+			return {};
+		const std::wstring candCanonical = MigotoIniLoaderPath::CanonicalPath(candidate);
+		if (!candCanonical.empty() && _wcsicmp(candCanonical.c_str(), activeCanonical.c_str()) != 0)
+			return candidate;
+		return {};
+	};
+	if (std::wstring conflict = checkDir(exeDir); !conflict.empty())
+		return conflict;
+	if (std::wstring conflict = checkDir(moduleDir); !conflict.empty())
+		return conflict;
+	return {};
+}
+
+inline std::wstring MigotoConfigLocator::DetectConflictingConfigPath(
+	const wchar_t *activeConfigPath, HINSTANCE module)
+{
+	wchar_t exeDir[MAX_PATH] = {};
+	if (GetModuleFileNameW(nullptr, exeDir, MAX_PATH))
+		PathRemoveFileSpecW(exeDir);
+	wchar_t modDir[MAX_PATH] = {};
+	if (module && GetModuleFileNameW(module, modDir, MAX_PATH))
+		PathRemoveFileSpecW(modDir);
+	return DetectConflictingConfigPaths(activeConfigPath, exeDir, modDir);
 }
 
 

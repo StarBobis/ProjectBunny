@@ -2698,3 +2698,118 @@ bool DX12HuntWriteSnapshotJpeg(IDXGISwapChain *swapChain, const std::wstring &fu
 	readback->Unmap(0, &noWrite);
 	return ok;
 }
+
+namespace DX12Mcp
+{
+struct DX12McpShaderCatalogEntry
+{
+	UINT64 id = 0;
+	std::string key;
+	std::string stage;
+	uint64_t hash = 0;
+	UINT64 firstPsoIndex = 0;
+	UINT64 useCount = 0;
+	size_t bytes = 0;
+	std::string model;
+};
+
+std::string Shaders(unsigned offset)
+{
+	std::vector<DX12McpShaderCatalogEntry> sorted;
+	AcquireSRWLockShared(&gDumpLock);
+	sorted.reserve(gShaders.size());
+	for (const auto &[key, rec] : gShaders) {
+		DX12McpShaderCatalogEntry e;
+		e.key = key;
+		e.stage = rec.stage;
+		e.hash = rec.hash;
+		e.firstPsoIndex = rec.firstPsoIndex;
+		e.useCount = rec.useCount;
+		e.bytes = rec.bytecode.size();
+		if (!rec.bytecode.empty()) {
+			D3D12_SHADER_BYTECODE bc{ rec.bytecode.data(), rec.bytecode.size() };
+			GetShaderModel(bc, &e.model);
+		}
+		sorted.push_back(std::move(e));
+	}
+	ReleaseSRWLockShared(&gDumpLock);
+
+	std::sort(sorted.begin(), sorted.end(),
+		[](const DX12McpShaderCatalogEntry &a, const DX12McpShaderCatalogEntry &b) {
+			if (a.firstPsoIndex != b.firstPsoIndex)
+				return a.firstPsoIndex < b.firstPsoIndex;
+			return a.key < b.key;
+		});
+	for (size_t i = 0; i < sorted.size(); ++i)
+		sorted[i].id = static_cast<UINT64>(i + 1);
+
+	const size_t total = sorted.size();
+	size_t end = (std::min)(size_t{ offset }, total);
+	std::string out = "{\"total\":" + std::to_string(total) + ",\"shaders\":[";
+	for (const size_t limit = (std::min)(total, end + 48); end < limit; ++end) {
+		const DX12McpShaderCatalogEntry &e = sorted[end];
+		char hashHex[17] = {};
+		sprintf_s(hashHex, "%016llx", static_cast<unsigned long long>(e.hash));
+		std::string item = "{\"shader_id\":" + std::to_string(e.id) +
+			",\"stage\":" + Quote(e.stage) +
+			",\"hash\":" + Quote(hashHex) +
+			",\"model\":" + Quote(e.model) +
+			",\"first_pso\":" + std::to_string(e.firstPsoIndex) +
+			",\"uses\":" + std::to_string(e.useCount) +
+			",\"bytes\":" + std::to_string(e.bytes) + "}";
+		if (out.size() + item.size() > 48 * 1024)
+			break;
+		if (end != offset)
+			out += ',';
+		out += item;
+	}
+	return out + "],\"next_offset\":" + std::to_string(end) + "}";
+}
+
+std::string Shader(UINT64 id)
+{
+	if (id == 0)
+		return Error("Unknown shader id.");
+	std::vector<std::pair<std::string, ShaderRecord>> sorted;
+	AcquireSRWLockShared(&gDumpLock);
+	sorted.reserve(gShaders.size());
+	for (const auto &[key, rec] : gShaders)
+		sorted.emplace_back(key, rec);
+	ReleaseSRWLockShared(&gDumpLock);
+
+	std::sort(sorted.begin(), sorted.end(), [](const auto &a, const auto &b) {
+		if (a.second.firstPsoIndex != b.second.firstPsoIndex)
+			return a.second.firstPsoIndex < b.second.firstPsoIndex;
+		return a.first < b.first;
+	});
+	if (id > sorted.size())
+		return Error("Unknown shader id.");
+	const ShaderRecord &rec = sorted[static_cast<size_t>(id - 1)].second;
+	std::string model;
+	if (!rec.bytecode.empty()) {
+		D3D12_SHADER_BYTECODE bc{ rec.bytecode.data(), rec.bytecode.size() };
+		GetShaderModel(bc, &model);
+	}
+	char hashHex[17] = {};
+	sprintf_s(hashHex, "%016llx", static_cast<unsigned long long>(rec.hash));
+	// Encode bytecode preview as lowercase hex (capped to stay under pipe budget).
+	constexpr char kHex[] = "0123456789abcdef";
+	const size_t maxEncodedBytes = (std::min)(rec.bytecode.size(), size_t{ 20 * 1024 });
+	std::string hexBytes;
+	hexBytes.reserve(maxEncodedBytes * 2);
+	for (size_t i = 0; i < maxEncodedBytes; ++i) {
+		const uint8_t b = rec.bytecode[i];
+		hexBytes.push_back(kHex[b >> 4]);
+		hexBytes.push_back(kHex[b & 0x0f]);
+	}
+	return "{\"shader_id\":" + std::to_string(id) +
+		",\"stage\":" + Quote(rec.stage) +
+		",\"hash\":" + Quote(hashHex) +
+		",\"model\":" + Quote(model) +
+		",\"first_pso\":" + std::to_string(rec.firstPsoIndex) +
+		",\"uses\":" + std::to_string(rec.useCount) +
+		",\"bytes\":" + std::to_string(rec.bytecode.size()) +
+		",\"bytecode_hex\":" + Quote(hexBytes) +
+		",\"truncated\":" + (maxEncodedBytes < rec.bytecode.size() ? "true" : "false") + "}";
+}
+} // namespace DX12Mcp

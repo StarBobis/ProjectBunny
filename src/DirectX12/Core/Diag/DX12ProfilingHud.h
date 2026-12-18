@@ -29,9 +29,22 @@
 
 #include <Windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <stddef.h>
+#include <string>
+#include <string_view>
 #include <string.h>
+#include <unordered_map>
+#include <vector>
+
+struct DX12ProfilingCommandEntry
+{
+	std::string label;
+	LONG64 calls = 0;
+	LONG64 totalUs = 0;
+	LONG64 maxUs = 0;
+};
 
 // ============================================================================
 // Build stamp.
@@ -222,6 +235,8 @@ public:
 		Overview,
 		Buckets,
 		Counters,
+		TopCommandLists,
+		TopCommands,
 
 		ModeCount,
 	};
@@ -292,6 +307,20 @@ public:
 			static_cast<LONG>(Mode::Off);
 	}
 
+	static bool IsCommandProfilingActive()
+	{
+		const LONG m = sMode.load(std::memory_order_relaxed);
+		return m == static_cast<LONG>(Mode::TopCommandLists) ||
+			m == static_cast<LONG>(Mode::TopCommands);
+	}
+
+	static void SetMode(Mode mode)
+	{
+		const LONG raw = static_cast<LONG>(mode);
+		if (raw >= 0 && raw < static_cast<LONG>(Mode::ModeCount))
+			sMode.store(raw, std::memory_order_relaxed);
+	}
+
 	static bool IsFrozen()
 	{
 		return sFrozen.load(std::memory_order_relaxed) != 0;
@@ -351,10 +380,12 @@ public:
 	static const char *ModeName(Mode mode)
 	{
 		switch (mode) {
-		case Mode::Overview: return "Overview";
-		case Mode::Buckets:  return "Buckets";
-		case Mode::Counters: return "Counters";
-		default:             return "Off";
+		case Mode::Overview:        return "Overview";
+		case Mode::Buckets:         return "Buckets";
+		case Mode::Counters:        return "Counters";
+		case Mode::TopCommandLists: return "TopCommandLists";
+		case Mode::TopCommands:     return "TopCommands";
+		default:                    return "Off";
 		}
 	}
 
@@ -440,7 +471,122 @@ public:
 		return value > 0 ? static_cast<UINT64>(value) : 0;
 	}
 
+	static size_t CopyCurrentReport(char *out, size_t outCapacity)
+	{
+		if (!out || outCapacity == 0)
+			return 0;
+		out[0] = '\0';
+		AcquireSRWLockShared(&sLock);
+		size_t copy = sLength;
+		if (copy >= outCapacity)
+			copy = outCapacity - 1;
+		if (copy > 0)
+			memcpy(out, sText, copy);
+		out[copy] = '\0';
+		ReleaseSRWLockShared(&sLock);
+		return copy;
+	}
+
+	static void RecordCommandListSample(std::wstring_view name, LONG64 us)
+	{
+		if (!IsCommandProfilingActive() || name.empty())
+			return;
+		RecordCommandBucket(sCmdListLock, sCmdLists, NarrowAscii(name), us);
+	}
+
+	static void RecordCommandSample(std::wstring_view section, std::wstring_view rawLine, LONG64 us)
+	{
+		if (!IsCommandProfilingActive() || rawLine.empty())
+			return;
+		std::string key;
+		if (!section.empty()) {
+			key = NarrowAscii(section);
+			key += ": ";
+		}
+		key += NarrowAscii(rawLine);
+		RecordCommandBucket(sCmdLock, sCommands, key, us);
+	}
+
+	static void DrainCommandLists(std::vector<DX12ProfilingCommandEntry> &out)
+	{
+		DrainCommandBuckets(sCmdListLock, sCmdLists, out);
+	}
+
+	static void DrainCommands(std::vector<DX12ProfilingCommandEntry> &out)
+	{
+		DrainCommandBuckets(sCmdLock, sCommands, out);
+	}
+
+	static void ClearCommandSamples()
+	{
+		AcquireSRWLockExclusive(&sCmdListLock);
+		sCmdLists.clear();
+		ReleaseSRWLockExclusive(&sCmdListLock);
+		AcquireSRWLockExclusive(&sCmdLock);
+		sCommands.clear();
+		ReleaseSRWLockExclusive(&sCmdLock);
+	}
+
 private:
+	static std::string NarrowAscii(std::wstring_view text)
+	{
+		std::string out;
+		out.reserve(text.size());
+		for (wchar_t ch : text) {
+			if (ch >= 32 && ch <= 126)
+				out.push_back(static_cast<char>(ch));
+			else if (ch == L'\t' || ch == L'\r' || ch == L'\n')
+				out.push_back(' ');
+			else
+				out.push_back('?');
+		}
+		return out;
+	}
+
+	static void RecordCommandBucket(
+		SRWLOCK &lock,
+		std::unordered_map<std::string, DX12ProfilingCommandEntry> &map,
+		const std::string &label,
+		LONG64 us)
+	{
+		if (us < 0)
+			us = 0;
+		AcquireSRWLockExclusive(&lock);
+		auto &entry = map[label];
+		if (entry.label.empty())
+			entry.label = label;
+		++entry.calls;
+		entry.totalUs += us;
+		if (us > entry.maxUs)
+			entry.maxUs = us;
+		ReleaseSRWLockExclusive(&lock);
+	}
+
+	static void DrainCommandBuckets(
+		SRWLOCK &lock,
+		std::unordered_map<std::string, DX12ProfilingCommandEntry> &map,
+		std::vector<DX12ProfilingCommandEntry> &out)
+	{
+		out.clear();
+		std::unordered_map<std::string, DX12ProfilingCommandEntry> drained;
+		AcquireSRWLockExclusive(&lock);
+		drained.swap(map);
+		ReleaseSRWLockExclusive(&lock);
+		out.reserve(drained.size());
+		for (auto &[k, v] : drained)
+			out.push_back(std::move(v));
+		std::sort(out.begin(), out.end(),
+			[](const DX12ProfilingCommandEntry &a, const DX12ProfilingCommandEntry &b) {
+				if (a.totalUs != b.totalUs)
+					return a.totalUs > b.totalUs;
+				return a.calls > b.calls;
+			});
+	}
+
+	inline static SRWLOCK sCmdListLock = SRWLOCK_INIT;
+	inline static std::unordered_map<std::string, DX12ProfilingCommandEntry> sCmdLists;
+	inline static SRWLOCK sCmdLock = SRWLOCK_INIT;
+	inline static std::unordered_map<std::string, DX12ProfilingCommandEntry> sCommands;
 	inline static SRWLOCK sLock = SRWLOCK_INIT;
 	inline static char sText[kTextBytes] = {};
 	inline static size_t sLength = 0;

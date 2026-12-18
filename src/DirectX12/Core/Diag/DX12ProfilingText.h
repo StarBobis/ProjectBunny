@@ -546,7 +546,9 @@ public:
 	static size_t Format(
 		char *out, size_t capacity, DX12ProfilingHud::Mode mode,
 		const DX12ProfilingWindow &window,
-		const DX12ProfilingRow *rows, UINT rowCount);
+		const DX12ProfilingRow *rows, UINT rowCount,
+		const DX12ProfilingCommandEntry *commandLists = nullptr, UINT commandListCount = 0,
+		const DX12ProfilingCommandEntry *commands = nullptr, UINT commandCount = 0);
 
 private:
 	using Layout = DX12ProfilingLayout;
@@ -658,6 +660,9 @@ private:
 	static void FormatCounters(
 		Emitter &e, const Page &page, const DX12ProfilingWindow &window,
 		const DX12ProfilingRow *rows, UINT rowCount);
+	static void FormatTopCommandEntries(
+		Emitter &e, const Page &page, const DX12ProfilingWindow &window,
+		const char *heading, const DX12ProfilingCommandEntry *entries, UINT entryCount);
 
 	static void BuildTimeTable(
 		Column &column, const DX12ProfilingWindow &window,
@@ -1961,6 +1966,41 @@ inline void DX12ProfilingText::FormatCounters(
 	EmitColumns(e, &left, &middle, &right);
 }
 
+inline void DX12ProfilingText::FormatTopCommandEntries(
+	Emitter &e, const Page &page, const DX12ProfilingWindow &window,
+	const char *heading, const DX12ProfilingCommandEntry *entries, UINT entryCount)
+{
+	PageTitle(e, window);
+	UnitsLegend(e);
+
+	e.Line("%s (ranked by total time)", heading ? heading : "Top commands");
+	if (!entries || entryCount == 0) {
+		e.Line("  (no command samples recorded in this window)");
+		return;
+	}
+
+	const UINT maxRows = static_cast<UINT>(page.rows > 1 ? page.rows - 1 : 1);
+	const UINT total = entryCount < maxRows ? entryCount : maxRows;
+	// Full-width lines so long command list / INI command labels are not chopped to a narrow 1/3 column.
+	constexpr int kMetricsChars = 24; // " %8s %7s %6s"
+	const int nameW = e.lineChars > kMetricsChars + 12
+		? (e.lineChars - kMetricsChars < 120 ? e.lineChars - kMetricsChars : 120)
+		: 12;
+	for (UINT i = 0; i < total && !e.Full(); ++i) {
+		const DX12ProfilingCommandEntry &entry = entries[i];
+		char rateUs[16] = {};
+		char rateCalls[16] = {};
+		char maxUs[16] = {};
+		FormatUsRate(rateUs, sizeof(rateUs), entry.totalUs, window.WindowMs());
+		FormatRate(rateCalls, sizeof(rateCalls), entry.calls, window.WindowMs());
+		FormatUsCompact(maxUs, sizeof(maxUs), entry.maxUs);
+		e.Line("%-*.*s %8s %7s %6s",
+			nameW, nameW,
+			entry.label.empty() ? "?" : entry.label.c_str(),
+			rateUs, rateCalls, maxUs);
+	}
+}
+
 
 // Domain of a bucket name: the prefix up to the first dot, which is what the
 // section headers on page 2 group by. Names without a dot are plain scopes.
@@ -1977,7 +2017,9 @@ inline const char *DX12ProfilingText::DomainOf(const char *name)
 inline size_t DX12ProfilingText::Format(
 	char *out, size_t capacity, DX12ProfilingHud::Mode mode,
 	const DX12ProfilingWindow &window,
-	const DX12ProfilingRow *rows, UINT rowCount)
+	const DX12ProfilingRow *rows, UINT rowCount,
+	const DX12ProfilingCommandEntry *commandLists, UINT commandListCount,
+	const DX12ProfilingCommandEntry *commands, UINT commandCount)
 {
 	if (!out || capacity < 64)
 		return 0;
@@ -2025,6 +2067,12 @@ inline size_t DX12ProfilingText::Format(
 		break;
 	case DX12ProfilingHud::Mode::Counters:
 		FormatCounters(e, page, window, rows, rowCount);
+		break;
+	case DX12ProfilingHud::Mode::TopCommandLists:
+		FormatTopCommandEntries(e, page, window, "Top CommandLists", commandLists, commandListCount);
+		break;
+	case DX12ProfilingHud::Mode::TopCommands:
+		FormatTopCommandEntries(e, page, window, "Top Commands", commands, commandCount);
 		break;
 	default:
 		return 0;

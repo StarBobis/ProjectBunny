@@ -277,6 +277,7 @@ public:
 			previous.swap(it->second);
 			sFakeBackBuffers.erase(it);
 		}
+		sFakeSwapChainActive.erase(swapChain);
 		sHasAnyFakeBackBuffers.store(!sFakeBackBuffers.empty(), std::memory_order_release);
 		ReleaseSRWLockExclusive(&sFakeBbLock);
 		for (ID3D12Resource *res : previous) {
@@ -303,6 +304,29 @@ public:
 		}
 		ReleaseSRWLockShared(&sFakeBbLock);
 		return *outBuffer != nullptr;
+	}
+
+	static void SetFakeSwapChainActive(IDXGISwapChain *swapChain, bool active)
+	{
+		if (!swapChain)
+			return;
+		AcquireSRWLockExclusive(&sFakeBbLock);
+		if (active)
+			sFakeSwapChainActive[swapChain] = true;
+		else
+			sFakeSwapChainActive.erase(swapChain);
+		ReleaseSRWLockExclusive(&sFakeBbLock);
+	}
+
+	static bool IsFakeSwapChainActive(IDXGISwapChain *swapChain)
+	{
+		if (!swapChain)
+			return false;
+		AcquireSRWLockShared(&sFakeBbLock);
+		const auto it = sFakeSwapChainActive.find(swapChain);
+		const bool active = (it != sFakeSwapChainActive.end() && it->second);
+		ReleaseSRWLockShared(&sFakeBbLock);
+		return active;
 	}
 
 private:
@@ -334,4 +358,5 @@ private:
 	inline static std::atomic<bool> sHasAnyFakeBackBuffers{ false };
 	inline static SRWLOCK sFakeBbLock = SRWLOCK_INIT;
 	inline static std::unordered_map<IDXGISwapChain*, std::vector<ID3D12Resource*>> sFakeBackBuffers;
+	inline static std::unordered_map<IDXGISwapChain*, bool> sFakeSwapChainActive;
 };

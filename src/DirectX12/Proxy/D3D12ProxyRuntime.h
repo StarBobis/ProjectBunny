@@ -35,6 +35,85 @@ public:
 		UINT_PTR a5 = 0, UINT_PTR a6 = 0, UINT_PTR a7 = 0, UINT_PTR a8 = 0);
 	static void Initialize(HINSTANCE module);
 	static void Shutdown();
+
+	// Resolves [System] proxy_d3d12 from `configPath` (relative to modulePath's
+	// directory if not absolute), guarding against self-load recursion and
+	// falling back to System32\d3d12.dll when absent, invalid, or pointing at self.
+	static bool ResolveTargetPath(
+		const wchar_t *modulePath, const wchar_t *configPath,
+		std::wstring *outPath, bool *outUsedCustom = nullptr, bool *outBlockedSelf = nullptr)
+	{
+		if (outUsedCustom)
+			*outUsedCustom = false;
+		if (outBlockedSelf)
+			*outBlockedSelf = false;
+		if (!outPath)
+			return false;
+		outPath->clear();
+
+		wchar_t sysDir[MAX_PATH] = {};
+		if (!GetSystemDirectoryW(sysDir, MAX_PATH))
+			return false;
+		std::wstring fallback = sysDir;
+		if (!fallback.empty() && fallback.back() != L'\\')
+			fallback.push_back(L'\\');
+		fallback += L"d3d12.dll";
+
+		auto canonicalize = [](const std::wstring &raw) -> std::wstring {
+			wchar_t full[MAX_PATH] = {};
+			const DWORD len = GetFullPathNameW(raw.c_str(), MAX_PATH, full, nullptr);
+			return (len > 0 && len < MAX_PATH) ? std::wstring(full) : raw;
+		};
+
+		std::wstring selfCanonical;
+		std::wstring baseDir;
+		if (modulePath && modulePath[0]) {
+			selfCanonical = canonicalize(modulePath);
+			const size_t slash = selfCanonical.find_last_of(L"\\/");
+			if (slash != std::wstring::npos)
+				baseDir = selfCanonical.substr(0, slash);
+		}
+
+		std::wstring iniPath;
+		if (configPath && configPath[0]) {
+			iniPath = configPath;
+		} else if (!baseDir.empty()) {
+			iniPath = baseDir + L"\\d3dx.ini";
+		}
+
+		if (!iniPath.empty()) {
+			wchar_t rawProxy[MAX_PATH] = {};
+			const DWORD read = GetPrivateProfileStringW(
+				L"System", L"proxy_d3d12", L"", rawProxy, MAX_PATH, iniPath.c_str());
+			if (read > 0) {
+				std::wstring candidate = rawProxy;
+				while (!candidate.empty() && (candidate.front() == L' ' || candidate.front() == L'\t' || candidate.front() == L'"'))
+					candidate.erase(candidate.begin());
+				while (!candidate.empty() && (candidate.back() == L' ' || candidate.back() == L'\t' || candidate.back() == L'"'))
+					candidate.pop_back();
+				if (!candidate.empty()) {
+					const bool isAbsolute =
+						(candidate.size() >= 2 && candidate[1] == L':') ||
+						(candidate.size() >= 2 && candidate[0] == L'\\' && candidate[1] == L'\\');
+					if (!isAbsolute && !baseDir.empty())
+						candidate = baseDir + L"\\" + candidate;
+					candidate = canonicalize(candidate);
+					if (!selfCanonical.empty() && _wcsicmp(candidate.c_str(), selfCanonical.c_str()) == 0) {
+						if (outBlockedSelf)
+							*outBlockedSelf = true;
+					} else if (GetFileAttributesW(candidate.c_str()) != INVALID_FILE_ATTRIBUTES) {
+						*outPath = candidate;
+						if (outUsedCustom)
+							*outUsedCustom = true;
+						return true;
+					}
+				}
+			}
+		}
+
+		*outPath = std::move(fallback);
+		return true;
+	}
 };
 
 

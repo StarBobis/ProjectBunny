@@ -11,6 +11,7 @@ public:
 	static void ApplyForCurrentConfig();
 	static void InstallSetWindowPosHookIfNeeded();
 	static void InstallMouseHooksIfNeeded(bool hide);
+	static void Shutdown();
 
 	static BOOL GetCursorInfoBypass(PCURSORINFO pci);
 	static BOOL ScreenToClientBypass(HWND hWnd, LPPOINT lpPoint);
@@ -18,4 +19,5 @@ public:
 
 	static bool IsSetWindowPosHooked();
 	static bool AreMouseHooksInstalled();
+	static HCURSOR TrackedCursor();
 };

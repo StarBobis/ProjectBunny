@@ -25,6 +25,8 @@ std::atomic<bool> gMouseHooksInstalled{ false };
 
 std::atomic<HCURSOR> gCurrentCursor{ nullptr };
 std::atomic<HCURSOR> gInvisibleCursor{ nullptr };
+std::vector<LPVOID> gInstalledMouseTargets;
+LPVOID gInstalledSetWindowPosTarget = nullptr;
 
 FnSetWindowPos gOrigSetWindowPos = nullptr;
 FnSetCursor gOrigSetCursor = nullptr;
@@ -39,18 +41,15 @@ FnDefWindowProcW gOrigDefWindowProcW = nullptr;
 
 HCURSOR CreateInvisibleCursor()
 {
-	static HCURSOR cursor = []() -> HCURSOR {
-		const int width = GetSystemMetrics(SM_CXCURSOR);
-		const int height = GetSystemMetrics(SM_CYCURSOR);
-		if (width <= 0 || height <= 0)
-			return nullptr;
-		const size_t pitch = ((static_cast<size_t>(width) + 31) / 32) * 4;
-		const size_t size = pitch * static_cast<size_t>(height);
-		std::vector<BYTE> andMask(size, 0xFF);
-		std::vector<BYTE> xorMask(size, 0x00);
-		return CreateCursor(GetModuleHandleW(nullptr), 0, 0, width, height, andMask.data(), xorMask.data());
-	}();
-	return cursor;
+	const int width = GetSystemMetrics(SM_CXCURSOR);
+	const int height = GetSystemMetrics(SM_CYCURSOR);
+	if (width <= 0 || height <= 0)
+		return nullptr;
+	const size_t pitch = ((static_cast<size_t>(width) + 31) / 32) * 4;
+	const size_t size = pitch * static_cast<size_t>(height);
+	std::vector<BYTE> andMask(size, 0xFF);
+	std::vector<BYTE> xorMask(size, 0x00);
+	return CreateCursor(GetModuleHandleW(nullptr), 0, 0, width, height, andMask.data(), xorMask.data());
 }
 
 LONG ScaleCoord(LONG value, LONG numerator, LONG denominator)
@@ -190,12 +189,14 @@ BOOL WINAPI HookedSetCursorPos(int X, int Y)
 template <typename Fn>
 LRESULT HandleDefWindowProc(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam, Fn orig)
 {
-	if (Msg == WM_SETCURSOR && DX12DeviceConfig::HideCursor()) {
-		if (HWND parent = GetAncestor(hWnd, GA_PARENT)) {
-			if (LRESULT ret = SendMessageW(parent, Msg, wParam, lParam))
-				return ret;
-		}
-		if (LOWORD(lParam) == HTCLIENT) {
+	if (Msg == WM_SETCURSOR && LOWORD(lParam) == HTCLIENT) {
+		if (HCURSOR cursor = reinterpret_cast<HCURSOR>(GetClassLongPtrW(hWnd, GCLP_HCURSOR)))
+			gCurrentCursor.store(cursor, std::memory_order_relaxed);
+		if (DX12DeviceConfig::HideCursor()) {
+			if (HWND parent = GetAncestor(hWnd, GA_PARENT)) {
+				if (LRESULT ret = SendMessageW(parent, Msg, wParam, lParam))
+					return ret;
+			}
 			if (HCURSOR cursor = reinterpret_cast<HCURSOR>(GetClassLongPtrW(hWnd, GCLP_HCURSOR)))
 				::SetCursor(cursor);
 			return FALSE;
@@ -227,7 +228,8 @@ bool EnsureMinHookInitialized()
 	return false;
 }
 
-bool HookUser32Export(HMODULE user32, const char *exportName, void **origOut, void *detour)
+bool HookUser32Export(
+	HMODULE user32, const char *exportName, void **origOut, void *detour, LPVOID *targetOut = nullptr)
 {
 	if (!EnsureMinHookInitialized())
 		return false;
@@ -238,7 +240,24 @@ bool HookUser32Export(HMODULE user32, const char *exportName, void **origOut, vo
 	if (created != MH_OK && created != MH_ERROR_ALREADY_CREATED)
 		return false;
 	const MH_STATUS enabled = MH_EnableHook(reinterpret_cast<LPVOID>(target));
-	return enabled == MH_OK || enabled == MH_ERROR_ENABLED;
+	if (enabled != MH_OK && enabled != MH_ERROR_ENABLED) {
+		MH_RemoveHook(reinterpret_cast<LPVOID>(target));
+		return false;
+	}
+	if (targetOut)
+		*targetOut = reinterpret_cast<LPVOID>(target);
+	return true;
+}
+
+void RemoveHookTargets(std::vector<LPVOID> &targets)
+{
+	for (LPVOID target : targets) {
+		if (!target)
+			continue;
+		MH_DisableHook(target);
+		MH_RemoveHook(target);
+	}
+	targets.clear();
 }
 
 } // namespace
@@ -263,9 +282,11 @@ void DX12DeviceWindowHooks::InstallSetWindowPosHookIfNeeded()
 		user32 = LoadLibraryW(L"user32.dll");
 	if (!user32)
 		return;
+	LPVOID target = nullptr;
 	if (HookUser32Export(user32, "SetWindowPos",
 			reinterpret_cast<void**>(&gOrigSetWindowPos),
-			reinterpret_cast<void*>(&HookedSetWindowPos))) {
+			reinterpret_cast<void*>(&HookedSetWindowPos), &target)) {
+		gInstalledSetWindowPosTarget = target;
 		gSetWindowPosInstalled.store(true, std::memory_order_release);
 	}
 }
@@ -284,10 +305,13 @@ void DX12DeviceWindowHooks::InstallMouseHooksIfNeeded(bool hide)
 	std::lock_guard<std::mutex> lock(gWindowHookMutex);
 	if (gMouseHooksInstalled.load(std::memory_order_relaxed))
 		return;
-	HCURSOR invisible = CreateInvisibleCursor();
-	if (!invisible)
-		return;
-	gInvisibleCursor.store(invisible, std::memory_order_release);
+	HCURSOR invisible = gInvisibleCursor.load(std::memory_order_acquire);
+	if (!invisible) {
+		invisible = CreateInvisibleCursor();
+		if (!invisible)
+			return;
+		gInvisibleCursor.store(invisible, std::memory_order_release);
+	}
 	gCurrentCursor.store(::GetCursor(), std::memory_order_relaxed);
 
 	HMODULE user32 = GetModuleHandleW(L"user32.dll");
@@ -296,21 +320,71 @@ void DX12DeviceWindowHooks::InstallMouseHooksIfNeeded(bool hide)
 	if (!user32)
 		return;
 
-	bool ok = true;
-	ok &= HookUser32Export(user32, "SetCursor", reinterpret_cast<void**>(&gOrigSetCursor), reinterpret_cast<void*>(&HookedSetCursor));
-	ok &= HookUser32Export(user32, "GetCursor", reinterpret_cast<void**>(&gOrigGetCursor), reinterpret_cast<void*>(&HookedGetCursor));
-	ok &= HookUser32Export(user32, "GetCursorInfo", reinterpret_cast<void**>(&gOrigGetCursorInfo), reinterpret_cast<void*>(&HookedGetCursorInfo));
-	ok &= HookUser32Export(user32, "DefWindowProcA", reinterpret_cast<void**>(&gOrigDefWindowProcA), reinterpret_cast<void*>(&HookedDefWindowProcA));
-	ok &= HookUser32Export(user32, "DefWindowProcW", reinterpret_cast<void**>(&gOrigDefWindowProcW), reinterpret_cast<void*>(&HookedDefWindowProcW));
-	ok &= HookUser32Export(user32, "SetCursorPos", reinterpret_cast<void**>(&gOrigSetCursorPos), reinterpret_cast<void*>(&HookedSetCursorPos));
-	ok &= HookUser32Export(user32, "GetCursorPos", reinterpret_cast<void**>(&gOrigGetCursorPos), reinterpret_cast<void*>(&HookedGetCursorPos));
-	ok &= HookUser32Export(user32, "ScreenToClient", reinterpret_cast<void**>(&gOrigScreenToClient), reinterpret_cast<void*>(&HookedScreenToClient));
-	ok &= HookUser32Export(user32, "GetClientRect", reinterpret_cast<void**>(&gOrigGetClientRect), reinterpret_cast<void*>(&HookedGetClientRect));
+	std::vector<LPVOID> installed;
+	installed.reserve(9);
+	auto installOne = [&](const char *name, void **origOut, void *detour) -> bool {
+		LPVOID target = nullptr;
+		if (!HookUser32Export(user32, name, origOut, detour, &target))
+			return false;
+		installed.push_back(target);
+		return true;
+	};
+
+	const bool ok =
+		installOne("SetCursor", reinterpret_cast<void**>(&gOrigSetCursor), reinterpret_cast<void*>(&HookedSetCursor)) &&
+		installOne("GetCursor", reinterpret_cast<void**>(&gOrigGetCursor), reinterpret_cast<void*>(&HookedGetCursor)) &&
+		installOne("GetCursorInfo", reinterpret_cast<void**>(&gOrigGetCursorInfo), reinterpret_cast<void*>(&HookedGetCursorInfo)) &&
+		installOne("DefWindowProcA", reinterpret_cast<void**>(&gOrigDefWindowProcA), reinterpret_cast<void*>(&HookedDefWindowProcA)) &&
+		installOne("DefWindowProcW", reinterpret_cast<void**>(&gOrigDefWindowProcW), reinterpret_cast<void*>(&HookedDefWindowProcW)) &&
+		installOne("SetCursorPos", reinterpret_cast<void**>(&gOrigSetCursorPos), reinterpret_cast<void*>(&HookedSetCursorPos)) &&
+		installOne("GetCursorPos", reinterpret_cast<void**>(&gOrigGetCursorPos), reinterpret_cast<void*>(&HookedGetCursorPos)) &&
+		installOne("ScreenToClient", reinterpret_cast<void**>(&gOrigScreenToClient), reinterpret_cast<void*>(&HookedScreenToClient)) &&
+		installOne("GetClientRect", reinterpret_cast<void**>(&gOrigGetClientRect), reinterpret_cast<void*>(&HookedGetClientRect));
 	if (ok) {
+		gInstalledMouseTargets = std::move(installed);
 		gMouseHooksInstalled.store(true, std::memory_order_release);
 		if (hide && gOrigSetCursor)
 			gOrigSetCursor(invisible);
+	} else {
+		// Transactional rollback: never leave partially installed hooks behind.
+		RemoveHookTargets(installed);
+		gOrigSetCursor = nullptr;
+		gOrigGetCursor = nullptr;
+		gOrigGetCursorInfo = nullptr;
+		gOrigDefWindowProcA = nullptr;
+		gOrigDefWindowProcW = nullptr;
+		gOrigSetCursorPos = nullptr;
+		gOrigGetCursorPos = nullptr;
+		gOrigScreenToClient = nullptr;
+		gOrigGetClientRect = nullptr;
 	}
+}
+
+void DX12DeviceWindowHooks::Shutdown()
+{
+	std::lock_guard<std::mutex> lock(gWindowHookMutex);
+	if (gMouseHooksInstalled.exchange(false, std::memory_order_acq_rel)) {
+		RemoveHookTargets(gInstalledMouseTargets);
+		gOrigSetCursor = nullptr;
+		gOrigGetCursor = nullptr;
+		gOrigGetCursorInfo = nullptr;
+		gOrigDefWindowProcA = nullptr;
+		gOrigDefWindowProcW = nullptr;
+		gOrigSetCursorPos = nullptr;
+		gOrigGetCursorPos = nullptr;
+		gOrigScreenToClient = nullptr;
+		gOrigGetClientRect = nullptr;
+	}
+	if (gSetWindowPosInstalled.exchange(false, std::memory_order_acq_rel)) {
+		if (gInstalledSetWindowPosTarget) {
+			MH_DisableHook(gInstalledSetWindowPosTarget);
+			MH_RemoveHook(gInstalledSetWindowPosTarget);
+			gInstalledSetWindowPosTarget = nullptr;
+		}
+		gOrigSetWindowPos = nullptr;
+	}
+	if (HCURSOR invisible = gInvisibleCursor.exchange(nullptr, std::memory_order_acq_rel))
+		DestroyCursor(invisible);
 }
 
 BOOL DX12DeviceWindowHooks::GetCursorInfoBypass(PCURSORINFO pci)
@@ -342,4 +416,9 @@ bool DX12DeviceWindowHooks::IsSetWindowPosHooked()
 bool DX12DeviceWindowHooks::AreMouseHooksInstalled()
 {
 	return gMouseHooksInstalled.load(std::memory_order_acquire);
+}
+
+HCURSOR DX12DeviceWindowHooks::TrackedCursor()
+{
+	return gCurrentCursor.load(std::memory_order_relaxed);
 }

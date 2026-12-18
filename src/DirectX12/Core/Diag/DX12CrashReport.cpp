@@ -1,10 +1,9 @@
-// DX12 crash self-diagnosis (TIMING builds only): an unhandled-exception filter
-// that leaves a readable report in d3d12_log.txt plus a minidump next to it.
-// See DX12CrashReport.h for why this exists and which question it answers.
+// DX12 crash self-diagnosis (Release and TIMING builds): an unhandled-exception
+// filter that writes a structured report plus a worker-thread minidump into
+// CrashDumps\ (with %TEMP%\3Dmigoto-DX12-CrashDumps fallback).
 #include "DX12CrashReport.h"
+#include "Core/DX12Version.h"
 #include "Runtime/DX12McpMonitor.h"
-
-#if defined(DX12_RELEASE_TIMING)
 
 #include <dbghelp.h>
 #include <tlhelp32.h>
@@ -14,6 +13,7 @@
 #include <share.h>
 #include <sys/stat.h>
 
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -31,6 +31,7 @@ namespace
 	constexpr unsigned kMaxThreads = 96;
 
 	LPTOP_LEVEL_EXCEPTION_FILTER gPreviousFilter = nullptr;
+	std::atomic<bool> gFilterInstalled{ false };
 	// Non-blocking reporter election. A second faulting thread must not
 	// interleave lines into the report or write a second dump - and it must
 	// never wait for the first one, because the first one may itself be stuck.
@@ -40,6 +41,72 @@ namespace
 	DWORD64 gOwnModuleBase = 0;
 	// Registered by the runtime; see DX12CrashReportSetLogQuiesce.
 	bool (*gLogQuiesce)() = nullptr;
+
+	struct CrashDumpWorkerParams
+	{
+		EXCEPTION_POINTERS *exception = nullptr;
+		DWORD faultingThreadId = 0;
+		const wchar_t *directory = nullptr;
+		const wchar_t *stamp = nullptr;
+		bool includeCodeCallback = false;
+		bool reportEvents = true;
+		wchar_t outputPath[MAX_PATH] = {};
+		bool succeeded = false;
+	};
+
+	bool EnsureWritableDirectory(const wchar_t *dir)
+	{
+		if (!dir || !dir[0])
+			return false;
+		if (!CreateDirectoryW(dir, nullptr)) {
+			const DWORD err = GetLastError();
+			if (err != ERROR_ALREADY_EXISTS)
+				return false;
+			const DWORD attrs = GetFileAttributesW(dir);
+			if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY))
+				return false;
+		}
+		wchar_t probe[MAX_PATH] = {};
+		if (_snwprintf_s(probe, _countof(probe), _TRUNCATE, L"%s\\.dx12_probe_%lu_%lu.tmp",
+				dir, GetCurrentProcessId(), GetCurrentThreadId()) < 0)
+			return false;
+		HANDLE h = CreateFileW(probe, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+			FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+		if (h == INVALID_HANDLE_VALUE)
+			return false;
+		CloseHandle(h);
+		return true;
+	}
+
+	bool ResolveCrashDumpDirectoryInternal(
+		const wchar_t *preferredBaseDir, wchar_t *outDir, size_t capacity)
+	{
+		if (!outDir || capacity == 0)
+			return false;
+		outDir[0] = L'\0';
+		if (preferredBaseDir && preferredBaseDir[0]) {
+			wchar_t candidate[MAX_PATH] = {};
+			if (_snwprintf_s(candidate, _countof(candidate), _TRUNCATE, L"%s\\CrashDumps",
+					preferredBaseDir) >= 0 && EnsureWritableDirectory(candidate)) {
+				wcsncpy_s(outDir, capacity, candidate, _TRUNCATE);
+				return true;
+			}
+		}
+		wchar_t tempDir[MAX_PATH] = {};
+		const DWORD tempLen = GetTempPathW(ARRAYSIZE(tempDir), tempDir);
+		if (tempLen > 0 && tempLen < ARRAYSIZE(tempDir)) {
+			while (tempLen > 0 && tempDir[wcslen(tempDir) - 1] == L'\\')
+				tempDir[wcslen(tempDir) - 1] = L'\0';
+			wchar_t fallback[MAX_PATH] = {};
+			if (_snwprintf_s(fallback, _countof(fallback), _TRUNCATE,
+					L"%s\\3Dmigoto-DX12-CrashDumps", tempDir) >= 0 &&
+				EnsureWritableDirectory(fallback)) {
+				wcsncpy_s(outDir, capacity, fallback, _TRUNCATE);
+				return true;
+			}
+		}
+		return false;
+	}
 
 	// The deployed d3d12.dll sits next to the d3d12_log.txt the user reads and
 	// the d3d12.pdb the TIMING build copies there, so the report lands where the
@@ -355,63 +422,115 @@ namespace
 		}
 	}
 
-	void WriteDump(EXCEPTION_POINTERS *exception, const wchar_t *directory, const wchar_t *stamp)
+	void WriteDumpDirect(CrashDumpWorkerParams *params)
 	{
+		if (!params || !params->directory || !params->stamp)
+			return;
 		wchar_t path[MAX_PATH] = {};
-		swprintf(path, ARRAYSIZE(path), L"%s\\d3d12_crash_%s.dmp", directory, stamp);
+		if (_snwprintf_s(path, _countof(path), _TRUNCATE, L"%s\\dx12_crash_%s.dmp",
+				params->directory, params->stamp) < 0) {
+			if (params->reportEvents)
+				Report("DX12CrashDump", "status=path_too_long");
+			return;
+		}
 
 		wchar_t temporary[MAX_PATH] = {};
-		if (_snwprintf_s(temporary, _countof(temporary), _TRUNCATE, L"%s.%lu.tmp", path, GetCurrentProcessId()) < 0) {
-			Report("DX12CrashDump", "status=path_too_long");
+		if (_snwprintf_s(temporary, _countof(temporary), _TRUNCATE, L"%s.%lu.tmp",
+				path, GetCurrentProcessId()) < 0) {
+			if (params->reportEvents)
+				Report("DX12CrashDump", "status=path_too_long");
 			return;
 		}
 		HANDLE file = CreateFileW(temporary, GENERIC_WRITE, 0, nullptr,
 			CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
 		if (file == INVALID_HANDLE_VALUE) {
-			Report("DX12CrashDump", "status=create_failed,error=%lu,path=%S",
-				GetLastError(), path);
+			if (params->reportEvents)
+				Report("DX12CrashDump", "status=create_failed,error=%lu,path=%S",
+					GetLastError(), path);
 			return;
 		}
 
 		MINIDUMP_EXCEPTION_INFORMATION dumpInfo = {};
-		dumpInfo.ThreadId = GetCurrentThreadId();
-		dumpInfo.ExceptionPointers = exception;
-		dumpInfo.ClientPointers = FALSE;
-		// Thread stacks and the objects those stacks reference. The full address
-		// space would be a 100+MB file per crash, and the report above already
-		// carries the symbolized stack, so the dump is a second opinion.
+		MINIDUMP_EXCEPTION_INFORMATION *dumpInfoPtr = nullptr;
+		if (params->exception) {
+			dumpInfo.ThreadId = params->faultingThreadId;
+			dumpInfo.ExceptionPointers = params->exception;
+			dumpInfo.ClientPointers = FALSE;
+			dumpInfoPtr = &dumpInfo;
+		}
 		const MINIDUMP_TYPE type = static_cast<MINIDUMP_TYPE>(
 			MiniDumpWithThreadInfo | MiniDumpWithIndirectlyReferencedMemory |
 			MiniDumpWithUnloadedModules | MiniDumpWithFullMemoryInfo);
 		gCodePageCursor = 0;
 		MINIDUMP_CALLBACK_INFORMATION callback = {};
 		callback.CallbackRoutine = DumpMemoryCallback;
+		MINIDUMP_CALLBACK_INFORMATION *callbackPtr =
+			params->includeCodeCallback ? &callback : nullptr;
 		BOOL ok = MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(),
-			file, type, &dumpInfo, nullptr, &callback);
+			file, type, dumpInfoPtr, nullptr, callbackPtr);
 		DWORD error = ok ? ERROR_SUCCESS : GetLastError();
 		if (!ok && (error == ERROR_PARTIAL_COPY || error == static_cast<DWORD>(HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY)))) {
-			// Keep the exception, stacks and module inventory if optional pages
-			// cannot be captured by this version of DbgHelp.
-			Report("DX12CrashDump", "status=retry_core_streams,error=%lu", error);
+			if (params->reportEvents)
+				Report("DX12CrashDump", "status=retry_core_streams,error=%lu", error);
 			LARGE_INTEGER start{};
 			const auto core = static_cast<MINIDUMP_TYPE>(MiniDumpWithThreadInfo |
 				MiniDumpWithUnloadedModules | MiniDumpWithFullMemoryInfo);
 			ok = SetFilePointerEx(file, start, nullptr, FILE_BEGIN) && SetEndOfFile(file) &&
-				MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), file, core, &dumpInfo, nullptr, nullptr);
+				MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), file, core, dumpInfoPtr, nullptr, nullptr);
 			error = ok ? ERROR_SUCCESS : GetLastError();
 		}
 		LARGE_INTEGER size = {};
 		GetFileSizeEx(file, &size);
 		CloseHandle(file);
 		if (ok && MoveFileExW(temporary, path, MOVEFILE_REPLACE_EXISTING)) {
-			Report("DX12CrashDump", "status=ok,bytes=%lld,path=%S",
-				static_cast<long long>(size.QuadPart), path);
+			wcsncpy_s(params->outputPath, ARRAYSIZE(params->outputPath), path, _TRUNCATE);
+			params->succeeded = true;
+			if (params->reportEvents)
+				Report("DX12CrashDump", "status=ok,bytes=%lld,path=%S",
+					static_cast<long long>(size.QuadPart), path);
 			return;
 		}
 		if (ok)
 			error = GetLastError();
 		DeleteFileW(temporary);
-		Report("DX12CrashDump", "status=write_failed,error=%lu,path=%S", error, path);
+		if (params->reportEvents)
+			Report("DX12CrashDump", "status=write_failed,error=%lu,path=%S", error, path);
+	}
+
+	DWORD WINAPI CrashDumpWorkerThreadProc(LPVOID param)
+	{
+		WriteDumpDirect(static_cast<CrashDumpWorkerParams *>(param));
+		return 0;
+	}
+
+	// Runs MiniDumpWriteDump on a dedicated worker thread so stack-overflow
+	// crashes still have a clean stack for DbgHelp.
+	bool WriteDumpOnWorkerThread(CrashDumpWorkerParams *params)
+	{
+		if (!params)
+			return false;
+		HANDLE worker = CreateThread(nullptr, 0, CrashDumpWorkerThreadProc, params, 0, nullptr);
+		if (worker) {
+			WaitForSingleObject(worker, 15000);
+			CloseHandle(worker);
+			return params->succeeded;
+		}
+		// Fallback on current thread if thread creation itself fails.
+		WriteDumpDirect(params);
+		return params->succeeded;
+	}
+
+	void WriteDump(EXCEPTION_POINTERS *exception, DWORD faultingThreadId,
+		const wchar_t *directory, const wchar_t *stamp)
+	{
+		CrashDumpWorkerParams params;
+		params.exception = exception;
+		params.faultingThreadId = faultingThreadId;
+		params.directory = directory;
+		params.stamp = stamp;
+		params.includeCodeCallback = true;
+		params.reportEvents = true;
+		WriteDumpOnWorkerThread(&params);
 	}
 
 	void WriteReport(EXCEPTION_POINTERS *exception)
@@ -421,6 +540,9 @@ namespace
 		wchar_t directory[MAX_PATH] = {};
 		if (!ModuleDirectory(directory, ARRAYSIZE(directory)))
 			return;
+		wchar_t dumpDirectory[MAX_PATH] = {};
+		if (!ResolveCrashDumpDirectoryInternal(directory, dumpDirectory, ARRAYSIZE(dumpDirectory)))
+			wcsncpy_s(dumpDirectory, ARRAYSIZE(dumpDirectory), directory, _TRUNCATE);
 
 		SYSTEMTIME now = {};
 		GetLocalTime(&now);
@@ -428,31 +550,26 @@ namespace
 		swprintf(stamp, ARRAYSIZE(stamp), L"%04u%02u%02u-%02u%02u%02u",
 			now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond);
 
-		// The asynchronous log writer owns the log's FILE* together with its own
-		// file position. Appending a report there while that writer still runs
-		// means its next buffered flush lands on top of the report - the failure
-		// this hook exists to prevent. Ask it to stop and flush first; if it
-		// cannot, keep the report in a file of its own instead of sharing one.
 		const bool logIsFree = gLogQuiesce ? gLogQuiesce() : true;
 		wchar_t logPath[MAX_PATH] = {};
 		swprintf(logPath, ARRAYSIZE(logPath), L"%s\\d3d12_log.txt", directory);
+		const bool hasExistingLog = GetFileAttributesW(logPath) != INVALID_FILE_ATTRIBUTES;
 		wchar_t reportPath[MAX_PATH] = {};
-		if (logIsFree)
+		const bool appendToLog = logIsFree && hasExistingLog;
+		if (appendToLog)
 			wcscpy_s(reportPath, logPath);
 		else
 			swprintf(reportPath, ARRAYSIZE(reportPath),
-				L"%s\\d3d12_crash_%s.txt", directory, stamp);
+				L"%s\\dx12_crash_%s.txt", dumpDirectory, stamp);
 
-		// Append: the file already holds everything up to the crash, and the
-		// report has to survive a process that dies before anyone drains a queue.
 		gLogFd = -1;
 		if (_wsopen_s(&gLogFd, reportPath,
 				_O_WRONLY | _O_APPEND | _O_CREAT | _O_BINARY, _SH_DENYNO,
 				_S_IREAD | _S_IWRITE) != 0)
 			gLogFd = -1;
 		const DWORD threadId = GetCurrentThreadId();
-		Report("DX12Crash", "event=detected,threadId=%lu,mode=%s",
-			threadId, logIsFree ? "log" : "separate_file");
+		Report("DX12Crash", "event=detected,version=%s,threadId=%lu,mode=%s",
+			MigotoDx12FileVersionString(), threadId, appendToLog ? "log" : "separate_file");
 
 		unsigned recordIndex = 0;
 		for (EXCEPTION_RECORD *record = exception ? exception->ExceptionRecord : nullptr;
@@ -512,10 +629,10 @@ namespace
 
 		// Last, because MiniDumpWriteDump suspends every other thread: by now
 		// the machine-readable part of the report is already on disk.
-		WriteDump(exception, directory, stamp);
+		WriteDump(exception, threadId, dumpDirectory, stamp);
 
 		Report("DX12Crash", "event=report_done,file=%S,mode=%s", reportPath,
-			logIsFree ? "log" : "separate_file");
+			appendToLog ? "log" : "separate_file");
 		if (gLogFd >= 0)
 			_close(gLogFd);
 		gLogFd = -1;
@@ -535,7 +652,18 @@ namespace
 
 void DX12CrashReportInstall()
 {
+	if (gFilterInstalled.exchange(true, std::memory_order_acq_rel))
+		return;
+	HMODULE pinned = nullptr;
+	GetModuleHandleExW(
+		GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+		reinterpret_cast<LPCWSTR>(&DX12CrashReportInstall), &pinned);
 	gPreviousFilter = SetUnhandledExceptionFilter(DX12CrashFilter);
+}
+
+bool DX12CrashReportIsInstalled() noexcept
+{
+	return gFilterInstalled.load(std::memory_order_acquire);
 }
 
 void DX12CrashReportSetLogQuiesce(bool (*quiesce)())
@@ -543,4 +671,32 @@ void DX12CrashReportSetLogQuiesce(bool (*quiesce)())
 	gLogQuiesce = quiesce;
 }
 
-#endif // DX12_RELEASE_TIMING
+bool DX12CrashReportResolveDumpDirectory(
+	const wchar_t *preferredBaseDir, wchar_t *outDir, size_t capacity)
+{
+	return ResolveCrashDumpDirectoryInternal(preferredBaseDir, outDir, capacity);
+}
+
+bool DX12CrashReportWriteMinidumpToDirectory(
+	const wchar_t *preferredBaseDir, wchar_t *outDumpPath, size_t outDumpPathCapacity)
+{
+	wchar_t dumpDir[MAX_PATH] = {};
+	if (!ResolveCrashDumpDirectoryInternal(preferredBaseDir, dumpDir, ARRAYSIZE(dumpDir)))
+		return false;
+	SYSTEMTIME now = {};
+	GetLocalTime(&now);
+	wchar_t stamp[48] = {};
+	_snwprintf_s(stamp, _countof(stamp), _TRUNCATE, L"%04u%02u%02u-%02u%02u%02u-%03u",
+		now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond, now.wMilliseconds);
+	CrashDumpWorkerParams params;
+	params.exception = nullptr;
+	params.faultingThreadId = GetCurrentThreadId();
+	params.directory = dumpDir;
+	params.stamp = stamp;
+	params.includeCodeCallback = false;
+	params.reportEvents = false;
+	const bool ok = WriteDumpOnWorkerThread(&params);
+	if (ok && outDumpPath && outDumpPathCapacity > 0)
+		wcsncpy_s(outDumpPath, outDumpPathCapacity, params.outputPath, _TRUNCATE);
+	return ok;
+}

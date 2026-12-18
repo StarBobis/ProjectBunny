@@ -2888,6 +2888,17 @@ public:
 		return test(VariableStore::current);
 	}
 
+	static bool IsDeclaredGlobal(ExpressionContext context, const std::wstring &name)
+	{
+		auto test = [&](const GlobalVariables &globals) {
+			return FindGlobal(globals, name, context.iniNamespace) != globals.values.end();
+		};
+		if (context.initializing)
+			return test(*context.initializing);
+		std::lock_guard<std::mutex> lock(VariableStore::globalsMutex);
+		return test(VariableStore::current);
+	}
+
 	static void SetScopedGlobal(ExpressionContext context, const std::wstring &name, double value,
 		bool requireDeclared = false, const PoolBinding *expectedPools = nullptr)
 	{

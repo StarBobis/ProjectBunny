@@ -67,16 +67,43 @@ HMODULE D3D12ProxyRuntime::LoadRealD3D12()
 		return module;
 	}
 
-	wchar_t path[MAX_PATH];
-	if (!GetSystemDirectoryW(path, MAX_PATH)) {
+	wchar_t selfPath[MAX_PATH] = {};
+	HMODULE selfModule = DX12RuntimeState::GetModule();
+	if (!selfModule) {
+		GetModuleHandleExW(
+			GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+			reinterpret_cast<LPCWSTR>(&D3D12ProxyRuntime::LoadRealD3D12), &selfModule);
+	}
+	if (selfModule)
+		GetModuleFileNameW(selfModule, selfPath, MAX_PATH);
+
+	std::wstring targetPath;
+	bool usedCustom = false;
+	bool blockedSelf = false;
+	if (!ResolveTargetPath(selfPath, nullptr, &targetPath, &usedCustom, &blockedSelf)) {
 		ReleaseSRWLockExclusive(&gD3D12ProxyLoadLock);
 		return nullptr;
 	}
-	PathAppendW(path, L"d3d12.dll");
+	if (blockedSelf) {
+		DX12_LOG_WARNING("D3D12Proxy", "\"event\":\"proxy_d3d12_self_blocked\"");
+	}
 
-	HMODULE module = LoadLibraryW(path);
+	HMODULE module = LoadLibraryW(targetPath.c_str());
+	if (module && selfModule && module == selfModule) {
+		FreeLibrary(module);
+		module = nullptr;
+		DX12_LOG_WARNING("D3D12Proxy", "\"event\":\"proxy_d3d12_self_handle_blocked\"");
+	}
+	if (!module && usedCustom) {
+		wchar_t fallbackPath[MAX_PATH] = {};
+		if (GetSystemDirectoryW(fallbackPath, MAX_PATH)) {
+			PathAppendW(fallbackPath, L"d3d12.dll");
+			module = LoadLibraryW(fallbackPath);
+			targetPath = fallbackPath;
+		}
+	}
 	if (!module) {
-		DX12_LOG_TEXT("Failed to load real d3d12.dll from %S, error=%lu\n", path, GetLastError());
+		DX12_LOG_TEXT("Failed to load real d3d12.dll from %S, error=%lu\n", targetPath.c_str(), GetLastError());
 		ReleaseSRWLockExclusive(&gD3D12ProxyLoadLock);
 		return nullptr;
 	}

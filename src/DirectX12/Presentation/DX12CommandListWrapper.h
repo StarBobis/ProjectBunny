@@ -2054,6 +2054,12 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 					DX12WrapperRuntimeUtils::UnwrapResource(pArgumentBuffer),
 					DX12WrapperRuntimeUtils::UnwrapResource(pCountBuffer), ArgumentBufferOffset,
 					CountBufferOffset, 0, MaxCommandCount);
+			std::optional<DX12Mcp::LiveCall> capture;
+			if (DX12Mcp::LiveCaptureId.load(std::memory_order_relaxed)) {
+				capture.emplace(mCommandList, mRuntimeState, mMcpRecording, DX12Mcp::Call::ExecuteIndirect,
+					MaxCommandCount, 0, CanReadback(),
+					DX12WrapperRuntimeUtils::UnwrapResource(pArgumentBuffer), ArgumentBufferOffset);
+			}
 			DX12WrapperRuntimeUtils::ExecuteIndirect(
 				mCommandList,
 				mRuntimeState,

@@ -76,26 +76,31 @@ inline void DX12CrashBreadcrumb(const char *scope)
 	entry.tick = GetTickCount();
 }
 
-// Installs the crash report filter. Called once, as early as possible in
-// DX12Runtime::Initialize.
-void DX12CrashReportInstall();
-
-// Tells the report how to stop the asynchronous log writer. That writer owns a
-// FILE* with its own file position, so a report appended through a second
-// handle can be overwritten by the writer's next buffered flush - which is
-// exactly what happened on 2026-09-19 13:26: the report's head (exception
-// record, registers, stack walk) was erased by log lines written at the stale
-// position and only the breadcrumbs and the dump survived.
-//
-// `quiesce` must stop the writer, flush it, and return false when it could not;
-// the report then keeps out of that file and writes its own instead. Optional:
-// with no hook registered the report assumes nothing else writes the log.
-void DX12CrashReportSetLogQuiesce(bool (*quiesce)());
-
 #else
 
 inline void DX12CrashBreadcrumb(const char *) {}
-inline void DX12CrashReportInstall() {}
-inline void DX12CrashReportSetLogQuiesce(bool (*)()) {}
 
 #endif // DX12_RELEASE_TIMING
+
+// Installs the crash report filter in both Release and TIMING builds.
+// Pins the DLL module handle so the filter cannot dangle on early unload.
+void DX12CrashReportInstall();
+bool DX12CrashReportIsInstalled() noexcept;
+
+// Tells the report how to stop the asynchronous log writer. That writer owns a
+// FILE* with its own file position, so a report appended through a second
+// handle can be overwritten by the writer's next buffered flush.
+//
+// `quiesce` must stop the writer, flush it, and return false when it could not;
+// the report then keeps out of that file and writes its own instead.
+void DX12CrashReportSetLogQuiesce(bool (*quiesce)());
+
+// Resolves the CrashDumps output directory (<preferredBaseDir>\CrashDumps,
+// falling back to %TEMP%\3Dmigoto-DX12-CrashDumps when unwritable).
+bool DX12CrashReportResolveDumpDirectory(
+	const wchar_t *preferredBaseDir, wchar_t *outDir, size_t capacity);
+
+// Writes a worker-thread minidump into the resolved CrashDumps directory for
+// diagnostics or audit verification without faulting the process.
+bool DX12CrashReportWriteMinidumpToDirectory(
+	const wchar_t *preferredBaseDir, wchar_t *outDumpPath, size_t outDumpPathCapacity);
