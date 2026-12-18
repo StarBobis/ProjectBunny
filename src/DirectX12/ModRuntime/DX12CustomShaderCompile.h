@@ -24,9 +24,11 @@
 #include <Shlwapi.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cwchar>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -130,6 +132,108 @@ private:
 		data = nullptr;
 		size = 0;
 	}
+};
+
+// Unicode-safe ID3DInclude handler for FXC custom shader compilation, matching
+// DX11's CompileShaderWithUnicodePath relative #include search behavior.
+class DX12CustomShaderFileInclude : public ID3DInclude
+{
+public:
+	explicit DX12CustomShaderFileInclude(std::filesystem::path baseDirectory)
+		: mBaseDirectory(std::move(baseDirectory))
+	{
+	}
+
+	HRESULT __stdcall Open(
+		D3D_INCLUDE_TYPE includeType,
+		LPCSTR pFileName,
+		LPCVOID pParentData,
+		LPCVOID *ppData,
+		UINT *pBytes) override
+	{
+		if (!pFileName || !*pFileName || !ppData || !pBytes)
+			return E_INVALIDARG;
+		*ppData = nullptr;
+		*pBytes = 0;
+
+		std::wstring wideName = Utf8ToWide(pFileName);
+		if (wideName.empty())
+			return E_FAIL;
+
+		std::filesystem::path candidate(wideName);
+		if (candidate.is_relative()) {
+			std::filesystem::path searchDir = mBaseDirectory;
+			if (includeType == D3D_INCLUDE_LOCAL && pParentData) {
+				if (const auto it = mParentDirs.find(pParentData); it != mParentDirs.end())
+					searchDir = it->second;
+			}
+			std::filesystem::path localPath = searchDir / candidate;
+			if (std::filesystem::exists(localPath))
+				candidate = std::move(localPath);
+			else
+				candidate = mBaseDirectory / candidate;
+		}
+
+		FILE *file = _wfsopen(candidate.c_str(), L"rb", _SH_DENYNO);
+		if (!file)
+			return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+		fseek(file, 0, SEEK_END);
+		const long fileSize = ftell(file);
+		fseek(file, 0, SEEK_SET);
+		if (fileSize < 0) {
+			fclose(file);
+			return E_FAIL;
+		}
+		auto *buffer = new (std::nothrow) char[fileSize ? static_cast<size_t>(fileSize) : 1];
+		if (!buffer) {
+			fclose(file);
+			return E_OUTOFMEMORY;
+		}
+		if (fileSize > 0) {
+			const size_t read = fread(buffer, 1, static_cast<size_t>(fileSize), file);
+			fclose(file);
+			if (read != static_cast<size_t>(fileSize)) {
+				delete[] buffer;
+				return E_FAIL;
+			}
+		} else {
+			fclose(file);
+		}
+		mParentDirs[buffer] = candidate.parent_path();
+		*ppData = buffer;
+		*pBytes = static_cast<UINT>(fileSize);
+		return S_OK;
+	}
+
+	HRESULT __stdcall Close(LPCVOID pData) override
+	{
+		if (pData) {
+			mParentDirs.erase(pData);
+			delete[] static_cast<const char *>(pData);
+		}
+		return S_OK;
+	}
+
+private:
+	static std::wstring Utf8ToWide(const char *text)
+	{
+		if (!text || !*text)
+			return L"";
+		int len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, nullptr, 0);
+		UINT cp = CP_UTF8;
+		if (len <= 0) {
+			cp = CP_ACP;
+			len = MultiByteToWideChar(CP_ACP, 0, text, -1, nullptr, 0);
+		}
+		if (len <= 0)
+			return L"";
+		std::wstring out(static_cast<size_t>(len - 1), L'\0');
+		MultiByteToWideChar(cp, 0, text, -1, &out[0], len);
+		return out;
+	}
+
+	std::filesystem::path mBaseDirectory;
+	std::unordered_map<LPCVOID, std::filesystem::path> mParentDirs;
 };
 
 struct DX12ReflectedStreamOutput
@@ -291,6 +395,12 @@ public:
 				return DX12CustomShaderBytecode();
 			}
 		}
+		const std::wstring diskCachePath = DiskCachePath(absolutePath, profile, compileFlags);
+		if (DX12CustomShaderBytecode cached = TryLoadDiskCache(absolutePath, diskCachePath)) {
+			std::lock_guard<std::mutex> lock(gCacheMutex);
+			StoreCacheLocked(absolutePath, profile, compileFlags, cached.Duplicate());
+			return cached;
+		}
 		std::string source;
 		if (!ReadUtf8File(absolutePath, &source)) {
 			SetError(errorText, L"unable to read shader file: " + absolutePath);
@@ -298,13 +408,20 @@ public:
 			StoreCacheLocked(absolutePath, profile, compileFlags, DX12CustomShaderBytecode());
 			return DX12CustomShaderBytecode();
 		}
-		DX12CustomShaderBytecode bytecode = CompileWithD3DCompiler(source, define, profile, compileFlags);
+		std::string diag;
+		DX12CustomShaderBytecode bytecode = CompileWithD3DCompiler(source, define, profile, compileFlags, &absolutePath, &diag);
+		if (bytecode)
+			SaveDiskCache(absolutePath, diskCachePath, bytecode);
 		{
 			std::lock_guard<std::mutex> lock(gCacheMutex);
 			StoreCacheLocked(absolutePath, profile, compileFlags, bytecode ? bytecode.Duplicate() : DX12CustomShaderBytecode());
 		}
-		if (!bytecode)
-			SetError(errorText, L"FXC compile failed for " + WideFromAscii(profile));
+		if (!bytecode) {
+			if (!diag.empty())
+				SetError(errorText, WideFromAscii(diag.c_str()));
+			else
+				SetError(errorText, L"FXC compile failed for " + WideFromAscii(profile));
+		}
 		return bytecode;
 	}
 
@@ -537,6 +654,13 @@ public:
 			}
 		}
 
+		const std::wstring diskCachePath = DiskCachePath(absolutePath, profile, compileFlags);
+		if (DX12CustomShaderBytecode cached = TryLoadDiskCache(absolutePath, diskCachePath)) {
+			std::lock_guard<std::mutex> lock(gCacheMutex);
+			StoreCacheLocked(absolutePath, profile, compileFlags, cached.Duplicate());
+			return cached;
+		}
+
 		std::string source;
 		if (!ReadUtf8File(absolutePath, &source)) {
 			SetError(errorText, L"unable to read shader file: " + absolutePath);
@@ -547,19 +671,25 @@ public:
 
 		// Backend 1: DXC - a self-consistent dxcompiler/dxil pair is the most
 		// reliable SM6 path (d3dcompiler_47 picking up a foreign dxil.dll
-		// from the search path is a known crash source).
+		// from the search path is a known crash source). Pass &absolutePath
+		// so relative #include directives resolve against the shader's folder.
+		std::string diag;
 		DX12CustomShaderBytecode bytecode =
-			CompileWithDxc(source, define, profile, nullptr, nullptr, compileFlags);
+			CompileWithDxc(source, define, profile, &absolutePath, &diag, compileFlags);
 
 		// Backend 2: d3dcompiler with an SM6 profile (works where dxil.dll
 		// is discoverable next to the game/mod binaries).
 		if (!bytecode)
-			bytecode = CompileWithD3DCompiler(source, define, profile, compileFlags);
+			bytecode = CompileWithD3DCompiler(source, define, profile, compileFlags, &absolutePath, diag.empty() ? &diag : nullptr);
 
 		if (!bytecode) {
-			SetError(errorText,
-				L"no SM6 compiler for " + WideFromAscii(profile) +
-				L" (d3dcompiler needs dxil.dll, dxcompiler.dll not found)");
+			if (!diag.empty()) {
+				SetError(errorText, WideFromAscii(diag.c_str()));
+			} else {
+				SetError(errorText,
+					L"no SM6 compiler for " + WideFromAscii(profile) +
+					L" (d3dcompiler needs dxil.dll, dxcompiler.dll not found)");
+			}
 			// Cache the failure: the backend set does not change within a
 			// process, and reload clears the cache for shader edits.
 			std::lock_guard<std::mutex> lock(gCacheMutex);
@@ -567,6 +697,7 @@ public:
 			return DX12CustomShaderBytecode();
 		}
 
+		SaveDiskCache(absolutePath, diskCachePath, bytecode);
 		{
 			std::lock_guard<std::mutex> lock(gCacheMutex);
 			StoreCacheLocked(absolutePath, profile, compileFlags, bytecode.Duplicate());
@@ -794,11 +925,11 @@ public:
 		std::string diag;
 		DX12CustomShaderBytecode bytecode;
 		if (majorModel == 5) {
-			bytecode = CompileWithD3DCompiler(wrapper, define, baseProfile, compileFlags);
+			bytecode = CompileWithD3DCompiler(wrapper, define, baseProfile, compileFlags, &absolutePath, &diag);
 		} else {
 			bytecode = CompileWithDxc(wrapper, define, baseProfile, &absolutePath, &diag, compileFlags);
 			if (!bytecode)
-				bytecode = CompileWithD3DCompiler(wrapper, define, baseProfile, compileFlags);
+				bytecode = CompileWithD3DCompiler(wrapper, define, baseProfile, compileFlags, &absolutePath, diag.empty() ? &diag : nullptr);
 		}
 		if (bytecode) {
 			// Verify the compiled adapted PS input signature actually matches the
@@ -850,6 +981,36 @@ public:
 	{
 		std::lock_guard<std::mutex> lock(gCacheMutex);
 		gCache.clear();
+	}
+
+	// Enables or disables DX11-style sibling .bin disk caching controlled by
+	// [Rendering] cache_shaders.
+	static void SetDiskCacheEnabled(bool enabled)
+	{
+		gDiskCacheEnabled.store(enabled, std::memory_order_release);
+	}
+
+	static bool IsDiskCacheEnabled()
+	{
+		return gDiskCacheEnabled.load(std::memory_order_acquire);
+	}
+
+	static std::wstring DiskCachePath(
+		const std::wstring &absolutePath, const char *profile,
+		std::optional<uint32_t> compileFlags = std::nullopt)
+	{
+		if (absolutePath.empty() || !profile || !*profile)
+			return L"";
+		const uint32_t effectiveFlags = compileFlags.value_or(D3DCOMPILE_OPTIMIZATION_LEVEL3);
+		const size_t lastSlash = absolutePath.find_last_of(L"\\/");
+		const size_t lastDot = absolutePath.find_last_of(L'.');
+		const std::wstring stem = (lastDot != std::wstring::npos &&
+			(lastSlash == std::wstring::npos || lastDot > lastSlash))
+			? absolutePath.substr(0, lastDot)
+			: absolutePath;
+		wchar_t suffix[64];
+		swprintf_s(suffix, L".%S.%x.bin", profile, static_cast<UINT>(effectiveFlags));
+		return stem + suffix;
 	}
 
 private:
@@ -917,6 +1078,94 @@ private:
 
 	static inline std::mutex gCacheMutex;
 	static inline std::unordered_map<CacheKey, CacheEntry, CacheKeyHash> gCache;
+	static inline std::atomic<bool> gDiskCacheEnabled{ false };
+
+	static bool GetFileLastWriteTime(const std::wstring &path, FILETIME *out)
+	{
+		if (!out || path.empty())
+			return false;
+		WIN32_FILE_ATTRIBUTE_DATA data{};
+		if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data))
+			return false;
+		*out = data.ftLastWriteTime;
+		return true;
+	}
+
+	static DX12CustomShaderBytecode TryLoadDiskCache(
+		const std::wstring &sourcePath, const std::wstring &cachePath)
+	{
+		if (!gDiskCacheEnabled.load(std::memory_order_acquire) || cachePath.empty())
+			return DX12CustomShaderBytecode();
+		FILETIME sourceTime{}, cacheTime{};
+		if (!GetFileLastWriteTime(sourcePath, &sourceTime) ||
+			!GetFileLastWriteTime(cachePath, &cacheTime) ||
+			CompareFileTime(&sourceTime, &cacheTime) != 0)
+			return DX12CustomShaderBytecode();
+		FILE *file = _wfsopen(cachePath.c_str(), L"rb", _SH_DENYNO);
+		if (!file)
+			return DX12CustomShaderBytecode();
+		fseek(file, 0, SEEK_END);
+		const long size = ftell(file);
+		fseek(file, 0, SEEK_SET);
+		if (size <= 0) {
+			fclose(file);
+			return DX12CustomShaderBytecode();
+		}
+		ID3DBlob *blob = nullptr;
+		if (FAILED(D3DCreateBlob(static_cast<SIZE_T>(size), &blob)) || !blob) {
+			fclose(file);
+			return DX12CustomShaderBytecode();
+		}
+		const size_t read = fread(blob->GetBufferPointer(), 1, static_cast<size_t>(size), file);
+		fclose(file);
+		if (read != static_cast<size_t>(size)) {
+			blob->Release();
+			return DX12CustomShaderBytecode();
+		}
+		return DX12CustomShaderBytecode::FromD3DCompile(blob);
+	}
+
+	static void SaveDiskCache(
+		const std::wstring &sourcePath, const std::wstring &cachePath,
+		const DX12CustomShaderBytecode &bytecode)
+	{
+		if (!gDiskCacheEnabled.load(std::memory_order_acquire) || cachePath.empty() || !bytecode)
+			return;
+		FILETIME sourceTime{};
+		if (!GetFileLastWriteTime(sourcePath, &sourceTime))
+			return;
+		FILE *file = _wfsopen(cachePath.c_str(), L"wb", _SH_DENYNO);
+		if (!file)
+			return;
+		const bool written = fwrite(bytecode.data, 1, bytecode.size, file) == bytecode.size;
+		const bool ok = written && fflush(file) == 0 && fclose(file) == 0;
+		if (!ok) {
+			DeleteFileW(cachePath.c_str());
+			return;
+		}
+		HANDLE handle = CreateFileW(
+			cachePath.c_str(), FILE_WRITE_ATTRIBUTES,
+			FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+			OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (handle != INVALID_HANDLE_VALUE) {
+			SetFileTime(handle, nullptr, nullptr, &sourceTime);
+			CloseHandle(handle);
+		}
+	}
+
+	static std::string Utf8FromWide(const std::wstring &text)
+	{
+		if (text.empty())
+			return {};
+		const int len = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()),
+			nullptr, 0, nullptr, nullptr);
+		if (len <= 0)
+			return {};
+		std::string out(static_cast<size_t>(len), '\0');
+		WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()),
+			&out[0], len, nullptr, nullptr);
+		return out;
+	}
 
 	using DxcCreateInstanceFn = HRESULT(WINAPI *)(REFCLSID, REFIID, void **);
 	static inline std::once_flag sDxcLoadOnce;
@@ -928,7 +1177,8 @@ private:
 
 	static DX12CustomShaderBytecode CompileWithD3DCompiler(
 		const std::string &source, const char *define, const char *profile,
-		std::optional<uint32_t> compileFlags = std::nullopt)
+		std::optional<uint32_t> compileFlags = std::nullopt,
+		const std::wstring *path = nullptr, std::string *diagnostics = nullptr)
 	{
 		D3D_SHADER_MACRO defines[2] = {};
 		defines[0].Name = define;
@@ -937,12 +1187,23 @@ private:
 		ID3DBlob *errors = nullptr;
 		const UINT flags1 = compileFlags.has_value() ?
 			static_cast<UINT>(*compileFlags) : D3DCOMPILE_OPTIMIZATION_LEVEL3;
+		std::string sourceNameUtf8;
+		std::unique_ptr<DX12CustomShaderFileInclude> includeHandler;
+		if (path && !path->empty()) {
+			sourceNameUtf8 = Utf8FromWide(*path);
+			includeHandler = std::make_unique<DX12CustomShaderFileInclude>(
+				std::filesystem::path(*path).parent_path());
+		}
 		const HRESULT hr = D3DCompile(
-			source.data(), source.size(), nullptr,
-			defines, nullptr, "main", profile,
+			source.data(), source.size(),
+			sourceNameUtf8.empty() ? nullptr : sourceNameUtf8.c_str(),
+			defines, includeHandler.get(), "main", profile,
 			flags1, 0, &blob, &errors);
-		if (errors)
+		if (errors) {
+			if (diagnostics && errors->GetBufferPointer() && errors->GetBufferSize())
+				diagnostics->assign(static_cast<const char *>(errors->GetBufferPointer()), errors->GetBufferSize());
 			errors->Release();
+		}
 		if (FAILED(hr) || !blob)
 			return DX12CustomShaderBytecode();
 		return DX12CustomShaderBytecode::FromD3DCompile(blob);
@@ -1044,10 +1305,10 @@ private:
 		if (path)
 			args.push_back(path->c_str());
 		args.insert(args.end(), {L"-E", L"main", L"-T", profileArg.c_str()});
+		if (!compileFlags.has_value())
+			args.push_back(L"-O3");
 		Microsoft::WRL::ComPtr<IDxcIncludeHandler> includes;
 		if (path) {
-			if (!compileFlags.has_value())
-				args.push_back(L"-O3");
 			args.insert(args.end(), {L"-I", directory.c_str()});
 			if (FAILED(utils->CreateDefaultIncludeHandler(&includes)))
 				return {};

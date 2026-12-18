@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace Bunny { class IniDocument; }
 
@@ -37,3 +38,7 @@ int DX12GetTextureHashVersion();
 void DX12SetShaderExportConfig(const DX12ShaderExportConfig &config);
 DX12ShaderExportConfig DX12GetShaderExportConfig();
 bool DX12DumpShaderUsageIfEnabled(const wchar_t *overrideDir = nullptr);
+void DX12RecordShaderRuntimeUsage(uint64_t shaderHash, const char *bindPrefix, uint32_t slot, uint32_t resourceHash);
+void DX12RecordShaderOutputUsage(uint64_t shaderHash, bool isDepth, uint32_t resourceHash);
+void DX12ClearShaderRuntimeUsage();
+std::vector<uint64_t> DX12GetShaderPeerHashes(const char *stage, uint64_t hash);

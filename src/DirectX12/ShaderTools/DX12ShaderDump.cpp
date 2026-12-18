@@ -61,7 +61,16 @@ struct PsoRecord
 	std::vector<std::string> shaders;
 };
 
+struct ShaderRuntimeUsageRecord
+{
+	std::map<std::pair<std::string, uint32_t>, std::set<uint32_t>> bindings;
+	std::set<uint32_t> renderTargets;
+	std::set<uint32_t> depthTargets;
+};
+
 static SRWLOCK gDumpLock = SRWLOCK_INIT;
+static SRWLOCK gUsageLock = SRWLOCK_INIT;
+static std::unordered_map<uint64_t, ShaderRuntimeUsageRecord> gRuntimeUsageByShader;
 static std::unordered_map<std::string, ShaderRecord> gShaders;
 static std::vector<PsoRecord> gPsos;
 static std::unordered_map<ID3D12PipelineState*, DX12PsoShaderInfo> gPsoShaderInfo;
@@ -227,7 +236,8 @@ static bool WriteResourceDescription(FILE *file, const D3D12_RESOURCE_DESC &desc
 		if (fprintf(file, "type=Buffer byte_width=%llu stride=%u", desc.Width, stride) < 0)
 			return false;
 	} else {
-		const char *type = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D ? "Texture1D" : "Texture2D";
+		const char *type = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D ? "Texture1D" :
+			(desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? "Texture3D" : "Texture2D");
 		if (fprintf(file, "type=%s width=%llu height=%u mips=%u array=%u format=\"%s\" "
 			"format_id=%u msaa=%u msaa_quality=%u", type, desc.Width, desc.Height,
 			UINT(desc.MipLevels), UINT(desc.DepthOrArraySize), TexFormatStr(desc.Format), UINT(desc.Format),
@@ -265,8 +275,10 @@ static bool WriteCommandJpeg(FILE *file, const DumpTask &task, const void *mappe
 	const UINT pitch = layout.Footprint.RowPitch;
 	const UINT64 rowBytes = task.textureRowSizes.front();
 	const auto &desc = task.desc;
-	if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || DirectX::IsCompressed(desc.Format) ||
-		!desc.Height || task.textureRows.front() != desc.Height || !rowBytes || rowBytes > pitch)
+	const DXGI_FORMAT format = DX12ResourceDumpDedupedNamingUtils::TextureFormatForTask(task);
+	if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || DirectX::IsCompressed(format) ||
+		DirectX::IsTypeless(format) || !desc.Height || task.textureRows.front() != desc.Height ||
+		!rowBytes || rowBytes > pitch)
 		return false;
 	const UINT64 bytes = UINT64(desc.Height - 1) * pitch + rowBytes;
 	if (layout.Offset > task.copyBytes || bytes > task.copyBytes - layout.Offset || bytes > UINT_MAX)
@@ -274,7 +286,7 @@ static bool WriteCommandJpeg(FILE *file, const DumpTask &task, const void *mappe
 	ComScope apartment;
 	if (!apartment)
 		return false;
-	const DirectX::Image image{static_cast<size_t>(desc.Width), desc.Height, desc.Format, pitch,
+	const DirectX::Image image{static_cast<size_t>(desc.Width), desc.Height, format, pitch,
 		static_cast<size_t>(bytes), const_cast<uint8_t *>(static_cast<const uint8_t *>(mapped) + layout.Offset)};
 	DirectX::Blob jpeg;
 	return SUCCEEDED(DirectX::SaveToWICMemory(image, DirectX::WIC_FLAGS_NONE,
@@ -1959,6 +1971,60 @@ static const char *UsageXmlTagForStage(const std::string &stage)
 	return nullptr;
 }
 
+void DX12RecordShaderRuntimeUsage(uint64_t shaderHash, const char *bindPrefix, uint32_t slot, uint32_t resourceHash)
+{
+	if (!shaderHash || !bindPrefix || !*bindPrefix || !resourceHash)
+		return;
+	AcquireSRWLockExclusive(&gUsageLock);
+	gRuntimeUsageByShader[shaderHash].bindings[{ std::string(bindPrefix), slot }].insert(resourceHash);
+	ReleaseSRWLockExclusive(&gUsageLock);
+}
+
+void DX12RecordShaderOutputUsage(uint64_t shaderHash, bool isDepth, uint32_t resourceHash)
+{
+	if (!shaderHash || !resourceHash)
+		return;
+	AcquireSRWLockExclusive(&gUsageLock);
+	auto &rec = gRuntimeUsageByShader[shaderHash];
+	if (isDepth)
+		rec.depthTargets.insert(resourceHash);
+	else
+		rec.renderTargets.insert(resourceHash);
+	ReleaseSRWLockExclusive(&gUsageLock);
+}
+
+void DX12ClearShaderRuntimeUsage()
+{
+	AcquireSRWLockExclusive(&gUsageLock);
+	gRuntimeUsageByShader.clear();
+	ReleaseSRWLockExclusive(&gUsageLock);
+}
+
+std::vector<uint64_t> DX12GetShaderPeerHashes(const char *stage, uint64_t hash)
+{
+	std::vector<uint64_t> result;
+	if (!stage || !*stage || !hash)
+		return result;
+	const std::string targetKey = MakeShaderKey(stage, hash);
+	std::set<uint64_t> peers;
+	AcquireSRWLockShared(&gDumpLock);
+	for (const PsoRecord &pso : gPsos) {
+		if (pso.shaders.size() < 2)
+			continue;
+		if (std::find(pso.shaders.begin(), pso.shaders.end(), targetKey) == pso.shaders.end())
+			continue;
+		for (const std::string &other : pso.shaders) {
+			if (other == targetKey)
+				continue;
+			if (const auto it = gShaders.find(other); it != gShaders.end() && it->second.hash)
+				peers.insert(it->second.hash);
+		}
+	}
+	ReleaseSRWLockShared(&gDumpLock);
+	result.assign(peers.begin(), peers.end());
+	return result;
+}
+
 bool DX12DumpShaderUsageIfEnabled(const wchar_t *overrideDir)
 {
 	const DX12ShaderExportConfig config = DX12GetShaderExportConfig();
@@ -1977,6 +2043,11 @@ bool DX12DumpShaderUsageIfEnabled(const wchar_t *overrideDir)
 	std::vector<ShaderRecord> shaders;
 	std::vector<PsoRecord> psos;
 	SnapshotShadersAndPsos(&shaders, &psos);
+
+	std::unordered_map<uint64_t, ShaderRuntimeUsageRecord> runtimeUsage;
+	AcquireSRWLockShared(&gUsageLock);
+	runtimeUsage = gRuntimeUsageByShader;
+	ReleaseSRWLockShared(&gUsageLock);
 
 	std::unordered_map<std::string, uint64_t> hashByKey;
 	hashByKey.reserve(shaders.size());
@@ -2026,14 +2097,52 @@ bool DX12DumpShaderUsageIfEnabled(const wchar_t *overrideDir)
 					fprintf(file, "%016llx ", static_cast<unsigned long long>(peerHash));
 				fprintf(file, "</PeerShaders>\n");
 			}
+			const auto usageIt = runtimeUsage.find(shader->hash);
+			std::set<std::pair<std::string, uint32_t>> emittedSlots;
 			if (const auto layout = DX12GetShaderResourceLayout(shader->hash)) {
 				for (const auto &binding : layout->bindings) {
 					const char *elem = binding.bindingClass == dx12_shader_reflection::BindingClass::UAV ? "UAV" : "Register";
 					const char *prefix = binding.bindingClass == dx12_shader_reflection::BindingClass::CBV ? "cb" :
 						binding.bindingClass == dx12_shader_reflection::BindingClass::SRV ? "t" :
 						binding.bindingClass == dx12_shader_reflection::BindingClass::UAV ? "u" : "s";
+					const std::pair<std::string, uint32_t> slotKey{ prefix, binding.reg };
+					if (usageIt != runtimeUsage.end()) {
+						if (const auto bIt = usageIt->second.bindings.find(slotKey);
+							bIt != usageIt->second.bindings.end() && !bIt->second.empty()) {
+							emittedSlots.insert(slotKey);
+							fprintf(file, "  <%s id=\"%s%u\" space=\"%u\" count=\"%u\">",
+								elem, prefix, binding.reg, binding.space, binding.count);
+							for (uint32_t h : bIt->second)
+								fprintf(file, "%08x ", h);
+							fprintf(file, "</%s>\n", elem);
+							continue;
+						}
+					}
 					fprintf(file, "  <%s id=\"%s%u\" space=\"%u\" count=\"%u\"/>\n",
 						elem, prefix, binding.reg, binding.space, binding.count);
+				}
+			}
+			if (usageIt != runtimeUsage.end()) {
+				for (const auto &[slotKey, hashes] : usageIt->second.bindings) {
+					if (hashes.empty() || emittedSlots.contains(slotKey))
+						continue;
+					const char *elem = slotKey.first == "u" ? "UAV" : "Register";
+					fprintf(file, "  <%s id=\"%s%u\">", elem, slotKey.first.c_str(), slotKey.second);
+					for (uint32_t h : hashes)
+						fprintf(file, "%08x ", h);
+					fprintf(file, "</%s>\n", elem);
+				}
+				if (!usageIt->second.renderTargets.empty()) {
+					fprintf(file, "  <RenderTarget>");
+					for (uint32_t h : usageIt->second.renderTargets)
+						fprintf(file, "%08x ", h);
+					fprintf(file, "</RenderTarget>\n");
+				}
+				if (!usageIt->second.depthTargets.empty()) {
+					fprintf(file, "  <DepthTarget>");
+					for (uint32_t h : usageIt->second.depthTargets)
+						fprintf(file, "%08x ", h);
+					fprintf(file, "</DepthTarget>\n");
 				}
 			}
 			fprintf(file, "</%s>\n", tag);
@@ -2090,6 +2199,7 @@ void DX12DumpFrameAnalysis(UINT64 session)
 	}
 	DX12EndFrameAnalysisMetadataCache();
 	DX12FrameAnalysis::FinishCommandReadbacks(dir, captureId);
+	DX12DumpShaderUsageIfEnabled();
 
 	DX12OverlayStatusState::SetStatus(L"F8 frame analysis complete");
 	DX12_LOG("FrameAnalysisDumpComplete",
@@ -2318,8 +2428,27 @@ void DX12DumpCapturedFrameShaders()
 	CloseHandle(thread);
 }
 
+static void TouchPathLastWriteTime(const std::wstring &path, bool isDirectory)
+{
+	if (path.empty())
+		return;
+	const DWORD flags = isDirectory ? FILE_FLAG_BACKUP_SEMANTICS : FILE_ATTRIBUTE_NORMAL;
+	HANDLE handle = CreateFileW(
+		path.c_str(), FILE_WRITE_ATTRIBUTES,
+		FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+		nullptr, OPEN_EXISTING, flags, nullptr);
+	if (handle == INVALID_HANDLE_VALUE)
+		return;
+	FILETIME now{};
+	GetSystemTimeAsFileTime(&now);
+	SetFileTime(handle, nullptr, nullptr, &now);
+	CloseHandle(handle);
+}
+
 bool DX12HuntDumpMarkedShader(const char *stage, UINT64 hash, uint32_t markingActions, std::wstring *outSummary)
 {
+	if (outSummary)
+		outSummary->clear();
 	if (!stage || !*stage || !hash || !(markingActions & DX12HuntMarkingAction::DumpMask))
 		return false;
 
@@ -2350,6 +2479,53 @@ bool DX12HuntDumpMarkedShader(const char *stage, UINT64 hash, uint32_t markingAc
 		if (outSummary)
 			*outSummary = L"shader bytecode not found";
 		return false;
+	}
+
+	// DX11 shader_already_dumped parity: check all existing .txt and .bin fix
+	// variants for this shader, touch existing .txt mtimes + ShaderFixes dir,
+	// and warn on conflicting files or orphan .bin caches.
+	const std::wstring replaceTxtPath = ShaderDumpPath(dir.c_str(), record, L"_replace.txt");
+	const std::wstring asmTxtPath = ShaderDumpPath(dir.c_str(), record, L".txt");
+	std::vector<std::wstring> existingTxt;
+	if (HaveDumpFile(replaceTxtPath))
+		existingTxt.push_back(replaceTxtPath);
+	if (HaveDumpFile(asmTxtPath))
+		existingTxt.push_back(asmTxtPath);
+	if (!existingTxt.empty()) {
+		for (const auto &existing : existingTxt)
+			TouchPathLastWriteTime(existing, false);
+		TouchPathLastWriteTime(dir, true);
+		if (existingTxt.size() > 1) {
+			wchar_t warnBuf[256];
+			swprintf_s(warnBuf,
+				L"Conflicting ShaderFixes files exist for %016llx-%S (.txt and _replace.txt)",
+				static_cast<unsigned long long>(hash), stage);
+			DX12OverlayStatusState::SetWarning(warnBuf);
+			DX12_LOG("DX12HuntDumpConflict", "hash=%016llx,stage=%s,count=%zu",
+				static_cast<unsigned long long>(hash), stage, existingTxt.size());
+			if (outSummary)
+				*outSummary = L"conflict: multiple ShaderFixes files";
+		} else if (outSummary) {
+			*outSummary = L"already exists in ShaderFixes";
+		}
+		return true;
+	}
+
+	const std::wstring replaceBinPath = ShaderDumpPath(dir.c_str(), record, L"_replace.bin");
+	const std::wstring asmBinPath = ShaderDumpPath(dir.c_str(), record, L".bin");
+	const bool hasReplaceBin = HaveDumpFile(replaceBinPath);
+	const bool hasAsmBin = HaveDumpFile(asmBinPath);
+	if (hasReplaceBin || hasAsmBin) {
+		const std::wstring &binPath = hasReplaceBin ? replaceBinPath : asmBinPath;
+		wchar_t warnBuf[320];
+		swprintf_s(warnBuf, L"Cached shader found without matching .txt: %ls",
+			std::filesystem::path(binPath).filename().c_str());
+		DX12OverlayStatusState::SetWarning(warnBuf);
+		DX12_LOG("DX12HuntDumpBinOnly", "hash=%016llx,stage=%s,path=%S",
+			static_cast<unsigned long long>(hash), stage, binPath.c_str());
+		if (outSummary)
+			*outSummary = L"cached .bin exists without .txt";
+		return true;
 	}
 
 	if (markingActions & DX12HuntMarkingAction::Regex) {

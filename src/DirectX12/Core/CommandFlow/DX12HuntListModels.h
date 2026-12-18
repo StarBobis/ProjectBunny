@@ -100,6 +100,7 @@ void DX12HuntSetShowOriginal(bool showOriginal);
 bool DX12HuntIsShowingOriginal();
 void DX12HuntToggle();
 void DX12HuntOnPresent();
+bool DX12HuntCheckBufferTimeout(ULONGLONG nowTick = 0);
 void DX12HuntCapturePendingSnapshot(IDXGISwapChain *swapChain);
 void DX12HuntPreviousVS();
 void DX12HuntNextVS();
@@ -124,6 +125,8 @@ void DX12HuntPreviousRT();
 void DX12HuntNextRT();
 void DX12HuntCopySelectedHash(HuntCopyTarget target);
 std::wstring DX12HuntGetLastMarkedHash();
+std::string DX12HuntGetLastMarkLog();
+void DX12HuntClearShaderInfoCache();
 bool DX12HuntHasPendingSnapshot();
 void DX12HuntResetSelection();
 // Composes the DX11-style green hunting text (counts, selected hashes,

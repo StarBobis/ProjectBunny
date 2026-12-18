@@ -36,7 +36,7 @@ bool IsStaticDrawSection(const Bunny::IniSection &section)
 		if (!entry.hasEquals)
 			return false;
 		auto key = Bunny::IniDocumentText::ToLower(entry.key);
-		if ((shader && (key == L"hash" || key == L"filter_index" || key == L"model")) ||
+		if ((shader && (key == L"hash" || key == L"filter_index" || key == L"model" || key == L"allow_duplicate_hash")) ||
 			(regex && (key == L"shader_model" || key == L"exclude_hash" || key == L"filter_index" || key == L"temps")))
 			continue;
 		if (key.starts_with(L"pre "))
@@ -138,6 +138,8 @@ void FoldStaticShaderDrawAborts(const Bunny::IniDocument &ini, const std::vector
 	// Initialization and F10 publish the stage gates before loading this generation.
 	const bool postDrawsEnabled = DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawPost);
 	for (auto &[hash, config] : overrides) {
+		if (config.mergedSections.size() > 1)
+			continue;
 		if (!staticAborts.contains(Bunny::IniDocumentText::ToLower(config.section)))
 			continue;
 		if (auto commands = CompileStaticDraw(ini, lists, config.section, postDrawsEnabled); commands && commands->aborts.Any())
@@ -221,8 +223,14 @@ std::shared_ptr<const Bunny::DynamicShaderDrawProgram> BuildPhasedShaderDraws(co
 	if (!hasAbort && delegated.empty() && postRoots.empty())
 		return {};
 	std::vector<std::wstring> roots;
-	for (const auto &[hash, config] : overrides)
-		roots.push_back(config.section);
+	for (const auto &[hash, config] : overrides) {
+		if (config.mergedSections.size() > 1) {
+			for (const auto &sec : config.mergedSections)
+				roots.push_back(sec);
+		} else {
+			roots.push_back(config.section);
+		}
+	}
 	for (const auto &[name, group] : regexes)
 		if (MatchesGraphicsShader(group))
 			roots.push_back(name);
@@ -236,7 +244,19 @@ std::shared_ptr<const Bunny::DynamicShaderDrawProgram> BuildPhasedShaderDraws(co
 	const auto affected = FindDrawPhaseCallers(program->lists, std::move(delegated), &program->proxySources);
 	for (auto &[hash, config] : overrides) {
 		auto name = Bunny::IniDocumentText::ToLower(config.section);
-		if (!config.drawAborts.Any() && affected.contains(name)) {
+		bool anyAffected = affected.contains(name);
+		if (config.mergedSections.size() > 1) {
+			for (size_t i = 1; i < config.mergedSections.size(); ++i) {
+				const auto siblingKey = Bunny::IniDocumentText::ToLower(config.mergedSections[i]);
+				anyAffected |= affected.contains(siblingKey);
+				if (const auto sibIt = program->lists.find(siblingKey); sibIt != program->lists.end()) {
+					auto &dst = program->lists[name];
+					dst.pre.insert(dst.pre.end(), sibIt->second.pre.begin(), sibIt->second.pre.end());
+					dst.post.insert(dst.post.end(), sibIt->second.post.begin(), sibIt->second.post.end());
+				}
+			}
+		}
+		if (!config.drawAborts.Any() && anyAffected) {
 			program->dynamicRoots.insert(std::move(name));
 			// A preceding conditional abort may make a top-level skip unreachable.
 			config.handlingSkip = false;
@@ -4102,6 +4122,8 @@ bool DX12ModRuntimeLoad(
 	DX12SetTextureHashVersion(textureHashVersion);
 	gShaderExportConfig = std::move(exportConfig);
 	gShaderFixesDir = shaderFixes.directory.native();
+	Bunny::DX12CustomShaderCompile::SetDiskCacheEnabled(shaderFixes.cacheShaders);
+	DX12HuntClearShaderInfoCache();
 	shaderDumpPatchCbOffsets = shaderFixes.dxbc.patchCbOffsets;
 	DX12PublishDispatchProgramsLocked(std::move(dispatchPrograms));
 	DX12PublishClearEventProgramsLocked(std::move(clearEventPrograms));
@@ -4435,6 +4457,10 @@ bool DX12ModRuntimeLoad(
 	DX12McpMonitor::Emit(DX12McpMonitor::Kind::Info, "mod_config_loaded");
 	int bufferHashLifetime = -1;
 	iniLoad.document.GetInt(L"Hunting", L"overlay_buffer_hash_lifetime", &bufferHashLifetime);
+	if (bufferHashLifetime < 0 && iniLoad.document.GetString(L"Rendering", L"track_region_hashes", &option)) {
+		if (Vm::ReadEarlyIniBoolean(option).value_or(false))
+			bufferHashLifetime = 0;
+	}
 	DX12HuntApplyConfiguration(configuredHunting, bufferHashLifetime, verboseOverlay, tuneEnable, tuneStep,
 		markingMode, markingActions);
 	ClearPreSkinRuntimeState();
@@ -5461,6 +5487,7 @@ bool DX12ModReloadShaderFixesOnly()
 		DX12HotPathState::augmentedRootActive.store(true, std::memory_order_release);
 	const UINT64 gen = gReloadGeneration;
 	ReleaseSRWLockExclusive(&gModLock);
+	DX12HuntClearShaderInfoCache();
 	DX12HotPathState::Update();
 	DX12CommandListRuntime::BumpTrackingGeneration();
 	DX12_LOG("DX12ModReloadShaderFixes", "\"status\":\"ok\",\"generation\":%llu,\"hasFixes\":%s",

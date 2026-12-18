@@ -102,6 +102,10 @@ static void RetireCopy(
 	if (task) {
 		copy.sources.push_back(task->sourceRetained ? task->source : nullptr);
 		copy.readbacks.push_back(task->readback);
+		if (task->resolveTarget) {
+			copy.readbacks.push_back(task->resolveTarget);
+			task->resolveTarget = nullptr;
+		}
 		task->source = nullptr;
 		task->sourceRetained = false;
 		task->readback = nullptr;
@@ -133,6 +137,10 @@ static void RetireCopyBatch(
 			continue;
 		copy.sources.push_back(task->sourceRetained ? task->source : nullptr);
 		copy.readbacks.push_back(task->readback);
+		if (task->resolveTarget) {
+			copy.readbacks.push_back(task->resolveTarget);
+			task->resolveTarget = nullptr;
+		}
 		task->source = nullptr;
 		task->sourceRetained = false;
 		task->readback = nullptr;
@@ -265,8 +273,16 @@ static void RecordReadbackPayload(ID3D12GraphicsCommandList *list, const DumpTas
 		list->CopyBufferRegion(task.readback, 0, task.source, task.sourceOffset, task.copyBytes);
 		return;
 	}
+	ID3D12Resource *copySource = task.source;
+	if (task.needsMsaaResolve && task.resolveTarget) {
+		for (UINT slice = 0; slice < task.textureLayouts.size(); ++slice)
+			list->ResolveSubresource(task.resolveTarget, slice, task.source, slice, task.resolveFormat);
+		WriteResourceBarrier(list, task.resolveTarget,
+			D3D12_RESOURCE_STATE_RESOLVE_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+		copySource = task.resolveTarget;
+	}
 	D3D12_TEXTURE_COPY_LOCATION source{}, destination{};
-	source.pResource = task.source;
+	source.pResource = copySource;
 	source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
 	destination.pResource = task.readback;
 	destination.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
@@ -275,22 +291,29 @@ static void RecordReadbackPayload(ID3D12GraphicsCommandList *list, const DumpTas
 		destination.PlacedFootprint = task.textureLayouts[index];
 		list->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
 	}
+	if (task.needsMsaaResolve && task.resolveTarget) {
+		WriteResourceBarrier(list, task.resolveTarget,
+			D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RESOLVE_DEST);
+	}
 }
 
 static void TransitionEnhancedReadback(ID3D12GraphicsCommandList7 *list, ID3D12Resource *resource,
-	D3D12_BARRIER_LAYOUT originalLayout, bool restore)
+	D3D12_BARRIER_LAYOUT originalLayout, bool restore, bool resolveSource = false)
 {
+	const D3D12_BARRIER_SYNC targetSync = resolveSource ? D3D12_BARRIER_SYNC_RESOLVE : D3D12_BARRIER_SYNC_COPY;
+	const D3D12_BARRIER_ACCESS targetAccess = resolveSource ? D3D12_BARRIER_ACCESS_RESOLVE_SOURCE : D3D12_BARRIER_ACCESS_COPY_SOURCE;
+	const D3D12_BARRIER_LAYOUT targetLayout = resolveSource ? D3D12_BARRIER_LAYOUT_RESOLVE_SOURCE : D3D12_BARRIER_LAYOUT_COPY_SOURCE;
 	D3D12_TEXTURE_BARRIER barrier{};
 	barrier.pResource = resource;
 	barrier.Subresources.IndexOrFirstMipLevel = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
 	// The dedicated ExecuteCommandLists scope only reads this resource. Its first
 	// and last barriers enclose every captured view of the same physical texture.
-	barrier.SyncBefore = restore ? D3D12_BARRIER_SYNC_COPY : D3D12_BARRIER_SYNC_NONE;
-	barrier.SyncAfter = restore ? D3D12_BARRIER_SYNC_NONE : D3D12_BARRIER_SYNC_COPY;
-	barrier.AccessBefore = restore ? D3D12_BARRIER_ACCESS_COPY_SOURCE : D3D12_BARRIER_ACCESS_NO_ACCESS;
-	barrier.AccessAfter = restore ? D3D12_BARRIER_ACCESS_NO_ACCESS : D3D12_BARRIER_ACCESS_COPY_SOURCE;
-	barrier.LayoutBefore = restore ? D3D12_BARRIER_LAYOUT_COPY_SOURCE : originalLayout;
-	barrier.LayoutAfter = restore ? originalLayout : D3D12_BARRIER_LAYOUT_COPY_SOURCE;
+	barrier.SyncBefore = restore ? targetSync : D3D12_BARRIER_SYNC_NONE;
+	barrier.SyncAfter = restore ? D3D12_BARRIER_SYNC_NONE : targetSync;
+	barrier.AccessBefore = restore ? targetAccess : D3D12_BARRIER_ACCESS_NO_ACCESS;
+	barrier.AccessAfter = restore ? D3D12_BARRIER_ACCESS_NO_ACCESS : targetAccess;
+	barrier.LayoutBefore = restore ? targetLayout : originalLayout;
+	barrier.LayoutAfter = restore ? originalLayout : targetLayout;
 	D3D12_BARRIER_GROUP group{};
 	group.Type = D3D12_BARRIER_TYPE_TEXTURE;
 	group.NumBarriers = 1;
@@ -303,10 +326,12 @@ static bool RecordReadbacks(const DX12SubmittedTextureLayouts::SubmissionScope &
 {
 	using namespace DX12SubmittedTextureLayouts;
 	Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList7> enhanced;
-	std::unordered_map<ID3D12Resource *, D3D12_BARRIER_LAYOUT> restore;
+	std::unordered_map<ID3D12Resource *, std::pair<D3D12_BARRIER_LAYOUT, bool>> restore;
 	for (DumpTask *task : tasks) {
 		if (!task || !task->source || !task->readback)
 			return false;
+		const D3D12_RESOURCE_STATES copySrcState = task->needsMsaaResolve ?
+			D3D12_RESOURCE_STATE_RESOLVE_SOURCE : D3D12_RESOURCE_STATE_COPY_SOURCE;
 		if (task->isTexture) {
 			const State state = submission.Lookup(queue, task->source);
 			task->enhancedLayout = D3D12_BARRIER_LAYOUT_UNDEFINED;
@@ -320,14 +345,16 @@ static bool RecordReadbacks(const DX12SubmittedTextureLayouts::SubmissionScope &
 				tracked = true;
 				task->stateKnown = false;
 				task->enhancedLayout = state.layout;
-				if (state.layout != D3D12_BARRIER_LAYOUT_COPY_SOURCE &&
-					restore.emplace(task->source, state.layout).second) {
+				const D3D12_BARRIER_LAYOUT targetLayout = task->needsMsaaResolve ?
+					D3D12_BARRIER_LAYOUT_RESOLVE_SOURCE : D3D12_BARRIER_LAYOUT_COPY_SOURCE;
+				if (state.layout != targetLayout &&
+					restore.emplace(task->source, std::pair{ state.layout, task->needsMsaaResolve }).second) {
 					if (!enhanced && FAILED(list->QueryInterface(IID_PPV_ARGS(&enhanced)))) {
 						task->skipNote = "enhanced_barriers_unavailable";
 						task->ready = false;
 						return false;
 					}
-					TransitionEnhancedReadback(enhanced.Get(), task->source, state.layout, false);
+					TransitionEnhancedReadback(enhanced.Get(), task->source, state.layout, false, task->needsMsaaResolve);
 				}
 				RecordReadbackPayload(list, *task);
 				continue;
@@ -336,17 +363,17 @@ static bool RecordReadbacks(const DX12SubmittedTextureLayouts::SubmissionScope &
 				tracked = true;
 				task->sourceState = state.legacy;
 				task->stateKnown = true;
-				task->needsBarrier = !(state.legacy & D3D12_RESOURCE_STATE_COPY_SOURCE);
+				task->needsBarrier = !(state.legacy & copySrcState);
 			}
 		}
 		if (task->needsBarrier)
-			WriteResourceBarrier(list, task->source, task->sourceState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+			WriteResourceBarrier(list, task->source, task->sourceState, copySrcState);
 		RecordReadbackPayload(list, *task);
 		if (task->needsBarrier)
-			WriteResourceBarrier(list, task->source, D3D12_RESOURCE_STATE_COPY_SOURCE, task->sourceState);
+			WriteResourceBarrier(list, task->source, copySrcState, task->sourceState);
 	}
-	for (const auto &[resource, layout] : restore)
-		TransitionEnhancedReadback(enhanced.Get(), resource, layout, true);
+	for (const auto &[resource, entry] : restore)
+		TransitionEnhancedReadback(enhanced.Get(), resource, entry.first, true, entry.second);
 	return true;
 }
 

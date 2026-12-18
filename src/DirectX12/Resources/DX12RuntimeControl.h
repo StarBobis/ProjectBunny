@@ -257,6 +257,11 @@ public:
 		DX12HuntingHotkeys::Instance().Install(std::move(keys), DX12HuntingHotkeys::KeyDown);
 		int hashLifetime = -1;
 		ini.GetInt(L"Hunting", L"overlay_buffer_hash_lifetime", &hashLifetime);
+		std::wstring regionOpt;
+		if (hashLifetime < 0 && ini.GetString(L"Rendering", L"track_region_hashes", &regionOpt)) {
+			if (MigotoCommandVmUtils::ReadEarlyIniBoolean(regionOpt).value_or(false))
+				hashLifetime = 0;
+		}
 		DX12ProfilingHud::SetRefreshIntervalSeconds(perfInterval.value_or(0.0f));
 		DX12HuntApplyConfiguration(hunting, hashLifetime, verboseOverlay, tuneEnable, tuneStep, markingMode, markingActions);
 		for (const auto &warning : warnings)
@@ -507,14 +512,26 @@ public:
 		return (actions & static_cast<LONG64>(action)) != 0;
 	}
 
-	static bool RunFrameAnalysisRequest()
+	static bool RunFrameAnalysisRequest(bool abortIfActive = true)
 	{
 		if (!DX12StageGates::Enabled(DX12StageGates::Gate::DescriptorHistory)) {
 			DX12OverlayStatusState::SetWarning(L"Frame analysis requires continuous SRV/UAV views and descriptor history");
 			return false;
 		}
 		DX12_LOG("DX12UiAction", "\"action\":\"FrameAnalysisRequest\"");
-		if (DX12FrameAnalysis::IsActive() || DX12ShaderDumpIsBusy())
+		if (DX12FrameAnalysis::IsActive()) {
+			if (!abortIfActive)
+				return false;
+			DX12FrameAnalysis::LogJsonFunc("FrameAnalysisAborted", nullptr);
+			DX12FrameAnalysis::End();
+			DX12CaptureLedger::EndCapture();
+			DX12CaptureLedger::Clear();
+			DX12HotPathState::Update();
+			DX12CommandListRuntime::BumpTrackingGeneration();
+			DX12OverlayStatusState::SetTemporary(L"Frame analysis aborted", 2500);
+			return false;
+		}
+		if (DX12ShaderDumpIsBusy())
 			return false;
 		if (!DX12RuntimeState::IsHuntingMode()) {
 			DX12_LOG("FrameAnalysisBeginFailed", "\"reason\":\"requires_hunting_mode\"");

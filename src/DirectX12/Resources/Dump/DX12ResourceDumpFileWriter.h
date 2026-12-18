@@ -83,10 +83,16 @@ static uint32_t HashDumpTaskData(const DumpTask &task, const void *mappedData)
 			hash = DX12ResourceDumpCore::HashBytes(hash, &layout.Footprint.RowPitch, sizeof(layout.Footprint.RowPitch));
 			hash = DX12ResourceDumpCore::HashBytes(hash, &task.textureRows[subresource], sizeof(task.textureRows[subresource]));
 			hash = DX12ResourceDumpCore::HashBytes(hash, &task.textureRowSizes[subresource], sizeof(task.textureRowSizes[subresource]));
+			const UINT depthSlices = task.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ?
+				(std::max)(1u, layout.Footprint.Depth) : 1u;
+			const size_t slicePitch = static_cast<size_t>(task.textureRows[subresource]) * layout.Footprint.RowPitch;
 			const uint8_t *base = mapped + layout.Offset;
-			for (UINT row = 0; row < task.textureRows[subresource]; ++row) {
-				const uint8_t *src = base + static_cast<size_t>(row) * layout.Footprint.RowPitch;
-				hash = DX12ResourceDumpCore::HashBytes(hash, src, static_cast<size_t>(task.textureRowSizes[subresource]));
+			for (UINT z = 0; z < depthSlices; ++z) {
+				const uint8_t *sliceBase = base + static_cast<size_t>(z) * slicePitch;
+				for (UINT row = 0; row < task.textureRows[subresource]; ++row) {
+					const uint8_t *src = sliceBase + static_cast<size_t>(row) * layout.Footprint.RowPitch;
+					hash = DX12ResourceDumpCore::HashBytes(hash, src, static_cast<size_t>(task.textureRowSizes[subresource]));
+				}
 			}
 		}
 		return hash;
@@ -110,8 +116,14 @@ static bool UpdateTextureContentHashFromMappedData(DumpTask *task, const void *m
 		!task->textureRows.empty() &&
 		!task->textureRowSizes.empty();
 	if (hasTopMipLayout) {
+		D3D12_RESOURCE_DESC hashDesc = task->desc;
+		if (task->needsMsaaResolve) {
+			hashDesc.SampleDesc.Count = 1;
+			hashDesc.SampleDesc.Quality = 0;
+			hashDesc.Format = task->resolveFormat;
+		}
 		DX12TextureHashUtils::Texture2DTopMipHashFromPlacedFootprint(
-			task->desc,
+			hashDesc,
 			task->textureLayouts[0],
 			task->textureRows[0],
 			task->textureRowSizes[0],

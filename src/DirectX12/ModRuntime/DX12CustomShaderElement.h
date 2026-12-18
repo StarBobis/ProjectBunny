@@ -97,7 +97,8 @@ enum class DX12CustomShaderSamplerMode
 	Default,
 	Point,
 	Linear,
-	Anisotropic
+	Anisotropic,
+	Null
 };
 
 // One render target blend slot ("blend = op src dst" + optional separate
@@ -459,6 +460,9 @@ public:
 			out->hasSamplerOverride = true;
 		} else if (sampler == L"anisotropic_filter" || sampler == L"anisotropic") {
 			out->samplerMode = DX12CustomShaderSamplerMode::Anisotropic;
+			out->hasSamplerOverride = true;
+		} else if (sampler == L"null") {
+			out->samplerMode = DX12CustomShaderSamplerMode::Null;
 			out->hasSamplerOverride = true;
 		}
 		const auto flagsLine = firstSetting(L"flags");

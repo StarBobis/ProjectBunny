@@ -3802,6 +3802,838 @@ void TestH4RenderingTrackingParity(IDXGIFactory4 *factory, ID3D12Device *device)
 	std::puts("PASS DX12 H4 Rendering Options, Tracking, VLR, DHash, 1D/3D Hash & BindHazards Parity");
 }
 
+// ============================================================================
+// Batch H5a: ShaderOverride allow_duplicate_hash, CustomShader parity
+// (sampler=null, #include, default -O3, disk .bin cache), FrameAnalysis parity
+// (TEXTURE3D dump, MSAA resolve dump, analyse_frame abort, ShaderUsage.txt on
+// Mark*/FA with runtime resources & RT/DS), and Hunting parity (60s timeout,
+// shader_already_dumped conflict + mtime touch, Mark* peer/IA/RT log,
+// overlay_buffer_hash_lifetime clamp + lower_bound stepping, verbose counts +
+// shader // infoText).
+// ============================================================================
+void TestH5aShadersAnalysisHuntingParity(IDXGIFactory4 *, ID3D12Device *device)
+{
+	std::puts("=== Running DX12 H5a Shaders, CustomShaders, FrameAnalysis & Hunting Parity ===");
+	HGpuContext ctx(device);
+	std::error_code ec;
+	const auto dir = std::filesystem::temp_directory_path() /
+		(L"pb_dx12_h5a_" + std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(GetTickCount64()));
+	std::filesystem::create_directories(dir, ec);
+	const auto shaderFixesDir = dir / L"ShaderFixes";
+	std::filesystem::create_directories(shaderFixesDir, ec);
+
+	auto writeText = [](const std::filesystem::path &p, const std::string &text) {
+		std::error_code mkEc;
+		std::filesystem::create_directories(p.parent_path(), mkEc);
+		std::ofstream f(p, std::ios::binary | std::ios::trunc);
+		HRequire(f.good(), "H5a write file");
+		f.write(text.data(), static_cast<std::streamsize>(text.size()));
+	};
+	auto readText = [](const std::filesystem::path &p) -> std::string {
+		std::ifstream f(p, std::ios::binary);
+		if (!f)
+			return {};
+		return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+	};
+	auto loadIni = [&](const std::string &iniText) {
+		const auto iniPath = dir / L"d3dx.ini";
+		writeText(iniPath, iniText);
+		bool hasWarnings = false;
+		bool hasErrors = false;
+		HRequire(DX12ModRuntimeLoad(iniPath.c_str(), nullptr, &hasWarnings, &hasErrors, DX12ModLoadReason::UserReload),
+			"H5a reload d3dx.ini");
+		HRequire(!hasErrors, "H5a d3dx.ini had no parse errors");
+		DX12ModRefreshRuntimeStateAfterReload();
+	};
+	auto getGlobal = [](const wchar_t *name) -> double {
+		std::unordered_map<std::wstring, double> g;
+		MigotoCommandVmUtils::CopyGlobals(&g);
+		const auto it = g.find(name);
+		return it == g.end() ? -9999.0 : it->second;
+	};
+
+	// --- Part 1: [ShaderOverride*] allow_duplicate_hash (false/true/overrule + merge) ---
+	{
+		// 1a. Duplicate without allow_duplicate_hash warns and merges both sections.
+		{
+			Bunny::MigotoIniLoadResult loadRes;
+			std::vector<std::wstring> parseWarns;
+			const auto p = dir / L"dup_warn.ini";
+			writeText(p,
+				"[ShaderOverrideA]\n"
+				"hash = 1122334455667788\n"
+				"filter_index = 7\n"
+				"x1 = 1\n"
+				"[ShaderOverrideB]\n"
+				"hash = 1122334455667788\n"
+				"x2 = 2\n"
+				"handling = skip\n");
+			HRequire(Bunny::MigotoIniLoader::LoadWithIncludes(p.c_str(), &loadRes), "H5a load dup_warn");
+			Bunny::ShaderOverrideMap map;
+			Bunny::MigotoShaderOverrideParser::ParseSections(loadRes.document, &map, &parseWarns);
+			HRequire(map.size() == 1, "H5a merged into one entry");
+			const auto &cfg = map.at(0x1122334455667788ULL);
+			HRequire(cfg.filterIndex == 7.0f, "H5a preserved earlier filter_index");
+			HRequire(cfg.handlingSkip, "H5a merged handling=skip");
+			HRequire(cfg.mergedSections.size() == 2, "H5a tracked both merged section names");
+			HRequire(cfg.actions.size() >= 3, "H5a merged actions from both sections");
+			bool hasConflictWarn = false;
+			for (const auto &w : parseWarns) {
+				if (w.find(L"Possible Mod Conflict") != std::wstring::npos)
+					hasConflictWarn = true;
+			}
+			HRequire(hasConflictWarn, "H5a duplicate without allow_duplicate_hash emits conflict warning");
+		}
+		// 1b. Cooperative allow_duplicate_hash=true on BOTH suppresses warning; only ONE still warns.
+		{
+			Bunny::MigotoIniLoadResult loadRes;
+			std::vector<std::wstring> parseWarns;
+			const auto p = dir / L"dup_coop.ini";
+			writeText(p,
+				"[ShaderOverrideCoop1]\n"
+				"hash = aabbccddeeff0011\n"
+				"allow_duplicate_hash = true\n"
+				"x1 = 1\n"
+				"[ShaderOverrideCoop2]\n"
+				"hash = aabbccddeeff0011\n"
+				"allow_duplicate_hash = true\n"
+				"x2 = 2\n"
+				"[ShaderOverrideHalf1]\n"
+				"hash = aabbccddeeff0022\n"
+				"allow_duplicate_hash = true\n"
+				"x1 = 1\n"
+				"[ShaderOverrideHalf2]\n"
+				"hash = aabbccddeeff0022\n"
+				"x2 = 2\n"
+				"[ShaderOverrideOverrule1]\n"
+				"hash = aabbccddeeff0033\n"
+				"x1 = 1\n"
+				"[ShaderOverrideOverrule2]\n"
+				"hash = aabbccddeeff0033\n"
+				"allow_duplicate_hash = overrule\n"
+				"x2 = 2\n"
+				"[ShaderOverrideBadVal]\n"
+				"hash = aabbccddeeff0044\n"
+				"allow_duplicate_hash = banana\n");
+			HRequire(Bunny::MigotoIniLoader::LoadWithIncludes(p.c_str(), &loadRes), "H5a load dup_coop");
+			Bunny::ShaderOverrideMap map;
+			Bunny::MigotoShaderOverrideParser::ParseSections(loadRes.document, &map, &parseWarns);
+			bool coopWarn = false, halfWarn = false, overruleWarn = false, badValWarn = false;
+			for (const auto &w : parseWarns) {
+				if (w.find(L"aabbccddeeff0011") != std::wstring::npos) coopWarn = true;
+				if (w.find(L"aabbccddeeff0022") != std::wstring::npos) halfWarn = true;
+				if (w.find(L"aabbccddeeff0033") != std::wstring::npos) overruleWarn = true;
+				if (w.find(L"invalid allow_duplicate_hash") != std::wstring::npos) badValWarn = true;
+			}
+			HRequire(!coopWarn, "H5a cooperative true+true suppresses conflict warning");
+			HRequire(halfWarn, "H5a cooperative true+false still warns");
+			HRequire(!overruleWarn, "H5a overrule suppresses conflict warning");
+			HRequire(badValWarn, "H5a invalid allow_duplicate_hash warns");
+		}
+		// 1c. Real WARP draw executes merged pre AND post actions from both duplicate ShaderOverrides!
+		{
+			const char *vsSrc = "float4 main(uint id : SV_VertexID) : SV_Position { return float4(0,0,0,1); }";
+			const char *psSrc = "float4 main() : SV_Target { return float4(1,0,0,1); }";
+			ComPtr<ID3DBlob> vsBlob, psBlob, err;
+			HCheckHr(D3DCompile(vsSrc, std::strlen(vsSrc), nullptr, nullptr, nullptr, "main", "vs_5_0", 0, 0, &vsBlob, &err), "H5a compile vs");
+			HCheckHr(D3DCompile(psSrc, std::strlen(psSrc), nullptr, nullptr, nullptr, "main", "ps_5_0", 0, 0, &psBlob, &err), "H5a compile ps");
+			const uint64_t psHash = DX12ModHashShaderBytecode(psBlob->GetBufferPointer(), psBlob->GetBufferSize());
+			char hexBuf[32];
+			std::snprintf(hexBuf, sizeof(hexBuf), "%016llx", static_cast<unsigned long long>(psHash));
+
+			loadIni(
+				"[Constants]\n"
+				"global $a_pre = 0\n"
+				"global $b_pre = 0\n"
+				"global $b_post = 0\n"
+				"[ShaderOverrideMergeA]\n"
+				"hash = " + std::string(hexBuf) + "\n"
+				"allow_duplicate_hash = true\n"
+				"$a_pre = $a_pre + 1\n"
+				"[ShaderOverrideMergeB]\n"
+				"hash = " + std::string(hexBuf) + "\n"
+				"allow_duplicate_hash = true\n"
+				"$b_pre = $b_pre + 10\n"
+				"post $b_post = $b_post + 100\n");
+
+			D3D12_ROOT_SIGNATURE_DESC rsDesc{};
+			ComPtr<ID3DBlob> rsBlob;
+			HCheckHr(D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, &err), "H5a ser rs");
+			ComPtr<ID3D12RootSignature> rs;
+			HCheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(), IID_PPV_ARGS(&rs)), "H5a create rs");
+			D3D12_GRAPHICS_PIPELINE_STATE_DESC psoDesc{};
+			psoDesc.pRootSignature = rs.Get();
+			psoDesc.VS = { vsBlob->GetBufferPointer(), vsBlob->GetBufferSize() };
+			psoDesc.PS = { psBlob->GetBufferPointer(), psBlob->GetBufferSize() };
+			psoDesc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+			psoDesc.SampleMask = UINT_MAX;
+			psoDesc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+			psoDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+			psoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+			psoDesc.NumRenderTargets = 1;
+			psoDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+			psoDesc.SampleDesc.Count = 1;
+			ComPtr<ID3D12PipelineState> pso;
+			HCheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&pso)), "H5a create pso");
+			auto rt = CreateHTexture2D(ctx.wrappedDevice.Get(), 4, 4, DXGI_FORMAT_R8G8B8A8_UNORM,
+				D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+			D3D12_DESCRIPTOR_HEAP_DESC rtvH{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+			ComPtr<ID3D12DescriptorHeap> rtvHeap;
+			HCheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvH, IID_PPV_ARGS(&rtvHeap)), "H5a rtv heap");
+			const auto rtvCpu = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+			ctx.wrappedDevice->CreateRenderTargetView(rt.Get(), nullptr, rtvCpu);
+
+			ctx.Reset();
+			ctx.list->SetPipelineState(pso.Get());
+			ctx.list->SetGraphicsRootSignature(rs.Get());
+			ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+			const D3D12_VIEWPORT vp{ 0, 0, 4, 4, 0, 1 };
+			const D3D12_RECT sc{ 0, 0, 4, 4 };
+			ctx.list->RSSetViewports(1, &vp);
+			ctx.list->RSSetScissorRects(1, &sc);
+			ctx.list->OMSetRenderTargets(1, &rtvCpu, FALSE, nullptr);
+			ctx.list->DrawInstanced(3, 1, 0, 0);
+			ctx.ExecuteAndWait();
+
+			HRequire(getGlobal(L"$a_pre") == 1.0 && getGlobal(L"$b_pre") == 10.0 && getGlobal(L"$b_post") == 100.0,
+				"H5a merged duplicate ShaderOverride executed pre and post actions from both sections");
+		}
+	}
+
+	// --- Part 2: [CustomShader*] sampler=null, #include resolution, default -O3, disk .bin cache ---
+	{
+		// 2a. sampler = null parsing & root signature serialization (omits s0)
+		Bunny::MigotoIniLoadResult loadRes;
+		const auto csIni = dir / L"custom_sampler_null.ini";
+		writeText(csIni,
+			"[CustomShaderNullSampler]\n"
+			"sampler = null\n"
+			"blend = disable\n");
+		HRequire(Bunny::MigotoIniLoader::LoadWithIncludes(csIni.c_str(), &loadRes), "H5a load custom_sampler_null");
+		Bunny::CommandListMap clMap;
+		Bunny::MigotoCommandListParser::ParseSections(loadRes.document, &clMap);
+		std::unordered_map<std::wstring, Bunny::DX12CustomShaderElementSpec> reg;
+		Bunny::DX12CustomShaderElementParser::BuildRegistry(clMap, &reg);
+		HRequire(reg.contains(L"CustomShaderNullSampler"), "H5a built CustomShaderNullSampler spec");
+		const auto &spec = reg.at(L"CustomShaderNullSampler");
+		HRequire(spec.hasSamplerOverride && spec.samplerMode == Bunny::DX12CustomShaderSamplerMode::Null,
+			"H5a parsed sampler = null");
+
+		Bunny::DX12StandaloneRootLayout layout1{};
+		layout1.samplerMode = Bunny::DX12CustomShaderSamplerMode::Null;
+		layout1.samplerCount = 1;
+		ComPtr<ID3DBlob> sig1, err1;
+		HCheckHr(Bunny::DX12CustomShaderPipelineAssembler::SerializeCustomRootSignature(layout1, &sig1, &err1),
+			"H5a serialize root sig sampler=null count=1");
+		ComPtr<ID3D12RootSignatureDeserializer> deser1;
+		HCheckHr(D3D12CreateRootSignatureDeserializer(sig1->GetBufferPointer(), sig1->GetBufferSize(), IID_PPV_ARGS(&deser1)),
+			"H5a deser root sig 1");
+		HRequire(deser1->GetRootSignatureDesc()->NumStaticSamplers == 0,
+			"H5a sampler=null with samplerCount=1 emits 0 static samplers");
+
+		Bunny::DX12StandaloneRootLayout layout2{};
+		layout2.samplerMode = Bunny::DX12CustomShaderSamplerMode::Null;
+		layout2.samplerCount = 2;
+		ComPtr<ID3DBlob> sig2, err2;
+		HCheckHr(Bunny::DX12CustomShaderPipelineAssembler::SerializeCustomRootSignature(layout2, &sig2, &err2),
+			"H5a serialize root sig sampler=null count=2");
+		ComPtr<ID3D12RootSignatureDeserializer> deser2;
+		HCheckHr(D3D12CreateRootSignatureDeserializer(sig2->GetBufferPointer(), sig2->GetBufferSize(), IID_PPV_ARGS(&deser2)),
+			"H5a deser root sig 2");
+		HRequire(deser2->GetRootSignatureDesc()->NumStaticSamplers == 1 &&
+			deser2->GetRootSignatureDesc()->pStaticSamplers[0].ShaderRegister == 1,
+			"H5a sampler=null with samplerCount=2 omits s0 and starts at s1");
+
+		// 2b. Relative & nested #include resolution + sibling disk .bin cache (SM6 DXC + SM5 FXC)
+		const auto shDir = dir / L"custom_hlsl";
+		writeText(shDir / L"sub" / L"nested.hlsli", "static const float kNestedVal = 0.25;\n");
+		writeText(shDir / L"helper.hlsli", "#include \"sub/nested.hlsli\"\nfloat4 MakePos() { return float4(kNestedVal, 0, 0, 1); }\n");
+		const auto mainHlsl = shDir / L"test_inc.hlsl";
+		const std::string validHlsl = "#include \"helper.hlsli\"\nfloat4 main(uint id : SV_VertexID) : SV_Position { return MakePos(); }\n";
+		writeText(mainHlsl, validHlsl);
+
+		Bunny::DX12CustomShaderCompile::ClearCache();
+		Bunny::DX12CustomShaderCompile::SetDiskCacheEnabled(true);
+		std::wstring errText;
+		auto sm6 = Bunny::DX12CustomShaderCompile::CompileStage(mainHlsl.native(), 0, &errText);
+		HRequire(bool(sm6), "H5a SM6 DXC compile with nested relative #include succeeded");
+		auto sm5 = Bunny::DX12CustomShaderCompile::CompileStageWithModel(mainHlsl.native(), 0, 5, &errText);
+		HRequire(bool(sm5), "H5a SM5 FXC compile with nested relative #include succeeded");
+
+		const auto sm6Bin = Bunny::DX12CustomShaderCompile::DiskCachePath(mainHlsl.native(), "vs_6_0");
+		const auto sm5Bin = Bunny::DX12CustomShaderCompile::DiskCachePath(mainHlsl.native(), "vs_5_0");
+		HRequire(std::filesystem::exists(sm6Bin), "H5a SM6 disk .bin cache created");
+		HRequire(std::filesystem::exists(sm5Bin), "H5a SM5 disk .bin cache created");
+
+		// Preserve original FILETIME, corrupt HLSL source, restore FILETIME -> must load from .bin cache!
+		WIN32_FILE_ATTRIBUTE_DATA origAttr{};
+		HRequire(GetFileAttributesExW(mainHlsl.c_str(), GetFileExInfoStandard, &origAttr) != 0, "H5a stat orig hlsl");
+		writeText(mainHlsl, "THIS IS INVALID HLSL SYNTAX %%%;");
+		{
+			HANDLE fh = CreateFileW(mainHlsl.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+				nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+			HRequire(fh != INVALID_HANDLE_VALUE, "H5a open hlsl for mtime restore");
+			HRequire(SetFileTime(fh, nullptr, nullptr, &origAttr.ftLastWriteTime) != 0, "H5a restore hlsl mtime");
+			CloseHandle(fh);
+		}
+		Bunny::DX12CustomShaderCompile::ClearCache();
+		auto sm6Cached = Bunny::DX12CustomShaderCompile::CompileStage(mainHlsl.native(), 0, &errText);
+		auto sm5Cached = Bunny::DX12CustomShaderCompile::CompileStageWithModel(mainHlsl.native(), 0, 5, &errText);
+		HRequire(bool(sm6Cached) && sm6Cached.size == sm6.size, "H5a SM6 loaded from disk .bin cache on matching FILETIME");
+		HRequire(bool(sm5Cached) && sm5Cached.size == sm5.size, "H5a SM5 loaded from disk .bin cache on matching FILETIME");
+
+		// Bump HLSL FILETIME -> invalidates .bin cache -> compile fails on invalid syntax!
+		{
+			ULARGE_INTEGER ul{};
+			ul.LowPart = origAttr.ftLastWriteTime.dwLowDateTime;
+			ul.HighPart = origAttr.ftLastWriteTime.dwHighDateTime;
+			ul.QuadPart += 20000000ULL; // +2 seconds
+			FILETIME newer{ ul.LowPart, ul.HighPart };
+			HANDLE fh = CreateFileW(mainHlsl.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+				nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+			HRequire(fh != INVALID_HANDLE_VALUE, "H5a open hlsl for newer mtime");
+			HRequire(SetFileTime(fh, nullptr, nullptr, &newer) != 0, "H5a set newer hlsl mtime");
+			CloseHandle(fh);
+		}
+		Bunny::DX12CustomShaderCompile::ClearCache();
+		auto sm6Stale = Bunny::DX12CustomShaderCompile::CompileStage(mainHlsl.native(), 0, &errText);
+		auto sm5Stale = Bunny::DX12CustomShaderCompile::CompileStageWithModel(mainHlsl.native(), 0, 5, &errText);
+		HRequire(!sm6Stale && !sm5Stale, "H5a stale disk .bin cache rejected when source mtime changes");
+
+		// Restore valid HLSL, disable disk cache -> no .bin written
+		writeText(mainHlsl, validHlsl);
+		std::filesystem::remove(sm6Bin, ec);
+		std::filesystem::remove(sm5Bin, ec);
+		Bunny::DX12CustomShaderCompile::ClearCache();
+		Bunny::DX12CustomShaderCompile::SetDiskCacheEnabled(false);
+		HRequire(bool(Bunny::DX12CustomShaderCompile::CompileStage(mainHlsl.native(), 0, &errText)), "H5a recompile without disk cache");
+		HRequire(!std::filesystem::exists(sm6Bin), "H5a cache_shaders=0 does not emit .bin");
+	}
+
+	// --- Part 3: FrameAnalysis TEXTURE3D + MSAA resolve dumping + analyse_frame abort ---
+	{
+		auto *rawDevice = static_cast<ID3D12Device *>(DX12Wrapper::Unwrap(ctx.wrappedDevice.Get()));
+		auto *rawQueue = static_cast<ID3D12CommandQueue *>(DX12Wrapper::Unwrap(ctx.queue.Get()));
+		DX12RuntimeState::SetRuntimeMode(DX12RuntimeMode::Hunting);
+		const auto dumpDir = dir / L"fa_dump";
+		std::filesystem::create_directories(dumpDir, ec);
+
+		// 3a. TEXTURE3D (4x4x3, 2 mips, R8G8B8A8_UNORM)
+		D3D12_HEAP_PROPERTIES defHeap{ D3D12_HEAP_TYPE_DEFAULT };
+		D3D12_RESOURCE_DESC d3{};
+		d3.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+		d3.Width = 4;
+		d3.Height = 4;
+		d3.DepthOrArraySize = 3;
+		d3.MipLevels = 2;
+		d3.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		d3.SampleDesc.Count = 1;
+		ComPtr<ID3D12Resource> tex3d;
+		HCheckHr(ctx.wrappedDevice->CreateCommittedResource(&defHeap, D3D12_HEAP_FLAG_NONE, &d3,
+			D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&tex3d)), "H5a create tex3d");
+
+		D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp3[2]{};
+		UINT rows3[2]{};
+		UINT64 rowSizes3[2]{};
+		UINT64 total3 = 0;
+		ctx.wrappedDevice->GetCopyableFootprints(&d3, 0, 2, 0, fp3, rows3, rowSizes3, &total3);
+		auto up3 = CreateHUploadBuffer(ctx.wrappedDevice.Get(), total3);
+		void *up3Ptr = nullptr;
+		HCheckHr(up3->Map(0, nullptr, &up3Ptr), "H5a map up3");
+		// Fill mip 0 (4x4x3): pixel (x,y,z) = (x*10, y*20, (z+1)*50, 255)
+		{
+			auto *base = static_cast<uint8_t *>(up3Ptr) + fp3[0].Offset;
+			const UINT slicePitch = rows3[0] * fp3[0].Footprint.RowPitch;
+			for (UINT z = 0; z < 3; ++z) {
+				for (UINT y = 0; y < 4; ++y) {
+					auto *row = base + z * slicePitch + y * fp3[0].Footprint.RowPitch;
+					for (UINT x = 0; x < 4; ++x) {
+						row[x * 4 + 0] = static_cast<uint8_t>(x * 10);
+						row[x * 4 + 1] = static_cast<uint8_t>(y * 20);
+						row[x * 4 + 2] = static_cast<uint8_t>((z + 1) * 50);
+						row[x * 4 + 3] = 255;
+					}
+				}
+			}
+		}
+		// Fill mip 1 (2x2x1): constant (77, 88, 99, 255)
+		{
+			auto *base = static_cast<uint8_t *>(up3Ptr) + fp3[1].Offset;
+			for (UINT y = 0; y < 2; ++y) {
+				auto *row = base + y * fp3[1].Footprint.RowPitch;
+				for (UINT x = 0; x < 2; ++x) {
+					row[x * 4 + 0] = 77;
+					row[x * 4 + 1] = 88;
+					row[x * 4 + 2] = 99;
+					row[x * 4 + 3] = 255;
+				}
+			}
+		}
+		up3->Unmap(0, nullptr);
+
+		ctx.Reset();
+		for (UINT mip = 0; mip < 2; ++mip) {
+			D3D12_TEXTURE_COPY_LOCATION srcLoc{ up3.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {} };
+			srcLoc.PlacedFootprint = fp3[mip];
+			D3D12_TEXTURE_COPY_LOCATION dstLoc{ tex3d.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {} };
+			dstLoc.SubresourceIndex = mip;
+			ctx.list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+		}
+		{
+			D3D12_RESOURCE_BARRIER b{};
+			b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+			b.Transition = { tex3d.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+				D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE };
+			ctx.list->ResourceBarrier(1, &b);
+		}
+		ctx.ExecuteAndWait();
+
+		DX12FrameResourceBinding b3{};
+		b3.drawId = 1;
+		b3.bindSpace = "graphics_cbv_srv_uav";
+		b3.hasDescriptor = true;
+		b3.descriptor.kind = "SRV";
+		b3.descriptor.resource = DX12WrapperRuntimeUtils::UnwrapResource(tex3d.Get());
+		b3.descriptor.resourceDesc = d3;
+		b3.descriptor.hasResourceDesc = true;
+		b3.descriptor.resourceHeapType = D3D12_HEAP_TYPE_DEFAULT;
+		b3.descriptor.hasResourceHeapType = true;
+		b3.descriptor.currentState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+		b3.descriptor.hasCurrentState = true;
+		DumpTask t3;
+		t3.dumpMipmaps = true;
+		t3.textureFormats = DX12AnalysisOptions::Fmt2dAuto;
+		UINT64 rbBytes3 = 0;
+		HRequire(DX12ResourceDumpPrepare::PrepareDescriptorTaskForCurrentMode(rawDevice, b3, &t3, &rbBytes3),
+			"H5a prepare TEXTURE3D dump task");
+		HRequire(DX12ResourceDumpGpuCopy::ExecuteCopyTask(rawDevice, rawQueue, &t3),
+			"H5a execute TEXTURE3D GPU readback copy");
+		DX12ResourceDumpFileWriter::TextViews tv3;
+		std::vector<DumpTask *> noAliases;
+		HRequire(DX12ResourceDumpFileWriter::MapAndWriteTask(dumpDir.c_str(), &t3, noAliases, tv3),
+			"H5a write TEXTURE3D DDS under Fmt2dAuto (skips JPEG, writes DDS)");
+		HRequire(!t3.primaryFile.empty() && t3.jpegFile.empty(), "H5a TEXTURE3D produced DDS without JPEG");
+
+		DirectX::TexMetadata meta3{};
+		DirectX::ScratchImage img3;
+		HCheckHr(DirectX::LoadFromDDSFile((dumpDir / t3.primaryFile).c_str(), DirectX::DDS_FLAGS_NONE, &meta3, img3),
+			"H5a load dumped TEXTURE3D DDS");
+		HRequire(meta3.dimension == DirectX::TEX_DIMENSION_TEXTURE3D &&
+			meta3.width == 4 && meta3.height == 4 && meta3.depth == 3 && meta3.mipLevels == 2,
+			"H5a TEXTURE3D DDS metadata matches 4x4x3x2mips");
+		for (size_t z = 0; z < 3; ++z) {
+			const DirectX::Image *slice = img3.GetImage(0, 0, z);
+			HRequire(slice != nullptr, "H5a TEXTURE3D mip0 slice present");
+			const uint8_t *px = slice->pixels + 2 * slice->rowPitch + 3 * 4; // x=3, y=2
+			HRequire(px[0] == 30 && px[1] == 40 && px[2] == static_cast<uint8_t>((z + 1) * 50) && px[3] == 255,
+				"H5a TEXTURE3D mip0 voxel matches exact uploaded slice");
+		}
+		{
+			const DirectX::Image *mip1 = img3.GetImage(1, 0, 0);
+			HRequire(mip1 != nullptr, "H5a TEXTURE3D mip1 present");
+			HRequire(mip1->pixels[0] == 77 && mip1->pixels[1] == 88 && mip1->pixels[2] == 99 && mip1->pixels[3] == 255,
+				"H5a TEXTURE3D mip1 voxel matches");
+		}
+		DX12ResourceDumpPrepare::ReleaseTask(&t3);
+
+		// 3b. MSAA 4x RenderTarget dump via ResolveSubresource
+		D3D12_RESOURCE_DESC dMsaa{};
+		dMsaa.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+		dMsaa.Width = 4;
+		dMsaa.Height = 4;
+		dMsaa.DepthOrArraySize = 1;
+		dMsaa.MipLevels = 1;
+		dMsaa.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		dMsaa.SampleDesc.Count = 4;
+		dMsaa.SampleDesc.Quality = 0;
+		dMsaa.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+		D3D12_CLEAR_VALUE clearVal{};
+		clearVal.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		clearVal.Color[0] = 0.25f;
+		clearVal.Color[1] = 0.50f;
+		clearVal.Color[2] = 0.75f;
+		clearVal.Color[3] = 1.0f;
+		ComPtr<ID3D12Resource> msaaTex;
+		HCheckHr(ctx.wrappedDevice->CreateCommittedResource(&defHeap, D3D12_HEAP_FLAG_NONE, &dMsaa,
+			D3D12_RESOURCE_STATE_RENDER_TARGET, &clearVal, IID_PPV_ARGS(&msaaTex)), "H5a create MSAA tex");
+		D3D12_DESCRIPTOR_HEAP_DESC msaaRtvHeapDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+		ComPtr<ID3D12DescriptorHeap> msaaRtvHeap;
+		HCheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&msaaRtvHeapDesc, IID_PPV_ARGS(&msaaRtvHeap)), "H5a msaa rtv heap");
+		const auto msaaRtv = msaaRtvHeap->GetCPUDescriptorHandleForHeapStart();
+		ctx.wrappedDevice->CreateRenderTargetView(msaaTex.Get(), nullptr, msaaRtv);
+		ctx.Reset();
+		ctx.list->ClearRenderTargetView(msaaRtv, clearVal.Color, 0, nullptr);
+		ctx.ExecuteAndWait();
+
+		DX12FrameResourceBinding bMsaa{};
+		bMsaa.drawId = 1;
+		bMsaa.bindSpace = "output";
+		bMsaa.hasDescriptor = true;
+		bMsaa.descriptor.kind = "RTV";
+		bMsaa.descriptor.resource = DX12WrapperRuntimeUtils::UnwrapResource(msaaTex.Get());
+		bMsaa.descriptor.resourceDesc = dMsaa;
+		bMsaa.descriptor.hasResourceDesc = true;
+		bMsaa.descriptor.resourceHeapType = D3D12_HEAP_TYPE_DEFAULT;
+		bMsaa.descriptor.hasResourceHeapType = true;
+		bMsaa.descriptor.currentState = D3D12_RESOURCE_STATE_RENDER_TARGET;
+		bMsaa.descriptor.hasCurrentState = true;
+		DumpTask tMsaa;
+		tMsaa.dumpMipmaps = true;
+		tMsaa.textureFormats = DX12AnalysisOptions::Fmt2dDds;
+		UINT64 rbBytesMsaa = 0;
+		HRequire(DX12ResourceDumpPrepare::PrepareDescriptorTaskForCurrentMode(rawDevice, bMsaa, &tMsaa, &rbBytesMsaa),
+			"H5a prepare MSAA dump task");
+		HRequire(tMsaa.needsMsaaResolve && tMsaa.resolveTarget != nullptr && tMsaa.resolveFormat == DXGI_FORMAT_R8G8B8A8_UNORM,
+			"H5a MSAA task configured resolve target and format");
+		HRequire(DX12ResourceDumpGpuCopy::ExecuteCopyTask(rawDevice, rawQueue, &tMsaa),
+			"H5a execute MSAA ResolveSubresource + readback copy");
+		HRequire(DX12ResourceDumpFileWriter::MapAndWriteTask(dumpDir.c_str(), &tMsaa, noAliases, tv3),
+			"H5a write resolved MSAA DDS");
+		DirectX::TexMetadata metaMsaa{};
+		DirectX::ScratchImage imgMsaa;
+		HCheckHr(DirectX::LoadFromDDSFile((dumpDir / tMsaa.primaryFile).c_str(), DirectX::DDS_FLAGS_NONE, &metaMsaa, imgMsaa),
+			"H5a load dumped MSAA DDS");
+		HRequire(metaMsaa.dimension == DirectX::TEX_DIMENSION_TEXTURE2D && metaMsaa.width == 4 && metaMsaa.height == 4,
+			"H5a MSAA DDS dimensions match 4x4");
+		{
+			const DirectX::Image *im = imgMsaa.GetImage(0, 0, 0);
+			HRequire(im != nullptr, "H5a MSAA image present");
+			const uint8_t *px = im->pixels;
+			HRequire(std::abs(int(px[0]) - 64) <= 1 && std::abs(int(px[1]) - 128) <= 1 &&
+				std::abs(int(px[2]) - 191) <= 1 && px[3] == 255,
+				"H5a resolved MSAA pixel matches cleared color");
+		}
+		DX12ResourceDumpPrepare::ReleaseTask(&tMsaa);
+
+		// 3c. Unresolvable MSAA format (D24_UNORM_S8_UINT) skips cleanly
+		D3D12_RESOURCE_DESC dMsaaDepth = dMsaa;
+		dMsaaDepth.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+		dMsaaDepth.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+		ComPtr<ID3D12Resource> msaaDepth;
+		HCheckHr(ctx.wrappedDevice->CreateCommittedResource(&defHeap, D3D12_HEAP_FLAG_NONE, &dMsaaDepth,
+			D3D12_RESOURCE_STATE_DEPTH_WRITE, nullptr, IID_PPV_ARGS(&msaaDepth)), "H5a create MSAA depth");
+		DX12FrameResourceBinding bMsaaDepth{};
+		bMsaaDepth.drawId = 1;
+		bMsaaDepth.bindSpace = "output";
+		bMsaaDepth.hasDescriptor = true;
+		bMsaaDepth.descriptor.kind = "DSV";
+		bMsaaDepth.descriptor.resource = DX12WrapperRuntimeUtils::UnwrapResource(msaaDepth.Get());
+		bMsaaDepth.descriptor.resourceDesc = dMsaaDepth;
+		bMsaaDepth.descriptor.hasResourceDesc = true;
+		bMsaaDepth.descriptor.resourceHeapType = D3D12_HEAP_TYPE_DEFAULT;
+		bMsaaDepth.descriptor.hasResourceHeapType = true;
+		bMsaaDepth.descriptor.currentState = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+		bMsaaDepth.descriptor.hasCurrentState = true;
+		DumpTask tMsaaDepth;
+		HRequire(!DX12ResourceDumpPrepare::PrepareDescriptorTaskForCurrentMode(rawDevice, bMsaaDepth, &tMsaaDepth, &rbBytesMsaa),
+			"H5a unresolvable MSAA depth format skips cleanly");
+		HRequire(tMsaaDepth.skipNote && std::strcmp(tMsaaDepth.skipNote, "multisampled_format_not_resolvable") == 0,
+			"H5a unresolvable MSAA sets expected skipNote");
+
+		// 3d. analyse_frame abort on second press
+		const auto abortDir = dir / L"abort_fa";
+		DX12HuntApplyConfiguration(HUNTING_MODE_ENABLED);
+		HRequire(DX12FrameAnalysisState::BeginAtDirectoryForAudit(abortDir.c_str()), "H5a begin audit FA");
+		DX12FrameAnalysis::RequestCapture();
+		HRequire(DX12FrameAnalysis::IsActive(), "H5a FA active before abort");
+		// abortIfActive=false must NOT abort
+		HRequire(!DX12UiActions::RunFrameAnalysisRequest(false), "H5a RunFrameAnalysisRequest(false) returns false");
+		HRequire(DX12FrameAnalysis::IsActive(), "H5a abortIfActive=false preserves active FA");
+		// Second interactive press aborts cleanly
+		DX12UiActions::RunFrameAnalysisRequest(true);
+		HRequire(!DX12FrameAnalysis::IsActive(), "H5a second analyse_frame press aborts active FA");
+		wchar_t statusBuf[256]{};
+		DX12OverlayStatusState::GetTransientStatus(statusBuf, ARRAYSIZE(statusBuf), nullptr);
+		HRequire(std::wstring(statusBuf).find(L"aborted") != std::wstring::npos, "H5a abort updates overlay status");
+	}
+
+	// --- Part 4: Hunting parity (ShaderUsage on Mark*, peer/IA/RT log, shader_already_dumped,
+	//     verbose counts + // infoText, track_region_hashes lifetime clamp + lower_bound, 60s timeout) ---
+	{
+		const char *vsSrc = "float4 main(uint id : SV_VertexID) : SV_Position { return float4(0.1,0.2,0,1); }";
+		const char *psSrc = "float4 main() : SV_Target { return float4(0.3,0.4,0.5,1); }";
+		ComPtr<ID3DBlob> vsBlob, psBlob, err;
+		HCheckHr(D3DCompile(vsSrc, std::strlen(vsSrc), nullptr, nullptr, nullptr, "main", "vs_5_0", 0, 0, &vsBlob, &err), "H5a hunt vs");
+		HCheckHr(D3DCompile(psSrc, std::strlen(psSrc), nullptr, nullptr, nullptr, "main", "ps_5_0", 0, 0, &psBlob, &err), "H5a hunt ps");
+		const uint64_t vsHash = DX12ModHashShaderBytecode(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize());
+		const uint64_t psHash = DX12ModHashShaderBytecode(psBlob->GetBufferPointer(), psBlob->GetBufferSize());
+
+		D3D12_ROOT_SIGNATURE_DESC rsDesc{};
+		ComPtr<ID3DBlob> rsBlob;
+		HCheckHr(D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, &err), "H5a hunt ser rs");
+		ComPtr<ID3D12RootSignature> rs;
+		HCheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(), IID_PPV_ARGS(&rs)), "H5a hunt rs");
+		D3D12_GRAPHICS_PIPELINE_STATE_DESC psoDesc{};
+		psoDesc.pRootSignature = rs.Get();
+		psoDesc.VS = { vsBlob->GetBufferPointer(), vsBlob->GetBufferSize() };
+		psoDesc.PS = { psBlob->GetBufferPointer(), psBlob->GetBufferSize() };
+		psoDesc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+		psoDesc.SampleMask = UINT_MAX;
+		psoDesc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+		psoDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+		psoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+		psoDesc.NumRenderTargets = 1;
+		psoDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+		psoDesc.SampleDesc.Count = 1;
+		ComPtr<ID3D12PipelineState> pso;
+		HCheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&pso)), "H5a hunt pso");
+		auto *rawPso = static_cast<ID3D12PipelineState *>(DX12Wrapper::Unwrap(pso.Get()));
+		auto *rawList = static_cast<ID3D12GraphicsCommandList *>(DX12Wrapper::Unwrap(ctx.list.Get()));
+
+		// Load INI with dump_usage=1, verbose_overlay=1, track_region_hashes=1
+		// (omitting override_directory resolves ShaderFixes next to d3dx.ini in dir)
+		loadIni(
+			"[Rendering]\n"
+			"dump_usage = 1\n"
+			"track_region_hashes = 1\n"
+			"[Hunting]\n"
+			"hunting = 1\n"
+			"verbose_overlay = 1\n"
+			"marking_actions = clipboard asm\n");
+
+		// Record runtime usage & outputs for vsHash
+		DX12ClearShaderRuntimeUsage();
+		DX12RecordShaderRuntimeUsage(vsHash, "t", 0, 0x12345678u);
+		DX12RecordShaderRuntimeUsage(vsHash, "u", 2, 0xabcdef01u);
+		DX12RecordShaderOutputUsage(vsHash, false, 0x55667788u);
+		DX12RecordShaderOutputUsage(vsHash, true, 0x99aabbccu);
+
+		// Create 3 distinct IBs and 1 VB and 1 RT so we can test draw counts, Mark* log, and lower_bound expiry!
+		const std::array<uint16_t, 3> ibData1{ 0, 1, 2 };
+		const std::array<uint16_t, 6> ibData2{ 0, 1, 2, 2, 1, 3 };
+		const std::array<uint16_t, 9> ibData3{ 0, 1, 2, 1, 2, 3, 2, 3, 4 };
+		const std::array<float, 12> vbData{ 0, 0, 0, 1, 1, 0, 0, 1, 0, 1, 0, 1 };
+		auto ib1 = CreateHUploadBuffer(ctx.wrappedDevice.Get(), 64, ibData1.data());
+		auto ib2 = CreateHUploadBuffer(ctx.wrappedDevice.Get(), 128, ibData2.data());
+		auto ib3 = CreateHUploadBuffer(ctx.wrappedDevice.Get(), 192, ibData3.data());
+		auto vb0 = CreateHUploadBuffer(ctx.wrappedDevice.Get(), 256, vbData.data());
+		auto rtTex = CreateHTexture2D(ctx.wrappedDevice.Get(), 8, 8, DXGI_FORMAT_R8G8B8A8_UNORM,
+			D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+		D3D12_DESCRIPTOR_HEAP_DESC rtHeapDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+		ComPtr<ID3D12DescriptorHeap> rtHeap;
+		HCheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtHeapDesc, IID_PPV_ARGS(&rtHeap)), "H5a hunt rt heap");
+		const auto rtCpu = rtHeap->GetCPUDescriptorHandleForHeapStart();
+		ctx.wrappedDevice->CreateRenderTargetView(rtTex.Get(), nullptr, rtCpu);
+
+		// Activate VS, PS, IB, VB, RT categories
+		DX12HuntResetSelection();
+		DX12HuntNextVS();
+		DX12HuntNextPS();
+		DX12HuntNextIB();
+		DX12HuntNextVB();
+		DX12HuntNextRT();
+
+		auto recordHuntDraw = [&](ID3D12Resource *ibRes, UINT ibSize, UINT idxCount, UINT firstIdx, UINT vtxCount, UINT firstVtx) {
+			ctx.Reset();
+			ctx.list->SetPipelineState(pso.Get());
+			ctx.list->SetGraphicsRootSignature(rs.Get());
+			const D3D12_INDEX_BUFFER_VIEW ibv{ ibRes->GetGPUVirtualAddress(), ibSize, DXGI_FORMAT_R16_UINT };
+			const D3D12_VERTEX_BUFFER_VIEW vbv{ vb0->GetGPUVirtualAddress(), 256, 16 };
+			ctx.list->IASetIndexBuffer(&ibv);
+			ctx.list->IASetVertexBuffers(0, 1, &vbv);
+			ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+			ctx.list->OMSetRenderTargets(1, &rtCpu, FALSE, nullptr);
+			DX12HuntObservePipelineState(rawPso);
+			if (idxCount)
+				DX12HuntRecordDraw(rawList, true, 0, idxCount, 0, firstIdx, 0);
+			if (vtxCount)
+				DX12HuntRecordDraw(rawList, false, vtxCount, 0, firstVtx, 0, 0);
+			HCheckHr(ctx.list->Close(), "H5a close hunt list");
+			DX12HuntPublishCommandList(rawList);
+		};
+
+		recordHuntDraw(ib1.Get(), 64, 36, 12, 24, 6);
+		DX12HuntOnPresent();
+
+		// 4a. Verbose overlay IB/VB draw counts + shader header // infoText
+		char vsNameBuf[64];
+		std::snprintf(vsNameBuf, sizeof(vsNameBuf), "%016llx-vs_replace.txt", static_cast<unsigned long long>(vsHash));
+		const auto vsFixPath = shaderFixesDir / vsNameBuf;
+		writeText(vsFixPath, "// Hero Rim Light Shader Fix\nfloat4 main() : SV_Position { return 0; }\n");
+		DX12HuntClearShaderInfoCache();
+
+		wchar_t overlayBuf[2048]{};
+		DX12HuntComposeOverlayText(overlayBuf, ARRAYSIZE(overlayBuf));
+		const std::wstring overlayStr(overlayBuf);
+		HRequire(overlayStr.find(L"IB(IndexCount:36,FirstIndex:12)") != std::wstring::npos,
+			"H5a verbose overlay shows IB IndexCount and FirstIndex");
+		HRequire(overlayStr.find(L"VB(VertexCount:24,FirstVertex:6)") != std::wstring::npos,
+			"H5a verbose overlay shows VB VertexCount and FirstVertex");
+		HRequire(overlayStr.find(L"VS: Hero Rim Light Shader Fix") != std::wstring::npos,
+			"H5a overlay displays shader fix // header infoText");
+
+		// 4b. Mark* logs peer shaders + visited IB/VB/RT AND triggers ShaderUsage.txt with runtime resources/RT/DS
+		const auto usagePath = shaderFixesDir / L"ShaderUsage.txt";
+		std::filesystem::remove(usagePath, ec);
+		DX12HuntCopySelectedHash(HuntCopyTarget::VS);
+		const std::string markLog = DX12HuntGetLastMarkLog();
+		char psHex[32];
+		std::snprintf(psHex, sizeof(psHex), "%016llx", static_cast<unsigned long long>(psHash));
+		HRequire(markLog.find("peer_shaders=[") != std::string::npos && markLog.find(psHex) != std::string::npos,
+			"H5a Mark* logs peer shader hashes");
+		HRequire(markLog.find("visited_ib=[") != std::string::npos &&
+			markLog.find("visited_vb=[") != std::string::npos &&
+			markLog.find("visited_rt=[") != std::string::npos,
+			"H5a Mark* logs visited IB, VB, and RT hashes");
+		HRequire(std::filesystem::exists(usagePath), "H5a Mark* triggers ShaderUsage.txt dump");
+		const std::string usageText = readText(usagePath);
+		HRequire(usageText.find("<Register id=\"t0\"") != std::string::npos && usageText.find("12345678") != std::string::npos,
+			"H5a ShaderUsage.txt contains runtime SRV t0 hash");
+		HRequire(usageText.find("<UAV id=\"u2\"") != std::string::npos && usageText.find("abcdef01") != std::string::npos,
+			"H5a ShaderUsage.txt contains runtime UAV u2 hash");
+		HRequire(usageText.find("<RenderTarget>55667788 </RenderTarget>") != std::string::npos,
+			"H5a ShaderUsage.txt contains runtime RenderTarget hash");
+		HRequire(usageText.find("<DepthTarget>99aabbcc </DepthTarget>") != std::string::npos,
+			"H5a ShaderUsage.txt contains runtime DepthTarget hash");
+
+		// 4c. shader_already_dumped: mtime touch on existing .txt, conflict warning on .txt + _replace.txt, orphan .bin
+		{
+			SYSTEMTIME oldSys{};
+			oldSys.wYear = 2020; oldSys.wMonth = 1; oldSys.wDay = 1;
+			FILETIME oldFt{};
+			HRequire(SystemTimeToFileTime(&oldSys, &oldFt) != 0, "H5a make 2020 FILETIME");
+			{
+				HANDLE fh = CreateFileW(vsFixPath.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+					nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+				HRequire(fh != INVALID_HANDLE_VALUE && SetFileTime(fh, nullptr, nullptr, &oldFt) != 0, "H5a age vsFixPath");
+				CloseHandle(fh);
+			}
+			std::wstring dumpSummary;
+			HRequire(DX12HuntDumpMarkedShader("vs", vsHash, DX12HuntMarkingAction::Asm, &dumpSummary),
+				"H5a dump existing _replace.txt succeeds");
+			HRequire(dumpSummary == L"already exists in ShaderFixes", "H5a existing fix summary");
+			WIN32_FILE_ATTRIBUTE_DATA newAttr{};
+			HRequire(GetFileAttributesExW(vsFixPath.c_str(), GetFileExInfoStandard, &newAttr) != 0, "H5a stat touched fix");
+			HRequire(CompareFileTime(&newAttr.ftLastWriteTime, &oldFt) > 0, "H5a existing .txt mtime touched on Mark*");
+			HRequire(readText(vsFixPath).find("Hero Rim Light") != std::string::npos, "H5a existing .txt not overwritten");
+
+			// Create second conflicting file (<hash>-vs.txt alongside <hash>-vs_replace.txt)
+			char vsAsmName[64];
+			std::snprintf(vsAsmName, sizeof(vsAsmName), "%016llx-vs.txt", static_cast<unsigned long long>(vsHash));
+			writeText(shaderFixesDir / vsAsmName, "// conflicting asm\n");
+			HRequire(DX12HuntDumpMarkedShader("vs", vsHash, DX12HuntMarkingAction::Asm, &dumpSummary),
+				"H5a conflicting fix returns true");
+			HRequire(dumpSummary.find(L"conflict") != std::wstring::npos, "H5a conflict summary emitted");
+			wchar_t warnText[256]{};
+			DX12OverlayStatusState::GetTransientStatus(warnText, ARRAYSIZE(warnText), nullptr);
+			HRequire(std::wstring(warnText).find(L"Conflicting ShaderFixes") != std::wstring::npos,
+				"H5a conflict sets overlay warning");
+
+			// Orphan .bin without .txt for psHash must NOT overwrite and must NOT touch .bin mtime
+			char psBinName[64];
+			std::snprintf(psBinName, sizeof(psBinName), "%016llx-ps.bin", static_cast<unsigned long long>(psHash));
+			const auto psBinPath = shaderFixesDir / psBinName;
+			writeText(psBinPath, "BIN");
+			{
+				HANDLE fh = CreateFileW(psBinPath.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+					nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+				HRequire(fh != INVALID_HANDLE_VALUE && SetFileTime(fh, nullptr, nullptr, &oldFt) != 0, "H5a age psBinPath");
+				CloseHandle(fh);
+			}
+			HRequire(DX12HuntDumpMarkedShader("ps", psHash, DX12HuntMarkingAction::Asm, &dumpSummary),
+				"H5a orphan .bin handled");
+			HRequire(dumpSummary == L"cached .bin exists without .txt", "H5a orphan .bin summary");
+			WIN32_FILE_ATTRIBUTE_DATA binAttr{};
+			HRequire(GetFileAttributesExW(psBinPath.c_str(), GetFileExInfoStandard, &binAttr) != 0, "H5a stat psBinPath");
+			HRequire(CompareFileTime(&binAttr.ftLastWriteTime, &oldFt) == 0, "H5a orphan .bin mtime NOT touched");
+		}
+
+		// 4d. track_region_hashes=1 clamped overlay_buffer_hash_lifetime to 0 + lower_bound stepping after expiry!
+		{
+			// Compute sorted order of the 3 distinct IBs so we expire the middle one cleanly.
+			const std::array<std::pair<uint32_t, std::pair<ID3D12Resource *, UINT>>, 3> ibs = {{
+				{ DX12HashIaBufferContentView(ib1->GetGPUVirtualAddress(), 64, 0, DXGI_FORMAT_R16_UINT, 0), { ib1.Get(), 64 } },
+				{ DX12HashIaBufferContentView(ib2->GetGPUVirtualAddress(), 128, 0, DXGI_FORMAT_R16_UINT, 0), { ib2.Get(), 128 } },
+				{ DX12HashIaBufferContentView(ib3->GetGPUVirtualAddress(), 192, 0, DXGI_FORMAT_R16_UINT, 0), { ib3.Get(), 192 } },
+			}};
+			auto sortedIbs = ibs;
+			std::sort(sortedIbs.begin(), sortedIbs.end(),
+				[](const auto &a, const auto &b) { return a.first < b.first; });
+			HRequire(sortedIbs[0].first < sortedIbs[1].first && sortedIbs[1].first < sortedIbs[2].first,
+				"H5a 3 distinct sorted IB hashes");
+
+			DX12HuntResetSelection();
+			DX12HuntNextIB();
+			for (const auto &entry : sortedIbs)
+				recordHuntDraw(entry.second.first, entry.second.second, 3, 0, 0, 0);
+			DX12HuntOnPresent(); // IB:1/3 -> sortedIbs[0]
+			DX12HuntNextIB();    // IB:2/3 -> sortedIbs[1] (the middle hash!)
+			wchar_t midHex[32];
+			swprintf_s(midHex, L"IB %08x", sortedIbs[1].first);
+			DX12HuntComposeOverlayText(overlayBuf, ARRAYSIZE(overlayBuf));
+			HRequire(std::wstring(overlayBuf).find(midHex) != std::wstring::npos, "H5a selected middle IB hash");
+
+			// Submit only sortedIbs[0] and sortedIbs[2] for 2 presents -> lifetime=0 expires sortedIbs[1]!
+			for (int f = 0; f < 2; ++f) {
+				recordHuntDraw(sortedIbs[0].second.first, sortedIbs[0].second.second, 3, 0, 0, 0);
+				recordHuntDraw(sortedIbs[2].second.first, sortedIbs[2].second.second, 3, 0, 0, 0);
+				DX12HuntOnPresent();
+			}
+			DX12HuntComposeOverlayText(overlayBuf, ARRAYSIZE(overlayBuf));
+			HRequire(std::wstring(overlayBuf).find(L"IB:0/2") != std::wstring::npos,
+				"H5a track_region_hashes=1 clamped lifetime to 0 and expired middle IB");
+
+			// Pressing Next after expiry must step via lower_bound(mid) to sortedIbs[2] (NOT sortedIbs[0])!
+			DX12HuntNextIB();
+			wchar_t hiHex[32], loHex[32];
+			swprintf_s(hiHex, L"IB %08x", sortedIbs[2].first);
+			swprintf_s(loHex, L"IB %08x", sortedIbs[0].first);
+			DX12HuntComposeOverlayText(overlayBuf, ARRAYSIZE(overlayBuf));
+			HRequire(std::wstring(overlayBuf).find(hiHex) != std::wstring::npos,
+				"H5a NextIB after expiry stepped via lower_bound to higher hash");
+
+			// Now test PrevIB after expiry -> must step via lower_bound(mid) - 1 to sortedIbs[0]!
+			recordHuntDraw(sortedIbs[1].second.first, sortedIbs[1].second.second, 3, 0, 0, 0);
+			DX12HuntOnPresent();
+			// Step to sortedIbs[1]
+			for (int s = 0; s < 4; ++s) {
+				DX12HuntComposeOverlayText(overlayBuf, ARRAYSIZE(overlayBuf));
+				if (std::wstring(overlayBuf).find(midHex) != std::wstring::npos)
+					break;
+				DX12HuntNextIB();
+			}
+			HRequire(std::wstring(overlayBuf).find(midHex) != std::wstring::npos, "H5a re-selected middle IB");
+			for (int f = 0; f < 2; ++f) {
+				recordHuntDraw(sortedIbs[0].second.first, sortedIbs[0].second.second, 3, 0, 0, 0);
+				recordHuntDraw(sortedIbs[2].second.first, sortedIbs[2].second.second, 3, 0, 0, 0);
+				DX12HuntOnPresent();
+			}
+			DX12HuntPreviousIB();
+			DX12HuntComposeOverlayText(overlayBuf, ARRAYSIZE(overlayBuf));
+			HRequire(std::wstring(overlayBuf).find(loHex) != std::wstring::npos,
+				"H5a PreviousIB after expiry stepped via lower_bound-1 to lower hash");
+		}
+
+		// 4e. 60-second TimeoutHuntingBuffers
+		{
+			DX12HuntNextVS();
+			recordHuntDraw(ib1.Get(), 64, 3, 0, 0, 0);
+			DX12HuntOnPresent();
+			DX12HuntComposeOverlayText(overlayBuf, ARRAYSIZE(overlayBuf));
+			HRequire(std::wstring(overlayBuf).find(L"VS:1/1") != std::wstring::npos, "H5a VS visited before timeout");
+			const ULONGLONG now = GetTickCount64();
+			HRequire(!DX12HuntCheckBufferTimeout(now + 30000ULL), "H5a 30s idle does NOT timeout hunting buffers");
+			DX12HuntComposeOverlayText(overlayBuf, ARRAYSIZE(overlayBuf));
+			HRequire(std::wstring(overlayBuf).find(L"VS:1/1") != std::wstring::npos, "H5a VS preserved before 60s");
+			HRequire(DX12HuntCheckBufferTimeout(now + 65000ULL), "H5a >60s idle triggers TimeoutHuntingBuffers");
+			DX12HuntComposeOverlayText(overlayBuf, ARRAYSIZE(overlayBuf));
+			HRequire(std::wstring(overlayBuf).find(L"VS:0/0") != std::wstring::npos &&
+				std::wstring(overlayBuf).find(L"IB:0/0") != std::wstring::npos,
+				"H5a TimeoutHuntingBuffers cleared visited shader and buffer lists");
+		}
+	}
+
+	DX12HuntResetSelection();
+	DX12HuntApplyConfiguration(HUNTING_MODE_DISABLED);
+	DX12ClearShaderRuntimeUsage();
+	Bunny::DX12CustomShaderCompile::SetDiskCacheEnabled(false);
+	loadIni("[Constants]\n");
+	ctx.DumpDebugMessages();
+	HRequire(ctx.debugErrorCount == 0, "H5a zero D3D12 Debug Layer errors");
+	std::filesystem::remove_all(dir, ec);
+	std::puts("PASS DX12 H5a Shaders, CustomShaders, FrameAnalysis & Hunting Parity");
+}
+
 } // namespace
 
 bool RunDx12ParityHAuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -3820,6 +4652,10 @@ bool RunDx12ParityHAuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h4-rendering-tracking-parity") == 0) {
 		TestH4RenderingTrackingParity(factory, device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h5a-shaders-analysis-hunting-parity") == 0) {
+		TestH5aShadersAnalysisHuntingParity(factory, device);
 		return true;
 	}
 	return false;

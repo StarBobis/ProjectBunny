@@ -221,9 +221,11 @@ public:
 		parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
 		const UINT samplerCount = (std::max)(1u, (std::min)(16u, layout.samplerCount));
+		const UINT startSampler = layout.samplerMode == DX12CustomShaderSamplerMode::Null ? 1u : 0u;
 		std::vector<D3D12_STATIC_SAMPLER_DESC> samplers;
-		samplers.reserve(samplerCount);
-		for (UINT s = 0; s < samplerCount; ++s) {
+		if (samplerCount > startSampler)
+			samplers.reserve(samplerCount - startSampler);
+		for (UINT s = startSampler; s < samplerCount; ++s) {
 			const bool comparison = (layout.comparisonSamplerMask & (1u << s)) != 0;
 			D3D12_STATIC_SAMPLER_DESC sampler{};
 			switch (layout.samplerMode) {
@@ -237,6 +239,7 @@ public:
 				break;
 			case DX12CustomShaderSamplerMode::Linear:
 			case DX12CustomShaderSamplerMode::Default:
+			case DX12CustomShaderSamplerMode::Null:
 			default:
 				sampler.Filter = comparison ? D3D12_FILTER_COMPARISON_MIN_MAG_MIP_LINEAR : D3D12_FILTER_MIN_MAG_MIP_LINEAR;
 				sampler.MaxAnisotropy = 16;
@@ -259,7 +262,7 @@ public:
 		desc.NumParameters = 1;
 		desc.pParameters = &parameter;
 		desc.NumStaticSamplers = static_cast<UINT>(samplers.size());
-		desc.pStaticSamplers = samplers.data();
+		desc.pStaticSamplers = samplers.empty() ? nullptr : samplers.data();
 		desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
 		if (layout.allowInputLayout)
 			desc.Flags |= D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;

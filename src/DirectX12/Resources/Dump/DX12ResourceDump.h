@@ -4,6 +4,7 @@
 // Top-level resource dump orchestrator.
 // Split out of Resources/DX12ResourceDump.h; include that umbrella header from existing code.
 #include "../DX12Runtime.h"
+#include "../../Config/DX12ShaderDirectory.h"
 #include "../../Core/CommandState/DX12AnalysisOptions.h"
 #include <d3d11.h>
 #include <set>
@@ -322,6 +323,7 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir,
 			DumpTask duplicate;
 			duplicate = tasks[canonicalIt->second];
 			duplicate.readback = nullptr;
+			duplicate.resolveTarget = nullptr;
 			duplicate.sourceRetained = false;
 			duplicate.keepReadbackAlive = false;
 			duplicate.binding = binding;
@@ -403,6 +405,7 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir,
 			DumpTask duplicate;
 			duplicate = tasks[canonicalIt->second];
 			duplicate.readback = nullptr;
+			duplicate.resolveTarget = nullptr;
 			duplicate.sourceRetained = false;
 			duplicate.keepReadbackAlive = false;
 			duplicate.sourceKind = DumpTaskSource::InputAssembler;
@@ -513,6 +516,7 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir,
 			DumpTask duplicate;
 			duplicate = tasks[canonicalIt->second];
 			duplicate.readback = nullptr;
+			duplicate.resolveTarget = nullptr;
 			duplicate.sourceRetained = false;
 			duplicate.keepReadbackAlive = false;
 			duplicate.sourceKind = DumpTaskSource::Output;
@@ -632,7 +636,51 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir,
 	};
 	DX12ResourceDumpFileWriter::TextViews textViews;
 	std::set<std::pair<std::wstring, std::wstring>> loggedFileDumps;
+	const bool recordShaderUsage = DX12GetShaderExportConfig().dumpUsage;
+	auto recordTaskShaderUsage = [&](const DumpTask &task) {
+		if (!recordShaderUsage)
+			return;
+		auto forEachShader = [](const DX12PsoShaderInfo &info, auto &&fn) {
+			if (info.hasVS && info.vs) fn(info.vs);
+			if (info.hasPS && info.ps) fn(info.ps);
+			if (info.hasCS && info.cs) fn(info.cs);
+			if (info.extraGraphics) {
+				if (info.extraGraphics->geometry.hash) fn(info.extraGraphics->geometry.hash);
+				if (info.extraGraphics->domain.hash) fn(info.extraGraphics->domain.hash);
+				if (info.extraGraphics->hull.hash) fn(info.extraGraphics->hull.hash);
+			}
+		};
+		if (task.sourceKind == DumpTaskSource::Output) {
+			const uint32_t resHash = DX12ResourceDumpFileWriter::HuntHashForTask(task);
+			if (!resHash)
+				return;
+			const bool isDepth = task.outputBinding.kind == DescriptorKind::DSV;
+			forEachShader(task.outputBinding.shaderInfo, [&](UINT64 sh) {
+				DX12RecordShaderOutputUsage(sh, isDepth, resHash);
+			});
+			return;
+		}
+		if (task.sourceKind == DumpTaskSource::Descriptor) {
+			const char *kind = DX12ResourceDumpCore::BindingKindName(task.binding);
+			const char *prefix = (kind && !strcmp(kind, DescriptorKind::SRV.data())) ? "t" :
+				(kind && !strcmp(kind, DescriptorKind::UAV.data())) ? "u" :
+				(kind && !strcmp(kind, DescriptorKind::CBV.data())) ? "cb" : nullptr;
+			if (!prefix)
+				return;
+			uint32_t resHash = task.isTexture ?
+				DX12ResourceDumpFileWriter::HuntHashForTask(task) :
+				task.binding.descriptor.huntHash;
+			if (!resHash)
+				resHash = DX12ResourceDumpNaming::DescriptorHuntHash(task.binding, task.copyBytes);
+			if (!resHash)
+				return;
+			forEachShader(task.binding.shaderInfo, [&](UINT64 sh) {
+				DX12RecordShaderRuntimeUsage(sh, prefix, task.binding.shaderRegister, resHash);
+			});
+		}
+	};
 	auto logFiles = [&](const DumpTask &task, const char *status, const char *note) {
+		recordTaskShaderUsage(task);
 		if (loggedFileDumps.emplace(task.primaryFile, task.textFile).second)
 			DX12FrameAnalysisManifest::WriteFileDump(task.primaryFile.c_str(), task.textFile.c_str(),
 				task.isTexture, task.copyBytes, status, note);

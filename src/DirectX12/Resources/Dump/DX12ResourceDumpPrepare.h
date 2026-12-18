@@ -4,6 +4,7 @@
 // Split out of Resources/DX12ResourceDump.h; include that umbrella header from existing code.
 #include "../DX12Runtime.h"
 #include "Tracking/DX12SubmittedTextureLayouts.h"
+#include "DirectXTex/DirectXTex.h"
 #include <d3d11.h>
 
 class DX12ResourceDumpPrepare
@@ -97,6 +98,29 @@ static bool CreateReadbackForTask(
 		return false;
 	}
 
+	if (task->needsMsaaResolve) {
+		D3D12_HEAP_PROPERTIES defaultHeap = {};
+		defaultHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
+		D3D12_RESOURCE_DESC resolveDesc = task->desc;
+		resolveDesc.Alignment = 0;
+		resolveDesc.MipLevels = 1;
+		resolveDesc.DepthOrArraySize = static_cast<UINT16>((std::max<size_t>)(1, task->textureLayouts.size()));
+		resolveDesc.Format = task->resolveFormat;
+		resolveDesc.SampleDesc.Count = 1;
+		resolveDesc.SampleDesc.Quality = 0;
+		resolveDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+		resolveDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+		hr = device->CreateCommittedResource(
+			&defaultHeap, D3D12_HEAP_FLAG_NONE, &resolveDesc,
+			D3D12_RESOURCE_STATE_RESOLVE_DEST, nullptr, IID_PPV_ARGS(&task->resolveTarget));
+		if (FAILED(hr) || !task->resolveTarget) {
+			task->readback->Release();
+			task->readback = nullptr;
+			task->skipNote = "msaa_resolve_target_create_failed";
+			return false;
+		}
+	}
+
 	if (frameReadbackBytes)
 		*frameReadbackBytes += task->copyBytes;
 	task->ready = true;
@@ -175,23 +199,50 @@ static bool FillDescriptorDumpTask(
 	}
 
 	if (IsTextureResourceDimension(task->desc.Dimension)) {
-		if (task->desc.SampleDesc.Count > 1) {
-			task->skipNote = "multisampled_texture_not_supported";
-			return false;
-		}
-		if (task->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
-			task->skipNote = "texture3d_not_supported";
-			return false;
-		}
 		D3D12_RESOURCE_DESC copyDesc = task->desc;
+		if (task->desc.SampleDesc.Count > 1) {
+			if (task->desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+				task->skipNote = "multisampled_texture_not_supported";
+				return false;
+			}
+			DXGI_FORMAT resolveFmt = DX12ResourceDumpDedupedNamingUtils::TextureFormatForTask(*task);
+			if (DirectX::IsTypeless(resolveFmt)) {
+				const DXGI_FORMAT unorm = DirectX::MakeTypelessUNORM(resolveFmt);
+				resolveFmt = !DirectX::IsTypeless(unorm) ? unorm : DirectX::MakeTypelessFLOAT(resolveFmt);
+			}
+			D3D12_FEATURE_DATA_FORMAT_SUPPORT formatSupport{};
+			formatSupport.Format = resolveFmt;
+			bool canResolve = false;
+			if (resolveFmt != DXGI_FORMAT_UNKNOWN && !DirectX::IsTypeless(resolveFmt)) {
+				__try {
+					canResolve = SUCCEEDED(device->CheckFeatureSupport(
+						D3D12_FEATURE_FORMAT_SUPPORT, &formatSupport, sizeof(formatSupport))) &&
+						((formatSupport.Support1 & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RESOLVE) != 0);
+				}
+				__except (EXCEPTION_EXECUTE_HANDLER) {
+					canResolve = false;
+				}
+			}
+			if (!canResolve) {
+				task->skipNote = "multisampled_format_not_resolvable";
+				return false;
+			}
+			task->needsMsaaResolve = true;
+			task->resolveFormat = resolveFmt;
+			copyDesc.Format = resolveFmt;
+			copyDesc.MipLevels = 1;
+			copyDesc.SampleDesc.Count = 1;
+			copyDesc.SampleDesc.Quality = 0;
+			copyDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+		}
 		UINT subresourceCount = 0;
 		if (!DX12ResourceDumpSafetyUtils::TextureSubresourceCountForDump(
-				task->desc, &subresourceCount)) {
+				copyDesc, &subresourceCount)) {
 			task->skipNote = "invalid_texture_subresources";
 			return false;
 		}
 		D3D12_FEATURE_DATA_FORMAT_INFO formatInfo = {};
-		formatInfo.Format = task->desc.Format;
+		formatInfo.Format = copyDesc.Format;
 		__try {
 			if (SUCCEEDED(device->CheckFeatureSupport(
 					D3D12_FEATURE_FORMAT_INFO, &formatInfo, sizeof(formatInfo))) &&
@@ -210,7 +261,8 @@ static bool FillDescriptorDumpTask(
 			task->skipNote = "format_info_exception";
 			return false;
 		}
-		if (task->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+		if (copyDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+			copyDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
 			// Separate depth/stencil or video planes need format-specific packing.
 			// Keep the first-surface export until that format is supported.
 			if (task->dumpMipmaps && formatInfo.PlaneCount > 1 &&
@@ -344,6 +396,10 @@ static void ReleaseTask(DumpTask *task)
 	if (task->readback) {
 		task->readback->Release();
 		task->readback = nullptr;
+	}
+	if (task->resolveTarget) {
+		task->resolveTarget->Release();
+		task->resolveTarget = nullptr;
 	}
 }
 

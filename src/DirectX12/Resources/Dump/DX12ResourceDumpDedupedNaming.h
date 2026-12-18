@@ -15,6 +15,8 @@ public:
 
 	static DXGI_FORMAT TextureFormatForTask(const DumpTask &task)
 	{
+		if (task.needsMsaaResolve && task.resolveFormat != DXGI_FORMAT_UNKNOWN)
+			return task.resolveFormat;
 		UINT viewFormat = 0;
 		if (task.sourceKind == DumpTaskSource::Output &&
 				task.outputBinding.hasDescriptor &&
@@ -28,6 +30,8 @@ public:
 
 	static bool HasMultipleSurfaces(const DumpTask &task)
 	{
+		if (task.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+			return task.desc.MipLevels > 1;
 		return task.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
 			(task.desc.MipLevels > 1 || task.desc.DepthOrArraySize > 1);
 	}

@@ -172,7 +172,7 @@ std::string Key(std::string_view key, std::string_view phase, unsigned trigger, 
 	if (bits == DX12UiActionBits::FrameAnalysis) {
 		if (DX12FrameAnalysis::IsActive() || DX12ShaderDumpIsBusy())
 			return Error("A frame or shader capture is already active.");
-		if (!DX12UiActions::RunFrameAnalysisRequest())
+		if (!DX12UiActions::RunFrameAnalysisRequest(false))
 			return Error("Frame analysis could not be armed. Check Hunting and the output directory.");
 	} else if (bits == DX12UiActionBits::ShaderDump) {
 		if (DX12FrameAnalysis::IsActive() || DX12ShaderDumpIsBusy())
@@ -236,7 +236,7 @@ std::string Dispatch(std::string_view request, IDXGISwapChain *swapChain)
 		const auto scope = DX12HuntingHotkeys::Instance().RemoteScope();
 		if (migoto::InputBindingSuppressed(scope, migoto::InputDisableScope::ALL))
 			return Error("The current input settings block frame analysis.");
-		if (!DX12UiActions::RunFrameAnalysisRequest())
+		if (!DX12UiActions::RunFrameAnalysisRequest(false))
 			return Error("Frame analysis could not be armed. Check Hunting and the output directory.");
 		wchar_t directory[MAX_PATH]{};
 		DX12FrameAnalysis::GetPath(directory, ARRAYSIZE(directory));

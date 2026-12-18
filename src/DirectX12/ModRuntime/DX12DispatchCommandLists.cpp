@@ -593,8 +593,14 @@ std::shared_ptr<const DX12DispatchPrograms> DX12CompileDispatchPrograms(
 	MigotoCommandVmUtils::GlobalVariables &declarations, const std::vector<std::wstring> &extraRoots)
 {
 	std::vector<std::wstring> roots;
-	for (const auto &[hash, group] : overrides)
-		roots.push_back(group.section);
+	for (const auto &[hash, group] : overrides) {
+		if (group.mergedSections.size() > 1) {
+			for (const auto &sec : group.mergedSections)
+				roots.push_back(sec);
+		} else {
+			roots.push_back(group.section);
+		}
+	}
 	auto graphicRoots = roots;
 	for (const auto &[name, group] : regexes) {
 		if (std::any_of(group.shaderModels.begin(), group.shaderModels.end(),
@@ -618,6 +624,26 @@ std::shared_ptr<const DX12DispatchPrograms> DX12CompileDispatchPrograms(
 			return action.kind == Kind::VariableAssignment || action.kind == Kind::LocalVariableAssignment ||
 				action.kind == Kind::ControlFlow || (action.kind == Kind::Run && !Bunny::IsCpuCustomShader(action.commandList));
 		});
+	// Merge duplicate ShaderOverride sections that share a hash into the primary
+	// section's compiled pre/post command lists for both dispatch and indirect draws.
+	for (const auto &[hash, group] : overrides) {
+		if (group.mergedSections.size() <= 1)
+			continue;
+		const auto primaryKey = Bunny::IniDocumentText::ToLower(group.section);
+		for (size_t i = 1; i < group.mergedSections.size(); ++i) {
+			const auto siblingKey = Bunny::IniDocumentText::ToLower(group.mergedSections[i]);
+			if (const auto sibIt = programs->lists.find(siblingKey); sibIt != programs->lists.end()) {
+				auto &dst = programs->lists[primaryKey];
+				dst.pre.insert(dst.pre.end(), sibIt->second.pre.begin(), sibIt->second.pre.end());
+				dst.post.insert(dst.post.end(), sibIt->second.post.begin(), sibIt->second.post.end());
+			}
+			if (const auto sibG = programs->graphics.find(siblingKey); sibG != programs->graphics.end()) {
+				auto &dst = programs->graphics[primaryKey];
+				dst.pre.insert(dst.pre.end(), sibG->second.pre.begin(), sibG->second.pre.end());
+				dst.post.insert(dst.post.end(), sibG->second.post.begin(), sibG->second.post.end());
+			}
+		}
+	}
 	// The cs line declares the independent pipeline. Only reachable compute
 	// shaders can be invoked while recording an ordinary Dispatch.
 	for (const auto &[name, spec] : elements) {

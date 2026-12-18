@@ -415,16 +415,19 @@ public:
 	static bool WriteSelectedSurfaces(FILE *file, const DumpTask &task, const void *mappedData, DXGI_FORMAT format)
 	{
 		using Naming = DX12ResourceDumpDedupedNamingUtils;
+		const bool oneDimensional = task.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D;
+		const bool threeDimensional = task.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
 		DirectX::TexMetadata metadata{};
 		metadata.width = static_cast<size_t>(task.desc.Width);
 		metadata.height = task.desc.Height;
-		metadata.depth = 1;
-		metadata.mipLevels = task.dumpMipmaps ? task.desc.MipLevels : 1;
-		metadata.arraySize = task.dumpMipmaps ? task.desc.DepthOrArraySize : 1;
+		metadata.depth = threeDimensional ? task.desc.DepthOrArraySize : 1;
+		const UINT maxMips = task.needsMsaaResolve ? 1u : (task.desc.MipLevels ? task.desc.MipLevels : 1u);
+		metadata.mipLevels = task.dumpMipmaps ? maxMips : 1;
+		metadata.arraySize = threeDimensional ? 1 : (task.dumpMipmaps ? task.desc.DepthOrArraySize : 1);
 		metadata.format = format;
-		const bool oneDimensional = task.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D;
-		metadata.dimension = oneDimensional ? DirectX::TEX_DIMENSION_TEXTURE1D : DirectX::TEX_DIMENSION_TEXTURE2D;
-		if (Naming::IsCube(task))
+		metadata.dimension = oneDimensional ? DirectX::TEX_DIMENSION_TEXTURE1D :
+			(threeDimensional ? DirectX::TEX_DIMENSION_TEXTURE3D : DirectX::TEX_DIMENSION_TEXTURE2D);
+		if (!threeDimensional && Naming::IsCube(task))
 			metadata.miscFlags = DirectX::TEX_MISC_TEXTURECUBE;
 		const size_t count = metadata.arraySize * metadata.mipLevels;
 		// Multi-plane copies require interleaving the planes for a DDS.
@@ -434,8 +437,8 @@ public:
 
 		uint8_t header[sizeof(DDS_MAGIC) + sizeof(DX12ResourceDumpDdsHeader) + sizeof(DX12ResourceDumpDdsHeaderDxt10)];
 		size_t headerSize = 0;
-		// A single 1D slice also needs the DX10 header to preserve its dimension.
-		const auto flags = oneDimensional ? DirectX::DDS_FLAGS_FORCE_DX10_EXT : DirectX::DDS_FLAGS_NONE;
+		// 1D and 3D textures need the DX10 header to preserve dimension/depth cleanly.
+		const auto flags = (oneDimensional || threeDimensional) ? DirectX::DDS_FLAGS_FORCE_DX10_EXT : DirectX::DDS_FLAGS_NONE;
 		if (FAILED(DirectX::EncodeDDSHeader(metadata, flags, header, sizeof(header), headerSize)) ||
 				fwrite(header, 1, headerSize, file) != headerSize)
 			return false;
@@ -443,20 +446,25 @@ public:
 			const size_t mip = index % metadata.mipLevels;
 			const size_t width = (std::max)(size_t{1}, metadata.width >> mip);
 			const size_t height = (std::max)(size_t{1}, metadata.height >> mip);
+			const size_t depthSlices = threeDimensional ? (std::max)(size_t{1}, metadata.depth >> mip) : 1;
 			const auto &layout = task.textureLayouts[index];
 			size_t rowBytes = 0, imageBytes = 0;
 			if (FAILED(DirectX::ComputePitch(format, width, height, rowBytes, imageBytes)) || !rowBytes)
 				return false;
 			const size_t rows = imageBytes / rowBytes;
 			const UINT pitch = layout.Footprint.RowPitch;
+			const UINT64 slicePitch = UINT64(rows) * UINT64(pitch);
 			if (!rows || rows != task.textureRows[index] || rowBytes > task.textureRowSizes[index] ||
 					rowBytes > pitch || layout.Offset > task.copyBytes ||
-					(rows - 1) * UINT64(pitch) + rowBytes > task.copyBytes - layout.Offset)
+					(depthSlices - 1) * slicePitch + (rows - 1) * UINT64(pitch) + rowBytes > task.copyBytes - layout.Offset)
 				return false;
 			const auto *pixels = static_cast<const uint8_t *>(mappedData) + layout.Offset;
-			for (size_t row = 0; row < rows; ++row) {
-				if (fwrite(pixels + row * pitch, 1, rowBytes, file) != rowBytes)
-					return false;
+			for (size_t z = 0; z < depthSlices; ++z) {
+				const auto *slicePixels = pixels + z * slicePitch;
+				for (size_t row = 0; row < rows; ++row) {
+					if (fwrite(slicePixels + row * pitch, 1, rowBytes, file) != rowBytes)
+						return false;
+				}
 			}
 		}
 		return true;
@@ -536,7 +544,9 @@ public:
 
 		using Naming = DX12ResourceDumpDedupedNamingUtils;
 		const DXGI_FORMAT format = Naming::TextureFormatForTask(task);
-		if (task.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D || (task.dumpMipmaps && Naming::HasMultipleSurfaces(task)))
+		if (task.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D ||
+			task.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ||
+			(task.dumpMipmaps && Naming::HasMultipleSurfaces(task)))
 			return WriteSelectedSurfaces(file, task, mappedData, format);
 		DX12ResourceDumpDdsHeader header;
 		DX12ResourceDumpDdsHeaderDxt10 dx10Header;

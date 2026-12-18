@@ -116,7 +116,10 @@ public:
 	DX12FrameOutputBinding outputBinding;
 	ID3D12Resource *source = nullptr;
 	ID3D12Resource *readback = nullptr;
+	ID3D12Resource *resolveTarget = nullptr;
 	D3D12_RESOURCE_DESC desc = {};
+	DXGI_FORMAT resolveFormat = DXGI_FORMAT_UNKNOWN;
+	bool needsMsaaResolve = false;
 	std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> textureLayouts;
 	std::vector<UINT> textureRows;
 	std::vector<UINT64> textureRowSizes;

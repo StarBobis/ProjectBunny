@@ -3327,6 +3327,9 @@ public:
 	float filterIndex = migoto::UnsetShaderFilterIndex;
 	ShaderDepthFilter depthFilter = ShaderDepthFilter::None;
 	bool handlingSkip = false;
+	int allowDuplicateHash = 0; // 0 = false, 1 = true (cooperative), 2 = overrule
+	std::wstring firstSection;
+	std::vector<std::wstring> mergedSections;
 	CommandListLinks commandLists;
 	std::vector<CommandListAction> actions;
 	ShaderDrawAborts drawAborts;
@@ -3407,6 +3410,7 @@ inline void MigotoShaderOverrideParser::ParseSections(
 		config.iniNamespace = section.iniNamespace;
 		bool hasHash = false;
 		bool readFilterIndex = false;
+		int allowDuplicateHash = 0;
 		bool hasDisableScissor = false;
 		bool disableScissor = false;
 		IniEntry disableScissorEntry;
@@ -3454,8 +3458,19 @@ inline void MigotoShaderOverrideParser::ParseSections(
 				continue;
 			}
 
-			if (key == L"allow_duplicate_hash")
+			if (key == L"allow_duplicate_hash") {
+				const std::wstring value = IniDocumentText::ToLower(IniDocumentText::Trim(entry.value));
+				bool parsedBool = false;
+				if (value == L"2" || value == L"overrule") {
+					allowDuplicateHash = 2;
+				} else if (migoto::ReadIniBooleanAlias(value, parsedBool)) {
+					allowDuplicateHash = parsedBool ? 1 : 0;
+				} else if (warnings) {
+					warnings->push_back(entry.sourcePath + L":" + std::to_wstring(entry.lineNumber) +
+						L" invalid allow_duplicate_hash=" + entry.value);
+				}
 				continue;
+			}
 
 			if (key == L"depth_filter") {
 				const std::wstring value = IniDocumentText::ToLower(IniDocumentText::Trim(entry.value));
@@ -3524,8 +3539,49 @@ inline void MigotoShaderOverrideParser::ParseSections(
 		}
 
 		MigotoCommandListParser::ResolveLinks(&config.commandLists, section.iniNamespace);
-		if (hasHash)
-			(*shaderOverrides)[config.hash] = config;
+		if (hasHash) {
+			auto existing = shaderOverrides->find(config.hash);
+			if (existing == shaderOverrides->end()) {
+				config.allowDuplicateHash = allowDuplicateHash;
+				config.firstSection = config.section;
+				config.mergedSections.push_back(config.section);
+				(*shaderOverrides)[config.hash] = std::move(config);
+			} else {
+				ShaderOverrideConfig &dst = existing->second;
+				dst.mergedSections.push_back(config.section);
+				const int combined = (allowDuplicateHash == 2 || dst.allowDuplicateHash == 2)
+					? 2
+					: ((allowDuplicateHash && dst.allowDuplicateHash) ? 1 : 0);
+				if (!combined && warnings) {
+					wchar_t hashBuf[32];
+					swprintf_s(hashBuf, L"%016llx", static_cast<unsigned long long>(config.hash));
+					warnings->push_back(
+						L"Possible Mod Conflict: Duplicate ShaderOverride hash=" + std::wstring(hashBuf) +
+						L" [" + dst.firstSection + L"] [" + config.section +
+						L"] (add allow_duplicate_hash=true or allow_duplicate_hash=overrule to suppress warning)");
+				}
+				dst.allowDuplicateHash = combined;
+				if (!config.model.empty())
+					dst.model = std::move(config.model);
+				if (readFilterIndex && config.filterIndex != migoto::UnsetShaderFilterIndex)
+					dst.filterIndex = config.filterIndex;
+				if (config.depthFilter != ShaderDepthFilter::None)
+					dst.depthFilter = config.depthFilter;
+				dst.handlingSkip |= config.handlingSkip;
+				dst.actions.insert(dst.actions.end(),
+					std::make_move_iterator(config.actions.begin()),
+					std::make_move_iterator(config.actions.end()));
+				dst.commandLists.pre.insert(dst.commandLists.pre.end(),
+					std::make_move_iterator(config.commandLists.pre.begin()),
+					std::make_move_iterator(config.commandLists.pre.end()));
+				dst.commandLists.main.insert(dst.commandLists.main.end(),
+					std::make_move_iterator(config.commandLists.main.begin()),
+					std::make_move_iterator(config.commandLists.main.end()));
+				dst.commandLists.post.insert(dst.commandLists.post.end(),
+					std::make_move_iterator(config.commandLists.post.begin()),
+					std::make_move_iterator(config.commandLists.post.end()));
+			}
+		}
 	}
 }
 
