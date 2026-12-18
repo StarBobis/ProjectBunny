@@ -2834,8 +2834,18 @@ inline void MigotoCommandListParser::ResolveActionReferences(
 	         action->kind == CommandListActionKind::SetStreamOutput ||
 	         action->kind == CommandListActionKind::SetThisResource ||
 	         action->kind == CommandListActionKind::MatchTextures) {
+		const bool isSpecialOutputKeyword =
+			((action->kind == CommandListActionKind::SetRenderTarget ||
+			  action->kind == CommandListActionKind::SetDepthStencil ||
+			  action->kind == CommandListActionKind::SetStreamOutput) &&
+			 (MigotoCommandListParserText::EqualsI(action->resource, L"default") ||
+			  MigotoCommandListParserText::EqualsI(action->resource, L"caller"))) ||
+			((action->kind == CommandListActionKind::SetRenderTarget ||
+			  action->kind == CommandListActionKind::SetDepthStencil) &&
+			 MigotoCommandListParserText::EqualsI(action->resource, L"bb"));
 		if (!action->sourceTarget && !action->poolReference && !action->bufferRegion &&
-			!MigotoCommandListParserText::EqualsI(action->resource, L"null"))
+			!MigotoCommandListParserText::EqualsI(action->resource, L"null") &&
+			!isSpecialOutputKeyword)
 			action->resource = MigotoCommandListParserText::ResolveResourceReference(action->resource, iniNamespace);
 	}
 	else if (action->kind == CommandListActionKind::ResourceAssignment) {

@@ -3998,6 +3998,100 @@ public:
 		DX12_LOG("DX12ResourceAliasDiag", "event=unsupported_copy target=%S", action.value.c_str());
 	}
 
+	bool RecordInlineGraphicsElement(
+		const Bunny::CommandListConfig &commandList,
+		const Bunny::DX12CustomShaderElementSpec &spec)
+	{
+		if (!mReplacement || !mExecuteCommands || !mExecuteDrawActions ||
+		    !spec.inlineGraphics || !spec.hasStage[0] || !spec.hasStage[4])
+			return false;
+		observedDynamicCommandState = true;
+		auto op = std::make_shared<DX12ModIaReplacement::DrawCall::InlineCustomDrawOp>();
+		op->spec = spec;
+		auto setSlot = [&](UINT slot, const std::wstring &resource, bool caller, bool overwrite) {
+			if (resource.empty())
+				return;
+			auto existing = std::find_if(op->textureSlots.begin(), op->textureSlots.end(),
+				[slot](const auto &e) { return e.first == slot; });
+			if (existing != op->textureSlots.end() && !overwrite)
+				return;
+			const std::wstring stripped = Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(resource);
+			const std::wstring resolvedName = ResolveLocalResourceAlias(stripped);
+			if (MigotoIniCommandListUtils::EqualsI(resolvedName, L"null")) {
+				if (existing != op->textureSlots.end())
+					op->textureSlots.erase(existing);
+				return;
+			}
+			std::shared_ptr<const DX12TextureView> view;
+			Bunny::CommandListTarget target;
+			target.kind = Bunny::CommandListTargetKind::ShaderResource;
+			target.stage = Bunny::CommandListShaderStage::Pixel;
+			target.slot = slot;
+			if (!caller || !ReadGraphicsTexture(target, view))
+				view = DX12DdsTextureLoadUtils::LoadDrawTextureView(mDevice, mCommandList, resolvedName);
+			if (view) {
+				if (existing != op->textureSlots.end())
+					existing->second = std::move(view);
+				else
+					op->textureSlots.emplace_back(slot, std::move(view));
+			}
+		};
+		for (const auto &entry : mPixelShaderResourceNames)
+			setSlot(entry.first, entry.second, true, false);
+		for (const Bunny::CommandListAction &action : commandList.actions) {
+			if (action.kind != Bunny::CommandListActionKind::SetShaderResource ||
+			    action.target.stage != Bunny::CommandListShaderStage::Pixel)
+				continue;
+			setSlot(action.target.slot, action.resource, false, true);
+		}
+		for (unsigned i = 0; i < 4; ++i) {
+			if (!(spec.rootConstMask & (1u << i)))
+				continue;
+			auto ctx = mVm.Context(spec.iniNamespace);
+			MigotoCommandVmUtils::ExpressionParser parser(spec.rootConstExpressions[i], ctx,
+				MigotoCommandVmUtils::ExpressionParser::Mode::Validated);
+			const float val = parser.Parse();
+			if (parser.ok && std::isfinite(val))
+				op->rootConstants[i] = val;
+		}
+		for (const Bunny::CommandListAction &action : commandList.actions) {
+			if (action.kind == Bunny::CommandListActionKind::Draw && action.argCount >= 2) {
+				DX12ModIaReplacement::DrawCall resolved;
+				if (ResolveDraw(action, resolved)) {
+					op->drawCount = resolved.count;
+					op->drawStart = resolved.start;
+					op->instanceCount = resolved.explicitInstances ? resolved.instanceCount : 1;
+					op->firstInstance = resolved.firstInstance;
+				}
+				break;
+			}
+		}
+		if (const auto *rtState = DX12CommandListRuntime::GetStatePtrFast(mCommandList)) {
+			if (rtState->viewportCount > 0) {
+				op->hasRecordedViewport = true;
+				op->recordedViewport = rtState->viewports[0];
+			}
+			if (rtState->scissorRectCount > 0) {
+				op->hasRecordedScissor = true;
+				op->recordedScissor = rtState->scissorRects[0];
+			}
+		}
+		if (mViewportOverride.has_value()) {
+			op->hasRecordedViewport = true;
+			op->recordedViewport = *mViewportOverride;
+		}
+		DX12ModIaReplacement::DrawCall draw;
+		draw.explicitInstances = true;
+		draw.instanceCount = op->instanceCount;
+		draw.deferToRenderPassEnd = spec.deferToRenderPassEnd ||
+			std::any_of(mCallerGraphicsStates.begin(), mCallerGraphicsStates.end(),
+				[](const auto *s) { return s && s->deferToRenderPassEnd; });
+		draw.inlineCustomDraw = std::move(op);
+		mReplacement->draws.push_back(std::move(draw));
+		MarkChanged();
+		return true;
+	}
+
 	bool PrepareGameShader(const Bunny::DX12CustomShaderElementSpec &spec);
 	void RunDynamicDrawPhase(const Bunny::DynamicShaderDrawMatch &match, bool post);
 	bool PrepareDeferredPresetDraw(const Bunny::PhasedCommandList &body, DX12ModIaReplacement::CustomElementRecord &record);
@@ -4071,96 +4165,8 @@ public:
 			if (elemSnapshot) {
 				auto elemFound = elemSnapshot->find(commandList.section);
 				if (elemFound != elemSnapshot->end() &&
-				    elemFound->second.inlineGraphics &&
-				    elemFound->second.hasStage[0] &&
-				    elemFound->second.hasStage[4]) {
-					observedDynamicCommandState = true;
-					const Bunny::DX12CustomShaderElementSpec &spec = elemFound->second;
-					auto op = std::make_shared<DX12ModIaReplacement::DrawCall::InlineCustomDrawOp>();
-					op->spec = spec;
-					auto setSlot = [&](UINT slot, const std::wstring &resource, bool caller, bool overwrite) {
-						if (resource.empty())
-							return;
-						auto existing = std::find_if(op->textureSlots.begin(), op->textureSlots.end(),
-							[slot](const auto &e) { return e.first == slot; });
-						if (existing != op->textureSlots.end() && !overwrite)
-							return;
-						const std::wstring stripped = Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(resource);
-						const std::wstring resolvedName = ResolveLocalResourceAlias(stripped);
-						if (MigotoIniCommandListUtils::EqualsI(resolvedName, L"null")) {
-							if (existing != op->textureSlots.end())
-								op->textureSlots.erase(existing);
-							return;
-						}
-						std::shared_ptr<const DX12TextureView> view;
-						Bunny::CommandListTarget target;
-						target.kind = Bunny::CommandListTargetKind::ShaderResource;
-						target.stage = Bunny::CommandListShaderStage::Pixel;
-						target.slot = slot;
-						if (!caller || !ReadGraphicsTexture(target, view))
-							view = DX12DdsTextureLoadUtils::LoadDrawTextureView(mDevice, mCommandList, resolvedName);
-						if (view) {
-							if (existing != op->textureSlots.end())
-								existing->second = std::move(view);
-							else
-								op->textureSlots.emplace_back(slot, std::move(view));
-						}
-					};
-					for (const auto &entry : mPixelShaderResourceNames)
-						setSlot(entry.first, entry.second, true, false);
-					for (const Bunny::CommandListAction &action : commandList.actions) {
-						if (action.kind != Bunny::CommandListActionKind::SetShaderResource ||
-						    action.target.stage != Bunny::CommandListShaderStage::Pixel)
-							continue;
-						setSlot(action.target.slot, action.resource, false, true);
-					}
-					for (unsigned i = 0; i < 4; ++i) {
-						if (!(spec.rootConstMask & (1u << i)))
-							continue;
-						auto ctx = mVm.Context(spec.iniNamespace);
-						MigotoCommandVmUtils::ExpressionParser parser(spec.rootConstExpressions[i], ctx,
-							MigotoCommandVmUtils::ExpressionParser::Mode::Validated);
-						const float val = parser.Parse();
-						if (parser.ok && std::isfinite(val))
-							op->rootConstants[i] = val;
-					}
-					for (const Bunny::CommandListAction &action : commandList.actions) {
-						if (action.kind == Bunny::CommandListActionKind::Draw && action.argCount >= 2) {
-							DX12ModIaReplacement::DrawCall resolved;
-							if (ResolveDraw(action, resolved)) {
-								op->drawCount = resolved.count;
-								op->drawStart = resolved.start;
-								op->instanceCount = resolved.explicitInstances ? resolved.instanceCount : 1;
-								op->firstInstance = resolved.firstInstance;
-							}
-							break;
-						}
-					}
-					if (const auto *rtState = DX12CommandListRuntime::GetStatePtrFast(mCommandList)) {
-						if (rtState->viewportCount > 0) {
-							op->hasRecordedViewport = true;
-							op->recordedViewport = rtState->viewports[0];
-						}
-						if (rtState->scissorRectCount > 0) {
-							op->hasRecordedScissor = true;
-							op->recordedScissor = rtState->scissorRects[0];
-						}
-					}
-					if (mViewportOverride.has_value()) {
-						op->hasRecordedViewport = true;
-						op->recordedViewport = *mViewportOverride;
-					}
-					DX12ModIaReplacement::DrawCall draw;
-					draw.explicitInstances = true;
-					draw.instanceCount = op->instanceCount;
-					draw.deferToRenderPassEnd = spec.deferToRenderPassEnd ||
-						std::any_of(mCallerGraphicsStates.begin(), mCallerGraphicsStates.end(),
-							[](const auto *s) { return s && s->deferToRenderPassEnd; });
-					draw.inlineCustomDraw = std::move(op);
-					mReplacement->draws.push_back(std::move(draw));
-					MarkChanged();
+				    RecordInlineGraphicsElement(commandList, elemFound->second))
 					return true;
-				}
 			}
 		}
 		const CallerGraphicsScope graphicsScope(

@@ -159,6 +159,15 @@ struct MergedPreSkin
 	unsigned hits = 0;
 };
 
+struct IbLinkStats
+{
+	UINT maxIndexCount = 0;
+	bool allFirstIndexZero = true;
+	bool allQuadMultiples = true;
+	UINT64 firstVb0GpuVa = 0;
+	bool hasMultipleVb0 = false;
+};
+
 struct MergedDraw
 {
 	uint32_t ibHash = 0;
@@ -575,10 +584,45 @@ void FinalizeAnalysisLocked()
 		dispatchesByFrame[gRawDispatches[i].frame].push_back(i);
 
 	// Step 1: Link each Draw's VB0 against same-frame (or previous-frame) Dispatch UAV intervals.
+	// Guard against engine-wide shared dynamic quad IndexBuffers (large pool drawn with
+	// firstIndex=0, indexCount<=6) used by Bloom/blur/UI post-processing passes that leave the
+	// previous skinned character's VB0 bound as stale IA state. Distinguishes shared quad pools
+	// (either only <=6 indices, all firstIndex=0 quad multiples, or shared across multiple VB0s)
+	// from real character meshes without relying on any game-specific IB hash.
+	constexpr UINT64 kSharedDynamicQuadPoolMinBytes = 65536;
+	std::unordered_map<uint32_t, IbLinkStats> ibStats;
+	ibStats.reserve(256);
+	for (const auto &draw : gRawDraws) {
+		if (!draw.ibHash)
+			continue;
+		auto &st = ibStats[draw.ibHash];
+		if (draw.indexCount > st.maxIndexCount)
+			st.maxIndexCount = draw.indexCount;
+		if (draw.firstIndex != 0)
+			st.allFirstIndexZero = false;
+		if (draw.indexCount == 0 || (draw.indexCount > 6 && (draw.indexCount % 6) != 0))
+			st.allQuadMultiples = false;
+		for (const auto &vb : draw.vbs) {
+			if (vb.slot == 0 && vb.gpuVa) {
+				if (st.firstVb0GpuVa == 0)
+					st.firstVb0GpuVa = vb.gpuVa;
+				else if (st.firstVb0GpuVa != vb.gpuVa)
+					st.hasMultipleVb0 = true;
+				break;
+			}
+		}
+	}
+
 	std::vector<DispatchMatch> drawLinks(gRawDraws.size());
 
 	for (size_t i = 0; i < gRawDraws.size(); ++i) {
 		const auto &draw = gRawDraws[i];
+		if (draw.firstIndex == 0 && draw.indexCount <= 6 && draw.ibHash != 0 &&
+			draw.ibViewBytes >= kSharedDynamicQuadPoolMinBytes) {
+			const auto &st = ibStats[draw.ibHash];
+			if (st.maxIndexCount <= 6 || (st.allFirstIndexZero && st.allQuadMultiples) || st.hasMultipleVb0)
+				continue;
+		}
 		const CapturedVb *vb0 = nullptr;
 		for (const auto &vb : draw.vbs) {
 			if (vb.slot == 0) {

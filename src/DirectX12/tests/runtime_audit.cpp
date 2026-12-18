@@ -8238,6 +8238,8 @@ void TestSkinProbeAndReflection(ID3D12Device *device)
 	// Populate upload IB, Blend, and Texcoord bytes so both IA view hashes and the DX11 hash bridge
 	// produce deterministic bit-for-bit 3DMigoto CRC32C hashes.
 	const uint16_t indices[12]{0, 1, 2, 2, 3, 0, 4, 5, 6, 6, 7, 4};
+	constexpr UINT kSharedQuadPoolBytes = 196608;
+	const auto sharedQuadIbBuf = makeBuf(kSharedQuadPoolBytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
 	std::vector<uint8_t> blendBytes(64 * 32);
 	std::vector<uint8_t> texcoordBytes(64 * 16);
 	for (size_t i = 0; i < blendBytes.size(); ++i)
@@ -8249,6 +8251,19 @@ void TestSkinProbeAndReflection(ID3D12Device *device)
 		Check(ibBuf->Map(0, nullptr, &mapped));
 		memcpy(mapped, indices, sizeof(indices));
 		ibBuf->Unmap(0, nullptr);
+
+		Check(sharedQuadIbBuf->Map(0, nullptr, &mapped));
+		auto *q = static_cast<uint16_t *>(mapped);
+		for (UINT qi = 0; qi < kSharedQuadPoolBytes / 12; ++qi) {
+			const uint16_t baseV = static_cast<uint16_t>(qi * 4);
+			q[qi * 6 + 0] = baseV + 0;
+			q[qi * 6 + 1] = baseV + 1;
+			q[qi * 6 + 2] = baseV + 2;
+			q[qi * 6 + 3] = baseV + 2;
+			q[qi * 6 + 4] = baseV + 1;
+			q[qi * 6 + 5] = baseV + 3;
+		}
+		sharedQuadIbBuf->Unmap(0, nullptr);
 
 		Check(blendBuf->Map(0, nullptr, &mapped));
 		memcpy(mapped, blendBytes.data(), blendBytes.size());
@@ -8449,9 +8464,21 @@ void TestSkinProbeAndReflection(ID3D12Device *device)
 		rec.list->SetPipelineState(psOutlinePso.Get());
 		rec.list->DrawIndexedInstanced(6, 1, 6, 0, 0);
 
-		// Unrelated static draw using non-skinned VB0.
+		// Post-process 6-index quad draw using a 192 KB shared dynamic quad IB while VB0
+		// still holds the previous skinned character's SkinnedOut buffer (stale IA binding),
+		// plus a 12-index UI/sprite multi-quad batch on the same shared IB with a static VB0.
+		// SkinProbe must NOT link either draw to preskin_id 0.
+		D3D12_INDEX_BUFFER_VIEW sharedQuadIbv{sharedQuadIbBuf->GetGPUVirtualAddress(), kSharedQuadPoolBytes, DXGI_FORMAT_R16_UINT};
+		rec.list->IASetIndexBuffer(&sharedQuadIbv);
+		rec.list->SetPipelineState(psMainPso.Get());
+		rec.list->DrawIndexedInstanced(6, 1, 0, 0, 0);
+
 		D3D12_VERTEX_BUFFER_VIEW vbStatic{staticVbBuf->GetGPUVirtualAddress(), 64 * 40, 40};
 		rec.list->IASetVertexBuffers(0, 1, &vbStatic);
+		rec.list->DrawIndexedInstanced(12, 1, 0, 0, 0);
+
+		// Unrelated static draw using non-skinned VB0.
+		rec.list->IASetIndexBuffer(&ibv);
 		rec.list->SetPipelineState(psMainPso.Get());
 		rec.list->DrawIndexedInstanced(3, 1, 0, 0, 0);
 		std::swap(toVertex.Transition.StateBefore, toVertex.Transition.StateAfter);
@@ -8466,10 +8493,10 @@ void TestSkinProbeAndReflection(ID3D12Device *device)
 	const std::string statusJson = DX12SkinProbe::Status();
 	Require(statusJson.find("\"state\":\"ready\"") != std::string::npos &&
 		statusJson.find("\"preskin_count\":1") != std::string::npos &&
-		statusJson.find("\"draw_count\":3") != std::string::npos &&
+		statusJson.find("\"draw_count\":5") != std::string::npos &&
 		statusJson.find("\"linked_draw_count\":2") != std::string::npos &&
 		statusJson.find("\"native_palette_views\":true") != std::string::npos,
-		"skin probe status reports 1 merged preskin, 3 deduplicated draws, 2 linked draws");
+		"skin probe status reports 1 merged preskin, 5 deduplicated draws, 2 linked draws (shared 192KB quad stays unlinked even with multi-quad batch)");
 
 	const std::string preskinsJson = DX12SkinProbe::Results(0, "preskins", 0);
 	DX12DescriptorSummary posSummary{}, blendSummary{};
@@ -8542,7 +8569,7 @@ void TestSkinProbeAndReflection(ID3D12Device *device)
 		shadersJson.find("\"srv_buffer_slots\":[0,1,2]") != std::string::npos,
 		"skin probe exports Phase 2 static shader resource layouts for PS and CS");
 
-	Require(DX12SkinProbe::Results(0, "draws", 3).find("\"items\":[]") != std::string::npos &&
+	Require(DX12SkinProbe::Results(0, "draws", 5).find("\"items\":[]") != std::string::npos &&
 		DX12SkinProbe::Results(UINT64_MAX, "draws", 0).find("\"error\"") != std::string::npos,
 		"skin probe pagination and stale ID rejection");
 

@@ -227,7 +227,15 @@ public:
 		if (draw && (draw->unbindRenderTargets || (draw->outputOverride && draw->outputOverride->Any()))) {
 			const UINT64 generation = gDX12CallerOutputGeneration.load(std::memory_order_acquire);
 			const DX12OutputViews *callerViews = generation ? state->callerOutputs.RestorableViews(generation) : nullptr;
-			DX12OutputViews merged = callerViews ? *callerViews : DX12OutputViews{};
+			DX12OutputViews fallbackViews{};
+			if (!callerViews && !state->inRenderPass && (state->omColorTargetCount > 0 || state->hasDepthStencilBound)) {
+				fallbackViews.colorCount = (std::min<UINT>)(state->omColorTargetCount, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT);
+				for (UINT i = 0; i < fallbackViews.colorCount; ++i)
+					fallbackViews.colors[i] = state->omRtvs[i];
+				if (state->hasDepthStencilBound)
+					fallbackViews.depth = state->omDsv;
+			}
+			DX12OutputViews merged = callerViews ? *callerViews : fallbackViews;
 			if (draw->unbindRenderTargets) {
 				merged.colorCount = 0;
 				merged.colors = {};
@@ -286,10 +294,13 @@ public:
 				list->ResourceBarrier(static_cast<UINT>(enterBarriers.size()), enterBarriers.data());
 				enterBarriers.clear();
 			}
-			if (callerViews)
+			if (callerViews) {
 				outputScope.emplace(list, state->callerOutputs, generation, merged);
-			else
+			} else {
 				merged.Bind(list);
+				if (!state->inRenderPass)
+					restoreFallbackOutputs = fallbackViews;
+			}
 		}
 		if (draw && draw->streamOutputOverride && draw->streamOutputOverride->Any()) {
 			const auto &ov = *draw->streamOutputOverride;
@@ -331,7 +342,10 @@ public:
 		DX12InternalReplayScope replay;
 		if (restoreStreamOutput)
 			commandList->SOSetTargets(0, D3D12_SO_BUFFER_SLOT_COUNT, originalSoViews.data());
-		outputScope.reset();
+		if (outputScope)
+			outputScope.reset();
+		else if (restoreFallbackOutputs)
+			restoreFallbackOutputs->Bind(commandList);
 		if (!exitBarriers.empty())
 			commandList->ResourceBarrier(static_cast<UINT>(exitBarriers.size()), exitBarriers.data());
 		for (const auto &[rootParam, origVa] : restoreRootCbvs)
@@ -375,6 +389,7 @@ private:
 	bool restoreViewports = false;
 	std::vector<std::pair<UINT, D3D12_GPU_VIRTUAL_ADDRESS>> restoreRootCbvs;
 	std::optional<DX12CallerOutputScope> outputScope;
+	std::optional<DX12OutputViews> restoreFallbackOutputs;
 	std::array<D3D12_STREAM_OUTPUT_BUFFER_VIEW, D3D12_SO_BUFFER_SLOT_COUNT> originalSoViews{};
 	bool restoreStreamOutput = false;
 	std::vector<D3D12_RESOURCE_BARRIER> enterBarriers;
@@ -1155,7 +1170,7 @@ public:
 			} else if (!batch && orderedSrvPatches &&
 				DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvDirect) &&
 				!draw.requiresCallerPipeline && !draw.callerPipeline && !draw.blendFactorMask &&
-				!draw.scissorEnable.has_value() && !draw.unbindRenderTargets &&
+				!draw.scissorEnable.has_value() && !draw.unbindRenderTargets && !draw.outputOverride && !draw.streamOutputOverride &&
 				((draw.orderedSrvPatches && !draw.orderedSrvPatches->empty()) || !replacement.drawSrvPatches.empty())) {
 				size_t runEnd = index + 1;
 				const size_t runCap = (std::min)(last, index + size_t{32});
@@ -1164,7 +1179,7 @@ public:
 					if (next.beforeOriginal != beforeOriginal || next.directBatchDrawCount || next.batchWithNext ||
 						next.iaOverride != draw.iaOverride || next.deferToRenderPassEnd ||
 						next.requiresCallerPipeline || next.callerPipeline || next.blendFactorMask ||
-						next.scissorEnable.has_value() || next.unbindRenderTargets ||
+						next.scissorEnable.has_value() || next.unbindRenderTargets || next.outputOverride || next.streamOutputOverride ||
 						next.clearRenderTarget || next.inlineCustomDraw ||
 						next.indirect || next.fromCaller || next.autoCount || !next.count ||
 						((!next.orderedSrvPatches || next.orderedSrvPatches->empty()) && replacement.drawSrvPatches.empty()))

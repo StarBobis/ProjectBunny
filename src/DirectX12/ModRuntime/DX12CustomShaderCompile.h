@@ -23,6 +23,7 @@
 
 #include <Shlwapi.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cwchar>
 #include <filesystem>
@@ -580,6 +581,269 @@ public:
 		return CompileWithDxc(source, nullptr, profile, &path, &diagnostics);
 	}
 
+	// Adapts a custom HLSL Pixel Shader's input signature to match an upstream
+	// caller stage's (VS/DS/GS) output register assignment and component mask
+	// (e.g. when a game has some VS variants outputting TEXCOORD0 at register 0
+	// and other VS variants outputting SV_Position at register 0 and TEXCOORD0
+	// at register 1 with xy or xyzw mask). Cached by (path, profile + VS prefix
+	// signature, compileFlags).
+	static DX12CustomShaderBytecode CompilePsAdaptedToUpstreamStage(
+		const std::wstring &absolutePath,
+		const void *compiledPsBytes,
+		SIZE_T compiledPsSize,
+		const void *upstreamBytes,
+		SIZE_T upstreamSize,
+		unsigned majorModel,
+		std::wstring *errorText,
+		std::optional<uint32_t> compileFlags = std::nullopt,
+		bool *outNeedsAdaptation = nullptr)
+	{
+		if (outNeedsAdaptation)
+			*outNeedsAdaptation = false;
+		if (absolutePath.empty() || !compiledPsBytes || !compiledPsSize || !upstreamBytes || !upstreamSize)
+			return DX12CustomShaderBytecode();
+
+		Microsoft::WRL::ComPtr<ID3D12ShaderReflection> psRefl, upRefl;
+		D3D12_SHADER_DESC psDesc{}, upDesc{};
+		if (FAILED(Reflect(compiledPsBytes, compiledPsSize, &psRefl)) || FAILED(psRefl->GetDesc(&psDesc)) ||
+			FAILED(Reflect(upstreamBytes, upstreamSize, &upRefl)) || FAILED(upRefl->GetDesc(&upDesc)))
+			return DX12CustomShaderBytecode();
+
+		if (psDesc.InputParameters == 0 || psDesc.OutputParameters > 1)
+			return DX12CustomShaderBytecode();
+
+		auto popMask = [](BYTE mask) -> unsigned {
+			unsigned c = 0;
+			for (unsigned b = 0; b < 4; ++b)
+				if (mask & (1u << b))
+					++c;
+			return c ? c : 4u;
+		};
+		auto firstMaskBit = [](BYTE mask) -> unsigned {
+			for (unsigned b = 0; b < 4; ++b)
+				if (mask & (1u << b))
+					return b;
+			return 0u;
+		};
+		auto scalarType = [](D3D_REGISTER_COMPONENT_TYPE t) -> const char * {
+			switch (t) {
+			case D3D_REGISTER_COMPONENT_UINT32: return "uint";
+			case D3D_REGISTER_COMPONENT_SINT32: return "int";
+			default: return "float";
+			}
+		};
+		auto vecType = [&](D3D_REGISTER_COMPONENT_TYPE t, unsigned comps) -> std::string {
+			std::string s = scalarType(t);
+			if (comps > 1)
+				s += std::to_string((std::min)(comps, 4u));
+			return s;
+		};
+
+		std::string retType = "void";
+		std::string retSemantic;
+		bool hasReturn = false;
+		if (psDesc.OutputParameters == 1) {
+			D3D12_SIGNATURE_PARAMETER_DESC outParam{};
+			if (FAILED(psRefl->GetOutputParameterDesc(0, &outParam)) || !outParam.SemanticName)
+				return DX12CustomShaderBytecode();
+			const unsigned outComps = popMask(outParam.Mask);
+			if (outParam.SystemValueType == D3D_NAME_DEPTH || !_stricmp(outParam.SemanticName, "SV_Depth")) {
+				retType = "float";
+				retSemantic = " : SV_Depth";
+			} else if (outParam.SystemValueType == D3D_NAME_TARGET || !_stricmp(outParam.SemanticName, "SV_Target")) {
+				retType = vecType(outParam.ComponentType, outComps);
+				retSemantic = " : SV_Target" + std::to_string(outParam.SemanticIndex);
+			} else {
+				return DX12CustomShaderBytecode();
+			}
+			hasReturn = true;
+		}
+
+		std::vector<UpstreamSignatureElement> upElems;
+		upElems.reserve(upDesc.OutputParameters);
+		for (UINT i = 0; i < upDesc.OutputParameters; ++i) {
+			D3D12_SIGNATURE_PARAMETER_DESC p{};
+			if (FAILED(upRefl->GetOutputParameterDesc(i, &p)) || !p.SemanticName || p.Register == UINT_MAX || p.Mask == 0)
+				continue;
+			upElems.push_back(UpstreamSignatureElement{ p.SemanticName, p.SemanticIndex, p.Register, p.SystemValueType, p.ComponentType, p.Mask });
+		}
+		if (upElems.empty())
+			return DX12CustomShaderBytecode();
+
+		std::vector<PixelInputBinding> psNeeds;
+		psNeeds.reserve(psDesc.InputParameters);
+		UINT maxUpReg = 0;
+		bool anyDiff = false;
+		for (UINT i = 0; i < psDesc.InputParameters; ++i) {
+			D3D12_SIGNATURE_PARAMETER_DESC p{};
+			if (FAILED(psRefl->GetInputParameterDesc(i, &p)) || !p.SemanticName || p.Register == UINT_MAX)
+				return DX12CustomShaderBytecode();
+			size_t matched = SIZE_MAX;
+			for (size_t u = 0; u < upElems.size(); ++u) {
+				const auto &ue = upElems[u];
+				const bool posMatch = p.SystemValueType == D3D_NAME_POSITION && ue.sysVal == D3D_NAME_POSITION &&
+					p.SemanticIndex == ue.semanticIndex;
+				const bool nameMatch = !_stricmp(p.SemanticName, ue.semanticName.c_str()) &&
+					p.SemanticIndex == ue.semanticIndex;
+				if (posMatch || nameMatch) {
+					matched = u;
+					break;
+				}
+			}
+			if (matched == SIZE_MAX)
+				return DX12CustomShaderBytecode();
+			const auto &ue = upElems[matched];
+			if (ue.reg != p.Register || (p.Mask & ~ue.mask) != 0 || ue.compType != p.ComponentType)
+				anyDiff = true;
+			maxUpReg = (std::max)(maxUpReg, ue.reg);
+			psNeeds.push_back(PixelInputBinding{ matched, p.ComponentType, popMask(p.Mask) });
+		}
+		if (!anyDiff)
+			return DX12CustomShaderBytecode();
+		if (outNeedsAdaptation)
+			*outNeedsAdaptation = true;
+
+		std::vector<size_t> prefixOrder;
+		for (size_t u = 0; u < upElems.size(); ++u) {
+			if (upElems[u].reg <= maxUpReg)
+				prefixOrder.push_back(u);
+		}
+		std::sort(prefixOrder.begin(), prefixOrder.end(), [&](size_t a, size_t b) {
+			if (upElems[a].reg != upElems[b].reg)
+				return upElems[a].reg < upElems[b].reg;
+			return firstMaskBit(upElems[a].mask) < firstMaskBit(upElems[b].mask);
+		});
+
+		const char *baseProfile = majorModel == 5 ? ProfileForStageModel5(4) : ProfileForStage(4);
+		const char *define = DefineForStage(4);
+		std::string cacheProfile = std::string(baseProfile) + "|vs_adapt:" + retType + retSemantic;
+		for (size_t ord = 0; ord < prefixOrder.size(); ++ord) {
+			const auto &ue = upElems[prefixOrder[ord]];
+			cacheProfile += "|" + std::to_string(ue.reg) + ":" + ue.semanticName +
+				std::to_string(ue.semanticIndex) + ":" + std::to_string(static_cast<int>(ue.compType)) +
+				":" + std::to_string(static_cast<unsigned>(ue.mask));
+		}
+		for (const auto &need : psNeeds)
+			cacheProfile += "|n:" + std::to_string(need.upIdx) + ":" + std::to_string(need.comps);
+
+		{
+			std::lock_guard<std::mutex> lock(gCacheMutex);
+			CacheEntry *entry = LookupCacheLocked(absolutePath, cacheProfile.c_str(), compileFlags);
+			if (entry) {
+				if (entry->bytecode && *entry->bytecode)
+					return entry->bytecode->Duplicate();
+				return DX12CustomShaderBytecode();
+			}
+		}
+
+		std::string origSource;
+		if (!ReadUtf8File(absolutePath, &origSource))
+			return DX12CustomShaderBytecode();
+
+		std::unordered_map<size_t, size_t> upToField;
+		std::string wrapper = "#define main _pb_orig_ps_main\n";
+		wrapper += origSource;
+		wrapper += "\n#undef main\nstruct _PB_UPSTREAM_OUT {\n";
+		for (size_t ord = 0; ord < prefixOrder.size(); ++ord) {
+			const size_t uIdx = prefixOrder[ord];
+			upToField[uIdx] = ord;
+			const auto &ue = upElems[uIdx];
+			const unsigned comps = popMask(ue.mask);
+			if (ue.compType != D3D_REGISTER_COMPONENT_FLOAT32 && ue.sysVal != D3D_NAME_POSITION)
+				wrapper += "    nointerpolation ";
+			else
+				wrapper += "    ";
+			wrapper += vecType(ue.compType, comps) + " _f" + std::to_string(ord) + " : ";
+			if (ue.sysVal == D3D_NAME_POSITION)
+				wrapper += "SV_Position";
+			else if (ue.sysVal == D3D_NAME_RENDER_TARGET_ARRAY_INDEX ||
+			         ue.sysVal == D3D_NAME_VIEWPORT_ARRAY_INDEX)
+				wrapper += ue.semanticName;
+			else
+				wrapper += ue.semanticName + std::to_string(ue.semanticIndex);
+			wrapper += ";\n";
+		}
+		wrapper += "};\n" + retType + " main(_PB_UPSTREAM_OUT _pb_in)" + retSemantic + " {\n    ";
+		if (hasReturn)
+			wrapper += "return ";
+		wrapper += "_pb_orig_ps_main(";
+		static const char *const kSwizzles[] = { ".x", ".x", ".xy", ".xyz", ".xyzw" };
+		for (size_t i = 0; i < psNeeds.size(); ++i) {
+			if (i > 0)
+				wrapper += ", ";
+			const auto &need = psNeeds[i];
+			const auto &ue = upElems[need.upIdx];
+			const unsigned upComps = popMask(ue.mask);
+			const std::string fieldRef = "_pb_in._f" + std::to_string(upToField[need.upIdx]);
+			std::string expr = fieldRef;
+			if (ue.compType != need.compType)
+				expr = vecType(need.compType, upComps) + "(" + expr + ")";
+			if (upComps == need.comps) {
+				wrapper += expr;
+			} else if (upComps > need.comps) {
+				wrapper += expr + kSwizzles[(std::min)(need.comps, 4u)];
+			} else {
+				wrapper += vecType(need.compType, need.comps) + "(" + expr;
+				for (unsigned pad = upComps; pad < need.comps; ++pad)
+					wrapper += ", 0";
+				wrapper += ")";
+			}
+		}
+		wrapper += ");\n}\n";
+
+		std::string diag;
+		DX12CustomShaderBytecode bytecode;
+		if (majorModel == 5) {
+			bytecode = CompileWithD3DCompiler(wrapper, define, baseProfile, compileFlags);
+		} else {
+			bytecode = CompileWithDxc(wrapper, define, baseProfile, &absolutePath, &diag, compileFlags);
+			if (!bytecode)
+				bytecode = CompileWithD3DCompiler(wrapper, define, baseProfile, compileFlags);
+		}
+		if (bytecode) {
+			// Verify the compiled adapted PS input signature actually matches the
+			// upstream output register numbers and component masks (guards against
+			// HLSL struct packing differences or register gaps).
+			Microsoft::WRL::ComPtr<ID3D12ShaderReflection> adaptedRefl;
+			D3D12_SHADER_DESC adaptedDesc{};
+			bool verified = SUCCEEDED(Reflect(bytecode.data, bytecode.size, &adaptedRefl)) &&
+				SUCCEEDED(adaptedRefl->GetDesc(&adaptedDesc));
+			for (UINT i = 0; verified && i < adaptedDesc.InputParameters; ++i) {
+				D3D12_SIGNATURE_PARAMETER_DESC ap{};
+				if (FAILED(adaptedRefl->GetInputParameterDesc(i, &ap)) || !ap.SemanticName) {
+					verified = false;
+					break;
+				}
+				if (ap.Register == UINT_MAX)
+					continue;
+				bool matched = false;
+				for (const auto &ue : upElems) {
+					const bool posMatch = ap.SystemValueType == D3D_NAME_POSITION &&
+						ue.sysVal == D3D_NAME_POSITION && ap.SemanticIndex == ue.semanticIndex;
+					const bool nameMatch = !_stricmp(ap.SemanticName, ue.semanticName.c_str()) &&
+						ap.SemanticIndex == ue.semanticIndex;
+					if ((posMatch || nameMatch) && ue.reg == ap.Register && (ap.Mask & ~ue.mask) == 0) {
+						matched = true;
+						break;
+					}
+				}
+				if (!matched)
+					verified = false;
+			}
+			if (!verified)
+				bytecode = DX12CustomShaderBytecode();
+		}
+		if (!bytecode && errorText && !diag.empty())
+			SetError(errorText, WideFromAscii(diag.c_str()));
+
+		{
+			std::lock_guard<std::mutex> lock(gCacheMutex);
+			StoreCacheLocked(absolutePath, cacheProfile.c_str(), compileFlags,
+				bytecode ? bytecode.Duplicate() : DX12CustomShaderBytecode());
+		}
+		return bytecode;
+	}
+
 	// Discards cached bytecode; called on config reload so edited shaders
 	// recompile with the new generation.
 	static void ClearCache()
@@ -589,6 +853,25 @@ public:
 	}
 
 private:
+	// Upstream (VS/DS/GS) output signature element used by CompilePsAdaptedToUpstreamStage.
+	struct UpstreamSignatureElement
+	{
+		std::string semanticName;
+		UINT semanticIndex = 0;
+		UINT reg = 0;
+		D3D_NAME sysVal = D3D_NAME_UNDEFINED;
+		D3D_REGISTER_COMPONENT_TYPE compType = D3D_REGISTER_COMPONENT_FLOAT32;
+		BYTE mask = 0;
+	};
+
+	// Maps one custom PS input parameter to the upstream element that feeds it.
+	struct PixelInputBinding
+	{
+		size_t upIdx = 0;
+		D3D_REGISTER_COMPONENT_TYPE compType = D3D_REGISTER_COMPONENT_FLOAT32;
+		unsigned comps = 4;
+	};
+
 	class CacheEntry
 	{
 	public:

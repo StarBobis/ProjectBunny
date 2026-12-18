@@ -2805,6 +2805,12 @@ void DX12CommandListExecutor::RunDynamicDrawPhase(const Bunny::DynamicShaderDraw
 					std::swap(mVm, caller);
 					return completed;
 				}
+				if (spec->second.inlineGraphics && spec->second.hasStage[0] && spec->second.hasStage[4]) {
+					std::swap(mVm, caller);
+					(void)RecordInlineGraphicsElement(*config, spec->second);
+					std::swap(mVm, caller);
+					return true;
+				}
 				if (!spec->second.callerGraphics && spec->second.gameDrawBody) {
 					std::swap(mVm, caller);
 					const bool completed = PrepareGameShader(spec->second);
@@ -3101,7 +3107,8 @@ DX12CallerPipelineEntry DX12ResolveCallerGraphicsPipelineFull(
 			return true;
 		const auto path = Bunny::DX12CustomShaderCompile::ResolveStageFilePath(file, state->sourceDir, L"");
 		lastStagePath = path;
-		if (std::filesystem::path(path).extension() == L".hlsl") {
+		const bool isHlsl = path.size() >= 5 && _wcsicmp(path.c_str() + path.size() - 5, L".hlsl") == 0;
+		if (isHlsl) {
 			std::wstring error;
 			compiled[stage] = Bunny::DX12CustomShaderCompile::CompileStageWithModel(
 				path, stage, targetMajorModel, &error, state->compileFlags);
@@ -3210,6 +3217,39 @@ DX12CallerPipelineEntry DX12ResolveCallerGraphicsPipelineFull(
 				resolvedEntry.rootSignature = augmented.rootSignature;
 				resolvedEntry.iniParamsRootParam = augmented.iniParamsRootParam;
 				resolvedEntry.iniParamsIsBuffer = augmented.iniParamsIsBuffer;
+			}
+		}
+		// Adapt a custom HLSL PS to the upstream stage's output register layout
+		// before creating the PSO, so mismatched caller VS variants never reach
+		// CreateGraphicsPipelineState with an incompatible linkage (which fails
+		// with E_INVALIDARG and emits D3D12 Debug Layer errors). Compatible
+		// signatures return no bytecode and keep the original PS.
+		if (stageOverrides[4] && desc.PS.pShaderBytecode && desc.PS.BytecodeLength) {
+			const D3D12_SHADER_BYTECODE &feedStage =
+				desc.GS.BytecodeLength ? desc.GS :
+				(desc.DS.BytecodeLength ? desc.DS : desc.VS);
+			const auto psPath = Bunny::DX12CustomShaderCompile::ResolveStageFilePath(
+				stageOverrides[4]->stageFiles[4], stageOverrides[4]->sourceDir, L"");
+			const bool psIsHlsl = psPath.size() >= 5 && _wcsicmp(psPath.c_str() + psPath.size() - 5, L".hlsl") == 0;
+			if (feedStage.pShaderBytecode && feedStage.BytecodeLength && psIsHlsl) {
+				std::wstring adaptErr;
+				bool needsAdaptation = false;
+				auto adaptedPs = Bunny::DX12CustomShaderCompile::CompilePsAdaptedToUpstreamStage(
+					psPath, desc.PS.pShaderBytecode, desc.PS.BytecodeLength,
+					feedStage.pShaderBytecode, feedStage.BytecodeLength,
+					targetMajorModel, &adaptErr, stageOverrides[4]->compileFlags, &needsAdaptation);
+				if (!adaptedPs && needsAdaptation && targetMajorModel == 5) {
+					adaptedPs = Bunny::DX12CustomShaderCompile::CompilePsAdaptedToUpstreamStage(
+						psPath, desc.PS.pShaderBytecode, desc.PS.BytecodeLength,
+						feedStage.pShaderBytecode, feedStage.BytecodeLength,
+						6, &adaptErr, stageOverrides[4]->compileFlags);
+				}
+				if (adaptedPs) {
+					compiled[4] = std::move(adaptedPs);
+					desc.PS = { compiled[4].data, compiled[4].size };
+				} else if (!adaptErr.empty() && lastStageError.empty()) {
+					lastStageError = adaptErr;
+				}
 			}
 		}
 		createHr = DX12CreateDerivedGraphicsPipeline(snapshot, desc, resolvedEntry.pipeline.GetAddressOf(), overrides);

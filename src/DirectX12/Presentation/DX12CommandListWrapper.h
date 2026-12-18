@@ -609,23 +609,54 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				mCommandList->SetDescriptorHeaps(heapCount, heaps);
 			if (savedRootSig) {
 				mCommandList->SetGraphicsRootSignature(savedRootSig);
+				DX12RootSignatureSummary rsSummary;
+				const bool hasSummary = DX12GetRootSignatureSummary(savedRootSig, &rsSummary) && rsSummary.parsed;
 				for (UINT r = 0; r < MaxRootParameters; ++r) {
-					if (savedTableMask & (UINT64{1} << r))
-						mCommandList->SetGraphicsRootDescriptorTable(r, savedRootTables[r]);
+					if ((savedTableMask & (UINT64{1} << r)) && savedRootTables[r].ptr) {
+						bool ok = true;
+						if (hasSummary) {
+							if (r >= rsSummary.parameters.size() ||
+								rsSummary.parameters[r].parameterType != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
+								ok = false;
+							} else {
+								const auto &ranges = rsSummary.parameters[r].ranges;
+								const bool isSampler = !ranges.empty() && ranges[0].rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
+								if (isSampler ? (savedSampHeap == nullptr) : (savedCbvHeap == nullptr))
+									ok = false;
+							}
+						} else if (!savedCbvHeap && !savedSampHeap) {
+							ok = false;
+						}
+						if (ok)
+							mCommandList->SetGraphicsRootDescriptorTable(r, savedRootTables[r]);
+					}
 					if (mRuntimeState.graphicsRootDescriptorValidMask & (UINT64{1} << r)) {
 						const auto &d = mRuntimeState.graphicsRootDescriptors[r];
-						if (d.type == D3D12_ROOT_PARAMETER_TYPE_CBV)
-							mCommandList->SetGraphicsRootConstantBufferView(r, d.address);
-						else if (d.type == D3D12_ROOT_PARAMETER_TYPE_SRV)
-							mCommandList->SetGraphicsRootShaderResourceView(r, d.address);
-						else if (d.type == D3D12_ROOT_PARAMETER_TYPE_UAV)
-							mCommandList->SetGraphicsRootUnorderedAccessView(r, d.address);
+						const bool paramOk = !hasSummary ||
+							(r < rsSummary.parameters.size() &&
+							 rsSummary.parameters[r].parameterType == static_cast<UINT>(d.type));
+						if (paramOk) {
+							if (d.type == D3D12_ROOT_PARAMETER_TYPE_CBV)
+								mCommandList->SetGraphicsRootConstantBufferView(r, d.address);
+							else if (d.type == D3D12_ROOT_PARAMETER_TYPE_SRV)
+								mCommandList->SetGraphicsRootShaderResourceView(r, d.address);
+							else if (d.type == D3D12_ROOT_PARAMETER_TYPE_UAV)
+								mCommandList->SetGraphicsRootUnorderedAccessView(r, d.address);
+						}
 					}
 					if (mRuntimeState.graphicsRootConstantValidMask & (UINT64{1} << r)) {
 						const auto &c = mRuntimeState.graphicsRootConstants[r];
-						for (UINT w = 0; w < c.maxSet && w < 64; ++w) {
-							if (c.valueValid[w])
-								mCommandList->SetGraphicsRoot32BitConstant(r, c.values[w], w);
+						const bool paramOk = !hasSummary ||
+							(r < rsSummary.parameters.size() &&
+							 rsSummary.parameters[r].parameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS);
+						if (paramOk) {
+							UINT maxWords = (std::min<UINT>)(c.maxSet, 64u);
+							if (hasSummary)
+								maxWords = (std::min<UINT>)(maxWords, rsSummary.parameters[r].num32BitValues);
+							for (UINT w = 0; w < maxWords; ++w) {
+								if (c.valueValid[w])
+									mCommandList->SetGraphicsRoot32BitConstant(r, c.values[w], w);
+							}
 						}
 					}
 				}

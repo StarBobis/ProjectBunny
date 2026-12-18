@@ -3348,6 +3348,7 @@ bool DX12ModExecuteInlineCustomDraw(
 	DX12RetainRecordedPipelineObject(commandList, state, pipeline.state);
 	DX12RetainRecordedPipelineObject(commandList, state, rootSignature);
 
+	DX12ModFlushDrawSrvReplacement(commandList);
 	DX12InternalReplayScope replay;
 	ID3D12DescriptorHeap *bindHeaps[1] = { visibleHeap };
 	commandList->SetDescriptorHeaps(1, bindHeaps);
@@ -3411,36 +3412,83 @@ bool DX12ModExecuteInlineCustomDraw(
 			origHeaps[heapCount++] = origSampHeap;
 		commandList->SetDescriptorHeaps(heapCount, origHeaps);
 	}
-	if (ID3D12RootSignature *origRoot = DX12WrapperRuntimeUtils::UnwrapRootSignature(state->graphicsRootSignature)) {
-		commandList->SetGraphicsRootSignature(origRoot);
-		for (const auto &table : state->graphicsRootTables) {
-			if (table.valid)
-				commandList->SetGraphicsRootDescriptorTable(table.rootParameterIndex, table.baseDescriptor);
-		}
-		for (const auto &descriptor : state->graphicsRootDescriptors) {
-			if (!descriptor.valid)
-				continue;
-			if (descriptor.type == D3D12_ROOT_PARAMETER_TYPE_CBV)
-				commandList->SetGraphicsRootConstantBufferView(descriptor.rootParameterIndex, descriptor.address);
-			else if (descriptor.type == D3D12_ROOT_PARAMETER_TYPE_SRV)
-				commandList->SetGraphicsRootShaderResourceView(descriptor.rootParameterIndex, descriptor.address);
-			else if (descriptor.type == D3D12_ROOT_PARAMETER_TYPE_UAV)
-				commandList->SetGraphicsRootUnorderedAccessView(descriptor.rootParameterIndex, descriptor.address);
-		}
-		for (const auto &constants : state->graphicsRootConstants) {
-			if (!constants.valid)
-				continue;
-			for (UINT begin = 0; begin < constants.maxSet;) {
-				if (!constants.valueValid[begin]) {
-					++begin;
-					continue;
+	if (ID3D12RootSignature *origRootSig = DX12WrapperRuntimeUtils::UnwrapRootSignature(state->graphicsRootSignature)) {
+		commandList->SetGraphicsRootSignature(origRootSig);
+		DX12RootSignatureSummary rsSummary;
+		const bool hasSummary = DX12GetRootSignatureSummary(origRootSig, &rsSummary) && rsSummary.parsed;
+		static std::atomic<unsigned> sGuardLogCount{0};
+		for (UINT r = 0; r < static_cast<UINT>(std::size(state->graphicsRootTables)); ++r) {
+			if (state->graphicsRootTableValidMask & (UINT64{1} << r)) {
+				const auto &table = state->graphicsRootTables[r];
+				if (table.valid && table.baseDescriptor.ptr) {
+					bool ok = true;
+					if (hasSummary) {
+						if (table.rootParameterIndex >= rsSummary.parameters.size() ||
+							rsSummary.parameters[table.rootParameterIndex].parameterType != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
+							ok = false;
+						} else {
+							const auto &ranges = rsSummary.parameters[table.rootParameterIndex].ranges;
+							const bool isSampler = !ranges.empty() && ranges[0].rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
+							if (isSampler ? (origSampHeap == nullptr) : (origCbvHeap == nullptr))
+								ok = false;
+						}
+					} else if (!origCbvHeap && !origSampHeap) {
+						ok = false;
+					}
+					if (ok) {
+						commandList->SetGraphicsRootDescriptorTable(table.rootParameterIndex, table.baseDescriptor);
+					} else if (sGuardLogCount.fetch_add(1, std::memory_order_relaxed) < 20) {
+						DX12_LOG_FLUSH("DX12InlineRestoreGuard",
+							"skip=table r=%u param=%u rs=%p hasSummary=%d params=%zu cbvHeap=%p sampHeap=%p gpu=0x%llx",
+							r, table.rootParameterIndex, origRootSig, hasSummary ? 1 : 0,
+							rsSummary.parameters.size(), origCbvHeap, origSampHeap,
+							static_cast<unsigned long long>(table.baseDescriptor.ptr));
+					}
 				}
-				UINT end = begin + 1;
-				while (end < constants.maxSet && constants.valueValid[end])
-					++end;
-				commandList->SetGraphicsRoot32BitConstants(constants.rootParameterIndex, end - begin,
-					constants.values + begin, begin);
-				begin = end;
+			}
+			if (state->graphicsRootDescriptorValidMask & (UINT64{1} << r)) {
+				const auto &descriptor = state->graphicsRootDescriptors[r];
+				if (descriptor.valid) {
+					const bool paramOk = !hasSummary ||
+						(descriptor.rootParameterIndex < rsSummary.parameters.size() &&
+						 rsSummary.parameters[descriptor.rootParameterIndex].parameterType == static_cast<UINT>(descriptor.type));
+					if (paramOk) {
+						if (descriptor.type == D3D12_ROOT_PARAMETER_TYPE_CBV)
+							commandList->SetGraphicsRootConstantBufferView(descriptor.rootParameterIndex, descriptor.address);
+						else if (descriptor.type == D3D12_ROOT_PARAMETER_TYPE_SRV)
+							commandList->SetGraphicsRootShaderResourceView(descriptor.rootParameterIndex, descriptor.address);
+						else if (descriptor.type == D3D12_ROOT_PARAMETER_TYPE_UAV)
+							commandList->SetGraphicsRootUnorderedAccessView(descriptor.rootParameterIndex, descriptor.address);
+					}
+				}
+			}
+			if (state->graphicsRootConstantValidMask & (UINT64{1} << r)) {
+				const auto &constants = state->graphicsRootConstants[r];
+				if (constants.valid) {
+					const bool paramOk = !hasSummary ||
+						(constants.rootParameterIndex < rsSummary.parameters.size() &&
+						 rsSummary.parameters[constants.rootParameterIndex].parameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS);
+					if (paramOk) {
+						UINT maxWords = (std::min<UINT>)(constants.maxSet,
+							static_cast<UINT>(std::size(constants.values)));
+						if (hasSummary) {
+							maxWords = (std::min<UINT>)(maxWords,
+								rsSummary.parameters[constants.rootParameterIndex].num32BitValues);
+						}
+						for (UINT begin = 0; begin < maxWords;) {
+							if (!constants.valueValid[begin]) {
+								++begin;
+								continue;
+							}
+							UINT end = begin + 1;
+							while (end < maxWords && constants.valueValid[end])
+								++end;
+							commandList->SetGraphicsRoot32BitConstants(constants.rootParameterIndex, end - begin,
+								constants.values + begin, begin);
+							begin = end;
+						}
+					}
+				}
 			}
 		}
 	}
