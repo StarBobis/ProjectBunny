@@ -45,7 +45,9 @@ public:
 		Vm::UnknownSettingsPolicy policy, std::optional<unsigned> huntingMode = {},
 		const std::function<void(Vm::GlobalVariables &)> &onDeclarations = {}, const ResourceMap *resources = nullptr,
 		DX12CommandListProxyStore *stagedProxies = nullptr, FileTexturePoolMap *stagedPools = nullptr,
-		ResourceFilterMap *stagedFilters = nullptr)
+		ResourceFilterMap *stagedFilters = nullptr,
+		const std::function<void(const PreparedResourceReference &)> &onResourceAlias = {},
+		const std::shared_ptr<const CommandFrameLimits> *stagedLimits = nullptr)
 	{
 		Vm::GlobalVariables globals;
 		globals.shortcuts = shortcuts;
@@ -111,7 +113,8 @@ public:
 					!MigotoIniCommandListUtils::StartsWithI(name, L"BuiltInCustomShader");
 			};
 			auto apply = [&](Vm::State &vm, const CommandListAction &action) {
-				ApplyAction(vm, action, fromUserConfig(action), activeProxies, stagedPools, stagedFilters);
+				ApplyAction(vm, action, fromUserConfig(action), activeProxies, stagedPools, stagedFilters, onResourceAlias,
+					stagedLimits ? stagedLimits->get() : nullptr);
 			};
 			// InitIniParams starts a fresh execution for each phase.
 			RunCpuCommandPhase(lists, L"constants", false, allow, apply, 0, RunNamedCpuChild{}, &activeProxies);
@@ -244,7 +247,9 @@ private:
 
 	static void ApplyAction(Vm::State &state, const CommandListAction &action, bool fromUserConfig,
 		DX12CommandListProxyStore &proxies, FileTexturePoolMap *stagedPools = nullptr,
-		ResourceFilterMap *stagedFilters = nullptr)
+		ResourceFilterMap *stagedFilters = nullptr,
+		const std::function<void(const PreparedResourceReference &)> &onResourceAlias = {},
+		const CommandFrameLimits *stagedLimits = nullptr)
 	{
 		const auto &ns = action.iniNamespace;
 		switch (action.kind) {
@@ -259,6 +264,29 @@ private:
 		case CommandListActionKind::SignalPreset:
 			if (action.presetCommand)
 				action.presetCommand->Run();
+			break;
+		case CommandListActionKind::AnalyseOptions:
+			DX12AnalysisOptions::Call::Trigger(action.args[0]);
+			break;
+		case CommandListActionKind::ResetPerFrameLimit:
+			if (action.commandList.starts_with(L"pool")) {
+				if (stagedPools) {
+					auto resetPool = [](FileTexturePool *pool) {
+						if (!pool)
+							return;
+						for (auto &[_, lim] : pool->slotLimits) {
+							if (lim)
+								lim->Reset();
+						}
+					};
+					if (auto it = stagedPools->find(action.commandList); it != stagedPools->end())
+						resetPool(it->second.get());
+					else if (auto it2 = stagedPools->find(action.value); it2 != stagedPools->end())
+						resetPool(it2->second.get());
+				}
+			} else if (auto *limit = FindCommandFrameLimit(stagedLimits, action.commandList, &action.value)) {
+				limit->Reset();
+			}
 			break;
 		case CommandListActionKind::LocalVariableAssignment:
 			state.DeclareLocal(action.key, action.value, ns);
@@ -301,6 +329,11 @@ private:
 							dst->CopyMetadataFrom(*src);
 					}
 				}
+			} else if (onResourceAlias && !action.poolReference && !action.bufferRegion) {
+				const auto prepared = action.preparedResourceReference ? action.preparedResourceReference :
+					MigotoCommandListParserText::PrepareNamedReference(action.resource, action.value, ns);
+				if (prepared)
+					onResourceAlias(*prepared);
 			}
 			break;
 		default:

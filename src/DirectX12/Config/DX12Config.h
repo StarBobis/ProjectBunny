@@ -220,6 +220,7 @@ inline static const SectionPrefixEntry kMigotoRegularSections[] = {
 	{L"Device", false},
 	{L"Rendering", false},
 	{L"Loader", false},
+	{L"Input", false},
 	{L"Profile", false},
 	{L"Stereo", false},
 	{L"ConvergenceMap", false},
@@ -557,7 +558,8 @@ enum class CommandListTargetKind
 	IniParams,
 	CursorMask,
 	CursorColor,
-	PoolRange
+	PoolRange,
+	NamedResource
 };
 
 inline bool IsGraphicsShaderStage(CommandListShaderStage stage)
@@ -582,7 +584,7 @@ public:
 
 	bool IsDynamicSlot() const { return !slotExpression.empty(); }
 	bool IsRange() const { return !rangeStartExpression.empty() && !rangeEndExpression.empty(); }
-	bool HasDynamicTarget() const { return IsDynamicSlot() || IsRange() || !poolName.empty(); }
+	bool HasDynamicTarget() const { return IsDynamicSlot() || IsRange() || !poolName.empty() || kind == CommandListTargetKind::NamedResource; }
 
 	uint32_t MaxSlotCount() const
 	{
@@ -608,6 +610,7 @@ enum class CommandListActionKind
 	Draw,
 	DrawIndexed,
 	DrawAuto,
+	DrawAutoStreamOut,
 	DrawIndexedAuto,
 	DrawIndexedInstancedAuto,
 	DrawFromCaller,
@@ -830,6 +833,9 @@ struct ClearCommandSpec {
 	uint8_t dsvStencil = 0;
 	bool clearDepth = false;
 	bool clearStencil = false;
+	bool hasRegion = false;
+	std::wstring regionOffsetExpr;
+	std::wstring regionSizeExpr;
 };
 
 enum class CommandListActionPhase : uint8_t
@@ -1554,8 +1560,31 @@ inline bool MigotoCommandListParser::ParseActionFromRawLine(
 	if (lower.empty())
 		return false;
 
-	if (MigotoIniCommandListUtils::IsControlFlowRawLine(lower)) {
+	CommandListActionPhase rawPhase = CommandListActionPhase::Default;
+	if (lower.starts_with(L"pre ")) {
+		rawPhase = CommandListActionPhase::PreOnly;
+		trimmed = IniDocumentText::Trim(trimmed.substr(4));
+		lower = IniDocumentText::ToLower(trimmed);
+	} else if (lower.starts_with(L"post ")) {
+		rawPhase = CommandListActionPhase::PostOnly;
+		trimmed = IniDocumentText::Trim(trimmed.substr(5));
+		lower = IniDocumentText::ToLower(trimmed);
+	}
+	if (lower.empty())
+		return false;
+
+	if (rawPhase == CommandListActionPhase::Default &&
+	    MigotoIniCommandListUtils::IsControlFlowRawLine(lower)) {
 		action->kind = CommandListActionKind::ControlFlow;
+		action->phase = CommandListActionPhase::Default;
+		action->key = lower;
+		action->rawLine = trimmed;
+		return true;
+	}
+
+	if (lower == L"drawauto") {
+		action->kind = CommandListActionKind::DrawAutoStreamOut;
+		action->phase = rawPhase;
 		action->key = lower;
 		action->rawLine = trimmed;
 		return true;
@@ -1563,13 +1592,16 @@ inline bool MigotoCommandListParser::ParseActionFromRawLine(
 
 	if (MigotoCommandListParserText::IsLocalVariableAssignmentKey(lower)) {
 		action->kind = CommandListActionKind::LocalVariableAssignment;
+		action->phase = rawPhase;
 		action->key = lower;
 		action->rawLine = trimmed;
 		return true;
 	}
 
-	if (MigotoCommandListParserText::IsVariableDeclarationKey(lower)) {
+	if (rawPhase == CommandListActionPhase::Default &&
+	    MigotoCommandListParserText::IsVariableDeclarationKey(lower)) {
 		action->kind = CommandListActionKind::VariableAssignment;
+		action->phase = CommandListActionPhase::Default;
 		action->key = lower;
 		action->rawLine = trimmed;
 		return true;
@@ -1780,6 +1812,9 @@ inline bool ParseTextureMatchRhs(const std::wstring &value, const std::wstring &
 	return true;
 }
 
+inline bool SplitDumpRegionSuffix(const std::wstring &targetExpr, std::wstring &outBase,
+	bool &outHasRegion, std::wstring &outOffsetExpr, std::wstring &outSizeExpr);
+
 inline bool ParseNamedUavClear(const std::wstring &value, const std::wstring &iniNamespace, CommandListAction &action,
 	const IniDocument *ini = nullptr)
 {
@@ -1814,29 +1849,53 @@ inline bool ParseNamedUavClear(const std::wstring &value, const std::wstring &in
 		if (token.empty())
 			continue;
 		if (!hasTarget) {
-			if (MigotoIniCommandListUtils::IsResourceAssignmentKey(token)) {
-				action.resource = token;
+			std::wstring baseToken;
+			bool hasRegion = false;
+			std::wstring regionOff, regionSize;
+			if (!SplitDumpRegionSuffix(token, baseToken, hasRegion, regionOff, regionSize))
+				return false;
+			if (MigotoIniCommandListUtils::IsResourceAssignmentKey(baseToken)) {
+				action.resource = baseToken;
+				spec.hasRegion = hasRegion;
+				spec.regionOffsetExpr = std::move(regionOff);
+				spec.regionSizeExpr = std::move(regionSize);
 				hasTarget = true;
 				continue;
 			}
-			if (MigotoCommandListParserText::StartsWithI(token, L"Pool")) {
+			if (MigotoCommandListParserText::EqualsI(baseToken, L"this")) {
+				action.target = CommandListTarget();
+				action.target.kind = CommandListTargetKind::This;
+				spec.hasRegion = hasRegion;
+				spec.regionOffsetExpr = std::move(regionOff);
+				spec.regionSizeExpr = std::move(regionSize);
+				hasTarget = true;
+				continue;
+			}
+			if (MigotoCommandListParserText::StartsWithI(baseToken, L"Pool")) {
 				TexturePoolOperand poolOp;
-				if (ParseTexturePoolOperand(token, iniNamespace, poolOp, ini, false) &&
+				if (ParseTexturePoolOperand(baseToken, iniNamespace, poolOp, ini, false) &&
 					!poolOp.allSlots && poolOp.rangeEnd.empty()) {
 					TexturePoolReference ref;
 					ref.destination = std::move(poolOp);
 					action.poolReference = std::make_shared<const TexturePoolReference>(std::move(ref));
+					spec.hasRegion = hasRegion;
+					spec.regionOffsetExpr = std::move(regionOff);
+					spec.regionSizeExpr = std::move(regionSize);
 					hasTarget = true;
 					continue;
 				}
 			}
 			CommandListTarget parsedTarget;
-			if (MigotoCommandListParser::ParseTarget(token, &parsedTarget, true, false) &&
+			if (MigotoCommandListParser::ParseTarget(baseToken, &parsedTarget, true, false) &&
 				(parsedTarget.kind == CommandListTargetKind::RenderTarget ||
 				 parsedTarget.kind == CommandListTargetKind::DepthStencil ||
 				 parsedTarget.kind == CommandListTargetKind::BackBuffer ||
-				 parsedTarget.kind == CommandListTargetKind::UnorderedAccessView)) {
+				 parsedTarget.kind == CommandListTargetKind::UnorderedAccessView ||
+				 parsedTarget.kind == CommandListTargetKind::ShaderResource)) {
 				action.target = std::move(parsedTarget);
+				spec.hasRegion = hasRegion;
+				spec.regionOffsetExpr = std::move(regionOff);
+				spec.regionSizeExpr = std::move(regionSize);
 				hasTarget = true;
 				continue;
 			}
@@ -1978,6 +2037,11 @@ inline bool ParseNamedResourceDump(const std::wstring &value, const std::wstring
 		if (MigotoIniCommandListUtils::IsResourceAssignmentKey(baseLower)) {
 			dump.targetKind = DumpTargetKind::NamedResource;
 			action.resource = MigotoCommandListParserText::ResolveResourceReference(baseTarget, iniNamespace);
+		} else if (baseLower == L"this") {
+			dump.targetKind = DumpTargetKind::PipelineSlot;
+			dump.slotTarget = CommandListTarget();
+			dump.slotTarget.kind = CommandListTargetKind::This;
+			action.resource.clear();
 		} else if (MigotoCommandListParserText::StartsWithI(baseTarget, L"Pool") &&
 			baseTarget.find(L'[') != std::wstring::npos && baseTarget.back() == L']') {
 			const size_t open = baseTarget.find(L'[');
@@ -2311,11 +2375,6 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 		const std::wstring innerKey = IniDocumentText::Trim(key.substr(prefixLen));
 		if (innerKey.empty() || innerKey.starts_with(L"pre ") || innerKey.starts_with(L"post "))
 			return false;
-		if (innerKey == L"run" || innerKey == L"run_draw_batch" || innerKey == L"run_direct_draw_batch") {
-			if (!MigotoCommandListParserText::IsExplicitCommandListSection(section) &&
-				!(innerKey == L"run" && ClassifyTextureSnapshotRunTarget(value) != 0))
-				return false;
-		}
 		IniEntry strippedEntry;
 		const IniEntry *entryToUse = nullptr;
 		if (entry) {
@@ -2381,7 +2440,11 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 					parsedPoolSrc = true;
 				}
 			}
-			if (!parsedPoolSrc && !MigotoCommandListParserText::ParseStoreConstantBuffer(action->resource, action->target)) {
+			if (!parsedPoolSrc && MigotoCommandListParserText::EqualsI(action->resource, L"this")) {
+				action->target = CommandListTarget();
+				action->target.kind = CommandListTargetKind::This;
+				action->resource.clear();
+			} else if (!parsedPoolSrc && !MigotoCommandListParserText::ParseStoreConstantBuffer(action->resource, action->target)) {
 				CommandListTarget srcTarget;
 				if (!MigotoCommandListParser::ParseTarget(action->resource, &srcTarget, false, false) ||
 					(srcTarget.kind != CommandListTargetKind::ConstantBuffer &&
@@ -2456,6 +2519,12 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 		if (MigotoCommandListParserText::EqualsI(value, L"this")) {
 			action->target = CommandListTarget();
 			action->target.kind = CommandListTargetKind::This;
+			return true;
+		}
+		if (MigotoIniCommandListUtils::IsResourceAssignmentKey(value)) {
+			action->target = CommandListTarget();
+			action->target.kind = CommandListTargetKind::NamedResource;
+			action->resource = value;
 			return true;
 		}
 		if (MigotoCommandListParser::ParseTarget(value, &action->target, false, true))
@@ -2535,6 +2604,13 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 		return MigotoCommandListParserText::ParseDrawArgs(value, 3, action);
 	}
 
+	if (key == L"drawauto") {
+		if (!value.empty())
+			return false;
+		action->kind = CommandListActionKind::DrawAutoStreamOut;
+		return true;
+	}
+
 	if (key == L"dispatchindirect" || key == L"drawinstancedindirect" || key == L"drawindexedinstancedindirect") {
 		const bool graphics = key != L"dispatchindirect";
 		if (graphics)
@@ -2544,9 +2620,44 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 			action->kind = CommandListActionKind::DispatchIndirect;
 		const auto comma = value.find(L',');
 		if (comma != std::wstring::npos) {
-			action->resource = IniDocumentText::Trim(value.substr(0, comma));
-			if (MigotoCommandListParserText::StartsWithI(action->resource, L"Resource")) {
-				const auto args = value.substr(comma + 1);
+			const std::wstring argSource = IniDocumentText::Trim(value.substr(0, comma));
+			const auto args = value.substr(comma + 1);
+			bool validSource = false;
+			if (MigotoCommandListParserText::StartsWithI(argSource, L"Resource")) {
+				action->resource = argSource;
+				validSource = true;
+			} else if (MigotoCommandListParserText::StartsWithI(argSource, L"Pool")) {
+				TexturePoolOperand poolOp;
+				const std::wstring ns = entry ? entry->iniNamespace : L"";
+				if (ParseTexturePoolOperand(argSource, ns, poolOp, ini, false) &&
+					!poolOp.allSlots && poolOp.rangeEnd.empty()) {
+					TexturePoolReference ref;
+					ref.source = std::move(poolOp);
+					action->poolReference = std::make_shared<const TexturePoolReference>(std::move(ref));
+					action->resource.clear();
+					validSource = true;
+				}
+			} else if (MigotoCommandListParserText::EqualsI(argSource, L"this")) {
+				CommandListTarget srcTarget;
+				srcTarget.kind = CommandListTargetKind::This;
+				action->sourceTarget = std::move(srcTarget);
+				action->resource.clear();
+				validSource = true;
+			} else {
+				CommandListTarget srcTarget;
+				if (MigotoCommandListParser::ParseTarget(argSource, &srcTarget, false, false) &&
+					(srcTarget.kind == CommandListTargetKind::IndexBuffer ||
+					 srcTarget.kind == CommandListTargetKind::VertexBuffer ||
+					 srcTarget.kind == CommandListTargetKind::StreamOutput ||
+					 srcTarget.kind == CommandListTargetKind::ConstantBuffer ||
+					 srcTarget.kind == CommandListTargetKind::ShaderResource ||
+					 srcTarget.kind == CommandListTargetKind::UnorderedAccessView)) {
+					action->sourceTarget = std::move(srcTarget);
+					action->resource.clear();
+					validSource = true;
+				}
+			}
+			if (validSource) {
 				if (action->kind == CommandListActionKind::DrawIndexedInstancedIndirect) {
 					auto batch = *action;
 					if (MigotoCommandListParserText::ParseDrawArgs(args, 2, &batch)) {
@@ -2625,10 +2736,42 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 	if (key == L"this") {
 		// Deferred "replace the matched this-texture" assignment. Kept out
 		// of ParseTarget because "this" names no fixed register: it resolves
-		// against whichever SRV matched the section at draw time.
+		// against whichever view matched the section at draw time.
 		action->kind = CommandListActionKind::SetThisResource;
-		action->resource = value;
-		return !action->resource.empty();
+		ResourceCopyOptionFlags copyFlags = ResourceCopyOptionFlags::None;
+		const std::wstring rhs = MigotoCommandListParserText::StripCopyOptions(value, copyFlags);
+		if (HasCopyOption(copyFlags, ResourceCopyOptionFlags::ReuseUnchanged) || rhs.empty())
+			return false;
+		action->copyOptions = copyFlags;
+		action->preserveSrvOnNull = HasCopyOption(copyFlags, ResourceCopyOptionFlags::UnlessNull);
+		if (MigotoCommandListParserText::StartsWithI(rhs, L"Pool")) {
+			TexturePoolOperand poolOp;
+			const std::wstring ns = entry ? entry->iniNamespace : L"";
+			if (ParseTexturePoolOperand(rhs, ns, poolOp, ini, false) && !poolOp.allSlots && poolOp.rangeEnd.empty()) {
+				TexturePoolReference ref;
+				ref.source = std::move(poolOp);
+				ref.isCopy = HasCopyOption(copyFlags, ResourceCopyOptionFlags::Copy);
+				ref.isCopyDesc = HasCopyOption(copyFlags, ResourceCopyOptionFlags::CopyDesc);
+				ref.unlessNull = action->preserveSrvOnNull;
+				action->poolReference = std::make_shared<const TexturePoolReference>(std::move(ref));
+				action->resource.clear();
+				return true;
+			}
+			return false;
+		}
+		if (!MigotoCommandListParserText::EqualsI(rhs, L"null") &&
+			!MigotoCommandListParserText::StartsWithI(rhs, L"Resource")) {
+			CommandListTarget srcTarget;
+			if (MigotoCommandListParser::ParseTarget(rhs, &srcTarget, true, false)) {
+				action->sourceTarget = std::move(srcTarget);
+				action->sourceCopy = HasCopyOption(copyFlags, ResourceCopyOptionFlags::Copy);
+				action->resource.clear();
+				return true;
+			}
+			return false;
+		}
+		action->resource = rhs;
+		return true;
 	}
 
 	if (MigotoCommandListParserText::StartsWithI(key, L"Filter"))
@@ -2819,6 +2962,7 @@ inline void MigotoCommandListParser::ResolveActionReferences(
 		action->value = IniDocumentText::ToLower(action->value);
 	}
 	else if (IsIndirectGraphicsDraw(action->kind) ||
+	         (action->kind == CommandListActionKind::CheckTextureOverride && action->target.kind == CommandListTargetKind::NamedResource) ||
 	         (action->kind == CommandListActionKind::StoreBufferFloat && action->target.kind == CommandListTargetKind::Unknown) ||
 	         action->kind == CommandListActionKind::DumpResource ||
 	         (action->kind == CommandListActionKind::ClearUav && !action->resource.empty()) ||
@@ -3864,14 +4008,15 @@ inline void MigotoTextureOverrideParser::ParseSections(
 		// section's runtime stream (ResolveActionReferences mirrors the
 		// static branches so both paths resolve namespaced resources the
 		// same way).
-		auto appendBindingAction = [&config](const IniEntry &entry, const std::wstring &key) {
+		auto appendBindingAction = [&config, &section, &ini](const IniEntry &entry, const std::wstring &key) {
 			CommandListAction action;
-			if (MigotoCommandListParser::ParseActionFromEntry(key, IniDocumentText::Trim(entry.value), &action, &entry)) {
+			if (MigotoCommandListParser::ParseActionFromEntry(key, IniDocumentText::Trim(entry.value), &action, &entry, section.name, &ini)) {
 				MigotoCommandListParser::PreserveResourceAssignmentName(entry, &action);
 				MigotoCommandListParser::ResolveActionReferences(&action, entry.iniNamespace);
 				config.actions.push_back(action);
 			}
 		};
+		std::vector<std::pair<uint32_t, std::wstring>> pendingPreSkinCsSrvs;
 
 			for (const IniEntry &entry : section.entries) {
 				CommandListAction rawAction;
@@ -3913,10 +4058,8 @@ inline void MigotoTextureOverrideParser::ParseSections(
 
 			if (key == L"ib") {
 				if (MigotoIniCommandListUtils::EqualsI(IniDocumentText::Trim(entry.value), L"null")) {
-					// Explicit unbind: no static resource and no runtime
-					// action (which would otherwise reference a bogus
-					// "Resourcenull"); the flag records the intent.
 					config.explicitNullBindings = true;
+					appendBindingAction(entry, key);
 					continue;
 				}
 				if (branchDepth == 0) {
@@ -3932,6 +4075,7 @@ inline void MigotoTextureOverrideParser::ParseSections(
 			    vbSlot < D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT) {
 				if (MigotoIniCommandListUtils::EqualsI(IniDocumentText::Trim(entry.value), L"null")) {
 					config.explicitNullBindings = true;
+					appendBindingAction(entry, key);
 					continue;
 				}
 				if (branchDepth == 0) {
@@ -4183,8 +4327,16 @@ inline void MigotoTextureOverrideParser::ParseSections(
 			}
 
 			if (MigotoTextureOverrideParserText::ParseSrvIndexedKey(key, L"cs-t", L"", &srvIndex)) {
-				config.preSkinCsSrvResources[srvIndex] =
-					MigotoTextureOverrideParserText::ResolveResourceReference(IniDocumentText::Trim(entry.value), entry.iniNamespace);
+				const std::wstring trimmedVal = IniDocumentText::Trim(entry.value);
+				const bool bareResource = branchDepth == 0 &&
+					MigotoIniCommandListUtils::IsResourceAssignmentKey(trimmedVal) &&
+					trimmedVal.find_first_of(L" \t") == std::wstring::npos &&
+					trimmedVal.find(L"->") == std::wstring::npos;
+				if (bareResource) {
+					pendingPreSkinCsSrvs.emplace_back(srvIndex,
+						MigotoTextureOverrideParserText::ResolveResourceReference(trimmedVal, entry.iniNamespace));
+				}
+				appendBindingAction(entry, key);
 				continue;
 			}
 
@@ -4195,14 +4347,15 @@ inline void MigotoTextureOverrideParser::ParseSections(
 			}
 
 			if (key == L"this") {
-				if (branchDepth == 0) {
+				const std::wstring trimmedVal = IniDocumentText::Trim(entry.value);
+				const bool bareResource = branchDepth == 0 &&
+					MigotoIniCommandListUtils::IsResourceAssignmentKey(trimmedVal) &&
+					trimmedVal.find_first_of(L" \t") == std::wstring::npos &&
+					trimmedVal.find(L"->") == std::wstring::npos;
+				if (bareResource) {
 					config.drawReplaceThisResource =
-						MigotoTextureOverrideParserText::ResolveResourceReference(IniDocumentText::Trim(entry.value), entry.iniNamespace);
+						MigotoTextureOverrideParserText::ResolveResourceReference(trimmedVal, entry.iniNamespace);
 				} else {
-					// Conditional "this = X": the chosen resource depends on
-					// the branch, so it can only live in the action stream
-					// (SetThisResource). The flag keeps the section armed as
-					// a texture-content replacement target for matching.
 					config.hasConditionalThisReplacement = true;
 					appendBindingAction(entry, key);
 				}
@@ -4367,6 +4520,21 @@ inline void MigotoTextureOverrideParser::ParseSections(
 			MigotoCommandListParser::ParseLinksFromEntry(key, entry.value, &config.commandLists);
 		}
 
+		if (!pendingPreSkinCsSrvs.empty() && (config.hasCsHash || !config.preSkinMatchCsSrvHashes.empty())) {
+			for (const auto &[slotIdx, resName] : pendingPreSkinCsSrvs)
+				config.preSkinCsSrvResources[slotIdx] = resName;
+			// Remove the corresponding top-level cs-tN SetShaderResource actions from
+			// PreSkin producer sections so PreSkin runtime effect and static plans stay exact.
+			std::erase_if(config.actions, [&](const CommandListAction &a) {
+				if (a.kind != CommandListActionKind::SetShaderResource ||
+					a.target.stage != CommandListShaderStage::Compute ||
+					a.phase != CommandListActionPhase::Default ||
+					a.target.HasDynamicTarget() || a.sourceTarget || a.poolReference || a.bufferRegion)
+					return false;
+				return config.preSkinCsSrvResources.count(a.target.slot) != 0;
+			});
+		}
+
 		if (hasUavBytesEntry && !hasHash && !config.hasCsHash && config.preSkinMatchCsSrvHashes.empty())
 			hasDimension = true;
 		if (usageEntry && !hasHash) {
@@ -4488,7 +4656,7 @@ inline void MigotoTextureOverrideParser::ParseSections(
 		std::sort(bucket.second.begin(), bucket.second.end(),
 			[](const TextureOverrideConfig &lhs, const TextureOverrideConfig &rhs) {
 				if (lhs.matchPriority != rhs.matchPriority)
-					return lhs.matchPriority > rhs.matchPriority;
+					return lhs.matchPriority < rhs.matchPriority;
 				return IniDocumentText::ToLower(lhs.section) < IniDocumentText::ToLower(rhs.section);
 			});
 	}
@@ -6077,6 +6245,7 @@ inline void MigotoShaderRegexParser::ParseSections(
 
 			CommandListAction action;
 			if (MigotoCommandListParser::ParseActionFromEntry(key, value, &action, &entry, section.name, &ini)) {
+				MigotoCommandListParser::PreserveResourceAssignmentName(entry, &action);
 				MigotoCommandListParser::ResolveActionReferences(&action, entry.iniNamespace);
 				config.actions.push_back(action);
 				continue;

@@ -567,6 +567,68 @@ void DX12IndexedDrawBounds::Record(ID3D12GraphicsCommandList *list, ID3D12Resour
 	list->Dispatch((maxCount + 63) / 64, 1, 1);
 }
 
+std::shared_ptr<const DX12DrawAutoBuilder> DX12DrawAutoBuilder::ForDevice(ID3D12Device *device)
+{
+	static std::mutex mutex;
+	static std::weak_ptr<const DX12DrawAutoBuilder> cached;
+	std::lock_guard lock(mutex);
+	if (auto active = cached.lock(); active && active->owner.Get() == device)
+		return active;
+	static ComPtr<ID3DBlob> bytecode;
+	if (!bytecode) {
+		constexpr char shader[] =
+			"ByteAddressBuffer counter : register(t0);"
+			"RWByteAddressBuffer args : register(u0);"
+			"cbuffer Params : register(b0) { uint counterOffset; uint argsOffset; uint stride; uint maxVertices; };"
+			"[numthreads(1, 1, 1)] void main() {"
+			"  uint lo = counter.Load(counterOffset);"
+			"  uint hi = counter.Load(counterOffset + 4);"
+			"  uint verts = (stride > 0) ? (hi > 0 ? maxVertices : min(lo / stride, maxVertices)) : 0;"
+			"  args.Store(argsOffset + 0, verts);"
+			"  args.Store(argsOffset + 4, 1u);"
+			"  args.Store(argsOffset + 8, 0u);"
+			"  args.Store(argsOffset + 12, 0u);"
+			"}";
+		if (FAILED(D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "main", "cs_5_0", 0, 0, &bytecode, nullptr)))
+			return nullptr;
+	}
+	D3D12_ROOT_PARAMETER params[3]{};
+	params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+	params[0].Descriptor = {0, 0};
+	params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+	params[1].Descriptor = {0, 0};
+	params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+	params[2].Constants = {0, 0, 4};
+	const D3D12_ROOT_SIGNATURE_DESC rootDesc{3, params};
+	ComPtr<ID3DBlob> encoded;
+	auto created = std::make_shared<DX12DrawAutoBuilder>();
+	if (FAILED(D3D12SerializeRootSignature(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &encoded, nullptr)) ||
+		FAILED(device->CreateRootSignature(0, encoded->GetBufferPointer(), encoded->GetBufferSize(), IID_PPV_ARGS(&created->root))))
+		return nullptr;
+	D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+	desc.pRootSignature = created->root.Get();
+	desc.CS = {bytecode->GetBufferPointer(), bytecode->GetBufferSize()};
+	if (FAILED(device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&created->pipeline))))
+		return nullptr;
+	created->owner = device;
+	cached = created;
+	return created;
+}
+
+void DX12DrawAutoBuilder::Record(ID3D12GraphicsCommandList *list, ID3D12Resource *counter, UINT64 counterOffset,
+	ID3D12Resource *argsPage, UINT argsOffset, UINT stride, UINT maxVertices) const
+{
+	const UINT64 baseVa = counter->GetGPUVirtualAddress() + (counterOffset & ~3ull);
+	const UINT subOffset = static_cast<UINT>(counterOffset & 3ull);
+	const UINT constants[]{subOffset, argsOffset, stride, maxVertices};
+	list->SetPipelineState(pipeline.Get());
+	list->SetComputeRootSignature(root.Get());
+	list->SetComputeRootShaderResourceView(0, baseVa);
+	list->SetComputeRootUnorderedAccessView(1, argsPage->GetGPUVirtualAddress());
+	list->SetComputeRoot32BitConstants(2, static_cast<UINT>(std::size(constants)), constants, 0);
+	list->Dispatch(1, 1, 1);
+}
+
 bool DX12GpuDrawArgumentPage::Capture(ID3D12GraphicsCommandList *list,
 	DX12ComputeBufferSource source, UINT byteOffset, UINT bytes, DX12IndirectCommand::Draw &draw, bool reserveCount)
 {
@@ -602,6 +664,30 @@ bool DX12GpuDrawArgumentPage::Capture(ID3D12GraphicsCommandList *list,
 	CopyArgumentBytes(list, page.Get(), used, source, bytes);
 	std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
 	list->ResourceBarrier(1, &barrier);
+	draw.arguments = page;
+	draw.offset = used;
+	used += alignedBytes;
+	return true;
+}
+
+bool DX12GpuDrawArgumentPage::AllocateUav(ID3D12GraphicsCommandList *list, UINT bytes, DX12IndirectCommand::Draw &draw)
+{
+	constexpr UINT pageSize = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+	if (!bytes || bytes > pageSize)
+		return false;
+	const UINT alignedBytes = (bytes + 7u) & ~7u;
+	const bool pageHasUav = page && (page->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
+	if (!pageHasUav || alignedBytes > pageSize - used) {
+		ComPtr<ID3D12Device> device;
+		if (FAILED(list->GetDevice(IID_PPV_ARGS(&device))))
+			return false;
+		auto next = CreateBuffer(device.Get(), pageSize, D3D12_HEAP_TYPE_DEFAULT,
+			D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+		if (!next)
+			return false;
+		page = std::move(next);
+		used = 0;
+	}
 	draw.arguments = page;
 	draw.offset = used;
 	used += alignedBytes;

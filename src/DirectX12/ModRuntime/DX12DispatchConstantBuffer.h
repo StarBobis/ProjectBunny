@@ -83,11 +83,24 @@ private:
 	Microsoft::WRL::ComPtr<ID3D12Device> owner;
 };
 
+class DX12DrawAutoBuilder {
+public:
+	static std::shared_ptr<const DX12DrawAutoBuilder> ForDevice(ID3D12Device *device);
+	void Record(ID3D12GraphicsCommandList *list, ID3D12Resource *counter, UINT64 counterOffset,
+		ID3D12Resource *argsPage, UINT argsOffset, UINT stride, UINT maxVertices) const;
+
+	Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
+	Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
+private:
+	Microsoft::WRL::ComPtr<ID3D12Device> owner;
+};
+
 // Each deferred graphics draw owns a distinct window until the recorded list retires.
 class DX12GpuDrawArgumentPage {
 public:
 	bool Capture(ID3D12GraphicsCommandList *list, DX12ComputeBufferSource source,
 		UINT byteOffset, UINT bytes, DX12IndirectCommand::Draw &draw, bool reserveCount = false);
+	bool AllocateUav(ID3D12GraphicsCommandList *list, UINT bytes, DX12IndirectCommand::Draw &draw);
 private:
 	Microsoft::WRL::ComPtr<ID3D12Resource> page;
 	UINT used = 0;

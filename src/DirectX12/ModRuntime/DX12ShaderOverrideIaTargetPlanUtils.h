@@ -66,7 +66,7 @@ public:
 		bool collectTextureOverrideTargets,
 		bool *hasDirectNonTextureEffect)
 	{
-		if (!targetPlan || depth > 16)
+		if (!targetPlan || depth > Bunny::MaxCommandListDepth)
 			return;
 
 		for (const Bunny::CommandListAction &action : actions) {
@@ -106,7 +106,7 @@ public:
 		bool collectTextureOverrideTargets,
 		bool *hasDirectNonTextureEffect)
 	{
-		if (!targetPlan || depth > 16)
+		if (!targetPlan || depth > Bunny::MaxCommandListDepth)
 			return;
 
 		for (const std::wstring &name : links.pre) {

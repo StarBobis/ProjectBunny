@@ -2184,3 +2184,82 @@ bool DX12EnsureNamedStreamOutputBuffer(ID3D12Device *device, const std::wstring 
 	outRestoreState = kSoReadState;
 	return true;
 }
+
+bool DX12FindNamedStreamOutputCounter(D3D12_GPU_VIRTUAL_ADDRESS bufferVa,
+	Microsoft::WRL::ComPtr<ID3D12Resource> &outCounter, UINT64 &outCounterOffset)
+{
+	if (!bufferVa)
+		return false;
+	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+	bool found = false;
+	for (const auto &[name, entry] : gLoadedResources) {
+		if (!entry.soBuffer || !entry.soCounter || !entry.soByteWidth)
+			continue;
+		const D3D12_GPU_VIRTUAL_ADDRESS baseVa = entry.soBuffer->GetGPUVirtualAddress();
+		if (bufferVa >= baseVa && bufferVa < baseVa + entry.soByteWidth) {
+			outCounter = entry.soCounter;
+			outCounterOffset = 0;
+			found = true;
+			break;
+		}
+	}
+	ReleaseSRWLockShared(&gModLock);
+	return found;
+}
+
+void DX12ZeroStreamOutputCounter(ID3D12GraphicsCommandList *list, ID3D12Resource *counter)
+{
+	if (!list || !counter)
+		return;
+	Microsoft::WRL::ComPtr<ID3D12Device> device;
+	if (FAILED(list->GetDevice(IID_PPV_ARGS(&device))) || !device)
+		return;
+	static std::mutex sZeroMutex;
+	static ID3D12Device *sZeroOwner = nullptr;
+	static Microsoft::WRL::ComPtr<ID3D12Resource> sZeroUpload;
+	Microsoft::WRL::ComPtr<ID3D12Resource> zeroUpload;
+	{
+		std::lock_guard lock(sZeroMutex);
+		if (sZeroOwner == device.Get() && sZeroUpload) {
+			zeroUpload = sZeroUpload;
+		} else {
+			D3D12_HEAP_PROPERTIES uploadHeap{ D3D12_HEAP_TYPE_UPLOAD };
+			uploadHeap.CreationNodeMask = uploadHeap.VisibleNodeMask = 1;
+			D3D12_RESOURCE_DESC desc{};
+			desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+			desc.Width = 256;
+			desc.Height = 1;
+			desc.DepthOrArraySize = 1;
+			desc.MipLevels = 1;
+			desc.SampleDesc.Count = 1;
+			desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+			Microsoft::WRL::ComPtr<ID3D12Resource> buf;
+			if (SUCCEEDED(device->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &desc,
+					D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&buf)))) {
+				void *mapped = nullptr;
+				const D3D12_RANGE noRead{ 0, 0 };
+				if (SUCCEEDED(buf->Map(0, &noRead, &mapped)) && mapped) {
+					std::memset(mapped, 0, 256);
+					const D3D12_RANGE written{ 0, 256 };
+					buf->Unmap(0, &written);
+				}
+				sZeroOwner = device.Get();
+				sZeroUpload = buf;
+				zeroUpload = std::move(buf);
+			}
+		}
+	}
+	if (!zeroUpload)
+		return;
+	auto *rawList = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(list));
+	auto *rawCounter = DX12WrapperRuntimeUtils::UnwrapResource(counter);
+	auto *rawZero = DX12WrapperRuntimeUtils::UnwrapResource(zeroUpload.Get());
+	D3D12_RESOURCE_BARRIER b{};
+	b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+	b.Transition = { rawCounter, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+		D3D12_RESOURCE_STATE_STREAM_OUT, D3D12_RESOURCE_STATE_COPY_DEST };
+	rawList->ResourceBarrier(1, &b);
+	rawList->CopyBufferRegion(rawCounter, 0, rawZero, 0, sizeof(UINT64));
+	std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+	rawList->ResourceBarrier(1, &b);
+}

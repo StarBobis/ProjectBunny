@@ -308,6 +308,7 @@ public:
 			case CommandListActionKind::Draw:
 			case CommandListActionKind::DrawIndexed:
 			case CommandListActionKind::DrawAuto:
+			case CommandListActionKind::DrawAutoStreamOut:
 			case CommandListActionKind::DrawIndexedAuto:
 			case CommandListActionKind::DrawInstancedIndirect:
 			case CommandListActionKind::DrawIndexedInstancedIndirect:

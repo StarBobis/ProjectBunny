@@ -496,6 +496,7 @@ static void DX12RuntimeResetStateForRecording(DX12SimulateContext *state)
 	state->inlineWriteGeneration = 0;
 	state->streamOutputMask = 0;
 	std::fill(std::begin(state->streamOutputViews), std::end(state->streamOutputViews), D3D12_STREAM_OUTPUT_BUFFER_VIEW{});
+	state->soFilledSizeByBufferVa.clear();
 	state->depthSnapshot = {};
 	++state->depthWriteVersion;
 	for (UINT64 m = state->graphicsRootTableValidMask; m; m &= m - 1)

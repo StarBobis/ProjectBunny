@@ -122,6 +122,8 @@ private:
 	std::array<UINT, 2> original{};
 };
 
+void DX12ZeroStreamOutputCounter(ID3D12GraphicsCommandList *list, ID3D12Resource *counter);
+
 class DX12CallerPipelineScope
 {
 public:
@@ -322,8 +324,13 @@ public:
 						exitBarriers.push_back(b);
 					}
 				}
-				if (ov.counterResources[slot])
+				if (ov.counterResources[slot]) {
 					DX12RetainRecordedPipelineObject(list, state, ov.counterResources[slot].Get());
+					if (!state->inRenderPass)
+						DX12ZeroStreamOutputCounter(list, ov.counterResources[slot].Get());
+				}
+				if (ov.views[slot].BufferLocation && ov.views[slot].BufferFilledSizeLocation)
+					state->soFilledSizeByBufferVa[ov.views[slot].BufferLocation] = ov.views[slot].BufferFilledSizeLocation;
 			}
 			if (!enterBarriers.empty()) {
 				list->ResourceBarrier(static_cast<UINT>(enterBarriers.size()), enterBarriers.data());
@@ -500,10 +507,11 @@ public:
 			return;
 		ApplyUavIaBarriers(commandList, state.uavIaBarriers, true);
 		if (state.hasIndexBuffer && callbacks->setIndexBuffer) {
-			DX12CommandListRuntime::RememberIndexBuffer(commandList, &state.indexBuffer);
-			callbacks->setIndexBuffer(commandList, &state.indexBuffer);
+			const D3D12_INDEX_BUFFER_VIEW *ibPtr = state.indexBuffer.BufferLocation ? &state.indexBuffer : nullptr;
+			DX12CommandListRuntime::RememberIndexBuffer(commandList, ibPtr);
+			callbacks->setIndexBuffer(commandList, ibPtr);
 		}
-		if (!state.vertexBuffers.empty() && callbacks->setVertexBuffers) {
+		if ((!state.vertexBuffers.empty() || state.nullVertexBufferMask != 0) && callbacks->setVertexBuffers) {
 			const UINT count = static_cast<UINT>(state.vertexBuffers.size());
 			UINT runStart = 0;
 			while (runStart < count) {
@@ -523,6 +531,12 @@ public:
 				callbacks->setVertexBuffers(commandList, slot, runCount, views);
 				runStart = runEnd;
 			}
+			for (uint32_t mask = state.nullVertexBufferMask; mask; mask &= mask - 1) {
+				const UINT slot = static_cast<UINT>(std::countr_zero(mask));
+				const D3D12_VERTEX_BUFFER_VIEW emptyView{};
+				DX12CommandListRuntime::RememberVertexBuffers(commandList, slot, 1, &emptyView);
+				callbacks->setVertexBuffers(commandList, slot, 1, &emptyView);
+			}
 		}
 	}
 
@@ -540,7 +554,7 @@ public:
 			callbacks->setIndexBuffer(commandList,
 				originalState.hasIndexBuffer ? &originalState.indexBuffer : nullptr);
 		}
-		if (!state.vertexBuffers.empty() && callbacks->setVertexBuffers) {
+		if ((!state.vertexBuffers.empty() || state.nullVertexBufferMask != 0) && callbacks->setVertexBuffers) {
 			D3D12_VERTEX_BUFFER_VIEW restore[32] = {};
 			const UINT start = state.vertexBufferStartSlot;
 			const UINT maxCount = start < ARRAYSIZE(restore) ? (ARRAYSIZE(restore) - start) : 0u;
@@ -551,6 +565,17 @@ public:
 						originalState.vertexBuffers[start + i] : D3D12_VERTEX_BUFFER_VIEW();
 				DX12CommandListRuntime::RememberVertexBuffers(commandList, start, count, restore);
 				callbacks->setVertexBuffers(commandList, start, count, restore);
+			}
+			for (uint32_t mask = state.nullVertexBufferMask; mask; mask &= mask - 1) {
+				const UINT slot = static_cast<UINT>(std::countr_zero(mask));
+				if (slot >= ARRAYSIZE(originalState.vertexBuffers))
+					continue;
+				if (count > 0 && slot >= start && slot < start + count)
+					continue;
+				const D3D12_VERTEX_BUFFER_VIEW origView = originalState.hasVertexBuffer[slot] ?
+					originalState.vertexBuffers[slot] : D3D12_VERTEX_BUFFER_VIEW();
+				DX12CommandListRuntime::RememberVertexBuffers(commandList, slot, 1, &origView);
+				callbacks->setVertexBuffers(commandList, slot, 1, &origView);
 			}
 		}
 		ApplyUavIaBarriers(commandList, state.uavIaBarriers, false);
@@ -822,6 +847,9 @@ public:
 			}
 			if (draw.indirect && draw.indexed &&
 				!draw.indirect->ValidateIndexRange(commandList, AutomaticDrawCount(true, replacement, activeIa, draw.iaOverride.get())))
+				continue;
+			if (draw.indirect && draw.indirect->drawAuto &&
+				!draw.indirect->PrepareDrawAuto(commandList))
 				continue;
 			UINT count = draw.count;
 			UINT start = draw.start;
@@ -1282,11 +1310,12 @@ public:
 		DX12IaReplacementDrawExecutor::ApplyUavIaBarriers(commandList, replacement.uavIaBarriers, true);
 
 		if (replacement.hasIndexBuffer && callbacks->setIndexBuffer) {
-			DX12CommandListRuntime::RememberIndexBuffer(commandList, &replacement.indexBuffer);
-			callbacks->setIndexBuffer(commandList, &replacement.indexBuffer);
+			const D3D12_INDEX_BUFFER_VIEW *ibPtr = replacement.indexBuffer.BufferLocation ? &replacement.indexBuffer : nullptr;
+			DX12CommandListRuntime::RememberIndexBuffer(commandList, ibPtr);
+			callbacks->setIndexBuffer(commandList, ibPtr);
 		}
 
-		if (!replacement.vertexBuffers.empty() && callbacks->setVertexBuffers) {
+		if ((!replacement.vertexBuffers.empty() || replacement.nullVertexBufferMask != 0) && callbacks->setVertexBuffers) {
 			const UINT count = static_cast<UINT>(replacement.vertexBuffers.size());
 			UINT runStart = 0;
 			while (runStart < count) {
@@ -1311,6 +1340,12 @@ public:
 				callbacks->setVertexBuffers(commandList, slot, runCount, views);
 				runStart = runEnd;
 			}
+			for (uint32_t mask = replacement.nullVertexBufferMask; mask; mask &= mask - 1) {
+				const UINT slot = static_cast<UINT>(std::countr_zero(mask));
+				const D3D12_VERTEX_BUFFER_VIEW emptyView{};
+				DX12CommandListRuntime::RememberVertexBuffers(commandList, slot, 1, &emptyView);
+				callbacks->setVertexBuffers(commandList, slot, 1, &emptyView);
+			}
 		}
 	}
 
@@ -1328,15 +1363,28 @@ public:
 				originalState.hasIndexBuffer ? &originalState.indexBuffer : nullptr);
 		}
 
-		if (!replacement.vertexBuffers.empty() && callbacks->setVertexBuffers) {
+		if ((!replacement.vertexBuffers.empty() || replacement.nullVertexBufferMask != 0) && callbacks->setVertexBuffers) {
 			D3D12_VERTEX_BUFFER_VIEW restore[32] = {};
 			const UINT start = replacement.vertexBufferStartSlot;
 			const UINT count = static_cast<UINT>(replacement.vertexBuffers.size());
-			for (UINT i = 0; i < count && start + i < ARRAYSIZE(originalState.vertexBuffers); ++i)
-				restore[i] = originalState.hasVertexBuffer[start + i] ?
-					originalState.vertexBuffers[start + i] : D3D12_VERTEX_BUFFER_VIEW();
-			DX12CommandListRuntime::RememberVertexBuffers(commandList, start, count, restore);
-			callbacks->setVertexBuffers(commandList, start, count, restore);
+			if (count > 0) {
+				for (UINT i = 0; i < count && start + i < ARRAYSIZE(originalState.vertexBuffers); ++i)
+					restore[i] = originalState.hasVertexBuffer[start + i] ?
+						originalState.vertexBuffers[start + i] : D3D12_VERTEX_BUFFER_VIEW();
+				DX12CommandListRuntime::RememberVertexBuffers(commandList, start, count, restore);
+				callbacks->setVertexBuffers(commandList, start, count, restore);
+			}
+			for (uint32_t mask = replacement.nullVertexBufferMask; mask; mask &= mask - 1) {
+				const UINT slot = static_cast<UINT>(std::countr_zero(mask));
+				if (slot >= ARRAYSIZE(originalState.vertexBuffers))
+					continue;
+				if (count > 0 && slot >= start && slot < start + count)
+					continue;
+				const D3D12_VERTEX_BUFFER_VIEW origView = originalState.hasVertexBuffer[slot] ?
+					originalState.vertexBuffers[slot] : D3D12_VERTEX_BUFFER_VIEW();
+				DX12CommandListRuntime::RememberVertexBuffers(commandList, slot, 1, &origView);
+				callbacks->setVertexBuffers(commandList, slot, 1, &origView);
+			}
 		}
 
 		DX12IaReplacementDrawExecutor::ApplyUavIaBarriers(commandList, replacement.uavIaBarriers, false);
@@ -2403,7 +2451,8 @@ public:
 #endif
 
 		const bool modifiesIaBindings = replacement->hasIndexBuffer ||
-			!replacement->vertexBuffers.empty() || replacement->hasPerDrawIaOverride;
+			!replacement->vertexBuffers.empty() || replacement->nullVertexBufferMask != 0 ||
+			replacement->hasPerDrawIaOverride;
 		const bool hasDrawSrvPatches = !replacement->drawSrvPatches.empty();
 		const bool orderedSrvPatches = originalHasOrderedSrvs || std::any_of(replacement->draws.begin(), replacement->draws.end(),
 			[hasDrawSrvPatches](const auto &draw) {
@@ -2581,13 +2630,15 @@ public:
 			replacement->indexBuffer = {};
 			replacement->vertexBufferStartSlot = 0;
 			replacement->vertexBuffers.clear();
+			replacement->nullVertexBufferMask = 0;
 			replacement->outputOverride.reset();
 			replacement->streamOutputOverride.reset();
 			replacement->viewportOverride.reset();
 			replacement->graphicsRootCbvPatches.clear();
 			DX12ModRunPostShaderOverrideReplacement(
 				commandList, runtimeState.pipelineState, iaState, draw.Parameters(), replacement);
-			const bool hasPostIa = replacement->hasIndexBuffer || !replacement->vertexBuffers.empty();
+			const bool hasPostIa = replacement->hasIndexBuffer || !replacement->vertexBuffers.empty() ||
+				replacement->nullVertexBufferMask != 0;
 			const bool hasPostDraws = !replacement->draws.empty() || !replacement->gameShaders.empty();
 			if (!replacement->dispatches.empty())
 				drawExecutor.ExecuteDispatches(*replacement);
@@ -2626,6 +2677,8 @@ public:
 								DX12RetainRecordedPipelineObject(commandList, mutState, ov.resources[slot].Get());
 							if (ov.counterResources[slot])
 								DX12RetainRecordedPipelineObject(commandList, mutState, ov.counterResources[slot].Get());
+							if (ov.views[slot].BufferLocation && ov.views[slot].BufferFilledSizeLocation)
+								mutState->soFilledSizeByBufferVa[ov.views[slot].BufferLocation] = ov.views[slot].BufferFilledSizeLocation;
 						}
 					}
 					DX12InternalReplayScope replay;

@@ -431,17 +431,30 @@ void RunClearEventPhase(DX12ClearEventInvocation &inv, bool post, bool &skip)
 		case Kind::DumpResource:
 			if (DX12FrameAnalysisState::IsCapturing()) {
 				auto &executor = inv.EnsureExecutor(vm.call);
-				DX12DumpNamedResource(executor.mDevice, inv.commandList, executor.mComputeSession.get(), inv.generation, action, &vm);
+				Microsoft::WRL::ComPtr<ID3D12Resource> retained;
+				DX12ThisTargetInfo thisInfo{};
+				const bool hasThis = FillClearThisTarget(inv, retained, thisInfo);
+				DX12DumpNamedResource(executor.mDevice, inv.commandList, executor.mComputeSession.get(), inv.generation,
+					action, &vm, hasThis ? &thisInfo : nullptr);
 			}
 			break;
 		case Kind::StoreBufferFloat: {
 			auto &executor = inv.EnsureExecutor(vm.call);
-			DX12StoreBufferFloat(executor.mDevice, inv.commandList, executor.mComputeSession.get(), inv.generation, vm, action);
+			Microsoft::WRL::ComPtr<ID3D12Resource> retained;
+			DX12ThisTargetInfo thisInfo{};
+			const bool hasThis = FillClearThisTarget(inv, retained, thisInfo);
+			DX12StoreBufferFloat(executor.mDevice, inv.commandList, executor.mComputeSession.get(), inv.generation,
+				vm, action, hasThis ? &thisInfo : nullptr);
 			break;
 		}
-		case Kind::ClearUav:
-			inv.EnsureExecutor(vm.call).ApplyUavClear(action, inv.generation);
+		case Kind::ClearUav: {
+			auto &executor = inv.EnsureExecutor(vm.call);
+			Microsoft::WRL::ComPtr<ID3D12Resource> retained;
+			DX12ThisTargetInfo thisInfo{};
+			const bool hasThis = FillClearThisTarget(inv, retained, thisInfo);
+			executor.ApplyUavClear(action, inv.generation, hasThis ? &thisInfo : nullptr);
 			break;
+		}
 		case Kind::ResourceAssignment:
 			if (inv.generation == DX12ModGetReloadGenerationFast())
 				inv.EnsureExecutor(vm.call).ApplyResourceAssignment(action, programs.frameLimits.get(), vm);
@@ -452,6 +465,79 @@ void RunClearEventPhase(DX12ClearEventInvocation &inv, bool post, bool &skip)
 			if (action.target.stage == Bunny::CommandListShaderStage::Compute)
 				inv.EnsureExecutor(vm.call).ApplyDescriptorTargetAction(action);
 			break;
+		case Kind::Dispatch: {
+			std::array<UINT, 3> groups{};
+			if (!ResolveDx12Dispatch(vm, action, groups) || !inv.commandList)
+				break;
+			auto *rawList = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(inv.commandList));
+			auto *st = DX12CommandListRuntime::GetStatePtrFast(rawList);
+			if (!st || !st->pipelineState)
+				break;
+			DX12PsoShaderInfo psoInfo{};
+			if (!DX12GetPipelineStateShaderInfo(st->pipelineState, &psoInfo) || !psoInfo.hasCS)
+				break;
+			auto &executor = inv.EnsureExecutor(vm.call);
+			if (!executor.mComputeResources.empty()) {
+				if (!executor.mComputeSession)
+					executor.mComputeSession = std::make_unique<DX12CustomComputeSession>();
+				DX12DispatchWithResourceBindings(inv.EnsureDevice(), rawList, executor.mComputeResources,
+					*executor.mComputeSession, inv.generation, groups,
+					[&](ID3D12CommandSignature *sig, ID3D12Resource *argBuf) {
+						DX12InternalReplayScope replay;
+						if (sig && argBuf)
+							rawList->ExecuteIndirect(sig, 1, argBuf, 0, nullptr, 0);
+						else
+							rawList->Dispatch(groups[0], groups[1], groups[2]);
+					});
+			} else {
+				DX12InternalReplayScope replay;
+				rawList->Dispatch(groups[0], groups[1], groups[2]);
+			}
+			break;
+		}
+		case Kind::DispatchIndirect: {
+			std::array<uint32_t, 5> indirectArgs{};
+			if (action.argCount != 1 || !ResolveDx12CommandArguments(vm, action, indirectArgs) || !inv.commandList)
+				break;
+			auto *rawList = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(inv.commandList));
+			auto *st = DX12CommandListRuntime::GetStatePtrFast(rawList);
+			if (!st || !st->pipelineState)
+				break;
+			DX12PsoShaderInfo psoInfo{};
+			if (!DX12GetPipelineStateShaderInfo(st->pipelineState, &psoInfo) || !psoInfo.hasCS)
+				break;
+			auto &executor = inv.EnsureExecutor(vm.call);
+			if (!executor.mComputeSession)
+				executor.mComputeSession = std::make_unique<DX12CustomComputeSession>();
+			Microsoft::WRL::ComPtr<ID3D12Resource> retainedThis;
+			DX12ThisTargetInfo thisInfo{};
+			const bool hasThis = FillClearThisTarget(inv, retainedThis, thisInfo);
+			std::wstring resolvedNamed = action.resource;
+			DX12ComputeBufferSnapshot slotSnap;
+			const DX12ComputeBufferSnapshot *explicitSnap = nullptr;
+			if (action.poolReference) {
+				if (!DX12ResolveGeneralPoolSlotName(action.poolReference->source, action.iniNamespace,
+						vm, inv.generation, false, false, resolvedNamed))
+					break;
+			} else if (action.sourceTarget) {
+				Bunny::CommandListTarget srcTarget = *action.sourceTarget;
+				if (srcTarget.IsDynamicSlot()) {
+					uint32_t dynSlot = 0;
+					if (!DX12ResolveDynamicSlot(vm, srcTarget, action.iniNamespace, &dynSlot))
+						break;
+					srcTarget.slot = dynSlot;
+					srcTarget.slotExpression.clear();
+				}
+				if (!DX12ResolveIndirectSourceSlot(inv.EnsureDevice(), inv.commandList, executor.mComputeSession.get(),
+						&executor.mComputeResources, srcTarget, hasThis ? &thisInfo : nullptr, slotSnap))
+					break;
+				explicitSnap = &slotSnap;
+			}
+			DX12ExecuteCallerDispatchIndirect(inv.EnsureDevice(), inv.commandList, *executor.mComputeSession,
+				executor.mComputeResources.empty() ? nullptr : &executor.mComputeResources, inv.generation,
+				resolvedNamed, explicitSnap, indirectArgs[0]);
+			break;
+		}
 		default:
 			ApplyDx12CommandVmAction(vm, action, false, programs.frameLimits.get(), inv.generation);
 			break;

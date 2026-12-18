@@ -41,6 +41,9 @@ bool DX12EnsureNamedDepthStencilView(ID3D12Device *device, const std::wstring &n
 bool DX12EnsureNamedStreamOutputBuffer(ID3D12Device *device, const std::wstring &name,
 	Microsoft::WRL::ComPtr<ID3D12Resource> &outBuffer, Microsoft::WRL::ComPtr<ID3D12Resource> &outCounter,
 	UINT64 &outByteWidth, D3D12_RESOURCE_STATES &outRestoreState);
+bool DX12FindNamedStreamOutputCounter(D3D12_GPU_VIRTUAL_ADDRESS bufferVa,
+	Microsoft::WRL::ComPtr<ID3D12Resource> &outCounter, UINT64 &outCounterOffset);
+void DX12ZeroStreamOutputCounter(ID3D12GraphicsCommandList *list, ID3D12Resource *counter);
 void DX12InvalidateLoadedResourceViews(const std::wstring &name);
 bool DX12ReadUploadBytes(ID3D12Resource *source, UINT64 offset, UINT bytes, void *destination);
 

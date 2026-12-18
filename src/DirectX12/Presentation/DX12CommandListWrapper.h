@@ -1710,6 +1710,8 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 					if (pViews && pViews[i].BufferLocation) {
 						mRuntimeState.streamOutputMask |= bit;
 						mRuntimeState.streamOutputViews[slot] = pViews[i];
+						if (pViews[i].BufferFilledSizeLocation)
+							mRuntimeState.soFilledSizeByBufferVa[pViews[i].BufferLocation] = pViews[i].BufferFilledSizeLocation;
 						InvalidateIaSamples();
 					} else {
 						mRuntimeState.streamOutputMask &= ~bit;

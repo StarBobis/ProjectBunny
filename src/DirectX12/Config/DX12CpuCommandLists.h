@@ -10,7 +10,7 @@ namespace Bunny {
 // Standalone scalar lists share local variables across pre and post. Each
 // root callback starts a fresh abort chain. Compiling only reachable sections
 // keeps unrelated draw-time lists out of these CPU paths.
-inline constexpr unsigned MaxCommandListDepth = 16;
+inline constexpr unsigned MaxCommandListDepth = 256;
 
 struct PhasedCommandList {
 	std::vector<CommandListAction> pre, post;
@@ -214,21 +214,33 @@ Lists CompilePhasedCommandLists(const IniDocument &ini, std::vector<std::wstring
 		if (name.starts_with(L"commandlist") || name.starts_with(L"builtincommandlist"))
 			scope.emplace(namedDeclarations);
 		for (auto entry : section->entries) {
-			const auto key = IniDocumentText::ToLower(entry.key);
+			const auto key = entry.hasEquals ? IniDocumentText::ToLower(entry.key) :
+				IniDocumentText::ToLower(IniDocumentText::Trim(entry.rawLine));
 			const bool post = key.starts_with(L"post ");
 			const bool explicitPhase = post || key.starts_with(L"pre ");
 			if (explicitPhase) {
 				const auto prefix = post ? 5u : 4u;
-				entry.key = IniDocumentText::Trim(entry.key.substr(prefix));
-				const auto innerLower = IniDocumentText::ToLower(entry.key);
-				if (innerLower.empty() || innerLower.starts_with(L"pre ") || innerLower.starts_with(L"post ") ||
-					innerLower.starts_with(L"pre\t") || innerLower.starts_with(L"post\t")) {
-					if constexpr (!std::is_same_v<Inspect, std::nullptr_t>)
-						inspect(body, key, nullptr);
-					continue;
+				if (entry.hasEquals) {
+					entry.key = IniDocumentText::Trim(entry.key.substr(prefix));
+					const auto innerLower = IniDocumentText::ToLower(entry.key);
+					if (innerLower.empty() || innerLower.starts_with(L"pre ") || innerLower.starts_with(L"post ") ||
+						innerLower.starts_with(L"pre\t") || innerLower.starts_with(L"post\t")) {
+						if constexpr (!std::is_same_v<Inspect, std::nullptr_t>)
+							inspect(body, key, nullptr);
+						continue;
+					}
 				}
 				entry.rawLine = IniDocumentText::Trim(entry.rawLine);
 				entry.rawLine.erase(0, prefix);
+				if (!entry.hasEquals) {
+					const auto innerLower = IniDocumentText::ToLower(IniDocumentText::Trim(entry.rawLine));
+					if (innerLower.empty() || innerLower.starts_with(L"pre ") || innerLower.starts_with(L"post ") ||
+						innerLower.starts_with(L"pre\t") || innerLower.starts_with(L"post\t")) {
+						if constexpr (!std::is_same_v<Inspect, std::nullptr_t>)
+							inspect(body, key, nullptr);
+						continue;
+					}
+				}
 			}
 			CommandListAction action;
 			if (entry.hasEquals && IniDocumentText::ToLower(entry.key) == L"handling" &&
@@ -285,7 +297,7 @@ Lists CompilePhasedCommandLists(const IniDocument &ini, std::vector<std::wstring
 					if (action.key == L"endif")
 						branches.pop_back();
 				}
-			} else if ((!post || scope) && action.kind == Kind::LocalVariableAssignment) {
+			} else if (action.kind == Kind::LocalVariableAssignment) {
 				const auto local = MigotoCommandVmUtils::ExtractVariableName(action.key);
 				if (migoto::ValidVariableName(local)) {
 					if (branches.empty() && !body.pre.empty())

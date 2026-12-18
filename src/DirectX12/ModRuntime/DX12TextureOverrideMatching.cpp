@@ -182,6 +182,19 @@ bool TextureOverrideMatchesIaBinding(
 	if (config.handlingSkip || TextureOverrideHasDrawKind(config, Bunny::CommandListActionKind::HandlingSkip))
 		return true;
 
+	// Hash-matched overrides without static IA bindings (e.g., setting globals,
+	// textures, checktextureoverride, filter_index, or explicit ib/vb=null)
+	// still match IB/VB targets just like DX11's unified hash map, while pure
+	// `this = ResourceX` texture replacements stay out of IA matching.
+	if (config.hash != 0 && config.indexBufferResource.empty() && config.vertexBufferResources.empty() &&
+		!config.hasCsHash && config.preSkinMatchCsSrvHashes.empty() &&
+		config.drawReplaceThisResource.empty() && !config.hasConditionalThisReplacement &&
+		(!config.actions.empty() || !config.commandLists.pre.empty() ||
+		 !config.commandLists.main.empty() || !config.commandLists.post.empty() ||
+		 config.filterIndex != migoto::UnsetShaderFilterIndex || config.explicitNullBindings)) {
+		return true;
+	}
+
 	if (indexBuffer)
 	{
 		// A guarded direct batch can set its IA resources inside a linked
@@ -336,7 +349,7 @@ void BuildDx12IaTextureOverrideIndex(
 					  if (!left.config || !right.config)
 						  return left.config != nullptr;
 					  if (left.config->matchPriority != right.config->matchPriority)
-						  return left.config->matchPriority > right.config->matchPriority;
+						  return left.config->matchPriority < right.config->matchPriority;
 					  const std::wstring leftSection = Bunny::IniDocumentText::ToLower(left.config->section);
 					  const std::wstring rightSection = Bunny::IniDocumentText::ToLower(right.config->section);
 					  if (leftSection != rightSection)
@@ -1749,8 +1762,10 @@ void SortTextureOverrideMatches(
 		{
 			if (!lhs.config || !rhs.config)
 				return lhs.config != nullptr;
+			if (bool(lhs.config->dimensions) != bool(rhs.config->dimensions))
+				return !lhs.config->dimensions;
 			if (lhs.config->matchPriority != rhs.config->matchPriority)
-				return lhs.config->matchPriority > rhs.config->matchPriority;
+				return lhs.config->matchPriority < rhs.config->matchPriority;
 			if (LowerSectionLess(lhs.config->section, rhs.config->section))
 				return true;
 			if (LowerSectionLess(rhs.config->section, lhs.config->section))

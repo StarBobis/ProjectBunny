@@ -148,8 +148,13 @@ bool IsIndirectComputeValid(const std::wstring &key, const Bunny::CommandListAct
 		return !key.starts_with(L"post ") && action->phase != Bunny::CommandListActionPhase::PostOnly;
 	case Kind::DrawFromCaller:
 		return false;
-	case Kind::VariableAssignment:
-		return migoto::ValidScalarVariableName(action->key) && validComputeExpr(action->value);
+	case Kind::VariableAssignment: {
+		std::wstring poolName, poolIdx;
+		const bool validPoolVar = MigotoCommandVmUtils::ParsePoolVariableSyntax(action->key, poolName, poolIdx) &&
+			(poolIdx == L"*" || validComputeExpr(poolIdx));
+		return (migoto::ValidScalarVariableName(action->key) || validPoolVar) &&
+			(MigotoIniCommandListUtils::EqualsI(action->value, L"null") || validComputeExpr(action->value));
+	}
 	case Kind::LocalVariableAssignment:
 		return migoto::ValidVariableName(Vm::ExtractVariableName(action->key)) &&
 			(action->value.empty() || validComputeExpr(action->value));
@@ -169,7 +174,9 @@ bool IsIndirectComputeValid(const std::wstring &key, const Bunny::CommandListAct
 		return action->key == L"cs";
 	case Kind::CheckTextureOverride:
 		return action->target.stage == Bunny::CommandListShaderStage::Compute ||
-			action->target.kind == Bunny::CommandListTargetKind::This;
+			action->target.kind == Bunny::CommandListTargetKind::This ||
+			action->target.kind == Bunny::CommandListTargetKind::NamedResource ||
+			action->target.kind == Bunny::CommandListTargetKind::PoolRange;
 	case Kind::Dispatch:
 	case Kind::DispatchIndirect:
 	case Kind::HandlingAbort:
@@ -703,6 +710,9 @@ static void RunIndirectScalarCommands(UINT64 generation, ID3D12GraphicsCommandLi
 				vm.rtDimension = [](const void *ctx, bool height) {
 					return DX12ReadBoundRtDimension(*static_cast<ID3D12GraphicsCommandList *const *>(ctx), nullptr, false, height);
 				};
+				vm.scissor = [](const void *ctx, unsigned slot, ParamOverrideType edge) {
+					return DX12CommandListExecutor::ReadGameScissor(*static_cast<ID3D12GraphicsCommandList *const *>(ctx), slot, edge);
+				};
 				vm.targetPoolIndex = DX12EvaluateTargetPoolIndex;
 			}
 		}
@@ -889,8 +899,8 @@ static void RunDispatchCommandsInternal(const DX12DispatchCommandPlan &plan, ID3
 		case Kind::CheckTextureOverride: {
 			auto &executor = recording.Executor(vm.call);
 			recording.dummyReplacement.skip = false;
-			const bool explicitPostBoth = inPostPhase && action.phase == Bunny::CommandListActionPhase::PostOnly;
-			const bool completed = executor.RunCheckTextureOverrideAction(action, 1, inPostPhase, explicitPostBoth);
+			const bool explicitBoth = action.phase != Bunny::CommandListActionPhase::Default;
+			const bool completed = executor.RunCheckTextureOverrideAction(action, 1, inPostPhase, explicitBoth);
 			if (!inPostPhase && recording.dummyReplacement.skip)
 				skip = true;
 			return completed;
@@ -975,8 +985,48 @@ static void RunDispatchCommandsInternal(const DX12DispatchCommandPlan &plan, ID3
 				shader->complete &= issued;
 				break;
 			}
-			if (plan.preSkin || action.kind == Kind::DispatchIndirect || !callerBindings)
+			if (plan.preSkin || !callerBindings)
 				break;
+			if (action.kind == Kind::DispatchIndirect) {
+				std::array<uint32_t, 5> indirectArgs{};
+				if (action.argCount != 1 || !ResolveDx12CommandArguments(vm, action, indirectArgs))
+					break;
+				auto &executor = recording.Executor(vm.call);
+				if (!executor.mComputeSession)
+					executor.mComputeSession = std::make_unique<DX12CustomComputeSession>();
+				std::wstring resolvedNamed = action.resource;
+				DX12ComputeBufferSnapshot slotSnap;
+				const DX12ComputeBufferSnapshot *explicitSnap = nullptr;
+				if (action.poolReference) {
+					if (!DX12ResolveGeneralPoolSlotName(action.poolReference->source, action.iniNamespace,
+							vm, plan.generation, false, false, resolvedNamed))
+						break;
+				} else if (action.sourceTarget) {
+					Bunny::CommandListTarget srcTarget = *action.sourceTarget;
+					if (srcTarget.IsDynamicSlot()) {
+						uint32_t dynSlot = 0;
+						if (!DX12ResolveDynamicSlot(vm, srcTarget, action.iniNamespace, &dynSlot))
+							break;
+						srcTarget.slot = dynSlot;
+						srcTarget.slotExpression.clear();
+					}
+					if (!DX12ResolveIndirectSourceSlot(recording.Device(), list, executor.mComputeSession.get(),
+							&callerResources, srcTarget, nullptr, slotSnap))
+						break;
+					explicitSnap = &slotSnap;
+				}
+				DX12ModRestorePreSkinningUavReplacement(list);
+				DX12ModFlushDrawSrvReplacement(list);
+				OrderCallerUavs(list);
+				if (DX12ExecuteCallerDispatchIndirect(recording.Device(), list, *executor.mComputeSession,
+						callerResources.empty() ? nullptr : &callerResources, plan.generation,
+						resolvedNamed, explicitSnap, indirectArgs[0])) {
+					pendingUavWrites = true;
+					if (DX12HotPathState::NeedsPreSkinProbe(DX12HotPathState::HookWorkFlags))
+						DX12CommandListRuntime::BumpIaContentEpoch(list);
+				}
+				break;
+			}
 			DX12InternalReplayScope replay;
 			DX12ModRestorePreSkinningUavReplacement(list);
 			DX12ModFlushDrawSrvReplacement(list);

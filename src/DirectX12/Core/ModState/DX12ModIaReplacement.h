@@ -79,6 +79,7 @@ public:
 		  indexBuffer(other.indexBuffer),
 		  vertexBufferStartSlot(other.vertexBufferStartSlot),
 		  vertexBuffers(other.vertexBuffers),
+		  nullVertexBufferMask(other.nullVertexBufferMask),
 		  queuedPostTextureOverrides(other.queuedPostTextureOverrides),
 		  postCommandLists(other.postCommandLists), dynamicDrawPost(other.dynamicDrawPost),
 		  gameShaders(other.gameShaders),
@@ -110,6 +111,7 @@ public:
 		  indexBuffer(other.indexBuffer),
 		  vertexBufferStartSlot(other.vertexBufferStartSlot),
 		  vertexBuffers(std::move(other.vertexBuffers)),
+		  nullVertexBufferMask(other.nullVertexBufferMask),
 		  queuedPostTextureOverrides(std::move(other.queuedPostTextureOverrides)),
 		  postCommandLists(std::move(other.postCommandLists)), dynamicDrawPost(std::move(other.dynamicDrawPost)),
 		  gameShaders(std::move(other.gameShaders)),
@@ -149,6 +151,7 @@ public:
 		indexBuffer = other.indexBuffer;
 		vertexBufferStartSlot = other.vertexBufferStartSlot;
 		vertexBuffers = other.vertexBuffers;
+		nullVertexBufferMask = other.nullVertexBufferMask;
 		queuedPostTextureOverrides = other.queuedPostTextureOverrides;
 		postCommandLists = other.postCommandLists;
 		dynamicDrawPost = other.dynamicDrawPost;
@@ -189,6 +192,7 @@ public:
 		indexBuffer = other.indexBuffer;
 		vertexBufferStartSlot = other.vertexBufferStartSlot;
 		vertexBuffers = std::move(other.vertexBuffers);
+		nullVertexBufferMask = other.nullVertexBufferMask;
 		queuedPostTextureOverrides = std::move(other.queuedPostTextureOverrides);
 		postCommandLists = std::move(other.postCommandLists);
 		dynamicDrawPost = std::move(other.dynamicDrawPost);
@@ -239,12 +243,13 @@ public:
 		Microsoft::WRL::ComPtr<ID3D12Resource> thisResource;
 		DXGI_FORMAT thisFormat = DXGI_FORMAT_UNKNOWN;
 		uint32_t thisExtraBindFlags = 0;
+		std::unordered_map<std::wstring, double> savedLocals;
 	};
 	void AddQueuedPostTextureOverride(const QueuedTextureOverridePost &queued)
 	{
 		if (!queued.config)
 			return;
-		for (const QueuedTextureOverridePost &existing : queuedPostTextureOverrides) {
+		for (QueuedTextureOverridePost &existing : queuedPostTextureOverrides) {
 			if (existing.config != queued.config ||
 			    existing.hasThisSrvTarget != queued.hasThisSrvTarget ||
 			    existing.compute != queued.compute ||
@@ -261,8 +266,11 @@ public:
 			     existing.thisTarget->slot != queued.thisTarget->slot)) {
 				continue;
 			}
-			if (!existing.hasThisSrvTarget)
+			if (!existing.hasThisSrvTarget) {
+				if (!queued.savedLocals.empty())
+					existing.savedLocals = queued.savedLocals;
 				return;
+			}
 			if (existing.thisSrvBinding.rootParameterIndex ==
 			        queued.thisSrvBinding.rootParameterIndex &&
 			    existing.thisSrvBinding.shaderRegister ==
@@ -273,6 +281,8 @@ public:
 			        queued.thisSrvBinding.descriptorOffset &&
 			    existing.thisSrvBinding.tableGpuStart.ptr ==
 			        queued.thisSrvBinding.tableGpuStart.ptr) {
+				if (!queued.savedLocals.empty())
+					existing.savedLocals = queued.savedLocals;
 				return;
 			}
 		}
@@ -317,6 +327,7 @@ public:
 		indexBuffer = D3D12_INDEX_BUFFER_VIEW();
 		vertexBufferStartSlot = 0;
 		vertexBuffers.clear();
+		nullVertexBufferMask = 0;
 		hasPerDrawIaOverride = false;
 		uavIaBarriers.clear();
 		queuedPostTextureOverrides.clear();
@@ -398,6 +409,7 @@ public:
 		D3D12_INDEX_BUFFER_VIEW indexBuffer = {};
 		UINT vertexBufferStartSlot = 0;
 		std::vector<D3D12_VERTEX_BUFFER_VIEW> vertexBuffers;
+		uint32_t nullVertexBufferMask = 0;
 		std::vector<UavIaBarrier> uavIaBarriers;
 	};
 
@@ -422,6 +434,7 @@ public:
 	D3D12_INDEX_BUFFER_VIEW indexBuffer = {};
 	UINT vertexBufferStartSlot = 0;
 	std::vector<D3D12_VERTEX_BUFFER_VIEW> vertexBuffers;
+	uint32_t nullVertexBufferMask = 0;
 	bool hasPerDrawIaOverride = false;
 	std::vector<UavIaBarrier> uavIaBarriers;
 	std::vector<QueuedTextureOverridePost> queuedPostTextureOverrides;

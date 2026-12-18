@@ -419,6 +419,7 @@ public:
 	bool streamOutputTracked = false;
 	UINT streamOutputMask = 0;
 	D3D12_STREAM_OUTPUT_BUFFER_VIEW streamOutputViews[D3D12_SO_BUFFER_SLOT_COUNT] = {};
+	std::unordered_map<D3D12_GPU_VIRTUAL_ADDRESS, D3D12_GPU_VIRTUAL_ADDRESS> soFilledSizeByBufferVa;
 	std::shared_ptr<DX12RecordingBufferSnapshots> recordingBufferSnapshots;
 	bool recordedGraphicsWork = false;
 	std::shared_ptr<DX12StoreCbv::Recording> storeCbv;

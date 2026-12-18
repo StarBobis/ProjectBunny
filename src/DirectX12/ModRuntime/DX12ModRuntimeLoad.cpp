@@ -185,7 +185,11 @@ std::shared_ptr<const Bunny::DynamicShaderDrawProgram> BuildPhasedShaderDraws(co
 	const auto hasPostAction = [](const std::vector<Bunny::CommandListAction> &actions) {
 		return std::ranges::any_of(actions, [](const Bunny::CommandListAction &action) {
 			return action.kind == Bunny::CommandListActionKind::PostVariableAssignment ||
-				action.phase == Bunny::CommandListActionPhase::PostOnly;
+				action.phase == Bunny::CommandListActionPhase::PostOnly ||
+				(action.phase == Bunny::CommandListActionPhase::PreOnly &&
+					(action.kind == Bunny::CommandListActionKind::Run ||
+					 action.kind == Bunny::CommandListActionKind::CheckTextureOverride)) ||
+				action.kind == Bunny::CommandListActionKind::DrawAutoStreamOut;
 		});
 	};
 	const auto collectPostRoot = [&](const auto &config) {
@@ -2119,6 +2123,7 @@ bool TextureOverrideActionsHaveRuntimeEffect(
 		case Bunny::CommandListActionKind::Draw:
 		case Bunny::CommandListActionKind::DrawIndexed:
 		case Bunny::CommandListActionKind::DrawAuto:
+		case Bunny::CommandListActionKind::DrawAutoStreamOut:
 		case Bunny::CommandListActionKind::DrawIndexedAuto:
 		case Bunny::CommandListActionKind::DrawIndexedInstancedAuto:
 		case Bunny::CommandListActionKind::DrawFromCaller:
@@ -2327,6 +2332,7 @@ bool CommandListActionHasPhaseRuntimeEffect(
 	case Bunny::CommandListActionKind::Draw:
 	case Bunny::CommandListActionKind::DrawIndexed:
 	case Bunny::CommandListActionKind::DrawAuto:
+	case Bunny::CommandListActionKind::DrawAutoStreamOut:
 	case Bunny::CommandListActionKind::DrawIndexedAuto:
 	case Bunny::CommandListActionKind::DrawIndexedInstancedAuto:
 	case Bunny::CommandListActionKind::DrawFromCaller:
@@ -3151,6 +3157,7 @@ bool DX12ModRuntimeLoad(
 			iniLoad.warnings.push_back(L"Invalid [Rendering] ini_params = " + option);
 	}
 	Bunny::NamedFrameLimits resourceLimits;
+	std::shared_ptr<const Bunny::CommandFrameLimits> frameLimits;
 	Vm::PoolBinding poolRegistry;
 	Bunny::ResourceFilterMap resourceFilters;
 	Vm::FilterBinding filterRegistry;
@@ -3409,15 +3416,20 @@ bool DX12ModRuntimeLoad(
 			gameDeclarations.poolRegistry = declarations.poolRegistry;
 			gameDeclarations.filterRegistry = declarations.filterRegistry;
 		}
+		frameLimits = Bunny::CollectCommandFrameLimits(commandLists, std::move(resourceLimits));
 	};
 	const auto proxyGraph = Bunny::CollectCommandListProxyGraph(iniLoad.document);
 	Bunny::DX12CommandListProxyStore stagedProxies;
+	std::vector<Bunny::PreparedResourceReference> stagedAliases;
 	Vm::SettingsLoadResult settings{};
 	if (runConstants) {
+		const auto recordAlias = [&](const Bunny::PreparedResourceReference &ref) {
+			stagedAliases.push_back(ref);
+		};
 		settings = Bunny::DX12ConstantsVmUtils::Initialize(iniLoad.document, iniLoad.userConfigPath,
 			confirmUnknowns ? &iniLoad.document : nullptr, reload, shortcuts,
 			confirmUnknowns ? cleanup : Vm::UnknownSettingsPolicy::Observe, huntingMode, parseDeclaredSections, &resources,
-			&stagedProxies, &texturePools, &resourceFilters);
+			&stagedProxies, &texturePools, &resourceFilters, recordAlias, &frameLimits);
 	} else {
 		Vm::GlobalVariables empty;
 		parseDeclaredSections(empty);
@@ -3450,7 +3462,6 @@ bool DX12ModRuntimeLoad(
 		return false;
 	}
 	Vm::SetGlobal(L"$\\dx12perf\\variant", DX12RecordingVariants::ModVisibleMask());
-	const auto frameLimits = Bunny::CollectCommandFrameLimits(commandLists, std::move(resourceLimits));
 	std::wstring settingsNotice;
 	if (settings.removed)
 		settingsNotice = L"Cleared " + std::to_wstring(settings.removed) + L" unknown user settings.";
@@ -3836,6 +3847,17 @@ bool DX12ModRuntimeLoad(
 		std::memory_order_release);
 	// Resource aliases and command-list proxies are runtime state rebuilt from the new generation.
 	gResourceAliases.Clear();
+	for (const auto &alias : stagedAliases) {
+		if (alias.target.empty()) {
+			gResourceAliases.RemoveNormalized(alias.normalizedName);
+		} else {
+			const auto resolvedTarget = gResourceAliases.HasAny() ? gResourceAliases.Resolve(alias.target) : alias.target;
+			if (!resolvedTarget.empty() && _wcsicmp(resolvedTarget.c_str(), L"null") != 0)
+				gResourceAliases.AddNormalized(alias.normalizedName, resolvedTarget);
+			else if (!alias.unlessNull)
+				gResourceAliases.RemoveNormalized(alias.normalizedName);
+		}
+	}
 	Bunny::DX12CommandListProxyStore::Instance().Publish(std::move(stagedProxies));
 	gCommandListProxyGraph = proxyGraph;
 	gVlrResourceCandidates.swap(vlrResourceCandidates);
@@ -4497,6 +4519,8 @@ bool AppendActionToCompiledPlan(
 		}
 		return true;
 	case Bunny::CommandListActionKind::SetIndexBuffer:
+		if (MigotoIniCommandListUtils::EqualsI(action.resource, L"null"))
+			return false;
 		plan->indexResource = action.resource;
 		{
 			DX12CompiledCommandListPlan::Op op;
@@ -4506,6 +4530,8 @@ bool AppendActionToCompiledPlan(
 		}
 		return true;
 	case Bunny::CommandListActionKind::SetVertexBuffer:
+		if (MigotoIniCommandListUtils::EqualsI(action.resource, L"null"))
+			return false;
 		SetCompiledVertexResourceBinding(
 			&plan->vertexResources, action.target.slot, action.resource);
 		{
@@ -4547,6 +4573,7 @@ bool AppendActionToCompiledPlan(
 	case Bunny::CommandListActionKind::Draw:
 	case Bunny::CommandListActionKind::DrawIndexed:
 	case Bunny::CommandListActionKind::DrawAuto:
+	case Bunny::CommandListActionKind::DrawAutoStreamOut:
 	case Bunny::CommandListActionKind::DrawIndexedAuto:
 	case Bunny::CommandListActionKind::DrawIndexedInstancedAuto:
 	case Bunny::CommandListActionKind::DrawFromCaller:
@@ -4583,6 +4610,8 @@ bool AppendActionToCompiledPlan(
 	}
 	case Bunny::CommandListActionKind::CheckTextureOverride:
 	{
+		if (action.target.HasDynamicTarget() || action.phase != Bunny::CommandListActionPhase::Default)
+			return false;
 		DX12CompiledCommandListPlan::Op op;
 		op.kind = DX12CompiledCommandListPlan::Op::Kind::CheckTextureOverride;
 		op.target = action.target;
@@ -4721,7 +4750,8 @@ void BuildCompiledShaderOverridePlanFromParts(
 	for (const Bunny::CommandListAction &action : actions) {
 		if (action.kind == Bunny::CommandListActionKind::Run) {
 			auto commandPlan = compiledCommandListPlans.find(action.commandList);
-			if (action.batchDraws || commandPlan == compiledCommandListPlans.end() ||
+			if (action.phase != Bunny::CommandListActionPhase::Default ||
+			    action.batchDraws || commandPlan == compiledCommandListPlans.end() ||
 			    commandPlan->second.unsupported) {
 				plan->unsupported = true;
 				return;

@@ -743,7 +743,7 @@ void CollectCheckTextureOverrideTargetsFromActionsLocked(
 	std::unordered_set<std::wstring> *commandListStack,
 	std::vector<Bunny::CommandListTarget> *targets)
 {
-	if (depth > 16)
+	if (depth > Bunny::MaxCommandListDepth)
 		return;
 	for (const Bunny::CommandListAction &action : actions) {
 		switch (action.kind) {
@@ -1210,7 +1210,7 @@ inline void DX12ShaderOverrideIaTargetPlanUtils::CollectCommandListLocked(
 	bool collectTextureOverrideTargets,
 	bool *hasDirectNonTextureEffect)
 {
-	if (!targetPlan || name.empty() || depth > 16)
+	if (!targetPlan || name.empty() || depth > Bunny::MaxCommandListDepth)
 		return;
 	if (!CommandListRuntimeEffectLocked(name))
 		return;
@@ -2300,6 +2300,10 @@ bool DX12ModPrepareShaderOverrideReplacement(
 	executor.AdoptDirectDescriptorPrefilterCache();
 	const auto &dynamic = configSnapshot.front().dynamicDrawMatch;
 	if (dynamic) {
+		for (const Bunny::ShaderOverrideConfig &config : configSnapshot) {
+			for (const std::wstring &list : config.commandLists.post)
+				replacement->AddPostCommandList(list);
+		}
 		replacement->dynamicDrawPost = dynamic;
 		executor.RunDynamicDrawPhase(*dynamic, false);
 	} else if (compiledPlanSnapshot && !compiledPlanSnapshot->empty()) {
@@ -2807,15 +2811,20 @@ void DX12CommandListExecutor::RunDynamicDrawPhase(const Bunny::DynamicShaderDraw
 				}
 				if (spec->second.inlineGraphics && spec->second.hasStage[0] && spec->second.hasStage[4]) {
 					std::swap(mVm, caller);
-					(void)RecordInlineGraphicsElement(*config, spec->second);
+					const bool recorded = RecordInlineGraphicsElement(*config, spec->second);
 					std::swap(mVm, caller);
-					return true;
+					if (recorded)
+						return true;
 				}
-				if (!spec->second.callerGraphics && spec->second.gameDrawBody) {
-					std::swap(mVm, caller);
-					const bool completed = PrepareGameShader(spec->second);
-					std::swap(mVm, caller);
-					return completed;
+				if (!spec->second.callerGraphics) {
+					if (spec->second.gameDrawBody) {
+						std::swap(mVm, caller);
+						const bool completed = PrepareGameShader(spec->second);
+						std::swap(mVm, caller);
+						return completed;
+					}
+					if (!spec->second.HasStreamOutputConfig() && !spec->second.hasOutputAssignment)
+						return true;
 				}
 			}
 		}

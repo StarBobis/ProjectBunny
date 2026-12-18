@@ -114,6 +114,7 @@ public:
 struct DX12NamedDispatchOffset {
 	const std::wstring &resource;
 	UINT byteOffset;
+	std::optional<DX12ComputeBufferSnapshot> explicitBuffer = std::nullopt;
 };
 
 bool DX12RunCustomCompute(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
@@ -129,7 +130,8 @@ bool DX12DispatchWithResourceBindings(ID3D12Device *device, ID3D12GraphicsComman
 	const std::array<UINT, 3> &groups, const DX12DispatchIssuer &issue);
 
 bool DX12ClearNamedComputeBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *list, const std::wstring &name,
-	const migoto::UavClearValues &values, DX12CustomComputeSession &session, UINT64 generation);
+	const migoto::UavClearValues &values, DX12CustomComputeSession &session, UINT64 generation,
+	const migoto::BufferRegion *region = nullptr);
 
 void DX12ClearPersistentCopyBuffers();
 void DX12NoteCopyBufferStateOnList(ID3D12GraphicsCommandList *commandList, ID3D12Resource *resource,
@@ -255,6 +257,19 @@ DX12RecordingComputeBuffer *DX12FindComputeVertexBuffer(ID3D12GraphicsCommandLis
 std::shared_ptr<const DX12IndirectCommand::Draw> DX12CaptureIndirectDraw(ID3D12Device *device,
 	ID3D12GraphicsCommandList *list, DX12CustomComputeSession &session, const std::wstring &source,
 	UINT byteOffset, bool indexed, std::optional<UINT> maxCount = std::nullopt);
+std::shared_ptr<const DX12IndirectCommand::Draw> DX12CaptureIndirectDrawFromSnapshot(ID3D12Device *device,
+	ID3D12GraphicsCommandList *list, DX12CustomComputeSession &session, const DX12ComputeBufferSnapshot &sourceSnapshot,
+	UINT byteOffset, bool indexed, std::optional<UINT> maxCount = std::nullopt);
+std::shared_ptr<const DX12IndirectCommand::Draw> DX12CaptureDrawAuto(ID3D12Device *device,
+	ID3D12GraphicsCommandList *list, DX12CustomComputeSession &session,
+	D3D12_GPU_VIRTUAL_ADDRESS vb0Va, UINT vb0Size, UINT vb0Stride);
+bool DX12ResolveIndirectSourceSlot(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	const DX12CustomComputeSession *session, const DX12DispatchSlotMap *computeResources,
+	const Bunny::CommandListTarget &target, const DX12ThisTargetInfo *thisInfo,
+	DX12ComputeBufferSnapshot &outSnapshot);
+bool DX12ExecuteCallerDispatchIndirect(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	DX12CustomComputeSession &session, const DX12DispatchSlotMap *callerResources, UINT64 generation,
+	const std::wstring &namedResource, const DX12ComputeBufferSnapshot *explicitSource, UINT byteOffset);
 
 class DX12RecordingComputeResources;
 void DX12FinishRecordingComputeResources(ID3D12GraphicsCommandList *list, DX12RecordingComputeResources &recording);
