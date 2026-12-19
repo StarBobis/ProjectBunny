@@ -15046,6 +15046,72 @@ static void TestLightOutputViewLifetime(ID3D12Device *device)
 	puts("PASS light output view overlapping copy and lifetime eviction");
 }
 
+static void TestVramEvictionAndDdsGuards()
+{
+	{
+		Bunny::ResourceConfig ddsCfg;
+		ddsCfg.filename = L"CharacterDiffuse.dds";
+		Require(!ResourceConfigLooksLikeBuffer(ddsCfg),
+			"typeless .dds resource must not be classified as a buffer");
+		Bunny::ResourceConfig pngCfg;
+		pngCfg.filename = L"MenuIcon.PNG";
+		Require(!ResourceConfigLooksLikeBuffer(pngCfg),
+			"typeless .png resource must not be classified as a buffer");
+		Bunny::ResourceConfig bufCfg;
+		bufCfg.filename = L"Position.buf";
+		Require(ResourceConfigLooksLikeBuffer(bufCfg),
+			"typeless .buf resource remains classified as a buffer");
+		Bunny::ResourceConfig explicitBufCfg;
+		explicitBufCfg.type = L"StructuredBuffer";
+		explicitBufCfg.filename = L"WeirdName.dds";
+		Require(ResourceConfigLooksLikeBuffer(explicitBufCfg),
+			"explicit StructuredBuffer type overrides image filename heuristic");
+	}
+	{
+		DX12DdsTextureInfo info{};
+		info.dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+		info.width = 8192;
+		info.height = 8192;
+		info.arraySize = 1;
+		info.mipLevels = 4;
+		info.format = DXGI_FORMAT_BC7_UNORM;
+		info.subresources = {
+			{32768, 2048, 0, 1},
+			{16384, 1024, 67108864, 1},
+			{8192, 512, 83886080, 1},
+			{4096, 256, 88080384, 1},
+		};
+		Require(DX12DdsTextureLoadUtils::TrySkipOversizedDdsTopMips(info, L"ResourceTest8K"),
+			"8K mipmapped BC7 2D DDS skips top mip");
+		Require(info.width == 4096 && info.height == 4096 && info.mipLevels == 3 && info.subresources.size() == 3,
+			"8K mip-0 skip lands on 4K with remaining mip chain intact");
+		Require(info.subresources.front().dataOffset == 67108864,
+			"8K mip-0 skip advances first subresource offset to original mip-1");
+		Require(!DX12DdsTextureLoadUtils::TrySkipOversizedDdsTopMips(info, L"ResourceTest4K"),
+			"4K DDS is not downgraded");
+
+		DX12DdsTextureInfo singleMip{};
+		singleMip.dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+		singleMip.width = 8192;
+		singleMip.height = 8192;
+		singleMip.arraySize = 1;
+		singleMip.mipLevels = 1;
+		singleMip.format = DXGI_FORMAT_BC7_UNORM;
+		singleMip.subresources = {{32768, 2048, 0, 1}};
+		Require(!DX12DdsTextureLoadUtils::TrySkipOversizedDdsTopMips(singleMip, L"ResourceTest8KSingleMip"),
+			"single-mip 8K DDS is preserved when no lower mip exists");
+	}
+	{
+		DX12LoadedResource rec;
+		rec.TouchLastUsedPresent(1234ull);
+		Require(rec.lastUsedPresent == 1234ull, "DX12LoadedResource::TouchLastUsedPresent stores frame");
+		DX12TextureView tv;
+		tv.TouchLastUsedPresent(5678ull);
+		Require(tv.ReadLastUsedPresent() == 5678ull, "DX12TextureView::TouchLastUsedPresent stores frame");
+	}
+	puts("PASS DX12 VRAM eviction and DDS guard checks");
+}
+
 int main(int argc, char **argv)
 {
 	try {
@@ -15121,6 +15187,10 @@ int main(int argc, char **argv)
 		}
 		if (argc == 2 && !strcmp(argv[1], "--shader-regex-runtime")) {
 			TestShaderRegexExclusions();
+			return 0;
+		}
+		if (argc == 2 && !strcmp(argv[1], "--vram-eviction-guards")) {
+			TestVramEvictionAndDdsGuards();
 			return 0;
 		}
 		if (argc == 3 && !strcmp(argv[1], "--yixuan-hair-config")) {
@@ -15519,6 +15589,7 @@ int main(int argc, char **argv)
 		TestFlatPostBranchLocals();
 		TestUnaryMath();
 		TestPerRtBlendAndDynamicBlendFactor();
+		TestVramEvictionAndDdsGuards();
 		TestLightOutputViewLifetime(device.Get());
 		DpiProbe::Test();
 		TestFrameTiming();

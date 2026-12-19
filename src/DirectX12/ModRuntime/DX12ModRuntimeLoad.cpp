@@ -5369,8 +5369,11 @@ DX12BufferProperties ResolveModBufferLayout(const Bunny::ResourceConfig &config,
 bool ResourceConfigLooksLikeBuffer(const Bunny::ResourceConfig &config)
 {
 	std::wstring type = Bunny::IniDocumentText::ToLower(Bunny::IniDocumentText::Trim(config.type));
-	if (type.empty())
+	if (type.empty()) {
+		if (DX12DdsTextureLoadUtils::PathLooksLikeLoadableImage(config.filename))
+			return false;
 		return !config.modeUav;
+	}
 	return type == L"buffer" ||
 		IsStructuredBufferType(type) ||
 		type == L"byteaddressbuffer" ||

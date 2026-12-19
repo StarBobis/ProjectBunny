@@ -266,6 +266,32 @@ public:
 		entries.push_back(std::move(entry));
 	}
 
+	void EvictIdle(UINT64 currentPresent, UINT64 maxIdlePresents = 600)
+	{
+		std::lock_guard lock(mMutex);
+		if (mBuckets.empty())
+			return;
+		const UINT64 generation = DX12ModGetReloadGenerationFast();
+		if (mReloadGeneration != generation) {
+			mBuckets.clear();
+			mReloadGeneration = generation;
+			return;
+		}
+		for (auto it = mBuckets.begin(); it != mBuckets.end();) {
+			auto &entries = it->second;
+			std::erase_if(entries, [&](const PooledCopyBufferEntry &entry) {
+				if (entry.lastUsedPresent < 0)
+					return false;
+				const UINT64 lastUsed = static_cast<UINT64>(entry.lastUsedPresent);
+				return currentPresent > lastUsed && (currentPresent - lastUsed) >= maxIdlePresents;
+			});
+			if (entries.empty())
+				it = mBuckets.erase(it);
+			else
+				++it;
+		}
+	}
+
 	void Clear()
 	{
 		std::lock_guard lock(mMutex);
@@ -4918,6 +4944,11 @@ bool DX12LookupNamedBufferSnapshot(ID3D12Device *device, ID3D12GraphicsCommandLi
 		return false;
 	outSnapshot = *found;
 	return true;
+}
+
+void DX12EvictIdlePersistentCopyBuffers(UINT64 currentPresent)
+{
+	persistentCopyBuffers.EvictIdle(currentPresent);
 }
 
 void DX12ClearPersistentCopyBuffers()

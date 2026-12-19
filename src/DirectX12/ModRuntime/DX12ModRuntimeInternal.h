@@ -2993,6 +2993,8 @@ bool CompileCommandListPlanRecursive(
 
 
 void RetireExpiredLoadedResources();
+void DX12EvictIdleTextureCopyReusePool(UINT64 currentPresent, bool underPressure);
+void DX12EvictIdlePersistentCopyBuffers(UINT64 currentPresent);
 
 
 DX12IaHashState EmptyIaHashState();

@@ -820,6 +820,9 @@ void ReleasePreSkinOutputResizeCacheEntry(
 // Guards the TLS fast path in DX12ModResolvePreSkinOutputResizeCacheByGpuVa.
 inline static volatile LONG64 gPreSkinOutputResizeCacheGeneration = 0;
 inline static volatile LONG64 gPreSkinOutputResizeEvictEpoch = 1;
+inline constexpr LONG PreSkinOutputResizeCacheIdlePresentLimit = 600;
+// Guarded by gPreSkinOutputResizeCacheLock.
+static std::map<DX12PreSkinOutputResizeCacheIdentity, LONG> gPreSkinOutputResizeCacheLastPresent;
 
 static void BumpPreSkinOutputResizeCacheGeneration()
 {
@@ -866,6 +869,7 @@ void ClearPreSkinOutputResizeCache()
 	for (auto &item : gPreSkinOutputResizeCache)
 		releaseEntries.push_back(item.second);
 	gPreSkinOutputResizeCache.clear();
+	gPreSkinOutputResizeCacheLastPresent.clear();
 	gPreSkinOutputResizeCacheUseSerial = 0;
 	InterlockedExchange(
 		&gHasPendingPreSkinOutputResizeSubmissionWorkFast, 0);
@@ -955,6 +959,7 @@ bool AcquirePreSkinOutputResizeCacheEntry(
 	if (cached != gPreSkinOutputResizeCache.end()) {
 		key = cached->first;
 		cached->second.useSerial = ++gPreSkinOutputResizeCacheUseSerial;
+		gPreSkinOutputResizeCacheLastPresent[key] = DX12RuntimeState::GetPresentCount();
 		// Keep the readable fallback extent current: the same original
 		// allocation can be preloaded without view info, then acquired by the
 		// actual producer which knows the exact UAV view bytes.
@@ -1057,6 +1062,7 @@ bool AcquirePreSkinOutputResizeCacheEntry(
 			}
 			if (oldest != gPreSkinOutputResizeCache.end()) {
 				releaseEntry = oldest->second;
+				gPreSkinOutputResizeCacheLastPresent.erase(oldest->first);
 				gPreSkinOutputResizeCache.erase(oldest);
 				BumpPreSkinOutputResizeCacheGeneration();
 				BumpPreSkinOutputResizeEvictEpoch();
@@ -1080,6 +1086,7 @@ bool AcquirePreSkinOutputResizeCacheEntry(
 		}
 		entry.useSerial = ++gPreSkinOutputResizeCacheUseSerial;
 		cached = gPreSkinOutputResizeCache.emplace(key, entry).first;
+		gPreSkinOutputResizeCacheLastPresent[key] = DX12RuntimeState::GetPresentCount();
 		InterlockedExchange(&gHasPreSkinOutputResizeCacheEntriesFast, 1);
 		// Mirror the new entry's readable window for the lock-free IA bind gate.
 		// The extent is fixed for the entry's lifetime except for the
@@ -1515,6 +1522,7 @@ bool DX12ModResolvePreSkinOutputResizeCacheByGpuVa(
 	binding->transitionToVertex = false;
 	binding->stateBefore = D3D12_RESOURCE_STATE_COMMON;
 	bestEntry->useSerial = ++gPreSkinOutputResizeCacheUseSerial;
+	gPreSkinOutputResizeCacheLastPresent[*bestKey] = DX12RuntimeState::GetPresentCount();
 	TrackPreSkinOutputResizeCacheEntryUse(bestEntry, commandListIdentity);
 	ReleaseSRWLockExclusive(&gPreSkinOutputResizeCacheLock);
 
@@ -1801,6 +1809,8 @@ void DX12ModTrackPreSkinOutputResizeCacheUse(
 				continue;
 			TrackPreSkinOutputResizeCacheEntryUse(
 				&exclusiveEntry, identity);
+			gPreSkinOutputResizeCacheLastPresent[exclusiveItem.first] =
+				DX12RuntimeState::GetPresentCount();
 			break;
 		}
 		ReleaseSRWLockExclusive(&gPreSkinOutputResizeCacheLock);
@@ -2026,9 +2036,70 @@ bool DX12ModNeedsCommandListSubmissionNotifications()
 }
 
 
+static void EvictIdlePreSkinOutputResizeCacheEntries(LONG curPresent)
+{
+	if (InterlockedCompareExchange(&gHasPreSkinOutputResizeCacheEntriesFast, 0, 0) == 0)
+		return;
+	std::vector<DX12PreSkinOutputResizeCacheEntry> releaseEntries;
+	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gPreSkinOutputResizeCacheLock, "Lock.outputResizeCacheExclusive");
+	for (auto it = gPreSkinOutputResizeCache.begin();
+	     it != gPreSkinOutputResizeCache.end();) {
+		auto lastIt = gPreSkinOutputResizeCacheLastPresent.find(it->first);
+		if (lastIt == gPreSkinOutputResizeCacheLastPresent.end()) {
+			gPreSkinOutputResizeCacheLastPresent.emplace(it->first, curPresent);
+			++it;
+			continue;
+		}
+		const LONG lastUsed = lastIt->second;
+		const bool idleExpired =
+			lastUsed >= 0 && curPresent > lastUsed &&
+			(curPresent - lastUsed) >= PreSkinOutputResizeCacheIdlePresentLimit;
+		if (idleExpired && IsPreSkinOutputResizeCacheEntryReusable(it->second)) {
+			releaseEntries.push_back(it->second);
+			gPreSkinOutputResizeCacheLastPresent.erase(lastIt);
+			it = gPreSkinOutputResizeCache.erase(it);
+		} else {
+			++it;
+		}
+	}
+	if (!releaseEntries.empty()) {
+		const bool hasEntries = !gPreSkinOutputResizeCache.empty();
+		InterlockedExchange(&gHasPreSkinOutputResizeCacheEntriesFast, hasEntries ? 1 : 0);
+		ClearPreSkinOutputResizeCacheRangesLocked();
+		for (const auto &item : gPreSkinOutputResizeCache) {
+			PublishPreSkinOutputResizeCacheRangeLocked(
+				item.second.originalGpuVa,
+				PreSkinOutputResizeCacheRangeWidth(item.second, item.first.requiredByteWidth));
+		}
+		BumpPreSkinOutputResizeCacheGeneration();
+		BumpPreSkinOutputResizeEvictEpoch();
+	}
+	ReleaseSRWLockExclusive(&gPreSkinOutputResizeCacheLock);
+	if (releaseEntries.empty())
+		return;
+	if (tlsPreSkinResizeResolve.vertexResource) {
+		tlsPreSkinResizeResolve.vertexResource->Release();
+		tlsPreSkinResizeResolve.vertexResource = nullptr;
+	}
+	tlsPreSkinResizeResolve.generation = 0;
+	for (DX12PreSkinOutputResizeCacheEntry &entry : releaseEntries)
+		ReleasePreSkinOutputResizeCacheEntry(&entry);
+}
+
+
 void DX12ModRunPresentMaintenance()
 {
 	DX12CollectRetiredPipelines();
+	const LONG curPresent = DX12RuntimeState::GetPresentCount();
+	static std::atomic<LONG> sLastIdleCacheSweepPresent{-1};
+	LONG lastSweep = sLastIdleCacheSweepPresent.load(std::memory_order_acquire);
+	if (lastSweep < 0 || curPresent < lastSweep || curPresent - lastSweep >= 60) {
+		if (sLastIdleCacheSweepPresent.compare_exchange_strong(
+				lastSweep, curPresent, std::memory_order_acq_rel)) {
+			EvictIdlePreSkinOutputResizeCacheEntries(curPresent);
+			DX12EvictIdlePersistentCopyBuffers(static_cast<UINT64>(curPresent >= 0 ? curPresent : 0));
+		}
+	}
 	if (gHasRetiredPreSkinObjectsFast == 0)
 		return;
 	DX12PreSkinReleaseBatch releaseBatch;
