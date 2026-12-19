@@ -784,8 +784,8 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			const auto gpu = MarkGpu(DX12GpuTimeline::Kind::Draw, VertexCountPerInstance, InstanceCount);
 			DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::Draw);
 			if (DX12Mcp::Tracing.load(std::memory_order_relaxed))
-				DX12Mcp::Record(DX12Mcp::Operation::Draw, mCommandList, nullptr, nullptr,
-					StartVertexLocation, StartInstanceLocation, 0, VertexCountPerInstance, InstanceCount);
+				DX12Mcp::RecordCall(DX12Mcp::Operation::Draw, mCommandList, mRuntimeState,
+					StartVertexLocation, StartInstanceLocation, VertexCountPerInstance, InstanceCount, 0);
 			std::optional<DX12Mcp::LiveCall> capture;
 			if (DX12Mcp::LiveCaptureId.load(std::memory_order_relaxed))
 				capture.emplace(mCommandList, mRuntimeState, mMcpRecording, DX12Mcp::Call::Draw,
@@ -846,9 +846,9 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			const auto &index = ia.indexBuffer;
 			const uint32_t hash = ia.hasIndexBuffer ?
 				DX12HashIaBufferContentView(index.BufferLocation, index.SizeInBytes, 0, index.Format, 0) : 0;
-			DX12Mcp::Record(DX12Mcp::Operation::DrawIndexed, mCommandList, nullptr, nullptr,
-				StartIndexLocation, StartInstanceLocation, 0, IndexCountPerInstance, InstanceCount,
-				static_cast<UINT>(BaseVertexLocation), nullptr, hash);
+			DX12Mcp::RecordCall(DX12Mcp::Operation::DrawIndexed, mCommandList, mRuntimeState,
+				StartIndexLocation, StartInstanceLocation, IndexCountPerInstance, InstanceCount,
+				static_cast<UINT>(BaseVertexLocation), nullptr, nullptr, hash);
 		}
 		std::optional<DX12Mcp::LiveCall> capture;
 		if (DX12Mcp::LiveCaptureId.load(std::memory_order_relaxed))
@@ -902,8 +902,8 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		const auto gpu = MarkGpu(DX12GpuTimeline::Kind::Dispatch, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
 		DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::Dispatch);
 		if (DX12Mcp::Tracing.load(std::memory_order_relaxed))
-			DX12Mcp::Record(DX12Mcp::Operation::Dispatch, mCommandList, nullptr, nullptr,
-				0, 0, 0, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
+			DX12Mcp::RecordCall(DX12Mcp::Operation::Dispatch, mCommandList, mRuntimeState,
+				0, 0, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
 		std::optional<DX12Mcp::LiveCall> capture;
 		if (DX12Mcp::LiveCaptureId.load(std::memory_order_relaxed))
 			capture.emplace(mCommandList, mRuntimeState, mMcpRecording, DX12Mcp::Call::Dispatch,
@@ -2079,10 +2079,11 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			const auto gpu = MarkGpu(DX12GpuTimeline::Kind::ExecuteIndirect, MaxCommandCount, ArgumentBufferOffset, CountBufferOffset);
 			DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::ExecuteIndirect);
 			if (DX12Mcp::Tracing.load(std::memory_order_relaxed))
-				DX12Mcp::Record(DX12Mcp::Operation::ExecuteIndirect, mCommandList,
+				DX12Mcp::RecordCall(DX12Mcp::Operation::ExecuteIndirect, mCommandList, mRuntimeState,
+					ArgumentBufferOffset, CountBufferOffset, MaxCommandCount, 0, 0,
 					DX12WrapperRuntimeUtils::UnwrapResource(pArgumentBuffer),
-					DX12WrapperRuntimeUtils::UnwrapResource(pCountBuffer), ArgumentBufferOffset,
-					CountBufferOffset, 0, MaxCommandCount);
+					DX12WrapperRuntimeUtils::UnwrapResource(pCountBuffer),
+					0, type == DrawCall::DispatchIndirect);
 			std::optional<DX12Mcp::LiveCall> capture;
 			if (DX12Mcp::LiveCaptureId.load(std::memory_order_relaxed)) {
 				capture.emplace(mCommandList, mRuntimeState, mMcpRecording, DX12Mcp::Call::ExecuteIndirect,

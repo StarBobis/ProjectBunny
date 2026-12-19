@@ -2692,6 +2692,245 @@ void TestH758McpShadersAndLiveArmParity(ID3D12Device *device)
 	std::puts("PASS DX12 H7-58 MCP Stable Shader IDs, LIVE_ARM kind=draw/hash/source & COMMON Readback Parity");
 }
 
+unsigned FindLastTraceEventByKind(const std::string &traceListJson, const std::string &kind, bool requireSubmitted)
+{
+	const std::string kindNeedle = "\"kind\":\"" + kind + "\"";
+	unsigned found = 0;
+	size_t pos = 0;
+	while ((pos = traceListJson.find(kindNeedle, pos)) != std::string::npos) {
+		const size_t evPos = traceListJson.rfind("\"event\":", pos);
+		const size_t subPos = traceListJson.find("\"submission\":", pos);
+		if (evPos != std::string::npos && subPos != std::string::npos) {
+			const unsigned evId = static_cast<unsigned>(std::strtoul(traceListJson.c_str() + evPos + 8, nullptr, 10));
+			const unsigned subId = static_cast<unsigned>(std::strtoul(traceListJson.c_str() + subPos + 13, nullptr, 10));
+			if (!requireSubmitted || subId != 0)
+				found = evId;
+		}
+		pos += kindNeedle.size();
+	}
+	return found;
+}
+
+void TestH757McpTraceShaderAndChainParity(ID3D12Device *device)
+{
+	H7GpuContext ctx(device);
+	DX12Mcp::StopTrace();
+	DX12Mcp::LiveStop();
+	DX12HotPathState::Update();
+
+	// Compute pipeline: SRV root descriptor t0 (srcBuf) -> UAV root descriptor u0 (skinnedVb)
+	D3D12_ROOT_PARAMETER csParams[2]{};
+	csParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+	csParams[0].Descriptor = { 0, 0 };
+	csParams[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+	csParams[1].Descriptor = { 0, 0 };
+	D3D12_ROOT_SIGNATURE_DESC csRsDesc{ 2, csParams, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+	ComPtr<ID3DBlob> csRsBlob, rsErr;
+	H7CheckHr(D3D12SerializeRootSignature(&csRsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &csRsBlob, &rsErr), "H7-57 cs RS");
+	ComPtr<ID3D12RootSignature> csRs;
+	H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, csRsBlob->GetBufferPointer(), csRsBlob->GetBufferSize(),
+		IID_PPV_ARGS(&csRs)), "H7-57 create cs RS");
+
+	const char *csSrc = R"(
+		ByteAddressBuffer src : register(t0);
+		RWByteAddressBuffer dst : register(u0);
+		[numthreads(1, 1, 1)]
+		void main() {
+			for (uint i = 0; i < 48; i += 4)
+				dst.Store(i, src.Load(i));
+		}
+	)";
+	auto cs = CompileH7Shader(csSrc, "main", "cs_5_0");
+	D3D12_COMPUTE_PIPELINE_STATE_DESC csPsoDesc{ csRs.Get(), { cs->GetBufferPointer(), cs->GetBufferSize() } };
+	ComPtr<ID3D12PipelineState> csPso;
+	H7CheckHr(ctx.wrappedDevice->CreateComputePipelineState(&csPsoDesc, IID_PPV_ARGS(&csPso)), "H7-57 cs PSO");
+
+	// Graphics pipeline: consumes VB0 (skinnedVb) + IB -> RTV
+	D3D12_ROOT_SIGNATURE_DESC gfxRsDesc{ 0, nullptr, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT };
+	ComPtr<ID3DBlob> gfxRsBlob;
+	H7CheckHr(D3D12SerializeRootSignature(&gfxRsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &gfxRsBlob, &rsErr), "H7-57 gfx RS");
+	ComPtr<ID3D12RootSignature> gfxRs;
+	H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, gfxRsBlob->GetBufferPointer(), gfxRsBlob->GetBufferSize(),
+		IID_PPV_ARGS(&gfxRs)), "H7-57 create gfx RS");
+
+	const char *vsSrc = R"(
+		struct VSIn { float4 pos : POSITION; };
+		float4 main(VSIn i) : SV_Position { return i.pos; }
+	)";
+	const char *psSrc = R"(
+		float4 main() : SV_Target { return float4(0.25, 0.75, 0.5, 1.0); }
+	)";
+	auto vs = CompileH7Shader(vsSrc, "main", "vs_5_0");
+	auto ps = CompileH7Shader(psSrc, "main", "ps_5_0");
+
+	D3D12_INPUT_ELEMENT_DESC ieDesc{};
+	ieDesc.SemanticName = "POSITION";
+	ieDesc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+	ieDesc.InputSlotClass = D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA;
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC gfxPsoDesc{};
+	gfxPsoDesc.pRootSignature = gfxRs.Get();
+	gfxPsoDesc.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
+	gfxPsoDesc.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
+	gfxPsoDesc.InputLayout = { &ieDesc, 1 };
+	gfxPsoDesc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+	gfxPsoDesc.SampleMask = UINT_MAX;
+	gfxPsoDesc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+	gfxPsoDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+	gfxPsoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+	gfxPsoDesc.NumRenderTargets = 1;
+	gfxPsoDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+	gfxPsoDesc.SampleDesc.Count = 1;
+	ComPtr<ID3D12PipelineState> gfxPso;
+	H7CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&gfxPsoDesc, IID_PPV_ARGS(&gfxPso)), "H7-57 gfx PSO");
+
+	DX12PsoShaderInfo csInfo{}, gfxInfo{};
+	H7Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(csPso.Get()), &csInfo) &&
+		csInfo.hasCS, "H7-57 CS shader hash available");
+	H7Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(gfxPso.Get()), &gfxInfo) &&
+		gfxInfo.hasPS, "H7-57 PS shader hash available");
+	const std::string csHashHex = HexHash64(csInfo.cs);
+	const std::string psHashHex = HexHash64(gfxInfo.ps);
+
+	const float verts[12] = { -1.0f, -1.0f, 0.0f, 1.0f, 3.0f, -1.0f, 0.0f, 1.0f, -1.0f, 3.0f, 0.0f, 1.0f };
+	ComPtr<ID3D12Resource> uploadSrc = CreateH7UploadBuffer(ctx.wrappedDevice.Get(), sizeof(verts), verts);
+	D3D12_HEAP_PROPERTIES defaultHeap{ D3D12_HEAP_TYPE_DEFAULT };
+	D3D12_RESOURCE_DESC bufDesc{};
+	bufDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+	bufDesc.Width = 64;
+	bufDesc.Height = 1;
+	bufDesc.DepthOrArraySize = 1;
+	bufDesc.MipLevels = 1;
+	bufDesc.SampleDesc.Count = 1;
+	bufDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+	ComPtr<ID3D12Resource> srcBuf;
+	H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &bufDesc,
+		D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&srcBuf)), "H7-57 create srcBuf");
+
+	D3D12_RESOURCE_DESC uavDesc = bufDesc;
+	uavDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+	ComPtr<ID3D12Resource> skinnedVb;
+	H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &uavDesc,
+		D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&skinnedVb)), "H7-57 create skinnedVb");
+
+	const uint16_t indices[3] = { 0, 1, 2 };
+	ComPtr<ID3D12Resource> ibBuf = CreateH7UploadBuffer(ctx.wrappedDevice.Get(), sizeof(indices), indices);
+
+	ComPtr<ID3D12Resource> rt = CreateH7Texture2D(ctx.wrappedDevice.Get(), 16, 16,
+		DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+	D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	ComPtr<ID3D12DescriptorHeap> rtvHeap;
+	H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHeapDesc, IID_PPV_ARGS(&rtvHeap)), "H7-57 RTV heap");
+	ctx.wrappedDevice->CreateRenderTargetView(rt.Get(), nullptr, rtvHeap->GetCPUDescriptorHandleForHeapStart());
+
+	const D3D12_VERTEX_BUFFER_VIEW vbv{ skinnedVb->GetGPUVirtualAddress(), sizeof(verts), 16 };
+	const D3D12_INDEX_BUFFER_VIEW ibv{ ibBuf->GetGPUVirtualAddress(), sizeof(indices), DXGI_FORMAT_R16_UINT };
+	const D3D12_VIEWPORT vp{ 0.0f, 0.0f, 16.0f, 16.0f, 0.0f, 1.0f };
+	const D3D12_RECT sc{ 0, 0, 16, 16 };
+	const auto rtvHandle = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+
+	auto runPipeline = [&]() {
+		ctx.Reset();
+		// 1. CopyBufferRegion uploadSrc -> srcBuf
+		ctx.list->CopyBufferRegion(srcBuf.Get(), 0, uploadSrc.Get(), 0, sizeof(verts));
+		D3D12_RESOURCE_BARRIER bSrc{};
+		bSrc.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		bSrc.Transition = { srcBuf.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE };
+		ctx.list->ResourceBarrier(1, &bSrc);
+
+		// 2. Dispatch skinning CS: srcBuf (t0) -> skinnedVb (u0)
+		ctx.list->SetComputeRootSignature(csRs.Get());
+		ctx.list->SetPipelineState(csPso.Get());
+		ctx.list->SetComputeRootShaderResourceView(0, srcBuf->GetGPUVirtualAddress());
+		ctx.list->SetComputeRootUnorderedAccessView(1, skinnedVb->GetGPUVirtualAddress());
+		ctx.list->Dispatch(1, 1, 1);
+
+		// 3. Transition skinnedVb UAV -> VERTEX_AND_CONSTANT_BUFFER
+		D3D12_RESOURCE_BARRIER bSkin{};
+		bSkin.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		bSkin.Transition = { skinnedVb.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER };
+		ctx.list->ResourceBarrier(1, &bSkin);
+
+		// 4. DrawIndexed consuming skinnedVb + ibBuf
+		ctx.list->SetGraphicsRootSignature(gfxRs.Get());
+		ctx.list->SetPipelineState(gfxPso.Get());
+		ctx.list->RSSetViewports(1, &vp);
+		ctx.list->RSSetScissorRects(1, &sc);
+		ctx.list->OMSetRenderTargets(1, &rtvHandle, FALSE, nullptr);
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->IASetVertexBuffers(0, 1, &vbv);
+		ctx.list->IASetIndexBuffer(&ibv);
+		ctx.list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+		ctx.ExecuteAndWait();
+	};
+
+	// Test 1: TRACE_ARM shader=<csHash> filters strictly to Dispatch events matching csHash
+	{
+		const std::string arm = DX12Mcp::DispatchForAudit("TRACE_ARM\t2\t0\t0\tshader=" + csHashHex);
+		const size_t tidPos = arm.find("\"trace_id\":");
+		H7Require(tidPos != std::string::npos, "H7-57 TRACE_ARM shader=<cs> armed");
+		const UINT64 tid = std::strtoull(arm.c_str() + tidPos + 11, nullptr, 10);
+		runPipeline();
+		DX12Mcp::DispatchForAudit("TRACE_CANCEL");
+		const std::string list = DX12Mcp::DispatchForAudit("TRACE_LIST\t" + std::to_string(tid) + "\t0");
+		H7Require(list.find("\"kind\":\"dispatch\"") != std::string::npos &&
+			list.find("\"cs\":\"" + csHashHex + "\"") != std::string::npos &&
+			list.find("\"kind\":\"draw_indexed\"") == std::string::npos &&
+			list.find("\"kind\":\"copy_buffer\"") == std::string::npos,
+			"H7-57 TRACE_ARM shader=<cs> captures only matching CS Dispatch events");
+	}
+
+	// Test 2: TRACE_ARM shader=<psHash> filters strictly to DrawIndexed events matching psHash
+	{
+		const std::string arm = DX12Mcp::DispatchForAudit("TRACE_ARM\t2\t0\t0\tshader=" + psHashHex);
+		const size_t tidPos = arm.find("\"trace_id\":");
+		H7Require(tidPos != std::string::npos, "H7-57 TRACE_ARM shader=<ps> armed");
+		const UINT64 tid = std::strtoull(arm.c_str() + tidPos + 11, nullptr, 10);
+		runPipeline();
+		DX12Mcp::DispatchForAudit("TRACE_CANCEL");
+		const std::string list = DX12Mcp::DispatchForAudit("TRACE_LIST\t" + std::to_string(tid) + "\t0");
+		H7Require(list.find("\"kind\":\"draw_indexed\"") != std::string::npos &&
+			list.find("\"ps\":\"" + psHashHex + "\"") != std::string::npos &&
+			list.find("\"kind\":\"dispatch\"") == std::string::npos,
+			"H7-57 TRACE_ARM shader=<ps> captures only matching PS DrawIndexed events");
+	}
+
+	// Test 3: TRACE_CHAIN reconstructs CopyBuffer -> Dispatch (UAV) -> DrawIndexed (VB) across Transition barriers
+	{
+		const std::string arm = DX12Mcp::DispatchForAudit("TRACE_ARM\t2\t0\t0");
+		const size_t tidPos = arm.find("\"trace_id\":");
+		H7Require(tidPos != std::string::npos, "H7-57 unfiltered TRACE_ARM armed");
+		const UINT64 tid = std::strtoull(arm.c_str() + tidPos + 11, nullptr, 10);
+		runPipeline();
+		DX12Mcp::DispatchForAudit("TRACE_CANCEL");
+		const std::string list = DX12Mcp::DispatchForAudit("TRACE_LIST\t" + std::to_string(tid) + "\t0");
+		const unsigned copyEv = FindLastTraceEventByKind(list, "copy_buffer", true);
+		const unsigned dispEv = FindLastTraceEventByKind(list, "dispatch", true);
+		const unsigned drawEv = FindLastTraceEventByKind(list, "draw_indexed", true);
+		H7Require(copyEv > 0 && dispEv > copyEv && drawEv > dispEv,
+			"H7-57 trace recorded submitted copy_buffer, dispatch, and draw_indexed in order");
+
+		const std::string chain = DX12Mcp::DispatchForAudit(
+			"TRACE_CHAIN\t" + std::to_string(tid) + "\t" + std::to_string(drawEv));
+		const std::string edgeDispToDraw = "{\"from\":" + std::to_string(dispEv) + ",\"to\":" + std::to_string(drawEv) + "}";
+		const std::string edgeCopyToDisp = "{\"from\":" + std::to_string(copyEv) + ",\"to\":" + std::to_string(dispEv) + "}";
+		const bool chainOk = chain.find("\"anchor\":" + std::to_string(drawEv)) != std::string::npos &&
+			chain.find(edgeDispToDraw) != std::string::npos &&
+			chain.find(edgeCopyToDisp) != std::string::npos;
+		if (!chainOk)
+			std::fprintf(stderr, "H7-57 chain mismatch copy=%u disp=%u draw=%u chain=%s\n", copyEv, dispEv, drawEv, chain.c_str());
+		H7Require(chainOk,
+			"H7-57 TRACE_CHAIN reconstructs causal CopyBuffer -> Dispatch -> DrawIndexed lineage across Transition barriers");
+	}
+
+	DX12Mcp::StopTrace();
+	DX12HotPathState::Update();
+	ctx.DumpDebugMessages();
+	H7Require(ctx.debugErrorCount == 0, "H7-57 zero D3D12 debug layer errors");
+	std::puts("PASS DX12 H7-57 MCP TRACE_ARM Shader Filter & TRACE_CHAIN Draw/Dispatch Causal Lineage Parity");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -2751,6 +2990,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-58-mcp-shaders-and-live-arm") == 0) {
 		TestH758McpShadersAndLiveArmParity(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-57-mcp-trace-shader-and-chain") == 0) {
+		TestH757McpTraceShaderAndChainParity(device);
 		return true;
 	}
 	return false;

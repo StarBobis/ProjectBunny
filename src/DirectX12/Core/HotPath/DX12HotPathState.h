@@ -165,7 +165,8 @@ public:
 				(modFlags & DX12_MOD_HOT_IA_RESIDENT_STATE) != 0;
 			state.drawSrvSlotReplacement =
 				(modFlags & DX12_MOD_HOT_DRAW_SRV_SLOT_REPLACEMENT) != 0;
-			state.liveReadback = DX12Mcp::LiveCaptureId.load(std::memory_order_relaxed) != 0;
+			state.liveReadback = DX12Mcp::LiveCaptureId.load(std::memory_order_relaxed) != 0 ||
+				DX12Mcp::Tracing.load(std::memory_order_relaxed);
 			state.skinProbe = DX12Mcp::SkinProbeActive.load(std::memory_order_relaxed);
 			state.customCompute = (modFlags & DX12_MOD_HOT_CUSTOM_COMPUTE) != 0;
 			state.iaBufferRegion = (modFlags & DX12_MOD_HOT_IA_BUFFER_REGION) != 0;

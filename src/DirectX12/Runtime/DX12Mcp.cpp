@@ -565,12 +565,18 @@ std::string Dispatch(std::string_view request, IDXGISwapChain *swapChain)
 				return Error("Unknown TRACE_ARM filter key.");
 			}
 		}
-		return ArmTrace(offset, argument != 0, flag != 0, filter);
+		auto result = ArmTrace(offset, argument != 0, flag != 0, filter);
+		DX12HotPathState::Update();
+		DX12CommandListRuntime::BumpTrackingGeneration();
+		return result;
 	}
 	if (command == "TRACE_STATUS" && fields.size() == 1)
 		return TraceStatus();
-	if (command == "TRACE_CANCEL" && fields.size() == 1)
-		return StopTrace();
+	if (command == "TRACE_CANCEL" && fields.size() == 1) {
+		auto result = StopTrace();
+		DX12HotPathState::Update();
+		return result;
+	}
 	if (command == "TRACE_LIST" && fields.size() == 3 && Number(fields[1], id) && unsignedArg(2, offset))
 		return TraceEvents(id, offset);
 	if (command == "TRACE_EVENT" && fields.size() == 3 && Number(fields[1], id) && unsignedArg(2, offset))

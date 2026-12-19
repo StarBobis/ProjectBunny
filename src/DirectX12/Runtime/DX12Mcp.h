@@ -7,9 +7,11 @@
 #include <string_view>
 
 struct ID3D12CommandList;
+struct ID3D12GraphicsCommandList;
 struct IDXGISwapChain;
 struct ID3D12CommandQueue;
 struct ID3D12Resource;
+class DX12SimulateContext;
 
 namespace DX12Mcp
 {
@@ -54,6 +56,10 @@ void Record(Operation operation, const void *list = nullptr, const void *resourc
 	const void *source = nullptr, UINT64 offset = 0, UINT64 sourceOffset = 0, UINT64 size = 0,
 	UINT64 arg0 = 0, UINT64 arg1 = 0, UINT64 arg2 = 0, const void *sample = nullptr,
 	uint32_t indexHash = 0);
+void RecordCall(Operation operation, ID3D12GraphicsCommandList *list, const DX12SimulateContext &runtime,
+	UINT64 offset = 0, UINT64 sourceOffset = 0, UINT64 arg0 = 0, UINT64 arg1 = 0, UINT64 arg2 = 0,
+	const void *resource = nullptr, const void *source = nullptr, uint32_t indexHash = 0,
+	bool isComputeIndirect = false);
 struct TraceFilter
 {
 	bool hasOperation = false;

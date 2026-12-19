@@ -1,3 +1,4 @@
+#include "DX12Presentation.h"
 #include "Runtime/DX12Mcp.h"
 
 #include <d3d12.h>
@@ -30,6 +31,11 @@ struct Event
 	unsigned submission = 0;
 	unsigned sample = 0;
 	uint32_t indexHash = 0;
+	UINT64 vs = 0;
+	UINT64 ps = 0;
+	UINT64 cs = 0;
+	std::vector<const void *> reads;
+	std::vector<const void *> writes;
 	std::array<void *, 12> stack{};
 	USHORT stackSize = 0;
 };
@@ -74,18 +80,91 @@ std::string SymbolizeFrame(void *address)
 	return buf;
 }
 
+void PushUniquePointer(std::vector<const void *> &vec, const void *ptr)
+{
+	if (!ptr)
+		return;
+	if (std::find(vec.begin(), vec.end(), ptr) == vec.end())
+		vec.push_back(ptr);
+}
+
+std::string Hex64(UINT64 value)
+{
+	char text[17];
+	sprintf_s(text, "%016llx", static_cast<unsigned long long>(value));
+	return Quote(text);
+}
+
+bool ContainsPointer(const std::vector<const void *> &vec, const void *ptr)
+{
+	return ptr && std::find(vec.begin(), vec.end(), ptr) != vec.end();
+}
+
 bool MatchesActiveFilter(
-	Operation operation, const void *resource, const void *source, UINT64 arg0, uint32_t indexHash)
+	Operation operation, const void *resource, const void *source, UINT64 arg0, uint32_t indexHash,
+	UINT64 vs = 0, UINT64 ps = 0, UINT64 cs = 0,
+	const std::vector<const void *> *reads = nullptr,
+	const std::vector<const void *> *writes = nullptr)
 {
 	if (activeFilter.hasOperation && operation != activeFilter.operation)
 		return false;
-	if (activeFilter.resource && resource != activeFilter.resource && source != activeFilter.resource)
-		return false;
+	if (activeFilter.resource) {
+		const bool directMatch = (resource == activeFilter.resource || source == activeFilter.resource);
+		const bool readMatch = reads && ContainsPointer(*reads, activeFilter.resource);
+		const bool writeMatch = writes && ContainsPointer(*writes, activeFilter.resource);
+		if (!directMatch && !readMatch && !writeMatch)
+			return false;
+	}
 	if (activeFilter.indexHash && indexHash != activeFilter.indexHash)
 		return false;
-	if (activeFilter.shader && arg0 != activeFilter.shader)
-		return false;
+	if (activeFilter.shader) {
+		const bool shaderMatch =
+			(vs && vs == activeFilter.shader) ||
+			(ps && ps == activeFilter.shader) ||
+			(cs && cs == activeFilter.shader) ||
+			(!vs && !ps && !cs && arg0 == activeFilter.shader);
+		if (!shaderMatch)
+			return false;
+	}
 	return true;
+}
+
+bool IsProducerOperation(Operation op)
+{
+	switch (op) {
+	case Operation::Create:
+	case Operation::Map:
+	case Operation::Unmap:
+	case Operation::UploadSample:
+	case Operation::WriteSubresource:
+	case Operation::CopyBuffer:
+	case Operation::CopyResource:
+	case Operation::CopyTexture:
+	case Operation::Draw:
+	case Operation::DrawIndexed:
+	case Operation::Dispatch:
+	case Operation::ExecuteIndirect:
+	case Operation::DispatchMesh:
+	case Operation::DispatchRays:
+	case Operation::ClearColor:
+	case Operation::ClearDepth:
+		return true;
+	default:
+		return false;
+	}
+}
+
+bool EventProducesResource(const Event &cand, const void *ptr)
+{
+	if (!ptr || !IsProducerOperation(cand.operation))
+		return false;
+	if (ContainsPointer(cand.writes, ptr))
+		return true;
+	if (cand.operation == Operation::Draw || cand.operation == Operation::DrawIndexed ||
+		cand.operation == Operation::Dispatch || cand.operation == Operation::ExecuteIndirect) {
+		return cand.writes.empty() && cand.resource == ptr;
+	}
+	return cand.resource == ptr;
 }
 
 const char *Name(Operation operation)
@@ -183,8 +262,134 @@ std::string DescribeEvent(const Event &event, unsigned id)
 		sprintf_s(hash, "%08x", event.indexHash);
 		result += ",\"ib_hash\":" + Quote(hash);
 	}
+	if (event.vs)
+		result += ",\"vs\":" + Hex64(event.vs);
+	if (event.ps)
+		result += ",\"ps\":" + Hex64(event.ps);
+	if (event.cs)
+		result += ",\"cs\":" + Hex64(event.cs);
+	if (!event.reads.empty()) {
+		result += ",\"reads\":[";
+		for (size_t i = 0; i < event.reads.size(); ++i) {
+			if (i)
+				result += ',';
+			result += Pointer(event.reads[i]);
+		}
+		result += ']';
+	}
+	if (!event.writes.empty()) {
+		result += ",\"writes\":[";
+		for (size_t i = 0; i < event.writes.size(); ++i) {
+			if (i)
+				result += ',';
+			result += Pointer(event.writes[i]);
+		}
+		result += ']';
+	}
 	return result + "}";
 }
+}
+
+void RecordCall(Operation operation, ID3D12GraphicsCommandList *list, const DX12SimulateContext &runtime,
+	UINT64 offset, UINT64 sourceOffset, UINT64 arg0, UINT64 arg1, UINT64 arg2,
+	const void *resource, const void *source, uint32_t indexHash, bool isComputeIndirect)
+{
+	if (!Tracing.load(std::memory_order_relaxed))
+		return;
+	DX12PsoShaderInfo shaders{};
+	DX12GetPipelineStateShaderInfo(runtime.GamePipeline(), &shaders);
+	const UINT64 vs = shaders.hasVS ? shaders.vs : 0;
+	const UINT64 ps = shaders.hasPS ? shaders.ps : 0;
+	const UINT64 cs = shaders.hasCS ? shaders.cs : 0;
+
+	const bool isCompute = (operation == Operation::Dispatch) ||
+		(operation == Operation::ExecuteIndirect && isComputeIndirect);
+	std::vector<const void *> reads;
+	std::vector<const void *> writes;
+
+	if (operation == Operation::ExecuteIndirect) {
+		PushUniquePointer(reads, resource);
+		PushUniquePointer(reads, source);
+	}
+	if (!isCompute) {
+		if (runtime.ia.hasIndexBuffer && runtime.ia.indexBuffer.BufferLocation) {
+			DX12BufferResourceSummary summary{};
+			const UINT64 sz = runtime.ia.indexBuffer.SizeInBytes ? runtime.ia.indexBuffer.SizeInBytes : 1;
+			if (DX12ResolveBufferResourceByGpuVa(runtime.ia.indexBuffer.BufferLocation, sz, &summary))
+				PushUniquePointer(reads, summary.resource);
+		}
+		for (unsigned slot = 0; slot < MaxVertexBufferSlots; ++slot) {
+			if (!runtime.ia.hasVertexBuffer[slot] || !runtime.ia.vertexBuffers[slot].BufferLocation)
+				continue;
+			DX12BufferResourceSummary summary{};
+			const UINT64 sz = runtime.ia.vertexBuffers[slot].SizeInBytes ? runtime.ia.vertexBuffers[slot].SizeInBytes : 1;
+			if (DX12ResolveBufferResourceByGpuVa(runtime.ia.vertexBuffers[slot].BufferLocation, sz, &summary))
+				PushUniquePointer(reads, summary.resource);
+		}
+		for (unsigned slot = 0; slot < D3D12_SO_BUFFER_SLOT_COUNT; ++slot) {
+			if ((runtime.streamOutputMask & (1u << slot)) == 0 || !runtime.streamOutputViews[slot].BufferLocation)
+				continue;
+			DX12BufferResourceSummary summary{};
+			const UINT64 sz = runtime.streamOutputViews[slot].SizeInBytes ? runtime.streamOutputViews[slot].SizeInBytes : 1;
+			if (DX12ResolveBufferResourceByGpuVa(runtime.streamOutputViews[slot].BufferLocation, sz, &summary))
+				PushUniquePointer(writes, summary.resource);
+		}
+		if (const auto &meta = runtime.callerOutputs.Metadata()) {
+			for (size_t i = 0; i < meta->size(); ++i) {
+				if ((*meta)[i].tracked && (*meta)[i].descriptor.resource)
+					PushUniquePointer(writes, (*meta)[i].descriptor.resource);
+			}
+		}
+	}
+	if (list) {
+		const D3D12_DESCRIPTOR_RANGE_TYPE types[3] = {
+			D3D12_DESCRIPTOR_RANGE_TYPE_CBV,
+			D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+			D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+		};
+		for (D3D12_DESCRIPTOR_RANGE_TYPE rangeType : types) {
+			std::vector<DX12CurrentShaderResourceBinding> bindings;
+			DX12BindingTracker::GetCurrentShaderResourceBindings(list, isCompute, rangeType, &bindings);
+			for (const auto &item : bindings) {
+				const void *res = item.hasDescriptor ? item.descriptor.resource : nullptr;
+				if (!res) {
+					const UINT64 addr = item.gpuVirtualAddress ? item.gpuVirtualAddress : item.descriptor.gpuVirtualAddress;
+					const UINT64 bytes = item.descriptor.bufferViewBytes ? item.descriptor.bufferViewBytes :
+						(item.descriptor.cbvSize ? item.descriptor.cbvSize : item.descriptor.viewSize);
+					if (addr) {
+						DX12BufferResourceSummary summary{};
+						if (DX12ResolveBufferResourceByGpuVa(addr, bytes ? bytes : 1, &summary))
+							res = summary.resource;
+					}
+				}
+				if (!res)
+					continue;
+				PushUniquePointer(reads, res);
+				if (rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_UAV)
+					PushUniquePointer(writes, res);
+			}
+		}
+	}
+
+	std::lock_guard lock(traceLock);
+	if (!Tracing.load(std::memory_order_relaxed))
+		return;
+	if (!MatchesActiveFilter(operation, resource, source, arg0, indexHash, vs, ps, cs, &reads, &writes))
+		return;
+	if (events.size() == MaxEvents) {
+		++dropped;
+		return;
+	}
+	Event event{operation, list, resource, source, offset, sourceOffset, 0, arg0, arg1, arg2};
+	event.indexHash = indexHash;
+	event.vs = vs;
+	event.ps = ps;
+	event.cs = cs;
+	event.reads = std::move(reads);
+	event.writes = std::move(writes);
+	const unsigned id = Append(std::move(event));
+	if (list && id)
+		recordings[list].push_back(id);
 }
 
 void Record(Operation operation, const void *list, const void *resource, const void *source,
@@ -339,7 +544,8 @@ std::string TraceChain(UINT64 id, unsigned event)
 	if (!id || id != traceId || !event || event > events.size())
 		return Error("Unknown trace or event ID.");
 	// Walk backwards from the anchor event to collect causal lineage edges
-	// (shared resource / source buffers and command-list submission parents).
+	// across CPU uploads, copies, UAV/SO/RT producers, Draw/Dispatch consumers,
+	// and command-list submission parents.
 	constexpr size_t kMaxChainNodes = 64;
 	std::vector<unsigned> queue;
 	std::unordered_map<unsigned, bool> seen;
@@ -347,34 +553,54 @@ std::string TraceChain(UINT64 id, unsigned event)
 	queue.push_back(event);
 	seen[event] = true;
 
+	auto addEdge = [&](unsigned producerId, unsigned consumerId) {
+		for (const auto &existing : edges) {
+			if (existing.first == producerId && existing.second == consumerId)
+				return;
+		}
+		edges.emplace_back(producerId, consumerId);
+		if (seen.size() < kMaxChainNodes && seen.emplace(producerId, true).second)
+			queue.push_back(producerId);
+	};
+
 	for (size_t cursor = 0; cursor < queue.size() && seen.size() < kMaxChainNodes; ++cursor) {
 		const unsigned curId = queue[cursor];
 		const Event &cur = events[curId - 1];
-		const void *wantedA = cur.source;
-		const void *wantedB = cur.resource;
-		const void *wantedList = cur.list;
+		std::vector<const void *> wantedResources;
+		PushUniquePointer(wantedResources, cur.source);
+		for (const void *r : cur.reads)
+			PushUniquePointer(wantedResources, r);
+		if (cur.operation != Operation::Submit && cur.operation != Operation::Create)
+			PushUniquePointer(wantedResources, cur.resource);
 
-		auto linkIfNew = [&](unsigned producerId) {
-			edges.emplace_back(producerId, curId);
-			if (seen.size() < kMaxChainNodes && seen.emplace(producerId, true).second)
-				queue.push_back(producerId);
-		};
+		std::vector<bool> found(wantedResources.size(), false);
+		size_t remainingWanted = wantedResources.size();
+		bool foundListOrigin = (cur.list == nullptr || cur.submission == 0);
 
-		bool foundSource = (wantedA == nullptr);
-		bool foundResource = (wantedB == nullptr);
-		bool foundListOrigin = (wantedList == nullptr || cur.submission == 0);
-
-		for (unsigned prev = curId - 1; prev >= 1 && (!foundSource || !foundResource || !foundListOrigin); --prev) {
+		for (unsigned prev = curId - 1; prev >= 1 && (remainingWanted > 0 || !foundListOrigin); --prev) {
 			const Event &cand = events[prev - 1];
-			if (!foundSource && wantedA && cand.resource == wantedA) {
-				foundSource = true;
-				linkIfNew(prev);
-			} else if (!foundResource && wantedB && cand.resource == wantedB && cand.operation != Operation::Submit) {
-				foundResource = true;
-				linkIfNew(prev);
-			} else if (!foundListOrigin && cur.submission == prev) {
+			if (!foundListOrigin && cur.submission == prev) {
 				foundListOrigin = true;
-				linkIfNew(prev);
+				addEdge(prev, curId);
+				continue;
+			}
+			// Keep recording-stream vs submitted-stream causality consistent:
+			// a submitted GPU event matches prior submitted GPU events or CPU events
+			// (list == nullptr), while a recording-time event matches recording or CPU events.
+			if (cur.submission != 0 && cand.list != nullptr && cand.submission == 0)
+				continue;
+			if (cur.submission == 0 && cand.submission != 0)
+				continue;
+			if (!remainingWanted)
+				continue;
+			for (size_t wi = 0; wi < wantedResources.size(); ++wi) {
+				if (found[wi])
+					continue;
+				if (EventProducesResource(cand, wantedResources[wi])) {
+					found[wi] = true;
+					--remainingWanted;
+					addEdge(prev, curId);
+				}
 			}
 		}
 	}
