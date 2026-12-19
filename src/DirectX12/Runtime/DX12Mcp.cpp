@@ -322,10 +322,11 @@ std::string Dispatch(std::string_view request, IDXGISwapChain *swapChain)
 			bytes = DX12ProfilingHud::CopyCurrentReport(report, sizeof(report));
 			version = DX12ProfilingHud::CurrentVersion();
 		}
+		const std::string plain = DX12ProfilingHud::StripColumnMarkers(std::string_view(report, bytes));
 		return "{\"version\":" + std::to_string(version) + ",\"mode\":" +
 			Quote(DX12ProfilingHud::ModeName(DX12ProfilingHud::GetMode())) +
 			",\"frozen\":" + (DX12ProfilingHud::IsFrozen() ? "true" : "false") +
-			",\"text\":" + Quote(std::string_view(report, bytes)) + "}";
+			",\"text\":" + Quote(plain) + "}";
 	}
 	if (command == "PROFILE_BEGIN" && fields.size() == 1) {
 		char report[DX12ProfilingHud::kTextBytes]{};
@@ -334,7 +335,7 @@ std::string Dispatch(std::string_view request, IDXGISwapChain *swapChain)
 		profileSnapshot.version = DX12ProfilingHud::CurrentVersion();
 		profileSnapshot.mode = DX12ProfilingHud::ModeName(DX12ProfilingHud::GetMode());
 		profileSnapshot.frozen = DX12ProfilingHud::IsFrozen();
-		profileSnapshot.text.assign(report, bytes);
+		profileSnapshot.text = DX12ProfilingHud::StripColumnMarkers(std::string_view(report, bytes));
 		return DescribeProfileSnapshot(profileSnapshot);
 	}
 	if (command == "PROFILE_META" && fields.size() == 2 && Number(fields[1], id)) {

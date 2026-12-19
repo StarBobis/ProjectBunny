@@ -559,6 +559,43 @@ public:
 		return copy;
 	}
 
+	// Removes the internal 0x01..0x03 column-layout control bytes used by the
+	// on-screen NativeOverlay renderer, replacing intra-line column breaks with
+	// a plain-text separator (" | ") for log files and MCP text export.
+	static std::string StripColumnMarkers(std::string_view raw)
+	{
+		std::string out;
+		out.reserve(raw.size() + 64);
+		bool lineHasText = false;
+		bool pendingSep = false;
+		for (char ch : raw) {
+			const unsigned char u = static_cast<unsigned char>(ch);
+			if (u >= DX12ProfilingLayout::kColumnMark &&
+				u < DX12ProfilingLayout::kColumnMark + DX12ProfilingLayout::kColumnCount) {
+				if (lineHasText)
+					pendingSep = true;
+				continue;
+			}
+			if (ch == '\r') {
+				out.push_back('\r');
+				continue;
+			}
+			if (ch == '\n') {
+				out.push_back('\n');
+				lineHasText = false;
+				pendingSep = false;
+				continue;
+			}
+			if (pendingSep) {
+				out.append(" | ");
+				pendingSep = false;
+			}
+			out.push_back(ch);
+			lineHasText = true;
+		}
+		return out;
+	}
+
 	static void RecordCommandListSample(std::wstring_view name, LONG64 us)
 	{
 		if (!IsCommandProfilingActive() || name.empty())

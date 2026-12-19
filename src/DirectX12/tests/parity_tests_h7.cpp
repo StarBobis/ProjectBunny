@@ -2164,6 +2164,129 @@ void TestH756McpTextureDHashMultiSlotParity(ID3D12Device *device)
 	std::puts("PASS DX12 H7-56 MCP TEXTURE_DHASH True Multi-Slot Capture Parity");
 }
 
+bool ContainsColumnMarkers(std::string_view text)
+{
+	for (char ch : text) {
+		const unsigned char u = static_cast<unsigned char>(ch);
+		if (u >= DX12ProfilingLayout::kColumnMark &&
+			u < DX12ProfilingLayout::kColumnMark + DX12ProfilingLayout::kColumnCount)
+			return true;
+	}
+	return false;
+}
+
+void TestH751ProfilingPlainExportParity(ID3D12Device *device)
+{
+	(void)device;
+	std::error_code ec;
+	const auto dir = std::filesystem::temp_directory_path() / "pb_dx12_h7_51_prof_plain";
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	if (DX12ProfilingHud::IsFrozen())
+		DX12ProfilingHud::ToggleFreeze();
+	DX12ProfilingHud::SetMode(DX12ProfilingHud::Mode::Overview);
+
+	// 1. Construct a multi-column report containing real 0x01/0x02/0x03 markers
+	// including empty middle column, leading col1-only line, and trailing empty marker.
+	const std::string taggedReport =
+		"Header Full Width\n"
+		"\x01" "ColA" "\x02" "ColB" "\x03" "ColC\n"
+		"\x01" "LeftOnly" "\x02" "\x03" "RightOnly\n"
+		"\x02" "MidOnly\n"
+		"\x01" "Trail" "\x02\n";
+	const std::string expectedPlain =
+		"Header Full Width\n"
+		"ColA | ColB | ColC\n"
+		"LeftOnly | RightOnly\n"
+		"MidOnly\n"
+		"Trail\n";
+
+	DX12ProfilingHud::Publish(taggedReport.data(), taggedReport.size());
+
+	// Overlay transport CopyCurrentReport MUST still keep raw markers intact.
+	char rawCopy[DX12ProfilingHud::kTextBytes]{};
+	const size_t rawLen = DX12ProfilingHud::CopyCurrentReport(rawCopy, sizeof(rawCopy));
+	H7Require(rawLen == taggedReport.size() && std::string_view(rawCopy, rawLen) == taggedReport,
+		"H7-51 CopyCurrentReport preserves raw column markers for NativeOverlay renderer");
+
+	// 2. MCP PROFILE returns stripped plain text with zero 0x01/0x02/0x03 control bytes.
+	const std::string mcpProf = DX12Mcp::DispatchForAudit("PROFILE");
+	H7Require(mcpProf.find("ColA | ColB | ColC") != std::string::npos &&
+		mcpProf.find("LeftOnly | RightOnly") != std::string::npos &&
+		mcpProf.find("MidOnly") != std::string::npos &&
+		mcpProf.find("Trail\\u000a") != std::string::npos,
+		"H7-51 MCP PROFILE formats column segments cleanly");
+	H7Require(!ContainsColumnMarkers(mcpProf) &&
+		mcpProf.find("\\u0001") == std::string::npos &&
+		mcpProf.find("\\u0002") == std::string::npos &&
+		mcpProf.find("\\u0003") == std::string::npos,
+		"H7-51 MCP PROFILE contains zero column marker control bytes or JSON escapes");
+
+	// 3. MCP PROFILE_BEGIN / PROFILE_META / PROFILE_READ stream exact stripped plain text.
+	const std::string profBegin = DX12Mcp::DispatchForAudit("PROFILE_BEGIN");
+	const size_t snapPos = profBegin.find("\"snapshot_id\":");
+	const size_t bytesPos = profBegin.find("\"bytes\":");
+	H7Require(snapPos != std::string::npos && bytesPos != std::string::npos,
+		"H7-51 MCP PROFILE_BEGIN returns metadata");
+	const UINT64 snapId = std::strtoull(profBegin.c_str() + snapPos + 14, nullptr, 10);
+	const UINT64 totalBytes = std::strtoull(profBegin.c_str() + bytesPos + 8, nullptr, 10);
+	H7Require(totalBytes == expectedPlain.size(), "H7-51 PROFILE_BEGIN total_bytes matches stripped length");
+	const std::string profRead = DX12Mcp::DispatchForAudit(
+		"PROFILE_READ\t" + std::to_string(snapId) + "\t0\t" + std::to_string(totalBytes));
+	H7Require(profRead.size() == 1 + expectedPlain.size() && profRead[0] == 'B' &&
+		profRead.substr(1) == expectedPlain && !ContainsColumnMarkers(profRead),
+		"H7-51 PROFILE_READ returns exact stripped plain text");
+
+	// 4. F12 freeze log export strips markers from both synthetic & real DX12ProfilingText::Format output.
+	DX12DiagLog::SetUnbuffered(true);
+	H7Require(DX12DiagLog::ApplyVerbosity(migoto::LogVerbosity::INFO, dir.c_str()),
+		"H7-51 open temp diag log");
+	DX12UiActions::HandleProfilingHudFreeze();
+	H7Require(DX12ProfilingHud::IsFrozen(), "H7-51 freeze toggled on");
+	DX12DiagLog::Close();
+	{
+		std::ifstream ifs(dir / "d3d12_log.txt", std::ios::binary);
+		const std::string logText((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+		H7Require(logText.find("ColA | ColB | ColC") != std::string::npos &&
+			logText.find("LeftOnly | RightOnly") != std::string::npos &&
+			!ContainsColumnMarkers(logText),
+			"H7-51 F12 freeze log contains clean stripped text with zero column markers");
+	}
+	DX12UiActions::HandleProfilingHudFreeze(); // unfreeze
+
+	// Also verify real DX12ProfilingText::Format(Mode::Overview) output has markers before stripping
+	// and zero markers after exporting through MCP PROFILE_BEGIN/READ.
+	DX12ProfilingWindow win{};
+	win.frames = 60;
+	win.frameIntervalUs = 1000000;
+	char realFormatted[DX12ProfilingHud::kTextBytes]{};
+	const size_t realLen = DX12ProfilingText::Format(
+		realFormatted, sizeof(realFormatted), DX12ProfilingHud::Mode::Overview, win, nullptr, 0);
+	H7Require(realLen > 0 && ContainsColumnMarkers(std::string_view(realFormatted, realLen)),
+		"H7-51 real Overview HUD report emits internal column markers");
+	DX12ProfilingHud::Publish(realFormatted, realLen);
+	const std::string realBegin = DX12Mcp::DispatchForAudit("PROFILE_BEGIN");
+	const size_t realSnapPos = realBegin.find("\"snapshot_id\":");
+	const size_t realBytesPos = realBegin.find("\"bytes\":");
+	H7Require(realSnapPos != std::string::npos && realBytesPos != std::string::npos,
+		"H7-51 real Detailed PROFILE_BEGIN succeeds");
+	const UINT64 realSnapId = std::strtoull(realBegin.c_str() + realSnapPos + 14, nullptr, 10);
+	const UINT64 realTotalBytes = std::strtoull(realBegin.c_str() + realBytesPos + 8, nullptr, 10);
+	H7Require(realTotalBytes > 0 && realTotalBytes < realLen + 1024, "H7-51 real Detailed total_bytes valid");
+	const std::string realRead = DX12Mcp::DispatchForAudit(
+		"PROFILE_READ\t" + std::to_string(realSnapId) + "\t0\t" + std::to_string(realTotalBytes));
+	H7Require(realRead.size() == 1 + realTotalBytes && realRead[0] == 'B' &&
+		!ContainsColumnMarkers(realRead.substr(1)),
+		"H7-51 real Detailed HUD export through MCP contains zero column marker bytes");
+
+	DX12ProfilingHud::SetMode(DX12ProfilingHud::Mode::Off);
+	DX12DiagLog::SetUnbuffered(false);
+	DX12DiagLog::ApplyVerbosity(migoto::LogVerbosity::DISABLED);
+	std::filesystem::remove_all(dir, ec);
+	std::puts("PASS DX12 H7-51 Profiling HUD Plain-Text Export & Column-Marker Stripping Parity");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -2215,6 +2338,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-56-mcp-texture-dhash-multislot") == 0) {
 		TestH756McpTextureDHashMultiSlotParity(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-51-profiling-plain-export") == 0) {
+		TestH751ProfilingPlainExportParity(device);
 		return true;
 	}
 	return false;

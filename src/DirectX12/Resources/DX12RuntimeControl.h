@@ -591,9 +591,14 @@ public:
 			char snapshot[DX12ProfilingHud::kTextBytes] = {};
 			const size_t len = DX12ProfilingHud::CopyCurrentReport(snapshot, sizeof(snapshot));
 			if (len > 0) {
-				DX12_LOG_TEXT("*** Profiling HUD frozen (%s) ***\n",
-					DX12ProfilingHud::ModeName(DX12ProfilingHud::GetMode()));
-				DX12DiagLog::EnqueueRawBlock(snapshot, len);
+				std::string plain = DX12ProfilingHud::StripColumnMarkers(std::string_view(snapshot, len));
+				if (!plain.empty()) {
+					if (plain.back() != '\n')
+						plain.push_back('\n');
+					DX12_LOG_TEXT("*** Profiling HUD frozen (%s) ***\n",
+						DX12ProfilingHud::ModeName(DX12ProfilingHud::GetMode()));
+					DX12DiagLog::EnqueueRawBlock(plain.data(), plain.size());
+				}
 			}
 		}
 		DX12OverlayStatusState::SetTemporary(
