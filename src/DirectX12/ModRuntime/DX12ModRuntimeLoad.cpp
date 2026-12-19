@@ -4453,20 +4453,25 @@ bool DX12ModRuntimeLoad(
 		BuildDx12StaticIaReplacementTable(
 			textureOverrides, hasShaderIaTextureOverrideTriggers);
 	staticIaReplacements->reloadGeneration = gReloadGeneration + 1;
-	// Any draw-count-indexed prefilter table makes the "has candidate" answer
-	// count-dependent; publish that before the tables are swapped in below so
-	// the draw path can choose IA-state-level negative caching.
+	const bool hasBufferDimensionRules = std::ranges::any_of(textureOverrides, [](const auto &bucket) {
+		return std::ranges::any_of(bucket.second, [](const Bunny::TextureOverrideConfig &config) {
+			return config.dimensions && config.dimensions->SupportsType(D3D12_RESOURCE_DIMENSION_BUFFER);
+		});
+	});
+	// Any draw-count-indexed prefilter table (or fuzzy buffer dimension rule) makes
+	// the hash-only "has candidate" answer incomplete; publish that before swapping
+	// so the draw path does not short-circuit fuzzy IB/VB overrides.
 	const bool iaPrefilterCountSensitive =
+		hasBufferDimensionRules ||
 		!iaIndexTextureOverridePrefilterByIndexCount.empty() ||
 		!iaAnyVertexTextureOverridePrefilterByVertexCount.empty() ||
 		!iaVertexTextureOverridePrefilterByVertexCount.empty() ||
 		!iaMergedVertexTextureOverridePrefilterByVertexCount.empty();
 	std::shared_ptr<const std::vector<uint32_t>> indexedDrawCandidates;
-	// Hash-zero rules can match a binding without consulting its view hash.
-	// Publish an empty candidate set too when no non-independent IB rule exists
-	// (e.g. all IB rules use match_indexed_draw = 1), so IB-only PSO checks can
-	// prove zero non-independent matches without entering HandleDrawOverrides.
-	if (!iaIndexTextureOverrideIndex.contains(0)) {
+	// Hash-zero rules and fuzzy buffer dimension rules can match an IB without
+	// consulting its view hash. Publish an empty candidate set only when neither
+	// exists, so IB-only PSO checks never reject fuzzy IB buffer overrides.
+	if (!iaIndexTextureOverrideIndex.contains(0) && !hasBufferDimensionRules) {
 		auto hashes = std::make_shared<std::vector<uint32_t>>();
 		hashes->reserve(iaIndexTextureOverrideIndex.size());
 		for (const auto &entry : iaIndexTextureOverrideIndex)
@@ -4546,7 +4551,8 @@ bool DX12ModRuntimeLoad(
 	// Only exact filters consume the texture hash cache maintained on copies.
 	if (commandExecutionRuntimeSnapshot->textureOverridesByHash.empty())
 		requirements.bindingProperties &= ~MigotoCommandVmUtils::TextureFilterProperty;
-	hasIaResidentStateRequirements |= commandExecutionRuntimeSnapshot->hasIndependentIndexedRanges;
+	hasIaResidentStateRequirements |= commandExecutionRuntimeSnapshot->hasIndependentIndexedRanges ||
+		commandExecutionRuntimeSnapshot->hasBufferDimensionRules;
 	BuildDx12PreSkinTextureOverrideIndex(
 		textureOverrides, textureOverrideSectionIds, *commandExecutionRuntimeSnapshot,
 		&preSkinTextureOverrides,

@@ -2155,12 +2155,21 @@ bool DX12CommandListExecutor::SlotHasDrawOverride(const DX12CommandExecutionRunt
 			hash = vertex ? vertex->hash : DX12CommandListRuntime::GetOrBuildCachedVertexViewHash(ia, target.slot);
 		}
 	}
+	const std::unordered_set<std::wstring> *activePreSkinSections = nullptr;
+	const auto matchCsOk = [&](const Bunny::TextureOverrideConfig &cfg) {
+		if (!cfg.hasCsHash)
+			return true;
+		if (!activePreSkinSections)
+			activePreSkinSections = &GetActivePreSkinSectionsSnapshot();
+		return TextureOverrideMatchCsSatisfied(cfg, *activePreSkinSections);
+	};
 	if (hash) {
 		const auto bucket = snapshot.textureOverridesByHash.find(hash);
 		if (bucket != snapshot.textureOverridesByHash.end() &&
 			std::any_of(bucket->second.begin(), bucket->second.end(), [&](const auto &candidate) {
-				return TextureOverrideMatchesDrawContext(*candidate.config, call.VertexCount, call.IndexCount,
-					call.InstanceCount, call.FirstVertex, call.FirstIndex, call.FirstInstance);
+				return candidate.config && matchCsOk(*candidate.config) &&
+					TextureOverrideMatchesDrawContext(*candidate.config, call.VertexCount, call.IndexCount,
+						call.InstanceCount, call.FirstVertex, call.FirstIndex, call.FirstInstance);
 			}))
 			return true;
 	}
@@ -2192,6 +2201,8 @@ bool DX12CommandListExecutor::SlotHasDrawOverride(const DX12CommandExecutionRunt
 					const auto &candidates = snapshot.textureOverridesByUsage[usages[u]];
 					for (const auto &candidate : candidates) {
 						if (!candidate.config || !candidate.config->dimensions)
+							continue;
+						if (!matchCsOk(*candidate.config))
 							continue;
 						if (candidate.config->dimensions->Matches(summary.resourceDesc, resolution, heapType, viewCtx) &&
 							TextureOverrideMatchesDrawContext(*candidate.config, call.VertexCount, call.IndexCount,

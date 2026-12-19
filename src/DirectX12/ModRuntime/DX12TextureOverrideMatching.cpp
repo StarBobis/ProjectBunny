@@ -1135,6 +1135,10 @@ bool HasPotentialIaTextureOverrideCandidateLocked(
 	uint32_t firstInstance,
 	std::vector<size_t> *prefilterScratch)
 {
+	if (const auto *snapshot = LoadTextureOverrideRuntimeSnapshot();
+		snapshot && snapshot->hasBufferDimensionRules) {
+		return true;
+	}
 	std::vector<size_t> localScratch;
 	const std::vector<size_t> *candidateIndexes =
 		FindIaTextureOverridePrefilterCandidatesLocked(
@@ -1224,6 +1228,10 @@ bool DX12ModHasPotentialIaTextureOverrideTargetByCount(
 	uint32_t vertexCount,
 	uint32_t indexCount)
 {
+	if (const auto *snapshot = LoadTextureOverrideRuntimeSnapshot();
+		snapshot && snapshot->hasBufferDimensionRules) {
+		return true;
+	}
 	std::vector<size_t> prefilterScratch;
 	const std::vector<size_t> *candidateIndexes =
 		FindIaTextureOverridePrefilterCandidatesLocked(
@@ -1862,11 +1870,18 @@ bool FindTargetTextureOverride(
 				viewCtx.structureByteStride = iaState.indexView.Format == DXGI_FORMAT_R16_UINT ? 2u :
 					(iaState.indexView.Format == DXGI_FORMAT_R32_UINT ? 4u : 0u);
 				const uint64_t resolution = DX12GetTextureMatchResolution();
+				const std::unordered_set<std::wstring> *activePreSkinSections = nullptr;
 				configs.clear();
 				for (size_t i = 0; i < usageCount; ++i) {
 					for (const auto &triggered : snapshot->textureOverridesByUsage[usages[i]]) {
 						if (!triggered.config || !triggered.config->dimensions)
 							continue;
+						if (triggered.config->hasCsHash) {
+							if (!activePreSkinSections)
+								activePreSkinSections = &GetActivePreSkinSectionsSnapshot();
+							if (!TextureOverrideMatchCsSatisfied(*triggered.config, *activePreSkinSections))
+								continue;
+						}
 						if (!triggered.config->dimensions->Matches(bufSummary.resourceDesc, resolution, heapType, viewCtx))
 							continue;
 						if (!TextureOverrideMatchesDrawContext(*triggered.config,
@@ -1965,11 +1980,18 @@ bool FindTargetTextureOverride(
 				viewCtx.extraBindFlags = static_cast<uint32_t>(CustomResourceBindFlags::VERTEX_BUFFER);
 				viewCtx.structureByteStride = slot->vertexView.StrideInBytes;
 				const uint64_t resolution = DX12GetTextureMatchResolution();
+				const std::unordered_set<std::wstring> *activePreSkinSections = nullptr;
 				configs.clear();
 				for (size_t i = 0; i < usageCount; ++i) {
 					for (const auto &triggered : snapshot->textureOverridesByUsage[usages[i]]) {
 						if (!triggered.config || !triggered.config->dimensions)
 							continue;
+						if (triggered.config->hasCsHash) {
+							if (!activePreSkinSections)
+								activePreSkinSections = &GetActivePreSkinSectionsSnapshot();
+							if (!TextureOverrideMatchCsSatisfied(*triggered.config, *activePreSkinSections))
+								continue;
+						}
 						if (!triggered.config->dimensions->Matches(bufSummary.resourceDesc, resolution, heapType, viewCtx))
 							continue;
 						if (!TextureOverrideMatchesDrawContext(*triggered.config,
@@ -2019,6 +2041,10 @@ bool DX12ModHasAnyPotentialDirectIaTextureOverrideCandidate(
 	    targetPlan.hasDescriptorTargets ||
 	    targetPlan.requireAllIaBuffers ||
 	    !targetPlan.HasIaTargets()) {
+		return true;
+	}
+	if (const auto *snapshot = LoadTextureOverrideRuntimeSnapshot();
+		snapshot && snapshot->hasBufferDimensionRules) {
 		return true;
 	}
 

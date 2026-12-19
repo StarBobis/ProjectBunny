@@ -1805,6 +1805,10 @@ bool DX12ModHasAnyDirectIaTextureOverrideCandidate(
 	    DX12HotPathState::trackRegionHashes.load(std::memory_order_relaxed)) {
 		return true;
 	}
+	if (const auto *snapshot = LoadTextureOverrideRuntimeSnapshot();
+		snapshot && snapshot->hasBufferDimensionRules) {
+		return true;
+	}
 
 	Bunny::CommandListTarget target;
 	target.stage = Bunny::CommandListShaderStage::Unknown;

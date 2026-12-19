@@ -8794,6 +8794,177 @@ void TestH717ExpressionPropertyEdgeParity(ID3D12Device *device)
 	std::printf("PASS parity-h7-17-expression-property-edge-parity\n");
 }
 
+void TestH718FuzzyBufferIaAndMatchCsParity(ID3D12Device *device)
+{
+	H7GpuContext ctx(device);
+	std::error_code ec;
+	const auto dir = std::filesystem::temp_directory_path() / "pb_dx12_h7_18_fuzzy_ia";
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	// Graphics PSO consuming VB0 (float4 POSITION) + IB (R16_UINT).
+	D3D12_ROOT_SIGNATURE_DESC rsDesc{ 0, nullptr, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT };
+	ComPtr<ID3DBlob> rsBlob, errBlob;
+	H7CheckHr(D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, &errBlob), "H7-18 RS");
+	ComPtr<ID3D12RootSignature> gfxRs;
+	H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(), IID_PPV_ARGS(&gfxRs)), "H7-18 create RS");
+
+	auto vsBlob = CompileH7Shader(
+		"struct VSIn { float4 pos : POSITION; };\n"
+		"float4 main(VSIn i) : SV_Position { return i.pos; }\n", "main", "vs_5_0");
+	auto psBlob = CompileH7Shader(
+		"float4 main() : SV_Target { return float4(0.2, 0.8, 0.4, 1.0); }\n", "main", "ps_5_0");
+
+	D3D12_INPUT_ELEMENT_DESC elem = { "POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 };
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC gpd{};
+	gpd.pRootSignature = gfxRs.Get();
+	gpd.VS = { vsBlob->GetBufferPointer(), vsBlob->GetBufferSize() };
+	gpd.PS = { psBlob->GetBufferPointer(), psBlob->GetBufferSize() };
+	gpd.InputLayout = { &elem, 1 };
+	gpd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+	gpd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+	gpd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+	gpd.SampleMask = UINT_MAX;
+	gpd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+	gpd.NumRenderTargets = 1;
+	gpd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+	gpd.SampleDesc.Count = 1;
+	ComPtr<ID3D12PipelineState> psoGfx;
+	H7CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&gpd, IID_PPV_ARGS(&psoGfx)), "H7-18 PSO");
+	DX12PsoShaderInfo infoGfx{};
+	H7Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(psoGfx.Get()), &infoGfx) && infoGfx.ps, "H7-18 ps hash");
+
+	auto rt = CreateH7Texture2D(ctx.wrappedDevice.Get(), 8, 8, DXGI_FORMAT_R8G8B8A8_UNORM,
+		D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+	D3D12_DESCRIPTOR_HEAP_DESC rtvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	ComPtr<ID3D12DescriptorHeap> rtvHeap;
+	H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHd, IID_PPV_ARGS(&rtvHeap)), "H7-18 rtv heap");
+	const auto rtvH = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+	ctx.wrappedDevice->CreateRenderTargetView(rt.Get(), nullptr, rtvH);
+
+	// Matching IA buffers: vb48 (48 bytes = 3 float4 verts), ib12 (12 bytes = 6 uint16 indices).
+	// Control non-matching IA buffers: vb64 (64 bytes), ib16 (16 bytes).
+	const float verts3[12] = { -1,-1,0,1,  3,-1,0,1,  -1,3,0,1 };
+	const float verts4[16] = { -1,-1,0,1,  3,-1,0,1,  -1,3,0,1,  0,0,0,1 };
+	const uint16_t idx6[6] = { 0, 1, 2, 0, 1, 2 };
+	const uint16_t idx8[8] = { 0, 1, 2, 0, 1, 2, 0, 1 };
+	auto vb48 = CreateH7UploadBuffer(ctx.wrappedDevice.Get(), sizeof(verts3), verts3);
+	auto vb64 = CreateH7UploadBuffer(ctx.wrappedDevice.Get(), sizeof(verts4), verts4);
+	auto ib12 = CreateH7UploadBuffer(ctx.wrappedDevice.Get(), sizeof(idx6), idx6);
+	auto ib16 = CreateH7UploadBuffer(ctx.wrappedDevice.Get(), sizeof(idx8), idx8);
+
+	const D3D12_VIEWPORT vp{ 0, 0, 8, 8, 0, 1 };
+	const D3D12_RECT sc{ 0, 0, 8, 8 };
+	auto getG = [](const wchar_t *n) { return MigotoCommandVmUtils::LookupVariable({}, n); };
+
+	// Part 1: Pure fuzzy-buffer TextureOverrides (ZERO exact-hash overrides!) on a direct-checks-only ShaderOverride
+	//         (exercises IaStateNegCache, IaSnapshotDefinitelyAbsent, HasAnyPotentialDirectIa, HasAnyDirectIa,
+	//          FilterIaHashTargetPlanForDrawCounts, and gIndexedDrawCandidates) + match_cs gating!
+	const auto iniPath = dir / L"d3dx.ini";
+	{
+		std::ostringstream ini;
+		ini << "[Constants]\n"
+			<< "global $ib_hits = 0\n"
+			<< "global $vb_hits = 0\n"
+			<< "global $cs_gated_hits = 0\n"
+			<< "[ShaderOverrideDirectIa]\n"
+			<< "hash = " << HexHash64(infoGfx.ps) << "\n"
+			<< "checktextureoverride = ib\n"
+			<< "checktextureoverride = vb0\n"
+			<< "[TextureOverrideFuzzyIb]\n"
+			<< "match_type = Buffer\n"
+			<< "match_usage = dynamic\n"
+			<< "match_byte_width = 12\n"
+			<< "match_bind_flags = +index_buffer\n"
+			<< "$ib_hits = $ib_hits + 1\n"
+			<< "[TextureOverrideFuzzyVb]\n"
+			<< "match_type = Buffer\n"
+			<< "match_usage = dynamic\n"
+			<< "match_byte_width = 48\n"
+			<< "match_bind_flags = +vertex_buffer\n"
+			<< "$vb_hits = $vb_hits + 1\n"
+			<< "[TextureOverrideFuzzyVbUnmatchedCs]\n"
+			<< "match_type = Buffer\n"
+			<< "match_usage = dynamic\n"
+			<< "match_byte_width = 48\n"
+			<< "match_cs = 123456789abcdef0\n"
+			<< "$cs_gated_hits = $cs_gated_hits + 1\n";
+		WriteH7TextFile(iniPath, ini.str());
+	}
+	LoadH7Ini(iniPath, "H7-18 load pure fuzzy IA ini");
+	DX12HotPathState::Update();
+
+	const D3D12_VERTEX_BUFFER_VIEW vbv48{ vb48->GetGPUVirtualAddress(), sizeof(verts3), 16 };
+	const D3D12_VERTEX_BUFFER_VIEW vbv64{ vb64->GetGPUVirtualAddress(), sizeof(verts4), 16 };
+	const D3D12_INDEX_BUFFER_VIEW ibv12{ ib12->GetGPUVirtualAddress(), sizeof(idx6), DXGI_FORMAT_R16_UINT };
+	const D3D12_INDEX_BUFFER_VIEW ibv16{ ib16->GetGPUVirtualAddress(), sizeof(idx8), DXGI_FORMAT_R16_UINT };
+
+	ctx.Reset();
+	ctx.list->OMSetRenderTargets(1, &rtvH, FALSE, nullptr);
+	ctx.list->RSSetViewports(1, &vp);
+	ctx.list->RSSetScissorRects(1, &sc);
+	ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	ctx.list->SetGraphicsRootSignature(gfxRs.Get());
+	ctx.list->SetPipelineState(psoGfx.Get());
+	// Draw 1: matching vb48 + ib12 -> hits both fuzzy IB and fuzzy VB, NOT unmatched match_cs!
+	ctx.list->IASetVertexBuffers(0, 1, &vbv48);
+	ctx.list->IASetIndexBuffer(&ibv12);
+	ctx.list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+	// Draw 2: non-matching vb64 + ib16 -> hits neither!
+	ctx.list->IASetVertexBuffers(0, 1, &vbv64);
+	ctx.list->IASetIndexBuffer(&ibv16);
+	ctx.list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+	ctx.ExecuteAndWait();
+
+	H7Require(getG(L"$ib_hits") == 1.0, "H7-18 direct checktextureoverride=ib matched pure fuzzy buffer rule once");
+	H7Require(getG(L"$vb_hits") == 1.0, "H7-18 direct checktextureoverride=vb0 matched pure fuzzy buffer rule once");
+	H7Require(getG(L"$cs_gated_hits") == 0.0, "H7-18 fuzzy VB TextureOverride with inactive match_cs did not match");
+
+	// Part 2: draw_has_override gate on vb0 respects match_cs on fuzzy buffer TextureOverride.
+	{
+		std::ostringstream ini;
+		ini << "[Rendering]\n"
+			<< "draw_has_override_slots = vb0\n"
+			<< "[Constants]\n"
+			<< "global $gate_saw = -1\n"
+			<< "[ShaderOverrideGate]\n"
+			<< "hash = " << HexHash64(infoGfx.ps) << "\n"
+			<< "$gate_saw = draw_has_override\n"
+			<< "[TextureOverrideFuzzyOnlyUnmatchedCs]\n"
+			<< "match_type = Buffer\n"
+			<< "match_usage = dynamic\n"
+			<< "match_byte_width = 48\n"
+			<< "match_cs = 123456789abcdef0\n"
+			<< "handling = skip\n";
+		WriteH7TextFile(iniPath, ini.str());
+	}
+	LoadH7Ini(iniPath, "H7-18 load draw_has_override match_cs ini");
+	DX12HotPathState::Update();
+
+	ctx.Reset();
+	ctx.list->OMSetRenderTargets(1, &rtvH, FALSE, nullptr);
+	ctx.list->RSSetViewports(1, &vp);
+	ctx.list->RSSetScissorRects(1, &sc);
+	ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	ctx.list->SetGraphicsRootSignature(gfxRs.Get());
+	ctx.list->SetPipelineState(psoGfx.Get());
+	ctx.list->IASetVertexBuffers(0, 1, &vbv48);
+	ctx.list->IASetIndexBuffer(&ibv12);
+	ctx.list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+	ctx.ExecuteAndWait();
+
+	H7Require(getG(L"$gate_saw") == 0.0, "H7-18 draw_has_override rejected fuzzy IA rule with inactive match_cs");
+
+	ctx.DumpDebugMessages();
+	H7Require(ctx.debugErrorCount == 0, "H7-18 WARP fuzzy IA & match_cs test had 0 debug errors");
+
+	ReloadEmptyH7Ini(dir);
+	DX12HotPathState::Update();
+	std::filesystem::remove_all(dir, ec);
+
+	std::printf("PASS parity-h7-18-fuzzy-buffer-ia-and-matchcs\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -8933,6 +9104,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-17-expression-property-edge-parity") == 0) {
 		TestH717ExpressionPropertyEdgeParity(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-18-fuzzy-buffer-ia-and-matchcs") == 0) {
+		TestH718FuzzyBufferIaAndMatchCsParity(device);
 		return true;
 	}
 	return false;
