@@ -4985,11 +4985,8 @@ public:
 				return true;
 			}
 			view = DX12DrawTextureCaptureUtils::ReadDepthTargetReusable(mDevice, mCommandList, (*meta)[idx], action.resource, mReloadGeneration);
-			if (!view) {
-				if (!source->unlessNull && !admission.PreserveOnFailure())
-					ClearNamedResourceBinding(action.resource);
+			if (!view)
 				return true;
-			}
 		} else if (isCopyDesc && (source->target.kind == Bunny::CommandListTargetKind::RenderTarget ||
 			source->target.kind == Bunny::CommandListTargetKind::DepthStencil)) {
 			// copy_desc only needs the output resource descriptor (even if DENY_SHADER_RESOURCE is set).
@@ -5050,8 +5047,6 @@ public:
 		if (needCopyCall) {
 			view = DX12DrawTextureCaptureUtils::Copy(mDevice, mCommandList, *view, mReloadGeneration, source->operation, &action.resource);
 			if (!view) {
-				if (!source->unlessNull && !admission.PreserveOnFailure())
-					ClearNamedResourceBinding(action.resource);
 				DX12_LOG_DEBUG("DX12TextureCopy", "event=copy_unavailable source=%S", action.value.c_str());
 				return true;
 			}
@@ -5316,6 +5311,7 @@ public:
 						slotTarget.rangeEndExpression.clear();
 						Bunny::ResourceCopyAdmission slotAdm(dstLimits[i].get());
 						bool slotAssigned = false;
+						bool preserveOnCopyFailure = false;
 						if (slotTarget.kind == Bunny::CommandListTargetKind::ConstantBuffer) {
 							slotAssigned = DX12CopyCustomComputeConstantBuffer(
 								mDevice, mCommandList, dstNames[i], slotTarget.stage, slotTarget.slot,
@@ -5329,6 +5325,8 @@ public:
 									const auto op = isCopyDesc ? DX12GraphicsTextureSource::Operation::CopyDesc :
 										(isResolveMsaa ? DX12GraphicsTextureSource::Operation::ResolveMsaa : DX12GraphicsTextureSource::Operation::Copy);
 									v = DX12DrawTextureCaptureUtils::Copy(mDevice, mCommandList, *v, mReloadGeneration, op, &dstNames[i]);
+									if (!v || !v->resource)
+										preserveOnCopyFailure = true;
 								}
 								if (v && v->resource && slotAdm.Enter()) {
 									DX12DrawTextureCaptureUtils::Save(dstNames[i], v, mReloadGeneration);
@@ -5341,7 +5339,7 @@ public:
 								mChanged |= slotAssigned;
 							}
 						}
-						if (!slotAssigned && !ref.unlessNull && !slotAdm.PreserveOnFailure())
+						if (!slotAssigned && !preserveOnCopyFailure && !ref.unlessNull && !slotAdm.PreserveOnFailure())
 							ClearNamedResourceBinding(dstNames[i]);
 					}
 					return;
@@ -5464,14 +5462,15 @@ public:
 						std::shared_ptr<const DX12TextureView> v;
 						const bool specialCopy = srcTarget.kind != Bunny::CommandListTargetKind::ShaderResource;
 						if (ReadGraphicsTexture(srcTarget, v, action.sourceCopy && specialCopy && !isResolveMsaa, action.iniNamespace)) {
-							if (v && v->resource && (action.sourceCopy || isCopyDesc || isResolveMsaa)) {
+							const bool hadBoundSource = v && v->resource;
+							if (hadBoundSource && (action.sourceCopy || isCopyDesc || isResolveMsaa)) {
 								const auto op = isCopyDesc ? DX12GraphicsTextureSource::Operation::CopyDesc :
 									(isResolveMsaa ? DX12GraphicsTextureSource::Operation::ResolveMsaa : DX12GraphicsTextureSource::Operation::Copy);
 								if (!specialCopy || isCopyDesc || isResolveMsaa)
 									v = DX12DrawTextureCaptureUtils::Copy(mDevice, mCommandList, *v, mReloadGeneration, op, &dstSlotName);
 							}
 							if (!v || !v->resource) {
-								if (!ref.unlessNull && !slotAdm.PreserveOnFailure())
+								if (!hadBoundSource && !ref.unlessNull && !slotAdm.PreserveOnFailure())
 									ClearNamedResourceBinding(dstSlotName);
 								return;
 							}
@@ -5502,11 +5501,14 @@ public:
 				std::shared_ptr<const DX12TextureView> v;
 				const bool specialCopy = srcTarget.kind != Bunny::CommandListTargetKind::ShaderResource;
 				if (ReadGraphicsTexture(srcTarget, v, action.sourceCopy && specialCopy && !isCopyDesc && !isResolveMsaa, action.iniNamespace)) {
-					if ((action.sourceCopy || isCopyDesc || isResolveMsaa) && (!specialCopy || isCopyDesc || isResolveMsaa) && v && v->resource) {
+					const bool hadBoundSource = v && v->resource;
+					if ((action.sourceCopy || isCopyDesc || isResolveMsaa) && (!specialCopy || isCopyDesc || isResolveMsaa) && hadBoundSource) {
 						const auto op = isCopyDesc ? DX12GraphicsTextureSource::Operation::CopyDesc :
 							(isResolveMsaa ? DX12GraphicsTextureSource::Operation::ResolveMsaa :
 							 DX12GraphicsTextureSource::Operation::Copy);
 						v = DX12DrawTextureCaptureUtils::Copy(mDevice, mCommandList, *v, mReloadGeneration, op);
+						if (!v || !v->resource)
+							return;
 					}
 				}
 				WritePoolSingleTextureView(ref.destination, action.iniNamespace, v, ref.unlessNull);
