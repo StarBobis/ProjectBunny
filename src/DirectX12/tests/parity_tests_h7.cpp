@@ -8965,6 +8965,226 @@ void TestH718FuzzyBufferIaAndMatchCsParity(ID3D12Device *device)
 	std::printf("PASS parity-h7-18-fuzzy-buffer-ia-and-matchcs\n");
 }
 
+void TestH720DenyCpuReadExpandRegionParity(ID3D12Device *device)
+{
+	H7GpuContext ctx(device);
+	std::error_code ec;
+	const auto dir = std::filesystem::temp_directory_path() / "pb_dx12_h7_20_behavior_f10";
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	const auto iniPath = dir / L"d3dx.ini";
+	const std::string iterDenyIni =
+		"[TextureOverrideIterDeny]\n"
+		"match_usage = staging\n"
+		"match_cpu_access_flags = +read\n"
+		"match_byte_width = 96\n"
+		"iteration = 2\n"
+		"deny_cpu_read = 1\n"
+		"[TextureOverrideExpand1D]\n"
+		"match_type = Texture1D\n"
+		"match_width = 8\n"
+		"expand_region_copy = 1\n"
+		"[TextureOverrideExpand3D]\n"
+		"match_type = Texture3D\n"
+		"match_width = 8\n"
+		"match_height = 2\n"
+		"match_depth = 2\n"
+		"expand_region_copy = 1\n";
+
+	WriteH7TextFile(iniPath, iterDenyIni);
+	LoadH7Ini(iniPath, "H7-20 load initial behavior ini");
+	DX12HotPathState::Update();
+
+	// Part 1: iteration = 1 deny_cpu_read survives F10 reload and responds to disable/re-enable reloads.
+	D3D12_HEAP_PROPERTIES rbHeap{ D3D12_HEAP_TYPE_READBACK };
+	D3D12_RESOURCE_DESC rbDesc{};
+	rbDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+	rbDesc.Width = 96;
+	rbDesc.Height = 1;
+	rbDesc.DepthOrArraySize = 1;
+	rbDesc.MipLevels = 1;
+	rbDesc.SampleDesc.Count = 1;
+	rbDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+	ComPtr<ID3D12Resource> rb0, rb1;
+	H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&rbHeap, D3D12_HEAP_FLAG_NONE, &rbDesc,
+		D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rb0)), "H7-20 create rb0 (iter 0)");
+	H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&rbHeap, D3D12_HEAP_FLAG_NONE, &rbDesc,
+		D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rb1)), "H7-20 create rb1 (iter 1)");
+
+	auto checkMapAllowed = [](ID3D12Resource *res) {
+		void *p = nullptr;
+		const HRESULT hr = res->Map(0, nullptr, &p);
+		if (SUCCEEDED(hr)) {
+			D3D12_RANGE empty{ 0, 0 };
+			res->Unmap(0, &empty);
+			return p != nullptr;
+		}
+		return false;
+	};
+	auto checkMapDenied = [](ID3D12Resource *res) {
+		void *p = reinterpret_cast<void *>(0x1);
+		const HRESULT hr = res->Map(0, nullptr, &p);
+		return hr == E_ACCESSDENIED && p == nullptr;
+	};
+
+	H7Require(checkMapAllowed(rb0.Get()), "H7-20 iter 0 buffer Map allowed before reload");
+	H7Require(checkMapDenied(rb1.Get()), "H7-20 iter 1 buffer Map denied before reload");
+
+	// F10 reload #1 (same INI): creation-time iteration=1 deny_cpu_read MUST persist!
+	LoadH7Ini(iniPath, "H7-20 F10 reload #1 (same ini)");
+	H7Require(checkMapAllowed(rb0.Get()), "H7-20 iter 0 buffer Map still allowed after F10 reload");
+	H7Require(checkMapDenied(rb1.Get()), "H7-20 iter 1 buffer Map STILL denied after F10 reload");
+
+	// F10 reload #2 (empty INI): deny_cpu_read disabled -> rb1 allowed!
+	ReloadEmptyH7Ini(dir);
+	H7Require(checkMapAllowed(rb1.Get()), "H7-20 iter 1 buffer Map allowed when F10 reload removes override");
+
+	// F10 reload #3 (restore INI): creation-time iteration=1 metadata re-activates denial on rb1!
+	LoadH7Ini(iniPath, "H7-20 F10 reload #3 (restore ini)");
+	H7Require(checkMapAllowed(rb0.Get()), "H7-20 iter 0 buffer Map still allowed after restore reload");
+	H7Require(checkMapDenied(rb1.Get()), "H7-20 iter 1 buffer Map denied again after restore reload");
+
+	// Part 2: 1D and 3D texture expand_region_copy = 1 verified via real GPU CopyTextureRegion + readback.
+	D3D12_HEAP_PROPERTIES defHeap{ D3D12_HEAP_TYPE_DEFAULT };
+	D3D12_RESOURCE_DESC t1Desc{};
+	t1Desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE1D;
+	t1Desc.Width = 8;
+	t1Desc.Height = 1;
+	t1Desc.DepthOrArraySize = 1;
+	t1Desc.MipLevels = 1;
+	t1Desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	t1Desc.SampleDesc.Count = 1;
+	t1Desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+
+	ComPtr<ID3D12Resource> src1D, dst1D;
+	H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&defHeap, D3D12_HEAP_FLAG_NONE, &t1Desc,
+		D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&src1D)), "H7-20 create src1D");
+	H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&defHeap, D3D12_HEAP_FLAG_NONE, &t1Desc,
+		D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&dst1D)), "H7-20 create dst1D");
+
+	D3D12_RESOURCE_DESC t3Desc{};
+	t3Desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+	t3Desc.Width = 8;
+	t3Desc.Height = 2;
+	t3Desc.DepthOrArraySize = 2;
+	t3Desc.MipLevels = 1;
+	t3Desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	t3Desc.SampleDesc.Count = 1;
+	t3Desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+
+	ComPtr<ID3D12Resource> src3D, dst3D;
+	H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&defHeap, D3D12_HEAP_FLAG_NONE, &t3Desc,
+		D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&src3D)), "H7-20 create src3D");
+	H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&defHeap, D3D12_HEAP_FLAG_NONE, &t3Desc,
+		D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&dst3D)), "H7-20 create dst3D");
+
+	// Prepare upload data: rowPitch = 256, 4 rows (2 height * 2 depth) = 1024 bytes.
+	// Texel x=0 is red (255,0,0,255), x=7 is blue (0,0,255,255), middle x=2..4 is green (0,255,0,255).
+	std::vector<uint8_t> srcData(1024, 0);
+	std::vector<uint8_t> zeroData(1024, 0);
+	for (UINT row = 0; row < 4; ++row) {
+		uint8_t *r = srcData.data() + row * 256u;
+		r[0] = 255; r[3] = 255; // x=0 red
+		for (UINT x = 2; x < 5; ++x) { r[x * 4 + 1] = 255; r[x * 4 + 3] = 255; } // x=2..4 green
+		r[7 * 4 + 2] = 255; r[7 * 4 + 3] = 255; // x=7 blue
+	}
+	auto upSrc = CreateH7UploadBuffer(ctx.wrappedDevice.Get(), srcData.size(), srcData.data());
+	auto upZero = CreateH7UploadBuffer(ctx.wrappedDevice.Get(), zeroData.size(), zeroData.data());
+	auto rb1D = CreateH7ReadbackBuffer(ctx.wrappedDevice.Get(), 256);
+	auto rb3D = CreateH7ReadbackBuffer(ctx.wrappedDevice.Get(), 1024);
+
+	ctx.Reset();
+	// Initialize src1D, dst1D, src3D, dst3D.
+	{
+		D3D12_TEXTURE_COPY_LOCATION d{ src1D.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, { 0 } };
+		D3D12_TEXTURE_COPY_LOCATION s{ upSrc.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {} };
+		s.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, 8, 1, 1, 256 };
+		ctx.list->CopyTextureRegion(&d, 0, 0, 0, &s, nullptr);
+		d.pResource = dst1D.Get();
+		s.pResource = upZero.Get();
+		ctx.list->CopyTextureRegion(&d, 0, 0, 0, &s, nullptr);
+
+		d.pResource = src3D.Get();
+		s.pResource = upSrc.Get();
+		s.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, 8, 2, 2, 256 };
+		ctx.list->CopyTextureRegion(&d, 0, 0, 0, &s, nullptr);
+		d.pResource = dst3D.Get();
+		s.pResource = upZero.Get();
+		ctx.list->CopyTextureRegion(&d, 0, 0, 0, &s, nullptr);
+	}
+	D3D12_RESOURCE_BARRIER bSrc[2]{};
+	bSrc[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+	bSrc[0].Transition = { src1D.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE };
+	bSrc[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+	bSrc[1].Transition = { src3D.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE };
+	ctx.list->ResourceBarrier(2, bSrc);
+
+	// Partial copies [2..5) into DstX=2 -> expand_region_copy=1 expands to [0..8) at DstX=0!
+	{
+		D3D12_BOX box1D{ 2, 0, 0, 5, 1, 1 };
+		D3D12_TEXTURE_COPY_LOCATION d{ dst1D.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, { 0 } };
+		D3D12_TEXTURE_COPY_LOCATION s{ src1D.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, { 0 } };
+		ctx.list->CopyTextureRegion(&d, 2, 0, 0, &s, &box1D);
+
+		D3D12_BOX box3D{ 2, 0, 0, 5, 2, 2 };
+		d.pResource = dst3D.Get();
+		s.pResource = src3D.Get();
+		ctx.list->CopyTextureRegion(&d, 2, 0, 0, &s, &box3D);
+	}
+	D3D12_RESOURCE_BARRIER bDst[2]{};
+	bDst[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+	bDst[0].Transition = { dst1D.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE };
+	bDst[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+	bDst[1].Transition = { dst3D.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE };
+	ctx.list->ResourceBarrier(2, bDst);
+
+	// Copy to readback buffers.
+	{
+		D3D12_TEXTURE_COPY_LOCATION s{ dst1D.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, { 0 } };
+		D3D12_TEXTURE_COPY_LOCATION d{ rb1D.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {} };
+		d.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, 8, 1, 1, 256 };
+		ctx.list->CopyTextureRegion(&d, 0, 0, 0, &s, nullptr);
+
+		s.pResource = dst3D.Get();
+		d.pResource = rb3D.Get();
+		d.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, 8, 2, 2, 256 };
+		ctx.list->CopyTextureRegion(&d, 0, 0, 0, &s, nullptr);
+	}
+	ctx.ExecuteAndWait();
+
+	{
+		void *p = nullptr;
+		D3D12_RANGE rng{ 0, 256 }, empty{ 0, 0 };
+		H7CheckHr(rb1D->Map(0, &rng, &p), "H7-20 map rb1D");
+		const auto *b = static_cast<const uint8_t *>(p);
+		H7Require(b[0] == 255 && b[1] == 0 && b[2] == 0, "H7-20 Texture1D expand_region_copy copied x=0 (red)");
+		H7Require(b[7 * 4] == 0 && b[7 * 4 + 1] == 0 && b[7 * 4 + 2] == 255, "H7-20 Texture1D expand_region_copy copied x=7 (blue)");
+		rb1D->Unmap(0, &empty);
+	}
+	{
+		void *p = nullptr;
+		D3D12_RANGE rng{ 0, 1024 }, empty{ 0, 0 };
+		H7CheckHr(rb3D->Map(0, &rng, &p), "H7-20 map rb3D");
+		const auto *slice1Row1 = static_cast<const uint8_t *>(p) + 3u * 256u; // z=1, y=1
+		H7Require(slice1Row1[0] == 255 && slice1Row1[1] == 0 && slice1Row1[2] == 0,
+			"H7-20 Texture3D expand_region_copy copied x=0 (red) on slice z=1, y=1");
+		H7Require(slice1Row1[7 * 4] == 0 && slice1Row1[7 * 4 + 1] == 0 && slice1Row1[7 * 4 + 2] == 255,
+			"H7-20 Texture3D expand_region_copy copied x=7 (blue) on slice z=1, y=1");
+		rb3D->Unmap(0, &empty);
+	}
+
+	ctx.DumpDebugMessages();
+	H7Require(ctx.debugErrorCount == 0, "H7-20 WARP deny_cpu_read F10 & 1D/3D expand_region_copy had 0 debug errors");
+
+	ReloadEmptyH7Ini(dir);
+	DX12HotPathState::Update();
+	std::filesystem::remove_all(dir, ec);
+
+	std::printf("PASS parity-h7-20-deny-cpu-read-expand-region-f10-and-1d3d\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -9108,6 +9328,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-18-fuzzy-buffer-ia-and-matchcs") == 0) {
 		TestH718FuzzyBufferIaAndMatchCsParity(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-20-deny-cpu-read-expand-region-f10-and-1d3d") == 0) {
+		TestH720DenyCpuReadExpandRegionParity(device);
 		return true;
 	}
 	return false;

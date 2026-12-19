@@ -915,6 +915,12 @@ static bool AdjustBufferResourceDescCommon(D3D12_RESOURCE_DESC *desc, const char
 	return true;
 }
 
+static void ClearPendingCreationBehaviorMeta();
+static void StashPendingCreationBehaviorMeta(
+	const D3D12_RESOURCE_DESC &origDesc, UINT heapType, D3D12_HEAP_FLAGS heapFlags,
+	D3D12_CPU_PAGE_PROPERTY cpuPageProperty,
+	std::vector<std::wstring> &denyIterSections, std::vector<std::wstring> &expandIterSections);
+
 bool DX12ModAdjustResourceDesc(
 	D3D12_RESOURCE_DESC *desc,
 	UINT heapType,
@@ -928,6 +934,8 @@ bool DX12ModAdjustResourceDesc(
 {
 	if (outResult)
 		*outResult = {};
+	if (consumeIteration)
+		ClearPendingCreationBehaviorMeta();
 	if (!desc)
 		return false;
 	if (!DX12HasCreationResourceOverrides() && gHasVertexLimitRaiseConfigs == 0)
@@ -939,6 +947,8 @@ bool DX12ModAdjustResourceDesc(
 	bool formatChanged = false;
 	bool denyCpuRead = false;
 	bool expandRegionCopy = false;
+	std::vector<std::wstring> denyIterSections;
+	std::vector<std::wstring> expandIterSections;
 
 	const auto table = gCreationTextureOverrideTable.load(std::memory_order_acquire);
 	if (table && (!table->exactHashRules.empty() || !table->rules.empty())) {
@@ -948,8 +958,16 @@ bool DX12ModAdjustResourceDesc(
 			const auto &cfg = *rule.config;
 			if (!CreationRuleIterationMatches(rule, consumeIteration))
 				return;
-			denyCpuRead |= cfg.denyCpuRead;
-			expandRegionCopy |= cfg.expandRegionCopy;
+			if (cfg.denyCpuRead) {
+				denyCpuRead = true;
+				if (!cfg.iterations.empty())
+					denyIterSections.push_back(Bunny::IniDocumentText::ToLower(cfg.section));
+			}
+			if (cfg.expandRegionCopy) {
+				expandRegionCopy = true;
+				if (!cfg.iterations.empty())
+					expandIterSections.push_back(Bunny::IniDocumentText::ToLower(cfg.section));
+			}
 			if (!rule.hasDescOverride || abortedDescOverride)
 				return;
 
@@ -1112,6 +1130,8 @@ bool DX12ModAdjustResourceDesc(
 		outResult->denyCpuRead = denyCpuRead;
 		outResult->expandRegionCopy = expandRegionCopy;
 	}
+	if (consumeIteration && (denyCpuRead || expandRegionCopy))
+		StashPendingCreationBehaviorMeta(origDesc, heapType, heapFlags, cpuPageProperty, denyIterSections, expandIterSections);
 	return descChanged;
 }
 
@@ -1164,6 +1184,95 @@ bool DX12ModAdjustBufferResourceDesc1(D3D12_RESOURCE_DESC1 *desc, const char *so
 		desc, 0, D3D12_HEAP_FLAG_NONE, nullptr, nullptr, false, source, nullptr);
 }
 
+namespace {
+
+struct DX12CreatedBehaviorMeta
+{
+	D3D12_RESOURCE_DESC desc{};
+	UINT heapType = 0;
+	D3D12_HEAP_FLAGS heapFlags = D3D12_HEAP_FLAG_NONE;
+	D3D12_CPU_PAGE_PROPERTY cpuPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
+	bool hasCreationMeta = false;
+	bool denyFromIteration = false;
+	bool expandFromIteration = false;
+	std::vector<std::wstring> denyIterationSections;
+	std::vector<std::wstring> expandIterationSections;
+};
+
+std::unordered_map<ID3D12Resource *, DX12CreatedBehaviorMeta> gCreatedResourceBehaviorMetas;
+std::atomic<size_t> gCreatedResourceBehaviorCount{0};
+thread_local DX12CreatedBehaviorMeta tPendingCreationBehaviorMeta;
+
+} // namespace
+
+static void ClearPendingCreationBehaviorMeta()
+{
+	tPendingCreationBehaviorMeta = {};
+}
+
+static void StashPendingCreationBehaviorMeta(
+	const D3D12_RESOURCE_DESC &origDesc, UINT heapType, D3D12_HEAP_FLAGS heapFlags,
+	D3D12_CPU_PAGE_PROPERTY cpuPageProperty,
+	std::vector<std::wstring> &denyIterSections, std::vector<std::wstring> &expandIterSections)
+{
+	tPendingCreationBehaviorMeta = {};
+	tPendingCreationBehaviorMeta.desc = origDesc;
+	tPendingCreationBehaviorMeta.heapType = heapType ? heapType : static_cast<UINT>(D3D12_HEAP_TYPE_DEFAULT);
+	tPendingCreationBehaviorMeta.heapFlags = heapFlags;
+	tPendingCreationBehaviorMeta.cpuPageProperty = cpuPageProperty;
+	tPendingCreationBehaviorMeta.hasCreationMeta = true;
+	tPendingCreationBehaviorMeta.denyFromIteration = !denyIterSections.empty();
+	tPendingCreationBehaviorMeta.expandFromIteration = !expandIterSections.empty();
+	tPendingCreationBehaviorMeta.denyIterationSections = std::move(denyIterSections);
+	tPendingCreationBehaviorMeta.expandIterationSections = std::move(expandIterSections);
+}
+
+static bool MatchesNonIterationCreationBehavior(
+	const DX12CreationTextureOverrideTable &table,
+	const DX12CreatedBehaviorMeta &meta,
+	bool checkDenyCpuRead,
+	bool checkExpandRegionCopy)
+{
+	Bunny::TextureMatchViewContext viewCtx{};
+	if (meta.heapFlags & D3D12_HEAP_FLAG_SHARED)
+		viewCtx.extraMiscFlags |= static_cast<uint32_t>(Bunny::ResourceMiscFlags::Shared);
+	if (meta.heapType == D3D12_HEAP_TYPE_CUSTOM) {
+		viewCtx.hasExtraCpuAccessFlags = true;
+		if (meta.cpuPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK)
+			viewCtx.extraCpuAccessFlags = static_cast<uint32_t>(ResourceCPUAccessFlags::READ) |
+				static_cast<uint32_t>(ResourceCPUAccessFlags::WRITE);
+		else if (meta.cpuPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE)
+			viewCtx.extraCpuAccessFlags = static_cast<uint32_t>(ResourceCPUAccessFlags::WRITE);
+	}
+	Bunny::TextureDimensionMatch::Usage usages[2];
+	const size_t usageCount = Bunny::TextureDimensionMatch::UsagesForResource(
+		meta.heapType, meta.desc, usages, meta.cpuPageProperty);
+	if (usageCount == 0)
+		return false;
+	const uint64_t resolution = DX12GetTextureMatchResolution();
+	for (const auto &rule : table.rules) {
+		if (!rule || !rule->config || !rule->config->dimensions || !rule->config->iterations.empty())
+			continue;
+		const auto &cfg = *rule->config;
+		const bool wantsFlag = (checkDenyCpuRead && cfg.denyCpuRead) ||
+			(checkExpandRegionCopy && cfg.expandRegionCopy);
+		if (!wantsFlag)
+			continue;
+		bool usageMatches = false;
+		for (size_t i = 0; i < usageCount; ++i) {
+			if (cfg.dimensions->usage == usages[i]) {
+				usageMatches = true;
+				break;
+			}
+		}
+		if (!usageMatches)
+			continue;
+		if (cfg.dimensions->Matches(meta.desc, resolution, meta.heapType, viewCtx))
+			return true;
+	}
+	return false;
+}
+
 void DX12ModRecordCreatedResourceBehavior(
 	ID3D12Resource *resource, bool denyCpuRead, bool expandRegionCopy)
 {
@@ -1173,17 +1282,32 @@ void DX12ModRecordCreatedResourceBehavior(
 	auto &entry = gCreatedResourceBehaviors[resource];
 	entry.denyCpuRead |= denyCpuRead;
 	entry.expandRegionCopy |= expandRegionCopy;
+	if (tPendingCreationBehaviorMeta.hasCreationMeta) {
+		auto &meta = gCreatedResourceBehaviorMetas[resource];
+		if (!meta.hasCreationMeta) {
+			meta = std::move(tPendingCreationBehaviorMeta);
+		} else {
+			meta.denyFromIteration |= tPendingCreationBehaviorMeta.denyFromIteration;
+			meta.expandFromIteration |= tPendingCreationBehaviorMeta.expandFromIteration;
+			for (auto &s : tPendingCreationBehaviorMeta.denyIterationSections)
+				meta.denyIterationSections.push_back(std::move(s));
+			for (auto &s : tPendingCreationBehaviorMeta.expandIterationSections)
+				meta.expandIterationSections.push_back(std::move(s));
+		}
+		tPendingCreationBehaviorMeta = {};
+	}
+	gCreatedResourceBehaviorCount.store(gCreatedResourceBehaviors.size(), std::memory_order_release);
 	ReleaseSRWLockExclusive(&gCreatedResourceBehaviorLock);
 }
 
 void DX12ModForgetCreatedResourceBehavior(ID3D12Resource *resource)
 {
-	if (!resource)
-		return;
-	if (!DX12HasDenyCpuReadOverrides() && !DX12HasExpandRegionCopyOverrides())
+	if (!resource || gCreatedResourceBehaviorCount.load(std::memory_order_acquire) == 0)
 		return;
 	AcquireSRWLockExclusive(&gCreatedResourceBehaviorLock);
 	gCreatedResourceBehaviors.erase(resource);
+	gCreatedResourceBehaviorMetas.erase(resource);
+	gCreatedResourceBehaviorCount.store(gCreatedResourceBehaviors.size(), std::memory_order_release);
 	ReleaseSRWLockExclusive(&gCreatedResourceBehaviorLock);
 }
 
@@ -1213,7 +1337,9 @@ static bool ResourceMatchesBehaviorOverride(
 	};
 
 	const D3D12_RESOURCE_DESC desc = resource->GetDesc();
-	if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+	if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D ||
+		desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+		desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
 		uint32_t hash = 0;
 		if (DX12TryGetTextureHash(resource, &hash) && hash != 0) {
 			const auto bucket = snapshot->textureOverridesByHash.find(hash);
@@ -1291,8 +1417,12 @@ bool DX12ModExpandRegionCopyBox(
 
 	const D3D12_RESOURCE_DESC dstDesc = dstResource->GetDesc();
 	const D3D12_RESOURCE_DESC srcDesc = srcResource->GetDesc();
-	if (dstDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
-		srcDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D)
+	const auto isTexDim = [](D3D12_RESOURCE_DIMENSION d) {
+		return d == D3D12_RESOURCE_DIMENSION_TEXTURE1D ||
+			d == D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+			d == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+	};
+	if (!isTexDim(dstDesc.Dimension) || dstDesc.Dimension != srcDesc.Dimension)
 		return false;
 
 	const UINT dstMips = dstDesc.MipLevels ? dstDesc.MipLevels : 1u;
@@ -4689,17 +4819,61 @@ bool DX12ModRuntimeLoad(
 		gVertexLimitRaiseConfigs.empty() ? 0 : 1);
 	gAllowBufferResize.store(allowBufferResize, std::memory_order_release);
 	const bool hasCreationOverrides = !creationTable->rules.empty() || !creationTable->exactHashRules.empty();
-	gCreationTextureOverrideTable.store(
-		std::shared_ptr<const DX12CreationTextureOverrideTable>(std::move(creationTable)),
-		std::memory_order_release);
+	const auto publishedCreationTable = std::shared_ptr<const DX12CreationTextureOverrideTable>(std::move(creationTable));
+	gCreationTextureOverrideTable.store(publishedCreationTable, std::memory_order_release);
 	gHasCreationResourceOverrides.store(
 		(hasCreationOverrides || !gVertexLimitRaiseConfigs.empty()) ? 1 : 0,
 		std::memory_order_release);
 	gHasDenyCpuReadOverrides.store(anyDenyCpuRead ? 1 : 0, std::memory_order_release);
 	gHasExpandRegionCopyOverrides.store(anyExpandRegionCopy ? 1 : 0, std::memory_order_release);
-	{
+	if (gCreatedResourceBehaviorCount.load(std::memory_order_acquire) > 0) {
+		std::unordered_set<std::wstring> activeDenySections;
+		std::unordered_set<std::wstring> activeExpandSections;
+		if (anyDenyCpuRead || anyExpandRegionCopy) {
+			for (const auto &[hashKey, bucket] : gTextureOverrides) {
+				for (const auto &cfg : bucket) {
+					if (cfg.denyCpuRead)
+						activeDenySections.insert(Bunny::IniDocumentText::ToLower(cfg.section));
+					if (cfg.expandRegionCopy)
+						activeExpandSections.insert(Bunny::IniDocumentText::ToLower(cfg.section));
+				}
+			}
+		}
+		const auto anySectionIn = [](const std::vector<std::wstring> &sections, const std::unordered_set<std::wstring> &set) {
+			for (const auto &s : sections) {
+				if (set.contains(s))
+					return true;
+			}
+			return false;
+		};
 		AcquireSRWLockExclusive(&gCreatedResourceBehaviorLock);
-		gCreatedResourceBehaviors.clear();
+		for (auto &[resPtr, entry] : gCreatedResourceBehaviors) {
+			const auto metaIt = gCreatedResourceBehaviorMetas.find(resPtr);
+			if (metaIt != gCreatedResourceBehaviorMetas.end() && metaIt->second.hasCreationMeta) {
+				const auto &meta = metaIt->second;
+				bool newDeny = false;
+				if (anyDenyCpuRead) {
+					if (meta.denyFromIteration && anySectionIn(meta.denyIterationSections, activeDenySections))
+						newDeny = true;
+					else if (publishedCreationTable &&
+						MatchesNonIterationCreationBehavior(*publishedCreationTable, meta, true, false))
+						newDeny = true;
+				}
+				bool newExpand = false;
+				if (anyExpandRegionCopy) {
+					if (meta.expandFromIteration && anySectionIn(meta.expandIterationSections, activeExpandSections))
+						newExpand = true;
+					else if (publishedCreationTable &&
+						MatchesNonIterationCreationBehavior(*publishedCreationTable, meta, false, true))
+						newExpand = true;
+				}
+				entry.denyCpuRead = newDeny;
+				entry.expandRegionCopy = newExpand;
+			} else {
+				entry.denyCpuRead &= anyDenyCpuRead;
+				entry.expandRegionCopy &= anyExpandRegionCopy;
+			}
+		}
 		ReleaseSRWLockExclusive(&gCreatedResourceBehaviorLock);
 	}
 	gPreSkinMatchCsHashes.swap(preSkinMatchCsHashes);
