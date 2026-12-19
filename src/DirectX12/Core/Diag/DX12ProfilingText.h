@@ -662,7 +662,8 @@ private:
 		const DX12ProfilingRow *rows, UINT rowCount);
 	static void FormatTopCommandEntries(
 		Emitter &e, const Page &page, const DX12ProfilingWindow &window,
-		const char *heading, const DX12ProfilingCommandEntry *entries, UINT entryCount);
+		const char *heading, const DX12ProfilingCommandEntry *entries, UINT entryCount,
+		bool isCommandList = true);
 	static void FormatCtoWarning(
 		Emitter &e, const Page &page, const DX12ProfilingWindow &window);
 
@@ -1980,7 +1981,8 @@ inline void DX12ProfilingText::FormatCounters(
 
 inline void DX12ProfilingText::FormatTopCommandEntries(
 	Emitter &e, const Page &page, const DX12ProfilingWindow &window,
-	const char *heading, const DX12ProfilingCommandEntry *entries, UINT entryCount)
+	const char *heading, const DX12ProfilingCommandEntry *entries, UINT entryCount,
+	bool isCommandList)
 {
 	PageTitle(e, window);
 	UnitsLegend(e);
@@ -1991,25 +1993,37 @@ inline void DX12ProfilingText::FormatTopCommandEntries(
 		return;
 	}
 
-	const UINT maxRows = static_cast<UINT>(page.rows > 1 ? page.rows - 1 : 1);
+	const UINT maxRows = static_cast<UINT>(page.rows > 2 ? page.rows - 2 : 1);
 	const UINT total = entryCount < maxRows ? entryCount : maxRows;
 	// Full-width lines so long command list / INI command labels are not chopped to a narrow 1/3 column.
-	constexpr int kMetricsChars = 24; // " %8s %7s %6s"
+	constexpr int kMetricsChars = 33; // " %8s %8s %7s %6s"
 	const int nameW = e.lineChars > kMetricsChars + 12
-		? (e.lineChars - kMetricsChars < 120 ? e.lineChars - kMetricsChars : 120)
+		? (e.lineChars - kMetricsChars < 110 ? e.lineChars - kMetricsChars : 110)
 		: 12;
+	if (isCommandList) {
+		e.Line("%-*.*s %8s %8s %7s %6s", nameW, nameW, "section", "incl/s", "excl/s", "calls/s", "max");
+	} else {
+		e.Line("%-*.*s %8s %8s %7s %6s", nameW, nameW, "command", "pre/s", "post/s", "calls/s", "max");
+	}
 	for (UINT i = 0; i < total && !e.Full(); ++i) {
 		const DX12ProfilingCommandEntry &entry = entries[i];
-		char rateUs[16] = {};
+		char colA[16] = {};
+		char colB[16] = {};
 		char rateCalls[16] = {};
 		char maxUs[16] = {};
-		FormatUsRate(rateUs, sizeof(rateUs), entry.totalUs, window.WindowMs());
+		if (isCommandList) {
+			FormatUsRate(colA, sizeof(colA), entry.totalUs, window.WindowMs());
+			FormatUsRate(colB, sizeof(colB), entry.exclusiveUs, window.WindowMs());
+		} else {
+			FormatUsRate(colA, sizeof(colA), entry.preTotalUs, window.WindowMs());
+			FormatUsRate(colB, sizeof(colB), entry.postTotalUs, window.WindowMs());
+		}
 		FormatRate(rateCalls, sizeof(rateCalls), entry.calls, window.WindowMs());
 		FormatUsCompact(maxUs, sizeof(maxUs), entry.maxUs);
-		e.Line("%-*.*s %8s %7s %6s",
+		e.Line("%-*.*s %8s %8s %7s %6s",
 			nameW, nameW,
 			entry.label.empty() ? "?" : entry.label.c_str(),
-			rateUs, rateCalls, maxUs);
+			colA, colB, rateCalls, maxUs);
 	}
 }
 
@@ -2109,10 +2123,10 @@ inline size_t DX12ProfilingText::Format(
 		FormatCounters(e, page, window, rows, rowCount);
 		break;
 	case DX12ProfilingHud::Mode::TopCommandLists:
-		FormatTopCommandEntries(e, page, window, "Top CommandLists", commandLists, commandListCount);
+		FormatTopCommandEntries(e, page, window, "Top CommandLists", commandLists, commandListCount, true);
 		break;
 	case DX12ProfilingHud::Mode::TopCommands:
-		FormatTopCommandEntries(e, page, window, "Top Commands", commands, commandCount);
+		FormatTopCommandEntries(e, page, window, "Top Commands", commands, commandCount, false);
 		break;
 	case DX12ProfilingHud::Mode::CtoWarning:
 		FormatCtoWarning(e, page, window);

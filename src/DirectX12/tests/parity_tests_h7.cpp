@@ -2931,6 +2931,218 @@ void TestH757McpTraceShaderAndChainParity(ID3D12Device *device)
 	std::puts("PASS DX12 H7-57 MCP TRACE_ARM Shader Filter & TRACE_CHAIN Draw/Dispatch Causal Lineage Parity");
 }
 
+const DX12ProfilingCommandEntry *FindProfileEntry(
+	const std::vector<DX12ProfilingCommandEntry> &entries, const std::string &exactLabel)
+{
+	for (const auto &e : entries) {
+		if (e.label == exactLabel)
+			return &e;
+	}
+	return nullptr;
+}
+
+const DX12ProfilingCommandEntry *FindProfileEntryContaining(
+	const std::vector<DX12ProfilingCommandEntry> &entries, const std::string &substr)
+{
+	for (const auto &e : entries) {
+		if (e.label.find(substr) != std::string::npos)
+			return &e;
+	}
+	return nullptr;
+}
+
+void BusySpinUs(LONG64 targetUs)
+{
+	LARGE_INTEGER start{};
+	QueryPerformanceCounter(&start);
+	while (DX12ProfilingHud::ElapsedUs(start) < targetUs) {
+		YieldProcessor();
+	}
+}
+
+void TestH750TopCommandListsAllExecutorsParity(ID3D12Device *device)
+{
+	H7GpuContext ctx(device);
+	std::error_code ec;
+	const auto dir = std::filesystem::temp_directory_path() / "pb_dx12_h7_50_prof_cmds";
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	// Create CS PSO first to know its hash for [ShaderOverrideH750Cs]
+	D3D12_ROOT_SIGNATURE_DESC csRsDesc{ 0, nullptr, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+	ComPtr<ID3DBlob> csRsBlob, rsErr;
+	H7CheckHr(D3D12SerializeRootSignature(&csRsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &csRsBlob, &rsErr), "H7-50 cs RS");
+	ComPtr<ID3D12RootSignature> csRs;
+	H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, csRsBlob->GetBufferPointer(), csRsBlob->GetBufferSize(),
+		IID_PPV_ARGS(&csRs)), "H7-50 create cs RS");
+	const char *csSrc = "[numthreads(1, 1, 1)] void main() {}";
+	auto cs = CompileH7Shader(csSrc, "main", "cs_5_0");
+	D3D12_COMPUTE_PIPELINE_STATE_DESC csPsoDesc{ csRs.Get(), { cs->GetBufferPointer(), cs->GetBufferSize() } };
+	ComPtr<ID3D12PipelineState> csPso;
+	H7CheckHr(ctx.wrappedDevice->CreateComputePipelineState(&csPsoDesc, IID_PPV_ARGS(&csPso)), "H7-50 cs PSO");
+	DX12PsoShaderInfo csInfo{};
+	H7Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(csPso.Get()), &csInfo) &&
+		csInfo.hasCS, "H7-50 CS shader hash resolved");
+
+	const auto iniPath = dir / L"d3dx.ini";
+	{
+		std::ofstream ofs(iniPath, std::ios::binary);
+		ofs << "[Constants]\n"
+			<< "global $p = 0\n"
+			<< "global $c = 0\n"
+			<< "global $k = 0\n"
+			<< "global $d = 0\n"
+			<< "[Present]\n"
+			<< "$p = $p + 1\n"
+			<< "run = CommandListPresentChild\n"
+			<< "post $p = $p + 10\n"
+			<< "[CommandListPresentChild]\n"
+			<< "$p = $p + 2\n"
+			<< "post $p = $p + 20\n"
+			<< "[ClearRenderTargetView]\n"
+			<< "$c = $c + 1\n"
+			<< "post $c = $c + 10\n"
+			<< "[KeyH750]\n"
+			<< "key = no_modifiers F7\n"
+			<< "type = hold\n"
+			<< "run = CommandListKeyAction\n"
+			<< "[CommandListKeyAction]\n"
+			<< "$k = $k + 1\n"
+			<< "post $k = $k + 10\n"
+			<< "[ShaderOverrideH750Cs]\n"
+			<< "hash = " << HexHash64(csInfo.cs) << "\n"
+			<< "$d = $d + 1\n"
+			<< "post $d = $d + 10\n";
+	}
+	DX12ModRuntimeLoad(iniPath.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload);
+	DX12ModRefreshRuntimeStateAfterReload();
+	DX12HotPathState::Update();
+
+	DX12ProfilingHud::SetMode(DX12ProfilingHud::Mode::TopCommandLists);
+	DX12ProfilingHud::ClearCommandSamples();
+
+	// 1. Present executor (pre + post + nested child)
+	DX12PresentCall presentCall{};
+	DX12ModRunPresentPhase(nullptr, presentCall, false);
+	DX12ModRunPresentPhase(nullptr, presentCall, true);
+
+	// 2. Key executor (pre on press + post on release)
+	const std::string keyResp = DX12Mcp::ModKey(L"KeyH750", 0, "tap", nullptr);
+	H7Require(keyResp.find("\"error\"") == std::string::npos, "H7-50 KeyH750 tap executed cleanly");
+
+	// 3. Clear + Dispatch executors on real WARP GPU command list
+	ComPtr<ID3D12Resource> rt = CreateH7Texture2D(ctx.wrappedDevice.Get(), 8, 8,
+		DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+	D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	ComPtr<ID3D12DescriptorHeap> rtvHeap;
+	H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHeapDesc, IID_PPV_ARGS(&rtvHeap)), "H7-50 RTV heap");
+	ctx.wrappedDevice->CreateRenderTargetView(rt.Get(), nullptr, rtvHeap->GetCPUDescriptorHandleForHeapStart());
+	const float clearColor[4] = { 0.1f, 0.2f, 0.3f, 1.0f };
+
+	ctx.Reset();
+	ctx.list->ClearRenderTargetView(rtvHeap->GetCPUDescriptorHandleForHeapStart(), clearColor, 0, nullptr);
+	ctx.list->SetComputeRootSignature(csRs.Get());
+	ctx.list->SetPipelineState(csPso.Get());
+	ctx.list->Dispatch(1, 1, 1);
+	ctx.ExecuteAndWait();
+
+	std::vector<DX12ProfilingCommandEntry> cmdLists;
+	std::vector<DX12ProfilingCommandEntry> cmds;
+	DX12ProfilingHud::DrainCommandLists(cmdLists);
+	DX12ProfilingHud::DrainCommands(cmds);
+
+	// Verify all four executors + pre/post separation in TopCommandLists
+	const auto *ePresPre = FindProfileEntry(cmdLists, "Present");
+	const auto *ePresPost = FindProfileEntry(cmdLists, "post Present");
+	const auto *eChildPre = FindProfileEntry(cmdLists, "CommandListPresentChild");
+	const auto *eChildPost = FindProfileEntry(cmdLists, "post CommandListPresentChild");
+	const auto *eClearPre = FindProfileEntry(cmdLists, "ClearRenderTargetView");
+	const auto *eClearPost = FindProfileEntry(cmdLists, "post ClearRenderTargetView");
+	const auto *eKeyPre = FindProfileEntry(cmdLists, "CommandListKeyAction");
+	const auto *eKeyPost = FindProfileEntry(cmdLists, "post CommandListKeyAction");
+	const auto *eDispPre = FindProfileEntry(cmdLists, "ShaderOverrideH750Cs");
+	const auto *eDispPost = FindProfileEntry(cmdLists, "post ShaderOverrideH750Cs");
+
+	H7Require(ePresPre && ePresPre->calls >= 1 && !ePresPre->post, "H7-50 Present pre recorded in TopCommandLists");
+	H7Require(ePresPost && ePresPost->calls >= 1 && ePresPost->post, "H7-50 Present post recorded in TopCommandLists");
+	H7Require(eChildPre && eChildPre->calls >= 1, "H7-50 Present child pre recorded");
+	H7Require(eChildPost && eChildPost->calls >= 1 && eChildPost->post, "H7-50 Present child post recorded");
+	H7Require(eClearPre && eClearPre->calls >= 1 && eClearPost && eClearPost->calls >= 1,
+		"H7-50 ClearRenderTargetView pre & post recorded in TopCommandLists");
+	H7Require(eKeyPre && eKeyPre->calls >= 1 && eKeyPost && eKeyPost->calls >= 1,
+		"H7-50 Key command list pre & post recorded in TopCommandLists");
+	H7Require(eDispPre && eDispPre->calls >= 1 && eDispPost && eDispPost->calls >= 1,
+		"H7-50 Dispatch ShaderOverride pre & post recorded in TopCommandLists");
+
+	// Verify TopCommands captured commands from all four executors with pre/post counts
+	const auto *cPresPre = FindProfileEntryContaining(cmds, "Present: $p = $p + 1");
+	const auto *cPresPost = FindProfileEntryContaining(cmds, "Present: $p = $p + 10");
+	const auto *cClearPre = FindProfileEntryContaining(cmds, "ClearRenderTargetView: $c = $c + 1");
+	const auto *cKeyPost = FindProfileEntryContaining(cmds, "CommandListKeyAction: $k = $k + 10");
+	const auto *cDispPost = FindProfileEntryContaining(cmds, "ShaderOverrideH750Cs: $d = $d + 10");
+	H7Require(cPresPre && cPresPre->preCalls >= 1 && cPresPre->postCalls == 0,
+		"H7-50 TopCommands tracks Present pre command");
+	H7Require(cPresPost && cPresPost->postCalls >= 1,
+		"H7-50 TopCommands tracks Present post command");
+	H7Require(cClearPre && cClearPre->preCalls >= 1,
+		"H7-50 TopCommands tracks Clear command");
+	H7Require(cKeyPost && cKeyPost->postCalls >= 1,
+		"H7-50 TopCommands tracks Key post command");
+	H7Require(cDispPost && cDispPost->postCalls >= 1,
+		"H7-50 TopCommands tracks Dispatch post command");
+
+	// 4. Verify exclusive time subtraction across nested DX12CommandListProfileScope
+	DX12ProfilingHud::ClearCommandSamples();
+	{
+		DX12CommandListProfileScope parentScope(L"H750Parent", false);
+		BusySpinUs(2000);
+		{
+			DX12CommandListProfileScope childScope(L"H750Child", false);
+			BusySpinUs(5000);
+		}
+	}
+	DX12ProfilingHud::DrainCommandLists(cmdLists);
+	const auto *eParent = FindProfileEntry(cmdLists, "H750Parent");
+	const auto *eChild = FindProfileEntry(cmdLists, "H750Child");
+	H7Require(eParent && eChild, "H7-50 nested parent & child scopes recorded");
+	H7Require(eChild->totalUs >= 4000 && eChild->exclusiveUs == eChild->totalUs,
+		"H7-50 leaf child exclusiveUs equals inclusive totalUs");
+	H7Require(eParent->totalUs >= eChild->totalUs + 1000 &&
+		eParent->exclusiveUs < eParent->totalUs &&
+		eParent->exclusiveUs + eChild->totalUs <= eParent->totalUs + 100,
+		"H7-50 parent exclusiveUs subtracts nested child duration");
+
+	// 5. Verify DX12ProfilingText formatting renders incl/s, excl/s, pre/s, post/s columns
+	DX12ProfilingWindow win{};
+	win.frames = 60;
+	win.frameIntervalUs = 1000000;
+	char buf[DX12ProfilingHud::kTextBytes]{};
+	const size_t listLen = DX12ProfilingText::Format(buf, sizeof(buf),
+		DX12ProfilingHud::Mode::TopCommandLists, win, nullptr, 0,
+		cmdLists.data(), static_cast<UINT>(cmdLists.size()), nullptr, 0);
+	const std::string listTxt(buf, listLen);
+	H7Require(listTxt.find("incl/s") != std::string::npos &&
+		listTxt.find("excl/s") != std::string::npos &&
+		listTxt.find("H750Parent") != std::string::npos,
+		"H7-50 TopCommandLists HUD formats inclusive and exclusive columns");
+
+	const size_t cmdLen = DX12ProfilingText::Format(buf, sizeof(buf),
+		DX12ProfilingHud::Mode::TopCommands, win, nullptr, 0,
+		nullptr, 0, cmds.data(), static_cast<UINT>(cmds.size()));
+	const std::string cmdTxt(buf, cmdLen);
+	H7Require(cmdTxt.find("pre/s") != std::string::npos &&
+		cmdTxt.find("post/s") != std::string::npos,
+		"H7-50 TopCommands HUD formats pre and post columns");
+
+	DX12ProfilingHud::ClearCommandSamples();
+	DX12ProfilingHud::SetMode(DX12ProfilingHud::Mode::Off);
+	ReloadEmptyH7Ini(dir);
+	ctx.DumpDebugMessages();
+	H7Require(ctx.debugErrorCount == 0, "H7-50 zero D3D12 debug layer errors");
+	std::filesystem::remove_all(dir, ec);
+	std::puts("PASS DX12 H7-50 TopCommandLists/TopCommands All-Executor, Exclusive & Pre/Post Profiling Parity");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -2994,6 +3206,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-57-mcp-trace-shader-and-chain") == 0) {
 		TestH757McpTraceShaderAndChainParity(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-50-top-commandlists-all-executors") == 0) {
+		TestH750TopCommandListsAllExecutorsParity(device);
 		return true;
 	}
 	return false;

@@ -118,26 +118,6 @@ void DX12UpdateCallerInputLayout(ID3D12PipelineState *pipeline, const DX12Binary
 	const std::vector<migoto::InputLayoutElementOverride> &pending, DX12CallerInputLayout &active,
 	Microsoft::WRL::ComPtr<ID3D12PipelineState> &activePipeline);
 
-struct DX12CommandListProfileScope
-{
-	std::wstring_view name;
-	LARGE_INTEGER start{};
-	bool active = false;
-
-	explicit DX12CommandListProfileScope(std::wstring_view sectionName) noexcept
-		: name(sectionName), active(DX12ProfilingHud::IsCommandProfilingActive())
-	{
-		if (active)
-			QueryPerformanceCounter(&start);
-	}
-
-	~DX12CommandListProfileScope()
-	{
-		if (active)
-			DX12ProfilingHud::RecordCommandListSample(name, DX12DiagProf::ElapsedUs(start));
-	}
-};
-
 struct DX12CallerTargetKey {
 	bool hasRenderTargets = false;
 	UINT numRenderTargets = 0;
@@ -5344,7 +5324,7 @@ public:
 		if (depth >= static_cast<int>(Bunny::MaxCommandListDepth))
 			return true;
 		DX12_PROF_STAGE_SCOPE(DrawModRunCommandList);
-		DX12CommandListProfileScope commandListProfile(commandList.section);
+		DX12CommandListProfileScope commandListProfile(commandList.section, postOnly);
 		if (commandList.frameLimit) {
 			observedDynamicCommandState = true;
 			if (!mExecuteCommands || !commandList.frameLimit->Enter()) {
@@ -5471,8 +5451,21 @@ public:
 				captureBranchLocals();
 			if ((!postOnly && ApplyRecordingCondition(plan, index, action.iniNamespace)) ||
 				ApplyVmAction(action, includePost, postOnly)) {
-				if (profileCommands)
-					DX12ProfilingHud::RecordCommandSample(action.iniNamespace, action.rawLine, DX12DiagProf::ElapsedUs(cmdStart));
+				if (profileCommands) {
+					const std::wstring_view secLabel =
+						action.iniNamespace.empty() ? DX12CommandListProfileScope::CurrentSection() : std::wstring_view(action.iniNamespace);
+					if (!action.rawLine.empty()) {
+						DX12ProfilingHud::RecordCommandSample(secLabel, action.rawLine,
+							DX12ProfilingHud::ElapsedUs(cmdStart), postOnly);
+					} else if (!action.value.empty()) {
+						const std::wstring line = action.key + L" = " + action.value;
+						DX12ProfilingHud::RecordCommandSample(secLabel, line,
+							DX12ProfilingHud::ElapsedUs(cmdStart), postOnly);
+					} else {
+						DX12ProfilingHud::RecordCommandSample(secLabel, action.key,
+							DX12ProfilingHud::ElapsedUs(cmdStart), postOnly);
+					}
+				}
 				// The VM has already recorded this branch's state. Nested actions
 				// inside a false branch have no effects before its next delimiter.
 				if (inactiveBranchTargets && action.kind == Bunny::CommandListActionKind::ControlFlow &&
@@ -5497,8 +5490,21 @@ public:
 			} else {
 				ok = ApplyDrawAction(action, depth, includePost, thisMatch, postOnly ? nullptr : plan, index, postOnly);
 			}
-			if (profileCommands)
-				DX12ProfilingHud::RecordCommandSample(action.iniNamespace, action.rawLine, DX12DiagProf::ElapsedUs(cmdStart));
+			if (profileCommands) {
+				const std::wstring_view secLabel =
+					action.iniNamespace.empty() ? DX12CommandListProfileScope::CurrentSection() : std::wstring_view(action.iniNamespace);
+				if (!action.rawLine.empty()) {
+					DX12ProfilingHud::RecordCommandSample(secLabel, action.rawLine,
+						DX12ProfilingHud::ElapsedUs(cmdStart), postOnly);
+				} else if (!action.value.empty()) {
+					const std::wstring line = action.key + L" = " + action.value;
+					DX12ProfilingHud::RecordCommandSample(secLabel, line,
+						DX12ProfilingHud::ElapsedUs(cmdStart), postOnly);
+				} else {
+					DX12ProfilingHud::RecordCommandSample(secLabel, action.key,
+						DX12ProfilingHud::ElapsedUs(cmdStart), postOnly);
+				}
+			}
 			if (!ok) {
 				completed = false;
 				break;

@@ -43,7 +43,13 @@ struct DX12ProfilingCommandEntry
 	std::string label;
 	LONG64 calls = 0;
 	LONG64 totalUs = 0;
+	LONG64 exclusiveUs = 0;
 	LONG64 maxUs = 0;
+	LONG64 preCalls = 0;
+	LONG64 preTotalUs = 0;
+	LONG64 postCalls = 0;
+	LONG64 postTotalUs = 0;
+	bool post = false;
 };
 
 struct DX12ProfilingModSummary
@@ -596,14 +602,41 @@ public:
 		return out;
 	}
 
+	static LONG64 ElapsedUs(LARGE_INTEGER start) noexcept
+	{
+		LARGE_INTEGER now{};
+		QueryPerformanceCounter(&now);
+		const LONG64 freq = QpcFrequency();
+		if (freq <= 0 || now.QuadPart <= start.QuadPart)
+			return 0;
+		const LONG64 delta = now.QuadPart - start.QuadPart;
+		return (delta * 1000000) / freq;
+	}
+
 	static void RecordCommandListSample(std::wstring_view name, LONG64 us)
+	{
+		RecordCommandListSample(name, us, us, false);
+	}
+
+	static void RecordCommandListSample(std::wstring_view name, LONG64 inclusiveUs, LONG64 exclusiveUs, bool post)
 	{
 		if (!IsCommandProfilingActive() || name.empty())
 			return;
-		RecordCommandBucket(sCmdListLock, sCmdLists, NarrowAscii(name), us);
+		std::string key;
+		if (post) {
+			key.reserve(name.size() + 5);
+			key = "post ";
+		}
+		key += NarrowAscii(name);
+		RecordCommandBucket(sCmdListLock, sCmdLists, key, inclusiveUs, exclusiveUs, post);
 	}
 
 	static void RecordCommandSample(std::wstring_view section, std::wstring_view rawLine, LONG64 us)
+	{
+		RecordCommandSample(section, rawLine, us, false);
+	}
+
+	static void RecordCommandSample(std::wstring_view section, std::wstring_view rawLine, LONG64 us, bool post)
 	{
 		if (!IsCommandProfilingActive() || rawLine.empty())
 			return;
@@ -613,7 +646,7 @@ public:
 			key += ": ";
 		}
 		key += NarrowAscii(rawLine);
-		RecordCommandBucket(sCmdLock, sCommands, key, us);
+		RecordCommandBucket(sCmdLock, sCommands, key, us, us, post);
 	}
 
 	static void DrainCommandLists(std::vector<DX12ProfilingCommandEntry> &out)
@@ -652,22 +685,48 @@ private:
 		return out;
 	}
 
+	static LONG64 QpcFrequency() noexcept
+	{
+		static const LONG64 freq = []() noexcept -> LONG64 {
+			LARGE_INTEGER f{};
+			QueryPerformanceFrequency(&f);
+			return f.QuadPart > 0 ? f.QuadPart : 1;
+		}();
+		return freq;
+	}
+
 	static void RecordCommandBucket(
 		SRWLOCK &lock,
 		std::unordered_map<std::string, DX12ProfilingCommandEntry> &map,
 		const std::string &label,
-		LONG64 us)
+		LONG64 inclusiveUs,
+		LONG64 exclusiveUs,
+		bool post)
 	{
-		if (us < 0)
-			us = 0;
+		if (inclusiveUs < 0)
+			inclusiveUs = 0;
+		if (exclusiveUs < 0)
+			exclusiveUs = 0;
+		if (exclusiveUs > inclusiveUs)
+			exclusiveUs = inclusiveUs;
 		AcquireSRWLockExclusive(&lock);
 		auto &entry = map[label];
-		if (entry.label.empty())
+		if (entry.label.empty()) {
 			entry.label = label;
+			entry.post = post;
+		}
 		++entry.calls;
-		entry.totalUs += us;
-		if (us > entry.maxUs)
-			entry.maxUs = us;
+		entry.totalUs += inclusiveUs;
+		entry.exclusiveUs += exclusiveUs;
+		if (inclusiveUs > entry.maxUs)
+			entry.maxUs = inclusiveUs;
+		if (post) {
+			++entry.postCalls;
+			entry.postTotalUs += inclusiveUs;
+		} else {
+			++entry.preCalls;
+			entry.preTotalUs += inclusiveUs;
+		}
 		ReleaseSRWLockExclusive(&lock);
 	}
 
@@ -726,4 +785,51 @@ private:
 	{
 		return value < low ? low : (value > high ? high : value);
 	}
+};
+
+// Thread-local scoped profiler for TopCommandLists. Tracks both inclusive
+// and exclusive CPU time (automatically subtracting nested child command list
+// durations across executors) and separates pre vs post phases.
+struct DX12CommandListProfileScope
+{
+	std::wstring_view name;
+	LARGE_INTEGER start{};
+	LONG64 childUs = 0;
+	DX12CommandListProfileScope *parent = nullptr;
+	bool post = false;
+	bool active = false;
+
+	explicit DX12CommandListProfileScope(std::wstring_view sectionName, bool isPost = false) noexcept
+		: name(sectionName), post(isPost),
+		  active(DX12ProfilingHud::IsCommandProfilingActive() && !sectionName.empty())
+	{
+		if (active) {
+			parent = sCurrent;
+			sCurrent = this;
+			QueryPerformanceCounter(&start);
+		}
+	}
+
+	~DX12CommandListProfileScope()
+	{
+		if (!active)
+			return;
+		const LONG64 elapsedUs = DX12ProfilingHud::ElapsedUs(start);
+		const LONG64 exclUs = elapsedUs > childUs ? (elapsedUs - childUs) : 0;
+		if (parent)
+			parent->childUs += elapsedUs;
+		sCurrent = parent;
+		DX12ProfilingHud::RecordCommandListSample(name, elapsedUs, exclUs, post);
+	}
+
+	static std::wstring_view CurrentSection() noexcept
+	{
+		return sCurrent ? sCurrent->name : std::wstring_view{};
+	}
+
+	DX12CommandListProfileScope(const DX12CommandListProfileScope &) = delete;
+	DX12CommandListProfileScope &operator=(const DX12CommandListProfileScope &) = delete;
+
+private:
+	inline static thread_local DX12CommandListProfileScope *sCurrent = nullptr;
 };

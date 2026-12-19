@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DX12Config.h"
+#include "../Core/Diag/DX12ProfilingHud.h"
 #include "IniCommandListPhases.h"
 #include <type_traits>
 #include <utility>
@@ -13,6 +14,7 @@ namespace Bunny {
 inline constexpr unsigned MaxCommandListDepth = 256;
 
 struct PhasedCommandList {
+	std::wstring sectionName;
 	std::vector<CommandListAction> pre, post;
 	uint32_t sectionLocalSlot = 0;
 	bool hasLateLocals = false;
@@ -206,6 +208,7 @@ Lists CompilePhasedCommandLists(const IniDocument &ini, std::vector<std::wstring
 				queue.push_back(source);
 		}
 		auto &body = it->second;
+		body.sectionName = section->name;
 		std::vector<uint32_t> branches;
 		uint32_t localSlots = 0;
 		// Check named locals in source order before splitting phases, even
@@ -263,6 +266,8 @@ Lists CompilePhasedCommandLists(const IniDocument &ini, std::vector<std::wstring
 					inspect(body, key, nullptr);
 				continue;
 			}
+			if (action.rawLine.empty())
+				action.rawLine = IniDocumentText::Trim(entry.rawLine);
 			if (explicitPhase)
 				action.phase = post ? CommandListActionPhase::PostOnly : CommandListActionPhase::PreOnly;
 			// Inspect normalized source actions, before filtering or creating post imports.
@@ -495,6 +500,8 @@ bool RunResolvedPhasedCommandList(Lists &lists, Body &commands, bool post, const
 	const auto &actions = post ? commands.post : commands.pre;
 	if (actions.empty())
 		return true;
+	DX12CommandListProfileScope listProfileScope(commands.sectionName, post);
+	const bool profileCommands = DX12ProfilingHud::IsCommandProfilingActive();
 	auto &outerBody = executionFor(commands);
 	std::unique_ptr<CommandListExecution> reentrantStorage;
 	if (outerBody.running)
@@ -522,29 +529,56 @@ bool RunResolvedPhasedCommandList(Lists &lists, Body &commands, bool post, const
 			continue;
 		if (prepare(commands, post, body.vm, index, action))
 			continue;
+		LARGE_INTEGER cmdStart{};
+		if (profileCommands)
+			QueryPerformanceCounter(&cmdStart);
 		if (action.kind == CommandListActionKind::ControlFlow) {
 			body.vm.ApplyControlFlow(action.rawLine.empty() ? action.key : action.rawLine, action.iniNamespace);
+			if (profileCommands) {
+				DX12ProfilingHud::RecordCommandSample(commands.sectionName,
+					action.rawLine.empty() ? action.key : action.rawLine,
+					DX12ProfilingHud::ElapsedUs(cmdStart), post);
+			}
 			continue;
 		}
 		if (!body.vm.Active())
 			continue;
-		if (action.kind == CommandListActionKind::HandlingAbort)
+		if (action.kind == CommandListActionKind::HandlingAbort) {
+			if (profileCommands) {
+				DX12ProfilingHud::RecordCommandSample(commands.sectionName,
+					action.rawLine.empty() ? action.key : action.rawLine,
+					DX12ProfilingHud::ElapsedUs(cmdStart), post);
+			}
 			return abortPhase();
+		}
 		if (action.kind == CommandListActionKind::Run) {
 			const auto run = [&](bool childPost) {
 				return RunPhasedCommandList(lists, action.commandList, childPost, executionFor, allow, apply, depth + 1, invoke, prepare, proxies);
 			};
-			if (!invoke(action, post, run, body.vm))
+			const bool ok = invoke(action, post, run, body.vm);
+			if (profileCommands) {
+				DX12ProfilingHud::RecordCommandSample(commands.sectionName,
+					action.rawLine.empty() ? action.key : action.rawLine,
+					DX12ProfilingHud::ElapsedUs(cmdStart), post);
+			}
+			if (!ok)
 				return abortPhase();
 		} else {
 			if (action.kind == CommandListActionKind::LocalVariableAssignment)
 				executing.BindLocal(action);
+			bool ok = true;
 			if constexpr (std::is_same_v<decltype(apply(body.vm, action)), bool>) {
-				if (!apply(body.vm, action))
-					return abortPhase();
+				ok = apply(body.vm, action);
 			} else {
 				apply(body.vm, action);
 			}
+			if (profileCommands) {
+				DX12ProfilingHud::RecordCommandSample(commands.sectionName,
+					action.rawLine.empty() ? action.key : action.rawLine,
+					DX12ProfilingHud::ElapsedUs(cmdStart), post);
+			}
+			if (!ok)
+				return abortPhase();
 		}
 	}
 	return true;
