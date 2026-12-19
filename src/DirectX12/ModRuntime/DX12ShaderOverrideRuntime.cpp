@@ -12,6 +12,7 @@
 #include "Config/DX12CpuCommandLists.h"
 #include "Config/DX12ShaderDirectory.h"
 #include "crc32c.h"
+#include <bit>
 #include <intrin.h>
 
 
@@ -35,10 +36,15 @@ void ReleaseStoredPso(DX12StoredPso *record)
 }
 
 
+namespace {
+std::atomic<UINT64> gPsoDetachEpoch{1};
+}
+
 // gModLock protects the live record and match cache. Release the detached
 // creation inputs and variants after unlocking, including on repeated library loads.
 void DX12DetachPipelineRecordLocked(ID3D12PipelineState *pipeline, DX12StoredPso &previous)
 {
+	gPsoDetachEpoch.fetch_add(1, std::memory_order_release);
 	if (auto it = gPsoRecords.find(pipeline); it != gPsoRecords.end()) {
 		previous = std::move(it->second);
 		gPsoRecords.erase(it);
@@ -280,8 +286,10 @@ bool DX12ModHasConfiguredTextureOverrides()
 
 bool DX12ModNeedsPresentReplacement()
 {
-	return (DX12ModGetHotPathFlags() &
-			DX12_MOD_HOT_PRESENT_REPLACEMENT) != 0;
+	return gHasPresentRuntimeEffect != 0 &&
+		DX12StageGates::Enabled(DX12StageGates::Gate::ModExecute) &&
+		DX12StageGates::Enabled(DX12StageGates::Gate::ModPresent) &&
+		DX12RuntimeState::IsModsMasterEnabled();
 }
 
 
@@ -302,8 +310,7 @@ UINT32 DX12ModGetHotPathFlags()
 		(hasShaderOverrides || hasTextureOverrides || hasIndependentIndexedDraws);
 	const bool present = gHasPresentRuntimeEffect != 0 && Enabled(Gate::ModPresent);
 
-	if (hasShaderOverrides && (Enabled(Gate::ModDrawMatch) ||
-		Enabled(Gate::ModShaderPso) || Enabled(Gate::ModDispatch)))
+	if (hasShaderOverrides && (Enabled(Gate::ModDrawMatch) || Enabled(Gate::ModDispatch)))
 		flags |= DX12_MOD_HOT_SHADER_OVERRIDES;
 	if ((hasDrawOverrideWork || present) && gHasIaResidentStateRequirements != 0)
 		flags |= DX12_MOD_HOT_IA_RESIDENT_STATE;
@@ -321,7 +328,7 @@ UINT32 DX12ModGetHotPathFlags()
 			flags |= DX12_MOD_HOT_PRE_SKIN_BINDING_TRACK;
 		}
 	}
-	if (Enabled(Gate::ModDrawSrv) &&
+	if (Enabled(Gate::ModDrawSrv) && (Enabled(Gate::ModDrawMatch) || present) &&
 		(hasTextureOverrides || (hasIndependentIndexedDraws && Enabled(Gate::ModDrawMatch))) &&
 		gHasDrawSrvTextureReplacementOverrides != 0)
 		flags |= DX12_MOD_HOT_DRAW_SRV_SLOT_REPLACEMENT;
@@ -1318,41 +1325,42 @@ UINT64 HashShaderOverrideNegativeCacheKey(
 }
 
 
+struct ShaderOverrideNegativeTlsCache {
+	UINT64 generation = 0;
+	std::unordered_map<UINT64, DX12ShaderOverrideNegativeCacheKey> entries;
+};
+
+static thread_local ShaderOverrideNegativeTlsCache gTlsShaderOverrideNegativeCache;
+
 bool TryFindShaderOverrideNegativeCache(
 	const DX12ShaderOverrideNegativeCacheKey &key)
 {
-	static thread_local UINT64 tlsGeneration = 0;
-	static thread_local std::unordered_map<
-		UINT64,
-		DX12ShaderOverrideNegativeCacheKey> tlsCache;
-	if (tlsGeneration != key.reloadGeneration) {
-		tlsCache.clear();
-		tlsGeneration = key.reloadGeneration;
+	auto &cache = gTlsShaderOverrideNegativeCache;
+	if (cache.generation != key.reloadGeneration) {
+		cache.entries.clear();
+		cache.generation = key.reloadGeneration;
 	}
 	const UINT64 hash = HashShaderOverrideNegativeCacheKey(key);
-	auto it = tlsCache.find(hash);
-	return it != tlsCache.end() && it->second == key;
+	auto it = cache.entries.find(hash);
+	return it != cache.entries.end() && it->second == key;
 }
 
 
 void StoreShaderOverrideNegativeCache(
 	const DX12ShaderOverrideNegativeCacheKey &key)
 {
-	static thread_local UINT64 tlsGeneration = 0;
-	static thread_local std::unordered_map<
-		UINT64,
-		DX12ShaderOverrideNegativeCacheKey> tlsCache;
-	if (tlsGeneration != key.reloadGeneration) {
-		tlsCache.clear();
-		tlsGeneration = key.reloadGeneration;
+	auto &cache = gTlsShaderOverrideNegativeCache;
+	if (cache.generation != key.reloadGeneration) {
+		cache.entries.clear();
+		cache.generation = key.reloadGeneration;
 	}
 	const UINT64 hash = HashShaderOverrideNegativeCacheKey(key);
-	auto existing = tlsCache.find(hash);
-	if (existing == tlsCache.end() &&
-	    tlsCache.size() >= MaxShaderOverrideNegativeCacheEntries) {
-		tlsCache.clear();
+	auto existing = cache.entries.find(hash);
+	if (existing == cache.entries.end() &&
+	    cache.entries.size() >= MaxShaderOverrideNegativeCacheEntries) {
+		cache.entries.clear();
 	}
-	tlsCache[hash] = key;
+	cache.entries[hash] = key;
 }
 
 
@@ -1771,17 +1779,30 @@ bool DX12ModCompileDrawDecision(
 	// descriptors, so the draw path can skip SRV binding resolution entirely.
 	decision->descriptorTargetsStatic =
 		DX12StaticTextureReplacementAllDescriptorOverridesStatic();
-	const auto onlyIndexHash = [](const DX12IaHashTargetPlan &plan) {
-		return plan.hasTextureOverrideChecks && plan.requireIndexBuffer &&
-			!plan.requireAllIaBuffers && !plan.hasDescriptorTargets && !plan.requireVertexBufferMask;
-	};
+	bool promoteToNoop = false;
 	if (decision->kind == DX12CompiledDrawDecisionKind::NeedsIaHash && directTextureChecksOnly &&
 		targetPlanResolved && directTargetPlanResolved &&
-		onlyIndexHash(targetPlan) && onlyIndexHash(directTargetPlan) &&
 		TryAcquireSRWLockShared(&gModLock)) {
-		if (gReloadGeneration == reloadGeneration)
-			decision->indexedDrawCandidates = gIndexedDrawCandidates;
+		const uint32_t nonIndependentVbMask = gNonIndependentVertexSlotMask;
+		const auto onlyIndexHash = [nonIndependentVbMask](const DX12IaHashTargetPlan &plan) {
+			return plan.hasTextureOverrideChecks && plan.requireIndexBuffer &&
+				!plan.requireAllIaBuffers && !plan.hasDescriptorTargets &&
+				(plan.requireVertexBufferMask & nonIndependentVbMask) == 0;
+		};
+		if (gReloadGeneration == reloadGeneration &&
+			onlyIndexHash(targetPlan) && onlyIndexHash(directTargetPlan)) {
+			if (gIndexedDrawCandidates && gIndexedDrawCandidates->empty() &&
+				!shaderOverrideSkip && !decision->staticReplacementReady && !decision->indirectDraw) {
+				promoteToNoop = true;
+			} else {
+				decision->indexedDrawCandidates = gIndexedDrawCandidates;
+			}
+		}
 		ReleaseSRWLockShared(&gModLock);
+	}
+	if (promoteToNoop) {
+		decision->SetNoopNeverMatches(
+			pipelineState, reloadGeneration, activeShaderOverrides);
 	}
 	return true;
 }
@@ -2129,16 +2150,73 @@ void BackfillCompiledPsoPlanFromFallback(
 }
 
 
+static float EvaluateTextureSrvProperty(
+	ID3D12Resource *resource,
+	const D3D12_RESOURCE_DESC &desc,
+	DXGI_FORMAT viewFormat,
+	migoto::ResourceProperty property,
+	bool unwrapIdentity)
+{
+	const DXGI_FORMAT fmt = viewFormat != DXGI_FORMAT_UNKNOWN ? viewFormat : desc.Format;
+	switch (property) {
+	case migoto::ResourceProperty::Width:
+		return static_cast<float>(desc.Width);
+	case migoto::ResourceProperty::Height:
+		return static_cast<float>(desc.Height);
+	case migoto::ResourceProperty::ArraySize:
+		return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
+			? ResourcePropertyResult::NOT_A_TEXTURE
+			: static_cast<float>(desc.DepthOrArraySize);
+	case migoto::ResourceProperty::MipLevels: {
+		if (desc.MipLevels)
+			return static_cast<float>(desc.MipLevels);
+		const unsigned volumeDepth = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? desc.DepthOrArraySize : 1;
+		const unsigned largest = (std::max)({static_cast<unsigned>(desc.Width), desc.Height, volumeDepth});
+		return static_cast<float>(std::bit_width(largest));
+	}
+	case migoto::ResourceProperty::Format:
+		return (fmt == DXGI_FORMAT_UNKNOWN || fmt == DXGI_FORMAT_FORCE_UINT)
+			? ResourcePropertyResult::UNKNOWN : static_cast<float>(fmt);
+	case migoto::ResourceProperty::Identity:
+		if (!resource)
+			return 0.0f;
+		return migoto::EncodePointerIdentity(unwrapIdentity
+			? DX12WrapperRuntimeUtils::UnwrapResource(resource) : resource);
+	case migoto::ResourceProperty::BindFlags: {
+		uint32_t flags = 0;
+		if (!(desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))
+			flags |= static_cast<uint32_t>(CustomResourceBindFlags::SHADER_RESOURCE);
+		if (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+			flags |= static_cast<uint32_t>(CustomResourceBindFlags::RENDER_TARGET);
+		if (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+			flags |= static_cast<uint32_t>(CustomResourceBindFlags::DEPTH_STENCIL);
+		if (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+			flags |= static_cast<uint32_t>(CustomResourceBindFlags::UNORDERED_ACCESS);
+		return static_cast<float>(flags);
+	}
+	case migoto::ResourceProperty::ByteSize:
+	case migoto::ResourceProperty::Stride:
+	case migoto::ResourceProperty::Offset:
+		return ResourcePropertyResult::NOT_A_BUFFER;
+	case migoto::ResourceProperty::SourceStride:
+	default:
+		return ResourcePropertyResult::UNKNOWN;
+	}
+}
+
 bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 	const DX12SimulateContext &runtime, const DrawCallParameters &call,
-	std::optional<DX12ModIaReplacement> &replacement)
+	DX12ModIaReplacement *&replacementOut, bool *matchedIndependentNoEffectOut)
 {
+	replacementOut = nullptr;
+	if (matchedIndependentNoEffectOut)
+		*matchedIndependentNoEffectOut = false;
 	if (!runtime.ia.hasIndexBuffer || runtime.staticTemplateIaApplied || runtime.ia.indexBufferStaticReplaced ||
 		!DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawMatch) ||
 		!DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawCommands))
 		return false;
 	const auto generation = DX12ModGetReloadGenerationFast();
-	const auto snapshot = CommandExecutionRuntimeSnapshotTlsRef();
+	const auto &snapshot = CommandExecutionRuntimeSnapshotTlsRef();
 	if (!snapshot)
 		return false;
 	const auto range = snapshot->independentIndexedOverrides.find(snapshot->IndexedRangeKey(call.FirstIndex, call.IndexCount));
@@ -2147,39 +2225,634 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 		return false;
 	}
 	const auto &ib = runtime.ia.indexBuffer;
-	const auto hash = DX12HashIaBufferContentView(ib.BufferLocation, ib.SizeInBytes, 0, ib.Format, 0);
+	auto &mutableIa = const_cast<DX12ActiveIaState &>(runtime.ia);
+	const auto hash = DX12CommandListRuntime::GetOrBuildCachedIndexViewHash(&mutableIa);
 	const auto found = range->second.find(hash);
 	if (found == range->second.end())
 		return false;
+	auto isActivePreSkinSectionFast = [&](uint32_t sectionId, const Bunny::TextureOverrideConfig &cfg) -> bool {
+		if (!cfg.hasCsHash)
+			return true;
+		if (!sectionId)
+			return TextureOverrideMatchCsSatisfied(cfg, GetActivePreSkinSectionsSnapshot());
+		struct TlsActivePreSkinIds {
+			UINT64 reloadGen = 0;
+			UINT64 preSkinGen = 0;
+			std::vector<uint32_t> sectionIds;
+		};
+		static thread_local TlsActivePreSkinIds tlsActiveIds;
+		const UINT64 preSkinGen = CurrentPreSkinActiveGeneration();
+		if (tlsActiveIds.reloadGen != generation || tlsActiveIds.preSkinGen != preSkinGen) {
+			tlsActiveIds.reloadGen = generation;
+			tlsActiveIds.preSkinGen = preSkinGen;
+			tlsActiveIds.sectionIds.clear();
+			const auto &activeSections = GetActivePreSkinSectionsSnapshot();
+			if (!activeSections.empty()) {
+				for (const auto &[id, ovCfg] : snapshot->textureOverridesBySectionId) {
+					if (ovCfg && ovCfg->hasCsHash && activeSections.find(ovCfg->section) != activeSections.end())
+						tlsActiveIds.sectionIds.push_back(id);
+				}
+				std::sort(tlsActiveIds.sectionIds.begin(), tlsActiveIds.sectionIds.end());
+			}
+		}
+		if (tlsActiveIds.sectionIds.empty())
+			return false;
+		if (tlsActiveIds.sectionIds.size() <= 16) {
+			for (uint32_t id : tlsActiveIds.sectionIds) {
+				if (id == sectionId)
+					return true;
+			}
+			return false;
+		}
+		return std::binary_search(tlsActiveIds.sectionIds.begin(), tlsActiveIds.sectionIds.end(), sectionId);
+	};
 	const DX12TriggeredTextureOverride *selected = nullptr;
 	for (const auto &candidate : found->second) {
 		if ((!selected || candidate.config->matchPriority > selected->config->matchPriority) &&
+			DX12ModTextureOverrideMatchesPreSkinIdentity(*candidate.config, runtime.ia.vb0PreSkinProducerTag) &&
+			(!candidate.config->hasMatchVb1Hash ||
+				(runtime.ia.hasVertexBuffer[1] &&
+					DX12CommandListRuntime::GetOrBuildCachedVertexViewHash(&mutableIa, 1) == candidate.config->matchVb1Hash)) &&
 			TextureOverrideMatchesDrawContext(*candidate.config, 0, call.IndexCount, call.InstanceCount,
 				call.FirstVertex, call.FirstIndex, call.FirstInstance) &&
 			(!TextureOverrideDependsOnActivePreSkin(*candidate.config) ||
-				TextureOverrideMatchCsSatisfied(*candidate.config, GetActivePreSkinSectionsSnapshot())))
+				isActivePreSkinSectionFast(candidate.sectionId, *candidate.config)))
 			selected = &candidate;
 	}
 	if (!selected)
 		return false;
 	Microsoft::WRL::ComPtr<ID3D12Device> queried;
-	auto *device = runtime.device;
-	if (!device) {
-		queried.Attach(AcquireModDevice(list));
-		device = queried.Get();
+	ID3D12Device *device = runtime.device;
+	auto ensureDevice = [&]() -> ID3D12Device * {
+		if (!device) {
+			queried.Attach(AcquireModDevice(list));
+			device = queried.Get();
+		}
+		return device;
+	};
+
+	struct IndependentDrawCacheKey {
+		const Bunny::TextureOverrideConfig *config = nullptr;
+		ID3D12PipelineState *pipelineState = nullptr;
+		ID3D12RootSignature *graphicsRootSignature = nullptr;
+		D3D12_GPU_VIRTUAL_ADDRESS indexBufferGpuVa = 0;
+		UINT indexBufferSize = 0;
+		UINT rtColorCount = 0;
+		UINT64 rt0Width = 0;
+		UINT rt0Height = 0;
+		UINT rt0Format = 0;
+
+		bool operator==(const IndependentDrawCacheKey &other) const = default;
+	};
+	struct IndependentDrawCacheKeyHash {
+		size_t operator()(const IndependentDrawCacheKey &k) const noexcept
+		{
+			auto mix = [](UINT64 h, UINT64 v) noexcept {
+				h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+				return h;
+			};
+			UINT64 h = 0xcbf29ce484222325ull;
+			h = mix(h, reinterpret_cast<uintptr_t>(k.config));
+			h = mix(h, reinterpret_cast<uintptr_t>(k.pipelineState));
+			h = mix(h, reinterpret_cast<uintptr_t>(k.graphicsRootSignature));
+			h = mix(h, k.indexBufferGpuVa);
+			h = mix(h, k.indexBufferSize);
+			h = mix(h, k.rtColorCount);
+			h = mix(h, k.rt0Width);
+			h = mix(h, k.rt0Height);
+			h = mix(h, k.rt0Format);
+			return static_cast<size_t>(h ^ (h >> 32));
+		}
+	};
+	struct CachedSrvPropCheck {
+		DX12CommandListExecutor::IndependentCacheDeps::SrvPropRead prop;
+		UINT rootParam = UINT_MAX;
+		UINT descriptorOffset = 0;
+		bool hasTableSlot = false;
+	};
+	struct CachedResourcePropCheck {
+		DX12CommandListExecutor::IndependentCacheDeps::ResourcePropRead prop;
+		std::wstring declaredName;
+		bool canUseFastView = false;
+	};
+	struct TrackedRt0SizedResource {
+		ID3D12Resource *resource = nullptr;
+		UINT64 width = 0;
+		UINT height = 0;
+	};
+	struct IndependentDrawCacheEntry {
+		UINT64 reloadGeneration = 0;
+		UINT64 retirementVersion = 0;
+		std::uint64_t fastRevision = 0;
+		bool hasEffect = false;
+		bool outputMatchesRt0 = false;
+		UINT64 outputRt0Width = 0;
+		UINT outputRt0Height = 0;
+		std::vector<DX12CommandListExecutor::IndependentCacheDeps::GlobalEntry> readGlobals;
+		std::vector<DX12CommandListExecutor::IndependentCacheDeps::GlobalEntry> writtenGlobals;
+		std::vector<DX12CommandListExecutor::IndependentCacheDeps::ShaderConstantWrite> writtenShaderConstants;
+		std::vector<CachedSrvPropCheck> readSrvProps;
+		std::vector<CachedResourcePropCheck> readResourceProps;
+		std::vector<TrackedRt0SizedResource> trackedRt0SizedResources;
+		std::vector<std::shared_ptr<std::vector<DX12ModIaReplacement::DrawSrvTablePatch>>> ownedPatchLists;
+		DX12ModIaReplacement templateReplacement;
+	};
+	struct IndependentDrawCacheState {
+		UINT64 reloadGeneration = 0;
+		UINT64 retirementVersion = 0;
+		std::uint64_t fastRevision = 0;
+		std::unordered_map<IndependentDrawCacheKey, IndependentDrawCacheEntry, IndependentDrawCacheKeyHash> entries;
+	};
+	static constexpr size_t kMaxIndependentDrawCacheEntries = 512;
+	static thread_local IndependentDrawCacheState tlsIndependentCache;
+	static thread_local DX12ModIaReplacement tlsOutput;
+
+	const UINT64 retirementVersion = DX12PipelineRetirementVersion();
+	const auto *fastTable = MigotoCommandVmUtils::GetThreadFastTable();
+	const std::uint64_t fastRevision = fastTable ? fastTable->revision : 0;
+	if (tlsIndependentCache.reloadGeneration != generation ||
+		tlsIndependentCache.retirementVersion != retirementVersion ||
+		tlsIndependentCache.fastRevision != fastRevision) {
+		tlsIndependentCache.entries.clear();
+		tlsOutput.ResetForDraw();
+		tlsIndependentCache.reloadGeneration = generation;
+		tlsIndependentCache.retirementVersion = retirementVersion;
+		tlsIndependentCache.fastRevision = fastRevision;
 	}
-	if (!device)
+
+	UINT rtColorCount = runtime.inRenderPass ? runtime.renderPassColorTargetCount : runtime.omColorTargetCount;
+	UINT64 rt0Width = 0;
+	UINT rt0Height = 0;
+	UINT rt0Format = 0;
+	if (const auto &meta = runtime.callerOutputs.Metadata()) {
+		if ((*meta)[0].tracked && (*meta)[0].descriptor.hasResourceDesc) {
+			rt0Width = (*meta)[0].descriptor.resourceDesc.Width;
+			rt0Height = (*meta)[0].descriptor.resourceDesc.Height;
+			rt0Format = (*meta)[0].descriptor.viewFormat
+				? (*meta)[0].descriptor.viewFormat
+				: static_cast<UINT>((*meta)[0].descriptor.resourceDesc.Format);
+		}
+	}
+
+	const IndependentDrawCacheKey cacheKey{
+		selected->config,
+		runtime.BoundPipeline(),
+		runtime.graphicsRootSignature,
+		ib.BufferLocation,
+		ib.SizeInBytes,
+		rtColorCount,
+		rt0Width,
+		rt0Height,
+		rt0Format,
+	};
+
+	UINT lastRebindRootParam = UINT_MAX;
+	SIZE_T lastRebindTableCpuStart = 0;
+	UINT lastRebindIncrement = 0;
+	UINT64 lastRebindMaxOffset = 0;
+	D3D12_GPU_DESCRIPTOR_HANDLE lastRebindTableGpuStart{};
+	auto rebindPatch = [&](DX12ModIaReplacement::DrawSrvTablePatch &patch) -> bool {
+		if (patch.compute || patch.binding.rootParameterIndex >= MaxRootParameters)
+			return false;
+		const UINT rp = patch.binding.rootParameterIndex;
+		if (rp == lastRebindRootParam) {
+			if (patch.binding.descriptorOffset >= lastRebindMaxOffset)
+				return false;
+			patch.binding.tableHeap = runtime.cbvSrvUavHeap;
+			patch.binding.tableGpuStart = lastRebindTableGpuStart;
+			patch.binding.tableCpuStart = lastRebindTableCpuStart;
+			patch.originalTable = lastRebindTableGpuStart;
+			patch.targetCpu.ptr = lastRebindTableCpuStart + static_cast<SIZE_T>(patch.binding.descriptorOffset) * lastRebindIncrement;
+			return true;
+		}
+		const auto &table = runtime.graphicsRootTables[rp];
+		if (!table.valid || !runtime.cbvSrvUavHeap)
+			return false;
+		SIZE_T tableCpuStart = 0;
+		UINT increment = 0;
+		UINT64 maxOffset = 0;
+		if (table.runtimeHeapResolved &&
+			table.runtimeHeapType == static_cast<UINT>(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) &&
+			table.runtimeHeapIncrement != 0 &&
+			table.runtimeHeap == runtime.cbvSrvUavHeap &&
+			table.runtimeTableCpuStart != 0 &&
+			table.runtimeTableBaseIndex < table.runtimeHeapNumDescriptors) {
+			maxOffset = table.runtimeHeapNumDescriptors - table.runtimeTableBaseIndex;
+			if (patch.binding.descriptorOffset >= maxOffset)
+				return false;
+			tableCpuStart = table.runtimeTableCpuStart;
+			increment = table.runtimeHeapIncrement;
+		} else {
+			if (!runtime.runtimeCbvSrvUavHeapResolved ||
+				!runtime.runtimeCbvSrvUavHeap.increment ||
+				!runtime.runtimeCbvSrvUavHeap.cpuStart)
+				return false;
+			const auto &heapSum = runtime.runtimeCbvSrvUavHeap;
+			if (table.baseDescriptor.ptr < heapSum.gpuStart)
+				return false;
+			const UINT64 tableDelta = table.baseDescriptor.ptr - heapSum.gpuStart;
+			if (tableDelta % heapSum.increment != 0)
+				return false;
+			const UINT64 tableBaseIndex = tableDelta / heapSum.increment;
+			if (tableBaseIndex >= heapSum.numDescriptors)
+				return false;
+			maxOffset = heapSum.numDescriptors - tableBaseIndex;
+			if (patch.binding.descriptorOffset >= maxOffset)
+				return false;
+			tableCpuStart = heapSum.cpuStart + static_cast<SIZE_T>(tableBaseIndex) * heapSum.increment;
+			increment = heapSum.increment;
+		}
+		lastRebindRootParam = rp;
+		lastRebindTableCpuStart = tableCpuStart;
+		lastRebindIncrement = increment;
+		lastRebindMaxOffset = maxOffset;
+		lastRebindTableGpuStart = table.baseDescriptor;
+		patch.binding.tableHeap = runtime.cbvSrvUavHeap;
+		patch.binding.tableGpuStart = table.baseDescriptor;
+		patch.binding.tableCpuStart = tableCpuStart;
+		patch.originalTable = table.baseDescriptor;
+		patch.targetCpu.ptr = tableCpuStart + static_cast<SIZE_T>(patch.binding.descriptorOffset) * increment;
+		return true;
+	};
+
+	if (fastTable && fastRevision != 0) {
+		if (auto cachedIt = tlsIndependentCache.entries.find(cacheKey);
+			cachedIt != tlsIndependentCache.entries.end()) {
+			auto &entry = cachedIt->second;
+			bool valid = entry.reloadGeneration == generation &&
+				entry.retirementVersion == retirementVersion &&
+				entry.fastRevision == fastRevision;
+			if (valid) {
+				for (const auto &r : entry.readGlobals) {
+					if (r.slot >= fastTable->count ||
+						fastTable->values[r.slot].load(std::memory_order_relaxed) != r.value) {
+						valid = false;
+						break;
+					}
+				}
+			}
+			if (valid && !entry.readSrvProps.empty()) {
+				const bool fastNativeSrvPath =
+					!DX12StageGates::Enabled(DX12StageGates::Gate::DescriptorSrv) &&
+					DX12StageGates::Enabled(DX12StageGates::Gate::NativePaletteViews) &&
+					(DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed) & DX12HotPathState::FLAG_GRAPHICS_SRV_PROPERTY) != 0 &&
+					runtime.cbvSrvUavHeap != nullptr;
+				const UINT64 srvEpoch = fastNativeSrvPath
+					? DX12HotPathState::srvPropertyEpoch[0].load(std::memory_order_relaxed)
+					: 0;
+				const bool obsSigOk = fastNativeSrvPath && runtime.srvObservations[0].HasSignature(srvEpoch);
+				DX12DescriptorHeapShadowUtils::ResolvedHeapSlotRaw resolvedHeap{};
+				bool heapResolved = false;
+				bool heapResolveTried = false;
+				bool heapHasNativeTex2DSrvs = false;
+				enum class SlotReadState : uint8_t { Unresolved, NativeTex2D, Missing, Fallback };
+				UINT lastSlotIdx = UINT_MAX;
+				SlotReadState lastSlotState = SlotReadState::Unresolved;
+				ID3D12Resource *lastRes = nullptr;
+				D3D12_RESOURCE_DESC lastResDesc{};
+				DXGI_FORMAT lastViewFmt = DXGI_FORMAT_UNKNOWN;
+				for (const auto &check : entry.readSrvProps) {
+					const auto &prop = check.prop;
+					const auto resProp = static_cast<migoto::ResourceProperty>(prop.property);
+					const float missingValue =
+						(resProp == migoto::ResourceProperty::BindFlags || resProp == migoto::ResourceProperty::Identity)
+						? 0.0f : ResourcePropertyResult::RESOURCE_NOT_FOUND;
+					float liveVal = 0.0f;
+					bool resolvedFast = false;
+					if (fastNativeSrvPath && check.hasTableSlot && check.rootParam < MaxRootParameters) {
+						if (!obsSigOk || !runtime.srvObservations[0].CanRead(srvEpoch, check.rootParam, false)) {
+							liveVal = missingValue;
+							resolvedFast = true;
+						} else {
+							const auto &table = runtime.graphicsRootTables[check.rootParam];
+							if (!table.valid) {
+								liveVal = missingValue;
+								resolvedFast = true;
+							} else {
+								SIZE_T cpuHandle = 0;
+								UINT slotIdx = UINT_MAX;
+								bool outOfBounds = false;
+								if (table.runtimeHeapResolved &&
+									table.runtimeHeapType == static_cast<UINT>(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) &&
+									table.runtimeHeapIncrement != 0 &&
+									table.runtimeHeap == runtime.cbvSrvUavHeap &&
+									table.runtimeTableCpuStart != 0) {
+									if (table.runtimeTableBaseIndex < table.runtimeHeapNumDescriptors &&
+										check.descriptorOffset < table.runtimeHeapNumDescriptors - table.runtimeTableBaseIndex) {
+										slotIdx = static_cast<UINT>(table.runtimeTableBaseIndex + check.descriptorOffset);
+										cpuHandle = table.runtimeTableCpuStart +
+											static_cast<SIZE_T>(check.descriptorOffset) * table.runtimeHeapIncrement;
+									} else {
+										outOfBounds = true;
+									}
+								} else if (runtime.runtimeCbvSrvUavHeapResolved &&
+									runtime.runtimeCbvSrvUavHeap.increment != 0 &&
+									runtime.runtimeCbvSrvUavHeap.cpuStart != 0 &&
+									table.baseDescriptor.ptr >= runtime.runtimeCbvSrvUavHeap.gpuStart) {
+									const UINT64 delta = table.baseDescriptor.ptr - runtime.runtimeCbvSrvUavHeap.gpuStart;
+									if (delta % runtime.runtimeCbvSrvUavHeap.increment == 0) {
+										const UINT64 baseIdx = delta / runtime.runtimeCbvSrvUavHeap.increment;
+										if (baseIdx < runtime.runtimeCbvSrvUavHeap.numDescriptors &&
+											check.descriptorOffset < runtime.runtimeCbvSrvUavHeap.numDescriptors - baseIdx) {
+											slotIdx = static_cast<UINT>(baseIdx + check.descriptorOffset);
+											cpuHandle = runtime.runtimeCbvSrvUavHeap.cpuStart +
+												static_cast<SIZE_T>(slotIdx) * runtime.runtimeCbvSrvUavHeap.increment;
+										} else {
+											outOfBounds = true;
+										}
+									}
+								}
+								if (outOfBounds) {
+									liveVal = missingValue;
+									resolvedFast = true;
+								} else if (cpuHandle != 0 && slotIdx != UINT_MAX) {
+									if (!heapResolveTried) {
+										heapResolveTried = true;
+										heapResolved = DX12DescriptorHeapShadowUtils::ResolveHeapSlotFastRaw(
+											cpuHandle, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, &resolvedHeap) &&
+											resolvedHeap.heap != nullptr &&
+											resolvedHeap.heap->heap == runtime.cbvSrvUavHeap &&
+											resolvedHeap.heap->stateLocks != nullptr &&
+											resolvedHeap.heap->stateLocks->IsActive();
+										heapHasNativeTex2DSrvs = heapResolved &&
+											resolvedHeap.heap->hasNativeTexture2DSrvs.load(std::memory_order_acquire);
+									}
+									if (heapResolved && slotIdx < resolvedHeap.heap->desc.NumDescriptors) {
+										if (slotIdx != lastSlotIdx) {
+											lastSlotIdx = slotIdx;
+											lastSlotState = SlotReadState::Fallback;
+											auto *heapRec = resolvedHeap.heap;
+											if (heapHasNativeTex2DSrvs && heapRec->HasNativeTex2DSrvBit(slotIdx)) {
+												NativeTexture2DSrvRecord rec{};
+												if (heapRec->TryReadNativeTex2DSrvLockFreeUnchecked(slotIdx, &rec) &&
+													rec.resource && rec.resourceGeneration) {
+													if (rec.hasResourceDims && rec.viewFormat != DXGI_FORMAT_UNKNOWN) {
+														lastRes = rec.resource;
+														lastResDesc = {};
+														lastResDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+														lastResDesc.Width = rec.width;
+														lastResDesc.Height = rec.height;
+														lastResDesc.DepthOrArraySize = rec.arraySize;
+														lastResDesc.MipLevels = rec.resMipLevels;
+														lastResDesc.Format = rec.viewFormat;
+														lastResDesc.Flags = rec.resFlags;
+														lastViewFmt = rec.viewFormat;
+														lastSlotState = SlotReadState::NativeTex2D;
+													} else {
+														D3D12_RESOURCE_DESC resDesc{};
+														UINT64 liveGen = 0;
+														if (DX12LookupTrackedResourceFast(
+																rec.resource, &resDesc, nullptr, nullptr, nullptr, &liveGen) &&
+															liveGen && liveGen == rec.resourceGeneration &&
+															resDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+															lastRes = rec.resource;
+															lastResDesc = resDesc;
+															lastViewFmt = rec.viewFormat != DXGI_FORMAT_UNKNOWN ? rec.viewFormat : resDesc.Format;
+															lastSlotState = SlotReadState::NativeTex2D;
+														}
+													}
+												}
+											}
+											if (lastSlotState == SlotReadState::Fallback) {
+												const bool hasLogicalSlot = DX12DescriptorSlotArrayUtils::HasAnyLiveSlotsFast(heapRec) &&
+													(!heapRec->liveSlotBits || heapRec->HasLiveSlotBit(slotIdx));
+												if (!hasLogicalSlot)
+													lastSlotState = SlotReadState::Missing;
+											}
+										}
+										if (lastSlotState == SlotReadState::NativeTex2D) {
+											liveVal = EvaluateTextureSrvProperty(lastRes, lastResDesc, lastViewFmt, resProp, false);
+											resolvedFast = true;
+										} else if (lastSlotState == SlotReadState::Missing) {
+											liveVal = missingValue;
+											resolvedFast = true;
+										}
+									}
+								}
+							}
+						}
+					}
+					if (!resolvedFast) {
+						liveVal = DX12BoundSrvPropertyWithState(
+							&runtime,
+							list,
+							static_cast<Bunny::CommandListShaderStage>(prop.stage),
+							prop.slot,
+							resProp);
+					}
+					if (!(liveVal == prop.value || (std::isnan(liveVal) && std::isnan(prop.value)))) {
+						valid = false;
+						break;
+					}
+				}
+			}
+			if (valid && !entry.readResourceProps.empty()) {
+				const std::wstring *lastResName = nullptr;
+				const std::wstring *lastResNs = nullptr;
+				bool lastFastViewAttempted = false;
+				bool lastFastViewReady = false;
+				std::shared_ptr<const DX12TextureView> lastTexView;
+				D3D12_RESOURCE_DESC lastTexDesc{};
+				for (const auto &check : entry.readResourceProps) {
+					const auto &prop = check.prop;
+					const auto resProp = static_cast<migoto::ResourceProperty>(prop.property);
+					if (!lastResName || *lastResName != prop.name || *lastResNs != prop.iniNamespace) {
+						lastResName = &prop.name;
+						lastResNs = &prop.iniNamespace;
+						lastFastViewAttempted = false;
+						lastFastViewReady = false;
+						lastTexView.reset();
+					}
+					if (!lastFastViewAttempted && check.canUseFastView && !check.declaredName.empty()) {
+						lastFastViewAttempted = true;
+						std::wstring resolved = gResourceAliases.HasAny()
+							? gResourceAliases.Resolve(check.declaredName) : check.declaredName;
+						if (_wcsicmp(resolved.c_str(), L"null") != 0) {
+							if (resolved != check.declaredName) {
+								const auto key = MigotoCommandVmUtils::ToLowerFast(resolved);
+								const auto target = snapshot->resourceProperties.find(key);
+								if (target != snapshot->resourceProperties.end())
+									resolved = target->second.name;
+							}
+							if (DX12DrawTextureCaptureUtils::ReadNamedView(
+									ensureDevice(), list, nullptr, resolved, lastTexView) == DX12NamedTextureResult::Resolved &&
+								lastTexView && lastTexView->resource) {
+								lastTexDesc = lastTexView->resource->GetDesc();
+								if (lastTexDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+									lastFastViewReady = true;
+							}
+						}
+					}
+					std::optional<float> liveOpt;
+					if (lastFastViewReady && check.canUseFastView) {
+						liveOpt = EvaluateTextureSrvProperty(
+							lastTexView->resource.Get(), lastTexDesc, lastTexView->desc.Format, resProp, true);
+					} else {
+						liveOpt = DX12ReadNamedResourceProperty(
+							ensureDevice(),
+							list,
+							nullptr,
+							prop.name,
+							prop.iniNamespace,
+							resProp);
+					}
+					if (liveOpt.has_value() != prop.hasValue) {
+						valid = false;
+						break;
+					}
+					if (prop.hasValue && !(*liveOpt == prop.value || (std::isnan(*liveOpt) && std::isnan(prop.value)))) {
+						valid = false;
+						break;
+					}
+				}
+			}
+			if (valid && entry.outputMatchesRt0 && entry.templateReplacement.outputOverride &&
+				entry.templateReplacement.outputOverride->rtResources[0]) {
+				if (entry.outputRt0Width != cacheKey.rt0Width || entry.outputRt0Height != cacheKey.rt0Height)
+					valid = false;
+			}
+			if (valid) {
+				for (const auto &rtRes : entry.trackedRt0SizedResources) {
+					if (!rtRes.resource || rtRes.width != cacheKey.rt0Width || rtRes.height != cacheKey.rt0Height) {
+						valid = false;
+						break;
+					}
+				}
+			}
+			if (valid) {
+				for (const auto &draw : entry.templateReplacement.draws) {
+					if (!draw.inlineCustomDraw)
+						continue;
+					const auto &op = *draw.inlineCustomDraw;
+					if (op.hasRecordedViewport) {
+						if (runtime.viewportCount == 0 ||
+							std::memcmp(&runtime.viewports[0], &op.recordedViewport, sizeof(D3D12_VIEWPORT)) != 0) {
+							valid = false;
+							break;
+						}
+					}
+					if (op.hasRecordedScissor) {
+						if (runtime.scissorRectCount == 0 ||
+							std::memcmp(&runtime.scissorRects[0], &op.recordedScissor, sizeof(D3D12_RECT)) != 0) {
+							valid = false;
+							break;
+						}
+					}
+					for (const auto &[slotIdx, slotView] : op.textureSlots) {
+						(void)slotIdx;
+						if (!slotView || !slotView->resource) {
+							valid = false;
+							break;
+						}
+					}
+					if (!valid)
+						break;
+				}
+			}
+			if (valid) {
+				for (const auto &w : entry.writtenGlobals) {
+					if (w.slot >= fastTable->count) {
+						valid = false;
+						break;
+					}
+					const auto fl = fastTable->flags[w.slot];
+					if ((fl & MigotoCommandVmUtils::FastGlobalTable::kPersistent) &&
+						fastTable->values[w.slot].load(std::memory_order_relaxed) != w.value) {
+						valid = false;
+						break;
+					}
+				}
+			}
+			if (valid) {
+				if (!entry.hasEffect) {
+					for (const auto &w : entry.writtenGlobals) {
+						const auto fl = fastTable->flags[w.slot];
+						if (!(fl & MigotoCommandVmUtils::FastGlobalTable::kLocked) &&
+							!(fl & MigotoCommandVmUtils::FastGlobalTable::kPersistent))
+							fastTable->values[w.slot].store(w.value, std::memory_order_relaxed);
+					}
+					if (!entry.writtenShaderConstants.empty())
+						MigotoCommandVmUtils::SetScopedGlobalsBatch(entry.writtenShaderConstants);
+					DX12_PROF_COUNT("Rm.IndependentDrawCacheHit");
+					DX12PerfDiag::indepCacheHits.fetch_add(1, std::memory_order_relaxed);
+					if (matchedIndependentNoEffectOut)
+						*matchedIndependentNoEffectOut = true;
+					return false;
+				}
+				auto &cachedOut = entry.templateReplacement;
+				cachedOut.drawSrvApplyState.ResetForDraw();
+				cachedOut.geometryOnSrvFailure = true;
+				lastRebindRootParam = UINT_MAX;
+				bool rebindOk = true;
+				for (auto &patch : cachedOut.drawSrvPatches) {
+					if (!rebindPatch(patch)) {
+						rebindOk = false;
+						break;
+					}
+				}
+				if (rebindOk) {
+					for (auto &patchList : entry.ownedPatchLists) {
+						for (auto &patch : *patchList) {
+							if (!rebindPatch(patch)) {
+								rebindOk = false;
+								break;
+							}
+						}
+						if (!rebindOk)
+							break;
+					}
+				}
+				if (rebindOk) {
+					const UINT64 touchPresent = static_cast<UINT64>(
+						static_cast<uint32_t>(DX12RuntimeState::GetPresentCount()));
+					for (const auto &patch : cachedOut.drawSrvPatches) {
+						if (patch.textureView)
+							patch.textureView->TouchLastUsedPresent(touchPresent);
+					}
+					for (const auto &patchList : entry.ownedPatchLists) {
+						for (const auto &patch : *patchList) {
+							if (patch.textureView)
+								patch.textureView->TouchLastUsedPresent(touchPresent);
+						}
+					}
+					for (const auto &w : entry.writtenGlobals) {
+						const auto fl = fastTable->flags[w.slot];
+						if (!(fl & MigotoCommandVmUtils::FastGlobalTable::kLocked) &&
+							!(fl & MigotoCommandVmUtils::FastGlobalTable::kPersistent))
+							fastTable->values[w.slot].store(w.value, std::memory_order_relaxed);
+					}
+					if (!entry.writtenShaderConstants.empty())
+						MigotoCommandVmUtils::SetScopedGlobalsBatch(entry.writtenShaderConstants);
+					DX12_PROF_COUNT("Rm.IndependentDrawCacheHit");
+					DX12PerfDiag::indepCacheHits.fetch_add(1, std::memory_order_relaxed);
+					replacementOut = &cachedOut;
+					return true;
+				}
+				DX12PerfDiag::indepCacheRebindFails.fetch_add(1, std::memory_order_relaxed);
+			} else {
+				DX12PerfDiag::indepCacheValidFails.fetch_add(1, std::memory_order_relaxed);
+			}
+		}
+	}
+
+	if (!ensureDevice())
 		return false;
-	DX12IaHashState ia;
-	ia.hasIndexBuffer = true;
-	ia.indexView = ib;
-	ia.indexHash = hash;
+	static thread_local DX12IaHashState tlsIa;
+	tlsIa.hasIndexBuffer = true;
+	tlsIa.indexView = ib;
+	tlsIa.indexHash = hash;
+	tlsIa.vb0PreSkinProducerTag = runtime.ia.vb0PreSkinProducerTag;
+	tlsIa.vertexBuffers.clear();
 	for (UINT slot = 0; slot < D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT; ++slot) {
 		if (runtime.ia.hasVertexBuffer[slot])
-			ia.vertexBuffers.push_back({slot, 0, runtime.ia.vertexBuffers[slot]});
+			tlsIa.vertexBuffers.push_back({slot, 0, runtime.ia.vertexBuffers[slot]});
 	}
-	auto &output = replacement.emplace();
-	DX12CommandListExecutor executor(device, list, ia, call, &output);
+	tlsOutput.ResetForDraw();
+	auto &output = tlsOutput;
+
+	DX12CommandListExecutor executor(device, list, tlsIa, call, &output);
+	if (fastTable && fastRevision != 0)
+		executor.EnableIndependentCacheDepRecording();
 	DX12TextureOverrideMatch match;
 	match.config = selected->config;
 	match.preRuntimeEffect = selected->preRuntimeEffect;
@@ -2189,7 +2862,299 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 	executor.RunTextureOverride(match, 0, false);
 	executor.PrepareOriginalDraw();
 	output.geometryOnSrvFailure = true;
-	return DX12ModGetReloadGenerationFast() == generation && (executor.Changed() || ReplacementHasAnyEffect(output));
+	const bool reloadMatches = DX12ModGetReloadGenerationFast() == generation;
+	const bool hasEffect = reloadMatches && (executor.Changed() || ReplacementHasAnyEffect(output));
+
+	if (reloadMatches && fastTable && fastRevision != 0 &&
+		DX12PipelineRetirementVersion() == retirementVersion &&
+		!executor.IndependentCacheBlocked() &&
+		!output.hasPerDrawIaOverride &&
+		output.uavIaBarriers.empty() &&
+		output.postCommandLists.empty() &&
+		!output.dynamicDrawPost &&
+		output.queuedPostTextureOverrides.empty() &&
+		output.gameShaders.empty() &&
+		output.customElementRecords.empty() &&
+		output.dispatches.empty() &&
+		!output.gpuDrawGate &&
+		!output.indirectDrawPreparationFailed &&
+		!output.textureMatchCache &&
+		!output.drawSrvApplyState.applied) {
+		const auto *ftAfter = MigotoCommandVmUtils::GetThreadFastTable();
+		const auto &deps = executor.GetIndependentCacheDeps();
+		bool cacheable = ftAfter && ftAfter->revision == fastRevision &&
+			deps.fastRevision == fastRevision;
+		if (cacheable && !output.originalDraw.callerIniParams.empty())
+			cacheable = false;
+		if (cacheable) {
+			for (const auto &draw : output.draws) {
+				if (draw.indirect || draw.streamOutputOverride || draw.iaOverride || !draw.callerIniParams.empty()) {
+					cacheable = false;
+					break;
+				}
+			}
+		}
+		auto patchesCacheable = [](const std::vector<DX12ModIaReplacement::DrawSrvTablePatch> &patches) {
+			for (const auto &patch : patches) {
+				if (patch.compute || patch.binding.rootParameterIndex >= MaxRootParameters || !patch.textureView)
+					return false;
+				if (patch.textureView->resource && !patch.textureView->isFileTexture)
+					return false;
+			}
+			return true;
+		};
+		if (cacheable && !patchesCacheable(output.drawSrvPatches))
+			cacheable = false;
+		if (cacheable && output.originalDraw.orderedSrvPatches &&
+			!patchesCacheable(*output.originalDraw.orderedSrvPatches))
+			cacheable = false;
+		if (cacheable) {
+			for (const auto &draw : output.draws) {
+				if (draw.orderedSrvPatches && !patchesCacheable(*draw.orderedSrvPatches)) {
+					cacheable = false;
+					break;
+				}
+			}
+		}
+		if (cacheable) {
+			if (tlsIndependentCache.entries.size() >= kMaxIndependentDrawCacheEntries)
+				tlsIndependentCache.entries.clear();
+			IndependentDrawCacheEntry entry;
+			entry.reloadGeneration = generation;
+			entry.retirementVersion = retirementVersion;
+			entry.fastRevision = fastRevision;
+			entry.hasEffect = hasEffect;
+			entry.readGlobals = deps.readGlobals;
+			entry.writtenGlobals = deps.writtenGlobals;
+			entry.writtenShaderConstants = deps.writtenShaderConstants;
+			entry.readSrvProps.reserve(deps.readSrvProps.size());
+			const auto rootSig = (!deps.readSrvProps.empty() && runtime.graphicsRootSignature)
+				? DX12GetRootSignatureSummaryShared(runtime.graphicsRootSignature)
+				: nullptr;
+			for (const auto &prop : deps.readSrvProps) {
+				const bool dup = std::any_of(entry.readSrvProps.begin(), entry.readSrvProps.end(),
+					[&](const CachedSrvPropCheck &e) {
+						return e.prop.stage == prop.stage && e.prop.slot == prop.slot &&
+							e.prop.property == prop.property &&
+							(e.prop.value == prop.value || (std::isnan(e.prop.value) && std::isnan(prop.value)));
+					});
+				if (dup)
+					continue;
+				CachedSrvPropCheck check{};
+				check.prop = prop;
+				const auto stage = static_cast<Bunny::CommandListShaderStage>(prop.stage);
+				const auto resProp = static_cast<migoto::ResourceProperty>(prop.property);
+				const float missingValue =
+					(resProp == migoto::ResourceProperty::BindFlags || resProp == migoto::ResourceProperty::Identity)
+					? 0.0f : ResourcePropertyResult::RESOURCE_NOT_FOUND;
+				if (stage != Bunny::CommandListShaderStage::Compute) {
+					if (!runtime.graphicsRootSignature) {
+						if (prop.value == missingValue)
+							continue;
+					} else if (rootSig && rootSig->parsed) {
+						const auto [visibility, denied] = DX12ShaderStageAccess(stage);
+						if (denied && (rootSig->flags & denied)) {
+							if (prop.value == missingValue)
+								continue;
+						} else {
+							UINT matchedCount = 0;
+							UINT matchedRp = UINT_MAX;
+							UINT matchedOff = 0;
+							bool matchedRootDesc = false;
+							for (const auto &parameter : rootSig->parameters) {
+								if (parameter.shaderVisibility != D3D12_SHADER_VISIBILITY_ALL &&
+									parameter.shaderVisibility != visibility)
+									continue;
+								if (parameter.parameterType == D3D12_ROOT_PARAMETER_TYPE_SRV) {
+									if (parameter.shaderRegister == prop.slot && parameter.registerSpace == 0) {
+										matchedRootDesc = true;
+										++matchedCount;
+									}
+								} else if (parameter.parameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
+									for (const auto &range : parameter.ranges) {
+										if (range.rangeType != D3D12_DESCRIPTOR_RANGE_TYPE_SRV ||
+											range.registerSpace != 0 ||
+											prop.slot < range.baseShaderRegister)
+											continue;
+										if (range.shaderVisibility != D3D12_SHADER_VISIBILITY_ALL &&
+											range.shaderVisibility != visibility)
+											continue;
+										const UINT rel = prop.slot - range.baseShaderRegister;
+										if (range.numDescriptors != UINT_MAX && rel >= range.numDescriptors)
+											continue;
+										++matchedCount;
+										matchedRp = parameter.rootParameterIndex;
+										matchedOff = range.effectiveOffset + rel;
+									}
+								}
+							}
+							if (matchedCount == 0) {
+								if (prop.value == missingValue)
+									continue;
+							} else if (matchedCount == 1 && !matchedRootDesc && matchedRp < MaxRootParameters) {
+								check.rootParam = matchedRp;
+								check.descriptorOffset = matchedOff;
+								check.hasTableSlot = true;
+							}
+						}
+					} else {
+						UINT rp = UINT_MAX;
+						UINT off = 0;
+						if (DX12ResolveBoundGraphicsSrvTableSlot(list, &runtime, stage, prop.slot, &rp, &off)) {
+							check.rootParam = rp;
+							check.descriptorOffset = off;
+							check.hasTableSlot = true;
+						}
+					}
+				}
+				entry.readSrvProps.push_back(check);
+			}
+			// Group properties targeting the same (rootParam, descriptorOffset) adjacent so cache hits
+			// deduplicate native Texture2D SRV lookups across width/height/format checks.
+			std::stable_sort(entry.readSrvProps.begin(), entry.readSrvProps.end(),
+				[](const CachedSrvPropCheck &a, const CachedSrvPropCheck &b) {
+					return std::tie(a.hasTableSlot, a.rootParam, a.descriptorOffset) <
+						std::tie(b.hasTableSlot, b.rootParam, b.descriptorOffset);
+				});
+			// Immutable file textures never change dimensions within a reload generation;
+			// only retain dynamic/non-file resource property checks (e.g. RFXGlow RT).
+			for (const auto &prop : deps.readResourceProps) {
+				const bool dup = std::any_of(entry.readResourceProps.begin(), entry.readResourceProps.end(),
+					[&](const CachedResourcePropCheck &e) {
+						return e.prop.name == prop.name && e.prop.iniNamespace == prop.iniNamespace &&
+							e.prop.property == prop.property && e.prop.hasValue == prop.hasValue &&
+							(!prop.hasValue || e.prop.value == prop.value ||
+								(std::isnan(e.prop.value) && std::isnan(prop.value)));
+					});
+				if (dup)
+					continue;
+				std::shared_ptr<const DX12TextureView> view;
+				const auto scopedName = prop.iniNamespace.empty()
+					? prop.name
+					: Bunny::MigotoCommandListParserText::ResolveResourceReference(prop.name, prop.iniNamespace);
+				const bool isImmutableFileTex =
+					DX12DrawTextureCaptureUtils::ReadNamedView(device, list, nullptr, scopedName, view) ==
+						DX12NamedTextureResult::Resolved &&
+					view && view->resource && view->isFileTexture;
+				if (!isImmutableFileTex) {
+					CachedResourcePropCheck resCheck{};
+					resCheck.prop = prop;
+					const auto resProp = static_cast<migoto::ResourceProperty>(prop.property);
+					auto declIt = snapshot->resourceProperties.find(MigotoCommandVmUtils::ToLowerFast(scopedName));
+					if (declIt == snapshot->resourceProperties.end() && !prop.iniNamespace.empty())
+						declIt = snapshot->resourceProperties.find(MigotoCommandVmUtils::ToLowerFast(prop.name));
+					if (declIt != snapshot->resourceProperties.end()) {
+						resCheck.declaredName = declIt->second.name;
+						resCheck.canUseFastView =
+							resProp != migoto::ResourceProperty::MatchFormat &&
+							resProp != migoto::ResourceProperty::SourceStride &&
+							declIt->second.DeclaredProperty(resProp) == UINT32_MAX;
+					}
+					entry.readResourceProps.push_back(std::move(resCheck));
+				}
+			}
+			std::stable_sort(entry.readResourceProps.begin(), entry.readResourceProps.end(),
+				[](const CachedResourcePropCheck &a, const CachedResourcePropCheck &b) {
+					return std::tie(a.prop.name, a.prop.iniNamespace) <
+						std::tie(b.prop.name, b.prop.iniNamespace);
+				});
+			if (hasEffect) {
+				entry.templateReplacement = output;
+				entry.templateReplacement.drawSrvApplyState.ResetForDraw();
+				// Give this cache entry private mutable copies of its orderedSrvPatches so cache hits
+				// can rebind descriptor table handles in-place with zero copies/allocations.
+				std::vector<std::pair<const void *, std::shared_ptr<std::vector<DX12ModIaReplacement::DrawSrvTablePatch>>>> clonedLists;
+				auto adoptPatchList = [&](std::shared_ptr<const std::vector<DX12ModIaReplacement::DrawSrvTablePatch>> &slot) {
+					if (!slot || slot->empty())
+						return;
+					const void *srcKey = slot.get();
+					for (const auto &p : clonedLists) {
+						if (p.first == srcKey) {
+							slot = p.second;
+							return;
+						}
+					}
+					auto own = std::make_shared<std::vector<DX12ModIaReplacement::DrawSrvTablePatch>>(*slot);
+					clonedLists.emplace_back(srcKey, own);
+					entry.ownedPatchLists.push_back(own);
+					slot = own;
+				};
+				adoptPatchList(entry.templateReplacement.originalDraw.orderedSrvPatches);
+				for (auto &draw : entry.templateReplacement.draws)
+					adoptPatchList(draw.orderedSrvPatches);
+				if (output.outputOverride && output.outputOverride->rtResources[0]) {
+					const auto desc = output.outputOverride->rtResources[0]->GetDesc();
+					entry.outputRt0Width = desc.Width;
+					entry.outputRt0Height = desc.Height;
+					entry.outputMatchesRt0 = (desc.Width == cacheKey.rt0Width && desc.Height == cacheKey.rt0Height);
+				}
+				auto trackRt0Sized = [&](ID3D12Resource *res) {
+					if (!res)
+						return;
+					for (const auto &existing : entry.trackedRt0SizedResources) {
+						if (existing.resource == res)
+							return;
+					}
+					const auto desc = res->GetDesc();
+					if (desc.Width == cacheKey.rt0Width && desc.Height == cacheKey.rt0Height)
+						entry.trackedRt0SizedResources.push_back({ res, desc.Width, desc.Height });
+				};
+				for (const auto &draw : output.draws) {
+					if (draw.outputOverride)
+						trackRt0Sized(draw.outputOverride->rtResources[0].Get());
+					if (draw.clearRenderTarget)
+						trackRt0Sized(draw.clearRenderTarget->resource.Get());
+					if (draw.inlineCustomDraw) {
+						for (const auto &[slotIdx, slotView] : draw.inlineCustomDraw->textureSlots) {
+							(void)slotIdx;
+							if (slotView && slotView->resource && !slotView->isFileTexture)
+								trackRt0Sized(slotView->resource.Get());
+						}
+					}
+				}
+			}
+			tlsIndependentCache.entries.insert_or_assign(cacheKey, std::move(entry));
+			DX12_PROF_COUNT("Rm.IndependentDrawCacheStore");
+			DX12PerfDiag::indepCacheStores.fetch_add(1, std::memory_order_relaxed);
+		}
+	} else {
+		if (executor.IndependentCacheBlocked()) {
+			DX12PerfDiag::indepCacheBlocked.fetch_add(1, std::memory_order_relaxed);
+			const int bl = executor.GetIndependentCacheDeps().blockLine;
+			if (bl)
+				DX12PerfDiag::indepCacheLastBlockLine.store(static_cast<UINT64>(bl), std::memory_order_relaxed);
+		} else {
+			DX12PerfDiag::indepCacheOuterSkip.fetch_add(1, std::memory_order_relaxed);
+			UINT64 mask = 0;
+			if (output.hasPerDrawIaOverride) mask |= 1ull << 0;
+			if (!output.uavIaBarriers.empty()) mask |= 1ull << 1;
+			if (!output.postCommandLists.empty()) mask |= 1ull << 2;
+			if (output.dynamicDrawPost) mask |= 1ull << 3;
+			if (!output.queuedPostTextureOverrides.empty()) mask |= 1ull << 4;
+			if (!output.gameShaders.empty()) mask |= 1ull << 5;
+			if (!output.customElementRecords.empty()) mask |= 1ull << 6;
+			if (!output.dispatches.empty()) mask |= 1ull << 7;
+			if (output.gpuDrawGate) mask |= 1ull << 8;
+			if (output.indirectDrawPreparationFailed) mask |= 1ull << 9;
+			if (output.textureMatchCache) mask |= 1ull << 10;
+			if (output.drawSrvApplyState.applied) mask |= 1ull << 11;
+			if (!fastTable || fastRevision == 0) mask |= 1ull << 12;
+			DX12PerfDiag::indepCacheLastSkipMask.store(mask, std::memory_order_relaxed);
+		}
+	}
+
+	if (hasEffect) {
+		replacementOut = &output;
+		return true;
+	}
+	return false;
+}
+
+bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
+	const DX12SimulateContext &runtime, const DrawCallParameters &call,
+	DX12ModIaReplacement *&replacementOut)
+{
+	return DX12ModPrepareIndependentIndexedDraw(list, runtime, call, replacementOut, nullptr);
 }
 
 bool DX12ModPrepareAutoCheckDrawReplacement(ID3D12GraphicsCommandList *list,
@@ -2370,16 +3335,30 @@ bool DX12ModPrepareShaderOverrideReplacement(
 		return false;
 	std::vector<DX12PendingResourceViewRequest> pendingResourceViews;
 	DrawCallParameters vmCall = call;
-	DX12PsoShaderInfo shaderInfo{};
-	if (pipelineState && DX12GetPipelineStateShaderInfo(pipelineState, &shaderInfo) && shaderInfo.hasPS)
-		vmCall.PixelShaderHash = shaderInfo.ps;
+	UINT64 psHash = 0;
+	bool hasPs = false;
+	const bool psoKnown = pipelineState &&
+		DX12GetPipelineStatePsHashFast(pipelineState, &psHash, &hasPs);
+	if (psoKnown && hasPs)
+		vmCall.PixelShaderHash = psHash;
 	DX12CommandListExecutor executor(
 		device, commandList, iaState, vmCall,
-		replacement, &pendingResourceViews);
+		replacement, &pendingResourceViews,
+		psoKnown ? std::optional<bool>(hasPs) : std::nullopt);
 	executor.SetExecutionMode(true, true);
 	executor.EnableGameShaderOverrides();
 	executor.SetSkipDirectDescriptorTargets(skipDirectDescriptorTargets);
 	executor.AdoptDirectDescriptorPrefilterCache();
+	DX12PsoShaderInfo shaderInfo{};
+	bool shaderInfoLoaded = false;
+	auto getShaderInfo = [&]() -> const DX12PsoShaderInfo & {
+		if (!shaderInfoLoaded) {
+			shaderInfoLoaded = true;
+			if (pipelineState)
+				DX12GetPipelineStateShaderInfo(pipelineState, &shaderInfo);
+		}
+		return shaderInfo;
+	};
 	const auto &dynamic = configSnapshot.front().dynamicDrawMatch;
 	if (dynamic) {
 		for (const Bunny::ShaderOverrideConfig &config : configSnapshot) {
@@ -2401,27 +3380,31 @@ bool DX12ModPrepareShaderOverrideReplacement(
 			const DX12CompiledShaderOverridePlan &plan = (*compiledPlanSnapshot)[idx];
 			const uint64_t hash = plan.shaderHash ? plan.shaderHash :
 				(idx < configSnapshot.size() ? configSnapshot[idx].hash : 0);
-			const uint8_t stageMask = ShaderOverrideStageMaskForPso(shaderInfo, hash);
-			if ((stageMask & ~abortedStageMask) == 0) {
-				for (const std::wstring &list : plan.postCommandLists)
-					replacement->AddPostCommandList(list);
-				continue;
+			if (abortedStageMask != 0) {
+				const uint8_t stageMask = ShaderOverrideStageMaskForPso(getShaderInfo(), hash);
+				if ((stageMask & ~abortedStageMask) == 0) {
+					for (const std::wstring &list : plan.postCommandLists)
+						replacement->AddPostCommandList(list);
+					continue;
+				}
 			}
 			if (!executor.RunCompiledShaderOverridePlan(plan))
-				abortedStageMask |= stageMask;
+				abortedStageMask |= ShaderOverrideStageMaskForPso(getShaderInfo(), hash);
 		}
 	} else {
 		DX12_PROF_STAGE_SCOPE(DrawPrepareRunFallbackPlans);
 		uint8_t abortedStageMask = 0;
 		for (const Bunny::ShaderOverrideConfig &config : configSnapshot) {
-			const uint8_t stageMask = ShaderOverrideStageMaskForPso(shaderInfo, config.hash);
-			if ((stageMask & ~abortedStageMask) == 0) {
-				for (const std::wstring &list : config.commandLists.post)
-					replacement->AddPostCommandList(list);
-				continue;
+			if (abortedStageMask != 0) {
+				const uint8_t stageMask = ShaderOverrideStageMaskForPso(getShaderInfo(), config.hash);
+				if ((stageMask & ~abortedStageMask) == 0) {
+					for (const std::wstring &list : config.commandLists.post)
+						replacement->AddPostCommandList(list);
+					continue;
+				}
 			}
 			if (!executor.RunShaderOverride(config))
-				abortedStageMask |= stageMask;
+				abortedStageMask |= ShaderOverrideStageMaskForPso(getShaderInfo(), config.hash);
 		}
 	}
 	bool hasDepthFilter = false;
@@ -2439,7 +3422,7 @@ bool DX12ModPrepareShaderOverrideReplacement(
 		for (const Bunny::ShaderOverrideConfig &config : configSnapshot) {
 			if ((config.depthFilter == Bunny::ShaderDepthFilter::DepthActive && !depthActive) ||
 				(config.depthFilter == Bunny::ShaderDepthFilter::DepthInactive && depthActive)) {
-				revertStageMask |= ShaderOverrideStageMaskForPso(shaderInfo, config.hash);
+				revertStageMask |= ShaderOverrideStageMaskForPso(getShaderInfo(), config.hash);
 			}
 		}
 		if (revertStageMask != 0 && runtimeState && runtimeState->boundReplacement) {
@@ -3165,7 +4148,53 @@ DX12CallerPipelineEntry DX12ResolveCallerGraphicsPipelineFull(
 	const DX12CallerTargetKey targetKey = targetOverride ? *targetOverride : DX12CallerTargetKey{};
 	if (!pipeline || (states.empty() && layout.empty() && !targetKey.Any()))
 		return {};
-	DX12StoredPso::CallerPipelineKey key{{}, layout, binary ? binary->generation : UINT64{0}, targetKey};
+	const UINT64 binaryGen = binary ? binary->generation : UINT64{0};
+
+	struct DX12TlsCallerPipelineMemoEntry {
+		UINT64 reloadGeneration = 0;
+		UINT64 detachEpoch = 0;
+		ID3D12PipelineState *pipeline = nullptr;
+		UINT64 binaryGeneration = 0;
+		bool hasState = false;
+		std::wstring stateSection;
+		DX12CallerTargetKey targetKey{};
+		DX12CallerPipelineEntry entry{};
+		bool valid = false;
+	};
+	static constexpr size_t kTlsCallerPipelineMemoSlots = 64;
+	static thread_local std::array<DX12TlsCallerPipelineMemoEntry, kTlsCallerPipelineMemoSlots> tlsCallerMemo;
+	const bool canUseTlsMemo = layout.empty() && states.size() <= 1;
+	size_t tlsMemoSlot = 0;
+	const UINT64 curReloadGen = DX12ModGetReloadGenerationFast();
+	const UINT64 curDetachEpoch = gPsoDetachEpoch.load(std::memory_order_acquire);
+	if (canUseTlsMemo && (!expectedGeneration || expectedGeneration == curReloadGen)) {
+		uint64_t h = reinterpret_cast<uintptr_t>(pipeline) * 0x9e3779b97f4a7c15ull;
+		h ^= binaryGen + 0x517cc1b727220a95ull;
+		if (!states.empty()) {
+			for (wchar_t ch : states[0]->section) {
+				h ^= static_cast<uint64_t>(ch);
+				h *= 1099511628211ull;
+			}
+		}
+		if (targetKey.hasRenderTargets)
+			h ^= (static_cast<uint64_t>(targetKey.numRenderTargets) << 16) ^ static_cast<uint64_t>(targetKey.rtvFormats[0]);
+		if (targetKey.hasDepthTarget)
+			h ^= (static_cast<uint64_t>(targetKey.dsvFormat) << 24) ^ 0x80000000ull;
+		tlsMemoSlot = static_cast<size_t>((h ^ (h >> 32)) & (kTlsCallerPipelineMemoSlots - 1));
+		const auto &memo = tlsCallerMemo[tlsMemoSlot];
+		if (memo.valid &&
+			memo.reloadGeneration == curReloadGen &&
+			memo.detachEpoch == curDetachEpoch &&
+			memo.pipeline == pipeline &&
+			memo.binaryGeneration == binaryGen &&
+			memo.hasState == !states.empty() &&
+			(states.empty() || memo.stateSection == states[0]->section) &&
+			memo.targetKey == targetKey) {
+			return memo.entry;
+		}
+	}
+
+	DX12StoredPso::CallerPipelineKey key{{}, layout, binaryGen, targetKey};
 	auto &sections = std::get<0>(key);
 	sections.reserve(states.size());
 	for (const auto *state : states)
@@ -3185,7 +4214,23 @@ DX12CallerPipelineEntry DX12ResolveCallerGraphicsPipelineFull(
 		const auto cached = source.callerPipelines.find(key);
 		if (cached != source.callerPipelines.end()) {
 			auto result = cached->second;
+			const UINT64 detachUnderLock = gPsoDetachEpoch.load(std::memory_order_acquire);
 			ReleaseSRWLockShared(&gModLock);
+			if (canUseTlsMemo) {
+				auto &memo = tlsCallerMemo[tlsMemoSlot];
+				memo.reloadGeneration = generation;
+				memo.detachEpoch = detachUnderLock;
+				memo.pipeline = pipeline;
+				memo.binaryGeneration = binaryGen;
+				memo.hasState = !states.empty();
+				if (!states.empty())
+					memo.stateSection = states[0]->section;
+				else
+					memo.stateSection.clear();
+				memo.targetKey = targetKey;
+				memo.entry = result;
+				memo.valid = true;
+			}
 			return result;
 		}
 	}
@@ -3442,6 +4487,9 @@ DX12CallerPipelineEntry DX12ResolveCallerGraphicsPipelineFull(
 			}
 		}
 		createHr = DX12CreateDerivedGraphicsPipeline(snapshot, desc, resolvedEntry.pipeline.GetAddressOf(), overrides);
+		if (SUCCEEDED(createHr) && resolvedEntry.pipeline) {
+			DX12AttachDerivedCallerPsoSnapshot(resolvedEntry.pipeline.Get(), snapshot, desc, overrides);
+		}
 	}
 	if (!resolvedEntry.pipeline) {
 		resolvedEntry = {};
@@ -3478,6 +4526,89 @@ Microsoft::WRL::ComPtr<ID3D12PipelineState> DX12ResolveCallerGraphicsPipeline(
 	const DX12CallerInputLayout &layout, UINT64 expectedGeneration)
 {
 	return DX12ResolveCallerGraphicsPipelineFull(pipeline, binary, states, layout, nullptr, expectedGeneration).pipeline;
+}
+
+namespace {
+constexpr GUID kDerivedCallerPsoSnapshotGuid{
+	0x9d7a4e13, 0x2c68, 0x4b91, {0xa5, 0x3e, 0x71, 0x8f, 0x04, 0xd6, 0x22, 0x5c}
+};
+
+class DerivedCallerPsoSnapshotHolder final : public IUnknown
+{
+public:
+	DerivedCallerPsoSnapshotHolder(const DX12StoredPso &source,
+		const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc,
+		Bunny::DX12ExtendedPipelineOverrides ov)
+		: overrides(ov)
+	{
+		stored.kind = DX12PsoKind::Graphics;
+		stored.device = source.device;
+		if (stored.device)
+			stored.device->AddRef();
+		stored.stream = source.stream;
+		DeepCopyGraphicsDesc(&desc, &stored);
+	}
+
+	~DerivedCallerPsoSnapshotHolder()
+	{
+		ReleaseStoredPso(&stored);
+	}
+
+	HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **object) override
+	{
+		if (!object)
+			return E_POINTER;
+		*object = nullptr;
+		if (!IsEqualIID(iid, __uuidof(IUnknown)))
+			return E_NOINTERFACE;
+		*object = static_cast<IUnknown *>(this);
+		AddRef();
+		return S_OK;
+	}
+
+	ULONG STDMETHODCALLTYPE AddRef() override { return ++references; }
+	ULONG STDMETHODCALLTYPE Release() override
+	{
+		const ULONG remaining = --references;
+		if (!remaining)
+			delete this;
+		return remaining;
+	}
+
+	DX12StoredPso stored;
+	Bunny::DX12ExtendedPipelineOverrides overrides{};
+
+private:
+	std::atomic<ULONG> references{1};
+};
+}
+
+void DX12AttachDerivedCallerPsoSnapshot(ID3D12PipelineState *pipeline, const DX12StoredPso &source,
+	const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc, Bunny::DX12ExtendedPipelineOverrides overrides)
+{
+	if (!pipeline)
+		return;
+	Microsoft::WRL::ComPtr<DerivedCallerPsoSnapshotHolder> holder;
+	holder.Attach(new DerivedCallerPsoSnapshotHolder(source, desc, overrides));
+	pipeline->SetPrivateDataInterface(kDerivedCallerPsoSnapshotGuid, holder.Get());
+}
+
+bool DX12TryCopyDerivedCallerPsoSnapshot(ID3D12PipelineState *pipeline, DX12StoredPso *outStored,
+	Bunny::DX12ExtendedPipelineOverrides *outOverrides)
+{
+	if (!pipeline || !outStored)
+		return false;
+	IUnknown *raw = nullptr;
+	UINT bytes = sizeof(raw);
+	if (FAILED(pipeline->GetPrivateData(kDerivedCallerPsoSnapshotGuid, &bytes, &raw)) ||
+		!raw || bytes != sizeof(raw))
+		return false;
+	Microsoft::WRL::ComPtr<DerivedCallerPsoSnapshotHolder> holder;
+	holder.Attach(static_cast<DerivedCallerPsoSnapshotHolder *>(raw));
+	CopyPsoCreationSnapshot(holder->stored, outStored);
+	if (outOverrides)
+		*outOverrides = holder->overrides;
+	return true;
 }
 
 ID3D12RootSignature *DX12GetStoredPsoRootSignature(ID3D12PipelineState *pipeline, bool isCompute)

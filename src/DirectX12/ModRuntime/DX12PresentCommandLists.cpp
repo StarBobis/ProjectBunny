@@ -2,13 +2,113 @@
 
 class DX12PresentInputs;
 
+struct DX12PresentPureVarRef {
+	std::wstring name;
+	std::wstring qualifiedName;
+	bool operator==(const DX12PresentPureVarRef &) const = default;
+	bool operator<(const DX12PresentPureVarRef &rhs) const
+	{
+		return name != rhs.name ? name < rhs.name : qualifiedName < rhs.qualifiedName;
+	}
+};
+
+struct DX12PresentPureVarSegment {
+	size_t startIndex = 0;
+	size_t endIndex = 0;
+	std::vector<DX12PresentPureVarRef> readVars;
+	std::vector<DX12PresentPureVarRef> writeVars;
+
+	// Lazily resolved against FastGlobalTable for the active revision.
+	std::uint64_t fastRevision = 0;
+	bool resolvable = false;
+	bool initialized = false;
+	std::vector<size_t> readSlots;
+	std::vector<size_t> writeSlots;
+	std::vector<double> lastReadVals;
+	std::vector<double> lastWriteVals;
+
+	void Resolve(const MigotoCommandVmUtils::FastGlobalTable &ft)
+	{
+		fastRevision = ft.revision;
+		resolvable = false;
+		initialized = false;
+		readSlots.clear();
+		writeSlots.clear();
+		lastReadVals.clear();
+		lastWriteVals.clear();
+		auto resolveOne = [&](const DX12PresentPureVarRef &ref) -> size_t {
+			if (!ref.qualifiedName.empty()) {
+				if (const auto it = ft.indexByName.find(ref.qualifiedName); it != ft.indexByName.end())
+					return it->second;
+			}
+			if (const auto it = ft.indexByName.find(ref.name); it != ft.indexByName.end())
+				return it->second;
+			return MigotoCommandVmUtils::CachedGlobalSlot::kUnresolved;
+		};
+		readSlots.reserve(readVars.size());
+		for (const auto &ref : readVars) {
+			const size_t slot = resolveOne(ref);
+			if (slot >= ft.count)
+				return;
+			readSlots.push_back(slot);
+		}
+		writeSlots.reserve(writeVars.size());
+		for (const auto &ref : writeVars) {
+			const size_t slot = resolveOne(ref);
+			if (slot >= ft.count)
+				return;
+			writeSlots.push_back(slot);
+		}
+		std::sort(readSlots.begin(), readSlots.end());
+		readSlots.erase(std::unique(readSlots.begin(), readSlots.end()), readSlots.end());
+		std::sort(writeSlots.begin(), writeSlots.end());
+		writeSlots.erase(std::unique(writeSlots.begin(), writeSlots.end()), writeSlots.end());
+		lastReadVals.resize(readSlots.size(), 0.0);
+		lastWriteVals.resize(writeSlots.size(), 0.0);
+		resolvable = true;
+	}
+
+	bool Matches(const MigotoCommandVmUtils::FastGlobalTable &ft) const
+	{
+		for (size_t k = 0; k < readSlots.size(); ++k) {
+			if (ft.values[readSlots[k]].load(std::memory_order_relaxed) != lastReadVals[k])
+				return false;
+		}
+		for (size_t k = 0; k < writeSlots.size(); ++k) {
+			if (ft.values[writeSlots[k]].load(std::memory_order_relaxed) != lastWriteVals[k])
+				return false;
+		}
+		return true;
+	}
+
+	void CaptureReads(const MigotoCommandVmUtils::FastGlobalTable &ft)
+	{
+		for (size_t k = 0; k < readSlots.size(); ++k)
+			lastReadVals[k] = ft.values[readSlots[k]].load(std::memory_order_relaxed);
+	}
+
+	void CaptureWrites(const MigotoCommandVmUtils::FastGlobalTable &ft)
+	{
+		for (size_t k = 0; k < writeSlots.size(); ++k)
+			lastWriteVals[k] = ft.values[writeSlots[k]].load(std::memory_order_relaxed);
+		initialized = true;
+	}
+};
+
+struct DX12PresentPhasePlan {
+	DX12InterpretedTextureActionsPlan plan;
+	std::vector<DX12PresentPureVarSegment> pureSegments;
+};
+
 struct DX12PresentProgram {
 	Bunny::CpuCommandLists lists;
+	std::unordered_map<const Bunny::CpuCommandList *, std::pair<DX12PresentPhasePlan, DX12PresentPhasePlan>> variablePlans;
 	DX12CustomShaderElementMap elements;
 	std::shared_ptr<const Bunny::CommandFrameLimits> frameLimits;
 	DX12PresentInputs *inputs = nullptr;
 	int iniParamsRegister = -1;
 	bool firstSample = true;
+	bool hasPost = false;
 };
 
 // List-local variables survive pre/post, while the inputs belong to one swap
@@ -101,7 +201,395 @@ namespace {
 // The load and frame callbacks serialize access to the VM and its list-local variables.
 std::shared_ptr<DX12PresentProgram> presentProgram;
 std::atomic<bool> hasPresentProgram = false;
+std::atomic<bool> hasPresentPost = false;
+std::atomic<bool> presentFirstSampleDone = false;
 std::atomic<bool> hasDrawTriggeredPresentPresets = false;
+
+bool ExtractPureConditionVars(const Bunny::CommandListAction &action,
+	const std::unordered_set<std::wstring> &localNames,
+	std::vector<DX12PresentPureVarRef> &readsOut,
+	bool &isConditionExpr)
+{
+	isConditionExpr = false;
+	const std::wstring line = MigotoIniCommandListUtils::ToLower(MigotoIniCommandListUtils::Trim(
+		action.rawLine.empty() ? action.key : action.rawLine));
+	if (line == L"else" || line == L"endif")
+		return true;
+	size_t exprStart = 0;
+	if (line.starts_with(L"if "))
+		exprStart = 3;
+	else if (line.starts_with(L"elif "))
+		exprStart = 5;
+	else if (line.starts_with(L"else if "))
+		exprStart = 8;
+	else
+		return false;
+	isConditionExpr = true;
+	const std::wstring_view expr(line.data() + exprStart, line.size() - exprStart);
+	size_t pos = 0;
+	bool expectOperand = true;
+	while (pos < expr.size()) {
+		while (pos < expr.size() && (expr[pos] == L' ' || expr[pos] == L'\t'))
+			++pos;
+		if (pos >= expr.size())
+			break;
+		const wchar_t c = expr[pos];
+		if (c == L'(') {
+			if (!expectOperand)
+				return false;
+			++pos;
+			continue;
+		}
+		if (c == L')') {
+			if (expectOperand)
+				return false;
+			++pos;
+			continue;
+		}
+		if (c == L'&' || c == L'|') {
+			if (expectOperand || pos + 1 >= expr.size() || expr[pos + 1] != c)
+				return false;
+			pos += 2;
+			expectOperand = true;
+			continue;
+		}
+		if (c == L'!') {
+			if (pos + 1 < expr.size() && expr[pos + 1] == L'=') {
+				if (expectOperand || (pos + 2 < expr.size() && expr[pos + 2] == L'='))
+					return false;
+				pos += 2;
+				expectOperand = true;
+				continue;
+			}
+			if (!expectOperand)
+				return false;
+			++pos;
+			continue;
+		}
+		if (c == L'=') {
+			if (expectOperand || pos + 1 >= expr.size() || expr[pos + 1] != L'=' ||
+				(pos + 2 < expr.size() && expr[pos + 2] == L'='))
+				return false;
+			pos += 2;
+			expectOperand = true;
+			continue;
+		}
+		if (c == L'<' || c == L'>') {
+			if (expectOperand || (pos + 1 < expr.size() && expr[pos + 1] == c))
+				return false;
+			pos += (pos + 1 < expr.size() && expr[pos + 1] == L'=') ? 2 : 1;
+			expectOperand = true;
+			continue;
+		}
+		if (c == L'$') {
+			if (!expectOperand)
+				return false;
+			const size_t end = migoto::VariableTokenEnd(expr, pos + 1, true);
+			if (end <= pos + 1)
+				return false;
+			if (end < expr.size() && (expr[end] == L'[' || (expr[end] == L'-' && end + 1 < expr.size() && expr[end + 1] == L'>')))
+				return false;
+			std::wstring varName(expr.substr(pos, end - pos));
+			std::wstring qualified;
+			if (varName.size() > 1 && varName[1] != L'\\' && !action.iniNamespace.empty())
+				qualified = migoto::NamespacedVariable(varName, action.iniNamespace);
+			if (localNames.contains(varName) || (!qualified.empty() && localNames.contains(qualified)))
+				return false;
+			readsOut.push_back({std::move(varName), std::move(qualified)});
+			pos = end;
+			expectOperand = false;
+			continue;
+		}
+		if (expectOperand && (c == L'+' || c == L'-' || (c >= L'0' && c <= L'9') || c == L'.')) {
+			size_t p = pos;
+			if (c == L'+' || c == L'-') {
+				++p;
+				while (p < expr.size() && (expr[p] == L' ' || expr[p] == L'\t'))
+					++p;
+			}
+			bool hasDigit = false;
+			bool hasDot = false;
+			while (p < expr.size()) {
+				const wchar_t d = expr[p];
+				if (d >= L'0' && d <= L'9') {
+					hasDigit = true;
+					++p;
+				} else if (d == L'.' && !hasDot) {
+					hasDot = true;
+					++p;
+				} else {
+					break;
+				}
+			}
+			if (!hasDigit)
+				return false;
+			if (p < expr.size() && (iswalnum(expr[p]) || expr[p] == L'_' || expr[p] == L'$' || expr[p] == L'.'))
+				return false;
+			pos = p;
+			expectOperand = false;
+			continue;
+		}
+		return false;
+	}
+	return !expectOperand;
+}
+
+std::vector<DX12PresentPureVarSegment> BuildPureVarSegments(
+	const std::vector<Bunny::CommandListAction> &actions,
+	const DX12InterpretedTextureActionsPlan &plan)
+{
+	using Kind = Bunny::CommandListActionKind;
+	constexpr size_t kMinPureSegmentActions = 8;
+	std::vector<DX12PresentPureVarSegment> segments;
+	if (actions.size() < kMinPureSegmentActions)
+		return segments;
+
+	std::unordered_set<std::wstring> localNames;
+	for (const auto &action : actions) {
+		if (action.kind == Kind::LocalVariableAssignment) {
+			const auto name = MigotoCommandVmUtils::ExtractVariableName(action.key);
+			if (!name.empty()) {
+				localNames.insert(name);
+				if (name.size() > 1 && name[1] != L'\\' && !action.iniNamespace.empty())
+					localNames.insert(migoto::NamespacedVariable(name, action.iniNamespace));
+			}
+		}
+	}
+
+	auto classifyControlFlow = [](const Bunny::CommandListAction &action) -> int {
+		const std::wstring line = MigotoIniCommandListUtils::ToLower(MigotoIniCommandListUtils::Trim(
+			action.rawLine.empty() ? action.key : action.rawLine));
+		if (line.starts_with(L"if "))
+			return 1;
+		if (line == L"endif")
+			return -1;
+		if (line == L"else" || line.starts_with(L"elif ") || line.starts_with(L"else if "))
+			return 0;
+		return -2;
+	};
+
+	bool spanOpen = false;
+	size_t spanStart = 0;
+	size_t spanEnd = 0;
+	std::vector<DX12PresentPureVarRef> spanReads;
+	std::vector<DX12PresentPureVarRef> spanWrites;
+
+	auto flushSpan = [&] {
+		if (spanOpen && spanEnd > spanStart && (spanEnd - spanStart) >= kMinPureSegmentActions) {
+			DX12PresentPureVarSegment seg;
+			seg.startIndex = spanStart;
+			seg.endIndex = spanEnd;
+			std::sort(spanReads.begin(), spanReads.end());
+			spanReads.erase(std::unique(spanReads.begin(), spanReads.end()), spanReads.end());
+			std::sort(spanWrites.begin(), spanWrites.end());
+			spanWrites.erase(std::unique(spanWrites.begin(), spanWrites.end()), spanWrites.end());
+			seg.readVars = std::move(spanReads);
+			seg.writeVars = std::move(spanWrites);
+			segments.push_back(std::move(seg));
+		}
+		spanOpen = false;
+		spanReads.clear();
+		spanWrites.clear();
+	};
+
+	size_t i = 0;
+	while (i < actions.size()) {
+		const size_t unitStart = i;
+		size_t unitEnd = i + 1;
+		bool balanced = true;
+		if (actions[i].kind == Kind::ControlFlow) {
+			const int cf = classifyControlFlow(actions[i]);
+			if (cf != 1) {
+				flushSpan();
+				++i;
+				continue;
+			}
+			int depth = 1;
+			size_t j = i + 1;
+			while (j < actions.size() && depth > 0) {
+				if (actions[j].kind == Kind::ControlFlow) {
+					const int c = classifyControlFlow(actions[j]);
+					if (c == -2) {
+						balanced = false;
+						break;
+					}
+					depth += c;
+				}
+				++j;
+			}
+			if (!balanced || depth != 0) {
+				flushSpan();
+				break;
+			}
+			unitEnd = j;
+		}
+
+		bool unitPure = true;
+		std::vector<DX12PresentPureVarRef> unitReads;
+		std::vector<DX12PresentPureVarRef> unitWrites;
+		for (size_t k = unitStart; k < unitEnd; ++k) {
+			const auto &action = actions[k];
+			if (action.branchLocalSlot != 0) {
+				unitPure = false;
+				break;
+			}
+			if (action.kind == Kind::ControlFlow) {
+				if (k >= plan.conditions.size() || !plan.conditions[k]) {
+					unitPure = false;
+					break;
+				}
+				bool isCondExpr = false;
+				if (!ExtractPureConditionVars(action, localNames, unitReads, isCondExpr)) {
+					unitPure = false;
+					break;
+				}
+				if (isCondExpr && !plan.conditions[k]->HasTypedExpression()) {
+					unitPure = false;
+					break;
+				}
+			} else if (action.kind == Kind::VariableAssignment) {
+				if (k >= plan.assignments.size() || !plan.assignments[k]) {
+					unitPure = false;
+					break;
+				}
+				const auto &assign = *plan.assignments[k];
+				if (localNames.contains(assign.name) ||
+					(!assign.qualifiedName.empty() && localNames.contains(assign.qualifiedName))) {
+					unitPure = false;
+					break;
+				}
+				unitWrites.push_back({assign.name, assign.qualifiedName});
+				if (!assign.literal) {
+					if (assign.rhsName.empty() || localNames.contains(assign.rhsName) ||
+						(!assign.rhsQualifiedName.empty() && localNames.contains(assign.rhsQualifiedName))) {
+						unitPure = false;
+						break;
+					}
+					unitReads.push_back({assign.rhsName, assign.rhsQualifiedName});
+				}
+			} else {
+				unitPure = false;
+				break;
+			}
+		}
+
+		if (unitPure) {
+			if (!spanOpen) {
+				spanOpen = true;
+				spanStart = unitStart;
+			}
+			spanEnd = unitEnd;
+			spanReads.insert(spanReads.end(), std::make_move_iterator(unitReads.begin()), std::make_move_iterator(unitReads.end()));
+			spanWrites.insert(spanWrites.end(), std::make_move_iterator(unitWrites.begin()), std::make_move_iterator(unitWrites.end()));
+		} else {
+			flushSpan();
+		}
+		i = unitEnd;
+	}
+	flushSpan();
+	return segments;
+}
+
+bool AreLocalScopesEmpty(const MigotoCommandVmUtils::State &vm)
+{
+	for (const auto &scope : vm.localScopes) {
+		if (!scope.empty())
+			return false;
+	}
+	return true;
+}
+
+struct DX12PresentPreparedRunner {
+	DX12PresentProgram &program;
+
+	struct Bound {
+		const DX12InterpretedTextureActionsPlan *plan = nullptr;
+		std::vector<DX12PresentPureVarSegment> *segments = nullptr;
+		size_t nextSegIdx = 0;
+		DX12PresentPureVarSegment *recordingSeg = nullptr;
+		const MigotoCommandVmUtils::FastGlobalTable *recordingFt = nullptr;
+
+		Bound() = default;
+		Bound(const Bound &) = delete;
+		Bound &operator=(const Bound &) = delete;
+		Bound(Bound &&other) noexcept
+			: plan(other.plan), segments(other.segments), nextSegIdx(other.nextSegIdx),
+			  recordingSeg(std::exchange(other.recordingSeg, nullptr)),
+			  recordingFt(std::exchange(other.recordingFt, nullptr)) {}
+		~Bound() { FinishRecording(); }
+
+		void FinishRecording()
+		{
+			if (!recordingSeg)
+				return;
+			if (recordingFt && MigotoCommandVmUtils::GetThreadFastTable() == recordingFt)
+				recordingSeg->CaptureWrites(*recordingFt);
+			recordingSeg = nullptr;
+			recordingFt = nullptr;
+		}
+
+		bool operator()(MigotoCommandVmUtils::State &vm, size_t &index, const Bunny::CommandListAction &action)
+		{
+			if (recordingSeg && index >= recordingSeg->endIndex)
+				FinishRecording();
+			if (segments && nextSegIdx < segments->size()) {
+				while (nextSegIdx < segments->size() && (*segments)[nextSegIdx].startIndex < index)
+					++nextSegIdx;
+				if (nextSegIdx < segments->size() && index == (*segments)[nextSegIdx].startIndex &&
+					vm.branches.empty() && AreLocalScopesEmpty(vm)) {
+					auto &seg = (*segments)[nextSegIdx];
+					if (const auto *ft = MigotoCommandVmUtils::GetThreadFastTable()) {
+						if (seg.fastRevision != ft->revision)
+							seg.Resolve(*ft);
+						if (seg.resolvable) {
+							if (seg.initialized && seg.Matches(*ft)) {
+								index = seg.endIndex - 1;
+								++nextSegIdx;
+								return true;
+							}
+							seg.CaptureReads(*ft);
+							recordingSeg = &seg;
+							recordingFt = ft;
+						}
+						++nextSegIdx;
+					}
+				}
+			}
+			if (!plan)
+				return false;
+			if (action.kind == Bunny::CommandListActionKind::ControlFlow) {
+				if (index < plan->conditions.size() && plan->conditions[index]) {
+					plan->conditions[index]->Apply(vm, action.iniNamespace, true);
+					if (!vm.Active() && index < plan->inactiveBranchTargets.size() &&
+						plan->inactiveBranchTargets[index] > index)
+						index = plan->inactiveBranchTargets[index] - 1;
+					return true;
+				}
+				return false;
+			}
+			if (action.kind == Bunny::CommandListActionKind::VariableAssignment &&
+				index < plan->assignments.size() && plan->assignments[index]) {
+				if (vm.Active())
+					plan->assignments[index]->Apply(vm, action.iniNamespace);
+				return true;
+			}
+			return false;
+		}
+	};
+
+	Bound Bind(const Bunny::CpuCommandList &commands, bool post) const
+	{
+		Bound bound;
+		const auto it = program.variablePlans.find(&commands);
+		if (it != program.variablePlans.end()) {
+			auto &phase = post ? it->second.second : it->second.first;
+			bound.plan = &phase.plan;
+			if (!post && !phase.pureSegments.empty())
+				bound.segments = &phase.pureSegments;
+		}
+		return bound;
+	}
+};
 
 bool StandaloneElement(const Bunny::DX12CustomShaderElementSpec &spec, bool hasDepthBinding)
 {
@@ -565,6 +1053,21 @@ std::shared_ptr<DX12PresentProgram> BuildDx12PresentProgram(const Bunny::IniDocu
 	program->iniParamsRegister = iniParamsRegister;
 	program->frameLimits = std::move(frameLimits);
 	program->lists = std::move(lists);
+	for (const auto &[name, body] : program->lists) {
+		if (!body.post.empty())
+			program->hasPost = true;
+		auto prePlan = BuildDx12InterpretedTextureActionsPlan(body.pre, false);
+		auto postPlan = BuildDx12InterpretedTextureActionsPlan(body.post, false);
+		if (!prePlan.assignments.empty() || !postPlan.assignments.empty() ||
+			!prePlan.conditions.empty() || !postPlan.conditions.empty()) {
+			DX12PresentPhasePlan prePhase;
+			prePhase.pureSegments = BuildPureVarSegments(body.pre, prePlan);
+			prePhase.plan = std::move(prePlan);
+			DX12PresentPhasePlan postPhase;
+			postPhase.plan = std::move(postPlan);
+			program->variablePlans.emplace(&body, std::make_pair(std::move(prePhase), std::move(postPhase)));
+		}
+	}
 	return program;
 }
 
@@ -576,7 +1079,10 @@ bool DX12ModHasDrawTriggeredPresentPresets()
 void PublishDx12PresentProgram(std::shared_ptr<DX12PresentProgram> program, bool hasElementPresets)
 {
 	hasDrawTriggeredPresentPresets.store(!program && hasElementPresets, std::memory_order_release);
+	const bool post = program && program->hasPost;
 	presentProgram = std::move(program);
+	presentFirstSampleDone.store(false, std::memory_order_release);
+	hasPresentPost.store(post, std::memory_order_release);
 	hasPresentProgram.store(bool(presentProgram), std::memory_order_release);
 }
 
@@ -585,6 +1091,9 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 	if (DX12HuntIsShowingOriginal() || !DX12RuntimeState::IsModsMasterEnabled() ||
 		!hasPresentProgram.load(std::memory_order_acquire) ||
 		!DX12StageGates::Enabled(DX12StageGates::Gate::ModPresent))
+		return false;
+	if (post && !hasPresentPost.load(std::memory_order_acquire) &&
+		presentFirstSampleDone.load(std::memory_order_acquire))
 		return false;
 	std::lock_guard lock(gKeyFrameMutex);
 	if (!presentProgram)
@@ -608,7 +1117,10 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 	if (!post || program.firstSample) {
 		DX12VmFrameVariablesUtils::UpdateForSwapChain(swapChain, program.firstSample);
 		program.firstSample = false;
+		presentFirstSampleDone.store(true, std::memory_order_release);
 	}
+	if (post && !program.hasPost)
+		return false;
 	std::vector<DX12ModIaReplacement::CustomElementRecord> records;
 	const Bunny::DX12CustomShaderElementSpec *shader = nullptr;
 	std::vector<std::shared_ptr<const Bunny::PresetCommand>> *elementSignals = nullptr;
@@ -915,7 +1427,10 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 		}
 		return true;
 	};
-	Bunny::RunCpuCommandPhase(program.lists, L"present", post, [](const auto &) { return true; }, apply, 0, runChild);
+	const DX12PresentPreparedRunner prepare{program};
+	Bunny::RunPhasedCommandList(program.lists, L"present", post,
+		[](Bunny::CpuCommandList &list) -> Bunny::CommandListExecution & { return list; },
+		[](const auto &) { return true; }, apply, 0, runChild, prepare);
 	gpu.Flush(true);
 	if (records.empty())
 		return false;

@@ -240,12 +240,73 @@ inline bool ResolveDx12CommandArguments(MigotoCommandVmUtils::State &vm, const B
 	std::array<uint32_t, 5> &args)
 {
 	args = std::to_array(action.args);
+	struct FastDrawVarMemoEntry {
+		std::uint64_t fastRevision = 0;
+		size_t slot = 0;
+		std::wstring text;
+		std::wstring iniNamespace;
+	};
+	static constexpr size_t kFastDrawVarMemoSlots = 32;
+	static thread_local std::array<FastDrawVarMemoEntry, kFastDrawVarMemoSlots> tlsDrawVarMemo;
+
+	const bool noLocals = vm.localScopes.empty() && !vm.initializing;
+	const auto *ft = noLocals ? MigotoCommandVmUtils::GetThreadFastTable() : nullptr;
+	std::optional<MigotoCommandVmUtils::ExpressionContext> lazyContext;
+	auto getContext = [&]() -> const MigotoCommandVmUtils::ExpressionContext & {
+		if (!lazyContext)
+			lazyContext.emplace(vm.Context(action.iniNamespace));
+		return *lazyContext;
+	};
+
 	for (const auto &[index, text] : action.drawExpressions) {
-		using Parser = MigotoCommandVmUtils::ExpressionParser;
-		Parser parser(text, vm.Context(action.iniNamespace), Parser::Mode::Validated);
-		const double value = std::trunc(parser.Parse());
+		double value = 0.0;
+		bool ok = true;
+		if (text.size() > 1 && text.front() == L'$' && text.find(L'[') == std::wstring::npos &&
+			migoto::VariableTokenEnd(text, 1, true) == text.size() &&
+			std::none_of(text.begin(), text.end(), [](wchar_t c) { return c >= L'A' && c <= L'Z'; })) {
+			bool resolvedFast = false;
+			if (ft) {
+				uint64_t h = 14695981039346656037ull;
+				for (wchar_t ch : text) {
+					h ^= static_cast<uint64_t>(ch);
+					h *= 1099511628211ull;
+				}
+				for (wchar_t ch : action.iniNamespace) {
+					h ^= static_cast<uint64_t>(ch);
+					h *= 1099511628211ull;
+				}
+				const size_t memoIdx = static_cast<size_t>((h ^ (h >> 32)) & (kFastDrawVarMemoSlots - 1));
+				auto &memo = tlsDrawVarMemo[memoIdx];
+				if (memo.fastRevision == ft->revision &&
+					memo.slot < ft->count &&
+					memo.text == text &&
+					memo.iniNamespace == action.iniNamespace) {
+					value = std::trunc(ft->values[memo.slot].load(std::memory_order_relaxed));
+					resolvedFast = true;
+				} else {
+					MigotoCommandVmUtils::CachedGlobalSlot tempSlot{};
+					const size_t slotIdx = MigotoCommandVmUtils::ResolveFastSlot(
+						*ft, text, action.iniNamespace, nullptr, tempSlot);
+					if (slotIdx < ft->count) {
+						memo.fastRevision = ft->revision;
+						memo.slot = slotIdx;
+						memo.text = text;
+						memo.iniNamespace = action.iniNamespace;
+						value = std::trunc(ft->values[slotIdx].load(std::memory_order_relaxed));
+						resolvedFast = true;
+					}
+				}
+			}
+			if (!resolvedFast)
+				value = std::trunc(MigotoCommandVmUtils::ReadPreparedUserVariable(getContext(), text, nullptr));
+		} else {
+			using Parser = MigotoCommandVmUtils::ExpressionParser;
+			Parser parser(text, getContext(), Parser::Mode::Validated);
+			value = std::trunc(parser.Parse());
+			ok = parser.ok;
+		}
 		const bool baseVertex = action.IsBaseVertexArgument(index, action.argCount);
-		if (!parser.ok || !std::isfinite(value) || value < (baseVertex ? INT32_MIN : 0) ||
+		if (!ok || !std::isfinite(value) || value < (baseVertex ? INT32_MIN : 0) ||
 			value > (baseVertex ? static_cast<double>(INT32_MAX) : UINT32_MAX))
 			return false;
 		args[index] = static_cast<uint32_t>(static_cast<int64_t>(value));
@@ -279,10 +340,8 @@ inline bool ResolveDx12Dispatch(MigotoCommandVmUtils::State &vm, const Bunny::Co
 inline std::vector<float> SnapshotDx12ElementIniParams()
 {
 	using Registers = Bunny::DX12CustomShaderRegisters;
-	using Store = MigotoCommandVmUtils::VariableStore;
 	std::vector<float> values(Registers::kIniParamsFloat4Count * 4, 0.0f);
-	std::lock_guard lock(Store::globalsMutex);
-	Registers::WriteGlobals(Store::current.values, values);
+	MigotoCommandVmUtils::CopyFastIniParams(values);
 	return values;
 }
 
@@ -291,6 +350,64 @@ struct DX12AssignedIaAllocation {
 	Microsoft::WRL::ComPtr<ID3D12Resource> bound;
 	D3D12_RESOURCE_STATES readState = D3D12_RESOURCE_STATE_GENERIC_READ;
 };
+
+inline bool DX12GetPipelineStatePsHashFast(
+	ID3D12PipelineState *pso,
+	UINT64 *outPsHash,
+	bool *outHasPs)
+{
+	if (outPsHash)
+		*outPsHash = 0;
+	if (outHasPs)
+		*outHasPs = false;
+	if (!pso)
+		return false;
+
+	static constexpr size_t kSlots = 256;
+	static constexpr size_t kMask = kSlots - 1;
+	struct Entry {
+		ID3D12PipelineState *pso = nullptr;
+		UINT64 psHash = 0;
+		bool hasPs = false;
+		bool found = false;
+	};
+	struct Cache {
+		UINT64 retirementVersion = 0;
+		std::array<Entry, kSlots> slots{};
+	};
+	static thread_local Cache tlsCache;
+
+	const UINT64 retirement = DX12PipelineRetirementVersion();
+	if (tlsCache.retirementVersion != retirement) {
+		tlsCache.slots.fill({});
+		tlsCache.retirementVersion = retirement;
+	}
+	const uintptr_t ptrVal = reinterpret_cast<uintptr_t>(pso);
+	const size_t idx = ((ptrVal >> 4) ^ (ptrVal >> 12)) & kMask;
+	auto &slot = tlsCache.slots[idx];
+	if (slot.pso == pso) {
+		if (slot.found) {
+			if (outPsHash)
+				*outPsHash = slot.psHash;
+			if (outHasPs)
+				*outHasPs = slot.hasPs;
+		}
+		return slot.found;
+	}
+	DX12PsoShaderInfo info{};
+	const bool found = DX12GetPipelineStateShaderInfo(pso, &info);
+	if (found) {
+		slot.pso = pso;
+		slot.psHash = info.hasPS ? info.ps : 0;
+		slot.hasPs = info.hasPS;
+		slot.found = true;
+		if (outPsHash)
+			*outPsHash = slot.psHash;
+		if (outHasPs)
+			*outHasPs = slot.hasPs;
+	}
+	return found;
+}
 
 class DX12CommandListExecutorScratch
 {
@@ -303,9 +420,18 @@ public:
 		UINT height = 0;
 		UINT mips = 0;
 	};
+	struct CachedGameBoundSrvProperty
+	{
+		uint32_t stage = 0;
+		UINT slot = 0;
+		uint32_t property = 0;
+		UINT64 querySerial = 0;
+		UINT64 heapVersion = 0;
+		float value = 0.0f;
+	};
 	std::vector<PixelSrvMetadata> originalPixelSrvMetadata;
-	std::vector<std::wstring> commandListStack;
-	std::unordered_set<std::wstring> commandListStackSet;
+	std::vector<CachedGameBoundSrvProperty> gameBoundSrvProperties;
+	std::vector<std::wstring_view> commandListStack;
 	std::array<std::vector<float>, 17> computeIniParamsByDepth;
 	std::vector<Bunny::CommandListTarget> descriptorTargetScratch;
 	std::vector<DX12TextureOverrideMatch> targetMatchScratch;
@@ -327,20 +453,52 @@ public:
 		DX12TextureOverrideTargetCacheKey,
 		std::vector<DX12TextureOverrideMatch>,
 		DX12TextureOverrideTargetCacheKeyHash> targetTextureOverrideCache;
+	std::unordered_map<std::wstring, std::wstring> localResourceAliases;
+	std::unordered_map<UINT, std::wstring> pixelShaderResourceNames;
+	DX12IaHashState currentIaState;
+	DX12DispatchSlotMap computeResources;
+	MigotoCommandVmUtils::State vm;
 
 	void Reset()
 	{
+		currentIaState.hasIndexBuffer = false;
+		currentIaState.indexHash = 0;
+		currentIaState.indexView = {};
+		if (!currentIaState.vertexBuffers.empty())
+			currentIaState.vertexBuffers.clear();
+		if (!computeResources.empty())
+			computeResources.clear();
 		commandListStack.clear();
-		commandListStackSet.clear();
 		descriptorTargetScratch.clear();
 		targetMatchScratch.clear();
 		graphicsSrvBindings.clear();
 		resolvedGraphicsSrvBindings.clear();
-		graphicsSrvBindingsByTarget.clear();
-		graphicsSrvTextureOverrideCache.clear();
-		shaderResourceOverrideBindingsByTarget.clear();
+		if (!graphicsSrvBindingsByTarget.empty())
+			graphicsSrvBindingsByTarget.clear();
+		if (!graphicsSrvTextureOverrideCache.empty())
+			graphicsSrvTextureOverrideCache.clear();
+		if (!shaderResourceOverrideBindingsByTarget.empty())
+			shaderResourceOverrideBindingsByTarget.clear();
 		originalPixelSrvMetadata.clear();
-		targetTextureOverrideCache.clear();
+		gameBoundSrvProperties.clear();
+		if (!targetTextureOverrideCache.empty())
+			targetTextureOverrideCache.clear();
+		if (!localResourceAliases.empty())
+			localResourceAliases.clear();
+		if (!pixelShaderResourceNames.empty())
+			pixelShaderResourceNames.clear();
+		vm.localScopes.clear();
+		vm.branches.clear();
+		vm.postAssignments.clear();
+		vm.call = {};
+		vm.callNumbers.reset();
+		vm.huntingMode.reset();
+		vm.initializing = nullptr;
+		vm.resourceContext = nullptr;
+		vm.drawContext = nullptr;
+		vm.localIniParams = nullptr;
+		vm.localIniParamSlots = 0;
+		vm.computeDispatchSucceeded = false;
 	}
 };
 
@@ -357,15 +515,15 @@ public:
 	{
 		if (ScratchDepth < ARRAYSIZE(ScratchPool)) {
 			DX12CommandListExecutorScratch *scratch = &ScratchPool[ScratchDepth++];
-			scratch->Reset();
 			*pooled = true;
 			return scratch;
 		}
 		// The normal pooled path must not construct the fallback's node-based
 		// containers (MSVC allocates sentinels even for empty unordered maps).
-		if (!*fallback)
+		if (!*fallback) {
 			*fallback = std::make_unique<DX12CommandListExecutorScratch>();
-		(*fallback)->Reset();
+			(*fallback)->Reset();
+		}
 		*pooled = false;
 		return fallback->get();
 	}
@@ -378,14 +536,16 @@ public:
 		size_t bodyBranchDepth = 0;
 		size_t postStart = 0;
 		bool flushPost = false;
+		bool eagerLocal = false;
 		UINT64 postGeneration = 0;
 		float *previousIniParams = nullptr;
 		unsigned previousIniParamSlots = 0;
 
 		CommandVmRunScope(MigotoCommandVmUtils::State *vmState, bool flushPostAssignments,
-			UINT64 generation = DX12ModGetReloadGenerationFast())
+			UINT64 generation = DX12ModGetReloadGenerationFast(), bool eagerLocalScope = false)
 			: state(vmState),
-			  flushPost(flushPostAssignments), postGeneration(generation)
+			  flushPost(flushPostAssignments), eagerLocal(eagerLocalScope && !flushPostAssignments),
+			  postGeneration(generation)
 		{
 			if (!state)
 				return;
@@ -393,8 +553,8 @@ public:
 			postStart = state->postAssignments.size();
 			previousIniParams = state->localIniParams;
 			previousIniParamSlots = state->localIniParamSlots;
-			if (flushPost) {
-				// Defer visibility of section locals until their declaration, just as in an if arm.
+			if (!eagerLocal) {
+				// Defer materializing localScopes unordered_map until a `local` variable is actually declared.
 				const bool active = state->Active();
 				auto &frame = state->branches.emplace_back(active, active, active, state->localScopes.size());
 				frame.section = true;
@@ -416,7 +576,7 @@ public:
 					state->FlushPostAssignments(postStart, false);
 				else
 					state->postAssignments.resize(postStart);
-			} else {
+			} else if (eagerLocal) {
 				state->PopLocalScope();
 			}
 			state->localIniParams = previousIniParams;
@@ -497,6 +657,20 @@ public:
 		CallerGraphicsScope(std::vector<const Bunny::DX12CustomShaderElementSpec *> &active,
 			std::array<float, 4> &dynamicBlendFactor,
 			unsigned &dynamicBlendFactorMask,
+			const Bunny::DX12CustomShaderElementSpec *preResolvedSpec)
+			: states(active),
+			  previousSize(active.size()),
+			  blendFactor(dynamicBlendFactor),
+			  blendFactorMask(dynamicBlendFactorMask),
+			  previousBlendFactor(dynamicBlendFactor),
+			  previousBlendFactorMask(dynamicBlendFactorMask)
+		{
+			PushIfInlineCaller(preResolvedSpec);
+		}
+
+		CallerGraphicsScope(std::vector<const Bunny::DX12CustomShaderElementSpec *> &active,
+			std::array<float, 4> &dynamicBlendFactor,
+			unsigned &dynamicBlendFactorMask,
 			const std::wstring &section)
 			: states(active),
 			  previousSize(active.size()),
@@ -507,18 +681,12 @@ public:
 		{
 			if (!Bunny::DX12CustomShaderElementParser::IsCustomShaderSectionName(section))
 				return;
-			snapshot = gCustomShaderElementSnapshot.load(std::memory_order_acquire);
-			if (!snapshot)
+			ownedSnapshot = gCustomShaderElementSnapshot.load(std::memory_order_acquire);
+			if (!ownedSnapshot)
 				return;
-			const auto found = snapshot->find(section);
-			if (found != snapshot->end() && !found->second.hasStage[5]) {
-				const auto &spec = found->second;
-				const bool inlineCaller = spec.callerGraphics || !spec.hasStage[0] || !spec.hasStage[4] ||
-					!_wcsicmp(spec.stageFiles[4].c_str(), L"null") ||
-					spec.HasStreamOutputConfig() || spec.hasOutputAssignment;
-				if (inlineCaller)
-					states.push_back(&spec);
-			}
+			const auto found = ownedSnapshot->find(section);
+			if (found != ownedSnapshot->end())
+				PushIfInlineCaller(&found->second);
 		}
 
 		~CallerGraphicsScope()
@@ -529,13 +697,25 @@ public:
 		}
 
 	private:
+		void PushIfInlineCaller(const Bunny::DX12CustomShaderElementSpec *specPtr)
+		{
+			if (specPtr && !specPtr->hasStage[5]) {
+				const auto &spec = *specPtr;
+				const bool inlineCaller = spec.callerGraphics || !spec.hasStage[0] || !spec.hasStage[4] ||
+					!_wcsicmp(spec.stageFiles[4].c_str(), L"null") ||
+					spec.HasStreamOutputConfig() || spec.hasOutputAssignment;
+				if (inlineCaller)
+					states.push_back(&spec);
+			}
+		}
+
 		std::vector<const Bunny::DX12CustomShaderElementSpec *> &states;
 		size_t previousSize;
 		std::array<float, 4> &blendFactor;
 		unsigned &blendFactorMask;
 		std::array<float, 4> previousBlendFactor;
 		unsigned previousBlendFactorMask;
-		std::shared_ptr<const DX12CustomShaderElementMap> snapshot;
+		std::shared_ptr<const DX12CustomShaderElementMap> ownedSnapshot;
 	};
 
 	DX12CommandListExecutor(
@@ -544,14 +724,15 @@ public:
 		const DX12IaHashState &iaState,
 		const DrawCallParameters &call,
 		DX12ModIaReplacement *replacement,
-		std::vector<DX12PendingResourceViewRequest> *pendingResourceViews = nullptr)
+		std::vector<DX12PendingResourceViewRequest> *pendingResourceViews = nullptr,
+		std::optional<bool> hasPixelShader = std::nullopt)
 		: mDevice(device),
 		  mCommandList(commandList),
 		  mReplacement(replacement),
 		  mPendingResourceViews(pendingResourceViews),
 		  mScratch(AcquireScratch(&mScratchPooled, &mFallbackScratch)),
+		  mCurrentIaState(mScratch->currentIaState),
 		  mCommandListStack(mScratch->commandListStack),
-		  mCommandListStackSet(mScratch->commandListStackSet),
 		  mDescriptorTargetScratch(mScratch->descriptorTargetScratch),
 		  mTargetMatchScratch(mScratch->targetMatchScratch),
 		  mGraphicsSrvBindings(mScratch->graphicsSrvBindings),
@@ -559,7 +740,11 @@ public:
 		  mGraphicsSrvBindingsByTarget(mScratch->graphicsSrvBindingsByTarget),
 		  mGraphicsSrvTextureOverrideCache(mScratch->graphicsSrvTextureOverrideCache),
 		  mShaderResourceOverrideBindingsByTarget(mScratch->shaderResourceOverrideBindingsByTarget),
-		  mTargetTextureOverrideCache(mScratch->targetTextureOverrideCache)
+		  mTargetTextureOverrideCache(mScratch->targetTextureOverrideCache),
+		  mLocalResourceAliases(mScratch->localResourceAliases),
+		  mPixelShaderResourceNames(mScratch->pixelShaderResourceNames),
+		  mComputeResources(mScratch->computeResources),
+		  mVm(mScratch->vm)
 	{
 		mVm.call = call;
 		if (call.type != DrawCall::Invalid)
@@ -573,52 +758,71 @@ public:
 		};
 		mVm.layoutElement = [](const void *context, unsigned vbSlot, std::wstring_view semantic, unsigned semanticIndex, bool isOffset) {
 			const auto &executor = *static_cast<const DX12CommandListExecutor *>(context);
+			executor.BlockIndependentCache();
 			return DX12ReadBoundInputLayoutElement(executor.mCommandList, &executor.mActiveLayout, &executor.mPendingLayout,
 				vbSlot, semantic, semanticIndex, isOffset);
 		};
 		mVm.targetIdentity = [](const void *context, std::wstring_view targetName, std::wstring_view iniNamespace) {
-			return static_cast<const DX12CommandListExecutor *>(context)->ReadTargetIdentity(targetName, iniNamespace);
+			const auto &executor = *static_cast<const DX12CommandListExecutor *>(context);
+			executor.BlockIndependentCache();
+			return executor.ReadTargetIdentity(targetName, iniNamespace);
 		};
 		mVm.regionHash = [](const void *context, std::wstring_view targetName, std::wstring_view iniNamespace,
 			const migoto::BufferHashQuery &query, const DrawCallParameters *call) {
-			return static_cast<const DX12CommandListExecutor *>(context)->ReadRegionHash(targetName, iniNamespace, query, call);
+			const auto &executor = *static_cast<const DX12CommandListExecutor *>(context);
+			executor.BlockIndependentCache();
+			return executor.ReadRegionHash(targetName, iniNamespace, query, call);
 		};
 		mVm.outputProperty = [](const void *context, std::wstring_view targetName, migoto::ResourceProperty property) {
 			return static_cast<const DX12CommandListExecutor *>(context)->ReadOutputProperty(targetName, property);
 		};
 		mVm.hammingDistance = [](const void *context, std::wstring_view targetName, std::wstring_view iniNamespace,
 			std::wstring_view argName, const DrawCallParameters *) {
-			return static_cast<const DX12CommandListExecutor *>(context)->ReadHammingDistance(targetName, iniNamespace, argName);
+			const auto &executor = *static_cast<const DX12CommandListExecutor *>(context);
+			executor.BlockIndependentCache();
+			return executor.ReadHammingDistance(targetName, iniNamespace, argName);
 		};
 		mVm.drawContext = this;
 		mVm.rtDimension = [](const void *context, bool height) {
 			return static_cast<const DX12CommandListExecutor *>(context)->ReadRtDimension(height);
 		};
 		mVm.textureFilter = [](void *context, MigotoCommandVmUtils::SrvStage stage, unsigned slot, bool candidateOnly) {
-			return static_cast<DX12CommandListExecutor *>(context)->ReadTextureFilter(stage, slot, candidateOnly);
+			auto *executor = static_cast<DX12CommandListExecutor *>(context);
+			executor->BlockIndependentCache();
+			return executor->ReadTextureFilter(stage, slot, candidateOnly);
 		};
 		mVm.targetTextureFilter = [](void *context, std::wstring_view targetName, std::wstring_view iniNamespace, bool candidateOnly) {
-			return static_cast<DX12CommandListExecutor *>(context)->ReadTargetTextureFilter(targetName, iniNamespace, candidateOnly);
+			auto *executor = static_cast<DX12CommandListExecutor *>(context);
+			executor->BlockIndependentCache();
+			return executor->ReadTargetTextureFilter(targetName, iniNamespace, candidateOnly);
 		};
 		mVm.targetPoolIndex = [](const void *context, std::wstring_view targetName, std::wstring_view iniNamespace) {
-			return static_cast<const DX12CommandListExecutor *>(context)->ReadTargetPoolIndex(targetName, iniNamespace);
+			const auto &executor = *static_cast<const DX12CommandListExecutor *>(context);
+			executor.BlockIndependentCache();
+			return executor.ReadTargetPoolIndex(targetName, iniNamespace);
 		};
 		mVm.drawHasOverride = [](void *context) {
-			return static_cast<DX12CommandListExecutor *>(context)->ReadDrawHasOverride();
+			auto *executor = static_cast<DX12CommandListExecutor *>(context);
+			executor->BlockIndependentCache();
+			return executor->ReadDrawHasOverride();
 		};
 		mVm.pixelSrvProperty = [](void *context, unsigned slot, MigotoCommandVmUtils::PixelSrvProperty property) {
 			return static_cast<DX12CommandListExecutor *>(context)->ReadOriginalPixelSrvProperty(slot, property);
 		};
 		mVm.iaProperty = [](const void *context, std::optional<unsigned> vertexSlot, migoto::ResourceProperty property, const DrawCallParameters &call) {
-			return static_cast<const DX12CommandListExecutor *>(context)->ReadIaProperty(vertexSlot, property, call);
+			const auto &executor = *static_cast<const DX12CommandListExecutor *>(context);
+			executor.BlockIndependentCache();
+			return executor.ReadIaProperty(vertexSlot, property, call);
 		};
 		mVm.scissor = [](const void *context, unsigned slot, ParamOverrideType edge) {
+			static_cast<const DX12CommandListExecutor *>(context)->BlockIndependentCache();
 			return ReadGameScissor(static_cast<const DX12CommandListExecutor *>(context)->mCommandList, slot, edge);
 		};
 		mVm.boundProperty = [](const void *context, MigotoCommandVmUtils::SrvStage stage, unsigned slot, migoto::ResourceProperty property, migoto::BoundView view) {
 			const auto &executor = *static_cast<const DX12CommandListExecutor *>(context);
 			if (view == migoto::BoundView::Srv)
 				return executor.ReadBoundSrvProperty(stage, slot, property);
+			executor.BlockIndependentCache();
 			return DX12BoundCbvOrUavProperty(executor.mDevice, executor.mCommandList, stage, slot, property, view,
 				executor.mComputeResources, executor.mComputeSession.get());
 		};
@@ -628,23 +832,31 @@ public:
 			return executor.ReadNamedResourceProperty(name, ns, property);
 		};
 		if (!mVm.call.PixelShaderHash && mCommandList &&
+			hasPixelShader.value_or(true) &&
 			call.type != DrawCall::Dispatch && call.type != DrawCall::DispatchIndirect) {
 			const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(mCommandList);
-			DX12PsoShaderInfo shaders{};
-			if (runtime && DX12GetPipelineStateShaderInfo(runtime->pipelineState, &shaders) && shaders.hasPS)
-				mVm.call.PixelShaderHash = shaders.ps;
+			UINT64 psHash = 0;
+			bool hasPs = false;
+			if (runtime && DX12GetPipelineStatePsHashFast(runtime->pipelineState, &psHash, &hasPs) && hasPs)
+				mVm.call.PixelShaderHash = psHash;
 		}
-		mCurrentIaState = iaState;
-		mCommandListStack.reserve(8);
-		mCommandListStackSet.reserve(8);
-		mDescriptorTargetScratch.reserve(8);
-		mTargetMatchScratch.reserve(8);
-		mGraphicsSrvBindings.reserve(32);
-		mResolvedGraphicsSrvBindings.reserve(32);
-		mGraphicsSrvBindingsByTarget.reserve(16);
-		mGraphicsSrvTextureOverrideCache.reserve(16);
-		mShaderResourceOverrideBindingsByTarget.reserve(16);
-		mTargetTextureOverrideCache.reserve(16);
+		mCurrentIaState.hasIndexBuffer = iaState.hasIndexBuffer;
+		mCurrentIaState.indexHash = iaState.indexHash;
+		mCurrentIaState.indexView = iaState.indexView;
+		mCurrentIaState.vb0PreSkinProducerTag = iaState.vb0PreSkinProducerTag;
+		mCurrentIaState.vertexBuffers.assign(iaState.vertexBuffers.begin(), iaState.vertexBuffers.end());
+		if (mCommandListStack.capacity() < 8)
+			mCommandListStack.reserve(8);
+		if (mDescriptorTargetScratch.capacity() < 8)
+			mDescriptorTargetScratch.reserve(8);
+		if (mTargetMatchScratch.capacity() < 8)
+			mTargetMatchScratch.reserve(8);
+		if (mGraphicsSrvBindings.capacity() < 32)
+			mGraphicsSrvBindings.reserve(32);
+		if (mResolvedGraphicsSrvBindings.capacity() < 32)
+			mResolvedGraphicsSrvBindings.reserve(32);
+		if (mVm.branches.capacity() < 16)
+			mVm.branches.reserve(16);
 	}
 
 	~DX12CommandListExecutor()
@@ -705,6 +917,411 @@ public:
 		MarkChanged();
 	}
 
+	struct IndependentCacheDeps {
+		struct GlobalEntry {
+			size_t slot = 0;
+			double value = 0.0;
+		};
+		struct SrvPropRead {
+			uint32_t stage = 0;
+			UINT slot = 0;
+			uint32_t property = 0;
+			float value = 0.0f;
+		};
+		struct ResourcePropRead {
+			std::wstring name;
+			std::wstring iniNamespace;
+			uint32_t property = 0;
+			bool hasValue = false;
+			float value = 0.0f;
+		};
+		struct ShaderConstantWrite {
+			std::wstring name;
+			unsigned iniParamOffset = UINT_MAX;
+			float value = 0.0f;
+		};
+		std::vector<GlobalEntry> readGlobals;
+		std::vector<GlobalEntry> writtenGlobals;
+		std::vector<ShaderConstantWrite> writtenShaderConstants;
+		std::vector<SrvPropRead> readSrvProps;
+		std::vector<ResourcePropRead> readResourceProps;
+		std::uint64_t fastRevision = 0;
+		bool readOutputMetadata = false;
+		bool blocked = false;
+		int blockLine = 0;
+	};
+
+	void EnableIndependentCacheDepRecording()
+	{
+		mRecordIndependentCacheDeps = true;
+		mIndependentCacheDeps = {};
+		const auto *ft = MigotoCommandVmUtils::GetThreadFastTable();
+		if (ft && ft->revision != 0)
+			mIndependentCacheDeps.fastRevision = ft->revision;
+		else
+			BlockIndependentCache(__LINE__);
+	}
+
+	bool IndependentCacheBlocked() const
+	{
+		return mIndependentCacheDeps.blocked || mComputeSession != nullptr;
+	}
+
+	const IndependentCacheDeps &GetIndependentCacheDeps() const
+	{
+		return mIndependentCacheDeps;
+	}
+
+	void BlockIndependentCache(int line = __builtin_LINE()) const
+	{
+		if (mRecordIndependentCacheDeps && !mIndependentCacheDeps.blocked) {
+			mIndependentCacheDeps.blocked = true;
+			mIndependentCacheDeps.blockLine = line;
+		}
+	}
+
+	void RecordIndependentGlobalReadSlot(size_t slot, double value) const
+	{
+		if (!mRecordIndependentCacheDeps || mIndependentCacheDeps.blocked)
+			return;
+		for (const auto &w : mIndependentCacheDeps.writtenGlobals) {
+			if (w.slot == slot)
+				return; // First access was a write: internal temporary, not external read dep.
+		}
+		for (const auto &r : mIndependentCacheDeps.readGlobals) {
+			if (r.slot == slot)
+				return;
+		}
+		mIndependentCacheDeps.readGlobals.push_back({ slot, value });
+	}
+
+	void RecordIndependentGlobalWriteSlot(size_t slot, double value)
+	{
+		if (!mRecordIndependentCacheDeps || mIndependentCacheDeps.blocked)
+			return;
+		for (auto &w : mIndependentCacheDeps.writtenGlobals) {
+			if (w.slot == slot) {
+				w.value = value;
+				return;
+			}
+		}
+		mIndependentCacheDeps.writtenGlobals.push_back({ slot, value });
+	}
+
+	void RecordIndependentShaderConstantWrite(const std::wstring &name, float value, unsigned iniParamOffset = UINT_MAX)
+	{
+		if (!mRecordIndependentCacheDeps || mIndependentCacheDeps.blocked)
+			return;
+		for (auto &w : mIndependentCacheDeps.writtenShaderConstants) {
+			if ((iniParamOffset != UINT_MAX && w.iniParamOffset == iniParamOffset) || w.name == name) {
+				w.value = value;
+				if (iniParamOffset != UINT_MAX)
+					w.iniParamOffset = iniParamOffset;
+				return;
+			}
+		}
+		mIndependentCacheDeps.writtenShaderConstants.push_back({ name, iniParamOffset, value });
+	}
+
+	void RecordIndependentSrvProp(MigotoCommandVmUtils::SrvStage stage, UINT slot, migoto::ResourceProperty property, float value) const
+	{
+		if (!mRecordIndependentCacheDeps || mIndependentCacheDeps.blocked)
+			return;
+		if (property == migoto::ResourceProperty::Identity) {
+			BlockIndependentCache(__LINE__);
+			return;
+		}
+		const uint32_t stageKey = static_cast<uint32_t>(stage);
+		const uint32_t propKey = static_cast<uint32_t>(property);
+		for (const auto &entry : mIndependentCacheDeps.readSrvProps) {
+			if (entry.stage == stageKey && entry.slot == slot && entry.property == propKey)
+				return;
+		}
+		mIndependentCacheDeps.readSrvProps.push_back({ stageKey, slot, propKey, value });
+	}
+
+	void RecordIndependentResourceProp(const std::wstring &name, std::wstring_view iniNamespace, migoto::ResourceProperty property, std::optional<float> value) const
+	{
+		if (!mRecordIndependentCacheDeps || mIndependentCacheDeps.blocked)
+			return;
+		if (property == migoto::ResourceProperty::Identity || mIndependentCacheDeps.readResourceProps.size() >= 16) {
+			BlockIndependentCache(__LINE__);
+			return;
+		}
+		const uint32_t propKey = static_cast<uint32_t>(property);
+		for (const auto &entry : mIndependentCacheDeps.readResourceProps) {
+			if (entry.property == propKey && entry.name == name && entry.iniNamespace == iniNamespace)
+				return;
+		}
+		mIndependentCacheDeps.readResourceProps.push_back({ name, std::wstring(iniNamespace), propKey, value.has_value(), value.value_or(0.0f) });
+	}
+
+	bool RecordIndependentGlobalReadName(std::wstring_view rawName, std::wstring_view iniNamespace) const
+	{
+		if (!mRecordIndependentCacheDeps || mIndependentCacheDeps.blocked)
+			return true;
+		std::wstring lower = MigotoCommandVmUtils::ToLowerFast(rawName);
+		if (lower.size() < 2 || lower.front() != L'$' || lower.find(L'[') != std::wstring::npos ||
+			migoto::VariableTokenEnd(lower, 1, true) != lower.size()) {
+			BlockIndependentCache(__LINE__);
+			return false;
+		}
+		std::wstring qual;
+		if (lower[1] != L'\\' && !iniNamespace.empty())
+			qual = migoto::NamespacedVariable(lower, iniNamespace);
+		const std::wstring *qualPtr = qual.empty() ? nullptr : &qual;
+		const auto ctx = mVm.Context(iniNamespace);
+		if (MigotoCommandVmUtils::FindLocal(ctx, lower, qualPtr))
+			return true; // Draw-local variable: its initializer/assignments are scanned within this execution.
+		const auto *ft = MigotoCommandVmUtils::GetThreadFastTable();
+		if (!ft || ft->revision != mIndependentCacheDeps.fastRevision) {
+			BlockIndependentCache(__LINE__);
+			return false;
+		}
+		MigotoCommandVmUtils::CachedGlobalSlot tmpSlot;
+		const size_t idx = MigotoCommandVmUtils::ResolveFastSlot(*ft, lower, iniNamespace, qualPtr, tmpSlot);
+		if (idx >= ft->count) {
+			BlockIndependentCache(__LINE__);
+			return false;
+		}
+		RecordIndependentGlobalReadSlot(idx, ft->values[idx].load(std::memory_order_relaxed));
+		return true;
+	}
+
+	bool ScanIndependentCacheExpr(std::wstring_view expr, std::wstring_view iniNamespace) const
+	{
+		if (!mRecordIndependentCacheDeps || mIndependentCacheDeps.blocked)
+			return true;
+		size_t i = 0;
+		const size_t n = expr.size();
+		auto skipWs = [&] {
+			while (i < n && (expr[i] == L' ' || expr[i] == L'\t' || expr[i] == L'\r' || expr[i] == L'\n'))
+				++i;
+		};
+		while (i < n) {
+			skipWs();
+			if (i >= n)
+				break;
+			const wchar_t c = expr[i];
+			if (wcschr(L"+-*/%=!<>|&^~(),", c)) {
+				++i;
+				continue;
+			}
+			if (iswdigit(c) || c == L'.') {
+				if (c == L'0' && i + 1 < n && (expr[i + 1] == L'x' || expr[i + 1] == L'X')) {
+					i += 2;
+					while (i < n && iswxdigit(expr[i]))
+						++i;
+				} else {
+					while (i < n && (iswdigit(expr[i]) || expr[i] == L'.'))
+						++i;
+					if (i < n && (expr[i] == L'e' || expr[i] == L'E')) {
+						++i;
+						if (i < n && (expr[i] == L'+' || expr[i] == L'-'))
+							++i;
+						while (i < n && iswdigit(expr[i]))
+							++i;
+					}
+				}
+				continue;
+			}
+			if (c == L'$') {
+				const size_t end = migoto::VariableTokenEnd(expr, i + 1, true);
+				if (end <= i + 1 || (end < n && expr[end] == L'[')) {
+					BlockIndependentCache(__LINE__);
+					return false;
+				}
+				if (!RecordIndependentGlobalReadName(expr.substr(i, end - i), iniNamespace))
+					return false;
+				i = end;
+				continue;
+			}
+			if (iswalpha(c) || c == L'_') {
+				const size_t start = i;
+				while (i < n && (iswalnum(expr[i]) || expr[i] == L'_'))
+					++i;
+				const std::wstring_view ident = expr.substr(start, i - start);
+				if (MigotoCommandVmUtils::EqualsAsciiI(ident, L"draw_rt_count")) {
+					skipWs();
+					if (i + 1 >= n || expr[i] != L'(') {
+						BlockIndependentCache(__LINE__);
+						return false;
+					}
+					++i;
+					skipWs();
+					if (i >= n || expr[i] != L')') {
+						BlockIndependentCache(__LINE__);
+						return false;
+					}
+					++i;
+					continue;
+				}
+				if (MigotoCommandVmUtils::EqualsAsciiI(ident, L"ps_declares_texture")) {
+					skipWs();
+					if (i >= n || expr[i] != L'(') {
+						BlockIndependentCache(__LINE__);
+						return false;
+					}
+					++i;
+					skipWs();
+					const size_t dStart = i;
+					while (i < n && iswdigit(expr[i]))
+						++i;
+					if (i == dStart) {
+						BlockIndependentCache(__LINE__);
+						return false;
+					}
+					skipWs();
+					if (i >= n || expr[i] != L')') {
+						BlockIndependentCache(__LINE__);
+						return false;
+					}
+					++i;
+					continue;
+				}
+				if (MigotoCommandVmUtils::EqualsAsciiI(ident, L"o0")) {
+					skipWs();
+					if (i + 2 > n || expr[i] != L'-' || expr[i + 1] != L'>') {
+						BlockIndependentCache(__LINE__);
+						return false;
+					}
+					i += 2;
+					skipWs();
+					const size_t pStart = i;
+					while (i < n && (iswalnum(expr[i]) || expr[i] == L'_'))
+						++i;
+					const std::wstring_view prop = expr.substr(pStart, i - pStart);
+					if (!MigotoCommandVmUtils::EqualsAsciiI(prop, L"width") &&
+						!MigotoCommandVmUtils::EqualsAsciiI(prop, L"height") &&
+						!MigotoCommandVmUtils::EqualsAsciiI(prop, L"format") &&
+						!MigotoCommandVmUtils::EqualsAsciiI(prop, L"mips") &&
+						!MigotoCommandVmUtils::EqualsAsciiI(prop, L"depth") &&
+						!MigotoCommandVmUtils::EqualsAsciiI(prop, L"array_size") &&
+						!MigotoCommandVmUtils::EqualsAsciiI(prop, L"sample_count") &&
+						!MigotoCommandVmUtils::EqualsAsciiI(prop, L"bind_flags")) {
+						BlockIndependentCache(__LINE__);
+						return false;
+					}
+					mIndependentCacheDeps.readOutputMetadata = true;
+					continue;
+				}
+				if (ident.size() == 2 && MigotoCommandVmUtils::LowerAsciiFast(ident[1]) == L's') {
+					const wchar_t s0 = MigotoCommandVmUtils::LowerAsciiFast(ident[0]);
+					if (s0 == L'p' || s0 == L'v' || s0 == L'h' || s0 == L'd' || s0 == L'g') {
+						if (i + 1 < n && expr[i] == L'-' && expr[i + 1] == L'>') {
+							BlockIndependentCache(__LINE__);
+							return false;
+						}
+						if (i + 1 >= n || expr[i] != L'-' || (expr[i + 1] != L't' && expr[i + 1] != L'T')) {
+							// Bare shader filter index (e.g. ps == 2): constant for the keyed (boundPso, reloadGeneration).
+							continue;
+						}
+						i += 2;
+						const size_t dStart = i;
+						while (i < n && iswdigit(expr[i]))
+							++i;
+						if (i == dStart) {
+							BlockIndependentCache(__LINE__);
+							return false;
+						}
+						skipWs();
+						if (i + 2 > n || expr[i] != L'-' || expr[i + 1] != L'>') {
+							BlockIndependentCache(__LINE__);
+							return false;
+						}
+						i += 2;
+						skipWs();
+						const size_t pStart = i;
+						while (i < n && (iswalnum(expr[i]) || expr[i] == L'_'))
+							++i;
+						const std::wstring_view prop = expr.substr(pStart, i - pStart);
+						if (!MigotoCommandVmUtils::EqualsAsciiI(prop, L"width") &&
+							!MigotoCommandVmUtils::EqualsAsciiI(prop, L"height") &&
+							!MigotoCommandVmUtils::EqualsAsciiI(prop, L"format") &&
+							!MigotoCommandVmUtils::EqualsAsciiI(prop, L"mips") &&
+							!MigotoCommandVmUtils::EqualsAsciiI(prop, L"depth") &&
+							!MigotoCommandVmUtils::EqualsAsciiI(prop, L"array_size") &&
+							!MigotoCommandVmUtils::EqualsAsciiI(prop, L"sample_count") &&
+							!MigotoCommandVmUtils::EqualsAsciiI(prop, L"bind_flags") &&
+							!MigotoCommandVmUtils::EqualsAsciiI(prop, L"byte_size") &&
+							!MigotoCommandVmUtils::EqualsAsciiI(prop, L"stride")) {
+							BlockIndependentCache(__LINE__);
+							return false;
+						}
+						continue;
+					}
+				}
+				if (MigotoCommandVmUtils::StartsWithAsciiI(ident, L"resource")) {
+					while (i < n && (iswalnum(expr[i]) || expr[i] == L'_' || expr[i] == L'\\'))
+						++i;
+					skipWs();
+					if (i + 2 > n || expr[i] != L'-' || expr[i + 1] != L'>') {
+						BlockIndependentCache(__LINE__);
+						return false;
+					}
+					i += 2;
+					skipWs();
+					const size_t pStart = i;
+					while (i < n && (iswalnum(expr[i]) || expr[i] == L'_'))
+						++i;
+					const std::wstring_view prop = expr.substr(pStart, i - pStart);
+					if (!MigotoCommandVmUtils::EqualsAsciiI(prop, L"width") &&
+						!MigotoCommandVmUtils::EqualsAsciiI(prop, L"height") &&
+						!MigotoCommandVmUtils::EqualsAsciiI(prop, L"format") &&
+						!MigotoCommandVmUtils::EqualsAsciiI(prop, L"mips") &&
+						!MigotoCommandVmUtils::EqualsAsciiI(prop, L"depth") &&
+						!MigotoCommandVmUtils::EqualsAsciiI(prop, L"array_size") &&
+						!MigotoCommandVmUtils::EqualsAsciiI(prop, L"sample_count") &&
+						!MigotoCommandVmUtils::EqualsAsciiI(prop, L"bind_flags") &&
+						!MigotoCommandVmUtils::EqualsAsciiI(prop, L"byte_size") &&
+						!MigotoCommandVmUtils::EqualsAsciiI(prop, L"stride")) {
+						BlockIndependentCache(__LINE__);
+						return false;
+					}
+					continue;
+				}
+				BlockIndependentCache(__LINE__);
+				return false;
+			}
+			BlockIndependentCache(__LINE__);
+			return false;
+		}
+		return true;
+	}
+
+	void RecordIndependentCacheControlFlow(
+		const Bunny::CommandListAction &action,
+		const DX12InterpretedTextureActionsPlan *plan = nullptr,
+		size_t index = 0) const
+	{
+		if (!mRecordIndependentCacheDeps || mIndependentCacheDeps.blocked)
+			return;
+		if (plan && index < plan->conditions.size()) {
+			if (!plan->conditions[index]) {
+				BlockIndependentCache(__LINE__);
+				return;
+			}
+			if (index < plan->conditionExpressions.size() && !plan->conditionExpressions[index].empty())
+				ScanIndependentCacheExpr(plan->conditionExpressions[index], action.iniNamespace);
+			return;
+		}
+		const std::wstring_view raw = action.rawLine.empty()
+			? std::wstring_view(action.key)
+			: std::wstring_view(action.rawLine);
+		const std::wstring_view trimmed = MigotoIniCommandListUtils::TrimView(raw);
+		if (MigotoIniCommandListUtils::EqualsI(trimmed, L"endif") ||
+			MigotoIniCommandListUtils::EqualsI(trimmed, L"else"))
+			return;
+		if (MigotoIniCommandListUtils::StartsWithI(trimmed, L"if "))
+			ScanIndependentCacheExpr(trimmed.substr(3), action.iniNamespace);
+		else if (MigotoIniCommandListUtils::StartsWithI(trimmed, L"elif "))
+			ScanIndependentCacheExpr(trimmed.substr(5), action.iniNamespace);
+		else if (MigotoIniCommandListUtils::StartsWithI(trimmed, L"else if "))
+			ScanIndependentCacheExpr(trimmed.substr(8), action.iniNamespace);
+		else
+			BlockIndependentCache(__LINE__);
+	}
+
 	bool RunCommandListLinks(
 		const Bunny::CommandListLinks &links, bool includePost, bool postOnly = false)
 	{
@@ -728,7 +1345,7 @@ public:
 			return computeCompleted;
 		if (!EnterCommandList(config->section))
 			return true;
-		const auto snapshot = GetTextureOverrideRuntimeSnapshot();
+		const auto &snapshot = GetTextureOverrideRuntimeSnapshot();
 		const DX12InterpretedTextureActionsPlan *actionPlan = nullptr;
 		if (snapshot) {
 			const auto plan = snapshot->commandListActionPlans.find(config);
@@ -744,8 +1361,11 @@ public:
 		// Pre and post phases of a root section (such as mixed [Present]) are independent:
 		// pre handling=abort stops pre while preserving locals for post; bare handling=abort stops both.
 		RunCommandListActionPass(*config, actionPlan, 0, false, nullptr, false);
-		mVm.UnwindBranches(vmScope.bodyBranchDepth);
-		const bool postCompleted = RunCommandListActionPass(*config, actionPlan, 0, true, nullptr, true);
+		bool postCompleted = true;
+		if (!actionPlan || actionPlan->hasPostEligibleActions) {
+			mVm.UnwindBranches(vmScope.bodyBranchDepth);
+			postCompleted = RunCommandListActionPass(*config, actionPlan, 0, true, nullptr, true);
+		}
 		LeaveCommandList();
 		return postCompleted;
 	}
@@ -810,10 +1430,8 @@ public:
 		if (!queued.config)
 			return true;
 
-		const std::shared_ptr<const DX12CompiledTextureOverridePlan> compiledPlan =
-			GetCompiledTextureOverridePlan(*queued.config);
 		const DX12CompiledTextureOverridePlan *compiledPlanView =
-			compiledPlan.get();
+			GetCompiledTextureOverridePlanPtr(*queued.config);
 		const bool compiledTextureOverride =
 			compiledPlanView && !compiledPlanView->hasUnsupportedCommandActions;
 		if (compiledTextureOverride) {
@@ -873,6 +1491,12 @@ public:
 	bool ResolveDraw(const Bunny::CommandListAction &action, DX12ModIaReplacement::DrawCall &draw)
 	{
 		observedDynamicCommandState |= !action.drawExpressions.empty();
+		if (mRecordIndependentCacheDeps && !mIndependentCacheDeps.blocked && !action.drawExpressions.empty()) {
+			for (const auto &[idx, text] : action.drawExpressions) {
+				if (!ScanIndependentCacheExpr(text, action.iniNamespace))
+					break;
+			}
+		}
 		return ResolveDx12Draw(mVm, action, draw);
 	}
 
@@ -888,6 +1512,7 @@ public:
 	void AppendIndirectDraw(const Bunny::CommandListAction &action)
 	{
 		observedDynamicCommandState = true;
+		BlockIndependentCache();
 		if (!mReplacement || mVm.call.type == DrawCall::Dispatch || mVm.call.type == DrawCall::DispatchIndirect)
 			return;
 		const bool indexed = action.kind == Bunny::CommandListActionKind::DrawIndexedInstancedIndirect;
@@ -947,6 +1572,7 @@ public:
 	void AppendDrawAuto()
 	{
 		observedDynamicCommandState = true;
+		BlockIndependentCache();
 		if (!mReplacement || !mDevice || !mCommandList ||
 			mVm.call.type == DrawCall::Dispatch || mVm.call.type == DrawCall::DispatchIndirect)
 			return;
@@ -981,6 +1607,7 @@ public:
 		if (!mReplacement)
 			return;
 		observedDynamicCommandState = true;
+		BlockIndependentCache();
 		mReplacement->gpuDrawGate.emplace();
 		if (mExecuteCommands && mComputeSession && mVm.computeDispatchSucceeded)
 			*mReplacement->gpuDrawGate = DX12CaptureGpuDrawGate(mCommandList, *mComputeSession, action.resource);
@@ -1229,6 +1856,7 @@ public:
 			return;
 		}
 		observedDynamicCommandState = true;
+		BlockIndependentCache();
 		if (!mReplacement->hasPerDrawIaOverride) {
 			if (mPendingResourceViews && !mPendingResourceViews->empty()) {
 				mChanged |= ApplyPendingResourceViewsForCommandList(mDevice, mCommandList, mCurrentIaState,
@@ -1278,6 +1906,7 @@ public:
 		if (!mReplacement)
 			return;
 		observedDynamicCommandState |= !action.drawExpressions.empty();
+		BlockIndependentCache();
 		std::array<UINT, 3> groups;
 		if (!ResolveDx12Dispatch(mVm, action, groups))
 			return;
@@ -1422,17 +2051,9 @@ public:
 					RememberIaAllocation(std::nullopt, indexResource, nullptr);
 					mCurrentIaState.indexView = resource->IndexView(fallback);
 					mCurrentIaState.hasIndexBuffer = true;
-					// Must use the same hash function as Hunting/Dump/runtime
-					// matching (DX12HashIaBufferContentView, full-resource
-					// semantics): the state produced here feeds
-					// FindTargetTextureOverride, which compares against hashes
-					// recorded from the hunting overlay / SSMT dumps.
-					mCurrentIaState.indexHash = DX12HashIaBufferContentView(
-						mCurrentIaState.indexView.BufferLocation,
-						mCurrentIaState.indexView.SizeInBytes,
-						0,
-						static_cast<UINT>(mCurrentIaState.indexView.Format),
-						0);
+					// Computed lazily on demand if CheckTextureOverride = ib runs;
+					// avoids ~240 unwrapped-device buffer hash lookups + gResourceLock scans/frame.
+					mCurrentIaState.indexHash = 0;
 				}
 			}
 		}
@@ -1447,6 +2068,8 @@ public:
 			}
 			const auto *written = DX12FindComputeVertexBuffer(mCommandList, mComputeSession.get(), item.resource);
 			observedDynamicCommandState |= written != nullptr;
+			if (written != nullptr)
+				BlockIndependentCache();
 			const auto resource = written ? DX12LoadedResourceRead{} : EnsureLoadedResourceForPreSkin(mDevice, item.resource);
 			if (!written && (!resource || !resource->resource))
 				continue;
@@ -1478,12 +2101,7 @@ public:
 			existing->vertexView.SizeInBytes = static_cast<UINT>(
 				(std::min)(width, static_cast<UINT64>(UINT_MAX)));
 			existing->vertexView.StrideInBytes = stride;
-			existing->hash = written ? 0 : DX12HashIaBufferContentView(
-				existing->vertexView.BufferLocation,
-				existing->vertexView.SizeInBytes,
-				existing->vertexView.StrideInBytes,
-				0,
-				item.slot);
+			existing->hash = 0;
 		}
 	}
 
@@ -2037,6 +2655,7 @@ public:
 		if (noViewCache)
 			DX12InvalidateLoadedResourceViews(Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(resourceName));
 		if (target.stage == Bunny::CommandListShaderStage::Compute) {
+			BlockIndependentCache();
 			const bool copyOpt = Bunny::HasCopyOption(copyOptions, Bunny::ResourceCopyOptionFlags::Copy) ||
 				Bunny::HasCopyOption(copyOptions, Bunny::ResourceCopyOptionFlags::CopyDesc);
 			observedDynamicCommandState |= preserveSrvOnNull || rawView || noViewCache || copyOpt;
@@ -2051,6 +2670,7 @@ public:
 		const bool graphicsCbv = target.kind == Bunny::CommandListTargetKind::ConstantBuffer &&
 			Bunny::IsGraphicsShaderStage(target.stage);
 		if (graphicsCbv) {
+			BlockIndependentCache();
 			const auto strippedCbv = Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(resourceName);
 			bool wasLocalCbv = false;
 			const auto localCbv = ResolveLocalResourceAlias(strippedCbv, &wasLocalCbv);
@@ -2061,9 +2681,9 @@ public:
 				: DX12ComputeResourceRef::Capture(resourceName);
 			if (!MigotoIniCommandListUtils::EqualsI(ref.name, L"null")) {
 				DX12ComputeBufferSnapshot snap;
-				const auto key = Bunny::IniDocumentText::ToLower(ref.name);
 				bool haveSnap = false;
-				if (mComputeSession) {
+				if (mComputeSession && !mComputeSession->snapshots.empty()) {
+					const auto key = MigotoCommandVmUtils::ToLowerFast(ref.name);
 					if (const auto it = mComputeSession->snapshots.find(key); it != mComputeSession->snapshots.end() && it->second.resource) {
 						snap = it->second;
 						haveSnap = true;
@@ -2102,25 +2722,59 @@ public:
 		const bool uav = target.kind == Bunny::CommandListTargetKind::UnorderedAccessView;
 		if (graphicsSrv || uav)
 			observedDynamicCommandState = true;
+		if (mRecordIndependentCacheDeps && (rawView || noViewCache || setViewport || uav))
+			BlockIndependentCache();
 		// Reuse the CS slot captured above. An alias can be rebound by a concurrent command list.
 		const bool slotUav = uav && mExecuteCommands && target.stage == Bunny::CommandListShaderStage::Compute;
 		const bool resolveName = graphicsSrv || (uav && !slotUav);
-		DX12ComputeResourceRef reference{};
+		std::wstring resolvedStorage;
+		std::wstring_view resolvedView = resourceName;
+		bool useResolvedStorage = false;
 		if (resolveName) {
-			const auto stripped = Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(resourceName);
-			bool wasDrawLocal = false;
-			const auto localResolved = ResolveLocalResourceAlias(stripped, &wasDrawLocal);
-			if (wasDrawLocal) {
-				reference.view = stripped;
-				reference.name = !_wcsicmp(localResolved.c_str(), L"null")
-					? L"null"
-					: DX12ComputeResourceRef::Capture(localResolved).name;
-			} else {
-				reference = DX12ComputeResourceRef::Capture(resourceName);
+			const std::wstring_view strippedView =
+				Bunny::DX12ResourceAliasStore::BindingNameViewWithoutRefPrefix(resourceName);
+			resolvedView = strippedView;
+			const bool hasRefPrefix = strippedView.size() != resourceName.size() ||
+				strippedView.data() != resourceName.data();
+			const auto config = CommandExecutionRuntimeSnapshotTlsRef();
+			if (config && config->hasDrawLocalAliases &&
+				!strippedView.empty() && !MigotoIniCommandListUtils::EqualsI(strippedView, L"null") &&
+				IsDrawLocalAliasFast(config.get(), strippedView)) {
+				bool wasDrawLocal = false;
+				std::wstring stripped(strippedView);
+				const auto localResolved = ResolveLocalResourceAlias(stripped, &wasDrawLocal);
+				if (wasDrawLocal) {
+					if (!_wcsicmp(localResolved.c_str(), L"null")) {
+						resolvedStorage = L"null";
+					} else {
+						const auto innerView = Bunny::DX12ResourceAliasStore::BindingNameViewWithoutRefPrefix(localResolved);
+						std::wstring inner = (innerView.size() == localResolved.size() && innerView.data() == localResolved.data())
+							? localResolved : std::wstring(innerView);
+						resolvedStorage = gResourceAliases.HasAny() ? gResourceAliases.Resolve(inner) : std::move(inner);
+					}
+					useResolvedStorage = true;
+				}
+			}
+			if (!useResolvedStorage) {
+				if (gResourceAliases.HasAny()) {
+					resolvedStorage = hasRefPrefix
+						? gResourceAliases.Resolve(std::wstring(strippedView))
+						: gResourceAliases.Resolve(resourceName);
+					useResolvedStorage = true;
+				} else if (hasRefPrefix) {
+					resolvedStorage.assign(strippedView);
+					useResolvedStorage = true;
+				}
 			}
 		}
 		const auto &source = slotUav ? mComputeResources.at({D3D12_DESCRIPTOR_RANGE_TYPE_UAV, target.slot}).name :
-			resolveName ? reference.name : resourceName;
+			useResolvedStorage ? resolvedStorage : resourceName;
+		if (mRecordIndependentCacheDeps && graphicsSrv &&
+			(!_wcsicmp(source.c_str(), L"bb") || !_wcsicmp(source.c_str(), L"r_bb") ||
+			 !_wcsicmp(source.c_str(), L"f_bb") || !_wcsicmp(source.c_str(), L"this") ||
+			 !_wcsicmp(source.c_str(), L"iniparams") || !_wcsicmp(source.c_str(), L"cursor_mask") ||
+			 !_wcsicmp(source.c_str(), L"cursor_color")))
+			BlockIndependentCache();
 		// Match ResolveBuffer: a copy is read-only and must not promote the hidden upload to a UAV.
 		if (uav && mCommandList && DX12HasInputBufferSnapshot(mCommandList, source, mComputeSession.get()))
 			return false;
@@ -2156,7 +2810,7 @@ public:
 		};
 		if (graphicsSrv && !_wcsicmp(source.c_str(), L"null")) {
 			// DX11 handles a literal EMPTY source before testing unless_null.
-			if (!preserveSrvOnNull || !_wcsicmp(reference.view.c_str(), L"null"))
+			if (!preserveSrvOnNull || MigotoIniCommandListUtils::EqualsI(resolvedView, L"null"))
 				unbind();
 			return true;
 		}
@@ -2189,9 +2843,9 @@ public:
 			const auto ref = DX12ComputeResourceRef::Capture(source);
 			if (!MigotoIniCommandListUtils::EqualsI(ref.name, L"null")) {
 				DX12ComputeBufferSnapshot snap;
-				const auto key = Bunny::IniDocumentText::ToLower(ref.name);
 				bool haveSnap = false;
-				if (mComputeSession) {
+				if (mComputeSession && !mComputeSession->snapshots.empty()) {
+					const auto key = MigotoCommandVmUtils::ToLowerFast(ref.name);
 					if (const auto it = mComputeSession->snapshots.find(key); it != mComputeSession->snapshots.end() && it->second.resource) {
 						snap = it->second;
 						haveSnap = true;
@@ -2250,6 +2904,7 @@ public:
 		if (target.kind != Bunny::CommandListTargetKind::ShaderResource || !Bunny::IsGraphicsShaderStage(target.stage))
 			return false;
 		observedDynamicCommandState = true;
+		BlockIndependentCache();
 		if (!view || !view->resource) {
 			if (preserveOnNull)
 				return false;
@@ -2803,6 +3458,31 @@ public:
 			}
 			return found;
 		}
+		if (target.kind == Bunny::CommandListTargetKind::IndexBuffer) {
+			if (mCurrentIaState.hasIndexBuffer && !mCurrentIaState.indexHash &&
+				mCurrentIaState.indexView.BufferLocation && mCurrentIaState.indexView.SizeInBytes) {
+				mCurrentIaState.indexHash = DX12HashIaBufferContentView(
+					mCurrentIaState.indexView.BufferLocation,
+					mCurrentIaState.indexView.SizeInBytes,
+					0,
+					static_cast<UINT>(mCurrentIaState.indexView.Format),
+					0);
+			}
+		} else if (target.kind == Bunny::CommandListTargetKind::VertexBuffer) {
+			for (DX12IaBufferHash &vb : mCurrentIaState.vertexBuffers) {
+				if (vb.slot == target.slot) {
+					if (!vb.hash && vb.vertexView.BufferLocation && vb.vertexView.SizeInBytes) {
+						vb.hash = DX12HashIaBufferContentView(
+							vb.vertexView.BufferLocation,
+							vb.vertexView.SizeInBytes,
+							vb.vertexView.StrideInBytes,
+							0,
+							vb.slot);
+					}
+					break;
+				}
+			}
+		}
 		const bool found = ::FindTargetTextureOverride(
 			mCommandList, mCurrentIaState, target, mVm.call.VertexCount, mVm.call.IndexCount, mVm.call.InstanceCount,
 			mVm.call.FirstVertex, mVm.call.FirstIndex, mVm.call.FirstInstance, matches,
@@ -2828,10 +3508,8 @@ public:
 			&mSkipDirectDescriptorTargetsActive,
 			false);
 
-		const std::shared_ptr<const DX12CompiledTextureOverridePlan> compiledPlan =
-			GetCompiledTextureOverridePlan(*config);
 		const DX12CompiledTextureOverridePlan *compiledPlanView =
-			compiledPlan.get();
+			GetCompiledTextureOverridePlanPtr(*config);
 		const bool compiledTextureOverride =
 			compiledPlanView && !compiledPlanView->hasUnsupportedCommandActions;
 		if (includePost) {
@@ -3178,22 +3856,26 @@ public:
 	}
 
 	bool RunCompiledCommandListPlan(
-		const std::wstring &name, int depth, bool includePost, bool *outCompleted = nullptr)
+		const std::wstring &name, int depth, bool includePost,
+		bool *outCompleted = nullptr, bool knownNotCustomCompute = false)
 	{
 		if (outCompleted)
 			*outCompleted = true;
-		if (!mReplacement || IsCustomComputeCommandList(name))
+		if (!mReplacement)
+			return false;
+		const auto &snapshot = GetTextureOverrideRuntimeSnapshot();
+		if (!snapshot || snapshot->compiledCommandListPlans.empty())
+			return false;
+		const auto found = snapshot->compiledCommandListPlans.find(name);
+		if (found == snapshot->compiledCommandListPlans.end() || !found->second)
+			return false;
+		const DX12CompiledCommandListPlan *plan = found->second.get();
+		if (!knownNotCustomCompute && IsCustomComputeCommandList(name))
 			return false;
 		if (!HasCommandListRuntimeEffect(name, includePost))
 			return false;
 		if (!EnterCommandList(name))
 			return true;
-		const std::shared_ptr<const DX12CompiledCommandListPlan> plan =
-			GetCompiledCommandListPlan(name);
-		if (!plan) {
-			LeaveCommandList();
-			return false;
-		}
 		const bool completed = ExecuteCompiledCommandListPlan(*plan, depth, includePost);
 		if (outCompleted)
 			*outCompleted = completed;
@@ -3244,6 +3926,7 @@ public:
 					break;
 				case DX12CompiledCommandListPlan::Op::Kind::Dispatch:
 					if (executeActions) {
+						BlockIndependentCache();
 						mReplacement->dispatches.push_back(plan.dispatches[op.actionIndex]);
 						MarkChanged();
 					}
@@ -3251,6 +3934,7 @@ public:
 				case DX12CompiledCommandListPlan::Op::Kind::CheckTextureOverride:
 					if (!mExecuteCommands)
 						break;
+					BlockIndependentCache();
 					if (!RunCheckTextureOverrideTarget(op.target, depth, includePost))
 						return false;
 					break;
@@ -3308,6 +3992,8 @@ public:
 	float ReadTargetTextureFilter(std::wstring_view targetName, std::wstring_view iniNamespace, bool candidateOnly);
 	float ReadRtDimension(bool height) const
 	{
+		if (mRecordIndependentCacheDeps)
+			mIndependentCacheDeps.readOutputMetadata = true;
 		if (mUnbindRenderTargets)
 			return -1.0f;
 		if ((mOutputOverride.rtMask & 1u) != 0)
@@ -3405,14 +4091,18 @@ public:
 		const auto &snapshot = GetTextureOverrideRuntimeSnapshot();
 		if (!snapshot)
 			return {};
-		const bool proxyCandidate = Bunny::DX12CommandListProxyStore::Instance().HasAny() ||
-			(!snapshot->commandListProxyDestinations.empty() &&
-			 snapshot->commandListProxyDestinations.contains(Bunny::IniDocumentText::ToLower(name)));
-		if (proxyCandidate)
-			observedDynamicCommandState = true;
-		const std::wstring resolved = proxyCandidate ?
-			Bunny::DX12CommandListProxyStore::Instance().ResolveSection(name) : name;
-		const auto found = snapshot->commandLists.find(resolved);
+		const bool inProxyDestinations = IsCommandListProxyDestFast(snapshot.get(), std::wstring_view(name));
+		const bool proxyCandidate = Bunny::DX12CommandListProxyStore::Instance().HasAny() || inProxyDestinations;
+		if (proxyCandidate) {
+			const std::wstring resolved = Bunny::DX12CommandListProxyStore::Instance().ResolveSection(name);
+			if (inProxyDestinations || resolved != name) {
+				observedDynamicCommandState = true;
+				BlockIndependentCache();
+			}
+			const auto found = snapshot->commandLists.find(resolved);
+			return found == snapshot->commandLists.end() ? nullptr : found->second.get();
+		}
+		const auto found = snapshot->commandLists.find(name);
 		return found == snapshot->commandLists.end() ? nullptr : found->second.get();
 	}
 
@@ -3422,6 +4112,32 @@ public:
 		if (plan && !plan->runTargets.empty() && plan->runTargets[index])
 			return plan->runTargets[index].get();
 		return SnapshotCommandListConfig(action.commandList);
+	}
+
+	const DX12CompiledTextureOverridePlan *
+	GetCompiledTextureOverridePlanPtr(const Bunny::TextureOverrideConfig &config)
+	{
+		const std::shared_ptr<const DX12CommandExecutionRuntimeSnapshot> &snapshot =
+			GetTextureOverrideRuntimeSnapshot();
+		if (!snapshot || snapshot->compiledTextureOverridePlans.empty())
+			return nullptr;
+		struct TlsEntry {
+			UINT64 reloadGen = 0;
+			const DX12CommandExecutionRuntimeSnapshot *snap = nullptr;
+			const Bunny::TextureOverrideConfig *cfg = nullptr;
+			const DX12CompiledTextureOverridePlan *plan = nullptr;
+		};
+		static constexpr size_t kSlots = 64;
+		static thread_local std::array<TlsEntry, kSlots> tlsCache{};
+		const uintptr_t p = reinterpret_cast<uintptr_t>(&config);
+		auto &slot = tlsCache[((p >> 4) ^ (p >> 11)) & (kSlots - 1)];
+		if (slot.reloadGen == mReloadGeneration && slot.snap == snapshot.get() && slot.cfg == &config)
+			return slot.plan;
+		auto found = snapshot->compiledTextureOverridePlans.find(config.section);
+		const DX12CompiledTextureOverridePlan *plan =
+			found == snapshot->compiledTextureOverridePlans.end() ? nullptr : found->second.get();
+		slot = { mReloadGeneration, snapshot.get(), &config, plan };
+		return plan;
 	}
 
 	std::shared_ptr<const DX12CompiledTextureOverridePlan>
@@ -3453,7 +4169,7 @@ public:
 	{
 		const std::shared_ptr<const DX12CommandExecutionRuntimeSnapshot> &snapshot =
 			GetTextureOverrideRuntimeSnapshot();
-		if (!snapshot)
+		if (!snapshot || snapshot->compiledCommandListPlans.empty())
 			return nullptr;
 		auto found = snapshot->compiledCommandListPlans.find(name);
 		return found == snapshot->compiledCommandListPlans.end() ?
@@ -3615,26 +4331,35 @@ public:
 			mDevice, mCommandList, srcTarget, &mComputeResources, *mComputeSession, snap);
 	}
 
-	__declspec(noinline) bool RunCustomCompute(const Bunny::CommandListConfig &list, bool includePost, bool *outCompleted = nullptr, int depth = 0)
+	__declspec(noinline) bool RunCustomCompute(const Bunny::CommandListConfig &list, bool includePost, bool *outCompleted = nullptr,
+		int depth = 0, const Bunny::DX12CustomShaderElementSpec *preResolvedSpec = nullptr, bool hasPreResolvedSpec = false)
 	{
 		if (outCompleted)
 			*outCompleted = true;
-		if (!Bunny::DX12CustomShaderElementParser::IsCustomShaderSectionName(list.section))
+		if (!hasPreResolvedSpec && !Bunny::DX12CustomShaderElementParser::IsCustomShaderSectionName(list.section))
 			return false;
+		const Bunny::DX12CustomShaderElementSpec *specPtr = preResolvedSpec;
+		std::shared_ptr<const DX12CustomShaderElementMap> snapshot;
+		if (!hasPreResolvedSpec) {
+			snapshot = gCustomShaderElementSnapshot.load(std::memory_order_acquire);
+			if (!snapshot)
+				return false;
+			const auto found = snapshot->find(list.section);
+			if (found == snapshot->end())
+				return false;
+			specPtr = &found->second;
+		}
+		if (!specPtr || !specPtr->IsComputeOnly())
+			return false;
+		BlockIndependentCache();
 		mVm.computeDispatchSucceeded = false;
 		const auto generation = DX12ModGetReloadGenerationFast();
-		const auto snapshot = gCustomShaderElementSnapshot.load(std::memory_order_acquire);
-		if (!snapshot)
-			return false;
-		const auto found = snapshot->find(list.section);
-		if (found == snapshot->end() || !found->second.IsComputeOnly())
-			return false;
 		if (!mExecuteCommands || !mDevice || !mCommandList || !EnterCommandList(list.section))
 			return true;
 		const auto savedComputeResources = mComputeResources;
 		std::vector<float> uncachedIniParams;
 		CommandVmRunScope vmScope(&mVm, true, mReloadGeneration);
-		if (found->second.localComputeIniParams) {
+		if (specPtr->localComputeIniParams) {
 			constexpr unsigned slots = Bunny::DX12CustomShaderRegisters::kIniParamsFloat4Count;
 			const auto depth = mCommandListStack.size();
 			auto &storage = mScratch->computeIniParamsByDepth;
@@ -3925,7 +4650,7 @@ public:
 							hasThis ? &thisInfo : nullptr, &mComputeResources, &mCurrentIaState, &mStreamOutputOverride);
 					}
 				} else if (action.kind == Bunny::CommandListActionKind::Dispatch || action.kind == Bunny::CommandListActionKind::DispatchIndirect) {
-					if (DispatchCustomShaderAction(found->second, action, mVm, generation)) {
+					if (DispatchCustomShaderAction(*specPtr, action, mVm, generation)) {
 						dispatched = true;
 						mChanged = true;
 						observedDynamicCommandState = true;
@@ -4260,7 +4985,34 @@ public:
 			const auto format = descriptor.viewFormat;
 			return format ? static_cast<float>(format) : ResourcePropertyResult::UNKNOWN;
 		}
-		return DX12BoundSrvProperty(mCommandList, stage, slot, property);
+		if (mScratch && mCommandList && (mRecordIndependentCacheDeps || !mVm.branches.empty() || !mVm.localScopes.empty())) {
+			const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(mCommandList);
+			const UINT64 querySerial = runtime ? runtime->graphicsDescriptorQuerySerial : 0;
+			if (querySerial != 0) {
+				const UINT64 heapVersion = DX12GetDescriptorHeapVersion(runtime->cbvSrvUavHeap);
+				const uint32_t stageKey = static_cast<uint32_t>(stage);
+				const uint32_t propKey = static_cast<uint32_t>(property);
+				auto &cache = mScratch->gameBoundSrvProperties;
+				for (const auto &entry : cache) {
+					if (entry.stage == stageKey && entry.slot == slot &&
+						entry.property == propKey && entry.querySerial == querySerial &&
+						entry.heapVersion == heapVersion) {
+						if (mRecordIndependentCacheDeps)
+							RecordIndependentSrvProp(stage, slot, property, entry.value);
+						return entry.value;
+					}
+				}
+				const float val = DX12BoundSrvProperty(mCommandList, stage, slot, property);
+				cache.push_back({stageKey, slot, propKey, querySerial, heapVersion, val});
+				if (mRecordIndependentCacheDeps)
+					RecordIndependentSrvProp(stage, slot, property, val);
+				return val;
+			}
+		}
+		const float val = DX12BoundSrvProperty(mCommandList, stage, slot, property);
+		if (mRecordIndependentCacheDeps)
+			RecordIndependentSrvProp(stage, slot, property, val);
+		return val;
 	}
 
 	static std::wstring FormatCommandListTargetName(const Bunny::CommandListTarget &target)
@@ -4446,9 +5198,36 @@ public:
 		return !outTargetAlias.empty();
 	}
 
+	static bool ParseUnsignedSuffixView(std::wstring_view text, size_t start, uint32_t *value) noexcept
+	{
+		if (!value || start >= text.size())
+			return false;
+		uint64_t parsed = 0;
+		for (size_t i = start; i < text.size(); ++i) {
+			const unsigned d = static_cast<unsigned>(text[i] - L'0');
+			if (d > 9u)
+				return false;
+			parsed = parsed * 10u + d;
+			if (parsed > UINT32_MAX)
+				return false;
+		}
+		*value = static_cast<uint32_t>(parsed);
+		return true;
+	}
+
 	float ReadOutputProperty(std::wstring_view targetName, migoto::ResourceProperty property) const
 	{
-		const std::wstring key = Bunny::IniDocumentText::ToLower(std::wstring(targetName));
+		wchar_t stackLower[64];
+		std::wstring heapLower;
+		std::wstring_view key;
+		if (targetName.size() < 64) {
+			for (size_t i = 0; i < targetName.size(); ++i)
+				stackLower[i] = MigotoCommandVmUtils::LowerAsciiFast(targetName[i]);
+			key = std::wstring_view(stackLower, targetName.size());
+		} else {
+			heapLower = MigotoCommandVmUtils::ToLowerFast(targetName);
+			key = heapLower;
+		}
 		if (key == L"this") {
 			Microsoft::WRL::ComPtr<ID3D12Resource> retained;
 			DX12ThisTargetInfo thisInfo{};
@@ -4459,7 +5238,7 @@ public:
 					return ReadIaProperty(std::nullopt, property, mVm.call);
 				if (targetAlias.size() > 2 && targetAlias.starts_with(L"vb")) {
 					uint32_t slot = 0;
-					if (MigotoIniCommandListUtils::ParseUnsignedSuffix(targetAlias, 2, &slot))
+					if (ParseUnsignedSuffixView(targetAlias, 2, &slot))
 						return ReadIaProperty(slot, property, mVm.call);
 				}
 				if (targetAlias.size() > 4 && targetAlias[2] == L'-') {
@@ -4468,7 +5247,7 @@ public:
 					const auto stage = Bunny::ShaderStageFromInitial(targetAlias[0]);
 					uint32_t slot = 0;
 					if (stage != MigotoCommandVmUtils::SrvStage::Unknown &&
-						MigotoIniCommandListUtils::ParseUnsignedSuffix(targetAlias, cbv ? 5 : 4, &slot)) {
+						ParseUnsignedSuffixView(targetAlias, cbv ? 5 : 4, &slot)) {
 						if (!cbv && !uav)
 							return ReadBoundSrvProperty(stage, slot, property);
 						return DX12BoundCbvOrUavProperty(mDevice, mCommandList, stage, slot, property,
@@ -4490,7 +5269,7 @@ public:
 				return DX12ViewProperty(res, DXGI_FORMAT_UNKNOWN, property);
 			}
 			uint32_t slot = 0;
-			if (key.size() >= 2 && key[0] == L'o' && MigotoIniCommandListUtils::ParseUnsignedSuffix(key, 1, &slot) &&
+			if (key.size() >= 2 && key[0] == L'o' && ParseUnsignedSuffixView(key, 1, &slot) &&
 				slot < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT && (out.rtMask & (1u << slot))) {
 				ID3D12Resource *res = out.rtResources[slot].Get();
 				if (property == migoto::ResourceProperty::BindFlags)
@@ -4503,7 +5282,7 @@ public:
 		if (activeSo && key.size() >= 3 && key.starts_with(L"so")) {
 			const auto &so = *activeSo;
 			uint32_t slot = 0;
-			if (MigotoIniCommandListUtils::ParseUnsignedSuffix(key, 2, &slot) &&
+			if (ParseUnsignedSuffixView(key, 2, &slot) &&
 				slot < D3D12_SO_BUFFER_SLOT_COUNT && (so.slotMask & (1u << slot))) {
 				ID3D12Resource *res = so.resources[slot].Get();
 				if (property == migoto::ResourceProperty::BindFlags)
@@ -4511,12 +5290,28 @@ public:
 				return DX12ViewProperty(res, DXGI_FORMAT_UNKNOWN, property);
 			}
 		}
+		if (mRecordIndependentCacheDeps) {
+			if (key == L"o0" && property != migoto::ResourceProperty::Identity)
+				mIndependentCacheDeps.readOutputMetadata = true;
+			else
+				BlockIndependentCache();
+		}
 		return DX12EvaluateOutputProperty(mCommandList, targetName, property);
 	}
 
 	float ReadTargetIdentity(std::wstring_view targetName, std::wstring_view iniNamespace) const
 	{
-		const std::wstring key = Bunny::IniDocumentText::ToLower(std::wstring(targetName));
+		wchar_t stackLower[64];
+		std::wstring heapLower;
+		std::wstring_view key;
+		if (targetName.size() < 64) {
+			for (size_t i = 0; i < targetName.size(); ++i)
+				stackLower[i] = MigotoCommandVmUtils::LowerAsciiFast(targetName[i]);
+			key = std::wstring_view(stackLower, targetName.size());
+		} else {
+			heapLower = MigotoCommandVmUtils::ToLowerFast(targetName);
+			key = heapLower;
+		}
 		if (key == L"null")
 			return 0.0f;
 		if (key == L"this")
@@ -4525,13 +5320,13 @@ public:
 			return ReadIaProperty(std::nullopt, migoto::ResourceProperty::Identity, mVm.call);
 		if (key.size() > 2 && key.starts_with(L"vb")) {
 			uint32_t slot = 0;
-			if (MigotoIniCommandListUtils::ParseUnsignedSuffix(key, 2, &slot) && slot < D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT)
+			if (ParseUnsignedSuffixView(key, 2, &slot) && slot < D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT)
 				return ReadIaProperty(slot, migoto::ResourceProperty::Identity, mVm.call);
 		}
 		if (key.size() > 4 && key[2] == L'-' && key[3] == L't') {
 			const auto stage = Bunny::ShaderStageFromInitial(key[0]);
 			uint32_t slot = 0;
-			if (stage != MigotoCommandVmUtils::SrvStage::Unknown && MigotoIniCommandListUtils::ParseUnsignedSuffix(key, 4, &slot))
+			if (stage != MigotoCommandVmUtils::SrvStage::Unknown && ParseUnsignedSuffixView(key, 4, &slot))
 				return ReadBoundSrvProperty(stage, slot, migoto::ResourceProperty::Identity);
 		}
 		if (key == L"od" || (key.size() >= 2 && key[0] == L'o' && iswdigit(key[1])) ||
@@ -4546,8 +5341,7 @@ public:
 	float ReadRegionHash(std::wstring_view targetName, std::wstring_view iniNamespace,
 		const migoto::BufferHashQuery &query, const DrawCallParameters *call) const
 	{
-		const std::wstring key = Bunny::IniDocumentText::ToLower(std::wstring(targetName));
-		if (key == L"this") {
+		if (MigotoCommandVmUtils::EqualsAsciiI(targetName, L"this")) {
 			Microsoft::WRL::ComPtr<ID3D12Resource> retained;
 			DX12ThisTargetInfo thisInfo{};
 			std::wstring targetAlias;
@@ -4555,7 +5349,7 @@ public:
 			if (hasThis && !targetAlias.empty())
 				return ReadRegionHash(targetAlias, iniNamespace, query, call);
 			return DX12EvaluateBufferRegionOrSpatialHash(mDevice, mCommandList, mComputeSession.get(), &mComputeResources,
-				key, iniNamespace, query, call ? call : &mVm.call, hasThis ? &thisInfo : nullptr);
+				L"this", iniNamespace, query, call ? call : &mVm.call, hasThis ? &thisInfo : nullptr);
 		}
 		return DX12EvaluateBufferRegionOrSpatialHash(mDevice, mCommandList, mComputeSession.get(), &mComputeResources,
 			targetName, iniNamespace, query, call ? call : &mVm.call);
@@ -4566,7 +5360,17 @@ public:
 	{
 		if (targetName.empty())
 			return ResourcePropertyResult::RESOURCE_NOT_FOUND;
-		const std::wstring key = Bunny::IniDocumentText::ToLower(std::wstring(targetName));
+		wchar_t stackLower[64];
+		std::wstring heapLower;
+		std::wstring_view key;
+		if (targetName.size() < 64) {
+			for (size_t i = 0; i < targetName.size(); ++i)
+				stackLower[i] = MigotoCommandVmUtils::LowerAsciiFast(targetName[i]);
+			key = std::wstring_view(stackLower, targetName.size());
+		} else {
+			heapLower = MigotoCommandVmUtils::ToLowerFast(targetName);
+			key = heapLower;
+		}
 		if (key == L"null")
 			return ResourcePropertyResult::RESOURCE_NOT_FOUND;
 		if (key == L"this") {
@@ -4583,7 +5387,7 @@ public:
 		if (key.size() > 4 && key[2] == L'-' && key[3] == L't') {
 			const auto stage = Bunny::ShaderStageFromInitial(key[0]);
 			uint32_t slot = 0;
-			if (Bunny::IsGraphicsShaderStage(stage) && MigotoIniCommandListUtils::ParseUnsignedSuffix(key, 4, &slot)) {
+			if (Bunny::IsGraphicsShaderStage(stage) && ParseUnsignedSuffixView(key, 4, &slot)) {
 				const Bunny::CommandListTarget target{ Bunny::CommandListTargetKind::ShaderResource, stage, slot };
 				if (mOrderedGraphicsSrvPatches) {
 					for (const auto &patch : *mOrderedGraphicsSrvPatches) {
@@ -4618,7 +5422,7 @@ public:
 			}
 			if (key.size() >= 2 && key[0] == L'o' && iswdigit(key[1])) {
 				uint32_t slot = 0;
-				if (MigotoIniCommandListUtils::ParseUnsignedSuffix(key, 1, &slot) &&
+				if (ParseUnsignedSuffixView(key, 1, &slot) &&
 					slot < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT &&
 					(activeOut->rtMask & (1u << slot)) != 0) {
 					auto *res = activeOut->rtResources[slot].Get();
@@ -4675,6 +5479,7 @@ public:
 		if (!mReplacement || !mCommandList)
 			return;
 		observedDynamicCommandState = true;
+		BlockIndependentCache();
 		if (!mReplacement->textureMatchCache)
 			mReplacement->textureMatchCache = std::make_shared<DX12TextureMatchCache>();
 		auto &cache = *mReplacement->textureMatchCache;
@@ -4766,6 +5571,8 @@ public:
 	{
 		if (!mReplacement || !mReplacement->textureMatchCache || !mReplacement->textureMatchCache->snapshotActive)
 			return;
+		observedDynamicCommandState = true;
+		BlockIndependentCache();
 		auto &cache = *mReplacement->textureMatchCache;
 		const uint64_t currentPsHash = ResolveCurrentPixelShaderHash();
 		if (cache.psHash != currentPsHash || cache.reloadGeneration != mReloadGeneration) {
@@ -4813,6 +5620,7 @@ public:
 		if (!action.textureMatch || !mDevice || !mCommandList || !mReplacement)
 			return;
 		observedDynamicCommandState = true;
+		BlockIndependentCache();
 		const auto &tm = *action.textureMatch;
 		Bunny::ResourceFilterMetadata filterMeta;
 		if (!DX12ResolveTextureMatchMetadata(tm, action.iniNamespace, mVm, mReloadGeneration, filterMeta))
@@ -5001,9 +5809,9 @@ public:
 			DX12OutputDescriptor synth{};
 			synth.tracked = true;
 			auto *rawThis = DX12WrapperRuntimeUtils::UnwrapResource(retained.Get());
-			if (!rawThis)
+			if (!rawThis || !DX12RetainResource(rawThis))
 				return false;
-			synth.retainedResource = std::shared_ptr<ID3D12Resource>(rawThis, [](ID3D12Resource *) {});
+			synth.retainedResource.Attach(rawThis);
 			synth.descriptor.viewFormat = static_cast<UINT>(thisInfo.viewFormat);
 			const bool isDepth = (thisInfo.extraBindFlags & static_cast<uint32_t>(CustomResourceBindFlags::DEPTH_STENCIL)) != 0 ||
 				((rawThis->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0);
@@ -5342,6 +6150,13 @@ public:
 		Bunny::ResourceCopyAdmission admission(limits, action.resource);
 		if (!mExecuteCommands)
 			return;
+		// Draw-local alias assignments (alias_scope = draw, e.g. Resource\PB\Diffuse = ref ...)
+		// only mutate executor-local state and must not block the IndependentDraw cache.
+		if (!sample && !action.bufferRegion && !action.sourceTarget && !action.poolReference &&
+			TryAssignDrawLocalAlias(action)) {
+			return;
+		}
+		BlockIndependentCache();
 		if (sample) {
 			ApplyIndexSample(sample->destination, sample->typed, sample->reuse, admission, vm.call);
 			return;
@@ -5935,6 +6750,8 @@ public:
 		for (unsigned i = 0; i < 4; ++i) {
 			if (!(spec.rootConstMask & (1u << i)))
 				continue;
+			if (mRecordIndependentCacheDeps && !mIndependentCacheDeps.blocked)
+				ScanIndependentCacheExpr(spec.rootConstExpressions[i], spec.iniNamespace);
 			auto ctx = mVm.Context(spec.iniNamespace);
 			MigotoCommandVmUtils::ExpressionParser parser(spec.rootConstExpressions[i], ctx,
 				MigotoCommandVmUtils::ExpressionParser::Mode::Validated);
@@ -6012,13 +6829,156 @@ public:
 		const DX12TextureOverrideMatch *thisMatch,
 		bool postOnly)
 	{
+		struct TlsPureSegCacheEntry {
+			std::uint64_t fastRevision = 0;
+			bool resolvable = false;
+			bool initialized = false;
+			std::vector<size_t> readSlots;
+			std::vector<size_t> writeSlots;
+			std::vector<double> lastReadVals;
+			std::vector<double> lastWriteVals;
+		};
+		struct TlsPureSegCache {
+			std::uint64_t fastRevision = 0;
+			std::unordered_map<uint64_t, TlsPureSegCacheEntry> entries;
+		};
+		static thread_local TlsPureSegCache tlsPureSegs;
+
+		const bool usePureSegs = !postOnly && !mRecordIndependentCacheDeps &&
+			actionPlan && !actionPlan->pureSegments.empty();
+		const MigotoCommandVmUtils::FastGlobalTable *pureFt = usePureSegs
+			? MigotoCommandVmUtils::GetThreadFastTable()
+			: nullptr;
+		if (pureFt && tlsPureSegs.fastRevision != pureFt->revision) {
+			tlsPureSegs.entries.clear();
+			tlsPureSegs.fastRevision = pureFt->revision;
+		}
+		size_t nextSegIdx = 0;
+		TlsPureSegCacheEntry *recordingEntry = nullptr;
+		size_t recordingEndIndex = 0;
+		auto finishPureRecording = [&]() {
+			if (!recordingEntry)
+				return;
+			if (pureFt && MigotoCommandVmUtils::GetThreadFastTable() == pureFt) {
+				for (size_t k = 0; k < recordingEntry->writeSlots.size(); ++k)
+					recordingEntry->lastWriteVals[k] = pureFt->values[recordingEntry->writeSlots[k]].load(std::memory_order_relaxed);
+				recordingEntry->initialized = true;
+			}
+			recordingEntry = nullptr;
+		};
+		struct PureRecGuard {
+			decltype(finishPureRecording) &fn;
+			~PureRecGuard() { fn(); }
+		} pureGuard{finishPureRecording};
+
 		for (size_t index = 0; index < commandList.actions.size(); ++index) {
+			if (recordingEntry && index >= recordingEndIndex)
+				finishPureRecording();
+			if (pureFt && nextSegIdx < actionPlan->pureSegments.size()) {
+				const auto &segs = actionPlan->pureSegments;
+				while (nextSegIdx < segs.size() && segs[nextSegIdx].startIndex < index)
+					++nextSegIdx;
+				if (nextSegIdx < segs.size() && index == segs[nextSegIdx].startIndex && mVm.branches.empty()) {
+					bool localsEmpty = true;
+					for (const auto &scope : mVm.localScopes) {
+						if (!scope.empty()) {
+							localsEmpty = false;
+							break;
+						}
+					}
+					if (localsEmpty) {
+						const auto &seg = segs[nextSegIdx];
+						const uint64_t segKey = (reinterpret_cast<uintptr_t>(actionPlan) * UINT64_C(0x9e3779b97f4a7c15)) ^
+							static_cast<uint64_t>(nextSegIdx);
+						auto &ce = tlsPureSegs.entries[segKey];
+						if (ce.fastRevision != pureFt->revision) {
+							ce.fastRevision = pureFt->revision;
+							ce.resolvable = false;
+							ce.initialized = false;
+							ce.readSlots.clear();
+							ce.writeSlots.clear();
+							ce.lastReadVals.clear();
+							ce.lastWriteVals.clear();
+							auto resolveVar = [&](const DX12InterpretedTextureActionsPlan::PureVarRef &ref) -> size_t {
+								if (!ref.qualifiedName.empty()) {
+									if (const auto it = pureFt->indexByName.find(ref.qualifiedName); it != pureFt->indexByName.end())
+										return it->second;
+								}
+								if (const auto it = pureFt->indexByName.find(ref.name); it != pureFt->indexByName.end())
+									return it->second;
+								return MigotoCommandVmUtils::CachedGlobalSlot::kUnresolved;
+							};
+							bool ok = true;
+							ce.readSlots.reserve(seg.readVars.size());
+							for (const auto &r : seg.readVars) {
+								const size_t s = resolveVar(r);
+								if (s >= pureFt->count) { ok = false; break; }
+								ce.readSlots.push_back(s);
+							}
+							if (ok) {
+								ce.writeSlots.reserve(seg.writeVars.size());
+								for (const auto &w : seg.writeVars) {
+									const size_t s = resolveVar(w);
+									if (s >= pureFt->count) { ok = false; break; }
+									ce.writeSlots.push_back(s);
+								}
+							}
+							if (ok) {
+								std::sort(ce.readSlots.begin(), ce.readSlots.end());
+								ce.readSlots.erase(std::unique(ce.readSlots.begin(), ce.readSlots.end()), ce.readSlots.end());
+								std::sort(ce.writeSlots.begin(), ce.writeSlots.end());
+								ce.writeSlots.erase(std::unique(ce.writeSlots.begin(), ce.writeSlots.end()), ce.writeSlots.end());
+								ce.lastReadVals.resize(ce.readSlots.size(), 0.0);
+								ce.lastWriteVals.resize(ce.writeSlots.size(), 0.0);
+								ce.resolvable = true;
+							}
+						}
+						++nextSegIdx;
+						if (ce.resolvable) {
+							if (ce.initialized) {
+								bool allMatch = true;
+								for (size_t k = 0; k < ce.readSlots.size(); ++k) {
+									if (pureFt->values[ce.readSlots[k]].load(std::memory_order_relaxed) != ce.lastReadVals[k]) {
+										allMatch = false;
+										break;
+									}
+								}
+								if (allMatch) {
+									for (size_t k = 0; k < ce.writeSlots.size(); ++k) {
+										if (pureFt->values[ce.writeSlots[k]].load(std::memory_order_relaxed) != ce.lastWriteVals[k]) {
+											allMatch = false;
+											break;
+										}
+									}
+								}
+								if (allMatch) {
+									index = seg.endIndex - 1;
+									continue;
+								}
+							}
+							for (size_t k = 0; k < ce.readSlots.size(); ++k)
+								ce.lastReadVals[k] = pureFt->values[ce.readSlots[k]].load(std::memory_order_relaxed);
+							recordingEntry = &ce;
+							recordingEndIndex = seg.endIndex;
+						}
+					}
+				}
+			}
 			const auto &action = commandList.actions[index];
+			if (postOnly && actionPlan && index < actionPlan->postSkipTargets.size() &&
+				actionPlan->postSkipTargets[index] > index) {
+				index = actionPlan->postSkipTargets[index] - 1;
+				continue;
+			}
 			if (!ShouldRunActionInPass(action, postOnly))
 				continue;
-			if ((!postOnly && ApplyRecordingCondition(actionPlan, index, action.iniNamespace)) ||
+			if (!postOnly && mRecordIndependentCacheDeps && action.kind == Bunny::CommandListActionKind::ControlFlow)
+				RecordIndependentCacheControlFlow(action, actionPlan, index);
+			if (ApplyRecordingCondition(actionPlan, index, action.iniNamespace) ||
+				(!postOnly && ApplyPreparedAssignment(actionPlan, index, action.iniNamespace)) ||
+				(!postOnly && ApplyPreparedParameter(actionPlan, index, action)) ||
 				ApplyVmAction(action, includePost, postOnly)) {
-				if (!postOnly && actionPlan && !actionPlan->inactiveBranchTargets.empty() && !mVm.Active() &&
+				if (actionPlan && !actionPlan->inactiveBranchTargets.empty() && !mVm.Active() &&
 						actionPlan->inactiveBranchTargets[index] > index)
 					index = actionPlan->inactiveBranchTargets[index] - 1;
 				continue;
@@ -6046,17 +7006,21 @@ public:
 
 	__declspec(noinline) bool RunRegisteredCustomShaderElement(
 		const Bunny::CommandListConfig &commandList, int depth,
-		const DX12TextureOverrideMatch *thisMatch, bool &outFallthroughInline)
+		const DX12TextureOverrideMatch *thisMatch, bool &outFallthroughInline,
+		const Bunny::DX12CustomShaderElementSpec *preResolvedSpec = nullptr)
 	{
 		outFallthroughInline = false;
 		DX12MarkStage("element_record");
-		const auto snapshot = gCustomShaderElementSnapshot.load(
-			std::memory_order_acquire);
-		const Bunny::DX12CustomShaderElementSpec *spec = nullptr;
-		if (snapshot) {
-			auto found = snapshot->find(commandList.section);
-			if (found != snapshot->end())
-				spec = &found->second;
+		std::shared_ptr<const DX12CustomShaderElementMap> snapshot;
+		const Bunny::DX12CustomShaderElementSpec *spec = preResolvedSpec;
+		if (!spec) {
+			snapshot = gCustomShaderElementSnapshot.load(
+				std::memory_order_acquire);
+			if (snapshot) {
+				auto found = snapshot->find(commandList.section);
+				if (found != snapshot->end())
+					spec = &found->second;
+			}
 		}
 		bool recorded = false;
 		if (mReplacement && spec) {
@@ -6142,7 +7106,8 @@ public:
 
 	bool RunCommandList(
 		const Bunny::CommandListConfig &commandList, int depth, bool includePost,
-		const DX12TextureOverrideMatch *thisMatch, bool postOnly = false)
+		const DX12TextureOverrideMatch *thisMatch, bool postOnly = false,
+		bool skipCompiledPlanCheck = false)
 	{
 		if (depth >= static_cast<int>(Bunny::MaxCommandListDepth))
 			return true;
@@ -6161,20 +7126,27 @@ public:
 				return true;
 			}
 		}
-		bool computeCompleted = true;
-		if (RunCustomCompute(commandList, includePost, &computeCompleted, depth))
-			return computeCompleted;
-		if (mReplacement && mExecuteCommands && mExecuteDrawActions) {
-			const auto elemSnapshot = gCustomShaderElementSnapshot.load(std::memory_order_acquire);
+		const bool isCustomShaderSection =
+			Bunny::DX12CustomShaderElementParser::IsCustomShaderSectionName(commandList.section);
+		std::shared_ptr<const DX12CustomShaderElementMap> elemSnapshot;
+		const Bunny::DX12CustomShaderElementSpec *customSpec = nullptr;
+		if (isCustomShaderSection) {
+			elemSnapshot = gCustomShaderElementSnapshot.load(std::memory_order_acquire);
 			if (elemSnapshot) {
-				auto elemFound = elemSnapshot->find(commandList.section);
-				if (elemFound != elemSnapshot->end() &&
-				    RecordInlineGraphicsElement(commandList, elemFound->second))
-					return true;
+				const auto elemFound = elemSnapshot->find(commandList.section);
+				if (elemFound != elemSnapshot->end())
+					customSpec = &elemFound->second;
 			}
 		}
+		bool computeCompleted = true;
+		if (isCustomShaderSection &&
+			RunCustomCompute(commandList, includePost, &computeCompleted, depth, customSpec, true))
+			return computeCompleted;
+		if (customSpec && mReplacement && mExecuteCommands && mExecuteDrawActions &&
+			RecordInlineGraphicsElement(commandList, *customSpec))
+			return true;
 		const CallerGraphicsScope graphicsScope(
-			mCallerGraphicsStates, mDynamicBlendFactor, mDynamicBlendFactorMask, commandList.section);
+			mCallerGraphicsStates, mDynamicBlendFactor, mDynamicBlendFactorMask, customSpec);
 #if DX12_TIMING_BUILD
 		static thread_local LONG nextProfileLog = 0;
 		const LONG present = DX12RuntimeState::GetPresentCount();
@@ -6191,25 +7163,68 @@ public:
 				static_cast<unsigned>(mVm.call.type), mVm.call.FirstIndex, mVm.call.IndexCount);
 		}
 #endif
-		if (IsRegisteredCustomShaderElement(commandList.section)) {
+		if (customSpec && !customSpec->callerGraphics && !customSpec->inlineGraphics &&
+			customSpec->hasStage[0] && customSpec->hasStage[4]) {
 			bool fallthroughInline = false;
 			const bool elemCompleted = RunRegisteredCustomShaderElement(
-				commandList, depth, thisMatch, fallthroughInline);
+				commandList, depth, thisMatch, fallthroughInline, customSpec);
 			if (!fallthroughInline)
 				return elemCompleted;
 		}
-		bool planCompleted = true;
-		if (!postOnly && RunCompiledCommandListPlan(commandList.section, depth, includePost, &planCompleted))
+		// The config address identifies the immutable actions in this generation.
+		const auto &snapshot = GetTextureOverrideRuntimeSnapshot();
+		const DX12CompiledCommandListPlan *cachedCompiledPlan = nullptr;
+		const DX12InterpretedTextureActionsPlan *actionPlan = nullptr;
+		bool cachedPreEffect = true;
+		bool cachedPostEffect = true;
+		if (snapshot) {
+			struct TlsRunListPlans {
+				UINT64 reloadGen = 0;
+				const DX12CommandExecutionRuntimeSnapshot *snap = nullptr;
+				const Bunny::CommandListConfig *cfg = nullptr;
+				const DX12CompiledCommandListPlan *compiledPlan = nullptr;
+				const DX12InterpretedTextureActionsPlan *actionPlan = nullptr;
+				bool preEffect = true;
+				bool postEffect = true;
+			};
+			static constexpr size_t kSlots = 64;
+			static thread_local std::array<TlsRunListPlans, kSlots> tlsRunPlans{};
+			const uintptr_t p = reinterpret_cast<uintptr_t>(&commandList);
+			auto &slot = tlsRunPlans[((p >> 4) ^ (p >> 11)) & (kSlots - 1)];
+			if (slot.reloadGen == mReloadGeneration && slot.snap == snapshot.get() && slot.cfg == &commandList) {
+				cachedCompiledPlan = slot.compiledPlan;
+				actionPlan = slot.actionPlan;
+				cachedPreEffect = slot.preEffect;
+				cachedPostEffect = slot.postEffect;
+			} else {
+				if (!snapshot->compiledCommandListPlans.empty()) {
+					const auto cIt = snapshot->compiledCommandListPlans.find(commandList.section);
+					if (cIt != snapshot->compiledCommandListPlans.end())
+						cachedCompiledPlan = cIt->second.get();
+				}
+				const auto plan = snapshot->commandListActionPlans.find(&commandList);
+				if (plan != snapshot->commandListActionPlans.end())
+					actionPlan = &plan->second;
+				if (cachedCompiledPlan) {
+					cachedPreEffect = CommandListRuntimeEffectLocked(snapshot.get(), commandList.section, false);
+					cachedPostEffect = CommandListRuntimeEffectLocked(snapshot.get(), commandList.section, true);
+				}
+				slot = { mReloadGeneration, snapshot.get(), &commandList, cachedCompiledPlan, actionPlan, cachedPreEffect, cachedPostEffect };
+			}
+		}
+		if (mReplacement && !postOnly && !skipCompiledPlanCheck && cachedCompiledPlan &&
+			(includePost ? cachedPostEffect : cachedPreEffect)) {
+			if (!EnterCommandList(commandList.section))
+				return true;
+			const bool planCompleted = ExecuteCompiledCommandListPlan(*cachedCompiledPlan, depth, includePost);
+			LeaveCommandList();
 			return planCompleted;
+		}
 		if (!EnterCommandList(commandList.section))
 			return true;
-		// The config address identifies the immutable actions in this generation.
-		const auto snapshot = GetTextureOverrideRuntimeSnapshot();
-		const DX12InterpretedTextureActionsPlan *actionPlan = nullptr;
-		if (snapshot) {
-			const auto plan = snapshot->commandListActionPlans.find(&commandList);
-			if (plan != snapshot->commandListActionPlans.end())
-				actionPlan = &plan->second;
+		if (postOnly && actionPlan && !actionPlan->hasPostEligibleActions) {
+			LeaveCommandList();
+			return true;
 		}
 		if (!mDescriptorTextureOverrideCachePrebuilt && (!actionPlan || actionPlan->hasDescriptorChecks)) {
 			CollectDescriptorCheckTargetsFromActions(commandList.actions);
@@ -6222,7 +7237,7 @@ public:
 			// Explicit post call (e.g. post run = CommandListChild): run pre then post of child;
 			// an abort in child pre skips child post and propagates to caller.
 			completed = RunCommandListActionPass(commandList, actionPlan, depth, false, thisMatch, false);
-			if (completed) {
+			if (completed && (!actionPlan || actionPlan->hasPostEligibleActions)) {
 				mVm.UnwindBranches(vmScope.bodyBranchDepth);
 				completed = RunCommandListActionPass(commandList, actionPlan, depth, true, thisMatch, true);
 			}
@@ -6249,7 +7264,8 @@ public:
 			if (!mDescriptorTargetScratch.empty())
 				PrimeDescriptorTextureOverrideCacheForTargets(&mDescriptorTargetScratch);
 		}
-		CommandVmRunScope vmScope(&mVm, includePost && !postOnly, mReloadGeneration);
+		const bool needsEagerLocals = (seedLocals && !seedLocals->empty()) || outSavedLocals != nullptr;
+		CommandVmRunScope vmScope(&mVm, includePost && !postOnly, mReloadGeneration, needsEagerLocals);
 		const size_t baseLocalDepth = mVm.localScopes.size();
 		if (seedLocals && !seedLocals->empty() && !mVm.localScopes.empty()) {
 			auto &locals = mVm.localScopes.back();
@@ -6278,7 +7294,11 @@ public:
 				QueryPerformanceCounter(&cmdStart);
 			if (outSavedLocals && !postOnly && action.kind == Bunny::CommandListActionKind::ControlFlow)
 				captureBranchLocals();
+			if (!postOnly && mRecordIndependentCacheDeps && action.kind == Bunny::CommandListActionKind::ControlFlow)
+				RecordIndependentCacheControlFlow(action, plan, index);
 			if ((!postOnly && ApplyRecordingCondition(plan, index, action.iniNamespace)) ||
+				(!postOnly && ApplyPreparedAssignment(plan, index, action.iniNamespace)) ||
+				(!postOnly && ApplyPreparedParameter(plan, index, action)) ||
 				ApplyVmAction(action, includePost, postOnly)) {
 				if (profileCommands) {
 					const std::wstring_view secLabel =
@@ -6544,8 +7564,145 @@ public:
 			return false;
 		DX12_PROF_STAGE_SCOPE(ModVmEvaluateBranch);
 		const auto &action = plan->conditions[index];
-		action->Apply(mVm, iniNamespace);
+		action->Apply(mVm, iniNamespace, true);
 		observedDynamicCommandState = true;
+		return true;
+	}
+
+	bool ApplyPreparedAssignment(const DX12InterpretedTextureActionsPlan *plan, size_t index,
+		std::wstring_view iniNamespace)
+	{
+		if (!plan || plan->assignments.empty() || !plan->assignments[index])
+			return false;
+		observedDynamicCommandState = true;
+		if (mVm.Active()) {
+			DX12_PROF_STAGE_SCOPE(ModVmAssignVariable);
+			const auto &assign = *plan->assignments[index];
+			if (mRecordIndependentCacheDeps && !mIndependentCacheDeps.blocked) {
+				const auto *ft = MigotoCommandVmUtils::GetThreadFastTable();
+				if (!ft || ft->revision != mIndependentCacheDeps.fastRevision) {
+					BlockIndependentCache();
+					assign.Apply(mVm, iniNamespace);
+					return true;
+				}
+				const auto ctx = mVm.Context(iniNamespace);
+				if (!assign.literal) {
+					const std::wstring *rhsQual = assign.rhsQualifiedName.empty() ? nullptr : &assign.rhsQualifiedName;
+					if (!MigotoCommandVmUtils::FindLocal(ctx, assign.rhsName, rhsQual)) {
+						const size_t rhsIdx = MigotoCommandVmUtils::ResolveFastSlot(
+							*ft, assign.rhsName, iniNamespace, rhsQual, assign.rhsSlotCache);
+						if (rhsIdx >= ft->count) {
+							BlockIndependentCache();
+							assign.Apply(mVm, iniNamespace);
+							return true;
+						}
+						RecordIndependentGlobalReadSlot(rhsIdx, ft->values[rhsIdx].load(std::memory_order_relaxed));
+					}
+				}
+				const std::wstring *lhsQual = assign.qualifiedName.empty() ? nullptr : &assign.qualifiedName;
+				if (MigotoCommandVmUtils::FindLocal(ctx, assign.name, lhsQual)) {
+					assign.Apply(mVm, iniNamespace);
+					return true;
+				}
+				const size_t lhsIdx = MigotoCommandVmUtils::ResolveFastSlot(
+					*ft, assign.name, iniNamespace, lhsQual, assign.lhsSlotCache);
+				if (lhsIdx >= ft->count || (ft->flags[lhsIdx] & MigotoCommandVmUtils::FastGlobalTable::kLocked)) {
+					BlockIndependentCache();
+					assign.Apply(mVm, iniNamespace);
+					return true;
+				}
+				const double oldVal = ft->values[lhsIdx].load(std::memory_order_relaxed);
+				assign.Apply(mVm, iniNamespace);
+				const auto *ftAfter = MigotoCommandVmUtils::GetThreadFastTable();
+				if (!ftAfter || ftAfter->revision != mIndependentCacheDeps.fastRevision) {
+					BlockIndependentCache();
+					return true;
+				}
+				const double newVal = ftAfter->values[lhsIdx].load(std::memory_order_relaxed);
+				if ((ftAfter->flags[lhsIdx] & MigotoCommandVmUtils::FastGlobalTable::kPersistent) && oldVal != newVal) {
+					BlockIndependentCache();
+					return true;
+				}
+				RecordIndependentGlobalWriteSlot(lhsIdx, newVal);
+				return true;
+			}
+			assign.Apply(mVm, iniNamespace);
+		}
+		return true;
+	}
+
+	bool ApplyPreparedParameter(const DX12InterpretedTextureActionsPlan *plan, size_t index,
+		const Bunny::CommandListAction &action)
+	{
+		if (!plan || plan->parameters.empty() || !plan->parameters[index])
+			return false;
+		observedDynamicCommandState = true;
+		if (!mVm.Active())
+			return true;
+		const auto &param = *plan->parameters[index];
+		if (!mRecordIndependentCacheDeps || mIndependentCacheDeps.blocked) {
+			param.Assign(mVm, action);
+			return true;
+		}
+		const auto ctx = mVm.Context(action.iniNamespace);
+		if (mVm.localIniParams || param.destinationOffset / 4 >= 512 ||
+			MigotoCommandVmUtils::IsLockedGlobal(ctx, param.key)) {
+			BlockIndependentCache();
+			param.Assign(mVm, action);
+			return true;
+		}
+		if (param.literal) {
+			const float writtenFloat = *param.literal;
+			const unsigned off = static_cast<unsigned>(param.destinationOffset);
+			if (!MigotoCommandVmUtils::SetIniParamFast(off, writtenFloat))
+				MigotoCommandVmUtils::SetScopedGlobal(ctx, param.key, writtenFloat);
+			RecordIndependentShaderConstantWrite(param.key, writtenFloat, off);
+			return true;
+		}
+		if (!param.sourceOffset && !param.variable.empty()) {
+			const auto *ft = MigotoCommandVmUtils::GetThreadFastTable();
+			if (!ft || ft->revision != mIndependentCacheDeps.fastRevision) {
+				BlockIndependentCache();
+				param.Assign(mVm, action);
+				return true;
+			}
+			const std::wstring *qualPtr = param.qualifiedVariable.empty() ? nullptr : &param.qualifiedVariable;
+			float writtenFloat = 0.0f;
+			if (const auto *local = MigotoCommandVmUtils::FindLocal(ctx, param.variable, qualPtr)) {
+				writtenFloat = static_cast<float>(*local);
+			} else {
+				const size_t slot = MigotoCommandVmUtils::ResolveFastSlot(
+					*ft, param.variable, action.iniNamespace, qualPtr, param.variableSlotCache);
+				if (slot >= ft->count) {
+					BlockIndependentCache();
+					param.Assign(mVm, action);
+					return true;
+				}
+				const double val = ft->values[slot].load(std::memory_order_relaxed);
+				RecordIndependentGlobalReadSlot(slot, val);
+				writtenFloat = static_cast<float>(val);
+			}
+			const unsigned off = static_cast<unsigned>(param.destinationOffset);
+			if (!MigotoCommandVmUtils::SetIniParamFast(off, writtenFloat))
+				MigotoCommandVmUtils::SetScopedGlobal(ctx, param.key, writtenFloat);
+			RecordIndependentShaderConstantWrite(param.key, writtenFloat, off);
+			return true;
+		}
+		if (!ScanIndependentCacheExpr(action.value, action.iniNamespace)) {
+			BlockIndependentCache();
+			param.Assign(mVm, action);
+			return true;
+		}
+		MigotoCommandVmUtils::ExpressionParser parser(action.value, ctx);
+		const float writtenFloat = action.value.empty() ? 0.0f : parser.Parse();
+		if (parser.RejectedPoolOperand()) {
+			BlockIndependentCache();
+			return true;
+		}
+		const unsigned off = static_cast<unsigned>(param.destinationOffset);
+		if (parser.BoundPools() || !MigotoCommandVmUtils::SetIniParamFast(off, writtenFloat))
+			MigotoCommandVmUtils::SetScopedGlobal(ctx, param.key, writtenFloat, false, parser.BoundPools());
+		RecordIndependentShaderConstantWrite(param.key, writtenFloat, off);
 		return true;
 	}
 
@@ -6581,6 +7738,8 @@ public:
 		if (!parser.ok || !std::isfinite(value))
 			return;
 		const unsigned component = static_cast<unsigned>(k[13] - L'0');
+		if (mRecordIndependentCacheDeps && !mIndependentCacheDeps.blocked)
+			ScanIndependentCacheExpr(action.value, action.iniNamespace);
 		mDynamicBlendFactor[component] = static_cast<float>(value);
 		mDynamicBlendFactorMask |= 1u << component;
 		observedDynamicCommandState = true;
@@ -6689,6 +7848,7 @@ public:
 		bool explicitPostBoth)
 	{
 		observedDynamicCommandState |= action.target.HasDynamicTarget();
+		BlockIndependentCache();
 		if (action.target.kind == Bunny::CommandListTargetKind::NamedResource) {
 			return RunCheckTextureOverrideForNamedResource(action.resource, depth, includePost, explicitPostBoth);
 		}
@@ -7087,9 +8247,16 @@ public:
 
 	void ApplyDescriptorTargetAction(const Bunny::CommandListAction &action)
 	{
+		const uint32_t nonRefCopyBits = static_cast<uint32_t>(action.copyOptions) &
+			~(static_cast<uint32_t>(Bunny::ResourceCopyOptionFlags::Reference) |
+			  static_cast<uint32_t>(Bunny::ResourceCopyOptionFlags::UnlessNull));
 		observedDynamicCommandState |= action.target.HasDynamicTarget() || action.sourceTarget.has_value() ||
 			action.poolReference != nullptr || action.bufferRegion != nullptr ||
 			action.copyOptions != Bunny::ResourceCopyOptionFlags::None;
+		if (mRecordIndependentCacheDeps && (action.target.HasDynamicTarget() || action.sourceTarget.has_value() ||
+			action.poolReference != nullptr || action.bufferRegion != nullptr ||
+			nonRefCopyBits != 0))
+			BlockIndependentCache();
 		if (action.bufferRegion) {
 			if (!mDevice || !mCommandList)
 				return;
@@ -7759,6 +8926,9 @@ public:
 		if (!mReplacement)
 			return;
 		observedDynamicCommandState = true;
+		if (mRecordIndependentCacheDeps && (action.poolReference || action.target.IsDynamicSlot() ||
+			Bunny::HasCopyOption(action.copyOptions, Bunny::ResourceCopyOptionFlags::SetViewport)))
+			BlockIndependentCache();
 		uint32_t slot = action.target.slot;
 		if (action.target.IsDynamicSlot() &&
 		    !DX12ResolveDynamicSlot(mVm, action.target, action.iniNamespace, &slot))
@@ -7876,6 +9046,9 @@ public:
 		if (!mReplacement)
 			return;
 		observedDynamicCommandState = true;
+		if (mRecordIndependentCacheDeps && (action.sourceTarget || action.poolReference || action.target.IsDynamicSlot() ||
+			Bunny::HasCopyOption(action.copyOptions, Bunny::ResourceCopyOptionFlags::SetViewport)))
+			BlockIndependentCache();
 		const bool noViewCache = Bunny::HasCopyOption(action.copyOptions, Bunny::ResourceCopyOptionFlags::NoViewCache);
 		if (action.sourceTarget) {
 			if (!mDevice)
@@ -7990,6 +9163,7 @@ public:
 		if (!mReplacement)
 			return;
 		observedDynamicCommandState = true;
+		BlockIndependentCache();
 		uint32_t slot = action.target.slot;
 		if (action.target.IsDynamicSlot() &&
 		    !DX12ResolveDynamicSlot(mVm, action.target, action.iniNamespace, &slot))
@@ -8131,6 +9305,8 @@ public:
 	{
 		if (action.kind == Bunny::CommandListActionKind::PostVariableAssignment && immediatePost) {
 			observedDynamicCommandState = true;
+			if (mRecordIndependentCacheDeps && mVm.Active())
+				BlockIndependentCache();
 			if (mExecuteCommands && mVm.Active() && action.key.size() > 5) {
 				const std::wstring target = Bunny::IniDocumentText::Trim(action.key.substr(5));
 				if (target.starts_with(L"$"))
@@ -8142,6 +9318,8 @@ public:
 		}
 		if (action.kind == Bunny::CommandListActionKind::DrawOverlay) {
 			observedDynamicCommandState = true;
+			if (mRecordIndependentCacheDeps && mVm.Active())
+				BlockIndependentCache();
 			if (mExecuteCommands && mVm.Active()) {
 				DX12SuppressAutoOverlayForCurrentPresent();
 				if (mReplacement) {
@@ -8156,12 +9334,16 @@ public:
 		}
 		if (action.kind == Bunny::CommandListActionKind::UpscalingSwitchBb) {
 			observedDynamicCommandState = true;
+			if (mRecordIndependentCacheDeps && mVm.Active())
+				BlockIndependentCache();
 			if (mExecuteCommands && mVm.Active())
 				DX12DeviceConfig::SwitchBbToReal();
 			return true;
 		}
 		if (action.kind == Bunny::CommandListActionKind::DumpResource) {
 			observedDynamicCommandState = true;
+			if (mRecordIndependentCacheDeps && mVm.Active())
+				BlockIndependentCache();
 			if (mExecuteCommands && mVm.Active() && DX12FrameAnalysisState::IsCapturing()) {
 				Microsoft::WRL::ComPtr<ID3D12Resource> retainedThis;
 				DX12ThisTargetInfo thisInfo{};
@@ -8175,6 +9357,8 @@ public:
 		}
 		if (action.kind == Bunny::CommandListActionKind::StoreBufferFloat) {
 			observedDynamicCommandState = true;
+			if (mRecordIndependentCacheDeps && mVm.Active())
+				BlockIndependentCache();
 			if (mExecuteCommands && mVm.Active()) {
 				Microsoft::WRL::ComPtr<ID3D12Resource> retainedThis;
 				DX12ThisTargetInfo thisInfo{};
@@ -8187,12 +9371,16 @@ public:
 			return true;
 		}
 		if (action.kind == Bunny::CommandListActionKind::ClearUav) {
+			if (mRecordIndependentCacheDeps && mVm.Active())
+				BlockIndependentCache();
 			if (mVm.Active())
 				ApplyUavClear(action, mReloadGeneration);
 			return true;
 		}
 		if (action.kind == Bunny::CommandListActionKind::ResetPerFrameLimit) {
 			observedDynamicCommandState = true;
+			if (mRecordIndependentCacheDeps && mVm.Active())
+				BlockIndependentCache();
 			const auto &snapshot = GetTextureOverrideRuntimeSnapshot();
 			if (mExecuteCommands && snapshot)
 				ApplyDx12CommandVmAction(mVm, action, includePost, snapshot->frameLimits.get(), mReloadGeneration);
@@ -8200,6 +9388,8 @@ public:
 		}
 		if (action.kind == Bunny::CommandListActionKind::SetInputLayoutElement) {
 			observedDynamicCommandState = true;
+			if (mRecordIndependentCacheDeps && mVm.Active())
+				BlockIndependentCache();
 			if (!immediatePost && mReplacement && mCommandList && mVm.Active() && action.inputLayout) {
 				using Parser = MigotoCommandVmUtils::ExpressionParser;
 				Parser index(action.inputLayout->indexExpression, mVm.Context(action.iniNamespace), Parser::Mode::Validated);
@@ -8215,6 +9405,112 @@ public:
 			action.kind == Bunny::CommandListActionKind::AnalyseOptions ||
 			action.kind == Bunny::CommandListActionKind::SetCommandListProxy ||
 			action.kind == Bunny::CommandListActionKind::SetFilterReference) && !mExecuteCommands) {
+			observedDynamicCommandState = true;
+			if (mRecordIndependentCacheDeps && mVm.Active())
+				BlockIndependentCache();
+			return true;
+		}
+		if (mRecordIndependentCacheDeps && mVm.Active() &&
+			action.kind != Bunny::CommandListActionKind::ControlFlow &&
+			action.kind != Bunny::CommandListActionKind::VariableAssignment &&
+			action.kind != Bunny::CommandListActionKind::LocalVariableAssignment &&
+			action.kind != Bunny::CommandListActionKind::SetShaderConstant) {
+			switch (action.kind) {
+			case Bunny::CommandListActionKind::PostVariableAssignment:
+			case Bunny::CommandListActionKind::SetCommandListProxy:
+			case Bunny::CommandListActionKind::SetFilterReference:
+			case Bunny::CommandListActionKind::SignalPreset:
+			case Bunny::CommandListActionKind::AnalyseOptions:
+			case Bunny::CommandListActionKind::ResetPerFrameLimit:
+			case Bunny::CommandListActionKind::DrawOverlay:
+			case Bunny::CommandListActionKind::UpscalingSwitchBb:
+			case Bunny::CommandListActionKind::DumpResource:
+			case Bunny::CommandListActionKind::StoreBufferFloat:
+			case Bunny::CommandListActionKind::ClearUav:
+			case Bunny::CommandListActionKind::SetInputLayoutElement:
+				BlockIndependentCache();
+				break;
+			default:
+				break;
+			}
+		}
+		if (mRecordIndependentCacheDeps && !mIndependentCacheDeps.blocked &&
+			action.kind == Bunny::CommandListActionKind::SetShaderConstant && mVm.Active()) {
+			const std::wstring normalizedKey = MigotoCommandVmUtils::NormalizeVariableName(action.key);
+			migoto::IniParameterName reg{};
+			const auto ctx = mVm.Context(action.iniNamespace);
+			if (mVm.localIniParams ||
+				!migoto::ParseIniParameterName(normalizedKey.c_str(), reg) ||
+				reg.index < 0 || reg.index >= 512 ||
+				MigotoCommandVmUtils::IsLockedGlobal(ctx, normalizedKey) ||
+				!ScanIndependentCacheExpr(action.value, action.iniNamespace)) {
+				BlockIndependentCache();
+			} else {
+				MigotoCommandVmUtils::ExpressionParser parser(action.value, ctx);
+				const float writtenFloat = action.value.empty() ? 0.0f : parser.Parse();
+				if (parser.RejectedPoolOperand()) {
+					BlockIndependentCache();
+				} else {
+					const unsigned off = MigotoCommandVmUtils::IniParamComponentOffset(reg);
+					if (parser.BoundPools() || !MigotoCommandVmUtils::SetIniParamFast(off, writtenFloat))
+						MigotoCommandVmUtils::SetScopedGlobal(ctx, normalizedKey, writtenFloat, false, parser.BoundPools());
+					RecordIndependentShaderConstantWrite(normalizedKey, writtenFloat, off);
+				}
+				observedDynamicCommandState = true;
+				return true;
+			}
+		}
+		if (mRecordIndependentCacheDeps && !mIndependentCacheDeps.blocked &&
+			action.kind == Bunny::CommandListActionKind::LocalVariableAssignment && mVm.Active()) {
+			ScanIndependentCacheExpr(action.value, action.iniNamespace);
+		}
+		if (mRecordIndependentCacheDeps && !mIndependentCacheDeps.blocked &&
+			action.kind == Bunny::CommandListActionKind::VariableAssignment && mVm.Active()) {
+			std::wstring_view lhsView = MigotoIniCommandListUtils::TrimView(action.key);
+			if (lhsView.size() > 4 && MigotoCommandVmUtils::StartsWithAsciiI(lhsView, L"pre "))
+				lhsView = MigotoIniCommandListUtils::TrimView(lhsView.substr(4));
+			std::wstring lhs = MigotoCommandVmUtils::ToLowerFast(lhsView);
+			const auto *ft = MigotoCommandVmUtils::GetThreadFastTable();
+			size_t lhsIdx = MigotoCommandVmUtils::CachedGlobalSlot::kUnresolved;
+			double oldVal = 0.0;
+			bool trackWrite = false;
+			bool isLocalWrite = false;
+			if (ft && ft->revision == mIndependentCacheDeps.fastRevision &&
+				lhs.size() > 1 && lhs.front() == L'$' && lhs.find(L'[') == std::wstring::npos &&
+				migoto::ValidScalarVariableName(lhs) &&
+				ScanIndependentCacheExpr(action.value, action.iniNamespace)) {
+				std::wstring qual;
+				if (lhs[1] != L'\\' && !action.iniNamespace.empty())
+					qual = migoto::NamespacedVariable(lhs, action.iniNamespace);
+				const std::wstring *qualPtr = qual.empty() ? nullptr : &qual;
+				const auto ctx = mVm.Context(action.iniNamespace);
+				MigotoCommandVmUtils::CachedGlobalSlot tmpSlot;
+				if (MigotoCommandVmUtils::FindLocal(ctx, lhs, qualPtr)) {
+					isLocalWrite = true;
+				} else {
+					lhsIdx = MigotoCommandVmUtils::ResolveFastSlot(*ft, lhs, action.iniNamespace, qualPtr, tmpSlot);
+					if (lhsIdx < ft->count && !(ft->flags[lhsIdx] & MigotoCommandVmUtils::FastGlobalTable::kLocked)) {
+						oldVal = ft->values[lhsIdx].load(std::memory_order_relaxed);
+						trackWrite = true;
+					}
+				}
+			}
+			if (!trackWrite && !isLocalWrite)
+				BlockIndependentCache();
+			if (!ApplyDx12CommandVmAction(mVm, action, includePost, nullptr, mReloadGeneration))
+				return false;
+			if (trackWrite) {
+				const auto *ftAfter = MigotoCommandVmUtils::GetThreadFastTable();
+				if (!ftAfter || ftAfter->revision != mIndependentCacheDeps.fastRevision) {
+					BlockIndependentCache();
+				} else {
+					const double newVal = ftAfter->values[lhsIdx].load(std::memory_order_relaxed);
+					if ((ftAfter->flags[lhsIdx] & MigotoCommandVmUtils::FastGlobalTable::kPersistent) && oldVal != newVal)
+						BlockIndependentCache();
+					else
+						RecordIndependentGlobalWriteSlot(lhsIdx, newVal);
+				}
+			}
 			observedDynamicCommandState = true;
 			return true;
 		}
@@ -8241,7 +9537,7 @@ public:
 				continue;
 			}
 			const auto *config = SnapshotCommandListConfig(list);
-			if (config && !RunCommandList(*config, depth + 1, false, thisMatch, false))
+			if (config && !RunCommandList(*config, depth + 1, false, thisMatch, false, config->section == list))
 				return false;
 		}
 		for (const std::wstring &list : links.main) {
@@ -8254,7 +9550,8 @@ public:
 				continue;
 			}
 			const auto *config = SnapshotCommandListConfig(list);
-			if (config && !RunCommandList(*config, depth + 1, includePost, thisMatch, postOnly))
+			if (config && !RunCommandList(*config, depth + 1, includePost, thisMatch, postOnly,
+				!postOnly && config->section == list))
 				return false;
 		}
 		if (includePost) {
@@ -8268,7 +9565,7 @@ public:
 					continue;
 				}
 				const auto *config = SnapshotCommandListConfig(list);
-				if (config && !RunCommandList(*config, depth + 1, true, thisMatch, false))
+				if (config && !RunCommandList(*config, depth + 1, true, thisMatch, false, config->section == list))
 					return false;
 			}
 		}
@@ -8284,7 +9581,7 @@ public:
 				(L"Command list recursion limit exceeded! Circular reference?\n - [" + name + L"]").c_str());
 			return false;
 		}
-		mCommandListStack.push_back(name);
+		mCommandListStack.push_back(std::wstring_view(name));
 		return true;
 	}
 
@@ -8294,10 +9591,87 @@ public:
 			mCommandListStack.pop_back();
 	}
 
+	struct TlsCaseInsensitiveSetFilter {
+		UINT64 reloadGen = 0;
+		const DX12CommandExecutionRuntimeSnapshot *snapshot = nullptr;
+		bool empty = true;
+		size_t minLen = SIZE_MAX;
+		size_t maxLen = 0;
+		uint64_t lenBits = 0;
+		uint64_t tailBloom = 0;
+
+		static uint32_t TailSig(std::wstring_view s) noexcept
+		{
+			const size_t n = s.size();
+			const uint32_t c1 = static_cast<uint32_t>(MigotoCommandVmUtils::LowerAsciiFast(s[n - 1]));
+			const uint32_t c2 = n >= 2 ? static_cast<uint32_t>(MigotoCommandVmUtils::LowerAsciiFast(s[n - 2])) : 0u;
+			return (c1 * 31u + c2) & 63u;
+		}
+
+		void Rebuild(
+			UINT64 gen,
+			const DX12CommandExecutionRuntimeSnapshot *snap,
+			const std::unordered_set<std::wstring, CaseInsensitiveWStringHash, CaseInsensitiveWStringEqual> &set)
+		{
+			reloadGen = gen;
+			snapshot = snap;
+			empty = set.empty();
+			minLen = SIZE_MAX;
+			maxLen = 0;
+			lenBits = 0;
+			tailBloom = 0;
+			for (const auto &k : set) {
+				const size_t n = k.size();
+				if (!n)
+					continue;
+				if (n < minLen) minLen = n;
+				if (n > maxLen) maxLen = n;
+				lenBits |= UINT64{1} << (n < 64 ? n : 63);
+				tailBloom |= UINT64{1} << TailSig(k);
+			}
+		}
+
+		bool MightContain(std::wstring_view s) const noexcept
+		{
+			if (empty)
+				return false;
+			const size_t n = s.size();
+			if (n < minLen || n > maxLen)
+				return false;
+			if (!(lenBits & (UINT64{1} << (n < 64 ? n : 63))))
+				return false;
+			return (tailBloom & (UINT64{1} << TailSig(s))) != 0;
+		}
+	};
+
+	bool IsDrawLocalAliasFast(const DX12CommandExecutionRuntimeSnapshot *snap, std::wstring_view name) const
+	{
+		if (!snap || !snap->hasDrawLocalAliases || name.empty())
+			return false;
+		static thread_local TlsCaseInsensitiveSetFilter tlsFilter;
+		if (tlsFilter.reloadGen != mReloadGeneration || tlsFilter.snapshot != snap)
+			tlsFilter.Rebuild(mReloadGeneration, snap, snap->drawLocalAliasKeys);
+		if (!tlsFilter.MightContain(name))
+			return false;
+		return snap->drawLocalAliasKeys.contains(name);
+	}
+
+	bool IsCommandListProxyDestFast(const DX12CommandExecutionRuntimeSnapshot *snap, std::wstring_view name) const
+	{
+		if (!snap || snap->commandListProxyDestinations.empty() || name.empty())
+			return false;
+		static thread_local TlsCaseInsensitiveSetFilter tlsFilter;
+		if (tlsFilter.reloadGen != mReloadGeneration || tlsFilter.snapshot != snap)
+			tlsFilter.Rebuild(mReloadGeneration, snap, snap->commandListProxyDestinations);
+		if (!tlsFilter.MightContain(name))
+			return false;
+		return snap->commandListProxyDestinations.contains(name);
+	}
+
 	bool IsDrawLocalAliasResource(const std::wstring &normalizedName) const
 	{
 		const auto config = CommandExecutionRuntimeSnapshotTlsRef();
-		return config && config->IsDrawLocalAlias(normalizedName);
+		return IsDrawLocalAliasFast(config.get(), std::wstring_view(normalizedName));
 	}
 
 	std::wstring ResolveLocalResourceAlias(const std::wstring &name, bool *wasDrawLocal = nullptr) const
@@ -8307,15 +9681,17 @@ public:
 		if (name.empty() || !_wcsicmp(name.c_str(), L"null"))
 			return name;
 		const auto config = CommandExecutionRuntimeSnapshotTlsRef();
-		if (!config)
+		if (!config || !config->hasDrawLocalAliases)
+			return name;
+		if (!IsDrawLocalAliasFast(config.get(), std::wstring_view(name)))
 			return name;
 		std::wstring current = name;
 		for (int depth = 0; depth < 8; ++depth) {
-			const auto key = Bunny::IniDocumentText::ToLower(current);
-			if (!config->IsDrawLocalAlias(key))
+			if (depth > 0 && !IsDrawLocalAliasFast(config.get(), std::wstring_view(current)))
 				return current;
 			if (wasDrawLocal)
 				*wasDrawLocal = true;
+			const auto key = MigotoCommandVmUtils::ToLowerFast(current);
 			const auto it = mLocalResourceAliases.find(key);
 			if (it == mLocalResourceAliases.end() || it->second.empty())
 				return L"null";
@@ -8345,11 +9721,12 @@ public:
 			return true;
 		}
 		if (reference->unlessNull && gResourceAliases.HasAny()) {
+			BlockIndependentCache();
 			const auto globalResolved = gResourceAliases.Resolve(resolved);
 			if (globalResolved.empty() || !_wcsicmp(globalResolved.c_str(), L"null"))
 				return true;
 		}
-		if (Bunny::IniDocumentText::ToLower(resolved) == reference->normalizedName)
+		if (MigotoCommandVmUtils::EqualsAsciiI(resolved, reference->normalizedName))
 			return true;
 		mLocalResourceAliases[reference->normalizedName] = std::move(resolved);
 		return true;
@@ -8363,12 +9740,14 @@ public:
 		if (wasDrawLocal) {
 			if (resolved.empty() || !_wcsicmp(resolved.c_str(), L"null"))
 				return ResourcePropertyResult::RESOURCE_NOT_FOUND;
-			return DX12ReadNamedResourceProperty(mDevice, mCommandList, mComputeSession.get(), resolved, {}, property);
+			const auto value = DX12ReadNamedResourceProperty(mDevice, mCommandList, mComputeSession.get(), resolved, {}, property);
+			RecordIndependentResourceProp(resolved, {}, property, value);
+			return value;
 		}
-		return DX12ReadNamedResourceProperty(mDevice, mCommandList, mComputeSession.get(), name, ns, property);
+		const auto value = DX12ReadNamedResourceProperty(mDevice, mCommandList, mComputeSession.get(), name, ns, property);
+		RecordIndependentResourceProp(name, ns, property, value);
+		return value;
 	}
-
-	std::unordered_map<std::wstring, std::wstring> mLocalResourceAliases;
 
 	ID3D12Device *mDevice = nullptr;
 	ID3D12GraphicsCommandList *mCommandList = nullptr;
@@ -8379,7 +9758,6 @@ public:
 	void SetGameVertexBuffer(UINT slot, std::optional<DX12ComputeBufferSnapshot> snapshot, UINT &invalidSlots);
 	void RememberIaAllocation(std::optional<unsigned> vertexSlot, const std::wstring &name, ID3D12Resource *written,
 		D3D12_RESOURCE_STATES writtenState = D3D12_RESOURCE_STATE_GENERIC_READ);
-	DX12IaHashState mCurrentIaState;
 	DX12ModIaReplacement *mReplacement = nullptr;
 	std::vector<DX12PendingResourceViewRequest> *mPendingResourceViews = nullptr;
 	bool mChanged = false;
@@ -8408,8 +9786,8 @@ public:
 	std::unique_ptr<DX12CommandListExecutorScratch> mFallbackScratch;
 	bool mScratchPooled = false;
 	DX12CommandListExecutorScratch *mScratch = nullptr;
-	std::vector<std::wstring> &mCommandListStack;
-	std::unordered_set<std::wstring> &mCommandListStackSet;
+	DX12IaHashState &mCurrentIaState;
+	std::vector<std::wstring_view> &mCommandListStack;
 	std::vector<Bunny::CommandListTarget> &mDescriptorTargetScratch;
 	std::vector<DX12TextureOverrideMatch> &mTargetMatchScratch;
 	std::vector<DX12CurrentShaderResourceBinding> &mGraphicsSrvBindings;
@@ -8430,12 +9808,13 @@ public:
 		DX12TextureOverrideTargetCacheKey,
 		std::vector<DX12TextureOverrideMatch>,
 		DX12TextureOverrideTargetCacheKeyHash> &mTargetTextureOverrideCache;
+	std::unordered_map<std::wstring, std::wstring> &mLocalResourceAliases;
 	std::shared_ptr<const DX12CommandExecutionRuntimeSnapshot>
 		mTextureOverrideRuntimeSnapshot;
 	// Current pixel shader-resource assignments by slot ("ps-t100 = X" seen
 	// so far in this run), captured for custom element draws.
-	std::unordered_map<UINT, std::wstring> mPixelShaderResourceNames;
-	DX12DispatchSlotMap mComputeResources;
+	std::unordered_map<UINT, std::wstring> &mPixelShaderResourceNames;
+	DX12DispatchSlotMap &mComputeResources;
 	std::unique_ptr<DX12CustomComputeSession> mComputeSession;
 	std::vector<migoto::InputLayoutElementOverride> mPendingLayout;
 	DX12CallerInputLayout mActiveLayout;
@@ -8452,5 +9831,7 @@ public:
 	Bunny::TextureOverridePostLocalsMap *mDynamicTextureOverridePostLocalsWrite = nullptr;
 	const Bunny::TextureOverridePostLocalsMap *mDynamicTextureOverridePostLocalsRead = nullptr;
 	std::unordered_map<const Bunny::TextureOverrideConfig *, size_t> *mDynamicTextureOverridePostLocalCursors = nullptr;
-	MigotoCommandVmUtils::State mVm;
+	bool mRecordIndependentCacheDeps = false;
+	mutable IndependentCacheDeps mIndependentCacheDeps;
+	MigotoCommandVmUtils::State &mVm;
 };

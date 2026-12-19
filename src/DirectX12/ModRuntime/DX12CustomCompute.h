@@ -85,6 +85,15 @@ struct DX12PreSkinComputeInvocation
 {
 	std::wstring paletteName, outputName;
 	DX12ComputeBufferSnapshot palette, output;
+	// Optional direct-to-resized-output target provided by ExecuteNativePreSkinCommandList
+	// so ResolveRecordingBuffer can write directly into the cached resizedVertex UAV buffer
+	// instead of allocating a temporary recording buffer and emitting a full-mesh CopyBufferRegion.
+	ID3D12Device *directOutputDevice = nullptr;
+	ID3D12Resource *directOutputOriginal = nullptr;
+	UINT64 directOutputOriginalByteWidth = 0;
+	Microsoft::WRL::ComPtr<ID3D12Resource> directOutputResource;
+	UINT64 directOutputByteWidth = 0;
+	UINT directOutputStride = 0;
 };
 
 struct DX12RecordingComputeBuffer
@@ -218,6 +227,10 @@ float DX12BoundCbvOrUavProperty(ID3D12Device *device, ID3D12GraphicsCommandList 
 	UINT slot, migoto::ResourceProperty property, migoto::BoundView kind, const DX12DispatchSlotMap &assignments,
 	const DX12CustomComputeSession *session = nullptr);
 float DX12BoundSrvProperty(ID3D12GraphicsCommandList *list, Bunny::CommandListShaderStage stage, UINT slot, migoto::ResourceProperty property);
+float DX12BoundSrvPropertyWithState(const DX12SimulateContext *state, ID3D12GraphicsCommandList *list, Bunny::CommandListShaderStage stage, UINT slot, migoto::ResourceProperty property);
+float DX12NativeTexture2DSrvSummaryProperty(const DX12DescriptorSummary &summary, migoto::ResourceProperty property);
+bool DX12ResolveBoundGraphicsSrvTableSlot(ID3D12GraphicsCommandList *list, const DX12SimulateContext *state,
+	Bunny::CommandListShaderStage stage, UINT slot, UINT *outRootParam, UINT *outDescriptorOffset);
 float DX12AssignedComputeSrvProperty(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	const DX12CustomComputeSession *session, const DX12ComputeResourceRef &reference, migoto::ResourceProperty property, UINT callerSlot = UINT_MAX);
 struct DX12ThisTargetInfo

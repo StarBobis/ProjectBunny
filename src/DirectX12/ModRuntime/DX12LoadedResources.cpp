@@ -844,33 +844,196 @@ bool ResourceMatchesVlrTarget(
 }
 
 
+namespace {
+std::atomic<UINT64> gLoadedResourcesEraseEpoch{1};
+std::atomic<bool> gHasEvictableFileTextures{false};
+std::atomic<UINT64> gLastEvictCheckPresent{0};
+
+constexpr UINT64 kVramEvictCheckIntervalPresents = 60ull;
+constexpr UINT64 kVramEvictNormalIdlePresents = 900ull;
+constexpr UINT64 kVramEvictPressureIdlePresents = 180ull;
+constexpr UINT64 kVramEvictableSoftCapBytes = 1536ull * 1024ull * 1024ull; // 1.5 GiB
+
+std::atomic<UINT64> gVramDiagEvictRuns{0};
+std::atomic<UINT64> gVramDiagEvictTotalCount{0};
+std::atomic<UINT64> gVramDiagEvictTotalBytes{0};
+std::atomic<UINT64> gVramDiagLastProcessUsageBytes{0};
+std::atomic<UINT64> gVramDiagLastBudgetBytes{0};
+
+inline UINT64 CurrentPresentCountU64() noexcept
+{
+	return static_cast<UINT64>(static_cast<uint32_t>(DX12RuntimeState::GetPresentCount()));
+}
+
+inline bool IsRecordEligibleForEviction(const DX12LoadedResource &rec) noexcept
+{
+	return rec.evictableFileTexture &&
+		!rec.failed &&
+		rec.drawSrvTextureResource != nullptr &&
+		rec.primaryTextureView &&
+		rec.primaryTextureView->isFileTexture &&
+		!rec.resource &&
+		!rec.uavResource &&
+		!rec.uavCounterResource &&
+		!rec.srvResource &&
+		!rec.drawSrvUploadResource &&
+		!rec.rtvHeap &&
+		!rec.dsvHeap &&
+		!rec.soBuffer &&
+		!rec.soCounter &&
+		rec.capturedTexture.allocation == 0 &&
+		!rec.path.empty() &&
+		rec.path != L"<captured>" &&
+		rec.path != L"<render_target>" &&
+		rec.path != L"<depth_stencil>";
+}
+
+struct DX12AdapterVramCacheEntry {
+	LUID luid{};
+	bool valid = false;
+	Microsoft::WRL::ComPtr<IDXGIAdapter3> adapter;
+};
+
+bool QueryProcessLocalVram(ID3D12Device *device, DXGI_QUERY_VIDEO_MEMORY_INFO *outInfo)
+{
+	if (!outInfo)
+		return false;
+	*outInfo = {};
+	if (!device)
+		return false;
+	const LUID luid = device->GetAdapterLuid();
+	static std::mutex sAdapterMutex;
+	static std::vector<DX12AdapterVramCacheEntry> sAdapterCache;
+	Microsoft::WRL::ComPtr<IDXGIAdapter3> adapter;
+	{
+		std::lock_guard lock(sAdapterMutex);
+		for (const auto &entry : sAdapterCache) {
+			if (entry.luid.LowPart == luid.LowPart && entry.luid.HighPart == luid.HighPart) {
+				if (!entry.valid)
+					return false;
+				adapter = entry.adapter;
+				break;
+			}
+		}
+	}
+	if (!adapter) {
+		Microsoft::WRL::ComPtr<IDXGIFactory4> factory;
+		Microsoft::WRL::ComPtr<IDXGIAdapter3> resolved;
+		bool ok = false;
+		if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) && factory) {
+			if (SUCCEEDED(factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(&resolved))) && resolved)
+				ok = true;
+		}
+		{
+			std::lock_guard lock(sAdapterMutex);
+			bool exists = false;
+			for (auto &entry : sAdapterCache) {
+				if (entry.luid.LowPart == luid.LowPart && entry.luid.HighPart == luid.HighPart) {
+					exists = true;
+					adapter = entry.valid ? entry.adapter : nullptr;
+					break;
+				}
+			}
+			if (!exists) {
+				if (sAdapterCache.size() >= 8)
+					sAdapterCache.clear();
+				sAdapterCache.push_back({luid, ok, resolved});
+				adapter = ok ? resolved : nullptr;
+			}
+		}
+		if (!adapter)
+			return false;
+	}
+	return SUCCEEDED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, outInfo));
+}
+}
+
 // Decode and upload into a private record. F10 or a texture capture can replace
 // the resident entry while the upload is in progress.
 DX12LoadedResource *DX12DdsTextureLoadUtils::EnsureResidentTexture(ID3D12Device *device, const std::wstring &name, bool allowBuffer,
 	std::shared_ptr<const DX12TextureView> *view)
 {
+	struct DX12TlsResidentFileTextureEntry {
+		UINT64 reloadGeneration = 0;
+		UINT64 eraseEpoch = 0;
+		ID3D12Device *device = nullptr;
+		std::wstring name;
+		DX12LoadedResource *record = nullptr;
+	};
+	static constexpr size_t kTlsResidentFileTextureSlots = 64;
+	static thread_local std::array<DX12TlsResidentFileTextureEntry, kTlsResidentFileTextureSlots> tlsResidentFileTextures;
+	const UINT64 curReloadGen = DX12ModGetReloadGenerationFast();
+	const UINT64 curEraseEpoch = gLoadedResourcesEraseEpoch.load(std::memory_order_acquire);
+	const UINT64 curPresent = CurrentPresentCountU64();
+	size_t tlsSlot = 0;
+	if (device && !name.empty()) {
+		uint64_t h = 14695981039346656037ull;
+		for (wchar_t ch : name) {
+			h ^= static_cast<uint64_t>(ch);
+			h *= 1099511628211ull;
+		}
+		h ^= reinterpret_cast<uintptr_t>(device);
+		tlsSlot = static_cast<size_t>((h ^ (h >> 32)) & (kTlsResidentFileTextureSlots - 1));
+		const auto &cached = tlsResidentFileTextures[tlsSlot];
+		if (cached.record &&
+			cached.reloadGeneration == curReloadGen &&
+			cached.eraseEpoch == curEraseEpoch &&
+			cached.device == device &&
+			cached.name == name) {
+			cached.record->TouchLastUsedPresent(curPresent);
+			if (cached.record->primaryTextureView)
+				cached.record->primaryTextureView->TouchLastUsedPresent(curPresent);
+			if (view)
+				*view = cached.record->primaryTextureView;
+			return cached.record;
+		}
+	}
+
 	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
 	auto existing = gLoadedResources.find(name);
 	if (existing != gLoadedResources.end() && (existing->second.failed ||
 		(existing->second.drawSrvTextureResource && existing->second.drawSrvCpu.ptr))) {
 		auto *ready = existing->second.failed ? nullptr : &existing->second;
+		if (ready) {
+			ready->TouchLastUsedPresent(curPresent);
+			if (ready->primaryTextureView)
+				ready->primaryTextureView->TouchLastUsedPresent(curPresent);
+		}
 		if (view && ready)
 			*view = ready->primaryTextureView;
+		if (ready && device && !name.empty() && curReloadGen == DX12ModGetReloadGenerationFast()) {
+			const auto cfgIt = gModResources.find(name);
+			if (cfgIt != gModResources.end() &&
+				!cfgIt->second.filename.empty() &&
+				!cfgIt->second.recordingComputeResource &&
+				!cfgIt->second.drawLocalAlias) {
+				tlsResidentFileTextures[tlsSlot] = {
+					curReloadGen,
+					gLoadedResourcesEraseEpoch.load(std::memory_order_acquire),
+					device,
+					name,
+					ready};
+			}
+		}
 		ReleaseSRWLockShared(&gModLock);
 		return ready;
 	}
 	const auto cfgPreCheck = gModResources.find(name);
 	const bool isPersistentRw = cfgPreCheck != gModResources.end() && IsPersistentRwTextureConfig(cfgPreCheck->second);
+	const bool looksLikeTexture = cfgPreCheck != gModResources.end() &&
+		DX12DdsTextureLoadUtils::ResourceConfigLooksLikeTexture(cfgPreCheck->second);
 	ReleaseSRWLockShared(&gModLock);
 	if (isPersistentRw)
 		return EnsurePersistentRwTexture(device, name, view);
-	if (allowBuffer)
+	if (allowBuffer && !looksLikeTexture)
 		EnsureLoadedResourceForCommandList(device, name);
 
 	DX12LoadedResource staged;
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
 	auto *record = FindTextureRecordLocked(name);
 	if (!record || (record->drawSrvTextureResource && record->drawSrvCpu.ptr)) {
+		if (record)
+			record->TouchLastUsedPresent(curPresent);
 		if (view && record)
 			*view = record->primaryTextureView;
 		ReleaseSRWLockExclusive(&gModLock);
@@ -900,6 +1063,28 @@ DX12LoadedResource *DX12DdsTextureLoadUtils::EnsureResidentTexture(ID3D12Device 
 		record->drawSrvWidth = staged.drawSrvWidth;
 		record->drawSrvHeight = staged.drawSrvHeight;
 		record->drawSrvMipLevels = staged.drawSrvMipLevels;
+		record->estimatedVramBytes = staged.estimatedVramBytes;
+		const auto commitCfg = gModResources.find(name);
+		const uint32_t writableBindMask =
+			static_cast<uint32_t>(CustomResourceBindFlags::RENDER_TARGET) |
+			static_cast<uint32_t>(CustomResourceBindFlags::DEPTH_STENCIL) |
+			static_cast<uint32_t>(CustomResourceBindFlags::UNORDERED_ACCESS) |
+			static_cast<uint32_t>(CustomResourceBindFlags::STREAM_OUTPUT);
+		const bool readOnlyFileCfg =
+			commitCfg != gModResources.end() &&
+			!commitCfg->second.filename.empty() &&
+			commitCfg->second.data.empty() &&
+			!commitCfg->second.recordingComputeResource &&
+			!commitCfg->second.drawLocalAlias &&
+			!commitCfg->second.modeUav &&
+			(commitCfg->second.bindFlagsMask & writableBindMask) == 0u;
+		record->evictableFileTexture = staged.evictableFileTexture && readOnlyFileCfg;
+		const UINT64 commitPresent = CurrentPresentCountU64();
+		record->TouchLastUsedPresent(commitPresent);
+		if (record->primaryTextureView)
+			record->primaryTextureView->TouchLastUsedPresent(commitPresent);
+		if (record->evictableFileTexture)
+			gHasEvictableFileTextures.store(true, std::memory_order_release);
 		record->path = std::move(staged.path);
 	}
 	if (view && record)
@@ -1234,8 +1419,11 @@ DX12NamedTextureResult DX12DrawTextureCaptureUtils::ReadNamedView(ID3D12Device *
 		return DX12NamedTextureResult::OtherResource;
 	AcquireSRWLockShared(&gModLock);
 	const auto loaded = gLoadedResources.find(name);
-	if (loaded != gLoadedResources.end())
+	if (loaded != gLoadedResources.end()) {
+		if (loaded->second.primaryTextureView)
+			loaded->second.TouchLastUsedPresent(CurrentPresentCountU64());
 		view = loaded->second.primaryTextureView;
+	}
 	const auto properties = matchFormat ? DX12MatchFormatSnapshot() : nullptr;
 	// Capture the format and the pinned allocation from the same publication.
 	const auto readFormat = [&] {
@@ -1284,24 +1472,47 @@ bool DX12DrawTextureCaptureUtils::ReadView(ID3D12Device *device, SIZE_T cpuHandl
 	if (!device || !cpuHandle)
 		return false;
 	DescriptorRecord slot;
-	if (!DX12DescriptorHeapShadowUtils::FindLatestDescriptor(cpuHandle, &slot))
-		return false;
-	// Resolve resource and descriptor from one slot version. The logical game
-	// resource can already be gone while the slot still owns the physical DDS.
 	std::shared_ptr<const DX12TextureView> pinned;
 	Microsoft::WRL::ComPtr<ID3D12Resource> texture;
-	if (slot.kindId == DescriptorKind::SRV_ID) {
-		pinned = slot.staticReplacement;
-		if (!pinned)
-			texture.Attach(DX12AcquireTrackedViewResource(slot.resource, slot.viewResourceGeneration));
-	}
-	// A raytracing SRV also has no resource pointer, but addresses a live GPU allocation.
-	const bool nullSrv = slot.kindId == DescriptorKind::SRV_ID && !slot.resource && !pinned && slot.hasDesc &&
-		slot.srv.ViewDimension >= D3D12_SRV_DIMENSION_TEXTURE1D && slot.srv.ViewDimension <= D3D12_SRV_DIMENSION_TEXTURECUBEARRAY;
-	ReleaseDescriptorRecordResources(&slot);
-	if (nullSrv) {
-		view.reset();
-		return true;
+	bool hasExplicitDesc = false;
+	D3D12_SHADER_RESOURCE_VIEW_DESC explicitDesc{};
+	UINT64 viewResGen = 0;
+	if (!DX12DescriptorHeapShadowUtils::FindLatestDescriptor(cpuHandle, &slot)) {
+		if (!DX12StageGates::Enabled(DX12StageGates::Gate::NativePaletteViews))
+			return false;
+		DX12DescriptorSummary nativeDesc{};
+		if (!DX12FindNativeTexture2DSrv(cpuHandle, &nativeDesc) || !nativeDesc.resource)
+			return false;
+		texture.Attach(DX12AcquireTrackedViewResource(nativeDesc.resource, nativeDesc.viewResourceGeneration));
+		if (!texture)
+			return false;
+		const auto physical = texture->GetDesc();
+		if (physical.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+			return false;
+		explicitDesc = DX12DefaultTextureSrv(physical);
+		if (nativeDesc.viewFormat != 0)
+			explicitDesc.Format = static_cast<DXGI_FORMAT>(nativeDesc.viewFormat);
+		hasExplicitDesc = true;
+		viewResGen = nativeDesc.viewResourceGeneration;
+	} else {
+		// Resolve resource and descriptor from one slot version. The logical game
+		// resource can already be gone while the slot still owns the physical DDS.
+		if (slot.kindId == DescriptorKind::SRV_ID) {
+			pinned = slot.staticReplacement;
+			if (!pinned)
+				texture.Attach(DX12AcquireTrackedViewResource(slot.resource, slot.viewResourceGeneration));
+		}
+		// A raytracing SRV also has no resource pointer, but addresses a live GPU allocation.
+		const bool nullSrv = slot.kindId == DescriptorKind::SRV_ID && !slot.resource && !pinned && slot.hasDesc &&
+			slot.srv.ViewDimension >= D3D12_SRV_DIMENSION_TEXTURE1D && slot.srv.ViewDimension <= D3D12_SRV_DIMENSION_TEXTURECUBEARRAY;
+		hasExplicitDesc = slot.hasDesc;
+		explicitDesc = slot.srv;
+		viewResGen = slot.viewResourceGeneration;
+		ReleaseDescriptorRecordResources(&slot);
+		if (nullSrv) {
+			view.reset();
+			return true;
+		}
 	}
 	if (!pinned) {
 		if (!texture)
@@ -1309,12 +1520,12 @@ bool DX12DrawTextureCaptureUtils::ReadView(ID3D12Device *device, SIZE_T cpuHandl
 		const auto physical = texture->GetDesc();
 		if (physical.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
 			return false;
-		const auto desc = slot.hasDesc ? slot.srv : DX12DefaultTextureSrv(physical);
+		const auto desc = hasExplicitDesc ? explicitDesc : DX12DefaultTextureSrv(physical);
 		Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
 		if (!DX12DrawTextureSrvViewUtils::CreateSrvHeap(device, heap.GetAddressOf()))
 			return false;
-		device->CreateShaderResourceView(texture.Get(), slot.hasDesc ? &desc : nullptr, heap->GetCPUDescriptorHandleForHeapStart());
-		pinned = std::make_shared<DX12TextureView>(device, texture.Get(), desc, heap.Get(), slot.viewResourceGeneration);
+		device->CreateShaderResourceView(texture.Get(), hasExplicitDesc ? &desc : nullptr, heap->GetCPUDescriptorHandleForHeapStart());
+		pinned = std::make_shared<DX12TextureView>(device, texture.Get(), desc, heap.Get(), viewResGen);
 	}
 	if (pinned->device != device)
 		return false;
@@ -1415,6 +1626,10 @@ std::shared_ptr<const DX12TextureView> DX12ResolveStaticTextureReplacementSrv(
 	if (gReloadGeneration == table->reloadGeneration && resident != gLoadedResources.end() &&
 		resident->second.drawSrvTextureResource) {
 		auto &loaded = resident->second;
+		const UINT64 touchPresent = CurrentPresentCountU64();
+		loaded.TouchLastUsedPresent(touchPresent);
+		if (loaded.primaryTextureView)
+			loaded.primaryTextureView->TouchLastUsedPresent(touchPresent);
 		if (DX12DrawTextureSrvViewUtils::BuildViewContractSrvDesc(&loaded, original, &desc, nullptr)) {
 			key = DX12DrawTextureSrvViewUtils::HashSrvDesc(desc);
 			auto cached = loaded.staticViews.find(key);
@@ -1840,6 +2055,125 @@ void ReleaseLoadedResourcesLocked()
 	retired.resources->swap(gLoadedResources);
 	retired.retirePresent = DX12RuntimeState::GetPresentCount();
 	sHasRetiredLoadedResources.store(true, std::memory_order_relaxed);
+	gHasEvictableFileTextures.store(false, std::memory_order_release);
+}
+
+
+static void EvictIdleLoadedResourcesLocked(
+	UINT64 currentPresent, bool memPressure, UINT64 memBytesToFree, bool *outUnderPressure)
+{
+	struct EvictCandidate {
+		std::wstring key;
+		UINT64 lastUsedPresent = 0;
+		UINT64 idlePresents = 0;
+		UINT64 estimatedVramBytes = 0;
+	};
+	UINT64 totalEvictableBytes = 0;
+	size_t totalEvictableCount = 0;
+	std::vector<EvictCandidate> candidates;
+	gVramDiagEvictRuns.fetch_add(1, std::memory_order_relaxed);
+	for (const auto &[key, rec] : gLoadedResources) {
+		if (!IsRecordEligibleForEviction(rec))
+			continue;
+		++totalEvictableCount;
+		totalEvictableBytes += rec.estimatedVramBytes;
+		UINT64 lastUsed = std::atomic_ref<UINT64>(rec.lastUsedPresent).load(std::memory_order_relaxed);
+		if (rec.primaryTextureView) {
+			const UINT64 viewUsed = rec.primaryTextureView->ReadLastUsedPresent();
+			if (viewUsed > lastUsed)
+				lastUsed = viewUsed;
+		}
+		const UINT64 idlePresents = currentPresent >= lastUsed ? (currentPresent - lastUsed) : 0ull;
+		if (idlePresents >= kVramEvictPressureIdlePresents)
+			candidates.push_back({key, lastUsed, idlePresents, rec.estimatedVramBytes});
+	}
+	const bool softCapExceeded = totalEvictableBytes > kVramEvictableSoftCapBytes;
+	const bool underPressure = memPressure || softCapExceeded;
+	if (outUnderPressure)
+		*outUnderPressure = underPressure;
+	if (candidates.empty()) {
+		gHasEvictableFileTextures.store(totalEvictableCount > 0, std::memory_order_release);
+		return;
+	}
+	std::sort(candidates.begin(), candidates.end(), [](const EvictCandidate &a, const EvictCandidate &b) {
+		if (a.idlePresents != b.idlePresents)
+			return a.idlePresents > b.idlePresents;
+		return a.estimatedVramBytes > b.estimatedVramBytes;
+	});
+
+	std::vector<const EvictCandidate *> toEvict;
+	UINT64 evictedBytes = 0;
+	const UINT64 softCapExcess = softCapExceeded ? (totalEvictableBytes - kVramEvictableSoftCapBytes) : 0ull;
+	const UINT64 pressureTargetBytes = (std::max)(memBytesToFree, softCapExcess);
+	for (const auto &cand : candidates) {
+		const bool expiredNormal = cand.idlePresents >= kVramEvictNormalIdlePresents;
+		const bool neededForPressure = underPressure &&
+			cand.idlePresents >= kVramEvictPressureIdlePresents &&
+			((memPressure && memBytesToFree == 0) || evictedBytes < pressureTargetBytes);
+		if (!expiredNormal && !neededForPressure)
+			continue;
+		toEvict.push_back(&cand);
+		evictedBytes += cand.estimatedVramBytes;
+	}
+	if (toEvict.empty()) {
+		gHasEvictableFileTextures.store(totalEvictableCount > 0, std::memory_order_release);
+		return;
+	}
+
+	// Bump erase epoch BEFORE extracting nodes so TLS caches stop touching them immediately.
+	// Nodes are moved intact via extract()/insert() without destroying or mutating their contents
+	// until RetiredLoadedResourcePresentDelay presents have elapsed.
+	gLoadedResourcesEraseEpoch.fetch_add(1, std::memory_order_release);
+	DX12RetiredLoadedResourceBatch retired;
+	retired.resources = std::make_shared<DX12LoadedResourceMap>();
+	retired.retirePresent = DX12RuntimeState::GetPresentCount();
+	size_t evictedCount = 0;
+	std::unordered_set<ID3D12Resource *> evictedFileResources;
+	evictedFileResources.reserve(toEvict.size());
+	for (const EvictCandidate *cand : toEvict) {
+		auto node = gLoadedResources.extract(cand->key);
+		if (!node.empty()) {
+			if (node.mapped().drawSrvTextureResource)
+				evictedFileResources.insert(node.mapped().drawSrvTextureResource);
+			retired.resources->insert(std::move(node));
+			++evictedCount;
+		}
+	}
+	if (!evictedFileResources.empty()) {
+		std::vector<std::wstring> staleCapturedKeys;
+		for (const auto &[key, rec] : gLoadedResources) {
+			if (rec.path == L"<captured>" &&
+				rec.primaryTextureView &&
+				rec.primaryTextureView->isFileTexture &&
+				rec.primaryTextureView->resource &&
+				evictedFileResources.contains(rec.primaryTextureView->resource.Get())) {
+				staleCapturedKeys.push_back(key);
+			}
+		}
+		for (const auto &capKey : staleCapturedKeys) {
+			auto node = gLoadedResources.extract(capKey);
+			if (!node.empty())
+				retired.resources->insert(std::move(node));
+		}
+	}
+	if (evictedCount > 0) {
+		gVramDiagEvictTotalCount.fetch_add(evictedCount, std::memory_order_relaxed);
+		gVramDiagEvictTotalBytes.fetch_add(evictedBytes, std::memory_order_relaxed);
+		gRetiredLoadedResources.push_back(std::move(retired));
+		sHasRetiredLoadedResources.store(true, std::memory_order_relaxed);
+		// Force thread-local IndependentDrawCache entries to drop retained DX12TextureView refs.
+		DX12PipelineRetirementGeneration.fetch_add(1, std::memory_order_release);
+		DX12_LOG("DX12VramEvict",
+			"event=evict_idle_file_textures,count=%zu,evictedMB=%.1f,remainingEvictableMB=%.1f,underPressure=%d,memPressure=%d,present=%llu",
+			evictedCount,
+			static_cast<double>(evictedBytes) / (1024.0 * 1024.0),
+			static_cast<double>(totalEvictableBytes > evictedBytes ? totalEvictableBytes - evictedBytes : 0ull) / (1024.0 * 1024.0),
+			underPressure ? 1 : 0,
+			memPressure ? 1 : 0,
+			static_cast<unsigned long long>(currentPresent));
+	}
+	const size_t remainingCount = totalEvictableCount > evictedCount ? totalEvictableCount - evictedCount : 0;
+	gHasEvictableFileTextures.store(remainingCount > 0, std::memory_order_release);
 }
 
 
@@ -1847,24 +2181,107 @@ void RetireExpiredLoadedResources()
 {
 	DX12UploadChannelDrainCompleted();
 	CollectRetiredStaticViews();
-	if (!sHasRetiredLoadedResources.load(std::memory_order_relaxed) || !TryAcquireSRWLockExclusive(&gModLock))
-		return;
-	std::vector<DX12RetiredLoadedResourceBatch> expired;
-	if (!InterlockedCompareExchange(&gActiveLoadedResourceSnapshots, 0, 0)) {
-		const LONG present = DX12RuntimeState::GetPresentCount();
-		std::erase_if(gRetiredLoadedResources, [&](DX12RetiredLoadedResourceBatch &entry) {
-			const UINT age = static_cast<UINT>(present) - static_cast<UINT>(entry.retirePresent);
-			if (age < RetiredLoadedResourcePresentDelay || entry.resources.use_count() != 1)
-				return false;
-			expired.push_back(std::move(entry));
-			return true;
-		});
+	if (sHasRetiredLoadedResources.load(std::memory_order_relaxed) && TryAcquireSRWLockExclusive(&gModLock)) {
+		std::vector<DX12RetiredLoadedResourceBatch> expired;
+		if (!InterlockedCompareExchange(&gActiveLoadedResourceSnapshots, 0, 0)) {
+			const LONG present = DX12RuntimeState::GetPresentCount();
+			std::erase_if(gRetiredLoadedResources, [&](DX12RetiredLoadedResourceBatch &entry) {
+				const UINT age = static_cast<UINT>(present) - static_cast<UINT>(entry.retirePresent);
+				if (age < RetiredLoadedResourcePresentDelay || entry.resources.use_count() != 1)
+					return false;
+				expired.push_back(std::move(entry));
+				return true;
+			});
+		}
+		sHasRetiredLoadedResources.store(!gRetiredLoadedResources.empty(), std::memory_order_relaxed);
+		ReleaseSRWLockExclusive(&gModLock);
+		for (auto &batch : expired)
+			for (auto &item : *batch.resources)
+				ReleaseLoadedResourceObjects(&item.second);
 	}
-	sHasRetiredLoadedResources.store(!gRetiredLoadedResources.empty(), std::memory_order_relaxed);
-	ReleaseSRWLockExclusive(&gModLock);
-	for (auto &batch : expired)
-		for (auto &item : *batch.resources)
-			ReleaseLoadedResourceObjects(&item.second);
+
+	const UINT64 currentPresent = CurrentPresentCountU64();
+	UINT64 lastCheck = gLastEvictCheckPresent.load(std::memory_order_relaxed);
+	if (currentPresent < lastCheck) {
+		gLastEvictCheckPresent.compare_exchange_weak(lastCheck, currentPresent, std::memory_order_relaxed);
+		return;
+	}
+	if (currentPresent - lastCheck < kVramEvictCheckIntervalPresents)
+		return;
+	if (!gLastEvictCheckPresent.compare_exchange_strong(lastCheck, currentPresent, std::memory_order_relaxed))
+		return;
+
+	bool memPressure = false;
+	UINT64 memBytesToFree = 0;
+	bool underPressure = false;
+	if (gHasEvictableFileTextures.load(std::memory_order_acquire)) {
+		Microsoft::WRL::ComPtr<ID3D12Device> device;
+		if (TryAcquireSRWLockShared(&gModLock)) {
+			for (const auto &[key, rec] : gLoadedResources) {
+				if (IsRecordEligibleForEviction(rec) && rec.drawSrvTextureResource) {
+					rec.drawSrvTextureResource->GetDevice(IID_PPV_ARGS(&device));
+					break;
+				}
+			}
+			ReleaseSRWLockShared(&gModLock);
+		}
+		if (device) {
+			DXGI_QUERY_VIDEO_MEMORY_INFO memInfo{};
+			if (QueryProcessLocalVram(device.Get(), &memInfo) && memInfo.Budget > 0) {
+				gVramDiagLastProcessUsageBytes.store(memInfo.CurrentUsage, std::memory_order_relaxed);
+				gVramDiagLastBudgetBytes.store(memInfo.Budget, std::memory_order_relaxed);
+				const UINT64 targetBytes = (memInfo.Budget * 78ull) / 100ull;
+				if (memInfo.CurrentUsage >= targetBytes) {
+					memPressure = true;
+					memBytesToFree = memInfo.CurrentUsage - targetBytes;
+				}
+			}
+		}
+		if (TryAcquireSRWLockExclusive(&gModLock)) {
+			EvictIdleLoadedResourcesLocked(currentPresent, memPressure, memBytesToFree, &underPressure);
+			ReleaseSRWLockExclusive(&gModLock);
+		}
+	}
+	DX12EvictIdleTextureCopyReusePool(currentPresent, memPressure || underPressure);
+}
+
+void DX12AppendVramDiagJson(std::string &json)
+{
+	size_t evictableCnt = 0, nonEvictTexCnt = 0, bufCnt = 0, retiredBatches = 0;
+	UINT64 evictableBytes = 0, nonEvictTexBytes = 0, bufBytes = 0;
+	if (TryAcquireSRWLockShared(&gModLock)) {
+		retiredBatches = gRetiredLoadedResources.size();
+		for (const auto &[key, rec] : gLoadedResources) {
+			if (IsRecordEligibleForEviction(rec)) {
+				++evictableCnt;
+				evictableBytes += rec.estimatedVramBytes;
+			} else if (rec.drawSrvTextureResource || rec.primaryTextureView) {
+				++nonEvictTexCnt;
+				nonEvictTexBytes += rec.estimatedVramBytes;
+			} else if (rec.resource) {
+				++bufCnt;
+				bufBytes += rec.byteWidth;
+			}
+		}
+		ReleaseSRWLockShared(&gModLock);
+	}
+	auto toMb = [](UINT64 b) -> UINT64 { return b / (1024ull * 1024ull); };
+	json += ",\"vram\":{";
+	json += "\"process_mb\":" + std::to_string(toMb(gVramDiagLastProcessUsageBytes.load(std::memory_order_relaxed)));
+	json += ",\"budget_mb\":" + std::to_string(toMb(gVramDiagLastBudgetBytes.load(std::memory_order_relaxed)));
+	json += ",\"evictable_tex_cnt\":" + std::to_string(evictableCnt);
+	json += ",\"evictable_tex_mb\":" + std::to_string(toMb(evictableBytes));
+	json += ",\"other_tex_cnt\":" + std::to_string(nonEvictTexCnt);
+	json += ",\"other_tex_mb\":" + std::to_string(toMb(nonEvictTexBytes));
+	json += ",\"buf_cnt\":" + std::to_string(bufCnt);
+	json += ",\"buf_mb\":" + std::to_string(toMb(bufBytes));
+	json += ",\"retired_batches\":" + std::to_string(retiredBatches);
+	json += ",\"evict_runs\":" + std::to_string(gVramDiagEvictRuns.load(std::memory_order_relaxed));
+	json += ",\"evict_total_cnt\":" + std::to_string(gVramDiagEvictTotalCount.load(std::memory_order_relaxed));
+	json += ",\"evict_total_mb\":" + std::to_string(toMb(gVramDiagEvictTotalBytes.load(std::memory_order_relaxed)));
+	json += ",\"mip0_skip_cnt\":" + std::to_string(DX12DdsTextureLoadUtils::sMip0SkipCount.load(std::memory_order_relaxed));
+	json += ",\"mip0_saved_mb\":" + std::to_string(toMb(DX12DdsTextureLoadUtils::sMip0SavedBytes.load(std::memory_order_relaxed)));
+	json += "}";
 }
 
 
@@ -1872,6 +2289,7 @@ void ReleaseLoadedResourceObjects(DX12LoadedResource *resource)
 {
 	if (!resource)
 		return;
+	gLoadedResourcesEraseEpoch.fetch_add(1, std::memory_order_release);
 	if (resource->resource) {
 		resource->resource->Release();
 		resource->resource = nullptr;
@@ -1941,6 +2359,9 @@ void ReleaseLoadedResourceObjects(DX12LoadedResource *resource)
 	resource->primaryTextureView.reset();
 	resource->immutableCpuBytes.reset();
 	resource->drawSrvCpu = {};
+	resource->evictableFileTexture = false;
+	resource->estimatedVramBytes = 0;
+	resource->lastUsedPresent = 0;
 }
 
 static DXGI_FORMAT ResolveDepthResourceBackingFormat(DXGI_FORMAT depthFormat, DXGI_FORMAT *outSrvFormat)

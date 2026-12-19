@@ -7,8 +7,11 @@
 #include "Core/Models/DX12ShaderStageAccess.h"
 #include "Runtime/DX12GpuTimeline.h"
 #include "IaBufferElementCount.h"
+#include <intrin.h>
+#include <mutex>
 #include <string_view>
 #include <tuple>
+#include <unordered_map>
 #include <wrl/implements.h>
 
 using Microsoft::WRL::ComPtr;
@@ -17,9 +20,74 @@ void CopyPsoCreationSnapshot(const DX12StoredPso &source, DX12StoredPso *target)
 
 namespace {
 
-void CountDirectDrawRejection(const char *reason)
+struct DirectDrawPatchListPool
+{
+	static constexpr size_t kMaxPooledLists = 64;
+	static constexpr size_t kMaxPooledCapacity = 64;
+	static constexpr size_t kInitialReserve = 4;
+	std::mutex mutex;
+	std::vector<std::unique_ptr<DX12DirectDrawPatchList>> freeLists;
+};
+
+const std::shared_ptr<DirectDrawPatchListPool> &GetDirectDrawPatchListPool()
+{
+	static const auto pool = std::make_shared<DirectDrawPatchListPool>();
+	return pool;
+}
+
+void RecycleDirectDrawPatchList(const std::weak_ptr<DirectDrawPatchListPool> &weakPool,
+	DX12DirectDrawPatchList *ptr)
+{
+	if (!ptr)
+		return;
+	// Release TextureView/ComPtr references before taking the pool mutex to avoid
+	// lock-order inversions and long critical sections.
+	ptr->clear();
+	if (ptr->capacity() <= DirectDrawPatchListPool::kMaxPooledCapacity) {
+		if (auto pool = weakPool.lock()) {
+			std::lock_guard<std::mutex> lock(pool->mutex);
+			if (pool->freeLists.size() < DirectDrawPatchListPool::kMaxPooledLists) {
+				pool->freeLists.emplace_back(ptr);
+				return;
+			}
+		}
+	}
+	delete ptr;
+}
+
+struct RejectionDiagEntry
+{
+	UINT64 count = 0;
+	UINT64 derivedCount = 0;
+	UINT lastSlots = 0;
+	UINT lastFirstReg = UINT_MAX;
+	HRESULT lastHr = S_OK;
+};
+
+std::mutex gDirectDrawDiagMutex;
+std::unordered_map<std::string, RejectionDiagEntry> gDirectDrawRejections;
+
+void RecordDirectDrawRejectionDiag(const char *reason, bool isDerived = false,
+	UINT slots = 0, UINT firstReg = UINT_MAX, HRESULT hr = S_OK)
+{
+	if (!reason)
+		reason = "Rm.DirectDrawSrvUnknown";
+	std::lock_guard lock(gDirectDrawDiagMutex);
+	auto &entry = gDirectDrawRejections[reason];
+	++entry.count;
+	if (isDerived)
+		++entry.derivedCount;
+	entry.lastSlots = slots;
+	entry.lastFirstReg = firstReg;
+	if (FAILED(hr))
+		entry.lastHr = hr;
+}
+
+void CountDirectDrawRejection(const char *reason, bool isDerived = false,
+	UINT slots = 0, UINT firstReg = UINT_MAX, HRESULT hr = S_OK)
 {
 	DX12_PROF_COUNT(reason);
+	RecordDirectDrawRejectionDiag(reason, isDerived, slots, firstReg, hr);
 #ifdef PROJECTBUNNY_DX12_AUDIT
 	static thread_local const char *lastReason = nullptr;
 	if (lastReason != reason) {
@@ -62,6 +130,8 @@ public:
 		return viewIdentity == view.identity && resource.Get() == view.resource.Get();
 	}
 
+	UINT64 ViewIdentity() const { return viewIdentity; }
+
 	bool CanReuse() const
 	{
 		return references.load(std::memory_order_acquire) == 1 && !pinned.load(std::memory_order_relaxed);
@@ -81,7 +151,14 @@ private:
 class ReservedSrvSlots final : public IUnknown
 {
 public:
-	ReservedSrvSlots(UINT first, UINT count) : firstSlot(first), capacity(count) {}
+	ReservedSrvSlots(ID3D12DescriptorHeap *heap, UINT first, UINT count)
+		: firstSlot(first)
+		, capacity(count)
+		, cpuStart(heap ? heap->GetCPUDescriptorHandleForHeapStart().ptr : 0)
+		, gpuStart(heap ? heap->GetGPUDescriptorHandleForHeapStart().ptr : 0)
+	{
+		InitializeSRWLock(&srwLock);
+	}
 
 	HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **object) override
 	{
@@ -103,53 +180,98 @@ public:
 		return remaining;
 	}
 
+	UINT Stride(ID3D12Device *device)
+	{
+		UINT s = cachedStride.load(std::memory_order_relaxed);
+		if (!s && device) {
+			s = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+			cachedStride.store(s, std::memory_order_relaxed);
+		}
+		return s;
+	}
+
 	ComPtr<ReservedSrvEntry> Resolve(ID3D12Device *device, ID3D12DescriptorHeap *heap, const Patch &patch,
 		D3D12_GPU_DESCRIPTOR_HANDLE &handle)
 	{
 		DX12_PROF_STAGE_SCOPE(DirectDrawResolveReservedSlot);
 		if (!patch.textureView || !patch.replacementCpu.ptr)
 			return {};
+		const UINT stride = Stride(device);
+		const UINT64 id = patch.textureView->identity;
+		// Fast shared-lock O(1) lookup for already-resident texture views.
+		AcquireSRWLockShared(&srwLock);
+		if (const auto it = identityToIndex.find(id); it != identityToIndex.end()) {
+			const UINT idx = it->second;
+			if (idx < entries.size() && entries[idx]->Matches(*patch.textureView)) {
+				handle.ptr = gpuStart + UINT64(firstSlot + idx) * stride;
+				ComPtr<ReservedSrvEntry> hit = entries[idx];
+				ReleaseSRWLockShared(&srwLock);
+				return hit;
+			}
+		}
+		ReleaseSRWLockShared(&srwLock);
+
 		ComPtr<ReservedSrvEntry> retired;
-		std::lock_guard lock(mutex);
+		AcquireSRWLockExclusive(&srwLock);
+		if (const auto it = identityToIndex.find(id); it != identityToIndex.end()) {
+			const UINT idx = it->second;
+			if (idx < entries.size() && entries[idx]->Matches(*patch.textureView)) {
+				handle.ptr = gpuStart + UINT64(firstSlot + idx) * stride;
+				ComPtr<ReservedSrvEntry> hit = entries[idx];
+				ReleaseSRWLockExclusive(&srwLock);
+				return hit;
+			}
+		}
 		const auto found = std::find_if(entries.begin(), entries.end(), [&](const auto &item) {
 			return item->Matches(*patch.textureView);
 		});
 		UINT index = static_cast<UINT>(found - entries.begin());
-		const UINT stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 		if (found == entries.end()) {
 			const auto idle = std::find_if(entries.begin(), entries.end(), [](const auto &item) { return item->CanReuse(); });
 			if (idle != entries.end())
 				index = static_cast<UINT>(idle - entries.begin());
-			else if (index >= capacity)
+			else if (index >= capacity) {
+				ReleaseSRWLockExclusive(&srwLock);
 				return {};
-			const auto cpu = heap->GetCPUDescriptorHandleForHeapStart();
+			}
+			const SIZE_T dstCpu = cpuStart ? cpuStart : heap->GetCPUDescriptorHandleForHeapStart().ptr;
 			ComPtr<ReservedSrvEntry> lease;
 			lease.Attach(new ReservedSrvEntry(*patch.textureView));
-			device->CopyDescriptorsSimple(1, {cpu.ptr + SIZE_T(firstSlot + index) * stride},
+			device->CopyDescriptorsSimple(1, {dstCpu + SIZE_T(firstSlot + index) * stride},
 				patch.replacementCpu, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 			if (idle != entries.end()) {
+				const UINT64 oldId = (*idle)->ViewIdentity();
+				if (const auto oldIt = identityToIndex.find(oldId); oldIt != identityToIndex.end() && oldIt->second == index)
+					identityToIndex.erase(oldIt);
 				retired = std::move(*idle);
 				*idle = std::move(lease);
 			} else {
 				entries.push_back(std::move(lease));
 				DX12DirectDraw::ObserveReservationUse(index + 1);
 			}
+			identityToIndex[id] = index;
 #ifdef PROJECTBUNNY_DX12_AUDIT
 			DX12DirectDraw::auditedSlotWrites.fetch_add(1, std::memory_order_relaxed);
 #endif
 			DX12_PROF_COUNT("Rm.DirectDrawSrvSlotWrites");
 		}
-		const auto gpu = heap->GetGPUDescriptorHandleForHeapStart();
-		handle.ptr = gpu.ptr + UINT64(firstSlot + index) * stride;
-		return entries[index];
+		const UINT64 gpuBase = gpuStart ? gpuStart : heap->GetGPUDescriptorHandleForHeapStart().ptr;
+		handle.ptr = gpuBase + UINT64(firstSlot + index) * stride;
+		ComPtr<ReservedSrvEntry> result = entries[index];
+		ReleaseSRWLockExclusive(&srwLock);
+		return result;
 	}
 
 private:
 	std::atomic<ULONG> references{1};
 	const UINT firstSlot;
 	const UINT capacity;
-	std::mutex mutex;
+	const SIZE_T cpuStart;
+	const UINT64 gpuStart;
+	std::atomic<UINT> cachedStride{0};
+	SRWLOCK srwLock;
 	std::vector<ComPtr<ReservedSrvEntry>> entries;
+	std::unordered_map<UINT64, UINT> identityToIndex;
 };
 
 ComPtr<ReservedSrvSlots> GetSlots(ID3D12DescriptorHeap *heap)
@@ -173,7 +295,7 @@ ComPtr<ReservedSrvSlots> GetSlots(ID3D12DescriptorHeap *heap)
 	if (auto slots = read())
 		return slots;
 	ComPtr<ReservedSrvSlots> slots;
-	slots.Attach(new ReservedSrvSlots(logicalCount, physicalCount - logicalCount));
+	slots.Attach(new ReservedSrvSlots(heap, logicalCount, physicalCount - logicalCount));
 	if (FAILED(heap->SetPrivateDataInterface(DirectHeapSlots, slots.Get())))
 		return {};
 	return slots;
@@ -214,12 +336,25 @@ void StoreDirectDrawTexturePatch(std::shared_ptr<DX12DirectDrawPatchList> &patch
 			[&](const auto &existing) { return KeyFor(existing) == key; });
 		if (found != patches->cend()) {
 			// The stage in the key identifies a layout-only patch. Reuse its
-			// immutable view only while the live heap and root table agree.
-			if (!repeatWork && found->binding.tableHeap == patch.binding.tableHeap &&
+			// immutable view without triggering COW when binding & target match exactly.
+			if (!repeatWork &&
+				found->binding.tableHeap == patch.binding.tableHeap &&
+				found->binding.rootParameterIndex == patch.binding.rootParameterIndex &&
+				found->binding.rangeIndex == patch.binding.rangeIndex &&
+				found->binding.descriptorOffset == patch.binding.descriptorOffset &&
+				found->binding.shaderRegister == patch.binding.shaderRegister &&
+				found->binding.registerSpace == patch.binding.registerSpace &&
 				found->binding.tableGpuStart.ptr == patch.binding.tableGpuStart.ptr &&
+				found->binding.tableCpuStart == patch.binding.tableCpuStart &&
+				found->binding.descriptorIncrement == patch.binding.descriptorIncrement &&
 				found->binding.shaderVisibility == patch.binding.shaderVisibility &&
-				found->textureView == patch.textureView && found->replacementCpu.ptr == patch.replacementCpu.ptr &&
-				found->replacementViewFormat == patch.replacementViewFormat) {
+				found->binding.rootDescriptor == patch.binding.rootDescriptor &&
+				found->binding.gpuVirtualAddress == patch.binding.gpuVirtualAddress &&
+				found->textureView.get() == patch.textureView.get() &&
+				found->replacementCpu.ptr == patch.replacementCpu.ptr &&
+				found->replacementViewFormat == patch.replacementViewFormat &&
+				found->layoutOnlyStage == patch.layoutOnlyStage &&
+				found->compute == patch.compute) {
 				DX12_PROF_COUNT("Rm.DirectDrawIdenticalTexturePatch");
 				return;
 			}
@@ -241,12 +376,14 @@ class Variant
 {
 public:
 	ID3D12PipelineState *original = nullptr;
+	ComPtr<ID3D12PipelineState> derivedOwner;
 	UINT64 originalIndex = 0;
 	UINT64 retirementVersion = 0;
 	ComPtr<ID3D12RootSignature> originalRoot;
 	ComPtr<ID3D12RootSignature> root;
 	ComPtr<ID3D12PipelineState> pso;
 	std::vector<SplitSlot> slots;
+	bool noOp = false;
 	const char *failure = "Rm.DirectDrawSrvUnknownVariantFailure";
 };
 
@@ -266,9 +403,19 @@ struct VisibleShader
 	D3D12_SHADER_BYTECODE bytecode;
 };
 
+enum class FixedRegisterStatus
+{
+	Supported,
+	Unused,
+	Rejected
+};
+
 // A table can be split across shader registers that are independently
 // declared. Resource arrays keep their original contiguous range.
-bool UsesOnlyFixedRegister(const D3D12_GRAPHICS_PIPELINE_STATE_DESC &pso, const SlotKey &key,
+// Registers not declared by any visible shader stage (for example t4..t6
+// inherited from SetTextures during a t3-only custom PS like RFXCaptureGlow)
+// are safely left unsplit instead of rejecting the whole DirectDraw batch.
+FixedRegisterStatus CheckFixedRegisterUsage(const D3D12_GRAPHICS_PIPELINE_STATE_DESC &pso, const SlotKey &key,
 	D3D12_SHADER_VISIBILITY visibility)
 {
 	bool declared = false;
@@ -283,13 +430,19 @@ bool UsesOnlyFixedRegister(const D3D12_GRAPHICS_PIPELINE_STATE_DESC &pso, const 
 			continue;
 		ComPtr<ID3D12ShaderReflection> reflection;
 		D3D12_SHADER_DESC shader{};
-		if (FAILED(Bunny::DX12CustomShaderCompile::Reflect(stage.bytecode.pShaderBytecode,
-				stage.bytecode.BytecodeLength, &reflection)) || FAILED(reflection->GetDesc(&shader)))
-			return false;
+		HRESULT reflHr = Bunny::DX12CustomShaderCompile::Reflect(stage.bytecode.pShaderBytecode,
+			stage.bytecode.BytecodeLength, &reflection);
+		if (FAILED(reflHr) || FAILED(reflHr = reflection->GetDesc(&shader))) {
+			DX12PerfDiag::variantBuildFailHr.store(static_cast<UINT64>(static_cast<uint32_t>(reflHr)), std::memory_order_relaxed);
+			DX12PerfDiag::variantBuildFailStage.store(static_cast<UINT64>(stage.visibility), std::memory_order_relaxed);
+			DX12PerfDiag::variantBuildFailReg.store(key.reg, std::memory_order_relaxed);
+			DX12PerfDiag::variantBuildFailTypeDim.store(0xFFFFu, std::memory_order_relaxed);
+			return FixedRegisterStatus::Rejected;
+		}
 		for (UINT index = 0; index < shader.BoundResources; ++index) {
 			D3D12_SHADER_INPUT_BIND_DESC binding{};
 			if (FAILED(reflection->GetResourceBindingDesc(index, &binding)))
-				return false;
+				return FixedRegisterStatus::Rejected;
 			const bool srv = binding.Type == D3D_SIT_TEXTURE || binding.Type == D3D_SIT_STRUCTURED ||
 				binding.Type == D3D_SIT_BYTEADDRESS;
 			if (!srv || binding.Space != key.space || binding.BindPoint > key.reg ||
@@ -297,18 +450,31 @@ bool UsesOnlyFixedRegister(const D3D12_GRAPHICS_PIPELINE_STATE_DESC &pso, const 
 				continue;
 			if (binding.BindCount != 1 || (layoutOnly &&
 				(binding.Type != D3D_SIT_TEXTURE || binding.Dimension != D3D_SRV_DIMENSION_TEXTURE2D ||
-				stage.visibility != key.layoutOnlyStage)))
-				return false;
+				stage.visibility != key.layoutOnlyStage))) {
+				DX12PerfDiag::variantBuildFailStage.store(
+					(static_cast<UINT64>(stage.visibility) << 16) | static_cast<UINT64>(key.layoutOnlyStage),
+					std::memory_order_relaxed);
+				DX12PerfDiag::variantBuildFailReg.store(key.reg, std::memory_order_relaxed);
+				DX12PerfDiag::variantBuildFailTypeDim.store(
+					(static_cast<UINT64>(binding.BindCount) << 32) |
+					(static_cast<UINT64>(binding.Type) << 16) |
+					static_cast<UINT64>(binding.Dimension),
+					std::memory_order_relaxed);
+				return FixedRegisterStatus::Rejected;
+			}
 			declared = true;
 		}
 	}
-	return declared || !layoutOnly;
+	if (declared || !layoutOnly)
+		return FixedRegisterStatus::Supported;
+	return FixedRegisterStatus::Unused;
 }
 
 struct ReservedRange
 {
 	D3D12_DESCRIPTOR_RANGE1 range{};
 	D3D12_SHADER_VISIBILITY visibility{};
+	bool unused = false;
 };
 
 void AppendSegment(std::vector<D3D12_DESCRIPTOR_RANGE1> &destination, D3D12_DESCRIPTOR_RANGE1 range,
@@ -346,9 +512,14 @@ bool SplitTable(const D3D12_ROOT_PARAMETER1 &source, UINT root,
 				key.reg < range.BaseShaderRegister ||
 				key.reg - range.BaseShaderRegister != key.offset - range.OffsetInDescriptorsFromTableStart)
 				return false;
-			if (!UsesOnlyFixedRegister(pso, key, source.ShaderVisibility)) {
+			const auto status = CheckFixedRegisterUsage(pso, key, source.ShaderVisibility);
+			if (status == FixedRegisterStatus::Rejected) {
 				variant.failure = "Rm.DirectDrawSrvShaderLayoutUnsupported";
 				return false;
+			}
+			if (status == FixedRegisterStatus::Unused) {
+				removed[i].unused = true;
+				continue;
 			}
 			const UINT offset = key.reg - range.BaseShaderRegister;
 			if (offset < start || offset >= range.NumDescriptors)
@@ -363,7 +534,8 @@ bool SplitTable(const D3D12_ROOT_PARAMETER1 &source, UINT root,
 	return true;
 }
 
-bool BuildVariant(ID3D12Device *device, DX12StoredPso &native, Variant &variant)
+bool BuildVariant(ID3D12Device *device, DX12StoredPso &native, Variant &variant,
+	Bunny::DX12ExtendedPipelineOverrides overrides = {})
 {
 	DX12_PROF_STAGE_SCOPE(DirectDrawBuildVariant);
 	variant.failure = "Rm.DirectDrawSrvMissingRootBlob";
@@ -394,8 +566,13 @@ bool BuildVariant(ID3D12Device *device, DX12StoredPso &native, Variant &variant)
 			return false;
 		parameter.DescriptorTable = {static_cast<UINT>(ranges[root].size()), ranges[root].data()};
 	}
+	bool anyUsedSlot = false;
 	for (size_t i = 0; i < variant.slots.size(); ++i) {
 		auto &slot = variant.slots[i];
+		if (removed[i].unused) {
+			slot.targetRoot = UINT_MAX;
+			continue;
+		}
 		if (slot.key.root >= source.NumParameters || removed[i].range.NumDescriptors != 1)
 			return false;
 		const auto &old = parameters[slot.key.root];
@@ -413,6 +590,13 @@ bool BuildVariant(ID3D12Device *device, DX12StoredPso &native, Variant &variant)
 		parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
 		parameter.ShaderVisibility = removed[i].visibility;
 		parameter.DescriptorTable = {1, &removed[i].range};
+		anyUsedSlot = true;
+	}
+	if (!anyUsedSlot) {
+		variant.noOp = true;
+		variant.root = variant.originalRoot;
+		variant.pso = variant.original;
+		return true;
 	}
 	UINT cost = 0;
 	for (const auto &parameter : parameters) {
@@ -433,74 +617,138 @@ bool BuildVariant(ID3D12Device *device, DX12StoredPso &native, Variant &variant)
 	variant.failure = "Rm.DirectDrawSrvRootSerializeFailed";
 	{
 		DX12_PROF_STAGE_SCOPE(DirectDrawCreateRootSignature);
-		if (FAILED(D3D12SerializeVersionedRootSignature(&split, &encoded, nullptr)) ||
-			FAILED(device->CreateRootSignature(native.graphicsDesc.NodeMask, encoded->GetBufferPointer(),
-				encoded->GetBufferSize(), IID_PPV_ARGS(&variant.root))))
+		HRESULT hr = D3D12SerializeVersionedRootSignature(&split, &encoded, nullptr);
+		if (SUCCEEDED(hr))
+			hr = device->CreateRootSignature(native.graphicsDesc.NodeMask, encoded->GetBufferPointer(),
+				encoded->GetBufferSize(), IID_PPV_ARGS(&variant.root));
+		if (FAILED(hr)) {
+			DX12PerfDiag::variantBuildFailHr.store(static_cast<UINT64>(static_cast<uint32_t>(hr)), std::memory_order_relaxed);
 			return false;
+		}
 	}
 	native.graphicsDesc.pRootSignature = variant.root.Get();
 	native.graphicsDesc.CachedPSO = {};
 	variant.failure = "Rm.DirectDrawSrvPsoCreateFailed";
 	DX12_PROF_STAGE_SCOPE(DirectDrawCreateGraphicsPipelineState);
-	return SUCCEEDED(DX12CreateDerivedGraphicsPipeline(native, native.graphicsDesc, variant.pso.GetAddressOf()));
+	const HRESULT psoHr = DX12CreateDerivedGraphicsPipeline(native, native.graphicsDesc, variant.pso.GetAddressOf(), overrides);
+	if (FAILED(psoHr)) {
+		DX12PerfDiag::variantBuildFailHr.store(static_cast<UINT64>(static_cast<uint32_t>(psoHr)), std::memory_order_relaxed);
+		return false;
+	}
+	return true;
 }
 
 std::mutex variantLock;
 std::vector<std::shared_ptr<Variant>> variants;
 UINT64 variantGeneration = 0;
 
-std::shared_ptr<const Variant> ResolveVariant(ID3D12Device *device, const CommandListBindingState &snapshot,
-	const std::vector<SlotKey> &keys, UINT64 generation)
+std::shared_ptr<const Variant> ResolveVariant(ID3D12Device *device,
+	ID3D12PipelineState *effectivePso, ID3D12RootSignature *originalRoot,
+	std::span<const SlotKey> keys, UINT64 generation, bool isDerivedCallerPso)
 {
 	DX12_PROF_STAGE_SCOPE(DirectDrawResolveVariant);
+	const UINT64 retirement = DX12PipelineRetirementVersion();
+	// Lock-free thread_local weak_ptr cache (holds zero strong D3D12 refs).
+	struct TlsVariantCache {
+		UINT64 generation = 0;
+		UINT64 retirement = 0;
+		std::vector<std::weak_ptr<const Variant>> items;
+	};
+	static thread_local TlsVariantCache tlsVariants;
+	if (tlsVariants.generation != generation || tlsVariants.retirement != retirement) {
+		tlsVariants.items.clear();
+		tlsVariants.generation = generation;
+		tlsVariants.retirement = retirement;
+	}
+	const auto matchesVariant = [&](const Variant &item) -> bool {
+		return item.original == effectivePso && item.originalRoot.Get() == originalRoot &&
+			item.slots.size() == keys.size() &&
+			std::equal(item.slots.begin(), item.slots.end(), keys.begin(), [](const auto &slot, const auto &key) {
+				return slot.key == key;
+			});
+	};
+	for (const auto &weak : tlsVariants.items) {
+		if (auto item = weak.lock()) {
+			if (matchesVariant(*item)) {
+				if (!item->pso)
+					CountDirectDrawRejection(item->failure);
+				return item->pso ? item : nullptr;
+			}
+		}
+	}
+	auto rememberTls = [&](const std::shared_ptr<const Variant> &v) {
+		if (!v)
+			return;
+		if (tlsVariants.items.size() >= 64)
+			tlsVariants.items.erase(tlsVariants.items.begin());
+		tlsVariants.items.push_back(v);
+	};
+
 	std::lock_guard lock(variantLock);
 	if (variantGeneration != generation) {
 		variants.clear();
 		variantGeneration = generation;
 	}
-	const UINT64 retirement = DX12PipelineRetirementVersion();
 	for (const auto &item : variants) {
-		if (item->original == snapshot.pipelineState && item->originalRoot.Get() == snapshot.graphicsRootSignature &&
-			item->slots.size() == keys.size() &&
-			std::equal(item->slots.begin(), item->slots.end(), keys.begin(), [](const auto &slot, const auto &key) {
-				return slot.key == key;
-			})) {
-			if (item->retirementVersion != retirement) {
-				if (item->originalIndex != DX12GetPipelineIndex(snapshot.pipelineState))
+		if (matchesVariant(*item)) {
+			if (!item->derivedOwner && item->retirementVersion != retirement) {
+				if (item->originalIndex != DX12GetPipelineIndex(effectivePso))
 					continue;
 				item->retirementVersion = retirement;
 			}
+			rememberTls(item);
 			if (!item->pso)
 				CountDirectDrawRejection(item->failure);
 			return item->pso ? item : nullptr;
 		}
 	}
 	DX12StoredPso native;
-	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
-	const auto found = gPsoRecords.find(snapshot.pipelineState);
-	if (found == gPsoRecords.end() || found->second.kind != DX12PsoKind::Graphics ||
-		found->second.vsBytecode.empty() ||
-		DX12WrapperRuntimeUtils::UnwrapRootSignature(found->second.graphicsRootSignature) != snapshot.graphicsRootSignature) {
+	Bunny::DX12ExtendedPipelineOverrides overrides{};
+	bool foundSource = false;
+	{
+		DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+		const auto found = gPsoRecords.find(effectivePso);
+		if (found != gPsoRecords.end() && found->second.kind == DX12PsoKind::Graphics &&
+			!found->second.vsBytecode.empty() &&
+			DX12WrapperRuntimeUtils::UnwrapRootSignature(found->second.graphicsRootSignature) == originalRoot) {
+			CopyPsoCreationSnapshot(found->second, &native);
+			foundSource = true;
+		}
 		ReleaseSRWLockShared(&gModLock);
-		CountDirectDrawRejection("Rm.DirectDrawSrvMissingGraphicsPso");
+	}
+	if (!foundSource && isDerivedCallerPso) {
+		if (DX12TryCopyDerivedCallerPsoSnapshot(effectivePso, &native, &overrides) &&
+			native.kind == DX12PsoKind::Graphics &&
+			!native.vsBytecode.empty() &&
+			DX12WrapperRuntimeUtils::UnwrapRootSignature(native.graphicsRootSignature) == originalRoot) {
+			foundSource = true;
+		}
+	}
+	if (!foundSource) {
+		CountDirectDrawRejection(isDerivedCallerPso ? "Rm.DirectDrawSrvMissingDerivedPso" : "Rm.DirectDrawSrvMissingGraphicsPso",
+			isDerivedCallerPso, static_cast<UINT>(keys.size()), keys.empty() ? UINT_MAX : keys[0].reg);
 		return {};
 	}
-	CopyPsoCreationSnapshot(found->second, &native);
-	ReleaseSRWLockShared(&gModLock);
 	auto variant = std::make_shared<Variant>();
-	variant->original = snapshot.pipelineState;
-	variant->originalIndex = DX12GetPipelineIndex(snapshot.pipelineState);
+	variant->original = effectivePso;
+	if (isDerivedCallerPso)
+		variant->derivedOwner = effectivePso;
+	variant->originalIndex = isDerivedCallerPso ? 0 : DX12GetPipelineIndex(effectivePso);
 	variant->retirementVersion = retirement;
-	variant->originalRoot = snapshot.graphicsRootSignature;
+	variant->originalRoot = originalRoot;
+	variant->slots.reserve(keys.size());
 	for (const auto &key : keys)
 		variant->slots.push_back({key});
-	if (!BuildVariant(device, native, *variant)) {
-		CountDirectDrawRejection(variant->failure);
+	if (!BuildVariant(device, native, *variant, overrides)) {
+		CountDirectDrawRejection(variant->failure, isDerivedCallerPso,
+			static_cast<UINT>(keys.size()), keys.empty() ? UINT_MAX : keys[0].reg,
+			static_cast<HRESULT>(static_cast<uint32_t>(DX12PerfDiag::variantBuildFailHr.load(std::memory_order_relaxed))));
 		variant->pso.Reset();
 	}
-	if (variants.size() >= 64)
+	if (variants.size() >= 256)
 		variants.erase(variants.begin());
 	variants.push_back(variant);
+	rememberTls(variant);
 	return variant->pso ? variant : nullptr;
 }
 
@@ -898,7 +1146,7 @@ void TraceDirectTexturePass(const DX12SimulateContext *state, UINT slot, D3D12_S
 	const char *result)
 {
 #if DX12_TIMING_BUILD
-	if (!state || !DX12DiagProf::Enabled())
+	if (!state || !DX12DiagProf::Enabled() || !DX12DiagLog::DebugEnabled())
 		return;
 	const auto generation = DX12ModGetReloadGenerationFast();
 	static thread_local UINT64 sampledGeneration = 0;
@@ -1075,12 +1323,25 @@ class DX12DirectDrawBatch
 {
 public:
 	bool tablesOnly = false;
+	size_t slotStride = 0;
 	std::shared_ptr<const Variant> pipeline;
 	ComPtr<ID3D12PipelineState> original;
 	std::vector<OriginalGraphicsTable> originalTables;
 	std::vector<RootDescriptorState> originalDescriptors;
 	std::vector<RootConstantsState> originalConstants;
-	std::vector<std::vector<D3D12_GPU_DESCRIPTOR_HANDLE>> replacements;
+	std::vector<D3D12_GPU_DESCRIPTOR_HANDLE> replacements;
+
+	void ResetForReuse()
+	{
+		tablesOnly = false;
+		slotStride = 0;
+		pipeline.reset();
+		original.Reset();
+		originalTables.clear();
+		originalDescriptors.clear();
+		originalConstants.clear();
+		replacements.clear();
+	}
 
 	void CaptureOriginalArguments(const CommandListBindingState &snapshot)
 	{
@@ -1091,6 +1352,29 @@ public:
 				originalDescriptors.push_back(snapshot.graphicsRootDescriptors[root]);
 			if (snapshot.graphicsRootConstants[root].valid)
 				originalConstants.push_back(snapshot.graphicsRootConstants[root]);
+		}
+	}
+
+	void CaptureOriginalArgumentsFromRuntime(const DX12SimulateContext &runtime)
+	{
+		unsigned long bit = 0;
+		UINT64 mask = runtime.graphicsRootTableValidMask;
+		while (_BitScanForward64(&bit, mask)) {
+			mask &= mask - 1;
+			if (bit < MaxRootParameters && runtime.graphicsRootTables[bit].valid)
+				originalTables.push_back({static_cast<UINT>(bit), runtime.graphicsRootTables[bit].baseDescriptor});
+		}
+		mask = runtime.graphicsRootDescriptorValidMask;
+		while (_BitScanForward64(&bit, mask)) {
+			mask &= mask - 1;
+			if (bit < MaxRootParameters && runtime.graphicsRootDescriptors[bit].valid)
+				originalDescriptors.push_back(runtime.graphicsRootDescriptors[bit]);
+		}
+		mask = runtime.graphicsRootConstantValidMask;
+		while (_BitScanForward64(&bit, mask)) {
+			mask &= mask - 1;
+			if (bit < MaxRootParameters && runtime.graphicsRootConstants[bit].valid)
+				originalConstants.push_back(runtime.graphicsRootConstants[bit]);
 		}
 	}
 
@@ -1267,8 +1551,57 @@ ComPtr<ID3D12Resource> DX12AuditAcquireRecordedStreamBuffer(ID3D12Device *device
 }
 #endif
 
+namespace {
+struct DirectDrawBatchPool
+{
+	static constexpr size_t kMaxPooledBatches = 64;
+	std::mutex mutex;
+	std::vector<std::unique_ptr<DX12DirectDrawBatch>> freeBatches;
+};
+
+const std::shared_ptr<DirectDrawBatchPool> &GetDirectDrawBatchPool()
+{
+	static const auto pool = std::make_shared<DirectDrawBatchPool>();
+	return pool;
+}
+
+std::shared_ptr<DX12DirectDrawBatch> AcquireDirectDrawBatch()
+{
+	const auto &pool = GetDirectDrawBatchPool();
+	std::unique_ptr<DX12DirectDrawBatch> item;
+	{
+		std::lock_guard<std::mutex> lock(pool->mutex);
+		if (!pool->freeBatches.empty()) {
+			item = std::move(pool->freeBatches.back());
+			pool->freeBatches.pop_back();
+		}
+	}
+	if (!item)
+		item = std::make_unique<DX12DirectDrawBatch>();
+	else
+		item->ResetForReuse();
+	std::weak_ptr<DirectDrawBatchPool> weakPool = pool;
+	return std::shared_ptr<DX12DirectDrawBatch>(
+		item.release(),
+		[weakPool](DX12DirectDrawBatch *ptr) {
+			if (!ptr)
+				return;
+			ptr->ResetForReuse();
+			if (auto p = weakPool.lock()) {
+				std::lock_guard<std::mutex> lock(p->mutex);
+				if (p->freeBatches.size() < DirectDrawBatchPool::kMaxPooledBatches) {
+					p->freeBatches.emplace_back(ptr);
+					return;
+				}
+			}
+			delete ptr;
+		});
+}
+}
+
 bool DX12PrepareDirectDrawBatch(ID3D12Device *device, ID3D12GraphicsCommandList *list,
-	std::span<const DX12DirectDrawPatches> patches, DX12OrderedDrawBatch &batch)
+	std::span<const DX12DirectDrawPatches> patches, DX12OrderedDrawBatch &batch,
+	ID3D12PipelineState *pipelineOverride)
 {
 	DX12_PROF_STAGE_SCOPE(DrawSrvPrepareDirectBatch);
 	const auto reject = [](const char *counter) {
@@ -1284,7 +1617,7 @@ bool DX12PrepareDirectDrawBatch(ID3D12Device *device, ID3D12GraphicsCommandList 
 		return reject("Rm.DirectDrawSrvNoRuntimeState");
 	if (runtime->boundReplacement)
 		return reject("Rm.DirectDrawSrvShaderReplacement");
-	if (!runtime->cbvSrvUavHeap)
+	if (!runtime->cbvSrvUavHeap || !runtime->graphicsRootSignature || !runtime->pipelineState)
 		return reject("Rm.DirectDrawSrvMissingBindings");
 	if (!runtime->cbvSrvUavHeapHasReservedSlots) {
 		if (runtime->cbvSrvUavHeap->GetDesc().NumDescriptors == D3D12_MAX_SHADER_VISIBLE_DESCRIPTOR_HEAP_SIZE_TIER_1)
@@ -1297,24 +1630,22 @@ bool DX12PrepareDirectDrawBatch(ID3D12Device *device, ID3D12GraphicsCommandList 
 	if (!observed.HasSignature(epoch) || !observed.heap)
 		return reject("Rm.DirectDrawSrvUnobservedTable");
 	const auto unobserved = runtime->graphicsRootTableValidMask & ~observed.roots;
-	static thread_local CommandListBindingState snapshot;
-	{
-		DX12_PROF_STAGE_SCOPE(DirectDrawSnapshotBindings);
-		if (!DX12BindingTracker::SnapshotBindingState(list, &snapshot) || !snapshot.pipelineState ||
-			!snapshot.cbvSrvUavHeap || !snapshot.graphicsRootSignature)
-			return reject("Rm.DirectDrawSrvMissingBindings");
-	}
+	ID3D12DescriptorHeap *const heap = runtime->cbvSrvUavHeap;
+	ID3D12RootSignature *const graphicsRootSig = runtime->graphicsRootSignature;
+	ID3D12PipelineState *const effectivePso = pipelineOverride ? pipelineOverride : runtime->pipelineState;
+	const bool isDerivedCallerPso = (pipelineOverride != nullptr && pipelineOverride != runtime->pipelineState);
 	ComPtr<ReservedSrvSlots> reserved;
 	{
 		DX12_PROF_STAGE_SCOPE(DirectDrawGetReservedSlots);
-		reserved = GetSlots(snapshot.cbvSrvUavHeap);
+		reserved = GetSlots(heap);
 	}
 	if (!reserved) {
-		if (snapshot.cbvSrvUavHeap->GetDesc().NumDescriptors == D3D12_MAX_SHADER_VISIBLE_DESCRIPTOR_HEAP_SIZE_TIER_1)
+		if (heap->GetDesc().NumDescriptors == D3D12_MAX_SHADER_VISIBLE_DESCRIPTOR_HEAP_SIZE_TIER_1)
 			DX12_PROF_COUNT("Rm.DirectDrawSrvUnreservedMillionSlotHeap");
 		return reject("Rm.DirectDrawSrvNoReservedHeap");
 	}
-	std::vector<SlotKey> keys;
+	static thread_local std::vector<SlotKey> keys;
+	keys.clear();
 	for (const auto &variant : patches) {
 		for (const auto &patch : variant) {
 			if (patch.compute || patch.binding.rootDescriptor ||
@@ -1322,79 +1653,268 @@ bool DX12PrepareDirectDrawBatch(ID3D12Device *device, ID3D12GraphicsCommandList 
 				return reject("Rm.DirectDrawSrvUnsupportedBinding");
 			if (!patch.textureView)
 				return reject("Rm.DirectDrawSrvMissingResource");
-			if (patch.binding.tableHeap != snapshot.cbvSrvUavHeap)
+			if (patch.binding.tableHeap != heap)
 				return reject("Rm.DirectDrawSrvHeapChanged");
 			if (unobserved & (UINT64{1} << patch.binding.rootParameterIndex))
 				return reject("Rm.DirectDrawSrvUnobservedTable");
-			const auto &table = snapshot.graphicsTables[patch.binding.rootParameterIndex];
+			const auto &table = runtime->graphicsRootTables[patch.binding.rootParameterIndex];
 			if (!table.valid || table.baseDescriptor.ptr != patch.binding.tableGpuStart.ptr)
 				return reject("Rm.DirectDrawSrvTableChanged");
 			keys.push_back(KeyFor(patch));
 		}
 	}
-	std::sort(keys.begin(), keys.end(), [](const auto &a, const auto &b) {
-		return std::tie(a.root, a.range, a.offset, a.reg, a.space, a.layoutOnlyStage) <
-			std::tie(b.root, b.range, b.offset, b.reg, b.space, b.layoutOnlyStage);
-	});
-	keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+	if (keys.size() > 1) {
+		std::sort(keys.begin(), keys.end(), [](const auto &a, const auto &b) {
+			return std::tie(a.root, a.range, a.offset, a.reg, a.space, a.layoutOnlyStage) <
+				std::tie(b.root, b.range, b.offset, b.reg, b.space, b.layoutOnlyStage);
+		});
+		keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+	}
 	if (keys.empty() || keys.size() > 64)
 		return reject("Rm.DirectDrawSrvInvalidSlotCount");
 	const UINT64 generation = DX12ModGetReloadGenerationFast();
-	auto pipeline = ResolveVariant(device, snapshot, keys, generation);
+	auto pipeline = ResolveVariant(device, effectivePso, graphicsRootSig, keys, generation, isDerivedCallerPso);
 	if (!pipeline) {
 		DX12_PROF_COUNT("Rm.DirectDrawSrvVariantUnavailable");
 		return false;
 	}
-	auto result = std::make_shared<DX12DirectDrawBatch>();
+	auto result = AcquireDirectDrawBatch();
 	result->pipeline = pipeline;
-	result->original = snapshot.pipelineState;
+	result->original = effectivePso;
+	if (pipeline->noOp) {
+		result->tablesOnly = true;
+		result->slotStride = 0;
+		batch.direct = std::move(result);
+#ifdef PROJECTBUNNY_DX12_AUDIT
+		DX12DirectDraw::auditedBatches.fetch_add(1, std::memory_order_relaxed);
+#endif
+		DX12_PROF_COUNT("Rm.DirectDrawSrvBatches");
+		return true;
+	}
 	if (unobserved) {
 		// A signature switch would replay tables last seen before F10.
 		// A validated one-slot table can be redirected in place without
 		// disturbing any of the game's other root arguments.
 		for (const auto &slot : pipeline->slots) {
+			if (slot.targetRoot == UINT_MAX)
+				continue;
 			if (slot.targetRoot != slot.key.root || slot.key.offset)
 				return reject("Rm.DirectDrawSrvUnobservedTable");
-			result->originalTables.push_back({slot.key.root, snapshot.graphicsTables[slot.key.root].baseDescriptor});
+			result->originalTables.push_back({slot.key.root, runtime->graphicsRootTables[slot.key.root].baseDescriptor});
 		}
 		result->tablesOnly = true;
 	}
-	result->replacements.resize(patches.size());
-	std::vector<ComPtr<ReservedSrvEntry>> slotLeases;
-	slotLeases.reserve(keys.size());
-	const UINT stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+	const size_t slotCount = pipeline->slots.size();
+	result->slotStride = slotCount;
+	result->replacements.resize(patches.size() * slotCount);
+	static thread_local std::vector<ComPtr<ReservedSrvEntry>> slotLeases;
+	slotLeases.clear();
+	struct ClearLeasesGuard {
+		std::vector<ComPtr<ReservedSrvEntry>> &v;
+		~ClearLeasesGuard() { v.clear(); }
+	} leasesGuard{slotLeases};
+	const UINT stride = reserved->Stride(device);
 	for (size_t draw = 0; draw < patches.size(); ++draw) {
-		for (const auto &slot : pipeline->slots) {
-			const auto &table = snapshot.graphicsTables[slot.key.root];
+		const size_t rowBase = draw * slotCount;
+		for (size_t s = 0; s < slotCount; ++s) {
+			const auto &slot = pipeline->slots[s];
+			if (slot.targetRoot == UINT_MAX) {
+				result->replacements[rowBase + s] = {0};
+				continue;
+			}
+			const auto &table = runtime->graphicsRootTables[slot.key.root];
 			D3D12_GPU_DESCRIPTOR_HANDLE handle{table.baseDescriptor.ptr + UINT64(slot.key.offset) * stride};
 			const auto patch = std::find_if(patches[draw].begin(), patches[draw].end(),
 				[&](const Patch &item) { return KeyFor(item) == slot.key; });
 			if (patch != patches[draw].end()) {
-				auto lease = reserved->Resolve(device, snapshot.cbvSrvUavHeap, *patch, handle);
+				auto lease = reserved->Resolve(device, heap, *patch, handle);
 				if (!lease)
 					return reject("Rm.DirectDrawSrvSlotUnavailable");
 				if (std::none_of(slotLeases.begin(), slotLeases.end(), [&](const auto &item) { return item.Get() == lease.Get(); }))
 					slotLeases.push_back(std::move(lease));
 			}
-			result->replacements[draw].push_back(handle);
+			result->replacements[rowBase + s] = handle;
 		}
 	}
 	if (!result->tablesOnly)
-		result->CaptureOriginalArguments(snapshot);
+		result->CaptureOriginalArgumentsFromRuntime(*runtime);
 	{
 		DX12_PROF_STAGE_SCOPE(DirectDrawRetainBindings);
-		RetainPreSkinDescriptorHeapForCommandList(list, snapshot.cbvSrvUavHeap);
-		DX12RetainRecordedPipelineObject(list, runtime, snapshot.cbvSrvUavHeap);
+		RetainPreSkinDescriptorHeapForCommandList(list, heap);
+		DX12RetainRecordedPipelineObject(list, runtime, heap);
 		for (const auto &lease : slotLeases)
 			RetainDirectDrawSlot(list, runtime, lease.Get());
 		DX12RetainRecordedPipelineObject(list, runtime, pipeline->root.Get());
 		DX12RetainRecordedPipelineObject(list, runtime, pipeline->pso.Get());
 	}
 	batch.direct = std::move(result);
+	DX12PerfDiag::directBatches.fetch_add(1, std::memory_order_relaxed);
+	if (isDerivedCallerPso)
+		DX12PerfDiag::directDerivedBatches.fetch_add(1, std::memory_order_relaxed);
 #ifdef PROJECTBUNNY_DX12_AUDIT
 	DX12DirectDraw::auditedBatches.fetch_add(1, std::memory_order_relaxed);
 #endif
 	DX12_PROF_COUNT("Rm.DirectDrawSrvBatches");
+	return true;
+}
+
+std::string DX12ModDirectDrawDiagJson(bool reset)
+{
+	std::string json = "{";
+	auto loadCounter = [reset](std::atomic<UINT64> &a) -> UINT64 {
+		return reset ? a.exchange(0, std::memory_order_relaxed) : a.load(std::memory_order_relaxed);
+	};
+	json += "\"direct_batches\":" + std::to_string(loadCounter(DX12PerfDiag::directBatches));
+	json += ",\"direct_derived_batches\":" + std::to_string(loadCounter(DX12PerfDiag::directDerivedBatches));
+	json += ",\"direct_scoped_attempts\":" + std::to_string(loadCounter(DX12PerfDiag::directScopedAttempts));
+	json += ",\"direct_scoped_success\":" + std::to_string(loadCounter(DX12PerfDiag::directScopedSuccess));
+	json += ",\"legacy_ordered_calls\":" + std::to_string(loadCounter(DX12PerfDiag::legacyOrderedCalls));
+	json += ",\"indep_cache\":{";
+	json += "\"hits\":" + std::to_string(loadCounter(DX12PerfDiag::indepCacheHits));
+	json += ",\"stores\":" + std::to_string(loadCounter(DX12PerfDiag::indepCacheStores));
+	json += ",\"valid_fails\":" + std::to_string(loadCounter(DX12PerfDiag::indepCacheValidFails));
+	json += ",\"rebind_fails\":" + std::to_string(loadCounter(DX12PerfDiag::indepCacheRebindFails));
+	json += ",\"blocked\":" + std::to_string(loadCounter(DX12PerfDiag::indepCacheBlocked));
+	json += ",\"last_block_line\":" + std::to_string(loadCounter(DX12PerfDiag::indepCacheLastBlockLine));
+	json += ",\"outer_skip\":" + std::to_string(loadCounter(DX12PerfDiag::indepCacheOuterSkip));
+	json += ",\"last_skip_mask\":" + std::to_string(loadCounter(DX12PerfDiag::indepCacheLastSkipMask));
+	json += "}";
+	char hexBuf[32]{};
+	std::snprintf(hexBuf, sizeof(hexBuf), "0x%08x",
+		static_cast<unsigned>(loadCounter(DX12PerfDiag::variantBuildFailHr)));
+	json += ",\"variant_fail_hr\":\"" + std::string(hexBuf) + "\"";
+	json += ",\"variant_fail_stage\":" + std::to_string(loadCounter(DX12PerfDiag::variantBuildFailStage));
+	json += ",\"variant_fail_reg\":" + std::to_string(loadCounter(DX12PerfDiag::variantBuildFailReg));
+	json += ",\"variant_fail_typedim\":" + std::to_string(loadCounter(DX12PerfDiag::variantBuildFailTypeDim));
+	json += ",\"rejections\":[";
+	{
+		std::lock_guard lock(gDirectDrawDiagMutex);
+		bool first = true;
+		for (const auto &[reason, entry] : gDirectDrawRejections) {
+			if (!first)
+				json += ",";
+			first = false;
+			char hrBuf[32]{};
+			std::snprintf(hrBuf, sizeof(hrBuf), "0x%08x", static_cast<unsigned>(entry.lastHr));
+			json += "{\"reason\":\"" + reason + "\",\"count\":" + std::to_string(entry.count) +
+				",\"derived\":" + std::to_string(entry.derivedCount) +
+				",\"slots\":" + std::to_string(entry.lastSlots) +
+				",\"reg\":" + std::to_string(entry.lastFirstReg) +
+				",\"hr\":\"" + std::string(hrBuf) + "\"}";
+		}
+		if (reset)
+			gDirectDrawRejections.clear();
+	}
+	json += "]";
+	DX12AppendVramDiagJson(json);
+	json += "}";
+	return json;
+}
+
+std::shared_ptr<DX12DirectDrawPatchList> DX12AcquireDirectDrawPatchList(
+	const DX12DirectDrawPatchList *copyFrom)
+{
+	const auto &pool = GetDirectDrawPatchListPool();
+	std::unique_ptr<DX12DirectDrawPatchList> list;
+	{
+		std::lock_guard<std::mutex> lock(pool->mutex);
+		if (!pool->freeLists.empty()) {
+			list = std::move(pool->freeLists.back());
+			pool->freeLists.pop_back();
+		}
+	}
+	if (!list) {
+		list = std::make_unique<DX12DirectDrawPatchList>();
+		if (!copyFrom)
+			list->reserve(DirectDrawPatchListPool::kInitialReserve);
+	}
+	if (copyFrom) {
+		list->reserve(copyFrom->size());
+		*list = *copyFrom;
+	} else {
+		list->clear();
+	}
+	std::weak_ptr<DirectDrawPatchListPool> weakPool = pool;
+	return std::shared_ptr<DX12DirectDrawPatchList>(
+		list.release(),
+		[weakPool](DX12DirectDrawPatchList *ptr) {
+			RecycleDirectDrawPatchList(weakPool, ptr);
+		});
+}
+
+bool DX12PrepareDirectDrawRunForIndices(ID3D12GraphicsCommandList *commandList,
+	const DX12ModIaReplacement &base, std::span<const size_t> drawIndices,
+	DX12OrderedDrawBatch &batch, ID3D12PipelineState *pipelineOverride, bool allowPipelineScope)
+{
+	if (!commandList || !DX12DirectDraw::reserveSlotsAtCreation.load(std::memory_order_relaxed) ||
+		commandList->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT ||
+		!DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvDirect) || drawIndices.empty())
+		return false;
+	const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(commandList);
+	if (!runtime || !runtime->cbvSrvUavHeapHasReservedSlots)
+		return false;
+	ComPtr<ID3D12Device> device;
+	device.Attach(AcquireModDevice(commandList));
+	if (!device)
+		return false;
+	const size_t count = drawIndices.size();
+	std::vector<std::vector<Patch>> merged;
+	if (!base.drawSrvPatches.empty())
+		merged.resize(count);
+	std::array<DX12DirectDrawPatches, 32> stackPatches{};
+	std::vector<DX12DirectDrawPatches> heapPatches;
+	DX12DirectDrawPatches *patchesPtr = stackPatches.data();
+	if (count > stackPatches.size()) {
+		heapPatches.resize(count);
+		patchesPtr = heapPatches.data();
+	}
+	bool anyPatch = false;
+	for (size_t i = 0; i < count; ++i) {
+		const size_t drawIdx = drawIndices[i];
+		if (drawIdx >= base.draws.size())
+			return false;
+		const auto &draw = base.draws[drawIdx];
+		if (draw.deferToRenderPassEnd || draw.clearRenderTarget || draw.inlineCustomDraw)
+			return false;
+		if (!allowPipelineScope) {
+			if (draw.requiresCallerPipeline || draw.callerPipeline || draw.blendFactorMask)
+				return false;
+		} else {
+			if (draw.callerRootSignature || !draw.graphicsRootCbvPatches.empty() ||
+				(draw.streamOutputOverride && draw.streamOutputOverride->Any()))
+				return false;
+		}
+		if (base.drawSrvPatches.empty()) {
+			if (draw.orderedSrvPatches && !draw.orderedSrvPatches->empty()) {
+				patchesPtr[i] = *draw.orderedSrvPatches;
+				anyPatch = true;
+			}
+		} else {
+			merged[i] = base.drawSrvPatches;
+			if (draw.orderedSrvPatches) {
+				for (const auto &patch : *draw.orderedSrvPatches) {
+					const auto binding = DX12DrawSrvReplacementUtils::BindingKey(patch.binding, patch.compute);
+					const auto existing = std::find_if(merged[i].begin(), merged[i].end(),
+						[binding](const auto &candidate) {
+							return DX12DrawSrvReplacementUtils::BindingKey(candidate.binding, candidate.compute) == binding;
+						});
+					if (existing == merged[i].end())
+						merged[i].push_back(patch);
+					else
+						*existing = patch;
+				}
+			}
+			patchesPtr[i] = merged[i];
+			if (!merged[i].empty())
+				anyPatch = true;
+		}
+	}
+	if (!anyPatch)
+		return false;
+	if (!DX12PrepareDirectDrawBatch(device.Get(), commandList,
+			std::span<const DX12DirectDrawPatches>(patchesPtr, count), batch, pipelineOverride))
+		return false;
+	DX12_PROF_COUNT("Rm.DirectDrawGroups");
 	return true;
 }
 
@@ -1442,13 +1962,19 @@ void DX12BindDirectDrawBatch(ID3D12GraphicsCommandList *list, const DX12DirectDr
 		batch.ApplyOriginalArguments(list);
 	}
 	DX12_PROF_STAGE_SCOPE(DirectDrawBindPatchedTables);
-	for (size_t i = 0; i < batch.pipeline->slots.size(); ++i) {
-		const auto gpu = batch.replacements[draw][i];
-		if (draw == 0 || gpu.ptr != batch.replacements[draw - 1][i].ptr) {
+	const size_t stride = batch.slotStride;
+	const size_t rowBase = draw * stride;
+	const size_t prevBase = draw ? (draw - 1) * stride : 0;
+	for (size_t i = 0; i < stride; ++i) {
+		const UINT targetRoot = batch.pipeline->slots[i].targetRoot;
+		if (targetRoot == UINT_MAX)
+			continue;
+		const auto gpu = batch.replacements[rowBase + i];
+		if (draw == 0 || gpu.ptr != batch.replacements[prevBase + i].ptr) {
 			DX12_PROF_COUNT("Rm.DirectDrawPatchedTableBindings");
 			if (DX12ProfilingHud::IsEnabled())
 				DX12ProfilingHud::AddModOpTextureOverride();
-			list->SetGraphicsRootDescriptorTable(batch.pipeline->slots[i].targetRoot, gpu);
+			list->SetGraphicsRootDescriptorTable(targetRoot, gpu);
 		}
 	}
 }

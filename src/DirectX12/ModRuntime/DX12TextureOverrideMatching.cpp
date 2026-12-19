@@ -1756,8 +1756,8 @@ static bool LowerSectionLess(const std::wstring &lhs, const std::wstring &rhs)
 {
 	const size_t shared = lhs.size() < rhs.size() ? lhs.size() : rhs.size();
 	for (size_t index = 0; index < shared; ++index) {
-		const wchar_t left = static_cast<wchar_t>(std::towlower(lhs[index]));
-		const wchar_t right = static_cast<wchar_t>(std::towlower(rhs[index]));
+		const wchar_t left = MigotoIniCommandListUtils::ToLowerChar(lhs[index]);
+		const wchar_t right = MigotoIniCommandListUtils::ToLowerChar(rhs[index]);
 		if (left != right)
 			return left < right;
 	}
@@ -1816,11 +1816,29 @@ bool FindTargetTextureOverride(
 				firstVertex,
 				firstIndex,
 				firstInstance);
+		auto filterPreSkinMatches = [&](std::vector<DX12TextureOverrideMatch> *list) {
+			if (!list || list->empty())
+				return;
+			list->erase(
+				std::remove_if(list->begin(), list->end(), [&](const DX12TextureOverrideMatch &m) {
+					return m.config && !DX12ModTextureOverrideMatchesPreSkinIdentity(
+						*m.config, iaState.vb0PreSkinProducerTag);
+				}),
+				list->end());
+		};
 		if (!trackRegionHashes) {
 			if (const auto *cached = FindCachedIaTargetTextureOverrides(cacheKey)) {
-				if (matches)
+				if (matches) {
 					*matches = *cached;
-				return !cached->empty();
+					filterPreSkinMatches(matches);
+					return !matches->empty();
+				}
+				for (const auto &m : *cached) {
+					if (!m.config || DX12ModTextureOverrideMatchesPreSkinIdentity(
+							*m.config, iaState.vb0PreSkinProducerTag))
+						return true;
+				}
+				return false;
 			}
 		}
 
@@ -1903,11 +1921,12 @@ bool FindTargetTextureOverride(
 			}
 		}
 		SortTextureOverrideMatches(&resolvedMatches);
+		if (!trackRegionHashes)
+			StoreIaTargetTextureOverrideCache(cacheKey, resolvedMatches);
+		filterPreSkinMatches(&resolvedMatches);
 		found = !resolvedMatches.empty();
 		if (matches)
-			*matches = resolvedMatches;
-		if (!trackRegionHashes)
-			StoreIaTargetTextureOverrideCache(cacheKey, std::move(resolvedMatches));
+			*matches = std::move(resolvedMatches);
 		return found;
 	}
 
@@ -1928,11 +1947,29 @@ bool FindTargetTextureOverride(
 				firstVertex,
 				firstIndex,
 				firstInstance);
+		auto filterPreSkinMatches = [&](std::vector<DX12TextureOverrideMatch> *list) {
+			if (!list || list->empty())
+				return;
+			list->erase(
+				std::remove_if(list->begin(), list->end(), [&](const DX12TextureOverrideMatch &m) {
+					return m.config && !DX12ModTextureOverrideMatchesPreSkinIdentity(
+						*m.config, iaState.vb0PreSkinProducerTag);
+				}),
+				list->end());
+		};
 		if (!trackRegionHashes) {
 			if (const auto *cached = FindCachedIaTargetTextureOverrides(cacheKey)) {
-				if (matches)
+				if (matches) {
 					*matches = *cached;
-				return !cached->empty();
+					filterPreSkinMatches(matches);
+					return !matches->empty();
+				}
+				for (const auto &m : *cached) {
+					if (!m.config || DX12ModTextureOverrideMatchesPreSkinIdentity(
+							*m.config, iaState.vb0PreSkinProducerTag))
+						return true;
+				}
+				return false;
 			}
 		}
 
@@ -2013,11 +2050,12 @@ bool FindTargetTextureOverride(
 			}
 		}
 		SortTextureOverrideMatches(&resolvedMatches);
+		if (!trackRegionHashes)
+			StoreIaTargetTextureOverrideCache(cacheKey, resolvedMatches);
+		filterPreSkinMatches(&resolvedMatches);
 		found = !resolvedMatches.empty();
 		if (matches)
-			*matches = resolvedMatches;
-		if (!trackRegionHashes)
-			StoreIaTargetTextureOverrideCache(cacheKey, std::move(resolvedMatches));
+			*matches = std::move(resolvedMatches);
 		return found;
 	}
 

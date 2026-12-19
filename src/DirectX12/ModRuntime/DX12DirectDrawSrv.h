@@ -7,12 +7,15 @@
 using DX12DirectDrawPatches = std::span<const DX12ModIaReplacement::DrawSrvTablePatch>;
 using DX12DirectDrawPatchList = std::vector<DX12ModIaReplacement::DrawSrvTablePatch>;
 
+std::shared_ptr<DX12DirectDrawPatchList> DX12AcquireDirectDrawPatchList(
+	const DX12DirectDrawPatchList *copyFrom = nullptr);
+
 inline DX12DirectDrawPatchList &DX12WriteDirectDrawPatches(std::shared_ptr<DX12DirectDrawPatchList> &patches)
 {
 	if (!patches)
-		patches = std::make_shared<DX12DirectDrawPatchList>();
+		patches = DX12AcquireDirectDrawPatchList(nullptr);
 	else if (patches.use_count() != 1)
-		patches = std::make_shared<DX12DirectDrawPatchList>(*patches);
+		patches = DX12AcquireDirectDrawPatchList(patches.get());
 	return *patches;
 }
 struct DX12DirectDrawPassLayout
@@ -40,7 +43,13 @@ bool DX12QueueDirectDrawTexture(ID3D12Device *device, ID3D12GraphicsCommandList 
 	std::shared_ptr<DX12DirectDrawPatchList> &patches, bool *outSlotAbsentInRoot = nullptr);
 bool DX12PrepareDirectDrawBatch(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	std::span<const DX12DirectDrawPatches> patches,
-	DX12OrderedDrawBatch &batch);
+	DX12OrderedDrawBatch &batch,
+	ID3D12PipelineState *pipelineOverride = nullptr);
+bool DX12PrepareDirectDrawRunForIndices(ID3D12GraphicsCommandList *commandList,
+	const DX12ModIaReplacement &base, std::span<const size_t> drawIndices,
+	DX12OrderedDrawBatch &batch,
+	ID3D12PipelineState *pipelineOverride = nullptr,
+	bool allowPipelineScope = false);
 bool DX12DirectDrawBatchBindsPipeline(const DX12DirectDrawBatch &batch);
 void DX12BindDirectDrawBatch(ID3D12GraphicsCommandList *list, const DX12DirectDrawBatch &batch, size_t draw);
 void DX12RestoreDirectDrawBatch(ID3D12GraphicsCommandList *list, const DX12DirectDrawBatch &batch);

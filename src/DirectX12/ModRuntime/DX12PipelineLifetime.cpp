@@ -12,6 +12,29 @@ struct RetiredPipeline {
 
 std::atomic<RetiredPipeline *> pending{nullptr};
 
+constexpr size_t kRetiredPipelineRingSize = 64;
+constexpr size_t kRetiredPipelineRingMask = kRetiredPipelineRingSize - 1;
+
+struct RetiredPipelineRingSlot {
+	std::atomic<UINT64> publishedSeq{0};
+	std::atomic<ID3D12PipelineState *> pipeline{nullptr};
+};
+
+// Ticket matches post-increment values of DX12PipelineRetirementGeneration (which starts at 1).
+std::atomic<UINT64> gRetiredPipelineRingTicket{2};
+RetiredPipelineRingSlot gRetiredPipelineRing[kRetiredPipelineRingSize];
+
+void RecordRetiredPipeline(ID3D12PipelineState *pipeline)
+{
+	const UINT64 seq = gRetiredPipelineRingTicket.fetch_add(1, std::memory_order_relaxed);
+	RetiredPipelineRingSlot &slot = gRetiredPipelineRing[seq & kRetiredPipelineRingMask];
+	slot.publishedSeq.store(0, std::memory_order_relaxed);
+	std::atomic_thread_fence(std::memory_order_release);
+	slot.pipeline.store(pipeline, std::memory_order_relaxed);
+	slot.publishedSeq.store(seq, std::memory_order_release);
+	DX12PipelineRetirementGeneration.fetch_add(1, std::memory_order_release);
+}
+
 class PipelineLifetime final : public Microsoft::WRL::RuntimeClass<
 	Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, IUnknown> {
 public:
@@ -24,12 +47,46 @@ public:
 			return;
 		// This can run under a driver or runtime lock. Allocate nothing and
 		// release no other COM objects from the native destruction path.
-		DX12PipelineRetirementGeneration.fetch_add(1, std::memory_order_release);
+		RecordRetiredPipeline(node->address);
 		node->next = pending.load(std::memory_order_relaxed);
 		while (!pending.compare_exchange_weak(node->next, node,
 			std::memory_order_release, std::memory_order_relaxed)) {}
 	}
 };
+}
+
+bool DX12TryReadRetiredPipelinesSince(
+	UINT64 sinceVersion,
+	UINT64 currentVersion,
+	ID3D12PipelineState **outPipelines,
+	size_t maxCount,
+	size_t *outCount)
+{
+	if (!outPipelines || !outCount)
+		return false;
+	*outCount = 0;
+	if (sinceVersion == 0 || currentVersion <= sinceVersion)
+		return false;
+	const UINT64 delta = currentVersion - sinceVersion;
+	if (delta > kRetiredPipelineRingSize || delta > maxCount)
+		return false;
+	if (gRetiredPipelineRingTicket.load(std::memory_order_acquire) != currentVersion + 1)
+		return false;
+	size_t count = 0;
+	for (UINT64 seq = sinceVersion + 1; seq <= currentVersion; ++seq) {
+		const RetiredPipelineRingSlot &slot = gRetiredPipelineRing[seq & kRetiredPipelineRingMask];
+		if (slot.publishedSeq.load(std::memory_order_acquire) != seq)
+			return false;
+		ID3D12PipelineState *pipeline = slot.pipeline.load(std::memory_order_relaxed);
+		std::atomic_thread_fence(std::memory_order_acquire);
+		if (slot.publishedSeq.load(std::memory_order_relaxed) != seq || !pipeline)
+			return false;
+		outPipelines[count++] = pipeline;
+	}
+	if (gRetiredPipelineRingTicket.load(std::memory_order_acquire) != currentVersion + 1)
+		return false;
+	*outCount = count;
+	return true;
 }
 
 // Called with the shader registry lock, before making the new index visible.
@@ -70,7 +127,7 @@ void DX12DiscardUntrackedPipeline(ID3D12PipelineState *pipeline, UINT64 index)
 {
 	if (!pipeline)
 		return;
-	DX12PipelineRetirementGeneration.fetch_add(1, std::memory_order_release);
+	RecordRetiredPipeline(pipeline);
 	ClearShaderOverrideNegativeCache();
 	RetirePipeline(pipeline, index);
 	DX12_LOG("DX12PipelineLifetime", "status=lifetime_unavailable,psoIndex=%llu",
