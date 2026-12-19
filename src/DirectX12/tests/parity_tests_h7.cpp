@@ -9871,6 +9871,267 @@ void TestH727OutputSoCheckTextureOverrideParity(ID3D12Device *device)
 	std::printf("PASS parity-h7-27-output-so-checktextureoverride\n");
 }
 
+void TestH730MatchTexturesTieAndPoolOptionsParity(ID3D12Device *device)
+{
+	H7GpuContext ctx(device);
+	const auto dir = std::filesystem::temp_directory_path() / "pb_dx12_h7_30_match_tex";
+	std::error_code ec;
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	// Root signature with 2 SRVs (t0, t1).
+	D3D12_DESCRIPTOR_RANGE srvRange{};
+	srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+	srvRange.NumDescriptors = 2;
+	srvRange.BaseShaderRegister = 0;
+	D3D12_ROOT_PARAMETER param{};
+	param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	param.DescriptorTable.NumDescriptorRanges = 1;
+	param.DescriptorTable.pDescriptorRanges = &srvRange;
+	param.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+	D3D12_ROOT_SIGNATURE_DESC rsDesc{ 1, &param, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+	ComPtr<ID3DBlob> rsBlob, rsErr;
+	H7CheckHr(D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, &rsErr), "H7-30 RS");
+	ComPtr<ID3D12RootSignature> gfxRs;
+	H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(), IID_PPV_ARGS(&gfxRs)), "H7-30 create RS");
+
+	auto vsBlob = CompileH7Shader(
+		"float4 main(uint id : SV_VertexID) : SV_Position {\n"
+		"  float2 p = float2((id << 1) & 2, id & 2);\n"
+		"  return float4(p * 2.0 - 1.0, 0.0, 1.0);\n"
+		"}\n", "main", "vs_5_0");
+	// Output R = t0.g, G = t1.g, B = t0.r, A = 1 so we observe both tied slots t0 and t1 independently.
+	auto psBlob = CompileH7Shader(
+		"Texture2D<float4> t0 : register(t0);\n"
+		"Texture2D<float4> t1 : register(t1);\n"
+		"float4 main() : SV_Target {\n"
+		"  float4 a = t0.Load(int3(0,0,0));\n"
+		"  float4 b = t1.Load(int3(0,0,0));\n"
+		"  return float4(a.g, b.g, a.r, 1.0);\n"
+		"}\n", "main", "ps_5_0");
+
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC gpd{};
+	gpd.pRootSignature = gfxRs.Get();
+	gpd.VS = { vsBlob->GetBufferPointer(), vsBlob->GetBufferSize() };
+	gpd.PS = { psBlob->GetBufferPointer(), psBlob->GetBufferSize() };
+	gpd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+	gpd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+	gpd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+	gpd.SampleMask = UINT_MAX;
+	gpd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+	gpd.NumRenderTargets = 1;
+	gpd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+	gpd.SampleDesc.Count = 1;
+	ComPtr<ID3D12PipelineState> pso;
+	H7CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&gpd, IID_PPV_ARGS(&pso)), "H7-30 PSO");
+	DX12PsoShaderInfo psoInfo{};
+	H7Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(pso.Get()), &psoInfo) && psoInfo.ps, "H7-30 ps hash");
+
+	auto writeDds = [](const std::filesystem::path &path, UINT w, UINT h, const std::vector<uint8_t> &rgba) {
+		std::vector<uint8_t> dds(128 + rgba.size(), 0);
+		dds[0] = 'D'; dds[1] = 'D'; dds[2] = 'S'; dds[3] = ' ';
+		auto putU32 = [&](size_t off, uint32_t v) { std::memcpy(dds.data() + off, &v, 4); };
+		putU32(4, 124);
+		putU32(8, 0x1007);
+		putU32(12, h);
+		putU32(16, w);
+		putU32(28, 1);
+		putU32(76, 32);
+		putU32(80, 0x41);
+		putU32(88, 32);
+		putU32(92, 0x000000FF);
+		putU32(96, 0x0000FF00);
+		putU32(100, 0x00FF0000);
+		putU32(104, 0xFF000000);
+		putU32(108, 0x1000);
+		std::memcpy(dds.data() + 128, rgba.data(), rgba.size());
+		std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+		H7Require(ofs.good(), "H7-30 open dds");
+		ofs.write(reinterpret_cast<const char *>(dds.data()), static_cast<std::streamsize>(dds.size()));
+	};
+
+	// 16x16 horizontal descending grayscale gradient -> exact 0xFFFFFFFFFFFFFFFF dHash on both t0 and t1 (tied dist = 0).
+	std::vector<uint8_t> gradPixels(16 * 16 * 4, 0);
+	for (UINT y = 0; y < 16; ++y) {
+		for (UINT x = 0; x < 16; ++x) {
+			const uint8_t v = static_cast<uint8_t>(255u - (x * 255u) / 15u);
+			const size_t idx = (y * 16u + x) * 4u;
+			gradPixels[idx + 0] = v;
+			gradPixels[idx + 1] = v;
+			gradPixels[idx + 2] = v;
+			gradPixels[idx + 3] = 255u;
+		}
+	}
+	writeDds(dir / L"grad_ref.dds", 16, 16, gradPixels);
+
+	// 2x2 solid green texture for FileTexturePool[0] (smaller than 8x8 RT so set_viewport is observable!).
+	std::vector<uint8_t> green2x2(2 * 2 * 4, 0);
+	for (size_t i = 0; i < 4; ++i) {
+		green2x2[i * 4 + 0] = 0;
+		green2x2[i * 4 + 1] = 255;
+		green2x2[i * 4 + 2] = 0;
+		green2x2[i * 4 + 3] = 255;
+	}
+	writeDds(dir / L"pool_green_2x2.dds", 2, 2, green2x2);
+
+	// Upload two identical 16x16 gradient textures for t0 and t1.
+	auto uploadGrad16 = [&](ID3D12Resource *dstTex) {
+		std::vector<uint8_t> pitched(16 * 256, 0);
+		for (UINT y = 0; y < 16; ++y)
+			std::memcpy(pitched.data() + y * 256u, gradPixels.data() + y * 64u, 64u);
+		auto up = CreateH7UploadBuffer(ctx.wrappedDevice.Get(), pitched.size(), pitched.data());
+		ctx.Reset();
+		D3D12_TEXTURE_COPY_LOCATION dstLoc{ dstTex, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, { 0 } };
+		D3D12_TEXTURE_COPY_LOCATION srcLoc{ up.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {} };
+		srcLoc.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, 16, 16, 1, 256 };
+		ctx.list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+		D3D12_RESOURCE_BARRIER b{};
+		b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		b.Transition = { dstTex, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE };
+		ctx.list->ResourceBarrier(1, &b);
+		ctx.ExecuteAndWait();
+	};
+	auto gradTex0 = CreateH7Texture2D(ctx.wrappedDevice.Get(), 16, 16, DXGI_FORMAT_R8G8B8A8_UNORM,
+		D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+	auto gradTex1 = CreateH7Texture2D(ctx.wrappedDevice.Get(), 16, 16, DXGI_FORMAT_R8G8B8A8_UNORM,
+		D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+	uploadGrad16(gradTex0.Get());
+	uploadGrad16(gradTex1.Get());
+
+	D3D12_DESCRIPTOR_HEAP_DESC hd{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+	ComPtr<ID3D12DescriptorHeap> srvHeap;
+	H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&srvHeap)), "H7-30 srv heap");
+	const UINT inc = ctx.wrappedDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+	auto srvCpu = srvHeap->GetCPUDescriptorHandleForHeapStart();
+	auto srvGpu = srvHeap->GetGPUDescriptorHandleForHeapStart();
+	D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+	srvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+	srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	srvDesc.Texture2D.MipLevels = 1;
+	ctx.wrappedDevice->CreateShaderResourceView(gradTex0.Get(), &srvDesc, srvCpu);
+	ctx.wrappedDevice->CreateShaderResourceView(gradTex1.Get(), &srvDesc, { srvCpu.ptr + inc });
+
+	// 8x8 render target.
+	auto rt = CreateH7Texture2D(ctx.wrappedDevice.Get(), 8, 8, DXGI_FORMAT_R8G8B8A8_UNORM,
+		D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+	D3D12_DESCRIPTOR_HEAP_DESC rtvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	ComPtr<ID3D12DescriptorHeap> rtvHeap;
+	H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHd, IID_PPV_ARGS(&rtvHeap)), "H7-30 rtv heap");
+	const auto rtvH = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+	ctx.wrappedDevice->CreateRenderTargetView(rt.Get(), nullptr, rtvH);
+
+	auto readPixelAt = [&](UINT x, UINT y) {
+		auto rb = CreateH7ReadbackBuffer(ctx.wrappedDevice.Get(), 8 * 256);
+		ctx.Reset();
+		D3D12_RESOURCE_BARRIER b1{};
+		b1.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		b1.Transition = { rt.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE };
+		ctx.list->ResourceBarrier(1, &b1);
+		D3D12_TEXTURE_COPY_LOCATION src{ rt.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, { 0 } };
+		D3D12_TEXTURE_COPY_LOCATION dst{ rb.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {} };
+		dst.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, 8, 8, 1, 256 };
+		ctx.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+		D3D12_RESOURCE_BARRIER b2{};
+		b2.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		b2.Transition = { rt.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET };
+		ctx.list->ResourceBarrier(1, &b2);
+		ctx.ExecuteAndWait();
+		std::array<uint8_t, 4> px{};
+		void *p = nullptr;
+		D3D12_RANGE rng{ 0, 8 * 256 };
+		H7CheckHr(rb->Map(0, &rng, &p), "H7-30 map rb");
+		std::memcpy(px.data(), static_cast<const uint8_t *>(p) + y * 256u + x * 4u, 4);
+		D3D12_RANGE empty{ 0, 0 };
+		rb->Unmap(0, &empty);
+		return px;
+	};
+
+	const auto iniPath = dir / L"d3dx.ini";
+	{
+		std::ostringstream ini;
+		ini << "[Rendering]\n"
+			<< "dhash_mip_size = 0\n"
+			<< "[Constants]\n"
+			<< "global $mode = 0\n"
+			<< "[ResourceRefGrad]\n"
+			<< "filename = grad_ref.dds\n"
+			<< "match_dhash = FFFFFFFFFFFFFFFF\n"
+			<< "match_confidence = 0.9\n"
+			<< "[PoolFile]\n"
+			<< "type = Texture2D\n"
+			<< "pool_index_type = ring\n"
+			<< "pool_size = 1\n"
+			<< "filename = pool_green_2x2.dds\n"
+			<< "[PoolEmpty]\n"
+			<< "type = Texture2D\n"
+			<< "pool_index_type = fifo\n"
+			<< "pool_size = 2\n"
+			<< "[ShaderOverrideMatchTie]\n"
+			<< "hash = " << HexHash64(psoInfo.ps) << "\n"
+			<< "if $mode == 0\n"
+			<< "  ps->MatchTextures(ResourceRefGrad) = set_viewport PoolFile[0]\n"
+			<< "else\n"
+			<< "  ps->MatchTextures(ResourceRefGrad) = PoolEmpty[99]\n"
+			<< "endif\n";
+		WriteH7TextFile(iniPath, ini.str());
+	}
+	LoadH7Ini(iniPath, "H7-30 load match textures ini");
+	DX12HotPathState::Update();
+
+	auto runDraw = [&]() {
+		ID3D12DescriptorHeap *heaps[] = { srvHeap.Get() };
+		const D3D12_VIEWPORT vp{ 0, 0, 8, 8, 0, 1 };
+		const D3D12_RECT sc{ 0, 0, 8, 8 };
+		const float black[4] = { 0, 0, 0, 1 };
+		ctx.Reset();
+		ctx.list->OMSetRenderTargets(1, &rtvH, FALSE, nullptr);
+		ctx.list->ClearRenderTargetView(rtvH, black, 0, nullptr);
+		ctx.list->RSSetViewports(1, &vp);
+		ctx.list->RSSetScissorRects(1, &sc);
+		ctx.list->SetDescriptorHeaps(1, heaps);
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->SetGraphicsRootSignature(gfxRs.Get());
+		ctx.list->SetPipelineState(pso.Get());
+		ctx.list->SetGraphicsRootDescriptorTable(0, srvGpu);
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.ExecuteAndWait();
+	};
+
+	// Mode 0: tied slots t0 & t1 both receive FileTexturePool[0] (2x2 green) AND set_viewport shrinks draw to 2x2!
+	runDraw();
+	{
+		const auto inside = readPixelAt(0, 0);
+		const auto outside = readPixelAt(6, 6);
+		H7Require(inside[0] == 255 && inside[1] == 255 && inside[2] == 0,
+			"H7-30 tied t0 and t1 both bound FileTexturePool[0] green texture (output yellow at 0,0)");
+		H7Require(outside[0] == 0 && outside[1] == 0 && outside[2] == 0,
+			"H7-30 set_viewport forwarded for FileTexturePool left pixel (6,6) outside 2x2 viewport untouched black");
+	}
+
+	// Mode 1: missing FIFO pool slot without unless_null clears both tied slots to null (0,0,0,1).
+	MigotoCommandVmUtils::SetGlobal(L"$mode", 1.0);
+	runDraw();
+	{
+		const auto px = readPixelAt(0, 0);
+		H7Require(px[0] == 0 && px[1] == 0 && px[2] == 0 && px[3] == 255,
+			"H7-30 missing pool slot without unless_null cleared both tied slots to null");
+	}
+
+	ctx.DumpDebugMessages();
+	H7Require(ctx.debugErrorCount == 0, "H7-30 WARP MatchTextures tie & pool copy options test had 0 debug errors");
+
+	ReloadEmptyH7Ini(dir);
+	DX12DHashResetDeviceContext();
+	DX12HotPathState::Update();
+	std::filesystem::remove_all(dir, ec);
+
+	std::printf("PASS parity-h7-30-match-textures-tie-and-pool-options\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -10030,6 +10291,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-27-output-so-checktextureoverride") == 0) {
 		TestH727OutputSoCheckTextureOverrideParity(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-30-match-textures-tie-and-pool-options") == 0) {
+		TestH730MatchTexturesTieAndPoolOptionsParity(device);
 		return true;
 	}
 	return false;

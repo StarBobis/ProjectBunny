@@ -4844,47 +4844,105 @@ public:
 		if (best > limit)
 			return;
 
+		// Collect all eligible tied slots first so we only resolve the source once (matching DX11
+		// and preventing side-effecting pool/self-slot sources from changing across tied slots).
+		UINT matchedSlots[128]{};
+		UINT matchedCount = 0;
 		for (UINT slot = 0; slot < 128; ++slot) {
-			if (distances[slot] != best || best > cache.bestHammingDistance[slot])
-				continue;
-			const Bunny::CommandListTarget target{
-				Bunny::CommandListTargetKind::ShaderResource, Bunny::CommandListShaderStage::Pixel, slot };
-			bool bound = false;
-			if (action.poolReference) {
-				if (DX12IsGeneralResourcePool(action.poolReference->source, mReloadGeneration)) {
-					std::wstring slotName;
-					if (DX12ResolveGeneralPoolSlotName(action.poolReference->source, action.iniNamespace,
-							mVm, mReloadGeneration, false, false, slotName)) {
-						bound = ApplySetDescriptorResourceAction(target, slotName, action.preserveSrvOnNull, action.copyOptions);
+			if (distances[slot] == best && best <= cache.bestHammingDistance[slot])
+				matchedSlots[matchedCount++] = slot;
+		}
+		if (matchedCount == 0)
+			return;
+
+		const bool wantSetViewport = Bunny::HasCopyOption(action.copyOptions, Bunny::ResourceCopyOptionFlags::SetViewport);
+		const bool wantNoViewCache = Bunny::HasCopyOption(action.copyOptions, Bunny::ResourceCopyOptionFlags::NoViewCache);
+		const auto slotCopyOptions = static_cast<Bunny::ResourceCopyOptionFlags>(
+			static_cast<uint32_t>(action.copyOptions) &
+			~static_cast<uint32_t>(Bunny::ResourceCopyOptionFlags::NoViewCache));
+
+		bool anyBound = false;
+		ID3D12Resource *viewportResource = nullptr;
+
+		if (action.poolReference) {
+			if (DX12IsGeneralResourcePool(action.poolReference->source, mReloadGeneration)) {
+				std::wstring slotName;
+				const bool resolved = DX12ResolveGeneralPoolSlotName(action.poolReference->source, action.iniNamespace,
+					mVm, mReloadGeneration, false, false, slotName);
+				if (resolved || !action.preserveSrvOnNull) {
+					const std::wstring effectiveName = resolved ? slotName : L"null";
+					if (wantNoViewCache && resolved && !slotName.empty())
+						DX12InvalidateLoadedResourceViews(slotName);
+					for (UINT i = 0; i < matchedCount; ++i) {
+						const UINT slot = matchedSlots[i];
+						const Bunny::CommandListTarget target{
+							Bunny::CommandListTargetKind::ShaderResource, Bunny::CommandListShaderStage::Pixel, slot };
+						if (ApplySetDescriptorResourceAction(target, effectiveName, action.preserveSrvOnNull, slotCopyOptions)) {
+							cache.bestHammingDistance[slot] = static_cast<uint8_t>(best);
+							anyBound = true;
+						}
 					}
-				} else {
-					std::shared_ptr<const DX12TextureView> single;
-					std::wstring label;
-					if (ReadPoolSingleTextureView(action.poolReference->source, action.iniNamespace, single, &label))
-						bound = ApplySetGraphicsSrvView(target, single, label, action.preserveSrvOnNull);
-				}
-			} else if (action.sourceTarget) {
-				std::shared_ptr<const DX12TextureView> single;
-				const bool read = ReadGraphicsTexture(*action.sourceTarget, single, action.sourceCopy, action.iniNamespace);
-				if (read || !action.preserveSrvOnNull) {
-					bound = ApplySetGraphicsSrvView(target, single, action.value, action.preserveSrvOnNull);
-					if (bound && Bunny::HasCopyOption(action.copyOptions, Bunny::ResourceCopyOptionFlags::SetViewport) &&
-						single && single->resource)
-						ApplySetViewportFromResource(single->resource.Get());
 				}
 			} else {
-				const auto ref = DX12ComputeResourceRef::Capture(action.resource);
-				if (action.preserveSrvOnNull && _wcsicmp(ref.view.c_str(), L"null") != 0 &&
-					_wcsicmp(ref.name.c_str(), L"null") == 0) {
-					bound = false;
-				} else {
-					bound = ApplySetDescriptorResourceAction(target, action.resource, action.preserveSrvOnNull, action.copyOptions);
+				std::shared_ptr<const DX12TextureView> single;
+				std::wstring label;
+				const bool read = ReadPoolSingleTextureView(action.poolReference->source, action.iniNamespace, single, &label);
+				if (read || !action.preserveSrvOnNull) {
+					if (single && single->resource)
+						viewportResource = single->resource.Get();
+					for (UINT i = 0; i < matchedCount; ++i) {
+						const UINT slot = matchedSlots[i];
+						const Bunny::CommandListTarget target{
+							Bunny::CommandListTargetKind::ShaderResource, Bunny::CommandListShaderStage::Pixel, slot };
+						if (ApplySetGraphicsSrvView(target, single, label, action.preserveSrvOnNull)) {
+							cache.bestHammingDistance[slot] = static_cast<uint8_t>(best);
+							anyBound = true;
+						}
+					}
 				}
 			}
-			if (bound) {
-				cache.bestHammingDistance[slot] = static_cast<uint8_t>(best);
-				MarkChanged();
+		} else if (action.sourceTarget) {
+			std::shared_ptr<const DX12TextureView> single;
+			const bool read = ReadGraphicsTexture(*action.sourceTarget, single, action.sourceCopy, action.iniNamespace);
+			if (read || !action.preserveSrvOnNull) {
+				if (single && single->resource)
+					viewportResource = single->resource.Get();
+				for (UINT i = 0; i < matchedCount; ++i) {
+					const UINT slot = matchedSlots[i];
+					const Bunny::CommandListTarget target{
+						Bunny::CommandListTargetKind::ShaderResource, Bunny::CommandListShaderStage::Pixel, slot };
+					if (ApplySetGraphicsSrvView(target, single, action.value, action.preserveSrvOnNull)) {
+						cache.bestHammingDistance[slot] = static_cast<uint8_t>(best);
+						anyBound = true;
+					}
+				}
 			}
+		} else {
+			const auto ref = DX12ComputeResourceRef::Capture(action.resource);
+			if (!(action.preserveSrvOnNull && _wcsicmp(ref.view.c_str(), L"null") != 0 &&
+				_wcsicmp(ref.name.c_str(), L"null") == 0)) {
+				if (wantNoViewCache && !action.resource.empty()) {
+					const std::wstring stripped = ResolveLocalResourceAlias(
+						Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(action.resource));
+					if (!stripped.empty() && !MigotoIniCommandListUtils::EqualsI(stripped, L"null"))
+						DX12InvalidateLoadedResourceViews(stripped);
+				}
+				for (UINT i = 0; i < matchedCount; ++i) {
+					const UINT slot = matchedSlots[i];
+					const Bunny::CommandListTarget target{
+						Bunny::CommandListTargetKind::ShaderResource, Bunny::CommandListShaderStage::Pixel, slot };
+					if (ApplySetDescriptorResourceAction(target, action.resource, action.preserveSrvOnNull, slotCopyOptions)) {
+						cache.bestHammingDistance[slot] = static_cast<uint8_t>(best);
+						anyBound = true;
+					}
+				}
+			}
+		}
+
+		if (anyBound) {
+			if (wantSetViewport && viewportResource)
+				ApplySetViewportFromResource(viewportResource);
+			MarkChanged();
 		}
 	}
 
