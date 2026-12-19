@@ -2842,6 +2842,7 @@ public:
 	}
 
 	void SavePostLocals(const Bunny::DynamicShaderDrawMatch &match,
+		Bunny::TextureOverridePostLocalsMap &&savedToLocals,
 		std::shared_ptr<const Bunny::DynamicShaderDrawMatch> &postMatch) const
 	{
 		std::shared_ptr<Bunny::DynamicShaderDrawMatch> saved;
@@ -2860,6 +2861,22 @@ public:
 			if (!section.empty())
 				locals.section.emplace(std::move(section));
 			locals.branches = std::move(frame.branchLocals);
+		}
+		bool hasAnyToLocals = false;
+		for (const auto &[cfg, entries] : savedToLocals) {
+			for (const auto &entry : entries) {
+				if (!entry.empty()) {
+					hasAnyToLocals = true;
+					break;
+				}
+			}
+			if (hasAnyToLocals)
+				break;
+		}
+		if (hasAnyToLocals) {
+			if (!saved)
+				saved = std::make_shared<Bunny::DynamicShaderDrawMatch>(match);
+			saved->textureOverridePostLocals = std::move(savedToLocals);
 		}
 		if (saved)
 			postMatch = std::move(saved);
@@ -2896,6 +2913,16 @@ void DX12CommandListExecutor::RunDynamicDrawPhase(const Bunny::DynamicShaderDraw
 	const DrawCommandFrames frameFor(mVm);
 	if (post && !match.postLocals.empty())
 		frameFor.RestorePostLocals(match);
+	Bunny::TextureOverridePostLocalsMap savedToLocals;
+	std::unordered_map<const Bunny::TextureOverrideConfig *, size_t> toLocalCursors;
+	PointerScope<Bunny::TextureOverridePostLocalsMap> writeToLocalsScope(
+		&mDynamicTextureOverridePostLocalsWrite, post ? nullptr : &savedToLocals);
+	PointerScope<const Bunny::TextureOverridePostLocalsMap> readToLocalsScope(
+		&mDynamicTextureOverridePostLocalsRead,
+		(post && !match.textureOverridePostLocals.empty()) ? &match.textureOverridePostLocals : nullptr);
+	PointerScope<std::unordered_map<const Bunny::TextureOverrideConfig *, size_t>> cursorToLocalsScope(
+		&mDynamicTextureOverridePostLocalCursors,
+		(post && !match.textureOverridePostLocals.empty()) ? &toLocalCursors : nullptr);
 	const auto apply = [&](auto &vm, const Bunny::CommandListAction &action) -> bool {
 		if (ApplyDx12CommandVmAction(vm, action, false, limits))
 			return true;
@@ -2957,8 +2984,8 @@ void DX12CommandListExecutor::RunDynamicDrawPhase(const Bunny::DynamicShaderDraw
 			[](const auto &) { return true; }, apply, 0, child))
 			stopped |= reachable;
 	}
-	if (!post && !match.postLocals.empty() && mReplacement)
-		frameFor.SavePostLocals(match, mReplacement->dynamicDrawPost);
+	if (!post && mReplacement && (!match.postLocals.empty() || !savedToLocals.empty()))
+		frameFor.SavePostLocals(match, std::move(savedToLocals), mReplacement->dynamicDrawPost);
 }
 
 static void AssignGameShaderVariable(const Bunny::GameShaderDrawBody &body,

@@ -465,6 +465,29 @@ public:
 		const DX12TextureOverrideMatch *mPrevious = nullptr;
 	};
 
+	template<class T>
+	class PointerScope
+	{
+	public:
+		PointerScope(T **slot, T *next)
+			: mSlot(slot),
+			  mPrevious(slot ? *slot : nullptr)
+		{
+			if (mSlot)
+				*mSlot = next;
+		}
+
+		~PointerScope()
+		{
+			if (mSlot)
+				*mSlot = mPrevious;
+		}
+
+	private:
+		T **mSlot = nullptr;
+		T *mPrevious = nullptr;
+	};
+
 	class CallerGraphicsScope
 	{
 	public:
@@ -2733,8 +2756,17 @@ public:
 						compiledPlanView->postCommandListPlan, depth + 1, true))
 					return false;
 			} else {
+				const std::unordered_map<std::wstring, double> *effectiveSeedLocals = seedLocals;
+				if (!effectiveSeedLocals && mDynamicTextureOverridePostLocalsRead && mDynamicTextureOverridePostLocalCursors) {
+					if (const auto it = mDynamicTextureOverridePostLocalsRead->find(config);
+						it != mDynamicTextureOverridePostLocalsRead->end()) {
+						size_t &cursor = (*mDynamicTextureOverridePostLocalCursors)[config];
+						if (cursor < it->second.size())
+							effectiveSeedLocals = &it->second[cursor++];
+					}
+				}
 				if (!config->actions.empty()) {
-					if (!RunActions(config->actions, depth, true, &match, nullptr, true, seedLocals, nullptr))
+					if (!RunActions(config->actions, depth, true, &match, nullptr, true, effectiveSeedLocals, nullptr))
 						return false;
 				}
 				if (!config->commandLists.main.empty()) {
@@ -2797,6 +2829,8 @@ public:
 				DX12_DIAG_ELAPSED_US(actionsBegin));
 			if (outSavedLocals)
 				*outSavedLocals = preSavedLocals;
+			else if (mSuppressQueuedTextureOverridePost && mDynamicTextureOverridePostLocalsWrite && match.postRuntimeEffect)
+				(*mDynamicTextureOverridePostLocalsWrite)[config].push_back(preSavedLocals);
 			QueuePostTextureOverride(match, preSavedLocals.empty() ? nullptr : &preSavedLocals);
 			if (!actionsCompleted)
 				return false;
@@ -3036,8 +3070,7 @@ public:
 			if (completed) {
 				for (size_t mi = 0; mi < matches.size(); ++mi) {
 					auto &match = matches[mi];
-					const auto *seed = perMatchLocals[mi].empty() ? nullptr : &perMatchLocals[mi];
-					if (!RunTextureOverride(match, depth + 1, true, true, seed, nullptr)) {
+					if (!RunTextureOverride(match, depth + 1, true, true, &perMatchLocals[mi], nullptr)) {
 						completed = false;
 						break;
 					}
@@ -6050,7 +6083,7 @@ public:
 			if (!mDescriptorTargetScratch.empty())
 				PrimeDescriptorTextureOverrideCacheForTargets(&mDescriptorTargetScratch);
 		}
-		CommandVmRunScope vmScope(&mVm, includePost, mReloadGeneration);
+		CommandVmRunScope vmScope(&mVm, includePost && !postOnly, mReloadGeneration);
 		const size_t baseLocalDepth = mVm.localScopes.size();
 		if (seedLocals && !seedLocals->empty() && !mVm.localScopes.empty()) {
 			auto &locals = mVm.localScopes.back();
@@ -6459,8 +6492,7 @@ public:
 						return false;
 				}
 				for (size_t mi = 0; mi < matches.size(); ++mi) {
-					const auto *seed = perMatchLocals[mi].empty() ? nullptr : &perMatchLocals[mi];
-					if (!RunTextureOverride(matches[mi], depth + 1, true, true, seed, nullptr))
+					if (!RunTextureOverride(matches[mi], depth + 1, true, true, &perMatchLocals[mi], nullptr))
 						return false;
 				}
 			} else {
@@ -8212,5 +8244,8 @@ public:
 		DX12TextureOverrideTargetCacheKey,
 		DX12TextureOverrideTargetCacheKeyHash> mCheckedTextureOverrideSlots;
 	const DX12TextureOverrideMatch *mCurrentThisMatch = nullptr;
+	Bunny::TextureOverridePostLocalsMap *mDynamicTextureOverridePostLocalsWrite = nullptr;
+	const Bunny::TextureOverridePostLocalsMap *mDynamicTextureOverridePostLocalsRead = nullptr;
+	std::unordered_map<const Bunny::TextureOverrideConfig *, size_t> *mDynamicTextureOverridePostLocalCursors = nullptr;
 	MigotoCommandVmUtils::State mVm;
 };

@@ -1522,7 +1522,8 @@ public:
 							return EvaluateTargetPoolIndex(name, dynOutOfRange);
 						if (member == L"lastframe") {
 							const std::wstring key = MigotoIniCommandListUtils::ToLower(name);
-							bool isIb, isVb, isStageSlot, isResource, isOutputOrSpecial, isCbv, isUav, isSrv;
+							bool isIb = false, isVb = false, isStageSlot = false, isResource = false,
+								isOutputOrSpecial = false, isCbv = false, isUav = false, isSrv = false;
 							uint32_t slot = 0;
 							SrvStage stage = SrvStage::Unknown;
 							if (key != L"null" && !ValidateGenericTargetName(key, isIb, isVb, isStageSlot, isResource, isOutputOrSpecial, slot, stage, isCbv, isUav, isSrv)) {
@@ -1530,8 +1531,23 @@ public:
 								return 0.0f;
 							}
 							if (mode == Mode::Validate) {
-								if (analysis)
+								if (analysis) {
 									analysis->Operator(member);
+									if (key != L"null" && isResource) {
+										analysis->plan.namedPropertiesAreMatchFormats = false;
+										auto &names = analysis->plan.namedResources;
+										if (std::find(names.begin(), names.end(), key) == names.end())
+											names.push_back(key);
+									}
+								}
+								if (key != L"null" && isResource && context.requireDeclaredVariables && context.resourceDeclared &&
+									!context.resourceDeclared(context.resourceContext, name, context.iniNamespace, false))
+									ok = false;
+								return 0.0f;
+							}
+							if (key != L"null" && isResource && context.resourceDeclared &&
+								!context.resourceDeclared(context.resourceContext, name, context.iniNamespace, false)) {
+								ok = false;
 								return 0.0f;
 							}
 							return -1.0f;
@@ -2543,7 +2559,7 @@ public:
 			// Keep the bound registry alive until the write is committed.
 			ExpressionParser parser(expression, context);
 			const float value = expression.empty() ? 0.f : parser.Parse(queuedPools);
-			if (parser.RejectedPoolOperand())
+			if (!parser.ok)
 				return;
 			// A callback may reload after reading a local or a literal. Check the
 			// queue's owner at commit even if this expression contains no getter.

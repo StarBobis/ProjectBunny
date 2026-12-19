@@ -43,9 +43,14 @@ struct DynamicShaderDrawRoot {
 	unsigned stages;
 };
 
+using TextureOverridePostLocalsMap = std::unordered_map<
+	const TextureOverrideConfig *,
+	std::vector<std::unordered_map<std::wstring, double>>>;
+
 struct DynamicShaderDrawMatch {
 	struct LocalFrame;
 	std::vector<LocalFrame> postLocals;
+	TextureOverridePostLocalsMap textureOverridePostLocals;
 	std::shared_ptr<const DynamicShaderDrawProgram> program;
 	std::vector<DynamicShaderDrawRoot> roots;
 	uint64_t generation = 0;
@@ -211,11 +216,10 @@ Lists CompilePhasedCommandLists(const IniDocument &ini, std::vector<std::wstring
 		body.sectionName = section->name;
 		std::vector<uint32_t> branches;
 		uint32_t localSlots = 0;
-		// Check named locals in source order before splitting phases, even
-		// when no global declaration table is available during compilation.
-		std::optional<CommandListDeclarations> scope;
-		if (name.starts_with(L"commandlist") || name.starts_with(L"builtincommandlist"))
-			scope.emplace(namedDeclarations);
+		// Check locals in source order before splitting phases across all sections,
+		// enforcing global declaration rules for named CommandList sections.
+		const bool namedList = name.starts_with(L"commandlist") || name.starts_with(L"builtincommandlist");
+		CommandListDeclarations scope(namedList ? namedDeclarations : nullptr);
 		for (auto entry : section->entries) {
 			const auto key = entry.hasEquals ? IniDocumentText::ToLower(entry.key) :
 				IniDocumentText::ToLower(IniDocumentText::Trim(entry.rawLine));
@@ -273,7 +277,9 @@ Lists CompilePhasedCommandLists(const IniDocument &ini, std::vector<std::wstring
 			// Inspect normalized source actions, before filtering or creating post imports.
 			if constexpr (!std::is_same_v<Inspect, std::nullptr_t>)
 				inspect(body, key, &action);
-			if (!acceptAction(action) || (scope && !scope->AcceptNamedAction(action, post)))
+			if (!acceptAction(action) ||
+				(namedList ? !scope.AcceptNamedAction(action, post)
+				           : (!(post && action.kind != Kind::LocalVariableAssignment) && !scope.Observe(action))))
 				continue;
 			// DX11 parses static global declarations before it splits commands into phases.
 			if (explicitPhase && action.kind == Kind::VariableAssignment &&
@@ -340,7 +346,7 @@ Lists CompilePhasedCommandLists(const IniDocument &ini, std::vector<std::wstring
 			const auto first = std::ranges::find(body.post, 0u, &CommandListAction::branchLocalSlot);
 			if (first == body.post.end())
 				body.post.clear();
-			else if (!scope && std::ranges::find(first, body.post.end(), body.sectionLocalSlot,
+			else if (!namedList && std::ranges::find(first, body.post.end(), body.sectionLocalSlot,
 				&CommandListAction::branchLocalSlot) == body.post.end())
 				body.post.erase(body.post.begin(), first);
 		}

@@ -7473,6 +7473,375 @@ void TestH712DumpOptionsAndPoolSelectSlotParity(ID3D12Device *device)
 	std::printf("PASS parity-h7-12-dump-options-and-pool-selectslot\n");
 }
 
+void TestH713LocalSemanticsAndLastframeParity(ID3D12Device *device)
+{
+	// 1. Parse-time checks: non-CommandList local redeclaration (ShaderOverride, TextureOverride,
+	//    ShaderRegex, Present) and CompilePhasedCommandLists + undeclared ResourceFoo->lastframe.
+	{
+		Bunny::IniDocument doc;
+		std::wstring iniText =
+			L"[Constants]\n"
+			L"global $g = 1\n"
+			L"[ResourceKnown]\n"
+			L"type = Buffer\n"
+			L"format = R32_FLOAT\n"
+			L"stride = 4\n"
+			L"data = R32_FLOAT 1.0\n"
+			L"[ShaderRegexH713]\n"
+			L"shader_model = ps_5_0\n"
+			L"local $rdup = 5\n"
+			L"local $rdup = 9\n"
+			L"if 1\n"
+			L"  local $rdup = 12\n"
+			L"  local $rarm = 3\n"
+			L"else\n"
+			L"  local $rarm = 4\n"
+			L"endif\n"
+			L"[ShaderOverrideH713Parse]\n"
+			L"hash = 123456789abcdef0\n"
+			L"local $sdup = 10\n"
+			L"local $sdup = 20\n"
+			L"post local $sdup = 30\n"
+			L"[TextureOverrideH713Parse]\n"
+			L"hash = 11223344\n"
+			L"local $tdup = 1\n"
+			L"local $tdup = 2\n"
+			L"if 1\n"
+			L"  local $tdup = 3\n"
+			L"endif\n"
+			L"[Present]\n"
+			L"local $pdup = 7\n"
+			L"local $pdup = 8\n";
+		H7Require(doc.Parse(iniText.c_str()), "H7-13 parse INI text");
+
+		Bunny::ShaderRegexMap regexes;
+		std::vector<std::wstring> warnings;
+		Bunny::MigotoShaderRegexParser::ParseSections(doc, &regexes, warnings);
+		H7Require(regexes.contains(L"ShaderRegexH713"), "H7-13 ShaderRegex parsed");
+		size_t rdupDecls = 0, rarmDecls = 0;
+		for (const auto &a : regexes.at(L"ShaderRegexH713").actions) {
+			if (a.kind == Bunny::CommandListActionKind::LocalVariableAssignment) {
+				const auto v = MigotoCommandVmUtils::ExtractVariableName(a.key);
+				if (v == L"$rdup") ++rdupDecls;
+				if (v == L"$rarm") ++rarmDecls;
+			}
+		}
+		H7Require(rdupDecls == 1, "H7-13 ShaderRegex rejects duplicate/nested local $rdup redeclaration");
+		H7Require(rarmDecls == 2, "H7-13 ShaderRegex allows sibling if/else local $rarm declarations");
+
+		Bunny::ShaderOverrideMap soMap;
+		Bunny::MigotoShaderOverrideParser::ParseSections(doc, &soMap, &warnings);
+		H7Require(soMap.contains(0x123456789abcdef0ull), "H7-13 ShaderOverride parsed");
+		size_t sdupDecls = 0;
+		for (const auto &a : soMap.at(0x123456789abcdef0ull).actions) {
+			if (a.kind == Bunny::CommandListActionKind::LocalVariableAssignment)
+				++sdupDecls;
+		}
+		H7Require(sdupDecls == 1, "H7-13 ShaderOverride rejects duplicate & post local redeclaration");
+
+		Bunny::TextureOverrideMap toMap;
+		Bunny::MigotoTextureOverrideParser::ParseSections(doc, &toMap, &warnings);
+		H7Require(toMap.contains(0x11223344u) && toMap.at(0x11223344u).size() == 1, "H7-13 TextureOverride parsed");
+		size_t tdupDecls = 0;
+		for (const auto &a : toMap.at(0x11223344u)[0].actions) {
+			if (a.kind == Bunny::CommandListActionKind::LocalVariableAssignment)
+				++tdupDecls;
+		}
+		H7Require(tdupDecls == 1, "H7-13 TextureOverride rejects duplicate & nested local redeclaration");
+
+		Bunny::CommandListMap clMap;
+		Bunny::MigotoCommandListParser::ParseSections(doc, &clMap);
+		H7Require(clMap.contains(L"Present"), "H7-13 Present parsed");
+		size_t pdupDecls = 0;
+		for (const auto &a : clMap.at(L"Present").actions) {
+			if (a.kind == Bunny::CommandListActionKind::LocalVariableAssignment)
+				++pdupDecls;
+		}
+		H7Require(pdupDecls == 1, "H7-13 Present rejects duplicate local redeclaration");
+
+		// Early-INI evaluation must reject ResourceKnown->lastframe.
+		MigotoCommandVmUtils::ExpressionContext earlyCtx{};
+		earlyCtx.iniEvaluation = MigotoCommandVmUtils::IniEvaluation::Setting;
+		MigotoCommandVmUtils::ExpressionParser earlyParser(L"ResourceKnown->lastframe", earlyCtx);
+		(void)earlyParser.Parse();
+		H7Require(!earlyParser.ok, "H7-13 early INI rejects ResourceKnown->lastframe");
+	}
+
+	// 2. Runtime WARP verification:
+	//    - DynamicShaderDrawMatch pre->post TextureOverride locals (both shader without own locals & with own locals,
+	//      plus multi-match FIFO order across ps-t0 & ps-t1, plus explicit post checktextureoverride isolation)
+	//    - Non-CommandList local redeclaration at runtime in ShaderOverride, TextureOverride, and Present
+	//    - Undeclared ResourceMissing->lastframe rejected while declared ResourceKnown->lastframe / null->lastframe / ps-t0->lastframe == -1
+	const auto dir = std::filesystem::temp_directory_path() / L"dx12_h7_13_locals_lastframe";
+	std::error_code ec;
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	H7GpuContext ctx(device);
+
+	const char *vsSrc =
+		"float4 main(uint id : SV_VertexID) : SV_Position {\n"
+		"  float2 p[3] = { float2(-1,-1), float2(-1,3), float2(3,-1) };\n"
+		"  return float4(p[id], 0, 1);\n"
+		"}\n";
+	const char *psA =
+		"Texture2D<float4> t0 : register(t0);\n"
+		"Texture2D<float4> t1 : register(t1);\n"
+		"float4 main() : SV_Target { return t0.Load(int3(0,0,0)) + t1.Load(int3(0,0,0)); }\n";
+	const char *psB =
+		"Texture2D<float4> t0 : register(t0);\n"
+		"Texture2D<float4> t1 : register(t1);\n"
+		"float4 main() : SV_Target { return t0.Load(int3(0,0,0)) * 0.5 + t1.Load(int3(0,0,0)) * 0.5; }\n";
+	const char *psC =
+		"Texture2D<float4> t0 : register(t0);\n"
+		"Texture2D<float4> t1 : register(t1);\n"
+		"float4 main() : SV_Target { return t0.Load(int3(0,0,0)) * 0.25 + t1.Load(int3(0,0,0)) * 0.75; }\n";
+	auto vsBlob = CompileH7Shader(vsSrc, "main", "vs_5_0");
+	auto psABlob = CompileH7Shader(psA, "main", "ps_5_0");
+	auto psBBlob = CompileH7Shader(psB, "main", "ps_5_0");
+	auto psCBlob = CompileH7Shader(psC, "main", "ps_5_0");
+
+	D3D12_DESCRIPTOR_RANGE srvRange{};
+	srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+	srvRange.NumDescriptors = 2;
+	srvRange.BaseShaderRegister = 0;
+	D3D12_ROOT_PARAMETER rp{};
+	rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	rp.DescriptorTable = { 1, &srvRange };
+	rp.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+	D3D12_ROOT_SIGNATURE_DESC rsd{};
+	rsd.NumParameters = 1;
+	rsd.pParameters = &rp;
+	ComPtr<ID3DBlob> rsBlob, rsErr;
+	H7CheckHr(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, &rsErr), "H7-13 serialize RS");
+	ComPtr<ID3D12RootSignature> rs;
+	H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(), IID_PPV_ARGS(&rs)), "H7-13 create RS");
+
+	auto makePso = [&](ID3DBlob *psBlob) {
+		D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+		pd.pRootSignature = rs.Get();
+		pd.VS = { vsBlob->GetBufferPointer(), vsBlob->GetBufferSize() };
+		pd.PS = { psBlob->GetBufferPointer(), psBlob->GetBufferSize() };
+		pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+		pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+		pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+		pd.SampleMask = UINT_MAX;
+		pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+		pd.NumRenderTargets = 1;
+		pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+		pd.SampleDesc.Count = 1;
+		ComPtr<ID3D12PipelineState> pso;
+		H7CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso)), "H7-13 create PSO");
+		return pso;
+	};
+	auto psoA = makePso(psABlob.Get());
+	auto psoB = makePso(psBBlob.Get());
+	auto psoC = makePso(psCBlob.Get());
+
+	DX12PsoShaderInfo infoA{}, infoB{}, infoC{};
+	H7Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(psoA.Get()), &infoA) && infoA.ps, "H7-13 psA hash");
+	H7Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(psoB.Get()), &infoB) && infoB.ps, "H7-13 psB hash");
+	H7Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(psoC.Get()), &infoC) && infoC.ps, "H7-13 psC hash");
+	H7Require(infoA.ps != infoB.ps && infoA.ps != infoC.ps && infoB.ps != infoC.ps, "H7-13 distinct PS hashes");
+
+	auto tex0 = CreateH7Texture2D(ctx.wrappedDevice.Get(), 8, 8, DXGI_FORMAT_R8G8B8A8_UNORM,
+		D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+	auto tex1 = CreateH7Texture2D(ctx.wrappedDevice.Get(), 8, 8, DXGI_FORMAT_R8G8B8A8_UNORM,
+		D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+	D3D12_DESCRIPTOR_HEAP_DESC srvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+	ComPtr<ID3D12DescriptorHeap> srvHeap;
+	H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&srvHd, IID_PPV_ARGS(&srvHeap)), "H7-13 srv heap");
+	const UINT srvInc = ctx.wrappedDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+	auto srvCpu0 = srvHeap->GetCPUDescriptorHandleForHeapStart();
+	auto srvCpu1 = D3D12_CPU_DESCRIPTOR_HANDLE{ srvCpu0.ptr + srvInc };
+	ctx.wrappedDevice->CreateShaderResourceView(tex0.Get(), nullptr, srvCpu0);
+	ctx.wrappedDevice->CreateShaderResourceView(tex1.Get(), nullptr, srvCpu1);
+
+	auto rt = CreateH7Texture2D(ctx.wrappedDevice.Get(), 8, 8, DXGI_FORMAT_R8G8B8A8_UNORM,
+		D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+	D3D12_DESCRIPTOR_HEAP_DESC rtvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	ComPtr<ID3D12DescriptorHeap> rtvHeap;
+	H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHd, IID_PPV_ARGS(&rtvHeap)), "H7-13 rtv heap");
+	auto rtvH = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+	ctx.wrappedDevice->CreateRenderTargetView(rt.Get(), nullptr, rtvH);
+
+	const auto iniPath = dir / L"d3dx.ini";
+	{
+		std::ostringstream ini;
+		ini << "[Constants]\n"
+			<< "global $mode = 1\n"
+			<< "global $idx = 0\n"
+			<< "global $to_post_seq = 0\n"
+			<< "global $to_dup_seen = 0\n"
+			<< "global $to_arm_else = 0\n"
+			<< "global $so_own_post = 0\n"
+			<< "global $so_dup_pre = 0\n"
+			<< "global $so_dup_post = 0\n"
+			<< "global $so_v_isolated = 0\n"
+			<< "global $dyn_no_loc_post = 0\n"
+			<< "global $pres_dup = 0\n"
+			<< "global $pres_else = 0\n"
+			<< "global $lf_known = 99\n"
+			<< "global $lf_missing = 77\n"
+			<< "global $lf_null = 99\n"
+			<< "global $lf_slot = 99\n"
+			<< "[ResourceKnownBuf]\n"
+			<< "type = Buffer\n"
+			<< "format = R32_FLOAT\n"
+			<< "stride = 4\n"
+			<< "data = R32_FLOAT 1.0\n"
+			<< "[TextureOverrideDynLoc]\n"
+			<< "match_width = 8\n"
+			<< "match_height = 8\n"
+			<< "$idx = $idx + 1\n"
+			<< "local $v = $idx * 10\n"
+			<< "local $v = 999\n"
+			<< "if 1\n"
+			<< "  local $v = 888\n"
+			<< "endif\n"
+			<< "$to_dup_seen = $v\n"
+			<< "if 0\n"
+			<< "  local $arm = 11\n"
+			<< "else\n"
+			<< "  local $arm = 37\n"
+			<< "  $to_arm_else = $arm\n"
+			<< "endif\n"
+			<< "post $to_post_seq = $to_post_seq * 100 + $v\n"
+			// ShaderOverride A: fallback path (QueuePostTextureOverride -> RunQueuedPostTextureOverride)
+			<< "[ShaderOverrideFallbackQueued]\n"
+			<< "hash = " << HexHash64(infoA.ps) << "\n"
+			<< "if $mode == 1\n"
+			<< "  checktextureoverride = ps-t0\n"
+			<< "  checktextureoverride = ps-t1\n"
+			<< "  $lf_known = ResourceKnownBuf->lastframe\n"
+			<< "  $lf_missing = ResourceMissingBuf->lastframe\n"
+			<< "  $lf_null = null->lastframe\n"
+			<< "  $lf_slot = ps-t0->lastframe\n"
+			<< "endif\n"
+			// ShaderOverride B: DynamicShaderDrawMatch WITH own locals + duplicate/post local rejection + checktextureoverride
+			<< "[ShaderOverrideDynWithLocals]\n"
+			<< "hash = " << HexHash64(infoB.ps) << "\n"
+			<< "if $mode == 1\n"
+			<< "  local $sdup = 15\n"
+			<< "  local $sdup = 99\n"
+			<< "  post local $sdup = 88\n"
+			<< "  $so_dup_pre = $sdup\n"
+			<< "  post $so_dup_post = $sdup\n"
+			<< "  local $own = 63\n"
+			<< "  local $v = 777\n"
+			<< "  checktextureoverride = ps-t0\n"
+			<< "  post $so_own_post = $own\n"
+			<< "  post $so_v_isolated = $v\n"
+			<< "endif\n"
+			// ShaderOverride C: DynamicShaderDrawMatch WITHOUT own locals (post phase only) + multi-slot checktextureoverride
+			<< "[ShaderOverrideDynNoOwnLocals]\n"
+			<< "hash = " << HexHash64(infoC.ps) << "\n"
+			<< "if $mode == 1\n"
+			<< "  checktextureoverride = ps-t0\n"
+			<< "  checktextureoverride = ps-t1\n"
+			<< "  post $dyn_no_loc_post = 1\n"
+			<< "endif\n"
+			<< "[Present]\n"
+			<< "local $pdup = 25\n"
+			<< "local $pdup = 99\n"
+			<< "$pres_dup = $pdup\n"
+			<< "if 0\n"
+			<< "  local $pbranch = 1\n"
+			<< "else\n"
+			<< "  local $pbranch = 41\n"
+			<< "  $pres_else = $pbranch\n"
+			<< "endif\n";
+		WriteH7TextFile(iniPath, ini.str());
+	}
+	LoadH7Ini(iniPath, "H7-13 load runtime ini");
+	DX12HotPathState::Update();
+
+	const D3D12_VIEWPORT vp{ 0, 0, 8, 8, 0, 1 };
+	const D3D12_RECT sc{ 0, 0, 8, 8 };
+	ID3D12DescriptorHeap *heaps[] = { srvHeap.Get() };
+
+	// Draw A: DynamicShaderDrawMatch with NO own locals + two checktextureoverride matches (ps-t0 -> 10, ps-t1 -> 20).
+	ctx.Reset();
+	ctx.list->OMSetRenderTargets(1, &rtvH, FALSE, nullptr);
+	ctx.list->RSSetViewports(1, &vp);
+	ctx.list->RSSetScissorRects(1, &sc);
+	ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	ctx.list->SetGraphicsRootSignature(rs.Get());
+	ctx.list->SetDescriptorHeaps(1, heaps);
+	ctx.list->SetGraphicsRootDescriptorTable(0, srvHeap->GetGPUDescriptorHandleForHeapStart());
+	ctx.list->SetPipelineState(psoA.Get());
+	ctx.list->DrawInstanced(3, 1, 0, 0);
+	ctx.ExecuteAndWait();
+
+	auto getG = [](const wchar_t *n) {
+		return MigotoCommandVmUtils::LookupVariable({}, n);
+	};
+	H7Require(getG(L"$to_dup_seen") == 20.0, "H7-13 TextureOverride rejected duplicate/nested local redeclaration ($v remained 20)");
+	H7Require(getG(L"$to_arm_else") == 37.0, "H7-13 TextureOverride sibling else-arm local declaration succeeded");
+	H7Require(getG(L"$to_post_seq") == 1020.0, "H7-13 DynamicShaderDrawMatch preserved TextureOverride pre->post locals in FIFO order (10 then 20 -> 1020)");
+	H7Require(getG(L"$lf_known") == -1.0, "H7-13 declared ResourceKnownBuf->lastframe == -1");
+	H7Require(getG(L"$lf_missing") == 77.0, "H7-13 undeclared ResourceMissingBuf->lastframe failed without overwriting $lf_missing");
+	H7Require(getG(L"$lf_null") == -1.0, "H7-13 null->lastframe == -1");
+	H7Require(getG(L"$lf_slot") == -1.0, "H7-13 ps-t0->lastframe == -1");
+
+	// Draw B: DynamicShaderDrawMatch WITH own locals + checktextureoverride on ps-t0 ($idx becomes 3 -> $v == 30).
+	MigotoCommandVmUtils::SetGlobal(L"$to_post_seq", 0.0);
+	ctx.Reset();
+	ctx.list->OMSetRenderTargets(1, &rtvH, FALSE, nullptr);
+	ctx.list->RSSetViewports(1, &vp);
+	ctx.list->RSSetScissorRects(1, &sc);
+	ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	ctx.list->SetGraphicsRootSignature(rs.Get());
+	ctx.list->SetDescriptorHeaps(1, heaps);
+	ctx.list->SetGraphicsRootDescriptorTable(0, srvHeap->GetGPUDescriptorHandleForHeapStart());
+	ctx.list->SetPipelineState(psoB.Get());
+	ctx.list->DrawInstanced(3, 1, 0, 0);
+	ctx.ExecuteAndWait();
+
+	H7Require(getG(L"$so_dup_pre") == 15.0 && getG(L"$so_dup_post") == 15.0,
+		"H7-13 dynamic ShaderOverride rejected duplicate and post local redeclaration");
+	H7Require(getG(L"$so_own_post") == 63.0,
+		"H7-13 dynamic ShaderOverride preserved its own pre->post local alongside TextureOverride locals");
+	H7Require(getG(L"$so_v_isolated") == 777.0,
+		"H7-13 TextureOverride post local $v did not clobber caller ShaderOverride local $v");
+	H7Require(getG(L"$to_post_seq") == 30.0,
+		"H7-13 dynamic ShaderOverride with own locals also preserved TextureOverride pre->post local (30)");
+
+	// Draw C: DynamicShaderDrawMatch WITHOUT own locals (post phase triggered by post $dyn_no_loc_post = 1)
+	//         matching ps-t0 ($idx=4 -> $v=40) and ps-t1 ($idx=5 -> $v=50) -> FIFO 4050.
+	MigotoCommandVmUtils::SetGlobal(L"$to_post_seq", 0.0);
+	ctx.Reset();
+	ctx.list->OMSetRenderTargets(1, &rtvH, FALSE, nullptr);
+	ctx.list->RSSetViewports(1, &vp);
+	ctx.list->RSSetScissorRects(1, &sc);
+	ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	ctx.list->SetGraphicsRootSignature(rs.Get());
+	ctx.list->SetDescriptorHeaps(1, heaps);
+	ctx.list->SetGraphicsRootDescriptorTable(0, srvHeap->GetGPUDescriptorHandleForHeapStart());
+	ctx.list->SetPipelineState(psoC.Get());
+	ctx.list->DrawInstanced(3, 1, 0, 0);
+	ctx.ExecuteAndWait();
+
+	H7Require(getG(L"$dyn_no_loc_post") == 1.0, "H7-13 DynamicShaderDrawMatch without own locals executed post phase");
+	H7Require(getG(L"$to_post_seq") == 4050.0,
+		"H7-13 DynamicShaderDrawMatch without own locals preserved TextureOverride pre->post locals in FIFO order (40 then 50 -> 4050)");
+
+	// Present non-CommandList local redeclaration check.
+	DX12PresentCall presCall{};
+	DX12ModRunPresentPhase(nullptr, presCall, false);
+	H7Require(getG(L"$pres_dup") == 25.0, "H7-13 [Present] rejected duplicate local redeclaration");
+	H7Require(getG(L"$pres_else") == 41.0, "H7-13 [Present] allowed sibling else-arm local declaration");
+
+	ctx.DumpDebugMessages();
+	H7Require(ctx.debugErrorCount == 0, "H7-13 WARP local semantics & lastframe test had 0 debug errors");
+
+	ReloadEmptyH7Ini(dir);
+	DX12HotPathState::Update();
+	std::filesystem::remove_all(dir, ec);
+
+	std::printf("PASS parity-h7-13-local-semantics-and-lastframe\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -7596,6 +7965,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-12-dump-options-and-pool-selectslot") == 0) {
 		TestH712DumpOptionsAndPoolSelectSlotParity(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-13-local-semantics-and-lastframe") == 0) {
+		TestH713LocalSemanticsAndLastframeParity(device);
 		return true;
 	}
 	return false;
