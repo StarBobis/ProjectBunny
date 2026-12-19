@@ -6693,7 +6693,10 @@ static float BufferViewProperty(const DX12BufferProperties &buffer, migoto::Reso
 	case migoto::ResourceProperty::ByteSize: return ResourcePropertyResult::BufferSize(buffer.byteWidth);
 	case migoto::ResourceProperty::Stride: return buffer.stride ? static_cast<float>(buffer.stride) : ResourcePropertyResult::UNKNOWN;
 	case migoto::ResourceProperty::Format: return ResourceFormatResult(buffer.format);
-	case migoto::ResourceProperty::Offset: return ResourcePropertyResult::UNKNOWN;
+	case migoto::ResourceProperty::Offset:
+	case migoto::ResourceProperty::MatchFormat:
+	case migoto::ResourceProperty::SourceStride:
+		return ResourcePropertyResult::UNKNOWN;
 	default: return ResourcePropertyResult::NOT_A_TEXTURE;
 	}
 }
@@ -6766,7 +6769,7 @@ float DX12ViewProperty(ID3D12Resource *resource, DXGI_FORMAT viewFormat, migoto:
 	if (!resource) {
 		if (property == migoto::ResourceProperty::BindFlags || property == migoto::ResourceProperty::Identity)
 			return 0.0f;
-		if (property == migoto::ResourceProperty::SourceStride)
+		if (property == migoto::ResourceProperty::SourceStride || property == migoto::ResourceProperty::MatchFormat)
 			return ResourcePropertyResult::UNKNOWN;
 		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
 	}

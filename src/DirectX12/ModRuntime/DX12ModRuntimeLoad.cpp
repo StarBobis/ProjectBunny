@@ -159,7 +159,8 @@ void FoldStaticShaderDrawAborts(const Bunny::IniDocument &ini, const std::vector
 
 std::shared_ptr<const Bunny::DynamicShaderDrawProgram> BuildPhasedShaderDraws(const Bunny::IniDocument &ini,
 	Bunny::ShaderOverrideMap &overrides, Bunny::ShaderRegexMap &regexes, const DX12CustomShaderElementMap &elements,
-	MigotoCommandVmUtils::GlobalVariables &declarations, const Bunny::CommandListProxyGraph &proxyGraph)
+	MigotoCommandVmUtils::GlobalVariables &declarations, const Bunny::CommandListProxyGraph &proxyGraph,
+	std::optional<unsigned> huntingMode = {})
 {
 	if (overrides.empty() && regexes.empty())
 		return {};
@@ -241,7 +242,7 @@ std::shared_ptr<const Bunny::DynamicShaderDrawProgram> BuildPhasedShaderDraws(co
 	program->dynamicRoots = std::move(postRoots);
 	program->proxySources = proxyGraph.sourcesByDestination;
 	program->lists = Bunny::CompilePhasedCommandLists<decltype(program->lists)>(ini, std::move(roots), true,
-		[](const auto &) { return true; }, [](const auto &) { return true; }, &declarations);
+		[](const auto &) { return true; }, [](const auto &) { return true; }, &declarations, nullptr, huntingMode);
 	const auto affected = FindDrawPhaseCallers(program->lists, std::move(delegated), &program->proxySources);
 	for (auto &[hash, config] : overrides) {
 		auto name = Bunny::IniDocumentText::ToLower(config.section);
@@ -4226,7 +4227,7 @@ bool DX12ModRuntimeLoad(
 	if (!presets.empty() || gameGraphics)
 		BindGraphicsShaderBodies(iniLoad.document, customShaderElements, gameGraphics, gameDeclarations, proxyGraph);
 	auto dynamicShaderDraws = BuildPhasedShaderDraws(iniLoad.document, shaderOverrides, shaderRegexes,
-		customShaderElements, gameDeclarations, proxyGraph);
+		customShaderElements, gameDeclarations, proxyGraph, huntingMode);
 	// Reflection and PSO creation share owned bytecode for this configuration.
 	Bunny::DX12CustomShaderCompile::SetIncludeMode(shaderFixes.includeMode);
 	Bunny::DX12CustomShaderCompile::ClearCache();

@@ -8016,7 +8016,7 @@ public:
 		}
 		if (action.kind == Bunny::CommandListActionKind::SetInputLayoutElement) {
 			observedDynamicCommandState = true;
-			if (mReplacement && mCommandList && mVm.Active() && action.inputLayout) {
+			if (!immediatePost && mReplacement && mCommandList && mVm.Active() && action.inputLayout) {
 				using Parser = MigotoCommandVmUtils::ExpressionParser;
 				Parser index(action.inputLayout->indexExpression, mVm.Context(action.iniNamespace), Parser::Mode::Validated);
 				const double value = index.Parse();

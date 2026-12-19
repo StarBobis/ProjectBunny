@@ -8538,6 +8538,262 @@ void TestH715ComputeOverridesAndCustomShaderParity(ID3D12Device *device)
 	std::printf("PASS parity-h7-15-compute-overrides-and-customshader\n");
 }
 
+void TestH717ExpressionPropertyEdgeParity(ID3D12Device *device)
+{
+	H7GpuContext ctx(device);
+	std::error_code ec;
+	const auto dir = std::filesystem::temp_directory_path() / "pb_dx12_h7_17_expr_prop";
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	// Build graphics PSO (VS with POSITION + COLOR -> PS sampling t0 buffer and outputting red)
+	// and compute PSO (CS sampling t0 buffer).
+	D3D12_DESCRIPTOR_RANGE srvRange{ D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0 };
+	D3D12_ROOT_PARAMETER rp{};
+	rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	rp.DescriptorTable = { 1, &srvRange };
+	rp.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+	D3D12_ROOT_SIGNATURE_DESC gfxRsDesc{ 1, &rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT };
+	ComPtr<ID3DBlob> rsBlob, errBlob;
+	H7CheckHr(D3D12SerializeRootSignature(&gfxRsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, &errBlob), "H7-17 gfx RS");
+	ComPtr<ID3D12RootSignature> gfxRs;
+	H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(), IID_PPV_ARGS(&gfxRs)), "H7-17 create gfx RS");
+
+	D3D12_ROOT_SIGNATURE_DESC csRsDesc{ 1, &rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+	ComPtr<ID3DBlob> csRsBlob;
+	H7CheckHr(D3D12SerializeRootSignature(&csRsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &csRsBlob, &errBlob), "H7-17 cs RS");
+	ComPtr<ID3D12RootSignature> csRs;
+	H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, csRsBlob->GetBufferPointer(), csRsBlob->GetBufferSize(), IID_PPV_ARGS(&csRs)), "H7-17 create cs RS");
+
+	auto vsBlob = CompileH7Shader(
+		"struct VSIn { float3 pos : POSITION; float4 col : COLOR; };\n"
+		"float4 main(VSIn i) : SV_Position { return float4(i.pos, 1.0); }\n", "main", "vs_5_0");
+	auto psBlob = CompileH7Shader(
+		"Buffer<float> t0 : register(t0);\n"
+		"float4 main() : SV_Target { return float4(1.0 + t0[0] * 0.0, 0.0, 0.0, 1.0); }\n", "main", "ps_5_0");
+	auto csBlob = CompileH7Shader(
+		"Buffer<float> t0 : register(t0);\n"
+		"[numthreads(1,1,1)] void main() { float x = t0[0]; }\n", "main", "cs_5_0");
+
+	D3D12_INPUT_ELEMENT_DESC elems[2]{};
+	elems[0] = { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 };
+	elems[1] = { "COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, D3D12_APPEND_ALIGNED_ELEMENT, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 };
+
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC gpd{};
+	gpd.pRootSignature = gfxRs.Get();
+	gpd.VS = { vsBlob->GetBufferPointer(), vsBlob->GetBufferSize() };
+	gpd.PS = { psBlob->GetBufferPointer(), psBlob->GetBufferSize() };
+	gpd.InputLayout = { elems, 2 };
+	gpd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+	gpd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+	gpd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+	gpd.SampleMask = UINT_MAX;
+	gpd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+	gpd.NumRenderTargets = 1;
+	gpd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+	gpd.SampleDesc.Count = 1;
+	ComPtr<ID3D12PipelineState> psoGfx;
+	H7CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&gpd, IID_PPV_ARGS(&psoGfx)), "H7-17 gfx PSO");
+	DX12PsoShaderInfo infoGfx{};
+	H7Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(psoGfx.Get()), &infoGfx) && infoGfx.ps, "H7-17 gfx ps hash");
+
+	D3D12_COMPUTE_PIPELINE_STATE_DESC cpd{ csRs.Get(), { csBlob->GetBufferPointer(), csBlob->GetBufferSize() } };
+	ComPtr<ID3D12PipelineState> psoCs;
+	H7CheckHr(ctx.wrappedDevice->CreateComputePipelineState(&cpd, IID_PPV_ARGS(&psoCs)), "H7-17 cs PSO");
+	DX12PsoShaderInfo infoCs{};
+	H7Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(psoCs.Get()), &infoCs) && infoCs.cs, "H7-17 cs hash");
+
+	// Game buffers: full-screen triangle VB (stride 28) + game SRV buffer (16B float).
+	const float verts[21] = {
+		-1.0f, -1.0f, 0.0f,  1, 0, 0, 1,
+		 3.0f, -1.0f, 0.0f,  1, 0, 0, 1,
+		-1.0f,  3.0f, 0.0f,  1, 0, 0, 1,
+	};
+	auto vbBuf = CreateH7UploadBuffer(ctx.wrappedDevice.Get(), sizeof(verts), verts);
+	const float srvData[4] = { 1.0f, 2.0f, 3.0f, 4.0f };
+	auto srvBuf = CreateH7UploadBuffer(ctx.wrappedDevice.Get(), sizeof(srvData), srvData);
+
+	D3D12_DESCRIPTOR_HEAP_DESC hd{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+	ComPtr<ID3D12DescriptorHeap> srvHeap;
+	H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&srvHeap)), "H7-17 srv heap");
+	D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+	srvDesc.Format = DXGI_FORMAT_R32_FLOAT;
+	srvDesc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+	srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	srvDesc.Buffer = { 0, 4, 0, D3D12_BUFFER_SRV_FLAG_NONE };
+	ctx.wrappedDevice->CreateShaderResourceView(srvBuf.Get(), &srvDesc, srvHeap->GetCPUDescriptorHandleForHeapStart());
+
+	auto rt = CreateH7Texture2D(ctx.wrappedDevice.Get(), 16, 16, DXGI_FORMAT_R8G8B8A8_UNORM,
+		D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+	D3D12_DESCRIPTOR_HEAP_DESC rtvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	ComPtr<ID3D12DescriptorHeap> rtvHeap;
+	H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHd, IID_PPV_ARGS(&rtvHeap)), "H7-17 rtv heap");
+	const auto rtvH = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+	ctx.wrappedDevice->CreateRenderTargetView(rt.Get(), nullptr, rtvH);
+
+	const auto iniPath = dir / L"d3dx.ini";
+	{
+		std::ostringstream ini;
+		ini << "[Constants]\n"
+			<< "global $dup_flag = 1\n"
+			<< "global $vb_mf = 0\n"
+			<< "global $vb_ss = 0\n"
+			<< "global $pst0_mf = 0\n"
+			<< "global $pst0_ss = 0\n"
+			<< "global $cst0_mf = 0\n"
+			<< "global $cst0_ss = 0\n"
+			<< "global $cs_pst0_flt = 99\n"
+			<< "global $cs_pst0_cand = 99\n"
+			<< "global $gfx_unbound_flt = 99\n"
+			<< "global $dup_a = 0\n"
+			<< "global $dup_b = 0\n"
+			<< "global $eo_post = 0\n"
+			<< "global $eo_pre = 0\n"
+			<< "global $run_pre_layout = 0\n"
+			<< "[ShaderOverrideGfxA]\n"
+			<< "hash = " << HexHash64(infoGfx.ps) << "\n"
+			<< "allow_duplicate_hash = $dup_flag\n"
+			<< "disable_scissor = 1 && $dup_flag\n"
+			<< "$dup_a = 1\n"
+			<< "$vb_mf = vb0->getmatchformat\n"
+			<< "$vb_ss = vb0->sourcestride\n"
+			<< "$pst0_mf = ps-t0->originalformat\n"
+			<< "$pst0_ss = ps-t0->sourcestride\n"
+			<< "$gfx_unbound_flt = ps-t5\n"
+			<< "if $run_pre_layout\n"
+			<< "  vb0->ElementOffset(COLOR, 0) = 16\n"
+			<< "  $eo_pre = vb0->ElementOffset(COLOR, 0)\n"
+			<< "endif\n"
+			<< "post vb0->ElementOffset(COLOR, 0) = 20\n"
+			<< "post $eo_post = vb0->ElementOffset(COLOR, 0)\n"
+			<< "[ShaderOverrideGfxB]\n"
+			<< "hash = " << HexHash64(infoGfx.ps) << "\n"
+			<< "allow_duplicate_hash = 1 + 1\n"
+			<< "$dup_b = 2\n"
+			<< "[ShaderOverrideCs]\n"
+			<< "hash = " << HexHash64(infoCs.cs) << "\n"
+			<< "$cst0_mf = cs-t0->getmatchformat\n"
+			<< "$cst0_ss = cs-t0->sourcestride\n"
+			<< "$cs_pst0_flt = ps-t0\n"
+			<< "$cs_pst0_cand = ps-t0->tocandidate\n";
+		WriteH7TextFile(iniPath, ini.str());
+	}
+	bool hasWarnings = false;
+	bool hasErrors = false;
+	std::wstring status;
+	H7Require(DX12ModRuntimeLoad(iniPath.c_str(), &status, &hasWarnings, &hasErrors, DX12ModLoadReason::UserReload),
+		"H7-17 load ini");
+	H7Require(!hasWarnings && !hasErrors, "H7-17 static expressions in allow_duplicate_hash and disable_scissor produced no warnings");
+	DX12ModRefreshRuntimeStateAfterReload();
+	DX12HotPathState::Update();
+
+	auto getG = [](const wchar_t *n) { return MigotoCommandVmUtils::LookupVariable({}, n); };
+	ID3D12DescriptorHeap *heaps[] = { srvHeap.Get() };
+	const D3D12_VERTEX_BUFFER_VIEW vbv{ vbBuf->GetGPUVirtualAddress(), sizeof(verts), 28 };
+	const D3D12_VIEWPORT vp{ 0, 0, 16, 16, 0, 1 };
+	const D3D12_RECT sc{ 0, 0, 4, 4 };
+	const float clearBlack[4] = { 0, 0, 0, 1 };
+
+	// Pass 1: Graphics draw (tests BufferViewProperty, static allow_duplicate_hash, static disable_scissor, post vb0->ElementOffset guard)
+	//         + Compute dispatch (tests cs-t0->getmatchformat/sourcestride and cross-stage ps-t0 filter returning -0.0f).
+	ctx.Reset();
+	ctx.list->ClearRenderTargetView(rtvH, clearBlack, 0, nullptr);
+	ctx.list->OMSetRenderTargets(1, &rtvH, FALSE, nullptr);
+	ctx.list->RSSetViewports(1, &vp);
+	ctx.list->RSSetScissorRects(1, &sc);
+	ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	ctx.list->IASetVertexBuffers(0, 1, &vbv);
+	ctx.list->SetGraphicsRootSignature(gfxRs.Get());
+	ctx.list->SetDescriptorHeaps(1, heaps);
+	ctx.list->SetGraphicsRootDescriptorTable(0, srvHeap->GetGPUDescriptorHandleForHeapStart());
+	ctx.list->SetPipelineState(psoGfx.Get());
+	ctx.list->DrawInstanced(3, 1, 0, 0);
+
+	ctx.list->SetComputeRootSignature(csRs.Get());
+	ctx.list->SetDescriptorHeaps(1, heaps);
+	ctx.list->SetComputeRootDescriptorTable(0, srvHeap->GetGPUDescriptorHandleForHeapStart());
+	ctx.list->SetPipelineState(psoCs.Get());
+	ctx.list->Dispatch(1, 1, 1);
+	ctx.ExecuteAndWait();
+
+	// 1. BufferViewProperty -> UNKNOWN (-1.0) on non-custom buffers (vb0, ps-t0, cs-t0).
+	H7Require(getG(L"$vb_mf") == -1.0 && getG(L"$vb_ss") == -1.0,
+		"H7-17 vb0->getmatchformat and vb0->sourcestride return UNKNOWN (-1)");
+	H7Require(getG(L"$pst0_mf") == -1.0 && getG(L"$pst0_ss") == -1.0,
+		"H7-17 ps-t0 buffer ->originalformat and ->sourcestride return UNKNOWN (-1)");
+	H7Require(getG(L"$cst0_mf") == -1.0 && getG(L"$cst0_ss") == -1.0,
+		"H7-17 cs-t0 buffer ->getmatchformat and ->sourcestride return UNKNOWN (-1)");
+
+	// 2. Cross-stage & unbound texture filters return -0.0f (not NaN); ->tocandidate returns +0.0f.
+	const float csPst0Flt = static_cast<float>(getG(L"$cs_pst0_flt"));
+	const float csPst0Cand = static_cast<float>(getG(L"$cs_pst0_cand"));
+	const float gfxUnboundFlt = static_cast<float>(getG(L"$gfx_unbound_flt"));
+	H7Require(!std::isnan(csPst0Flt) && csPst0Flt == 0.0f && std::signbit(csPst0Flt),
+		"H7-17 cross-stage ps-t0 filter in CS returns -0.0f instead of NaN");
+	H7Require(!std::isnan(csPst0Cand) && csPst0Cand == 0.0f && !std::signbit(csPst0Cand),
+		"H7-17 cross-stage ps-t0->tocandidate in CS returns +0.0f");
+	H7Require(!std::isnan(gfxUnboundFlt) && gfxUnboundFlt == 0.0f && std::signbit(gfxUnboundFlt),
+		"H7-17 unbound ps-t5 filter in GFX returns -0.0f");
+
+	// 3. Static allow_duplicate_hash merged both overrides & static disable_scissor painted outside {0,0,4,4} at (12,12).
+	H7Require(getG(L"$dup_a") == 1.0 && getG(L"$dup_b") == 2.0,
+		"H7-17 static expression allow_duplicate_hash merged both ShaderOverrides");
+	{
+		auto rb = CreateH7ReadbackBuffer(ctx.wrappedDevice.Get(), 4096);
+		ctx.Reset();
+		D3D12_RESOURCE_BARRIER b1{};
+		b1.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		b1.Transition = { rt.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE };
+		ctx.list->ResourceBarrier(1, &b1);
+		D3D12_TEXTURE_COPY_LOCATION src{ rt.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, { 0 } };
+		D3D12_TEXTURE_COPY_LOCATION dst{ rb.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {} };
+		dst.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, 16, 16, 1, 256 };
+		ctx.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+		D3D12_RESOURCE_BARRIER b2{};
+		b2.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		b2.Transition = { rt.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET };
+		ctx.list->ResourceBarrier(1, &b2);
+		ctx.ExecuteAndWait();
+		std::array<uint8_t, 4> pxOut{};
+		void *p = nullptr;
+		D3D12_RANGE rng{ 0, 4096 }, empty{ 0, 0 };
+		H7CheckHr(rb->Map(0, &rng, &p), "H7-17 map rb");
+		std::memcpy(pxOut.data(), static_cast<const uint8_t *>(p) + 12u * 256u + 12u * 4u, 4);
+		rb->Unmap(0, &empty);
+		H7Require(pxOut[0] == 255 && pxOut[1] == 0 && pxOut[2] == 0,
+			"H7-17 static expression disable_scissor = 1 && $dup_flag disabled scissor clipping at (12,12)");
+	}
+
+	// 4. post vb0->ElementOffset(COLOR, 0) = 20 ignored in post pass (stays 12), while pre-phase works (16).
+	H7Require(getG(L"$eo_post") == 12.0,
+		"H7-17 post vb0->ElementOffset did not mutate input layout in post pass");
+	MigotoCommandVmUtils::SetGlobal(L"$run_pre_layout", 1.0);
+	ctx.Reset();
+	ctx.list->OMSetRenderTargets(1, &rtvH, FALSE, nullptr);
+	ctx.list->RSSetViewports(1, &vp);
+	ctx.list->RSSetScissorRects(1, &sc);
+	ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	ctx.list->IASetVertexBuffers(0, 1, &vbv);
+	ctx.list->SetGraphicsRootSignature(gfxRs.Get());
+	ctx.list->SetDescriptorHeaps(1, heaps);
+	ctx.list->SetGraphicsRootDescriptorTable(0, srvHeap->GetGPUDescriptorHandleForHeapStart());
+	ctx.list->SetPipelineState(psoGfx.Get());
+	ctx.list->DrawInstanced(3, 1, 0, 0);
+	ctx.ExecuteAndWait();
+	H7Require(getG(L"$eo_pre") == 16.0, "H7-17 pre-phase vb0->ElementOffset(COLOR, 0) = 16 still applies");
+
+	ctx.DumpDebugMessages();
+	H7Require(ctx.debugErrorCount == 0, "H7-17 WARP expression/property edge parity test had 0 debug errors");
+
+	ReloadEmptyH7Ini(dir);
+	DX12HotPathState::Update();
+	std::filesystem::remove_all(dir, ec);
+
+	std::printf("PASS parity-h7-17-expression-property-edge-parity\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -8673,6 +8929,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-15-compute-overrides-and-customshader") == 0) {
 		TestH715ComputeOverridesAndCustomShaderParity(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-17-expression-property-edge-parity") == 0) {
+		TestH717ExpressionPropertyEdgeParity(device);
 		return true;
 	}
 	return false;

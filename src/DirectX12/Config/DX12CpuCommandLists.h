@@ -193,7 +193,7 @@ template<class Lists, class AcceptSection, class AcceptAction, class Inspect = s
 Lists CompilePhasedCommandLists(const IniDocument &ini, std::vector<std::wstring> queue,
 	bool runCustomShaders, const AcceptSection &acceptSection, const AcceptAction &acceptAction,
 	MigotoCommandVmUtils::GlobalVariables *namedDeclarations = nullptr,
-	const Inspect &inspect = nullptr)
+	const Inspect &inspect = nullptr, std::optional<unsigned> huntingMode = {})
 {
 	using Kind = CommandListActionKind;
 	const auto proxyGraph = CollectCommandListProxyGraph(ini);
@@ -255,11 +255,12 @@ Lists CompilePhasedCommandLists(const IniDocument &ini, std::vector<std::wstring
 				action.kind = Kind::HandlingAbort;
 			} else if (!explicitPhase && entry.hasEquals && name.starts_with(L"shaderoverride") &&
 				IniDocumentText::ToLower(entry.key) == L"disable_scissor") {
-				bool parsedDisable = false;
 				const std::wstring valLower = IniDocumentText::ToLower(IniDocumentText::Trim(entry.value));
-				if (!migoto::ReadIniBooleanAlias(valLower, parsedDisable))
+				const auto parsedDisable = MigotoCommandVmUtils::ReadStaticIniBoolean(
+					valLower, entry.iniNamespace, huntingMode, namedDeclarations);
+				if (!parsedDisable)
 					continue;
-				const wchar_t *builtIn = parsedDisable ?
+				const wchar_t *builtIn = *parsedDisable ?
 					L"BuiltInCustomShaderDisableScissorClipping" :
 					L"BuiltInCustomShaderEnableScissorClipping";
 				if (!MigotoCommandListParser::ParseActionFromEntry(L"run", builtIn, &action, &entry, section->name, &ini))

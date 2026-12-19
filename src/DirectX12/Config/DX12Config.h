@@ -3663,6 +3663,10 @@ inline void MigotoShaderOverrideParser::ParseSections(
 					allowDuplicateHash = 2;
 				} else if (migoto::ReadIniBooleanAlias(value, parsedBool)) {
 					allowDuplicateHash = parsedBool ? 1 : 0;
+				} else if (const auto parsedInt = MigotoCommandVmUtils::ReadStaticIniInteger(
+						value, entry.iniNamespace, context.huntingMode, context.declarations);
+					parsedInt && *parsedInt >= 0 && *parsedInt <= 2) {
+					allowDuplicateHash = *parsedInt;
 				} else if (warnings) {
 					warnings->push_back(entry.sourcePath + L":" + std::to_wstring(entry.lineNumber) +
 						L" invalid allow_duplicate_hash=" + entry.value);
@@ -3686,11 +3690,11 @@ inline void MigotoShaderOverrideParser::ParseSections(
 			}
 
 			if (key == L"disable_scissor") {
-				bool parsed = false;
 				const std::wstring value = IniDocumentText::ToLower(IniDocumentText::Trim(entry.value));
-				if (migoto::ReadIniBooleanAlias(value, parsed)) {
+				if (const auto parsed = MigotoCommandVmUtils::ReadStaticIniBoolean(
+						value, entry.iniNamespace, context.huntingMode, context.declarations)) {
 					hasDisableScissor = true;
-					disableScissor = parsed;
+					disableScissor = *parsed;
 					disableScissorEntry = entry;
 				} else if (warnings) {
 					warnings->push_back(entry.sourcePath + L":" + std::to_wstring(entry.lineNumber) +

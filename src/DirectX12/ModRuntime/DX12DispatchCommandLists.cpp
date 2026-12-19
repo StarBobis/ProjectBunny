@@ -532,7 +532,7 @@ public:
 	float TextureFilter(MigotoCommandVmUtils::SrvStage stage, UINT slot, bool candidateOnly)
 	{
 		if (stage != MigotoCommandVmUtils::SrvStage::Compute || shader || !plan.textureRules)
-			return candidateOnly ? 0.0f : std::numeric_limits<float>::quiet_NaN();
+			return candidateOnly ? 0.0f : -0.0f;
 		const Bunny::CommandListTarget target{Bunny::CommandListTargetKind::ShaderResource, stage, slot};
 		const DrawCallParameters call{DrawCall::Dispatch};
 		const DX12TextureFilterQuery query{*plan.textureRules, target, call, candidateOnly};

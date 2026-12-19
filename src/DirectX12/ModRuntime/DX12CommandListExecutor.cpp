@@ -1830,7 +1830,7 @@ float DX12CommandListExecutor::ReadTextureFilter(Bunny::CommandListShaderStage s
 	const auto &call = mVm.call;
 	const auto &snapshot = GetTextureOverrideRuntimeSnapshot();
 	if (!mCommandList || !snapshot)
-		return candidateOnly ? 0.0f : std::numeric_limits<float>::quiet_NaN();
+		return candidateOnly ? 0.0f : -0.0f;
 	if (stage == Bunny::CommandListShaderStage::Compute) {
 		const Bunny::CommandListTarget target{Bunny::CommandListTargetKind::ShaderResource, stage, slot};
 		const DX12TextureFilterQuery query{*snapshot, target, call, candidateOnly};
@@ -1841,7 +1841,7 @@ float DX12CommandListExecutor::ReadTextureFilter(Bunny::CommandListShaderStage s
 		return query.Observed(mDevice, mCommandList);
 	}
 	if (call.type == DrawCall::Invalid || call.type == DrawCall::Dispatch || call.type == DrawCall::DispatchIndirect)
-		return candidateOnly ? 0.0f : std::numeric_limits<float>::quiet_NaN();
+		return candidateOnly ? 0.0f : -0.0f;
 
 	const Bunny::CommandListTarget target{Bunny::CommandListTargetKind::ShaderResource, stage, slot};
 	const DX12TextureFilterQuery query{*snapshot, target, call, candidateOnly};
