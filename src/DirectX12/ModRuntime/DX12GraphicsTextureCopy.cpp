@@ -112,7 +112,8 @@ D3D12_RESOURCE_BARRIER Transition(ID3D12Resource *resource, UINT subresource,
 }
 
 bool SourceBarriers(ID3D12Device *device, const DX12TextureView &source, const D3D12_RESOURCE_DESC &desc,
-	const DX12TextureTransitions &states, D3D12_RESOURCE_STATES required, std::vector<D3D12_RESOURCE_BARRIER> &barriers)
+	const DX12TextureTransitions &states, bool localStatesCurrent, D3D12_RESOURCE_STATES required,
+	std::vector<D3D12_RESOURCE_BARRIER> &barriers)
 {
 	if (!source.gameAllocation)
 		return true; // Owned snapshots keep the read states needed to copy or resolve them.
@@ -122,10 +123,25 @@ bool SourceBarriers(ID3D12Device *device, const DX12TextureView &source, const D
 	const UINT slices = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : desc.DepthOrArraySize;
 	const UINT count = slices * desc.MipLevels * format.PlaneCount;
 	// DX11 copies the complete resource, including subresources outside the source SRV.
+	D3D12_RESOURCE_STATES globalTrackedState = D3D12_RESOURCE_STATE_COMMON;
+	bool hasGlobalReadState = false;
+	bool queriedGlobal = false;
 	for (UINT sub = 0; sub < count; ++sub) {
 		D3D12_RESOURCE_STATES before;
-		if (!states.Find(source.gameAllocation, sub, before))
-			return false;
+		if (!localStatesCurrent || !states.Find(source.gameAllocation, sub, before)) {
+			if (!queriedGlobal) {
+				queriedGlobal = true;
+				bool known = false, barrierTracked = false;
+				if (DX12GetResourceCurrentState(source.resource.Get(), &globalTrackedState, &known, &barrierTracked) &&
+					known && barrierTracked &&
+					(globalTrackedState & ~D3D12_RESOURCE_STATE_GENERIC_READ) == 0) {
+					hasGlobalReadState = true;
+				}
+			}
+			if (!hasGlobalReadState)
+				return false;
+			before = globalTrackedState;
+		}
 		if (!(before & required))
 			barriers.push_back(Transition(source.resource.Get(), sub, before, required));
 	}
@@ -448,9 +464,9 @@ std::shared_ptr<const DX12TextureView> DX12DrawTextureCaptureUtils::Copy(ID3D12D
 	auto *state = DX12CommandListRuntime::GetStatePtrFast(list);
 	if (!state)
 		return {};
-	if (operation != DX12GraphicsTextureSource::Operation::CopyDesc &&
-		(!state->independentComputeAllowed || (source.gameAllocation && state->computeBufferStateGeneration != generation)))
+	if (operation != DX12GraphicsTextureSource::Operation::CopyDesc && !state->independentComputeAllowed)
 		return {};
+	const bool localStatesCurrent = state->computeBufferStateGeneration == generation;
 	auto desc = source.resource->GetDesc();
 	if (operation == DX12GraphicsTextureSource::Operation::CopyDesc) {
 		desc.Alignment = 0;
@@ -484,7 +500,7 @@ std::shared_ptr<const DX12TextureView> DX12DrawTextureCaptureUtils::Copy(ID3D12D
 	if (resolve && (listType != D3D12_COMMAND_LIST_TYPE_DIRECT || !SupportsColorResolve(device, desc, resolveFormat)))
 		return {};
 	std::vector<D3D12_RESOURCE_BARRIER> barriers;
-	if (!SourceBarriers(device, source, desc, state->capturedTextureStates,
+	if (!SourceBarriers(device, source, desc, state->capturedTextureStates, localStatesCurrent,
 		resolve ? D3D12_RESOURCE_STATE_RESOLVE_SOURCE : D3D12_RESOURCE_STATE_COPY_SOURCE, barriers))
 		return {};
 	if (resolve) {

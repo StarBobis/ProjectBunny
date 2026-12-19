@@ -6211,6 +6211,321 @@ void TestH707TopLevelThisParity(ID3D12Device *device)
 	std::printf("PASS parity-h7-07-top-level-this-parity\n");
 }
 
+void TestH708UnboundSourceNullClearParity(ID3D12Device *device)
+{
+	H7GpuContext ctx(device);
+	std::error_code ec;
+	const auto dir = std::filesystem::temp_directory_path() / "pb_dx12_h7_08_unbound_null";
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	const char *vsSrc = R"(
+struct VSOut { float4 pos : SV_Position; };
+VSOut main(uint vid : SV_VertexID) {
+	float2 p[3] = { float2(-1,-1), float2(-1,3), float2(3,-1) };
+	VSOut o; o.pos = float4(p[vid], 0, 1); return o;
+}
+)";
+	const char *psTexSrc = R"(
+Texture2D<float4> t0 : register(t0);
+float4 main(float4 pos : SV_Position) : SV_Target {
+	return t0.Load(int3(0, 0, 0));
+}
+)";
+	const char *psCbSrc = R"(
+cbuffer CB0 : register(b0) { float4 c0; };
+cbuffer CB1 : register(b1) { float4 c1; };
+float4 main(float4 pos : SV_Position) : SV_Target {
+	return float4(c0.r, c1.g, c0.g, 1.0f);
+}
+)";
+	const char *csSrc = R"(
+cbuffer CB0 : register(b0) { float4 c0; };
+cbuffer CB1 : register(b1) { float4 c1; };
+RWByteAddressBuffer outBuf : register(u0);
+[numthreads(1,1,1)]
+void main() {
+	outBuf.Store(0, asuint(c0.x));
+	outBuf.Store(4, asuint(c1.x));
+}
+)";
+	auto vsBlob = CompileH7Shader(vsSrc, "main", "vs_5_0");
+	auto psTexBlob = CompileH7Shader(psTexSrc, "main", "ps_5_0");
+	auto psCbBlob = CompileH7Shader(psCbSrc, "main", "ps_5_0");
+	auto csBlob = CompileH7Shader(csSrc, "main", "cs_5_0");
+	WriteH7TextFile(dir / L"h708_cs.hlsl", csSrc);
+
+	// Root signature for texture PSO: param 0 = SRV table t0 (1 desc).
+	D3D12_DESCRIPTOR_RANGE texRange{ D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0 };
+	D3D12_ROOT_PARAMETER texParam{};
+	texParam.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	texParam.DescriptorTable = { 1, &texRange };
+	texParam.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+	D3D12_ROOT_SIGNATURE_DESC texRsDesc{ 1, &texParam, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+	ComPtr<ID3DBlob> texRsBlob, rsErr;
+	H7CheckHr(D3D12SerializeRootSignature(&texRsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &texRsBlob, &rsErr), "H7-08 ser tex rs");
+	ComPtr<ID3D12RootSignature> texRs;
+	H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, texRsBlob->GetBufferPointer(), texRsBlob->GetBufferSize(),
+		IID_PPV_ARGS(&texRs)), "H7-08 create tex rs");
+
+	// Root signature for CBV PSO: param 0 = root CBV b0, param 1 = root CBV b1.
+	D3D12_ROOT_PARAMETER cbParams[2]{};
+	cbParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+	cbParams[0].Descriptor = { 0, 0 };
+	cbParams[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+	cbParams[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+	cbParams[1].Descriptor = { 1, 0 };
+	cbParams[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+	D3D12_ROOT_SIGNATURE_DESC cbRsDesc{ 2, cbParams, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+	ComPtr<ID3DBlob> cbRsBlob;
+	H7CheckHr(D3D12SerializeRootSignature(&cbRsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &cbRsBlob, &rsErr), "H7-08 ser cb rs");
+	ComPtr<ID3D12RootSignature> cbRs;
+	H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, cbRsBlob->GetBufferPointer(), cbRsBlob->GetBufferSize(),
+		IID_PPV_ARGS(&cbRs)), "H7-08 create cb rs");
+
+	auto makePso = [&](ID3D12RootSignature *rsPtr, ID3DBlob *ps) {
+		D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+		pd.pRootSignature = rsPtr;
+		pd.VS = { vsBlob->GetBufferPointer(), vsBlob->GetBufferSize() };
+		pd.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
+		pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+		pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+		pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+		pd.SampleMask = UINT_MAX;
+		pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+		pd.NumRenderTargets = 1;
+		pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+		pd.SampleDesc.Count = 1;
+		ComPtr<ID3D12PipelineState> pso;
+		H7CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso)), "H7-08 create pso");
+		return pso;
+	};
+	auto psoTex = makePso(texRs.Get(), psTexBlob.Get());
+	auto psoCb = makePso(cbRs.Get(), psCbBlob.Get());
+	DX12PsoShaderInfo texPsoInfo{}, cbPsoInfo{};
+	H7Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(psoTex.Get()), &texPsoInfo) && texPsoInfo.ps,
+		"H7-08 tex ps hash");
+	H7Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(psoCb.Get()), &cbPsoInfo) && cbPsoInfo.ps,
+		"H7-08 cb ps hash");
+
+	auto rtvTex = CreateH7Texture2D(ctx.wrappedDevice.Get(), 4, 4, DXGI_FORMAT_R8G8B8A8_UNORM,
+		D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+	D3D12_DESCRIPTOR_HEAP_DESC rtvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	ComPtr<ID3D12DescriptorHeap> rtvHeap;
+	H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHd, IID_PPV_ARGS(&rtvHeap)), "H7-08 rtv heap");
+	const auto rtvHandle = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+	ctx.wrappedDevice->CreateRenderTargetView(rtvTex.Get(), nullptr, rtvHandle);
+
+	const auto iniPath = dir / L"d3dx.ini";
+	{
+		std::ostringstream ini;
+		ini << "[Constants]\n"
+			<< "global $mode = 0\n"
+			<< "global $cs0 = -1\n"
+			<< "global $cs1 = -1\n"
+			<< "[ResourceSavedTex]\n"
+			<< "[PoolGen]\n"
+			<< "type = Buffer\n"
+			<< "[ResourceCsCbA]\n"
+			<< "type = Buffer\n"
+			<< "data = R32_FLOAT 11 0 0 0\n"
+			<< "[ResourceCsCbB]\n"
+			<< "type = Buffer\n"
+			<< "data = R32_FLOAT 22 0 0 0\n"
+			<< "[ResourceCsOut]\n"
+			<< "type = RWByteAddressBuffer\n"
+			<< "data = R32_UINT 0 0 0 0\n"
+			<< "[CustomShaderH708Cs]\n"
+			<< "cs = h708_cs.hlsl\n"
+			<< "cs-u0 = ResourceCsOut\n"
+			<< "cs-cb0 = ResourceCsCbA\n"
+			<< "cs-cb1 = ResourceCsCbB\n"
+			<< "if $mode == 20\n"
+			<< "  cs-cb[0:2] = unless_null cs-cb[1:3]\n"
+			<< "elif $mode == 21\n"
+			<< "  cs-cb[0:2] = cs-cb[1:3]\n"
+			<< "elif $mode == 23\n"
+			<< "  cs-cb1 = cs-cb5\n"
+			<< "endif\n"
+			<< "dispatch = 1, 1, 1\n"
+			<< "[ShaderOverrideTex]\n"
+			<< "hash = " << HexHash64(texPsoInfo.ps) << "\n"
+			<< "if $mode == 1\n"
+			<< "  ResourceSavedTex = ps-t0\n"
+			<< "  ps-t0 = ResourceSavedTex\n"
+			<< "elif $mode == 2\n"
+			<< "  ResourceSavedTex = unless_null ps-t5\n"
+			<< "  ps-t0 = ResourceSavedTex\n"
+			<< "elif $mode == 3\n"
+			<< "  ResourceSavedTex = ps-t5\n"
+			<< "  ps-t0 = ResourceSavedTex\n"
+			<< "elif $mode == 4\n"
+			<< "  PoolGen[0] = ps-t0\n"
+			<< "  ps-t0 = PoolGen[0]\n"
+			<< "elif $mode == 5\n"
+			<< "  PoolGen[0] = unless_null ps-t5\n"
+			<< "  ps-t0 = PoolGen[0]\n"
+			<< "elif $mode == 6\n"
+			<< "  PoolGen[0] = ps-t5\n"
+			<< "  ps-t0 = PoolGen[0]\n"
+			<< "elif $mode == 20 || $mode == 21 || $mode == 23\n"
+			<< "  run = CustomShaderH708Cs\n"
+			<< "elif $mode == 22\n"
+			<< "  store = $cs0, ResourceCsOut, 0\n"
+			<< "  store = $cs1, ResourceCsOut, 1\n"
+			<< "endif\n"
+			<< "[ShaderOverrideCb]\n"
+			<< "hash = " << HexHash64(cbPsoInfo.ps) << "\n"
+			<< "if $mode == 10\n"
+			<< "  PoolGen[1] = ps-cb0\n"
+			<< "  ps-cb0 = PoolGen[1]\n"
+			<< "elif $mode == 11\n"
+			<< "  PoolGen[1] = ps-cb0\n"
+			<< "  PoolGen[1] = unless_null ps-cb5\n"
+			<< "  ps-cb0 = PoolGen[1]\n"
+			<< "elif $mode == 12\n"
+			<< "  PoolGen[1] = ps-cb0\n"
+			<< "  PoolGen[1] = ps-cb5\n"
+			<< "  ps-cb0 = PoolGen[1]\n"
+			<< "elif $mode == 13\n"
+			<< "  ps-cb[0:2] = unless_null ps-cb[1:3]\n"
+			<< "elif $mode == 14\n"
+			<< "  ps-cb[0:2] = ps-cb[1:3]\n"
+			<< "elif $mode == 15\n"
+			<< "  ps-cb0 = ps-cb5\n"
+			<< "endif\n";
+		WriteH7TextFile(iniPath, ini.str());
+	}
+	LoadH7Ini(iniPath, "H7-08 load ini");
+
+	// Create game textures/CBVs/SRV heap AFTER INI load so texture-capture & barrier tracking observe them.
+	auto greenTex = CreateH7Texture2D(ctx.wrappedDevice.Get(), 4, 4, DXGI_FORMAT_R8G8B8A8_UNORM,
+		D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+	UploadH7Texture2DRgba8(ctx, greenTex.Get(), 4, 4, { 0, 255, 0, 255 }, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+
+	D3D12_DESCRIPTOR_HEAP_DESC srvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+	ComPtr<ID3D12DescriptorHeap> srvHeap;
+	H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&srvHd, IID_PPV_ARGS(&srvHeap)), "H7-08 srv heap");
+	D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
+	sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+	sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	sd.Texture2D.MipLevels = 1;
+	ctx.wrappedDevice->CreateShaderResourceView(greenTex.Get(), &sd, srvHeap->GetCPUDescriptorHandleForHeapStart());
+
+	std::array<float, 64> cb0Data{}, cb1Data{};
+	cb0Data[0] = 1.0f; cb0Data[1] = 0.0f; cb0Data[2] = 0.0f; cb0Data[3] = 1.0f;
+	cb1Data[0] = 0.0f; cb1Data[1] = 1.0f; cb1Data[2] = 0.0f; cb1Data[3] = 1.0f;
+	auto cb0Buf = CreateH7UploadBuffer(ctx.wrappedDevice.Get(), 256, cb0Data.data());
+	auto cb1Buf = CreateH7UploadBuffer(ctx.wrappedDevice.Get(), 256, cb1Data.data());
+
+	auto drawAndReadPixel = [&](int mode, bool useCbPso) {
+		MigotoCommandVmUtils::SetGlobal(L"$mode", static_cast<double>(mode));
+		const float clearBlue[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+		D3D12_VIEWPORT vp{ 0.0f, 0.0f, 4.0f, 4.0f, 0.0f, 1.0f };
+		D3D12_RECT sc{ 0, 0, 4, 4 };
+		ctx.Reset();
+		ID3D12DescriptorHeap *heaps[] = { srvHeap.Get() };
+		ctx.list->SetDescriptorHeaps(1, heaps);
+		ctx.list->OMSetRenderTargets(1, &rtvHandle, FALSE, nullptr);
+		ctx.list->ClearRenderTargetView(rtvHandle, clearBlue, 0, nullptr);
+		ctx.list->RSSetViewports(1, &vp);
+		ctx.list->RSSetScissorRects(1, &sc);
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		if (useCbPso) {
+			ctx.list->SetGraphicsRootSignature(cbRs.Get());
+			ctx.list->SetGraphicsRootConstantBufferView(0, cb0Buf->GetGPUVirtualAddress());
+			ctx.list->SetGraphicsRootConstantBufferView(1, cb1Buf->GetGPUVirtualAddress());
+			ctx.list->SetPipelineState(psoCb.Get());
+		} else {
+			ctx.list->SetGraphicsRootSignature(texRs.Get());
+			ctx.list->SetGraphicsRootDescriptorTable(0, srvHeap->GetGPUDescriptorHandleForHeapStart());
+			ctx.list->SetPipelineState(psoTex.Get());
+		}
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		auto rb = CreateH7ReadbackBuffer(ctx.wrappedDevice.Get(), 1024);
+		D3D12_RESOURCE_BARRIER b1{};
+		b1.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		b1.Transition = { rtvTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE };
+		ctx.list->ResourceBarrier(1, &b1);
+		D3D12_TEXTURE_COPY_LOCATION src{ rtvTex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, { 0 } };
+		D3D12_TEXTURE_COPY_LOCATION dst{ rb.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {} };
+		dst.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, 4, 4, 1, 256 };
+		ctx.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+		D3D12_RESOURCE_BARRIER b2{};
+		b2.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		b2.Transition = { rtvTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET };
+		ctx.list->ResourceBarrier(1, &b2);
+		ctx.ExecuteAndWait();
+		std::array<uint8_t, 4> px{};
+		void *p = nullptr;
+		D3D12_RANGE rng{ 0, 1024 };
+		H7CheckHr(rb->Map(0, &rng, &p), "H7-08 map rb");
+		std::memcpy(px.data(), static_cast<const uint8_t *>(p) + 2u * 256u + 2u * 4u, 4);
+		D3D12_RANGE empty{ 0, 0 };
+		rb->Unmap(0, &empty);
+		return px;
+	};
+	auto eqRgb = [](const std::array<uint8_t, 4> &px, uint8_t r, uint8_t g, uint8_t b) {
+		return px[0] == r && px[1] == g && px[2] == b;
+	};
+
+	// 0. Sanity baseline: greenTex on ps-t0 renders green.
+	H7Require(eqRgb(drawAndReadPixel(0, false), 0, 255, 0), "H7-08 baseline ps-t0 renders green");
+
+	// 1. Named texture resource: populate -> unless_null unbound preserves -> unbound clears to null.
+	H7Require(eqRgb(drawAndReadPixel(1, false), 0, 255, 0), "H7-08 ResourceSavedTex populated from ps-t0");
+	H7Require(eqRgb(drawAndReadPixel(2, false), 0, 255, 0), "H7-08 ResourceSavedTex = unless_null ps-t5 preserves green");
+	H7Require(eqRgb(drawAndReadPixel(3, false), 0, 0, 0), "H7-08 ResourceSavedTex = ps-t5 clears to null");
+
+	// 2. General pool texture slot: populate -> unless_null unbound preserves -> unbound clears to null.
+	H7Require(eqRgb(drawAndReadPixel(4, false), 0, 255, 0), "H7-08 PoolGen[0] populated from ps-t0");
+	H7Require(eqRgb(drawAndReadPixel(5, false), 0, 255, 0), "H7-08 PoolGen[0] = unless_null ps-t5 preserves green");
+	H7Require(eqRgb(drawAndReadPixel(6, false), 0, 0, 0), "H7-08 PoolGen[0] = ps-t5 clears to null");
+
+	// 3. General pool buffer/CBV slot: populate -> unless_null unbound preserves -> unbound clears to null.
+	H7Require(eqRgb(drawAndReadPixel(10, true), 255, 255, 0), "H7-08 PoolGen[1] populated from ps-cb0 (red+green)");
+	H7Require(eqRgb(drawAndReadPixel(11, true), 255, 255, 0), "H7-08 PoolGen[1] = unless_null ps-cb5 preserves cb0");
+	H7Require(eqRgb(drawAndReadPixel(12, true), 0, 255, 0), "H7-08 PoolGen[1] = ps-cb5 clears cb0 to null");
+
+	// 4. Graphics CBV slot-range transfer: unless_null preserves unbound slot, plain clears unbound slot to 0.
+	H7Require(eqRgb(drawAndReadPixel(13, true), 0, 255, 255), "H7-08 ps-cb[0:2] = unless_null ps-cb[1:3] preserves cb1");
+	H7Require(eqRgb(drawAndReadPixel(14, true), 0, 0, 255), "H7-08 ps-cb[0:2] = ps-cb[1:3] clears cb1 to null");
+	H7Require(eqRgb(drawAndReadPixel(15, true), 0, 255, 0), "H7-08 ps-cb0 = ps-cb5 clears single graphics CBV to null");
+
+	// 5. Compute CBV slot-range & single-slot transfers in [CustomShader*]: unless_null preserves cs-cb1, plain clears to 0.
+	{
+		drawAndReadPixel(20, false);
+		drawAndReadPixel(22, false);
+		const double f0Keep = MigotoCommandVmUtils::LookupVariable({}, L"$cs0");
+		const double f1Keep = MigotoCommandVmUtils::LookupVariable({}, L"$cs1");
+		H7Require(f0Keep == 22.0 && f1Keep == 22.0, "H7-08 cs-cb[0:2] = unless_null cs-cb[1:3] preserves cs-cb1");
+
+		drawAndReadPixel(21, false);
+		drawAndReadPixel(22, false);
+		const double f0Clr = MigotoCommandVmUtils::LookupVariable({}, L"$cs0");
+		const double f1Clr = MigotoCommandVmUtils::LookupVariable({}, L"$cs1");
+		H7Require(f0Clr == 22.0 && f1Clr == 0.0, "H7-08 cs-cb[0:2] = cs-cb[1:3] clears unbound cs-cb1 to null");
+
+		drawAndReadPixel(23, false);
+		drawAndReadPixel(22, false);
+		const double f0Single = MigotoCommandVmUtils::LookupVariable({}, L"$cs0");
+		const double f1Single = MigotoCommandVmUtils::LookupVariable({}, L"$cs1");
+		H7Require(f0Single == 11.0 && f1Single == 0.0, "H7-08 single cs-cb1 = cs-cb5 clears unbound cs-cb1 to null");
+	}
+
+	ctx.DumpDebugMessages();
+	H7Require(ctx.debugErrorCount == 0, "H7-08 WARP unbound source null-clear had 0 debug errors");
+
+	ReloadEmptyH7Ini(dir);
+	DX12HotPathState::Update();
+	std::filesystem::remove_all(dir, ec);
+
+	std::printf("PASS parity-h7-08-unbound-source-null-clear\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -6314,6 +6629,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-07-top-level-this-parity") == 0) {
 		TestH707TopLevelThisParity(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-08-unbound-source-null-clear") == 0) {
+		TestH708UnboundSourceNullClearParity(device);
 		return true;
 	}
 	return false;

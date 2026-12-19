@@ -5743,7 +5743,9 @@ bool DX12CopyCustomComputeConstantBuffer(ID3D12Device *device, ID3D12GraphicsCom
 			if (!DX12ResolveTrackedBufferResourceByGpuVa(binding.gpuVirtualAddress, 1, &rootSummary) || !rootSummary.resource)
 				return false;
 			address = binding.gpuVirtualAddress;
-			size = static_cast<UINT>((std::min)(rootSummary.viewSize, UINT64{D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16}));
+			const UINT64 totalW = rootSummary.hasResourceDesc ? rootSummary.resourceDesc.Width : rootSummary.resource->GetDesc().Width;
+			const UINT64 avail = rootSummary.resourceOffset < totalW ? (totalW - rootSummary.resourceOffset) : 0;
+			size = static_cast<UINT>((std::min)(avail, UINT64{D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16}));
 			break;
 		}
 		const auto &descriptor = binding.descriptor;
