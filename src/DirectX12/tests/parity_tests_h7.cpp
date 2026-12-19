@@ -696,6 +696,133 @@ void TestH702CompiledUnlessNullParity(ID3D12Device *device)
 	std::puts("PASS DX12 H7-02 Compiled-Plan unless_null CBV/UAV Parity");
 }
 
+void TestH721ResourceDataPrecedenceParity(ID3D12Device *device)
+{
+	H7GpuContext ctx(device);
+	const std::filesystem::path dir =
+		std::filesystem::temp_directory_path() / ("dx12_h7_21_" + std::to_string(GetCurrentProcessId()));
+	std::error_code ec;
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	const auto dummyBin = dir / L"dummy.bin";
+	WriteH7TextFile(dummyBin, "ABCD");
+
+	DX12OverlayStatusState::ClearNotices();
+	const auto iniPath = dir / L"resource_data.ini";
+	std::ostringstream ini;
+	ini << "[ResourceFloat4Ints]\n"
+		<< "type = Buffer\n"
+		<< "format = R32_FLOAT\n"
+		<< "data = 10 20 30 40\n\n"
+		<< "[ResourceRedOneZero]\n"
+		<< "type = Buffer\n"
+		<< "format = R32G32B32A32_FLOAT\n"
+		<< "data = 1 0 0 1\n\n"
+		<< "[ResourceSingleUint]\n"
+		<< "type = Buffer\n"
+		<< "format = R32_UINT\n"
+		<< "data = 42\n\n"
+		<< "[ResourceLegacyHexFloat]\n"
+		<< "type = Buffer\n"
+		<< "format = R32_FLOAT\n"
+		<< "data = 000088c1\n\n"
+		<< "[ResourceLegacyHexUint]\n"
+		<< "type = Buffer\n"
+		<< "format = R32_UINT\n"
+		<< "data = 01000000\n\n"
+		<< "[ResourceUntypedHex]\n"
+		<< "type = Buffer\n"
+		<< "stride = 4\n"
+		<< "data = 01020304\n\n"
+		<< "[ResourceConflict]\n"
+		<< "type = Buffer\n"
+		<< "format = R32_UINT\n"
+		<< "filename = dummy.bin\n"
+		<< "data = 99\n";
+	WriteH7TextFile(iniPath, ini.str());
+	std::wstring loadStatus;
+	bool loadHasWarnings = false;
+	bool loadHasErrors = false;
+	H7Require(DX12ModRuntimeLoad(iniPath.c_str(), &loadStatus, &loadHasWarnings, &loadHasErrors, DX12ModLoadReason::UserReload),
+		"H7-21 load resource_data.ini");
+	DX12ModRefreshRuntimeStateAfterReload();
+	DX12HotPathState::Update();
+	H7Require(loadHasWarnings && !loadHasErrors && loadStatus.find(L"warning") != std::wstring::npos,
+		"H7-21 filename+data conflict reported in INI load warnings");
+
+	const auto checkBytes = [&](const wchar_t *name, size_t expectedBytes) -> std::vector<unsigned char> {
+		Bunny::ResourceConfig cfg;
+		{
+			DX12_LOCK_ACQUIRE_SHARED(&gModLock, "H7-21.Lock");
+			const auto it = gModResources.find(name);
+			H7Require(it != gModResources.end(), "H7-21 resource config found");
+			cfg = it->second;
+			ReleaseSRWLockShared(&gModLock);
+		}
+		std::vector<unsigned char> out;
+		H7Require(LoadResourceBytes(cfg, dir.wstring(), &out, nullptr), "H7-21 LoadResourceBytes succeeded");
+		H7Require(out.size() == expectedBytes, "H7-21 loaded byte count matches");
+		return out;
+	};
+
+	{
+		const auto bytes = checkBytes(L"ResourceFloat4Ints", 16);
+		float vals[4]{};
+		std::memcpy(vals, bytes.data(), 16);
+		H7Require(vals[0] == 10.0f && vals[1] == 20.0f && vals[2] == 30.0f && vals[3] == 40.0f,
+			"H7-21 format=R32_FLOAT data=10 20 30 40 parses as 4 floats, not 4 hex bytes");
+	}
+	{
+		const auto bytes = checkBytes(L"ResourceRedOneZero", 16);
+		float vals[4]{};
+		std::memcpy(vals, bytes.data(), 16);
+		H7Require(vals[0] == 1.0f && vals[1] == 0.0f && vals[2] == 0.0f && vals[3] == 1.0f,
+			"H7-21 format=R32G32B32A32_FLOAT data=1 0 0 1 parses as 4 floats");
+	}
+	{
+		const auto bytes = checkBytes(L"ResourceSingleUint", 4);
+		uint32_t v = 0;
+		std::memcpy(&v, bytes.data(), 4);
+		H7Require(v == 42u, "H7-21 format=R32_UINT data=42 parses as decimal 42, not 0x42");
+	}
+	{
+		const auto bytes = checkBytes(L"ResourceLegacyHexFloat", 4);
+		float v = 0.0f;
+		std::memcpy(&v, bytes.data(), 4);
+		H7Require(v == -17.0f, "H7-21 legacy 8-char hex blob 000088c1 still parses as -17.0f");
+	}
+	{
+		const auto bytes = checkBytes(L"ResourceLegacyHexUint", 4);
+		uint32_t v = 0;
+		std::memcpy(&v, bytes.data(), 4);
+		H7Require(v == 1u, "H7-21 legacy 8-char hex blob 01000000 still parses as 1u");
+	}
+	{
+		const auto bytes = checkBytes(L"ResourceUntypedHex", 4);
+		H7Require(bytes[0] == 1 && bytes[1] == 2 && bytes[2] == 3 && bytes[3] == 4,
+			"H7-21 untyped hex data=01020304 still parses as raw bytes");
+	}
+	// Also confirm a clean typed-numeric data= resource produces zero warnings.
+	{
+		const auto cleanIni = dir / L"resource_data_clean.ini";
+		WriteH7TextFile(cleanIni, "[ResourceClean]\ntype = Buffer\nformat = R32_FLOAT\ndata = 10 20 30 40\n");
+		std::wstring cleanStatus;
+		bool cleanWarn = false;
+		bool cleanErr = false;
+		H7Require(DX12ModRuntimeLoad(cleanIni.c_str(), &cleanStatus, &cleanWarn, &cleanErr, DX12ModLoadReason::UserReload),
+			"H7-21 load clean typed data INI");
+		H7Require(!cleanWarn && !cleanErr, "H7-21 clean typed data INI has zero warnings");
+	}
+
+	DX12OverlayStatusState::ClearNotices();
+	ReloadEmptyH7Ini(dir);
+	ctx.DumpDebugMessages();
+	H7Require(ctx.debugErrorCount == 0, "H7-21 zero D3D12 debug layer errors");
+	std::filesystem::remove_all(dir, ec);
+	std::puts("PASS DX12 H7-21 Typed Inline Resource data= Precedence & Conflict Warning");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -707,6 +834,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-02-compiled-unless-null") == 0) {
 		TestH702CompiledUnlessNullParity(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-21-resource-data") == 0) {
+		TestH721ResourceDataPrecedenceParity(device);
 		return true;
 	}
 	return false;

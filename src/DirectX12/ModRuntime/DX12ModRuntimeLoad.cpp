@@ -4002,6 +4002,17 @@ bool DX12ModRuntimeLoad(
 			for (const auto &to : list)
 				AuditActionListBindHazards(to.originalSection.empty() ? to.section : to.originalSection, to.actions, iniLoad.warnings);
 		}
+		for (const auto &[resKey, resCfg] : resources) {
+			(void)resKey;
+			if (!resCfg.filename.empty() && !resCfg.data.empty()) {
+				const std::wstring msg = L"Cannot specify both filename and data in [" +
+					(resCfg.originalSection.empty() ? resCfg.section : resCfg.originalSection) + L"]";
+				iniLoad.warnings.push_back(msg);
+				DX12_LOG("DX12ResourceDataWarning",
+					"\"section\":\"%S\",\"kind\":\"filename_and_data_conflict\"",
+					resCfg.section.c_str());
+			}
+		}
 		PropagateResourceBindFlags(resources, texturePools, commandLists, shaderOverrides, shaderRegexes, textureOverrides, iniLoad.warnings);
 		gameGraphics = !shaderOverrides.empty() ||
 			std::ranges::any_of(shaderRegexes, [](const auto &entry) { return MatchesGraphicsShader(entry.second); });
@@ -5101,6 +5112,24 @@ static bool ParseResourceHexBytes(std::wstring text, std::vector<unsigned char> 
 	return true;
 }
 
+static bool IsLegacyTypedHexBlob(std::wstring_view data)
+{
+	if (data.rfind(L"0x", 0) == 0 || data.rfind(L"0X", 0) == 0)
+		return true;
+	if (data.find_first_of(L" \t") != std::wstring_view::npos)
+		return false;
+	if (data.size() < 8 || (data.size() % 2) != 0)
+		return false;
+	bool hasHexAlpha = false;
+	for (const wchar_t ch : data) {
+		if ((ch >= L'a' && ch <= L'f') || (ch >= L'A' && ch <= L'F'))
+			hasHexAlpha = true;
+		else if (ch < L'0' || ch > L'9')
+			return false;
+	}
+	return hasHexAlpha || data[0] == L'0';
+}
+
 bool LoadResourceBytes(
 	const Bunny::ResourceConfig &config, const std::wstring &baseDir,
 	std::vector<unsigned char> *bytes, std::wstring *path)
@@ -5161,7 +5190,8 @@ bool LoadResourceBytes(
 	// wcstoul also accepts a sign inside a byte pair. In a typed declaration
 	// a leading sign belongs to the scalar, e.g. R32_FLOAT with data=-1.
 	const bool signedValue = !config.format.empty() && data.find_first_of(L"+-") != std::wstring::npos;
-	if (!inlineFormat && !signedValue && ParseResourceHexBytes(data, *bytes))
+	const bool allowHexBytes = config.format.empty() || IsLegacyTypedHexBlob(data);
+	if (!inlineFormat && !signedValue && allowHexBytes && ParseResourceHexBytes(data, *bytes))
 		return true;
 
 	if (!inlineDataAllowed || (!inlineFormat && config.format.empty()))
