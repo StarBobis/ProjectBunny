@@ -209,11 +209,17 @@ bool DX12CommandListExecutor::RunKeyCommandPhase(const std::wstring &name, bool 
 		return run(false) && run(true);
 	};
 
-	const auto apply = [&](MigotoCommandVmUtils::State &vm, const Bunny::CommandListAction &action) {
+	const auto apply = [&](MigotoCommandVmUtils::State &vm, const Bunny::CommandListAction &action) -> bool {
 		using Kind = Bunny::CommandListActionKind;
 		if (ApplyDx12CommandVmAction(vm, action, false, limits))
-			return;
+			return true;
 		switch (action.kind) {
+		case Kind::CheckTextureOverride:
+			if (auto *exec = gpu.EnsureExecutor(vm.call)) {
+				const bool explicitBoth = action.phase != Bunny::CommandListActionPhase::Default;
+				return exec->RunCheckTextureOverrideAction(action, 1, post, explicitBoth);
+			}
+			break;
 		case Kind::ResourceAssignment: {
 			ID3D12Device *dev = evalCtx.EnsureDevice();
 			Bunny::ResourceCopyAdmission admission(limits, action.resource);
@@ -366,20 +372,20 @@ bool DX12CommandListExecutor::RunKeyCommandPhase(const std::wstring &name, bool 
 				if (Bunny::IsIndirectGraphicsDraw(action.kind)) {
 					std::array<uint32_t, 5> args{};
 					if (action.argCount != 1 || !ResolveDx12CommandArguments(vm, action, args) || args[0] % sizeof(UINT))
-						return;
+						return true;
 					argBuf = ResolveKeyPresentBinding(action.resource);
 					if (argBuf.empty())
-						return;
+						return true;
 					argOff = args[0];
 					draw.indexed = action.kind == Kind::DrawIndexedInstancedIndirect;
 				} else if (!ResolveDx12Draw(vm, action, draw) || (!draw.count && !draw.autoCount) ||
 					(draw.explicitInstances && !draw.instanceCount)) {
-					return;
+					return true;
 				}
 				if (draw.indexed && gfxBindings.indexResource.empty())
-					return;
+					return true;
 				if (drawRecords.size() >= Bunny::DX12CustomShaderRegisters::kMaxCustomElementsPerFrame)
-					return;
+					return true;
 				auto &record = drawRecords.emplace_back();
 				record.spec = *activeGraphicsShader;
 				record.indirectResource = std::move(argBuf);
@@ -445,6 +451,7 @@ bool DX12CommandListExecutor::RunKeyCommandPhase(const std::wstring &name, bool 
 			}
 			break;
 		}
+		return true;
 	};
 
 	const bool ok = Bunny::RunCpuCommandPhase(gKeyCommandLists, name, post,

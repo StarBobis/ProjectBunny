@@ -6903,6 +6903,317 @@ float4 main(float4 pos : SV_Position) : SV_Target { return float4(c0) / 255.0f; 
 	std::printf("PASS parity-h7-10-clear-buffer-slots\n");
 }
 
+void TestH711CheckTextureOverrideSpecialTargetsParity(IDXGIFactory4 *factory, ID3D12Device *device)
+{
+	H7Require(factory != nullptr && device != nullptr, "H7-11 factory and device valid");
+
+	// 1. Parse-time check for all 6 special checktextureoverride targets.
+	{
+		Bunny::CommandListAction act{};
+		H7Require(Bunny::MigotoCommandListParser::ParseActionFromEntry(L"checktextureoverride", L"bb", &act) &&
+			act.kind == Bunny::CommandListActionKind::CheckTextureOverride &&
+			act.target.kind == Bunny::CommandListTargetKind::BackBuffer &&
+			act.target.slot == static_cast<uint32_t>(DX12BackBufferSelect::Active),
+			"H7-11 parse checktextureoverride = bb");
+		act = {};
+		H7Require(Bunny::MigotoCommandListParser::ParseActionFromEntry(L"checktextureoverride", L"r_bb", &act) &&
+			act.kind == Bunny::CommandListActionKind::CheckTextureOverride &&
+			act.target.kind == Bunny::CommandListTargetKind::BackBuffer &&
+			act.target.slot == static_cast<uint32_t>(DX12BackBufferSelect::Real),
+			"H7-11 parse checktextureoverride = r_bb");
+		act = {};
+		H7Require(Bunny::MigotoCommandListParser::ParseActionFromEntry(L"checktextureoverride", L"f_bb", &act) &&
+			act.kind == Bunny::CommandListActionKind::CheckTextureOverride &&
+			act.target.kind == Bunny::CommandListTargetKind::BackBuffer &&
+			act.target.slot == static_cast<uint32_t>(DX12BackBufferSelect::Fake),
+			"H7-11 parse checktextureoverride = f_bb");
+		act = {};
+		H7Require(Bunny::MigotoCommandListParser::ParseActionFromEntry(L"checktextureoverride", L"cursor_mask", &act) &&
+			act.kind == Bunny::CommandListActionKind::CheckTextureOverride &&
+			act.target.kind == Bunny::CommandListTargetKind::CursorMask,
+			"H7-11 parse checktextureoverride = cursor_mask");
+		act = {};
+		H7Require(Bunny::MigotoCommandListParser::ParseActionFromEntry(L"checktextureoverride", L"cursor_color", &act) &&
+			act.kind == Bunny::CommandListActionKind::CheckTextureOverride &&
+			act.target.kind == Bunny::CommandListTargetKind::CursorColor,
+			"H7-11 parse checktextureoverride = cursor_color");
+		act = {};
+		H7Require(Bunny::MigotoCommandListParser::ParseActionFromEntry(L"checktextureoverride", L"iniparams", &act) &&
+			act.kind == Bunny::CommandListActionKind::CheckTextureOverride &&
+			act.target.kind == Bunny::CommandListTargetKind::IniParams,
+			"H7-11 parse checktextureoverride = iniparams");
+	}
+
+	const auto dir = std::filesystem::temp_directory_path() / L"dx12_h7_11_special_cto";
+	std::error_code ec;
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	H7GpuContext ctx(device);
+
+	// Create wrapped DXGI factory + upscaled swapchain (real=128x128, fake=64x64) so r_bb, f_bb, and bb are distinct!
+	ComPtr<IDXGIFactory4> rawFactory = factory;
+	void *wfPtr = rawFactory.Detach();
+	H7Require(DX12Wrapper::WrapDXGIFactoryResult(__uuidof(IDXGIFactory4), &wfPtr), "H7-11 wrap factory");
+	ComPtr<IDXGIFactory4> wf;
+	wf.Attach(static_cast<IDXGIFactory4 *>(wfPtr));
+
+	WNDCLASSEXW wc{};
+	wc.cbSize = sizeof(wc);
+	wc.lpfnWndProc = DefWindowProcW;
+	wc.hInstance = GetModuleHandleW(nullptr);
+	wc.lpszClassName = L"DX12H711SpecialCtoWnd";
+	RegisterClassExW(&wc);
+	HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"H711", WS_POPUP, 0, 0, 128, 128,
+		nullptr, nullptr, wc.hInstance, nullptr);
+	H7Require(hwnd != nullptr, "H7-11 test HWND");
+
+	DX12DeviceConfig::Reset();
+	DX12DeviceSettings upSettings{};
+	upSettings.upscaling = 1;
+	upSettings.upscaleMode = 1;
+	upSettings.width = 128;
+	upSettings.height = 128;
+	DX12DeviceConfig::Apply(upSettings);
+
+	DXGI_SWAP_CHAIN_DESC1 scDesc{};
+	scDesc.Width = 64;
+	scDesc.Height = 64;
+	scDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	scDesc.SampleDesc.Count = 1;
+	scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+	scDesc.BufferCount = 3;
+	scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+
+	ComPtr<IDXGISwapChain1> sc1;
+	H7CheckHr(wf->CreateSwapChainForHwnd(ctx.queue.Get(), hwnd, &scDesc, nullptr, nullptr, &sc1),
+		"H7-11 CreateSwapChainForHwnd");
+	ComPtr<IDXGISwapChain3> sc3;
+	H7CheckHr(sc1.As(&sc3), "H7-11 QI IDXGISwapChain3");
+	IDXGISwapChain *nativeSc = reinterpret_cast<IDXGISwapChain *>(DX12Wrapper::Unwrap(sc3.Get()));
+	H7Require(DX12DeviceConfig::IsFakeSwapChainActive(nativeSc), "H7-11 fake swapchain active");
+	DX12RuntimeState::SetActiveSwapChain(nativeSc);
+
+	// Simple graphics PSO for draw-context checks.
+	const char *vsSrc =
+		"float4 main(uint id : SV_VertexID) : SV_Position {\n"
+		"  float2 p[3] = { float2(-1,-1), float2(-1,3), float2(3,-1) };\n"
+		"  return float4(p[id], 0, 1);\n"
+		"}\n";
+	const char *psSrc =
+		"float4 main() : SV_Target { return float4(0.25, 0.5, 0.75, 1.0); }\n";
+	auto vsBlob = CompileH7Shader(vsSrc, "main", "vs_5_0");
+	auto psBlob = CompileH7Shader(psSrc, "main", "ps_5_0");
+
+	D3D12_ROOT_SIGNATURE_DESC rsd{};
+	rsd.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+	ComPtr<ID3DBlob> rsBlob, rsErr;
+	H7CheckHr(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, &rsErr), "H7-11 serialize RS");
+	ComPtr<ID3D12RootSignature> rs;
+	H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(), IID_PPV_ARGS(&rs)), "H7-11 create RS");
+
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+	pd.pRootSignature = rs.Get();
+	pd.VS = { vsBlob->GetBufferPointer(), vsBlob->GetBufferSize() };
+	pd.PS = { psBlob->GetBufferPointer(), psBlob->GetBufferSize() };
+	pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+	pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+	pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+	pd.SampleMask = UINT_MAX;
+	pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+	pd.NumRenderTargets = 1;
+	pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+	pd.SampleDesc.Count = 1;
+	ComPtr<ID3D12PipelineState> pso;
+	H7CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso)), "H7-11 create PSO");
+
+	DX12PsoShaderInfo psoInfo{};
+	H7Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(pso.Get()), &psoInfo) && psoInfo.ps,
+		"H7-11 pso ps hash");
+
+	// Compute expected exact desc hash for IniParams (1D 512x1 R32G32B32A32_FLOAT).
+	D3D12_RESOURCE_DESC iniParamsDesc{};
+	iniParamsDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE1D;
+	iniParamsDesc.Width = Bunny::DX12CustomShaderRegisters::kIniParamsFloat4Count;
+	iniParamsDesc.Height = 1;
+	iniParamsDesc.DepthOrArraySize = 1;
+	iniParamsDesc.MipLevels = 1;
+	iniParamsDesc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+	iniParamsDesc.SampleDesc.Count = 1;
+	const uint32_t iniParamsHash = DX12TextureHashUtils::Dx11StyleTexture1DDescHash(iniParamsDesc, 0);
+	H7Require(iniParamsHash != 0, "H7-11 IniParams 1D desc hash non-zero");
+
+	const auto iniPath = dir / L"d3dx.ini";
+	{
+		std::ostringstream ini;
+		ini << "[Device]\n"
+			<< "upscaling = 1\n"
+			<< "upscale_mode = 1\n"
+			<< "width = 128\n"
+			<< "height = 128\n"
+			<< "[Constants]\n"
+			<< "global $mode = 0\n"
+			<< "global $hit_rbb = 0\n"
+			<< "global $hit_fbb = 0\n"
+			<< "global $hit_iniparams = 0\n"
+			<< "global $hit_cursor_mask = 0\n"
+			<< "global $last_rbb_w = 0\n"
+			<< "global $last_fbb_w = 0\n"
+			<< "global $last_ini_w = 0\n"
+			<< "global $last_cursor_w = 0\n"
+			<< "global $present_abort_flag = 0\n"
+			<< "global $present_after_abort = 0\n"
+			<< "global $present_post_rbb = 0\n"
+			<< "[TextureOverrideRealBB]\n"
+			<< "match_type = Texture2D\n"
+			<< "match_width = 128\n"
+			<< "match_height = 128\n"
+			<< "match_bind_flags = +render_target\n"
+			<< "$hit_rbb = $hit_rbb + 1\n"
+			<< "$last_rbb_w = this->width\n"
+			<< "post $present_post_rbb = $present_post_rbb + 1\n"
+			<< "if $present_abort_flag == 1\n"
+			<< "  handling = abort\n"
+			<< "endif\n"
+			<< "[TextureOverrideFakeBB]\n"
+			<< "match_type = Texture2D\n"
+			<< "match_width = 64\n"
+			<< "match_height = 64\n"
+			<< "match_bind_flags = +render_target\n"
+			<< "$hit_fbb = $hit_fbb + 1\n"
+			<< "$last_fbb_w = this->width\n"
+			<< "[TextureOverrideIniParams]\n"
+			<< "hash = " << HexHash32(iniParamsHash) << "\n"
+			<< "$hit_iniparams = $hit_iniparams + 1\n"
+			<< "$last_ini_w = this->width\n"
+			<< "[TextureOverrideCursorMask]\n"
+			<< "match_type = Texture2D\n"
+			<< "match_format = R8G8B8A8_UNORM\n"
+			<< "match_bind_flags = +shader_resource -render_target\n"
+			<< "$hit_cursor_mask = $hit_cursor_mask + 1\n"
+			<< "$last_cursor_w = this->width\n"
+			<< "[ShaderOverrideDraw]\n"
+			<< "hash = " << HexHash64(psoInfo.ps) << "\n"
+			<< "if $mode == 1\n"
+			<< "  checktextureoverride = r_bb\n"
+			<< "elif $mode == 2\n"
+			<< "  checktextureoverride = f_bb\n"
+			<< "elif $mode == 3\n"
+			<< "  checktextureoverride = bb\n"
+			<< "  special = upscaling_switch_bb\n"
+			<< "  checktextureoverride = bb\n"
+			<< "elif $mode == 4\n"
+			<< "  checktextureoverride = iniparams\n"
+			<< "elif $mode == 5\n"
+			<< "  checktextureoverride = cursor_mask\n"
+			<< "  checktextureoverride = cursor_color\n"
+			<< "endif\n"
+			<< "[Present]\n"
+			<< "checktextureoverride = r_bb\n"
+			<< "$present_after_abort = $present_after_abort + 1\n"
+			<< "checktextureoverride = iniparams\n"
+			<< "[KeyCheckSpecial]\n"
+			<< "key = VK_F20\n"
+			<< "run = CommandListKeySpecial\n"
+			<< "[CommandListKeySpecial]\n"
+			<< "checktextureoverride = f_bb\n"
+			<< "checktextureoverride = iniparams\n";
+		WriteH7TextFile(iniPath, ini.str());
+	}
+	LoadH7Ini(iniPath, "H7-11 load special checktextureoverride ini");
+	DX12HotPathState::Update();
+
+	auto rtvTex = CreateH7Texture2D(ctx.wrappedDevice.Get(), 4, 4, DXGI_FORMAT_R8G8B8A8_UNORM,
+		D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+	D3D12_DESCRIPTOR_HEAP_DESC rtvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	ComPtr<ID3D12DescriptorHeap> rtvHeap;
+	H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHd, IID_PPV_ARGS(&rtvHeap)), "H7-11 rtv heap");
+	const auto rtvHandle = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+	ctx.wrappedDevice->CreateRenderTargetView(rtvTex.Get(), nullptr, rtvHandle);
+
+	auto runDraw = [&](int mode) {
+		MigotoCommandVmUtils::SetGlobal(L"$mode", static_cast<double>(mode));
+		D3D12_VIEWPORT vp{ 0.0f, 0.0f, 4.0f, 4.0f, 0.0f, 1.0f };
+		D3D12_RECT sc{ 0, 0, 4, 4 };
+		ctx.Reset();
+		ctx.list->OMSetRenderTargets(1, &rtvHandle, FALSE, nullptr);
+		ctx.list->RSSetViewports(1, &vp);
+		ctx.list->RSSetScissorRects(1, &sc);
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->SetGraphicsRootSignature(rs.Get());
+		ctx.list->SetPipelineState(pso.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.ExecuteAndWait();
+	};
+	auto getVar = [](const wchar_t *name) {
+		return MigotoCommandVmUtils::LookupVariable({}, name);
+	};
+
+	// Mode 1: r_bb matches RealBB (128x128) only.
+	runDraw(1);
+	H7Require(getVar(L"$hit_rbb") == 1.0 && getVar(L"$last_rbb_w") == 128.0 && getVar(L"$hit_fbb") == 0.0,
+		"H7-11 draw checktextureoverride = r_bb matched real 128x128 backbuffer");
+
+	// Mode 2: f_bb matches FakeBB (64x64) only.
+	runDraw(2);
+	H7Require(getVar(L"$hit_fbb") == 1.0 && getVar(L"$last_fbb_w") == 64.0 && getVar(L"$hit_rbb") == 1.0,
+		"H7-11 draw checktextureoverride = f_bb matched fake 64x64 backbuffer");
+
+	// Mode 3: bb -> FakeBB (64), upscaling_switch_bb, bb -> RealBB (128) in the SAME draw (no stale cache!).
+	DX12DeviceConfig::ResetBbIsUpscalingBbForFrame();
+	runDraw(3);
+	H7Require(getVar(L"$hit_fbb") == 2.0 && getVar(L"$hit_rbb") == 2.0,
+		"H7-11 draw checktextureoverride = bb switched from fake to real across upscaling_switch_bb");
+
+	// Mode 4: iniparams matches 1D 512x1 R32G32B32A32_FLOAT by exact 1D desc hash and reports this->width == 512.
+	runDraw(4);
+	H7Require(getVar(L"$hit_iniparams") == 1.0 && getVar(L"$last_ini_w") == 512.0,
+		"H7-11 draw checktextureoverride = iniparams matched exact 1D desc hash and this->width==512");
+
+	// Mode 5: cursor_mask & cursor_color execute cleanly and cursor_mask matches a valid cursor texture.
+	runDraw(5);
+	H7Require(getVar(L"$hit_cursor_mask") >= 1.0 && getVar(L"$last_cursor_w") > 0.0,
+		"H7-11 draw checktextureoverride = cursor_mask matched cursor bitmap texture");
+
+	// 2. [Present] pre & post checktextureoverride = r_bb + iniparams + handling = abort propagation.
+	DX12PresentCall presCall{};
+	DX12ModRunPresentPhase(nativeSc, presCall, false);
+	H7Require(getVar(L"$hit_rbb") == 3.0 && getVar(L"$present_after_abort") == 1.0 && getVar(L"$hit_iniparams") == 2.0,
+		"H7-11 [Present] pre ran checktextureoverride = r_bb and iniparams");
+	DX12ModRunPresentPhase(nativeSc, presCall, true);
+	H7Require(getVar(L"$present_post_rbb") >= 1.0,
+		"H7-11 [Present] post ran TextureOverride post actions for r_bb");
+
+	// Verify handling = abort inside matched TextureOverride aborts subsequent [Present] pre commands.
+	MigotoCommandVmUtils::SetGlobal(L"$present_abort_flag", 1.0);
+	DX12ModRunPresentPhase(nativeSc, presCall, false);
+	H7Require(getVar(L"$hit_rbb") == 4.0 && getVar(L"$present_after_abort") == 1.0 && getVar(L"$hit_iniparams") == 2.0,
+		"H7-11 [Present] checktextureoverride = r_bb propagated handling = abort");
+	MigotoCommandVmUtils::SetGlobal(L"$present_abort_flag", 0.0);
+
+	// 3. [Key*] command list checktextureoverride = f_bb + iniparams.
+	DX12CommandListExecutor::RunKeyCommandPhase(L"CommandListKeySpecial", false, 0, nativeSc);
+	H7Require(getVar(L"$hit_fbb") == 3.0 && getVar(L"$hit_iniparams") == 3.0,
+		"H7-11 [Key*] ran checktextureoverride = f_bb and iniparams");
+
+	ctx.DumpDebugMessages();
+	H7Require(ctx.debugErrorCount == 0, "H7-11 WARP special checktextureoverride targets had 0 debug errors");
+
+	DX12RuntimeState::SetActiveSwapChain(nullptr);
+	ctx.WaitIdle();
+	sc3.Reset();
+	sc1.Reset();
+	wf.Reset();
+	DestroyWindow(hwnd);
+	UnregisterClassW(wc.lpszClassName, wc.hInstance);
+	DX12DeviceConfig::Reset();
+	ReloadEmptyH7Ini(dir);
+	DX12HotPathState::Update();
+	std::filesystem::remove_all(dir, ec);
+
+	std::printf("PASS parity-h7-11-checktextureoverride-special-targets\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -7018,6 +7329,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-10-clear-buffer-slots") == 0) {
 		TestH710ClearBufferSlotsParity(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-11-checktextureoverride-special-targets") == 0) {
+		TestH711CheckTextureOverrideSpecialTargetsParity(factory, device);
 		return true;
 	}
 	return false;

@@ -184,6 +184,13 @@ bool CanRunAtPresent(const Bunny::CommandListAction &action, bool element, int i
 	case Kind::StoreBufferFloat:
 	case Kind::DumpResource:
 		return true;
+	case Kind::CheckTextureOverride:
+		return action.target.kind == Bunny::CommandListTargetKind::BackBuffer ||
+			action.target.kind == Bunny::CommandListTargetKind::CursorMask ||
+			action.target.kind == Bunny::CommandListTargetKind::CursorColor ||
+			action.target.kind == Bunny::CommandListTargetKind::IniParams ||
+			action.target.kind == Bunny::CommandListTargetKind::NamedResource ||
+			action.target.kind == Bunny::CommandListTargetKind::PoolRange;
 	case Kind::Run:
 		return !action.batchDraws;
 	case Kind::ResourceAssignment:
@@ -632,11 +639,16 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 		}
 		return ResolvePresentBinding(action.resource);
 	};
-	const auto apply = [&](MigotoCommandVmUtils::State &vm, const Bunny::CommandListAction &action) {
+	const auto apply = [&](MigotoCommandVmUtils::State &vm, const Bunny::CommandListAction &action) -> bool {
 		using Kind = Bunny::CommandListActionKind;
 		if (action.kind == Kind::SignalPreset && elementSignals) {
 			if (action.presetCommand)
 				elementSignals->push_back(action.presetCommand);
+		} else if (action.kind == Kind::CheckTextureOverride) {
+			if (auto *exec = gpu.EnsureExecutor(vm.call)) {
+				const bool explicitBoth = action.phase != Bunny::CommandListActionPhase::Default;
+				return exec->RunCheckTextureOverrideAction(action, 1, post, explicitBoth);
+			}
 		} else if (action.kind == Kind::ClearUav) {
 			if (auto *exec = gpu.EnsureExecutor(vm.call))
 				exec->ApplyUavClear(action, generation);
@@ -653,7 +665,7 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 			if (action.target.stage == Bunny::CommandListShaderStage::Compute) {
 				if (auto *exec = gpu.EnsureExecutor(vm.call))
 					exec->ApplyDescriptorTargetAction(action);
-				return;
+				return true;
 			}
 			std::wstring source = Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(action.resource);
 			std::shared_ptr<const DX12TextureView> view;
@@ -738,9 +750,9 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 						[slot = source->target.slot](const auto &item) { return item.first == slot; });
 					std::shared_ptr<const DX12TextureView> view = found != call.pixelTextures.end() ? found->second : nullptr;
 					if ((!view || !view->resource) && source->unlessNull)
-						return;
+						return true;
 					if (view && view->resource && !admission.Enter())
-						return;
+						return true;
 					DX12DrawTextureCaptureUtils::Save(action.resource, view, generation);
 					if (DX12ProfilingHud::IsEnabled())
 						DX12ProfilingHud::AddModOpResourceCopy();
@@ -763,24 +775,24 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 			if (Bunny::IsIndirectGraphicsDraw(action.kind)) {
 				std::array<uint32_t, 5> args;
 				if (action.argCount != 1 || !ResolveDx12CommandArguments(vm, action, args) || args[0] % sizeof(UINT))
-					return;
+					return true;
 				argumentBuffer = ResolvePresentBinding(action.resource);
 				if (argumentBuffer.empty())
-					return;
+					return true;
 				offset = args[0];
 				draw.indexed = action.kind == Kind::DrawIndexedInstancedIndirect;
 			} else if (!ResolveDx12Draw(vm, action, draw) || (!draw.count && !draw.autoCount) ||
 				(draw.explicitInstances && !draw.instanceCount)) {
-				return;
+				return true;
 			}
 			if (draw.indexed && call.indexResource.empty())
-				return;
+				return true;
 			if (records.size() == Bunny::DX12CustomShaderRegisters::kMaxCustomElementsPerFrame) {
 				if (!overflowReported) {
 					DX12_LOG("DX12CustomShaderDiag", "event=replay_skip reason=element_capacity_exceeded section=%S", shader->section.c_str());
 					overflowReported = true;
 				}
-				return;
+				return true;
 			}
 			auto &record = records.emplace_back();
 			record.spec = *shader;
@@ -892,6 +904,7 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 		} else {
 			ApplyDx12CommandVmAction(vm, action, false, program.frameLimits.get());
 		}
+		return true;
 	};
 	Bunny::RunCpuCommandPhase(program.lists, L"present", post, [](const auto &) { return true; }, apply, 0, runChild);
 	gpu.Flush(true);

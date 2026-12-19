@@ -2781,7 +2781,7 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 			action->resource = value;
 			return true;
 		}
-		if (MigotoCommandListParser::ParseTarget(value, &action->target, false, true))
+		if (MigotoCommandListParser::ParseTarget(value, &action->target, true, true))
 			return true;
 		if (MigotoCommandListParserText::StartsWithI(value, L"Pool")) {
 			TexturePoolOperand poolOp;

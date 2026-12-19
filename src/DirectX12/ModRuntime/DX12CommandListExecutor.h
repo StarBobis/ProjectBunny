@@ -2244,14 +2244,36 @@ public:
 			desc = resource->GetDesc();
 			hasDesc = true;
 		}
-		if (hash == 0 && summary && summary->huntHash)
-			hash = summary->huntHash;
-		if (hash == 0 && resource)
-			DX12TryGetTextureHash(DX12WrapperRuntimeUtils::UnwrapResource(resource), &hash);
-		if (hash == 0 && summary && summary->resource && summary->hasResourceDesc && mDevice)
-			hash = DX12TextureHashUtils::DescriptorHuntHash(mDevice, *summary);
-		if (hash == 0 && hasDesc && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D)
-			hash = DX12TextureHashUtils::Dx11StyleTexture2DDescHash(desc, 0);
+		uint32_t candidateHashes[4]{};
+		size_t candidateHashCount = 0;
+		const auto pushCandidateHash = [&](uint32_t h) {
+			if (h == 0)
+				return;
+			for (size_t i = 0; i < candidateHashCount; ++i) {
+				if (candidateHashes[i] == h)
+					return;
+			}
+			if (candidateHashCount < std::size(candidateHashes))
+				candidateHashes[candidateHashCount++] = h;
+		};
+		pushCandidateHash(hash);
+		if (summary && summary->huntHash)
+			pushCandidateHash(summary->huntHash);
+		if (resource) {
+			uint32_t trackedHash = 0;
+			if (DX12TryGetTextureHash(DX12WrapperRuntimeUtils::UnwrapResource(resource), &trackedHash))
+				pushCandidateHash(trackedHash);
+		}
+		if (hasDesc) {
+			if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D)
+				pushCandidateHash(DX12TextureHashUtils::Dx11StyleTexture2DDescHash(desc, 0));
+			else if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D)
+				pushCandidateHash(DX12TextureHashUtils::Dx11StyleTexture1DDescHash(desc, 0));
+			else if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+				pushCandidateHash(DX12TextureHashUtils::Dx11StyleTexture3DDescHash(desc, 0));
+		}
+		if (summary && summary->resource && summary->hasResourceDesc && mDevice)
+			pushCandidateHash(DX12TextureHashUtils::DescriptorHuntHash(mDevice, *summary));
 		const auto &call = mVm.call;
 		const auto drawMatches = [&](const Bunny::TextureOverrideConfig &cfg) {
 			return TextureOverrideMatchesDrawContext(cfg,
@@ -2260,14 +2282,17 @@ public:
 		};
 		std::vector<const Bunny::TextureOverrideConfig *> foundConfigs;
 		std::unordered_set<std::wstring> seenSections;
-		if (hash != 0) {
-			const auto bucket = snapshot->textureOverridesByHash.find(hash);
+		uint32_t matchedHash = candidateHashCount ? candidateHashes[0] : 0;
+		for (size_t hi = 0; hi < candidateHashCount; ++hi) {
+			const auto bucket = snapshot->textureOverridesByHash.find(candidateHashes[hi]);
 			if (bucket != snapshot->textureOverridesByHash.end()) {
 				for (const auto &triggered : bucket->second) {
 					if (!triggered.config || !drawMatches(*triggered.config))
 						continue;
 					if (!matches)
 						return true;
+					if (foundConfigs.empty())
+						matchedHash = candidateHashes[hi];
 					if (seenSections.insert(triggered.config->section).second)
 						foundConfigs.push_back(triggered.config);
 				}
@@ -2356,8 +2381,8 @@ public:
 			m.config = cfg;
 			m.preRuntimeEffect = true;
 			m.postRuntimeEffect = true;
-			m.matchedHash = hash;
-			m.descriptorHash = hash;
+			m.matchedHash = matchedHash;
+			m.descriptorHash = matchedHash;
 			m.thisResource = resource;
 			m.thisFormat = summary ? static_cast<DXGI_FORMAT>(summary->viewFormat) : DXGI_FORMAT_UNKNOWN;
 			matches->push_back(std::move(m));
@@ -2567,6 +2592,62 @@ public:
 				cacheKey,
 				std::vector<DX12TextureOverrideMatch>());
 			return false;
+		}
+		if (target.kind == Bunny::CommandListTargetKind::BackBuffer) {
+			const auto bbSelect = static_cast<DX12BackBufferSelect>(target.slot);
+			Microsoft::WRL::ComPtr<ID3D12Resource> bb;
+			if (!DX12RuntimeState::AcquireCurrentBackBuffer(&bb, bbSelect) || !bb)
+				return false;
+			DX12DescriptorSummary d{};
+			d.kind = DescriptorKind::RTV;
+			d.resource = bb.Get();
+			d.hasResourceDesc = true;
+			d.resourceDesc = bb->GetDesc();
+			d.viewFormat = static_cast<UINT>(d.resourceDesc.Format);
+			const bool found = MatchTextureOverridesForResource(bb.Get(), &d, 0, matches);
+			if (found && matches) {
+				for (auto &m : *matches)
+					m.thisExtraBindFlags |= static_cast<uint32_t>(CustomResourceBindFlags::RENDER_TARGET);
+			}
+			return found;
+		}
+		if (target.kind == Bunny::CommandListTargetKind::CursorMask ||
+		    target.kind == Bunny::CommandListTargetKind::CursorColor) {
+			const auto view = DX12DrawTextureCaptureUtils::CaptureCursor(
+				mDevice, nullptr, target.kind == Bunny::CommandListTargetKind::CursorColor);
+			if (!view || !view->resource)
+				return false;
+			DX12DescriptorSummary d{};
+			d.kind = DescriptorKind::SRV;
+			d.resource = view->resource.Get();
+			d.hasResourceDesc = true;
+			d.resourceDesc = view->resource->GetDesc();
+			d.viewFormat = static_cast<UINT>(view->desc.Format);
+			d.viewDimension = static_cast<UINT>(view->desc.ViewDimension);
+			const bool found = MatchTextureOverridesForResource(view->resource.Get(), &d, 0, matches);
+			if (found && matches) {
+				for (auto &m : *matches)
+					m.thisExtraBindFlags |= static_cast<uint32_t>(CustomResourceBindFlags::SHADER_RESOURCE);
+			}
+			return found;
+		}
+		if (target.kind == Bunny::CommandListTargetKind::IniParams) {
+			const auto view = DX12DrawTextureCaptureUtils::CaptureIniParams(mDevice, nullptr, mReloadGeneration);
+			if (!view || !view->resource)
+				return false;
+			DX12DescriptorSummary d{};
+			d.kind = DescriptorKind::SRV;
+			d.resource = view->resource.Get();
+			d.hasResourceDesc = true;
+			d.resourceDesc = view->resource->GetDesc();
+			d.viewFormat = static_cast<UINT>(view->desc.Format);
+			d.viewDimension = static_cast<UINT>(view->desc.ViewDimension);
+			const bool found = MatchTextureOverridesForResource(view->resource.Get(), &d, 0, matches);
+			if (found && matches) {
+				for (auto &m : *matches)
+					m.thisExtraBindFlags |= static_cast<uint32_t>(CustomResourceBindFlags::SHADER_RESOURCE);
+			}
+			return found;
 		}
 		if (target.kind == Bunny::CommandListTargetKind::RenderTarget ||
 		    target.kind == Bunny::CommandListTargetKind::DepthStencil) {
@@ -4062,6 +4143,18 @@ public:
 				(target.kind == Bunny::CommandListTargetKind::UnorderedAccessView ? L"u" : L"t");
 			return std::wstring(stagePrefix) + slotPrefix + std::to_wstring(target.slot);
 		}
+		case Bunny::CommandListTargetKind::BackBuffer:
+			if (target.slot == static_cast<uint32_t>(DX12BackBufferSelect::Real))
+				return L"r_bb";
+			if (target.slot == static_cast<uint32_t>(DX12BackBufferSelect::Fake))
+				return L"f_bb";
+			return L"bb";
+		case Bunny::CommandListTargetKind::CursorMask:
+			return L"cursor_mask";
+		case Bunny::CommandListTargetKind::CursorColor:
+			return L"cursor_color";
+		case Bunny::CommandListTargetKind::IniParams:
+			return L"iniparams";
 		default:
 			return {};
 		}
@@ -4082,7 +4175,22 @@ public:
 			outInfo.viewFormat = mCurrentThisMatch->thisFormat;
 			outInfo.extraBindFlags = mCurrentThisMatch->thisExtraBindFlags;
 			outInfo.huntHash = mCurrentThisMatch->matchedHash;
-			if (mCurrentThisMatch->thisExtraBindFlags & static_cast<uint32_t>(CustomResourceBindFlags::RENDER_TARGET)) {
+			if (mCurrentThisMatch->thisTarget &&
+			    mCurrentThisMatch->thisTarget->kind == Bunny::CommandListTargetKind::BackBuffer) {
+				D3D12_RESOURCE_STATES bbState = D3D12_RESOURCE_STATE_PRESENT;
+				if (const auto *st = mCommandList ? DX12CommandListRuntime::GetStatePtrFast(mCommandList) : nullptr) {
+					if (const auto meta = st->callerOutputs.Metadata()) {
+						for (UINT i = 0; i < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
+							if ((*meta)[i].tracked && (*meta)[i].retainedResource.get() == retained.Get()) {
+								bbState = D3D12_RESOURCE_STATE_RENDER_TARGET;
+								break;
+							}
+						}
+					}
+				}
+				outInfo.fallbackState = bbState;
+				outInfo.hasFallbackState = true;
+			} else if (mCurrentThisMatch->thisExtraBindFlags & static_cast<uint32_t>(CustomResourceBindFlags::RENDER_TARGET)) {
 				outInfo.fallbackState = D3D12_RESOURCE_STATE_RENDER_TARGET;
 				outInfo.hasFallbackState = true;
 			} else if (mCurrentThisMatch->thisExtraBindFlags & static_cast<uint32_t>(CustomResourceBindFlags::DEPTH_STENCIL)) {
