@@ -13535,6 +13535,125 @@ void TestH743GetResolutionFromParity(IDXGIFactory4 *factory, ID3D12Device *devic
 	std::printf("PASS parity-h7-43-get-resolution-from-parity\n");
 }
 
+void TestH744LoaderProcessGateParity()
+{
+	std::error_code ec;
+	const std::filesystem::path dir =
+		std::filesystem::temp_directory_path() / L"projectbunny_h7_44_loader_gate";
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	// 1. Same-dir non-target EXE -> BootstrapOnly (native passthrough) when check_target_even_without_loader=0
+	{
+		const auto ini = dir / L"loader_same_dir.ini";
+		WriteH7TextFile(ini,
+			"[Loader]\n"
+			"loader = 3DMigoto Loader.exe\n"
+			"target = Game.exe\n");
+
+		// Target itself -> TargetRuntime
+		const auto dTarget = D3D12ProcessGateUtils::EvaluateForPaths(
+			L"C:\\Game\\d3d12.dll", L"C:\\Game\\Game.exe", ini.c_str());
+		H7Require(dTarget.allowed && dTarget.role == D3D12ProcessGateRoleTargetRuntime,
+			"H7-44 same-dir target EXE enters TargetRuntime");
+
+		// Same-dir helper/launcher EXE -> BootstrapOnly (native passthrough instead of crashing DllMain)
+		const auto dHelper = D3D12ProcessGateUtils::EvaluateForPaths(
+			L"C:\\Game\\d3d12.dll", L"C:\\Game\\LauncherHelper.exe", ini.c_str());
+		H7Require(dHelper.allowed && dHelper.role == D3D12ProcessGateRoleBootstrapOnly,
+			"H7-44 same-dir non-target EXE enters native passthrough (BootstrapOnly)");
+
+		// Off-directory unrelated process -> still rejected
+		const auto dOutside = D3D12ProcessGateUtils::EvaluateForPaths(
+			L"C:\\Game\\d3d12.dll", L"C:\\Other\\RandomApp.exe", ini.c_str());
+		H7Require(!dOutside.allowed && dOutside.role == D3D12ProcessGateRoleReject,
+			"H7-44 off-directory unrelated EXE is rejected");
+
+		// Explicit check_target_even_without_loader = 1 still rejects same-dir non-target
+		const auto strictIni = dir / L"loader_strict.ini";
+		WriteH7TextFile(strictIni,
+			"[Loader]\n"
+			"target = Game.exe\n"
+			"check_target_even_without_loader = 1\n");
+		const auto dStrict = D3D12ProcessGateUtils::EvaluateForPaths(
+			L"C:\\Game\\d3d12.dll", L"C:\\Game\\LauncherHelper.exe", strictIni.c_str());
+		H7Require(!dStrict.allowed && dStrict.role == D3D12ProcessGateRoleReject,
+			"H7-44 check_target_even_without_loader=1 keeps rejecting same-dir non-target");
+	}
+
+	// 2. Directory-tree check: DLL located inside EXE's directory tree (DX11 parity) AND EXE inside DLL's tree
+	{
+		const auto noLoaderIni = dir / L"no_loader.ini";
+		WriteH7TextFile(noLoaderIni, "[Constants]\n");
+
+		// DLL inside EXE's tree: C:\Injector\Loader.exe loading C:\Injector\DX12\Bin\d3d12.dll
+		const auto dDllInExeTree = D3D12ProcessGateUtils::EvaluateForPaths(
+			L"C:\\Injector\\DX12\\Bin\\d3d12.dll", L"C:\\Injector\\Loader.exe", noLoaderIni.c_str());
+		H7Require(dDllInExeTree.allowed && dDllInExeTree.role == D3D12ProcessGateRoleTargetRuntime,
+			"H7-44 DLL inside EXE directory tree is allowed (DX11 parity)");
+
+		// Also works when [Loader] has target= without loader= and without check_target_even_without_loader
+		const auto targetOnlyIni = dir / L"target_only.ini";
+		WriteH7TextFile(targetOnlyIni, "[Loader]\ntarget = Game.exe\n");
+		const auto dDllInExeTree2 = D3D12ProcessGateUtils::EvaluateForPaths(
+			L"C:\\Injector\\DX12\\d3d12.dll", L"C:\\Injector\\Helper.exe", targetOnlyIni.c_str());
+		H7Require(dDllInExeTree2.allowed && dDllInExeTree2.role == D3D12ProcessGateRoleTargetRuntime,
+			"H7-44 DLL inside EXE tree allowed when loader absent");
+
+		// Sibling prefix dir MUST NOT false-match (C:\Injector2 vs C:\Injector)
+		const auto dSiblingPrefix = D3D12ProcessGateUtils::EvaluateForPaths(
+			L"C:\\Injector2\\d3d12.dll", L"C:\\Injector\\Loader.exe", noLoaderIni.c_str());
+		H7Require(!dSiblingPrefix.allowed && dSiblingPrefix.role == D3D12ProcessGateRoleReject,
+			"H7-44 sibling prefix directory does not false-match directory tree");
+	}
+
+	// 3. Exact normalized full-path matching for [Loader] targets + case-insensitive \\?\UNC\ + invalid UTF-8 skip
+	{
+		const auto targetsIni = dir / L"exact_targets.ini";
+		{
+			std::ofstream out(targetsIni, std::ios::binary | std::ios::trunc);
+			out << "[Loader]\n"
+				<< "loader = 3DMigoto Loader.exe\n"
+				<< "targets = \xFF\xFE/bad.exe | \\\\?\\D:/Games/MyGame.exe | \\\\?\\unc\\FileSrv/Share/NetGame.exe\n";
+			H7Require(out.good(), "H7-44 write exact_targets.ini");
+		}
+
+		// Extended prefix + forward slashes normalize and exact-match
+		const auto dExactDrive = D3D12ProcessGateUtils::EvaluateForPaths(
+			L"C:\\Injector\\d3d12.dll", L"D:\\Games\\MyGame.exe", targetsIni.c_str());
+		H7Require(dExactDrive.allowed && dExactDrive.role == D3D12ProcessGateRoleTargetRuntime,
+			"H7-44 full-path target with \\\\?\\ and forward slashes matches exact process path");
+
+		// Case-insensitive \\?\unc\ normalizes to \\FileSrv\Share\NetGame.exe
+		const auto dExactUnc = D3D12ProcessGateUtils::EvaluateForPaths(
+			L"C:\\Injector\\d3d12.dll", L"\\\\FileSrv\\Share\\NetGame.exe", targetsIni.c_str());
+		H7Require(dExactUnc.allowed && dExactUnc.role == D3D12ProcessGateRoleTargetRuntime,
+			"H7-44 case-insensitive \\\\?\\unc\\ target matches UNC process path");
+
+		// Drive-rooted target MUST NOT match as a suffix inside another prefix path
+		const auto dFalseSuffix = D3D12ProcessGateUtils::EvaluateForPaths(
+			L"C:\\Injector\\d3d12.dll", L"E:\\Fake\\D:\\Games\\MyGame.exe", targetsIni.c_str());
+		H7Require(!dFalseSuffix.allowed && dFalseSuffix.role == D3D12ProcessGateRoleReject,
+			"H7-44 full-path target does not falsely match as a suffix");
+
+		// Different drive rejects
+		const auto dWrongDrive = D3D12ProcessGateUtils::EvaluateForPaths(
+			L"C:\\Injector\\d3d12.dll", L"E:\\Games\\MyGame.exe", targetsIni.c_str());
+		H7Require(!dWrongDrive.allowed && dWrongDrive.role == D3D12ProcessGateRoleReject,
+			"H7-44 full-path target rejects mismatched drive");
+
+		// MigotoConfig::Load works cleanly with dead LoaderConfig removed
+		Bunny::MigotoConfig cfg;
+		H7Require(cfg.Load(targetsIni.c_str()), "H7-44 MigotoConfig::Load succeeds cleanly");
+		std::wstring parsedLoader;
+		H7Require(cfg.Ini().GetString(L"Loader", L"loader", &parsedLoader) && parsedLoader == L"3DMigoto Loader.exe",
+			"H7-44 MigotoConfig still exposes raw [Loader] INI keys via Ini()");
+	}
+
+	std::filesystem::remove_all(dir, ec);
+	std::printf("PASS parity-h7-44-loader-process-gate-parity\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -13750,6 +13869,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-43-get-resolution-from-parity") == 0) {
 		TestH743GetResolutionFromParity(factory, device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-44-loader-process-gate-parity") == 0) {
+		TestH744LoaderProcessGateParity();
 		return true;
 	}
 	return false;

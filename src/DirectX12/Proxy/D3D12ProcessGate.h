@@ -126,22 +126,30 @@ public:
 				decision->allowed = true;
 				decision->role = D3D12ProcessGateRoleBootstrapOnly;
 				CopyReason(decision, L"matched configured loader bootstrap");
-			} else if (!requireTargetCheck && IsDirectoryOrSubdirectory(decision->moduleDirectory, decision->processDirectory)) {
+			} else if (!requireTargetCheck && IsWithinRelatedDirectoryTree(decision->moduleDirectory, decision->processDirectory)) {
 				decision->allowed = true;
 				decision->role = D3D12ProcessGateRoleTargetRuntime;
-				CopyReason(decision, L"loader absent and within module tree");
+				CopyReason(decision, L"loader absent and within related directory tree");
+			} else if (!decision->checkTargetEvenWithoutLoader && IsSameDirectory(decision->moduleDirectory, decision->processDirectory)) {
+				// DX11 proxy parity: when d3d12.dll sits in the same directory as a
+				// non-target launcher/helper EXE (and check_target_even_without_loader
+				// is not forcing rejection), keep the DLL loaded in native passthrough
+				// mode instead of failing DllMain with FALSE.
+				decision->allowed = true;
+				decision->role = D3D12ProcessGateRoleBootstrapOnly;
+				CopyReason(decision, L"same-directory non-target native passthrough");
 			} else {
 				CopyReason(decision, L"rejected by configured loader target");
 			}
 			return *decision;
 		}
 
-		if (IsDirectoryOrSubdirectory(decision->moduleDirectory, decision->processDirectory)) {
+		if (IsWithinRelatedDirectoryTree(decision->moduleDirectory, decision->processDirectory)) {
 			decision->allowed = true;
 			decision->role = D3D12ProcessGateRoleTargetRuntime;
-			CopyReason(decision, L"same directory or subdirectory proxy fallback");
+			CopyReason(decision, L"same directory or related directory tree proxy fallback");
 		} else {
-			CopyReason(decision, L"no configured target and not within module directory tree");
+			CopyReason(decision, L"no configured target and not within related directory tree");
 		}
 		return *decision;
 	}
@@ -203,7 +211,7 @@ public:
 	{
 		if (!path || capacity == 0)
 			return;
-		if (wcsncmp(path, L"\\\\?\\UNC\\", 8) == 0) {
+		if (_wcsnicmp(path, L"\\\\?\\UNC\\", 8) == 0) {
 			const size_t restLen = wcslen(path + 8);
 			if (restLen + 3 <= capacity) {
 				memmove(path + 2, path + 8, (restLen + 1) * sizeof(wchar_t));
@@ -213,6 +221,15 @@ public:
 		} else if (wcsncmp(path, L"\\\\?\\", 4) == 0) {
 			const size_t restLen = wcslen(path + 4);
 			memmove(path, path + 4, (restLen + 1) * sizeof(wchar_t));
+		}
+	}
+
+	static void NormalizeExtendedPrefix(std::wstring &path)
+	{
+		if (path.size() >= 8 && _wcsnicmp(path.c_str(), L"\\\\?\\UNC\\", 8) == 0) {
+			path = L"\\\\" + path.substr(8);
+		} else if (path.size() >= 4 && wcsncmp(path.c_str(), L"\\\\?\\", 4) == 0) {
+			path.erase(0, 4);
 		}
 	}
 
@@ -316,20 +333,45 @@ public:
 		// Dynamic allocation matching DX11: never truncate long targets lists at 1024 chars.
 		targetsUtf8 = new (std::nothrow) char[static_cast<size_t>(fileSize) + 1];
 		if (targetsUtf8 && find_ini_setting_lite(section, "targets", targetsUtf8, static_cast<size_t>(fileSize) + 1)) {
-			const int wideLen = MultiByteToWideChar(CP_UTF8, 0, targetsUtf8, -1, nullptr, 0);
-			if (wideLen > 1) {
-				try {
-					decision->targets.assign(static_cast<size_t>(wideLen - 1), L'\0');
-					if (MultiByteToWideChar(CP_UTF8, 0, targetsUtf8, -1, decision->targets.data(), wideLen) > 0) {
-						TrimQuotes(decision->targets);
-						NormalizeSlashes(decision->targets);
-						foundTargets = HasAnyPipeTarget(decision->targets);
-					} else {
-						decision->targets.clear();
+			// Match DX11 match_target_list: decode each pipe-separated token with
+			// MB_ERR_INVALID_CHARS so one invalid UTF-8 entry cannot break valid siblings.
+			const char *cursor = targetsUtf8;
+			while (*cursor) {
+				while (*cursor == ' ' || *cursor == '\t' || *cursor == '|')
+					++cursor;
+				if (!*cursor)
+					break;
+				const char *end = cursor;
+				while (*end && *end != '|')
+					++end;
+				const char *trimmedEnd = end;
+				while (trimmedEnd > cursor && (trimmedEnd[-1] == ' ' || trimmedEnd[-1] == '\t'))
+					--trimmedEnd;
+				const int byteLen = static_cast<int>(trimmedEnd - cursor);
+				if (byteLen > 0) {
+					const int wideLen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, cursor, byteLen, nullptr, 0);
+					if (wideLen > 0) {
+						try {
+							std::wstring token(static_cast<size_t>(wideLen), L'\0');
+							if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, cursor, byteLen, token.data(), wideLen) > 0) {
+								TrimQuotes(token);
+								NormalizeSlashes(token);
+								NormalizeExtendedPrefix(token);
+								if (!token.empty()) {
+									if (!decision->targets.empty())
+										decision->targets.push_back(L'|');
+									decision->targets += token;
+									foundTargets = true;
+								}
+							}
+						} catch (...) {
+							decision->targets.clear();
+							foundTargets = false;
+							break;
+						}
 					}
-				} catch (...) {
-					decision->targets.clear();
 				}
+				cursor = *end ? end + 1 : end;
 			}
 		}
 
@@ -407,18 +449,40 @@ public:
 		std::wstring normTarget(target);
 		NormalizeSlashes(normProc);
 		NormalizeSlashes(normTarget);
+		NormalizeExtendedPrefix(normProc);
+		NormalizeExtendedPrefix(normTarget);
 
 		const size_t processLength = normProc.size();
 		const size_t targetLength = normTarget.size();
-		if (processLength < targetLength)
+		if (targetLength == 0 || processLength < targetLength)
 			return false;
 
-		if (normTarget[0] != L'\\' && !(targetLength >= 2 && normTarget[1] == L':') && processLength > targetLength) {
+		// Full drive-rooted ("C:\...") or UNC ("\\server\...") paths require an
+		// exact full-path match (DX11 match_target_list parity); relative/basename
+		// targets ("SubDir\Game.exe", "Game.exe") require a path-separator boundary.
+		const bool isAbsoluteTarget =
+			(targetLength >= 2 && normTarget[1] == L':') ||
+			(targetLength >= 2 && normTarget[0] == L'\\' && normTarget[1] == L'\\');
+		if (isAbsoluteTarget)
+			return CompareStringOrdinal(normProc.c_str(), -1, normTarget.c_str(), -1, TRUE) == CSTR_EQUAL;
+
+		if (normTarget[0] != L'\\' && processLength > targetLength) {
 			if (normProc[processLength - targetLength - 1] != L'\\')
 				return false;
 		}
 
-		return _wcsicmp(normProc.c_str() + processLength - targetLength, normTarget.c_str()) == 0;
+		return CompareStringOrdinal(
+			normProc.c_str() + processLength - targetLength, -1,
+			normTarget.c_str(), -1, TRUE) == CSTR_EQUAL;
+	}
+
+	static bool IsWithinRelatedDirectoryTree(const wchar_t *moduleDir, const wchar_t *processDir)
+	{
+		// DX11 verify_intended_target allows DLL located anywhere inside the EXE's
+		// directory tree (e.g. C:\Injector\Loader.exe -> C:\Injector\Sub\d3d12.dll);
+		// also keep EXE inside the DLL's tree (C:\Game\d3d12.dll -> C:\Game\Bin\Game.exe).
+		return IsDirectoryOrSubdirectory(processDir, moduleDir) ||
+			IsDirectoryOrSubdirectory(moduleDir, processDir);
 	}
 
 	static bool IsSameDirectory(const wchar_t *left, const wchar_t *right)

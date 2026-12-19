@@ -642,23 +642,7 @@ inline bool MigotoIniLoader::LoadWithIncludes(const wchar_t *rootPath, MigotoIni
 }
 
 
-// Process loader/runtime options are kept beside the INI include loader.
-
-
-class LoaderConfig
-{
-public:
-	std::wstring target;
-	std::wstring module;
-	std::wstring entryPoint = L"CBTProc";
-	std::wstring launch;
-	std::wstring workingDirectory;
-	bool checkVersion = true;
-	bool requireAdmin = false;
-	bool waitForTarget = true;
-	int hookProc = 5;
-	int delay = 0;
-};
+// Process runtime configuration helpers kept beside the INI include loader.
 
 class RuntimeConfig
 {
@@ -671,17 +655,13 @@ public:
 	bool Load(const wchar_t *path);
 
 	const IniDocument &Ini() const { return mIni; }
-	const LoaderConfig &Loader() const { return mLoader; }
 	const RuntimeConfig &Runtime() const { return mRuntime; }
 
 	const std::wstring &Path() const { return mPath; }
 	const std::wstring &Error() const { return mError; }
 
 public:
-	void ReadLoaderConfig();
-
 	IniDocument mIni;
-	LoaderConfig mLoader;
 	RuntimeConfig mRuntime;
 	std::wstring mPath;
 	std::wstring mError;
@@ -732,7 +712,6 @@ inline bool MigotoConfig::Load(const wchar_t *path)
 {
 	mPath = path ? path : L"";
 	mError.clear();
-	mLoader = LoaderConfig();
 	mRuntime = RuntimeConfig();
 	mRuntime.configPath = mPath;
 
@@ -741,23 +720,7 @@ inline bool MigotoConfig::Load(const wchar_t *path)
 		return false;
 	}
 
-	ReadLoaderConfig();
 	return true;
-}
-
-inline void MigotoConfig::ReadLoaderConfig()
-{
-	MigotoConfigReader::ReadString(mIni, L"Loader", L"target", &mLoader.target);
-	MigotoConfigReader::ReadString(mIni, L"Loader", L"module", &mLoader.module);
-	MigotoConfigReader::ReadString(mIni, L"Loader", L"entry_point", &mLoader.entryPoint);
-	MigotoConfigReader::ReadString(mIni, L"Loader", L"launch", &mLoader.launch);
-	MigotoConfigReader::ReadString(mIni, L"Loader", L"working_dir", &mLoader.workingDirectory);
-	MigotoConfigReader::ReadString(mIni, L"Loader", L"working_directory", &mLoader.workingDirectory);
-	MigotoConfigReader::ReadBool(mIni, L"Loader", L"check_version", &mLoader.checkVersion);
-	MigotoConfigReader::ReadBool(mIni, L"Loader", L"require_admin", &mLoader.requireAdmin);
-	MigotoConfigReader::ReadBool(mIni, L"Loader", L"wait_for_target", &mLoader.waitForTarget);
-	MigotoConfigReader::ReadInt(mIni, L"Loader", L"hook_proc", &mLoader.hookProc);
-	MigotoConfigReader::ReadInt(mIni, L"Loader", L"delay", &mLoader.delay);
 }
 
 inline std::wstring MigotoConfigLocator::FindDefaultConfigPath(HINSTANCE module)
