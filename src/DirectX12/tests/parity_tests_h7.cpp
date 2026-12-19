@@ -10132,6 +10132,237 @@ void TestH730MatchTexturesTieAndPoolOptionsParity(ID3D12Device *device)
 	std::printf("PASS parity-h7-30-match-textures-tie-and-pool-options\n");
 }
 
+void TestH731HashAndTrackingFixesParity(ID3D12Device *device)
+{
+	H7GpuContext ctx(device);
+	const auto dir = std::filesystem::temp_directory_path() / "pb_dx12_h7_31_hash_track";
+	std::error_code ec;
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	// 1. DENY_SHADER_RESOURCE respected in FillD3D11Texture{1D,2D,3D}Desc and Dx11StyleTexture*DescHash.
+	{
+		D3D12_RESOURCE_DESC d1{};
+		d1.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE1D;
+		d1.Width = 64;
+		d1.Height = 1;
+		d1.DepthOrArraySize = 1;
+		d1.MipLevels = 1;
+		d1.Format = DXGI_FORMAT_D32_FLOAT;
+		d1.SampleDesc.Count = 1;
+		d1.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+		D3D12_RESOURCE_DESC d1Deny = d1;
+		d1Deny.Flags |= D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+		D3D11_TEXTURE1D_DESC dx11_1a{}, dx11_1b{};
+		H7Require(DX12TextureHashUtils::FillD3D11Texture1DDesc(d1, &dx11_1a) &&
+			DX12TextureHashUtils::FillD3D11Texture1DDesc(d1Deny, &dx11_1b), "H7-31 FillD3D11Texture1DDesc");
+		H7Require((dx11_1a.BindFlags & D3D11_BIND_SHADER_RESOURCE) != 0 &&
+			(dx11_1b.BindFlags & D3D11_BIND_SHADER_RESOURCE) == 0 &&
+			(dx11_1b.BindFlags & D3D11_BIND_DEPTH_STENCIL) != 0,
+			"H7-31 1D DENY_SHADER_RESOURCE omitted D3D11_BIND_SHADER_RESOURCE");
+		H7Require(DX12TextureHashUtils::Dx11StyleTexture1DDescHash(d1, 0) !=
+			DX12TextureHashUtils::Dx11StyleTexture1DDescHash(d1Deny, 0),
+			"H7-31 1D DENY_SHADER_RESOURCE changes Dx11StyleTexture1DDescHash");
+
+		D3D12_RESOURCE_DESC d2 = d1;
+		d2.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+		d2.Height = 64;
+		D3D12_RESOURCE_DESC d2Deny = d2;
+		d2Deny.Flags |= D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+		D3D11_TEXTURE2D_DESC dx11_2a{}, dx11_2b{};
+		H7Require(DX12TextureHashUtils::FillD3D11Texture2DDesc(d2, &dx11_2a) &&
+			DX12TextureHashUtils::FillD3D11Texture2DDesc(d2Deny, &dx11_2b), "H7-31 FillD3D11Texture2DDesc");
+		H7Require((dx11_2a.BindFlags & D3D11_BIND_SHADER_RESOURCE) != 0 &&
+			(dx11_2b.BindFlags & D3D11_BIND_SHADER_RESOURCE) == 0 &&
+			(dx11_2b.BindFlags & D3D11_BIND_DEPTH_STENCIL) != 0,
+			"H7-31 2D DENY_SHADER_RESOURCE omitted D3D11_BIND_SHADER_RESOURCE");
+		H7Require(DX12TextureHashUtils::Dx11StyleTexture2DDescHash(d2, 0) !=
+			DX12TextureHashUtils::Dx11StyleTexture2DDescHash(d2Deny, 0),
+			"H7-31 2D DENY_SHADER_RESOURCE changes Dx11StyleTexture2DDescHash");
+
+		D3D12_RESOURCE_DESC d3{};
+		d3.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+		d3.Width = 16;
+		d3.Height = 16;
+		d3.DepthOrArraySize = 4;
+		d3.MipLevels = 1;
+		d3.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		d3.SampleDesc.Count = 1;
+		d3.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+		D3D12_RESOURCE_DESC d3Deny = d3;
+		d3Deny.Flags |= D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+		D3D11_TEXTURE3D_DESC dx11_3a{}, dx11_3b{};
+		H7Require(DX12TextureHashUtils::FillD3D11Texture3DDesc(d3, &dx11_3a) &&
+			DX12TextureHashUtils::FillD3D11Texture3DDesc(d3Deny, &dx11_3b), "H7-31 FillD3D11Texture3DDesc");
+		H7Require((dx11_3a.BindFlags & D3D11_BIND_SHADER_RESOURCE) != 0 &&
+			(dx11_3b.BindFlags & D3D11_BIND_SHADER_RESOURCE) == 0 &&
+			(dx11_3b.BindFlags & D3D11_BIND_RENDER_TARGET) != 0,
+			"H7-31 3D DENY_SHADER_RESOURCE omitted D3D11_BIND_SHADER_RESOURCE");
+		H7Require(DX12TextureHashUtils::Dx11StyleTexture3DDescHash(d3, 0) !=
+			DX12TextureHashUtils::Dx11StyleTexture3DDescHash(d3Deny, 0),
+			"H7-31 3D DENY_SHADER_RESOURCE changes Dx11StyleTexture3DDescHash");
+	}
+
+	// Bootstrap IA content tracking so InstallMapUnmapHooks activates for CPU-mappable buffers.
+	const auto bootIni = dir / L"boot.ini";
+	WriteH7TextFile(bootIni, "[Rendering]\ntrack_region_hashes = 1\n");
+	LoadH7Ini(bootIni, "H7-31 load track_region_hashes ini");
+	DX12HotPathState::Update();
+
+	// 2. CPU-writable CUSTOM heap (WRITE_BACK + L0) buffer Map/Unmap content capture.
+	{
+		D3D12_HEAP_PROPERTIES customHeap{};
+		customHeap.Type = D3D12_HEAP_TYPE_CUSTOM;
+		customHeap.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
+		customHeap.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+		D3D12_RESOURCE_DESC bd{};
+		bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+		bd.Width = 64;
+		bd.Height = 1;
+		bd.DepthOrArraySize = 1;
+		bd.MipLevels = 1;
+		bd.SampleDesc.Count = 1;
+		bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+		ComPtr<ID3D12Resource> customBuf;
+		H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&customHeap, D3D12_HEAP_FLAG_NONE, &bd,
+			D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&customBuf)), "H7-31 create CUSTOM buffer");
+		std::array<uint32_t, 16> pattern{};
+		for (size_t i = 0; i < pattern.size(); ++i)
+			pattern[i] = 0x11223344u + static_cast<uint32_t>(i * 0x01020304u);
+		void *mapped = nullptr;
+		H7CheckHr(customBuf->Map(0, nullptr, &mapped), "H7-31 map CUSTOM buffer");
+		std::memcpy(mapped, pattern.data(), sizeof(pattern));
+		customBuf->Unmap(0, nullptr);
+
+		std::array<uint32_t, 16> cached{};
+		ID3D12Resource *rawCustom = DX12WrapperRuntimeUtils::UnwrapResource(customBuf.Get());
+		H7Require(DX12ReadCachedBufferBytes(rawCustom, 0, sizeof(cached), cached.data()) && cached == pattern,
+			"H7-31 CPU-writable CUSTOM heap buffer captured written bytes on Unmap");
+	}
+
+	// 3. ResolveQueryData invalidates destination buffer content cache.
+	{
+		D3D12_QUERY_HEAP_DESC qhd{};
+		qhd.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+		qhd.Count = 1;
+		ComPtr<ID3D12QueryHeap> qHeap;
+		H7CheckHr(ctx.wrappedDevice->CreateQueryHeap(&qhd, IID_PPV_ARGS(&qHeap)), "H7-31 create query heap");
+
+		D3D12_HEAP_PROPERTIES defaultHeap{ D3D12_HEAP_TYPE_DEFAULT };
+		D3D12_RESOURCE_DESC bd{};
+		bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+		bd.Width = 64;
+		bd.Height = 1;
+		bd.DepthOrArraySize = 1;
+		bd.MipLevels = 1;
+		bd.SampleDesc.Count = 1;
+		bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+		ComPtr<ID3D12Resource> qDst;
+		H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &bd,
+			D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&qDst)), "H7-31 create query dst buffer");
+
+		ID3D12Resource *rawQDst = DX12WrapperRuntimeUtils::UnwrapResource(qDst.Get());
+		const std::array<uint8_t, 64> seed{};
+		DX12CacheBufferContent(rawQDst, seed.data(), seed.size());
+		std::array<uint8_t, 8> probe{};
+		H7Require(DX12ReadCachedBufferBytes(rawQDst, 0, probe.size(), probe.data()),
+			"H7-31 seeded query dst buffer cache readable before ResolveQueryData");
+
+		ctx.Reset();
+		ctx.list->EndQuery(qHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
+		ctx.list->ResolveQueryData(qHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 1, qDst.Get(), 0);
+		ctx.ExecuteAndWait();
+
+		H7Require(!DX12ReadCachedBufferBytes(rawQDst, 0, probe.size(), probe.data()),
+			"H7-31 ResolveQueryData invalidated destination buffer content cache");
+	}
+
+	// 4. AtomicCopyBufferUINT and AtomicCopyBufferUINT64 invalidate destination buffer content range.
+	{
+		ComPtr<ID3D12GraphicsCommandList1> list1;
+		H7CheckHr(ctx.list.As(&list1), "H7-31 QI ID3D12GraphicsCommandList1");
+		D3D12_HEAP_PROPERTIES defaultHeap{ D3D12_HEAP_TYPE_DEFAULT };
+		D3D12_RESOURCE_DESC bd{};
+		bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+		bd.Width = 64;
+		bd.Height = 1;
+		bd.DepthOrArraySize = 1;
+		bd.MipLevels = 1;
+		bd.SampleDesc.Count = 1;
+		bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+		ComPtr<ID3D12Resource> srcBuf, dstBuf;
+		H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &bd,
+			D3D12_RESOURCE_STATE_COPY_SOURCE, nullptr, IID_PPV_ARGS(&srcBuf)), "H7-31 create atomic src");
+		H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &bd,
+			D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&dstBuf)), "H7-31 create atomic dst");
+
+		ID3D12Resource *rawDst = DX12WrapperRuntimeUtils::UnwrapResource(dstBuf.Get());
+		std::array<uint8_t, 64> seed{};
+		seed.fill(0x5Au);
+		std::array<uint8_t, 8> probe{};
+
+		// AtomicCopyBufferUINT at offset 16 (4 bytes):
+		DX12CacheBufferContent(rawDst, seed.data(), seed.size());
+		H7Require(DX12ReadCachedBufferBytes(rawDst, 16, 4, probe.data()),
+			"H7-31 seeded dst cache readable before AtomicCopyBufferUINT");
+		ctx.Reset();
+		list1->AtomicCopyBufferUINT(dstBuf.Get(), 16, srcBuf.Get(), 0, 0, nullptr, nullptr);
+		ctx.ExecuteAndWait();
+		H7Require(!DX12ReadCachedBufferBytes(rawDst, 16, 4, probe.data()),
+			"H7-31 AtomicCopyBufferUINT invalidated destination buffer range [16..20)");
+
+		// AtomicCopyBufferUINT64 at offset 32 (8 bytes):
+		DX12CacheBufferContent(rawDst, seed.data(), seed.size());
+		H7Require(DX12ReadCachedBufferBytes(rawDst, 32, 8, probe.data()),
+			"H7-31 seeded dst cache readable before AtomicCopyBufferUINT64");
+		ctx.Reset();
+		list1->AtomicCopyBufferUINT64(dstBuf.Get(), 32, srcBuf.Get(), 0, 0, nullptr, nullptr);
+		ctx.ExecuteAndWait();
+		H7Require(!DX12ReadCachedBufferBytes(rawDst, 32, 8, probe.data()),
+			"H7-31 AtomicCopyBufferUINT64 invalidated destination buffer range [32..40)");
+	}
+
+	// 5. Untracked (e.g., mod-loaded) textures cached via DX12CacheTextureHash must
+	// automatically evict their texture hash on final Release so pointer reuse never
+	// poisons newly allocated resources.
+	{
+		D3D12_HEAP_PROPERTIES defaultHeap{ D3D12_HEAP_TYPE_DEFAULT };
+		D3D12_RESOURCE_DESC td{};
+		td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+		td.Width = 4;
+		td.Height = 4;
+		td.DepthOrArraySize = 1;
+		td.MipLevels = 1;
+		td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		td.SampleDesc.Count = 1;
+		ComPtr<ID3D12Resource> untrackedTex;
+		H7CheckHr(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &td,
+			D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&untrackedTex)),
+			"H7-31 create untracked native texture");
+		ID3D12Resource *rawPtr = untrackedTex.Get();
+		H7CheckHr(DX12ObjectLifetimeTrackerUtils::InstallResourceReleaseTrackerIfMissing(rawPtr),
+			"H7-31 install release tracker on untracked native texture");
+		H7Require(DX12CacheTextureHash(rawPtr, 0xCAFEBEEFu, &td, "h7_31_untracked"),
+			"H7-31 cache hash on untracked native texture");
+		H7Require(DX12HasCachedTextureHash(rawPtr),
+			"H7-31 untracked texture hash present while alive");
+		untrackedTex.Reset();
+		H7Require(!DX12HasCachedTextureHash(rawPtr),
+			"H7-31 untracked texture hash automatically evicted upon destruction");
+	}
+
+	ctx.DumpDebugMessages();
+	H7Require(ctx.debugErrorCount == 0, "H7-31 WARP hash & tracking fixes test had 0 debug errors");
+
+	DX12HuntResetSelection();
+	DX12HuntApplyConfiguration(HUNTING_MODE_DISABLED, -1, false, false, 1.0f, DX12HuntMarkingMode::Skip);
+	ReloadEmptyH7Ini(dir);
+	DX12HotPathState::Update();
+	std::filesystem::remove_all(dir, ec);
+
+	std::printf("PASS parity-h7-31-hash-and-tracking-fixes\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -10295,6 +10526,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-30-match-textures-tie-and-pool-options") == 0) {
 		TestH730MatchTexturesTieAndPoolOptionsParity(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-31-hash-and-tracking-fixes") == 0) {
+		TestH731HashAndTrackingFixesParity(device);
 		return true;
 	}
 	return false;

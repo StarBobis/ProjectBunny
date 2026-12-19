@@ -2024,9 +2024,15 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			ID3D12QueryHeap *pQueryHeap, D3D12_QUERY_TYPE Type, UINT StartIndex,
 			UINT NumQueries, ID3D12Resource *pDestinationBuffer, UINT64 AlignedDestinationBufferOffset) override
 		{
+			auto *destination = DX12WrapperRuntimeUtils::UnwrapResource(pDestinationBuffer);
+			InvalidateIaSamples(destination);
 			mCommandList->ResolveQueryData(
 				DX12WrapperRuntimeUtils::UnwrapQueryHeap(pQueryHeap), Type, StartIndex, NumQueries,
-				DX12WrapperRuntimeUtils::UnwrapResource(pDestinationBuffer), AlignedDestinationBufferOffset);
+				destination, AlignedDestinationBufferOffset);
+			if (destination) {
+				DX12InvalidateBufferContent(destination);
+				DX12StoreCbv::MarkDefaultBufferGpuWritten(destination);
+			}
 		}
 
 		void STDMETHODCALLTYPE SetPredication(
@@ -2121,6 +2127,10 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				destination, DstOffset,
 				DX12WrapperRuntimeUtils::UnwrapResource(pSrcBuffer), SrcOffset,
 				Dependencies, activeDependentResources, pDependentSubresourceRanges);
+			if (destination) {
+				DX12InvalidateBufferContentRange(destination, DstOffset, sizeof(UINT));
+				DX12StoreCbv::MarkDefaultBufferGpuWritten(destination);
+			}
 		}
 
 		void STDMETHODCALLTYPE AtomicCopyBufferUINT64(
@@ -2141,6 +2151,10 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				destination, DstOffset,
 				DX12WrapperRuntimeUtils::UnwrapResource(pSrcBuffer), SrcOffset,
 				Dependencies, activeDependentResources, pDependentSubresourceRanges);
+			if (destination) {
+				DX12InvalidateBufferContentRange(destination, DstOffset, sizeof(UINT64));
+				DX12StoreCbv::MarkDefaultBufferGpuWritten(destination);
+			}
 		}
 
 		void STDMETHODCALLTYPE OMSetDepthBounds(FLOAT Min, FLOAT Max) override

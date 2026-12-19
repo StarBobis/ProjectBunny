@@ -722,8 +722,17 @@ void InvalidateResourceLocked(ID3D12Resource *resource)
 	auto found = gResourceByPtr.find(canonical);
 	if (found == gResourceByPtr.end())
 		found = gResourceByPtr.find(resource);
-	if (found == gResourceByPtr.end() || found->second >= gResources.size())
+	if (found == gResourceByPtr.end() || found->second >= gResources.size()) {
+		DX12InvalidateTextureHash(resource);
+		DX12ForgetResourceHashContamination(resource);
+		DX12DHashForgetResource(resource);
+		if (canonical != resource) {
+			DX12InvalidateTextureHash(canonical);
+			DX12ForgetResourceHashContamination(canonical);
+			DX12DHashForgetResource(canonical);
+		}
 		return;
+	}
 
 	const size_t index = found->second;
 	ResourceRecord &record = gResources[index];
@@ -961,7 +970,7 @@ void RecordResource(
 	if (record.hasHeapType && record.heapType == D3D12_HEAP_TYPE_READBACK)
 		return;
 
-	DX12ObjectLifetimeTrackerUtils::InstallResourceReleaseTracker(resource);
+	DX12ObjectLifetimeTrackerUtils::InstallResourceReleaseTrackerIfMissing(resource);
 
 	record.currentState = initialState;
 	record.hasCurrentState = true;

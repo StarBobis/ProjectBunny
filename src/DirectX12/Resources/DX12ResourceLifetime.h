@@ -128,6 +128,29 @@ public:
 		return hr;
 	}
 
+	static HRESULT InstallResourceReleaseTrackerIfMissing(ID3D12Resource *resource)
+	{
+		if (!resource)
+			return E_POINTER;
+
+		UINT dataSize = 0;
+		if (SUCCEEDED(resource->GetPrivateData(
+				DX12ResourceTrackerPrivateDataGuids::ResourceReleaseTracker,
+				&dataSize, nullptr)))
+			return S_OK;
+
+		static SRWLOCK sInstallLock = SRWLOCK_INIT;
+		AcquireSRWLockExclusive(&sInstallLock);
+		dataSize = 0;
+		HRESULT hr = S_OK;
+		if (FAILED(resource->GetPrivateData(
+				DX12ResourceTrackerPrivateDataGuids::ResourceReleaseTracker,
+				&dataSize, nullptr)))
+			hr = InstallResourceReleaseTracker(resource);
+		ReleaseSRWLockExclusive(&sInstallLock);
+		return hr;
+	}
+
 	static HRESULT InstallDescriptorHeapReleaseTracker(ID3D12DescriptorHeap *heap)
 	{
 		if (!heap)

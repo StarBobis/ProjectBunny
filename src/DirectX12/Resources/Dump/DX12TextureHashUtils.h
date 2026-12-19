@@ -570,7 +570,8 @@ public:
 		dx11Desc.ArraySize = desc.DepthOrArraySize;
 		dx11Desc.Format = desc.Format;
 		dx11Desc.Usage = D3D11_USAGE_DEFAULT;
-		dx11Desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+		dx11Desc.BindFlags = (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0 ?
+			D3D11_BIND_SHADER_RESOURCE : 0u;
 		if ((desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0)
 			dx11Desc.BindFlags |= D3D11_BIND_RENDER_TARGET;
 		if ((desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0)
@@ -609,7 +610,8 @@ public:
 		dx11Desc.MipLevels = desc.MipLevels;
 		dx11Desc.Format = desc.Format;
 		dx11Desc.Usage = D3D11_USAGE_DEFAULT;
-		dx11Desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+		dx11Desc.BindFlags = (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0 ?
+			D3D11_BIND_SHADER_RESOURCE : 0u;
 		if ((desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0)
 			dx11Desc.BindFlags |= D3D11_BIND_RENDER_TARGET;
 		if ((desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0)
@@ -650,7 +652,8 @@ public:
 		dx11Desc.Format = desc.Format;
 		dx11Desc.SampleDesc = desc.SampleDesc;
 		dx11Desc.Usage = D3D11_USAGE_DEFAULT;
-		dx11Desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+		dx11Desc.BindFlags = (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0 ?
+			D3D11_BIND_SHADER_RESOURCE : 0u;
 		if ((desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0)
 			dx11Desc.BindFlags |= D3D11_BIND_RENDER_TARGET;
 		if ((desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0)

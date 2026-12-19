@@ -162,6 +162,21 @@ struct DX12CpuMappableLookupCache
 
 static thread_local DX12CpuMappableLookupCache gCpuMappableLookupCache;
 
+static bool IsCpuWritableHeap(const D3D12_HEAP_PROPERTIES &heapProps)
+{
+	if (heapProps.Type == D3D12_HEAP_TYPE_UPLOAD ||
+		heapProps.Type == D3D12_HEAP_TYPE_GPU_UPLOAD)
+		return true;
+	return heapProps.Type == D3D12_HEAP_TYPE_CUSTOM &&
+		(heapProps.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE ||
+		 heapProps.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK);
+}
+
+static bool IsCpuMappableHeap(const D3D12_HEAP_PROPERTIES &heapProps)
+{
+	return IsCpuWritableHeap(heapProps) || heapProps.Type == D3D12_HEAP_TYPE_READBACK;
+}
+
 static bool IsCpuMappableTrackedResource(ID3D12Resource *resource)
 {
 	const UINT64 generation =
@@ -184,7 +199,7 @@ static bool IsCpuMappableTrackedResource(ID3D12Resource *resource)
 		D3D12_HEAP_PROPERTIES heapProps = {};
 		D3D12_HEAP_FLAGS heapFlags = {};
 		if (SUCCEEDED(resource->GetHeapProperties(&heapProps, &heapFlags)))
-			isUpload = heapProps.Type == D3D12_HEAP_TYPE_UPLOAD;
+			isUpload = IsCpuWritableHeap(heapProps);
 	}
 	gCpuMappableLookupCache.isUpload = isUpload;
 	return eligible;
@@ -245,7 +260,7 @@ static void CaptureResourceMapWrites(
 		D3D12_HEAP_PROPERTIES heapProps{};
 		D3D12_HEAP_FLAGS heapFlags{};
 		if (SUCCEEDED(resource->GetHeapProperties(&heapProps, &heapFlags)) &&
-			heapProps.Type == D3D12_HEAP_TYPE_UPLOAD) {
+			IsCpuWritableHeap(heapProps)) {
 			isUpload = true;
 		}
 	}
@@ -341,14 +356,13 @@ void DX12ResourceTrackerHookRuntime::InstallMapUnmapHooks(ID3D12Resource *resour
 	if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
 		return;
 
-	// Only hook UPLOAD/READBACK buffers (CPU-accessible)
+	// Hook CPU-mappable buffers (UPLOAD, GPU_UPLOAD, READBACK, and CPU-writable CUSTOM heaps)
 	D3D12_HEAP_PROPERTIES heapProps = {};
 	D3D12_HEAP_FLAGS heapFlags = {};
 	HRESULT hr = resource->GetHeapProperties(&heapProps, &heapFlags);
 	if (FAILED(hr))
 		return;
-	if (heapProps.Type != D3D12_HEAP_TYPE_UPLOAD &&
-	    heapProps.Type != D3D12_HEAP_TYPE_READBACK)
+	if (!IsCpuMappableHeap(heapProps))
 		return;
 	RegisterCpuMappableResource(resource);
 

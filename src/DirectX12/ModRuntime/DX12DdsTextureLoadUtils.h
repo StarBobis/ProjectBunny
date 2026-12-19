@@ -904,6 +904,7 @@ public:
 					&textureHash) &&
 			    textureHash) {
 				DX12MarkStage("tex_hash_cache");
+				DX12ObjectLifetimeTrackerUtils::InstallResourceReleaseTrackerIfMissing(texture);
 				DX12CacheTextureHash(
 					texture,
 					textureHash,
