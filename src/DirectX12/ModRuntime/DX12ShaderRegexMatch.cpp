@@ -45,11 +45,22 @@ struct ShaderMatchWork {
 	const char *stage;
 	UINT64 hash;
 	bool dxil;
+	int dxilMinor = 0;
 	std::shared_ptr<const DX12ShaderRegexCache> cache;
 	DX12DxbcDisassemblyOptions dxbc;
 	std::vector<ShaderRule> rules;
 	ShaderMatches result;
 	bool insertedModuleData = false;
+	bool insertedResourceData = false;
+};
+
+struct DxilSrvMetadataEntry {
+	uint32_t rangeId = 0;
+	uint32_t space = 0;
+	uint32_t lowerBound = 0;
+	uint32_t rangeSize = 0;
+	uint32_t resKind = 0;
+	bool isIniParamsName = false;
 };
 
 void CollectShaderLocked(const char *stage, UINT64 hash, const std::string &model, std::vector<ShaderMatchWork> &work)
@@ -59,7 +70,12 @@ void CollectShaderLocked(const char *stage, UINT64 hash, const std::string &mode
 	const bool dxil = model[3] == '6';
 	if (!dxil && model[3] != '4' && model[3] != '5')
 		return;
-	ShaderMatchWork shader{stage, hash, dxil, diskCache, gShaderFixIndex.dxbc};
+	int dxilMinor = 0;
+	if (dxil && model.size() >= 6 && model[4] == '_' && model[5] >= '0' && model[5] <= '9') {
+		for (size_t i = 5; i < model.size() && model[i] >= '0' && model[i] <= '9'; ++i)
+			dxilMinor = dxilMinor * 10 + (model[i] - '0');
+	}
+	ShaderMatchWork shader{stage, hash, dxil, dxilMinor, diskCache, gShaderFixIndex.dxbc};
 	for (const auto &[name, group] : gShaderRegexes) {
 		if (!group.excludedHashes.contains(hash) && ShaderModelMatchesRegex(group, model)) {
 			// SSA names only take effect in replacements. A temps-only DXIL
@@ -88,7 +104,530 @@ std::string NormalizeDxilDeclaration(std::string_view declaration, bool collapse
 	return normalized;
 }
 
-bool InsertDxilDeclarations(std::string &listing, const std::vector<std::string> &declarations)
+std::string_view TakeDxilMetadataOperand(std::string_view &args)
+{
+	bool quoted = false;
+	int depth = 0;
+	for (size_t i = 0; i < args.size(); ++i) {
+		const char ch = args[i];
+		if (ch == '"') {
+			quoted = !quoted;
+		} else if (!quoted) {
+			if (ch == '{' || ch == '<' || ch == '(' || ch == '[') {
+				++depth;
+			} else if (ch == '}' || ch == '>' || ch == ')' || ch == ']') {
+				if (depth > 0)
+					--depth;
+			} else if (ch == ',' && depth == 0) {
+				const auto token = args.substr(0, i);
+				size_t next = i + 1;
+				while (next < args.size() && (args[next] == ' ' || args[next] == '\t'))
+					++next;
+				args.remove_prefix(next);
+				return token;
+			}
+		}
+	}
+	const auto token = args;
+	args = {};
+	return token;
+}
+
+bool ParseDxilI32Operand(std::string_view token, uint32_t &out)
+{
+	if (!token.starts_with("i32 "))
+		return false;
+	token.remove_prefix(4);
+	while (!token.empty() && (token.front() == ' ' || token.front() == '\t'))
+		token.remove_prefix(1);
+	if (token.empty())
+		return false;
+	uint64_t val = 0;
+	for (char ch : token) {
+		if (ch < '0' || ch > '9')
+			return false;
+		val = val * 10u + static_cast<uint64_t>(ch - '0');
+		if (val > UINT32_MAX)
+			return false;
+	}
+	out = static_cast<uint32_t>(val);
+	return true;
+}
+
+void ScanDxilMetadataNodes(std::string_view listing,
+	std::unordered_map<std::string_view, std::string_view> &nodes, uint32_t &maxMetaId)
+{
+	nodes.clear();
+	maxMetaId = 0;
+	std::string_view text = listing;
+	while (!text.empty()) {
+		const auto end = text.find('\n');
+		auto line = text.substr(0, end);
+		text.remove_prefix(end == text.npos ? text.size() : end + 1);
+		while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t'))
+			line.remove_suffix(1);
+		if (!line.starts_with('!') || !line.ends_with('}'))
+			continue;
+		const auto eq = line.find(" = ");
+		if (eq == line.npos)
+			continue;
+		const auto key = line.substr(0, eq);
+		auto rhs = line.substr(eq + 3);
+		if (rhs.starts_with("distinct "))
+			rhs.remove_prefix(9);
+		if (!rhs.starts_with("!{") || !rhs.ends_with('}'))
+			continue;
+		nodes.emplace(key, rhs.substr(2, rhs.size() - 3));
+		if (key.size() > 1 && key[1] >= '0' && key[1] <= '9') {
+			uint64_t id = 0;
+			bool numeric = true;
+			for (size_t i = 1; i < key.size(); ++i) {
+				if (key[i] < '0' || key[i] > '9') {
+					numeric = false;
+					break;
+				}
+				id = id * 10u + static_cast<uint64_t>(key[i] - '0');
+				if (id > UINT32_MAX) {
+					numeric = false;
+					break;
+				}
+			}
+			if (numeric && static_cast<uint32_t>(id) >= maxMetaId)
+				maxMetaId = static_cast<uint32_t>(id) + 1u;
+		}
+	}
+}
+
+void ScanDxilSrvEntries(std::string_view listing, std::vector<DxilSrvMetadataEntry> &entries)
+{
+	entries.clear();
+	std::unordered_map<std::string_view, std::string_view> nodes;
+	uint32_t unusedNextId = 0;
+	ScanDxilMetadataNodes(listing, nodes, unusedNextId);
+	const auto rootIt = nodes.find("!dx.resources");
+	if (rootIt == nodes.end())
+		return;
+	auto rootRef = rootIt->second;
+	const auto resTupleId = TakeDxilMetadataOperand(rootRef);
+	const auto resTupleIt = nodes.find(resTupleId);
+	if (resTupleIt == nodes.end())
+		return;
+	auto resOps = resTupleIt->second;
+	const auto srvListId = TakeDxilMetadataOperand(resOps);
+	if (srvListId == "null")
+		return;
+	const auto srvListIt = nodes.find(srvListId);
+	if (srvListIt == nodes.end())
+		return;
+	auto srvRefs = srvListIt->second;
+	while (!srvRefs.empty()) {
+		const auto entryId = TakeDxilMetadataOperand(srvRefs);
+		const auto entryIt = nodes.find(entryId);
+		if (entryIt == nodes.end())
+			continue;
+		auto rec = entryIt->second;
+		const auto opRangeId = TakeDxilMetadataOperand(rec);
+		(void)TakeDxilMetadataOperand(rec); // type* undef
+		const auto opName = TakeDxilMetadataOperand(rec);
+		const auto opSpace = TakeDxilMetadataOperand(rec);
+		const auto opLower = TakeDxilMetadataOperand(rec);
+		const auto opSize = TakeDxilMetadataOperand(rec);
+		const auto opKind = TakeDxilMetadataOperand(rec);
+		DxilSrvMetadataEntry item{};
+		if (!ParseDxilI32Operand(opRangeId, item.rangeId) ||
+			!ParseDxilI32Operand(opSpace, item.space) ||
+			!ParseDxilI32Operand(opLower, item.lowerBound) ||
+			!ParseDxilI32Operand(opSize, item.rangeSize) ||
+			!ParseDxilI32Operand(opKind, item.resKind))
+			continue;
+		if (opName.size() >= 3 && opName.starts_with("!\"") && opName.ends_with('"')) {
+			const auto rawName = opName.substr(2, opName.size() - 3);
+			if (rawName.size() == 9 && !_strnicmp(rawName.data(), "IniParams", 9))
+				item.isIniParamsName = true;
+		}
+		entries.push_back(item);
+	}
+}
+
+void PlanDxilResourceRangeIds(std::string_view listing, const std::vector<std::string> &declarations,
+	int configuredIniParamsRegister, uint32_t &primaryId, bool &hasPrimary, std::map<uint32_t, uint32_t> &byReg)
+{
+	primaryId = 0;
+	hasPrimary = false;
+	byReg.clear();
+	std::vector<DxilSrvMetadataEntry> entries;
+	ScanDxilSrvEntries(listing, entries);
+	uint32_t nextRangeId = 0;
+	for (const auto &e : entries) {
+		if (e.rangeId >= nextRangeId)
+			nextRangeId = e.rangeId + 1u;
+		if (e.space == 0 && e.rangeSize == 1) {
+			byReg.emplace(e.lowerBound, e.rangeId);
+			if (!hasPrimary && (e.resKind == 1u || e.resKind == 10u) &&
+				(e.isIniParamsName || (configuredIniParamsRegister >= 0 &&
+				 e.lowerBound == static_cast<uint32_t>(configuredIniParamsRegister)))) {
+				primaryId = e.rangeId;
+				hasPrimary = true;
+			}
+		}
+	}
+	bool setFromDecl = false;
+	for (std::string_view decl : declarations) {
+		Bunny::ShaderRegexResourceDecl parsed{};
+		if (!Bunny::ShaderRegexEdits::ParseSharedIniParamsResourceDecl(decl, &parsed))
+			continue;
+		uint32_t assigned = 0;
+		bool foundExisting = false;
+		for (const auto &e : entries) {
+			if (e.space == 0 && e.lowerBound == parsed.reg && e.rangeSize == 1) {
+				assigned = e.rangeId;
+				foundExisting = true;
+				break;
+			}
+		}
+		if (!foundExisting) {
+			assigned = nextRangeId++;
+			entries.push_back({assigned, 0u, parsed.reg, 1u, parsed.isBuffer ? 10u : 1u, true});
+		}
+		byReg[parsed.reg] = assigned;
+		if (!setFromDecl) {
+			primaryId = assigned;
+			hasPrimary = true;
+			setFromDecl = true;
+		}
+	}
+}
+
+std::string ExpandDxilResourcePlaceholders(std::string_view replacement, const migoto::ShaderRegexCode *pattern,
+	uint32_t primaryId, bool hasPrimary, const std::map<uint32_t, uint32_t> &byReg)
+{
+	if (!hasPrimary && byReg.empty())
+		return std::string(replacement);
+	std::string out;
+	out.reserve(replacement.size());
+	size_t cursor = 0;
+	bool quoted = false;
+	for (size_t i = 0; i < replacement.size();) {
+		const char ch = replacement[i++];
+		if (quoted) {
+			if (ch == '\\' && replacement.substr(i, 1) == "E") {
+				quoted = false;
+				++i;
+			}
+			continue;
+		}
+		if (ch == '\\' && i < replacement.size()) {
+			quoted = replacement[i++] == 'Q';
+			continue;
+		}
+		if (ch != '$' || i == replacement.size())
+			continue;
+		if (replacement[i] == '$') {
+			++i;
+			continue;
+		}
+		const size_t start = i - 1;
+		const bool braced = replacement[i] == '{';
+		const size_t nameStart = i + (braced ? 1u : 0u);
+		auto end = braced ? replacement.find('}', nameStart) :
+			replacement.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_", nameStart);
+		if (end == replacement.npos)
+			end = replacement.size();
+		if (end == nameStart || (braced && end == replacement.size()))
+			continue;
+		const auto name = replacement.substr(nameStart, end - nameStart);
+		std::optional<uint32_t> resolved;
+		if (name == "iniparams_id" && hasPrimary) {
+			if (!pattern || !migoto::ShaderRegexHasNamedGroup(pattern, "iniparams_id"))
+				resolved = primaryId;
+		} else if (name.starts_with("srv_t") && name.ends_with("_id") && name.size() > 8) {
+			const auto numStr = name.substr(5, name.size() - 8);
+			uint64_t reg = 0;
+			bool ok = !numStr.empty();
+			for (char c : numStr) {
+				if (c < '0' || c > '9') {
+					ok = false;
+					break;
+				}
+				reg = reg * 10u + static_cast<uint64_t>(c - '0');
+				if (reg > UINT32_MAX) {
+					ok = false;
+					break;
+				}
+			}
+			if (ok) {
+				const auto it = byReg.find(static_cast<uint32_t>(reg));
+				if (it != byReg.end() &&
+					(!pattern || !migoto::ShaderRegexHasNamedGroup(pattern, std::string(name).c_str())))
+					resolved = it->second;
+			}
+		}
+		if (resolved) {
+			out.append(replacement.substr(cursor, start - cursor));
+			out.append(std::to_string(*resolved));
+			i = end + (braced ? 1u : 0u);
+			cursor = i;
+		}
+	}
+	out.append(replacement.substr(cursor));
+	return out;
+}
+
+bool FindMetadataDefLine(const std::string &listing, std::string_view nodeId, size_t &lineStart, size_t &lineEnd)
+{
+	const std::string prefix = std::string(nodeId) + " = ";
+	size_t pos = 0;
+	while (pos < listing.size()) {
+		const size_t end = listing.find('\n', pos);
+		const size_t eol = end == std::string::npos ? listing.size() : end;
+		if (eol - pos >= prefix.size() && listing.compare(pos, prefix.size(), prefix) == 0) {
+			lineStart = pos;
+			lineEnd = eol;
+			return true;
+		}
+		if (end == std::string::npos)
+			break;
+		pos = end + 1;
+	}
+	return false;
+}
+
+bool InjectDxilResourceDeclarations(std::string &listing,
+	const std::vector<Bunny::ShaderRegexResourceDecl> &resDecls, int dxilMinor)
+{
+	if (resDecls.empty())
+		return false;
+	std::unordered_set<std::string> definedTypes;
+	std::unordered_set<std::string> declaredFuncs;
+	std::string_view scan = listing;
+	size_t typeInsertion = 0;
+	bool inPreamble = true;
+	while (!scan.empty()) {
+		const auto line = NextDxilCodeLine(scan);
+		if (Bunny::ShaderRegexEdits::IsDxilNamedType(line)) {
+			const auto eq = line.find('=');
+			if (eq != line.npos) {
+				auto typeName = line.substr(0, eq);
+				while (!typeName.empty() && (typeName.back() == ' ' || typeName.back() == '\t'))
+					typeName.remove_suffix(1);
+				definedTypes.emplace(typeName);
+			}
+		} else if (line.starts_with("declare ") || line.starts_with("declare\t")) {
+			const auto at = line.find('@');
+			const auto lp = at == line.npos ? line.npos : line.find('(', at);
+			if (at != line.npos && lp != line.npos)
+				declaredFuncs.emplace(line.substr(at, lp - at));
+		}
+		if (inPreamble) {
+			inPreamble = line.starts_with("target ") || line.starts_with("source_filename ") ||
+				Bunny::ShaderRegexEdits::IsDxilNamedType(line);
+			if (inPreamble)
+				typeInsertion = listing.size() - scan.size();
+		}
+	}
+
+	bool needTex1D = false;
+	bool needBuffer = false;
+	for (const auto &d : resDecls) {
+		needTex1D |= !d.isBuffer;
+		needBuffer |= d.isBuffer;
+	}
+
+	std::string addedTypes;
+	const auto ensureType = [&](std::string_view name, std::string_view fullDecl) {
+		if (definedTypes.insert(std::string(name)).second)
+			addedTypes.append(fullDecl).push_back('\n');
+	};
+	ensureType("%dx.types.Handle", "%dx.types.Handle = type { i8* }");
+	if (dxilMinor >= 6) {
+		ensureType("%dx.types.ResBind", "%dx.types.ResBind = type { i32, i32, i32, i8 }");
+		ensureType("%dx.types.ResourceProperties", "%dx.types.ResourceProperties = type { i32, i32 }");
+	}
+	ensureType("%dx.types.ResRet.f32", "%dx.types.ResRet.f32 = type { float, float, float, float, i32 }");
+	if (needTex1D) {
+		ensureType("%\"class.Texture1D<vector<float, 4> >\"",
+			"%\"class.Texture1D<vector<float, 4> >\" = type { <4 x float>, %\"class.Texture1D<vector<float, 4> >::mips_type\" }");
+		ensureType("%\"class.Texture1D<vector<float, 4> >::mips_type\"",
+			"%\"class.Texture1D<vector<float, 4> >::mips_type\" = type { i32 }");
+	}
+	if (needBuffer) {
+		ensureType("%\"class.Buffer<vector<float, 4> >\"",
+			"%\"class.Buffer<vector<float, 4> >\" = type { <4 x float> }");
+	}
+
+	std::string addedFuncs;
+	const auto ensureFunc = [&](std::string_view symbol, std::string_view fullDecl) {
+		if (declaredFuncs.insert(std::string(symbol)).second)
+			addedFuncs.append(fullDecl).push_back('\n');
+	};
+	if (dxilMinor >= 6) {
+		ensureFunc("@dx.op.createHandleFromBinding",
+			"declare %dx.types.Handle @dx.op.createHandleFromBinding(i32, %dx.types.ResBind, i32, i1) nounwind readnone");
+		ensureFunc("@dx.op.annotateHandle",
+			"declare %dx.types.Handle @dx.op.annotateHandle(i32, %dx.types.Handle, %dx.types.ResourceProperties) nounwind readnone");
+	} else {
+		ensureFunc("@dx.op.createHandle",
+			"declare %dx.types.Handle @dx.op.createHandle(i32, i8, i32, i32, i1) nounwind readonly");
+	}
+	if (needTex1D) {
+		ensureFunc("@dx.op.textureLoad.f32",
+			"declare %dx.types.ResRet.f32 @dx.op.textureLoad.f32(i32, %dx.types.Handle, i32, i32, i32, i32, i32, i32, i32) nounwind readonly");
+	}
+	if (needBuffer) {
+		ensureFunc("@dx.op.bufferLoad.f32",
+			"declare %dx.types.ResRet.f32 @dx.op.bufferLoad.f32(i32, %dx.types.Handle, i32, i32) nounwind readonly");
+	}
+
+	if (!addedTypes.empty())
+		listing.insert(typeInsertion, addedTypes);
+
+	std::unordered_map<std::string_view, std::string_view> nodes;
+	uint32_t nextMetaId = 0;
+	ScanDxilMetadataNodes(listing, nodes, nextMetaId);
+	std::vector<DxilSrvMetadataEntry> existingSrvs;
+	ScanDxilSrvEntries(listing, existingSrvs);
+	uint32_t nextRangeId = 0;
+	for (const auto &e : existingSrvs) {
+		if (e.rangeId >= nextRangeId)
+			nextRangeId = e.rangeId + 1u;
+	}
+
+	std::vector<std::pair<uint32_t, Bunny::ShaderRegexResourceDecl>> toAdd;
+	for (const auto &decl : resDecls) {
+		const bool alreadyPresent = std::ranges::any_of(existingSrvs, [&](const DxilSrvMetadataEntry &e) {
+			return e.space == 0 && e.lowerBound == decl.reg && e.rangeSize == 1;
+		});
+		if (alreadyPresent)
+			continue;
+		const uint32_t rangeId = nextRangeId++;
+		existingSrvs.push_back({rangeId, 0u, decl.reg, 1u, decl.isBuffer ? 10u : 1u, true});
+		toAdd.push_back({rangeId, decl});
+	}
+
+	std::string appendedMeta;
+	if (!toAdd.empty()) {
+		std::vector<uint32_t> addedNodeIds;
+		addedNodeIds.reserve(toAdd.size());
+		const uint32_t propsId = nextMetaId++;
+		for (const auto &[rangeId, decl] : toAdd) {
+			const uint32_t entryId = nextMetaId++;
+			addedNodeIds.push_back(entryId);
+			appendedMeta.append("!").append(std::to_string(entryId)).append(" = !{i32 ")
+				.append(std::to_string(rangeId)).append(", ")
+				.append(decl.isBuffer ? "%\"class.Buffer<vector<float, 4> >\"* undef" :
+					"%\"class.Texture1D<vector<float, 4> >\"* undef")
+				.append(", !\"IniParams\", i32 0, i32 ").append(std::to_string(decl.reg))
+				.append(", i32 1, i32 ").append(decl.isBuffer ? "10" : "1")
+				.append(", i32 0, !").append(std::to_string(propsId)).append("}\n");
+		}
+		appendedMeta.append("!").append(std::to_string(propsId)).append(" = !{i32 0, i32 9}\n");
+
+		std::string addedRefList;
+		for (size_t i = 0; i < addedNodeIds.size(); ++i) {
+			if (i > 0)
+				addedRefList.append(", ");
+			addedRefList.append("!").append(std::to_string(addedNodeIds[i]));
+		}
+
+		const auto rootIt = nodes.find("!dx.resources");
+		if (rootIt == nodes.end()) {
+			const uint32_t resRootId = nextMetaId++;
+			const uint32_t srvListId = nextMetaId++;
+			std::string epRefs;
+			if (const auto epIt = nodes.find("!dx.entryPoints"); epIt != nodes.end())
+				epRefs = std::string(epIt->second);
+			// Link the newly created !dx.resources tuple into each entry point metadata tuple (operand 3).
+			std::string_view epView = epRefs;
+			while (!epView.empty()) {
+				const auto epNodeId = TakeDxilMetadataOperand(epView);
+				size_t ls = 0, le = 0;
+				if (!FindMetadataDefLine(listing, epNodeId, ls, le))
+					continue;
+				std::string line = listing.substr(ls, le - ls);
+				const bool hasCr = !line.empty() && line.back() == '\r';
+				if (hasCr)
+					line.pop_back();
+				const auto open = line.find("!{");
+				const auto close = line.rfind('}');
+				if (open == std::string::npos || close == std::string::npos || close <= open + 2)
+					continue;
+				std::string_view body(line.data() + open + 2, close - open - 2);
+				std::vector<std::string> ops;
+				while (!body.empty())
+					ops.emplace_back(TakeDxilMetadataOperand(body));
+				if (ops.size() >= 4 && ops[3] == "null") {
+					ops[3] = "!" + std::to_string(resRootId);
+					std::string rebuilt = line.substr(0, open + 2);
+					for (size_t k = 0; k < ops.size(); ++k) {
+						if (k > 0)
+							rebuilt.append(", ");
+						rebuilt.append(ops[k]);
+					}
+					rebuilt.push_back('}');
+					if (hasCr)
+						rebuilt.push_back('\r');
+					listing.replace(ls, le - ls, rebuilt);
+				}
+			}
+			std::string newRootMeta;
+			newRootMeta.append("!dx.resources = !{!").append(std::to_string(resRootId)).append("}\n");
+			newRootMeta.append("!").append(std::to_string(resRootId))
+				.append(" = !{!").append(std::to_string(srvListId)).append(", null, null, null}\n");
+			newRootMeta.append("!").append(std::to_string(srvListId))
+				.append(" = !{").append(addedRefList).append("}\n");
+			appendedMeta.insert(0, newRootMeta);
+		} else {
+			std::string rootRefStr(rootIt->second);
+			std::string_view rootRefView = rootRefStr;
+			const std::string resTupleId(TakeDxilMetadataOperand(rootRefView));
+			std::string srvListIdStr;
+			if (const auto resTupleIt = nodes.find(resTupleId); resTupleIt != nodes.end()) {
+				std::string_view resOps = resTupleIt->second;
+				srvListIdStr = std::string(TakeDxilMetadataOperand(resOps));
+			}
+			if (srvListIdStr == "null") {
+				const uint32_t srvListId = nextMetaId++;
+				size_t ls = 0, le = 0;
+				if (FindMetadataDefLine(listing, resTupleId, ls, le)) {
+					std::string line = listing.substr(ls, le - ls);
+					const auto open = line.find("!{");
+					if (open != std::string::npos) {
+						const auto nullPos = line.find("null", open + 2);
+						if (nullPos != std::string::npos) {
+							line.replace(nullPos, 4, "!" + std::to_string(srvListId));
+							listing.replace(ls, le - ls, line);
+						}
+					}
+				}
+				std::string newListLine = "!" + std::to_string(srvListId) + " = !{" + addedRefList + "}\n";
+				appendedMeta.insert(0, newListLine);
+			} else if (!srvListIdStr.empty()) {
+				size_t ls = 0, le = 0;
+				if (FindMetadataDefLine(listing, srvListIdStr, ls, le)) {
+					std::string line = listing.substr(ls, le - ls);
+					const auto open = line.find("!{");
+					const auto close = line.rfind('}');
+					if (open != std::string::npos && close != std::string::npos && close >= open + 2) {
+						std::string_view inside(line.data() + open + 2, close - open - 2);
+						const bool emptyInside = inside.find_first_not_of(" \t") == std::string_view::npos;
+						line.insert(close, emptyInside ? addedRefList : (", " + addedRefList));
+						listing.replace(ls, le - ls, line);
+					}
+				}
+			}
+		}
+	}
+
+	if (!addedFuncs.empty() || !appendedMeta.empty()) {
+		if (!listing.empty() && listing.back() != '\n')
+			listing.push_back('\n');
+		listing.append(addedFuncs).append(appendedMeta);
+	}
+	return !addedTypes.empty() || !addedFuncs.empty() || !appendedMeta.empty();
+}
+
+bool InsertDxilDeclarations(std::string &listing, const std::vector<std::string> &declarations,
+	int dxilMinor, bool &insertedResources)
 {
 	std::unordered_set<std::string> present;
 	std::string_view source = listing;
@@ -109,7 +648,13 @@ bool InsertDxilDeclarations(std::string &listing, const std::vector<std::string>
 	// Function prototypes, internal helpers, attribute groups and metadata stay
 	// at the end, visible there to subsequent regex groups.
 	std::string types, variables, functions, attributes, metadata;
+	std::vector<Bunny::ShaderRegexResourceDecl> resourceDecls;
 	for (std::string_view declaration : declarations) {
+		Bunny::ShaderRegexResourceDecl parsedRes{};
+		if (Bunny::ShaderRegexEdits::ParseSharedIniParamsResourceDecl(declaration, &parsedRes)) {
+			resourceDecls.push_back(parsedRes);
+			continue;
+		}
 		const bool isType = Bunny::ShaderRegexEdits::IsDxilNamedType(declaration);
 		const bool isAttr = Bunny::ShaderRegexEdits::IsDxilAttributeGroup(declaration);
 		const bool isVar = !isType && !isAttr && Bunny::ShaderRegexEdits::IsDxilModuleVariable(declaration);
@@ -137,6 +682,8 @@ bool InsertDxilDeclarations(std::string &listing, const std::vector<std::string>
 	tail.append(functions).append(attributes).append(metadata);
 	if (!tail.empty())
 		listing.append("\n").append(tail);
+	if (!resourceDecls.empty())
+		insertedResources |= InjectDxilResourceDeclarations(listing, resourceDecls, dxilMinor);
 	return insertedHeaderData || insertedTailData;
 }
 
@@ -161,9 +708,23 @@ bool ApplyRule(const ShaderRule &rule, std::string_view original, std::optional<
 	if (!edited)
 		edited.emplace(original);
 	if (replace) {
+		std::string expandedReplacement;
+		const std::string *replacementText = &*edit->replacement;
+		if (shader.dxil && replacementText->find('$') != std::string::npos) {
+			uint32_t primaryId = 0;
+			bool hasPrimary = false;
+			std::map<uint32_t, uint32_t> byReg;
+			PlanDxilResourceRangeIds(current, edit->declarations,
+				gConfiguredIniParamsRegister.load(std::memory_order_relaxed), primaryId, hasPrimary, byReg);
+			if (hasPrimary || !byReg.empty()) {
+				expandedReplacement = ExpandDxilResourcePlaceholders(
+					*replacementText, rule.pattern.get(), primaryId, hasPrimary, byReg);
+				replacementText = &expandedReplacement;
+			}
+		}
 		const int rc = shader.dxil && !edit->temps.empty() ?
-			dx12_dxil_regex::ReplaceWithTemps(rule.pattern.get(), *edited, *edit->replacement, edit->temps) :
-			migoto::ReplaceShaderRegexWithTemps(rule.pattern.get(), *edited, *edit->replacement, edit->temps, count, LogAssembly);
+			dx12_dxil_regex::ReplaceWithTemps(rule.pattern.get(), *edited, *replacementText, edit->temps) :
+			migoto::ReplaceShaderRegexWithTemps(rule.pattern.get(), *edited, *replacementText, edit->temps, count, LogAssembly);
 		if (rc <= 0) {
 			if (rc < 0) {
 				cacheable = false;
@@ -174,7 +735,8 @@ bool ApplyRule(const ShaderRule &rule, std::string_view original, std::optional<
 	}
 	if (shader.dxil) {
 		if (!edit->declarations.empty())
-			shader.insertedModuleData |= InsertDxilDeclarations(*edited, edit->declarations);
+			shader.insertedModuleData |= InsertDxilDeclarations(*edited, edit->declarations,
+				shader.dxilMinor, shader.insertedResourceData);
 		// Even duplicate-only declarations follow the DXIL no-change rollback:
 		// edit commands require the successfully assembled replacement to be bound.
 		patched = true;
@@ -208,8 +770,39 @@ std::string_view NextDxilCodeLine(std::string_view &text)
 	return {};
 }
 
-bool DxilCodeChanged(std::string_view original, std::string_view edited, bool insertedModuleData)
+bool DxilFunctionBodiesEqual(std::string_view a, std::string_view b)
 {
+	const auto nextBodyLine = [](std::string_view &text, int &depth) -> std::string_view {
+		while (!text.empty()) {
+			const auto line = NextDxilCodeLine(text);
+			if (line.empty())
+				return {};
+			const bool inFunc = depth > 0 || line.starts_with("define ") || line.starts_with("define\t");
+			if (inFunc) {
+				depth += Bunny::ShaderRegexEdits::DxilBraceDelta(line);
+				if (depth < 0)
+					depth = 0;
+				return line;
+			}
+		}
+		return {};
+	};
+	int depthA = 0, depthB = 0;
+	for (;;) {
+		const auto la = nextBodyLine(a, depthA);
+		const auto lb = nextBodyLine(b, depthB);
+		if (la != lb)
+			return false;
+		if (la.empty())
+			return true;
+	}
+}
+
+bool DxilCodeChanged(std::string_view original, std::string_view edited, bool insertedModuleData,
+	bool insertedResourceData = false)
+{
+	if (insertedResourceData && DxilFunctionBodiesEqual(original, edited))
+		return false;
 	// DXC drops unreferenced types/globals/attributes/metadata but still re-encodes
 	// the container. If the original code only gains unused module data, keep the game PSO.
 	auto before = NextDxilCodeLine(original);
@@ -274,9 +867,11 @@ bool MatchInstructions(ShaderMatchWork &shader, std::vector<byte_t> &bytes, uint
 				gameGroups.push_back(rule.index);
 		}
 		std::sort(gameGroups.begin(), gameGroups.end());
-		if (cacheable && *edited != original && DxilCodeChanged(original, *edited, shader.insertedModuleData)) {
+		if (cacheable && *edited != original &&
+			DxilCodeChanged(original, *edited, shader.insertedModuleData, shader.insertedResourceData)) {
 			std::string diagnostics;
-			const auto result = DX12AssembleDxilReplacement(bytes, *edited, diagnostics, original);
+			const auto result = DX12AssembleDxilReplacement(bytes, *edited, diagnostics, original,
+				gConfiguredIniParamsRegister.load(std::memory_order_relaxed));
 			if (result) {
 				const auto *begin = static_cast<const uint8_t *>(result->GetBufferPointer());
 				std::vector<uint8_t> bytecode(begin, begin + result->GetBufferSize());
@@ -350,7 +945,9 @@ void ResolveShader(ShaderMatchWork &shader, uint64_t generation)
 		}
 		DX12ShaderRegexDiskResult record;
 		if (shader.cache->Read(shader.hash, shader.stage, *cacheKey, eligible, gameEligible, record) &&
-			(record.bytecode.empty() || !shader.dxil || DX12ValidateCachedDxilReplacement(original, record.bytecode))) {
+			(record.bytecode.empty() || !shader.dxil ||
+			 DX12ValidateCachedDxilReplacement(original, record.bytecode,
+				gConfiguredIniParamsRegister.load(std::memory_order_relaxed)))) {
 			if (!record.bytecode.empty()) {
 				if (shader.dxil)
 					shader.result.gameGroups.emplace(std::move(record.gameGroups));

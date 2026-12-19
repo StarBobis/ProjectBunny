@@ -18,7 +18,9 @@ using Microsoft::WRL::ComPtr;
 namespace {
 
 struct AugmentedRootCacheKey {
-	ID3D12RootSignature *original = nullptr;
+	ID3D12Device *device = nullptr;
+	UINT nodeMask = 0;
+	std::vector<unsigned char> originalBlob;
 	bool needStreamOutput = false;
 	int iniParamsSlot = -1;
 	bool needIniParams = false;
@@ -398,8 +400,14 @@ bool DX12AugmentRootSignature(ID3D12Device *device, UINT nodeMask, ID3D12RootSig
 	if (!device || !originalRoot || (!needStreamOutput && !needIniParams && !hasSamplerOverride))
 		return false;
 	auto *unwrappedRoot = DX12WrapperRuntimeUtils::UnwrapRootSignature(originalRoot);
+	auto *nativeDevice = static_cast<ID3D12Device *>(DX12Wrapper::Unwrap(device));
 	const bool applySampler = hasSamplerOverride && !isCompute;
-	const AugmentedRootCacheKey key{ unwrappedRoot, needStreamOutput, needIniParams ? iniParamsSlot : -1,
+
+	std::vector<unsigned char> blob;
+	if (!ReadOriginalRootBlob(unwrappedRoot, blob))
+		return false;
+
+	const AugmentedRootCacheKey key{ nativeDevice, nodeMask, blob, needStreamOutput, needIniParams ? iniParamsSlot : -1,
 		needIniParams, needIniParams && iniParamsIsBuffer, isCompute,
 		applySampler, applySampler ? samplerOverrideMode : uint8_t{0},
 		applySampler && sampler0IsComparison, applySampler && shaderDeclaresS0 };
@@ -416,9 +424,6 @@ bool DX12AugmentRootSignature(ID3D12Device *device, UINT nodeMask, ID3D12RootSig
 		}
 	}
 
-	std::vector<unsigned char> blob;
-	if (!ReadOriginalRootBlob(unwrappedRoot, blob))
-		return false;
 	ComPtr<ID3D12VersionedRootSignatureDeserializer> unpacked;
 	if (FAILED(D3D12CreateVersionedRootSignatureDeserializer(blob.data(), blob.size(), IID_PPV_ARGS(&unpacked))))
 		return false;
@@ -508,7 +513,6 @@ bool DX12AugmentRootSignature(ID3D12Device *device, UINT nodeMask, ID3D12RootSig
 		ComPtr<ID3DBlob> encoded;
 		if (FAILED(D3D12SerializeVersionedRootSignature(&desc, &encoded, nullptr)) || !encoded)
 			return false;
-		auto *nativeDevice = static_cast<ID3D12Device *>(DX12Wrapper::Unwrap(device));
 		if (FAILED(nativeDevice->CreateRootSignature(nodeMask, encoded->GetBufferPointer(),
 				encoded->GetBufferSize(), IID_PPV_ARGS(&created))) || !created)
 			return false;
@@ -528,7 +532,7 @@ bool DX12AugmentRootSignature(ID3D12Device *device, UINT nodeMask, ID3D12RootSig
 	result.samplerOverrideMode = samplerTableOverride ? samplerOverrideMode : 0;
 	result.sampler0IsComparison = samplerTableOverride && sampler0IsComparison;
 
-	{
+	if (needsNewRootSignature) {
 		std::lock_guard lock(gDerivedRootMutex);
 		gAugmentedRootCache[key] = result;
 	}
@@ -778,40 +782,71 @@ bool DX12AugmentedRootBindScope::Bind(ID3D12GraphicsCommandList *list, DX12Simul
 					iniSrvDesc.Buffer.NumElements = Bunny::DX12CustomShaderRegisters::kIniParamsFloat4Count;
 					iniResource = uploadBuf.Get();
 				} else if (needIniParamsBind) {
-					DeviceIniParamsSurface surface;
-					if (!EnsureIniParamsSurface(device.Get(), surface))
-						return false;
-					if (!gIniParamsUploads.Allocate(device.Get(), paramData, kParamBytes, &uploadBuf, &uploadGpuVa,
-							D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT))
-						return false;
-					DX12RetainRecordedPipelineObject(list, &state, uploadBuf.Get());
-					DX12RetainRecordedPipelineObject(list, &state, surface.texture.Get());
+					const D3D12_COMMAND_LIST_TYPE listType = list->GetType();
+					if (listType == D3D12_COMMAND_LIST_TYPE_COMPUTE || state.inRenderPass) {
+						D3D12_HEAP_PROPERTIES custHeap = device->GetCustomHeapProperties(0, D3D12_HEAP_TYPE_UPLOAD);
+						D3D12_RESOURCE_DESC texDesc{};
+						texDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE1D;
+						texDesc.Width = Bunny::DX12CustomShaderRegisters::kIniParamsFloat4Count;
+						texDesc.Height = 1;
+						texDesc.DepthOrArraySize = 1;
+						texDesc.MipLevels = 1;
+						texDesc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+						texDesc.SampleDesc = { 1, 0 };
+						texDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+						const D3D12_RESOURCE_STATES initialState =
+							listType == D3D12_COMMAND_LIST_TYPE_COMPUTE
+								? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+								: kIniParamsReadState;
+						ComPtr<ID3D12Resource> transientTex;
+						if (FAILED(device->CreateCommittedResource(&custHeap, D3D12_HEAP_FLAG_NONE, &texDesc,
+								initialState, nullptr, IID_PPV_ARGS(&transientTex))) || !transientTex)
+							return false;
+						const D3D12_RANGE emptyRead{ 0, 0 };
+						if (FAILED(transientTex->Map(0, &emptyRead, nullptr)))
+							return false;
+						const HRESULT writeHr = transientTex->WriteToSubresource(0, nullptr, paramData, kParamBytes, kParamBytes);
+						transientTex->Unmap(0, nullptr);
+						if (FAILED(writeHr))
+							return false;
+						DX12RetainRecordedPipelineObject(list, &state, transientTex.Get());
+						iniResource = transientTex.Get();
+					} else {
+						DeviceIniParamsSurface surface;
+						if (!EnsureIniParamsSurface(device.Get(), surface))
+							return false;
+						if (!gIniParamsUploads.Allocate(device.Get(), paramData, kParamBytes, &uploadBuf, &uploadGpuVa,
+								D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT))
+							return false;
+						DX12RetainRecordedPipelineObject(list, &state, uploadBuf.Get());
+						DX12RetainRecordedPipelineObject(list, &state, surface.texture.Get());
 
-					D3D12_RESOURCE_BARRIER toCopy{};
-					toCopy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-					toCopy.Transition = { surface.texture.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-						kIniParamsReadState, D3D12_RESOURCE_STATE_COPY_DEST };
-					list->ResourceBarrier(1, &toCopy);
+						D3D12_RESOURCE_BARRIER toCopy{};
+						toCopy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+						toCopy.Transition = { surface.texture.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+							kIniParamsReadState, D3D12_RESOURCE_STATE_COPY_DEST };
+						list->ResourceBarrier(1, &toCopy);
 
-					D3D12_TEXTURE_COPY_LOCATION srcLoc{};
-					srcLoc.pResource = uploadBuf.Get();
-					srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-					srcLoc.PlacedFootprint = surface.footprint;
-					srcLoc.PlacedFootprint.Offset = uploadGpuVa - uploadBuf->GetGPUVirtualAddress();
-					D3D12_TEXTURE_COPY_LOCATION dstLoc{};
-					dstLoc.pResource = surface.texture.Get();
-					dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-					dstLoc.SubresourceIndex = 0;
-					list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+						D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+						srcLoc.pResource = uploadBuf.Get();
+						srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+						srcLoc.PlacedFootprint = surface.footprint;
+						srcLoc.PlacedFootprint.Offset = uploadGpuVa - uploadBuf->GetGPUVirtualAddress();
+						D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+						dstLoc.pResource = surface.texture.Get();
+						dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+						dstLoc.SubresourceIndex = 0;
+						list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
 
-					std::swap(toCopy.Transition.StateBefore, toCopy.Transition.StateAfter);
-					list->ResourceBarrier(1, &toCopy);
+						std::swap(toCopy.Transition.StateBefore, toCopy.Transition.StateAfter);
+						list->ResourceBarrier(1, &toCopy);
+						iniResource = surface.texture.Get();
+					}
 
 					iniSrvDesc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
 					iniSrvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1D;
 					iniSrvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
 					iniSrvDesc.Texture1D.MipLevels = 1;
-					iniResource = surface.texture.Get();
 				}
 			}
 

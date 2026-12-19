@@ -303,16 +303,20 @@ public:
 			executeRawOriginalDispatch();
 			return;
 		}
-		std::optional<DX12AugmentedRootBindScope> shaderFixRoot;
-		if (runtimeState && runtimeState->boundReplacement &&
-			runtimeState->boundReplacement->augmentedRootSignature) {
-			DX12InternalReplayScope replay;
-			shaderFixRoot.emplace().Bind(commandList, *runtimeState,
-				runtimeState->boundReplacement->augmentedRootSignature.Get(),
-				runtimeState->boundReplacement->iniParamsRootParam,
-				runtimeState->boundReplacement->iniParamsIsBuffer, true, nullptr,
-				runtimeState->boundReplacement->iniParamsTableSlot);
-		}
+		const auto executePatchedOriginalDispatch = [&]() {
+			std::optional<DX12AugmentedRootBindScope> shaderFixRoot;
+			if (runtimeState && !DX12InternalReplayState::IsActive() &&
+				runtimeState->boundReplacement &&
+				runtimeState->boundReplacement->augmentedRootSignature) {
+				DX12InternalReplayScope replay;
+				shaderFixRoot.emplace().Bind(commandList, *runtimeState,
+					runtimeState->boundReplacement->augmentedRootSignature.Get(),
+					runtimeState->boundReplacement->iniParamsRootParam,
+					runtimeState->boundReplacement->iniParamsIsBuffer, true, nullptr,
+					runtimeState->boundReplacement->iniParamsTableSlot);
+			}
+			originalDispatch(commandList, threadGroupCountX, threadGroupCountY, threadGroupCountZ);
+		};
 		DX12_PROF_STAGE_SCOPE(DispatchHook);
 
 		const bool hasShaderOverrides =
@@ -343,11 +347,10 @@ public:
 				if (act == DX12HuntDrawAction::Skip)
 					return;
 				if (act == DX12HuntDrawAction::Original) {
-					shaderFixRoot.reset();
 					executeRawOriginalDispatch();
 					return;
 				}
-				originalDispatch(commandList, threadGroupCountX, threadGroupCountY, threadGroupCountZ);
+				executePatchedOriginalDispatch();
 				return;
 			}
 
@@ -364,7 +367,6 @@ public:
 				if (act == DX12HuntDrawAction::Skip)
 					return;
 				if (act == DX12HuntDrawAction::Original) {
-					shaderFixRoot.reset();
 					executeRawOriginalDispatch();
 					return;
 				}
@@ -374,7 +376,7 @@ public:
 				DX12FrameAnalysisClearBoundTargets(commandList, runtimeState, true);
 			}
 			DX12_PROF_COUNT("FastForward");
-			originalDispatch(commandList, threadGroupCountX, threadGroupCountY, threadGroupCountZ);
+			executePatchedOriginalDispatch();
 			return;
 		}
 
@@ -405,11 +407,10 @@ public:
 			if (act == DX12HuntDrawAction::Skip)
 				return;
 			if (act == DX12HuntDrawAction::Original) {
-				shaderFixRoot.reset();
 				executeRawOriginalDispatch();
 				return;
 			}
-			originalDispatch(commandList, threadGroupCountX, threadGroupCountY, threadGroupCountZ);
+			executePatchedOriginalDispatch();
 			return;
 		}
 
@@ -426,7 +427,6 @@ public:
 			if (act == DX12HuntDrawAction::Skip)
 				return;
 			if (act == DX12HuntDrawAction::Original) {
-				shaderFixRoot.reset();
 				DX12ModRestorePreSkinningUavReplacement(commandList);
 				DX12ModFlushDrawSrvReplacement(commandList);
 				executeRawOriginalDispatch();
@@ -443,7 +443,7 @@ public:
 				(DX12AnalysisOptions::CurrentCallOptionsFast() & DX12AnalysisOptions::ClearRt)) {
 				DX12FrameAnalysisClearBoundTargets(commandList, runtimeState, true);
 			}
-			originalDispatch(commandList, threadGroupCountX, threadGroupCountY, threadGroupCountZ);
+			executePatchedOriginalDispatch();
 			return;
 		}
 
@@ -494,6 +494,17 @@ public:
 		const DX12BoundDispatch *bound)
 	{
 		const auto issue = [&](UINT x, UINT y, UINT z) {
+			std::optional<DX12AugmentedRootBindScope> shaderFixRoot;
+			if (runtimeState && !DX12InternalReplayState::IsActive() &&
+				runtimeState->boundReplacement &&
+				runtimeState->boundReplacement->augmentedRootSignature) {
+				DX12InternalReplayScope replay;
+				shaderFixRoot.emplace().Bind(commandList, *runtimeState,
+					runtimeState->boundReplacement->augmentedRootSignature.Get(),
+					runtimeState->boundReplacement->iniParamsRootParam,
+					runtimeState->boundReplacement->iniParamsIsBuffer, true, nullptr,
+					runtimeState->boundReplacement->iniParamsTableSlot);
+			}
 			if (bound)
 				(*bound)(x, y, z);
 			else

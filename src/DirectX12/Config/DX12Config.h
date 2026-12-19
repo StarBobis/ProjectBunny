@@ -6385,12 +6385,99 @@ public:
 
 
 
+struct ShaderRegexResourceDecl {
+	uint32_t reg = 0;
+	bool isBuffer = false;
+};
+
 struct ShaderRegexEdits {
 	std::optional<std::string> replacement;
 	std::set<std::string> temps;
 	std::vector<std::string> declarations;
 
 	bool ChangesBytecode() const { return replacement.has_value() || !declarations.empty(); }
+
+	static bool ParseSharedIniParamsResourceDecl(std::string_view line, ShaderRegexResourceDecl *out = nullptr)
+	{
+		if (line.find('\n') != line.npos)
+			return false;
+		const auto trim = [](std::string_view s) {
+			const auto first = s.find_first_not_of(" \t\r");
+			if (first == s.npos)
+				return std::string_view{};
+			return s.substr(first, s.find_last_not_of(" \t\r") - first + 1);
+		};
+		const auto iequals = [](std::string_view a, std::string_view b) {
+			if (a.size() != b.size())
+				return false;
+			for (size_t i = 0; i < a.size(); ++i) {
+				const char ca = (a[i] >= 'A' && a[i] <= 'Z') ? static_cast<char>(a[i] - 'A' + 'a') : a[i];
+				const char cb = (b[i] >= 'A' && b[i] <= 'Z') ? static_cast<char>(b[i] - 'A' + 'a') : b[i];
+				if (ca != cb)
+					return false;
+			}
+			return true;
+		};
+		auto s = trim(line);
+		constexpr std::string_view kTex1D = "dcl_resource_texture1d";
+		constexpr std::string_view kBuffer = "dcl_resource_buffer";
+		bool isBuffer = false;
+		if (s.size() > kTex1D.size() && iequals(s.substr(0, kTex1D.size()), kTex1D)) {
+			s.remove_prefix(kTex1D.size());
+			isBuffer = false;
+		} else if (s.size() > kBuffer.size() && iequals(s.substr(0, kBuffer.size()), kBuffer)) {
+			s.remove_prefix(kBuffer.size());
+			isBuffer = true;
+		} else {
+			return false;
+		}
+		if (s.empty() || (s.front() != ' ' && s.front() != '\t' && s.front() != '('))
+			return false;
+		s = trim(s);
+		if (s.empty() || s.front() != '(')
+			return false;
+		const auto closeParen = s.find(')');
+		if (closeParen == s.npos)
+			return false;
+		std::string_view comps = s.substr(1, closeParen - 1);
+		for (int i = 0; i < 4; ++i) {
+			const auto comma = comps.find(',');
+			if ((i < 3 && comma == comps.npos) || (i == 3 && comma != comps.npos))
+				return false;
+			const auto tok = trim(comma == comps.npos ? comps : comps.substr(0, comma));
+			if (!iequals(tok, "float"))
+				return false;
+			if (comma != comps.npos)
+				comps.remove_prefix(comma + 1);
+		}
+		s.remove_prefix(closeParen + 1);
+		if (s.empty() || (s.front() != ' ' && s.front() != '\t'))
+			return false;
+		s = trim(s);
+		if (s.size() < 2 || (s.front() != 't' && s.front() != 'T'))
+			return false;
+		s.remove_prefix(1);
+		uint64_t regVal = 0;
+		for (char ch : s) {
+			if (ch < '0' || ch > '9')
+				return false;
+			regVal = regVal * 10u + static_cast<uint64_t>(ch - '0');
+			if (regVal > UINT32_MAX)
+				return false;
+		}
+		if (out) {
+			out->reg = static_cast<uint32_t>(regVal);
+			out->isBuffer = isBuffer;
+		}
+		return true;
+	}
+
+	bool HasResourceBindingDecl() const
+	{
+		return std::ranges::any_of(declarations, [](std::string_view d) {
+			return ParseSharedIniParamsResourceDecl(d);
+		});
+	}
 
 	static int DxilBraceDelta(std::string_view text)
 	{
@@ -6880,9 +6967,13 @@ inline void MigotoShaderRegexParser::ParseSections(
 		auto &group = shaderRegexes->at(name);
 		const bool hasEdits = edit.ChangesBytecode() || !edit.temps.empty();
 		const auto dxilDeclarations = std::ranges::count_if(edit.declarations, ShaderRegexEdits::IsDxilDeclaration);
+		const auto sharedResourceDeclarations = std::ranges::count_if(edit.declarations, [](std::string_view d) {
+			return ShaderRegexEdits::ParseSharedIniParamsResourceDecl(d);
+		});
 		if (std::erase_if(group.shaderModels, [&](const std::string &model) {
 			const bool sm6 = model.size() >= 6 && model.compare(2, 3, "_6_") == 0;
-			return sm6 ? dxilDeclarations != std::ssize(edit.declarations) : dxilDeclarations != 0;
+			return sm6 ? (dxilDeclarations + sharedResourceDeclarations) != std::ssize(edit.declarations)
+				: dxilDeclarations != 0;
 		}))
 			warnings.push_back(group.sourcePath + L" [" + name + L"] InsertDeclarations incompatible with shader model; incompatible models disabled");
 		if (!group.pattern) {

@@ -5005,12 +5005,14 @@ bool DX12ModRuntimeLoad(
 	gDX12CallerOutputGeneration.store(callerOutputTracking ? gReloadGeneration : 0, std::memory_order_release);
 	const bool hasAnyShaderFix = std::any_of(gShaderFixIndex.hashes.begin(), gShaderFixIndex.hashes.end(),
 		[](const auto &set) { return !set.empty(); });
+	const bool hasAnyShaderRegexEdit = std::any_of(gShaderRegexes.begin(), gShaderRegexes.end(),
+		[](const auto &entry) { return entry.second.edits && entry.second.edits->ChangesBytecode(); });
 	const bool hasAnyStreamOutput = std::any_of(gCustomShaderElements.begin(), gCustomShaderElements.end(),
 		[](const auto &entry) {
 			return !entry.second.IsComputeOnly() && entry.second.HasStreamOutputConfig();
 		});
 	DX12HotPathState::augmentedRootActive.store(
-		hasAnyShaderFix || hasAnyStreamOutput || requirements.needsAugmentedGraphicsRoot,
+		hasAnyShaderFix || hasAnyShaderRegexEdit || hasAnyStreamOutput || requirements.needsAugmentedGraphicsRoot,
 		std::memory_order_release);
 	const bool verboseOverlay = huntingKeys.verboseOverlay;
 	const bool tuneEnable = huntingKeys.tuneEnable;

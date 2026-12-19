@@ -11,6 +11,7 @@
 #include "ModRuntime/DX12ShaderFixIndex.h"
 #include "Runtime/DX12Mcp.h"
 #include "Runtime/DX12McpReadback.h"
+#include "ShaderTools/DX12DxilDisassembly.h"
 #include "ShaderTools/DX12HlslDecompile.h"
 
 #include <d3dcompiler.h>
@@ -11457,6 +11458,518 @@ void TestH736InlineCustomDrawParity(ID3D12Device *device)
 	std::printf("PASS parity-h7-36-inline-custom-draw-parity\n");
 }
 
+void TestH737DxilInsertDeclarationsBindingParity(ID3D12Device *device)
+{
+	std::printf("RUN parity-h7-37-dxil-insert-declarations-binding\n");
+	H7Require(device != nullptr, "H7-37 requires valid D3D12 device");
+
+	const auto dir = std::filesystem::temp_directory_path() / "pb_dx12_h7_37_dxil_binding";
+	std::error_code ec;
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+	const auto iniPath = dir / L"d3dx.ini";
+
+	H7GpuContext ctx(device);
+
+	// Helper to compile SM6 DXIL via DX12CustomShaderCompile::CompileReplacementDxil.
+	const auto compileDxil = [&](const char *hlsl, const wchar_t *name, const char *target) {
+		std::string diag;
+		auto code = Bunny::DX12CustomShaderCompile::CompileReplacementDxil(
+			std::string(hlsl), (dir / name).wstring(), target, diag);
+		if (!code) {
+			std::fprintf(stderr, "H7-37 compile %ls (%s) failed: %s\n", name, target, diag.c_str());
+		}
+		H7Require(bool(code), "H7-37 DXIL compile succeeded");
+		return code;
+	};
+
+	const auto createUavBuffer = [&](UINT64 size) {
+		D3D12_HEAP_PROPERTIES hp{ D3D12_HEAP_TYPE_DEFAULT };
+		D3D12_RESOURCE_DESC rd{};
+		rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+		rd.Width = size;
+		rd.Height = 1;
+		rd.DepthOrArraySize = 1;
+		rd.MipLevels = 1;
+		rd.SampleDesc.Count = 1;
+		rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+		rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+		ComPtr<ID3D12Resource> buf;
+		H7CheckHr(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+			D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&buf)), "H7-37 create UAV buffer");
+		return buf;
+	};
+
+	const auto readBufferU32 = [&](ID3D12Resource *gpuBuf, UINT byteOffset = 0) -> uint32_t {
+		ComPtr<ID3D12Resource> rb = CreateH7ReadbackBuffer(device, 256);
+		ctx.Reset();
+		D3D12_RESOURCE_BARRIER b{};
+		b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		b.Transition = { gpuBuf, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE };
+		ctx.list->ResourceBarrier(1, &b);
+		ctx.list->CopyBufferRegion(rb.Get(), 0, gpuBuf, byteOffset, sizeof(uint32_t));
+		std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+		ctx.list->ResourceBarrier(1, &b);
+		ctx.ExecuteAndWait();
+		void *mapped = nullptr;
+		const D3D12_RANGE rng{ 0, sizeof(uint32_t) };
+		H7CheckHr(rb->Map(0, &rng, &mapped), "H7-37 map rb");
+		const uint32_t val = *static_cast<const uint32_t *>(mapped);
+		rb->Unmap(0, nullptr);
+		return val;
+	};
+
+	// =========================================================================
+	// Part 1: SM6 cs_6_0 with existing SRV t0 + embedded [RootSignature] ->
+	// inject dcl_resource_texture1d (float,float,float,float) t120 and use ${iniparams_id}
+	// =========================================================================
+	{
+		const char *csHlsl =
+			"Buffer<uint> src : register(t0);\n"
+			"RWByteAddressBuffer dst : register(u0);\n"
+			"[RootSignature(\"DescriptorTable(SRV(t0)), UAV(u0)\")]\n"
+			"[numthreads(1,1,1)]\n"
+			"void main() {\n"
+			"  dst.Store(0, src[0] + 17u);\n"
+			"}\n";
+		const auto csCode = compileDxil(csHlsl, L"cs_t0_u0.hlsl", "cs_6_0");
+
+		ComPtr<ID3D12RootSignature> csRoot;
+		H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, csCode.data, csCode.size, IID_PPV_ARGS(&csRoot)),
+			"H7-37 csRoot from embedded RTS0");
+
+		D3D12_COMPUTE_PIPELINE_STATE_DESC cpd{};
+		cpd.pRootSignature = csRoot.Get();
+		cpd.CS = { csCode.data, csCode.size };
+		ComPtr<ID3D12PipelineState> csPso;
+		H7CheckHr(ctx.wrappedDevice->CreateComputePipelineState(&cpd, IID_PPV_ARGS(&csPso)), "H7-37 csPso");
+		auto *nativeCsPso = DX12WrapperRuntimeUtils::UnwrapPipelineState(csPso.Get());
+
+		const uint32_t srcInit = 5u;
+		ComPtr<ID3D12Resource> srcBuf = CreateH7UploadBuffer(device, 256, nullptr);
+		{
+			void *p = nullptr;
+			H7CheckHr(srcBuf->Map(0, nullptr, &p), "H7-37 map srcBuf");
+			*static_cast<uint32_t *>(p) = srcInit;
+			srcBuf->Unmap(0, nullptr);
+		}
+		ComPtr<ID3D12Resource> dstBuf = createUavBuffer(256);
+
+		ComPtr<ID3D12DescriptorHeap> srvHeap;
+		D3D12_DESCRIPTOR_HEAP_DESC hd{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+		H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&srvHeap)), "H7-37 srvHeap");
+		D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+		srvDesc.Format = DXGI_FORMAT_R32_UINT;
+		srvDesc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+		srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+		srvDesc.Buffer.FirstElement = 0;
+		srvDesc.Buffer.NumElements = 1;
+		ctx.wrappedDevice->CreateShaderResourceView(srcBuf.Get(), &srvDesc, srvHeap->GetCPUDescriptorHandleForHeapStart());
+
+		const auto runCs = [&]() -> uint32_t {
+			ctx.Reset();
+			ID3D12DescriptorHeap *heaps[] = { srvHeap.Get() };
+			ctx.list->SetDescriptorHeaps(1, heaps);
+			ctx.list->SetComputeRootSignature(csRoot.Get());
+			ctx.list->SetComputeRootDescriptorTable(0, srvHeap->GetGPUDescriptorHandleForHeapStart());
+			ctx.list->SetComputeRootUnorderedAccessView(1, dstBuf->GetGPUVirtualAddress());
+			ctx.list->SetPipelineState(csPso.Get());
+			ctx.list->Dispatch(1, 1, 1);
+			ctx.ExecuteAndWait();
+			return readBufferU32(dstBuf.Get());
+		};
+
+		// Baseline without regex: 5 + 17 = 22
+		ReloadEmptyH7Ini(dir);
+		H7Require(runCs() == 22u, "H7-37 Part 1 baseline cs_6_0 wrote 5 + 17 = 22");
+
+		// Inject Texture1D<float4> IniParams at t120 using ${iniparams_id} (must resolve to rangeId 1 since t0 is rangeId 0!)
+		WriteH7TextFile(iniPath,
+			"[Constants]\n"
+			"global $val = 100\n"
+			"[ShaderRegexH737CsInject]\n"
+			"shader_model = cs_6_0\n"
+			"x0 = $val\n"
+			"[ShaderRegexH737CsInject.Pattern]\n"
+			"([ \\t]*%\\w+ = add i32 %\\w+, )17\n"
+			"[ShaderRegexH737CsInject.Pattern.Replace]\n"
+			"%h37 = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 0, i32 ${iniparams_id}, i32 120, i1 false)\\n"
+			"%r37 = call %dx.types.ResRet.f32 @dx.op.textureLoad.f32(i32 66, %dx.types.Handle %h37, i32 0, i32 0, i32 undef, i32 undef, i32 undef, i32 undef, i32 undef)\\n"
+			"%f37 = extractvalue %dx.types.ResRet.f32 %r37, 0\\n"
+			"%u37 = fptoui float %f37 to i32\\n"
+			"${1}%u37\n"
+			"[ShaderRegexH737CsInject.InsertDeclarations]\n"
+			"dcl_resource_texture1d (float,float,float,float) t120\n");
+		LoadH7Ini(iniPath, "H7-37 Part 1 load cs IniParams injection ini");
+		const uint32_t got105 = runCs();
+		if (got105 != 105u)
+			std::fprintf(stderr, "H7-37 Part 1 got=%u expected=105\n", got105);
+		H7Require(got105 == 105u, "H7-37 Part 1 cs_6_0 with existing t0 + embedded RTS0 read IniParams x0=100 -> 105");
+
+		const auto selected = DX12ModGetReplacementPipelineState(nativeCsPso);
+		H7Require(selected && selected->augmentedRootSignature && selected->shaders.back() && selected->shaders.back()->FromRegex(),
+			"H7-37 Part 1 replacement PSO bound augmented root signature from regex patch");
+		H7Require(DX12ValidateCachedDxilReplacement(
+			{ static_cast<const uint8_t *>(csCode.data), csCode.size }, selected->shaders.back()->bytes, 120),
+			"H7-37 Part 1 cached DXIL validator accepts signed IniParams-augmented patch");
+
+		// Verify live IniParams update (x0 = 200 -> 205)
+		MigotoCommandVmUtils::SetGlobal(L"$val", 200.0);
+		H7Require(runCs() == 205u, "H7-37 Part 1 updated IniParams x0=200 -> 205");
+
+		// Also verify execution on a D3D12_COMMAND_LIST_TYPE_COMPUTE queue (no PIXEL_SHADER_RESOURCE barrier error!)
+		{
+			ComPtr<ID3D12CommandQueue> compQueue;
+			D3D12_COMMAND_QUEUE_DESC qd{};
+			qd.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+			H7CheckHr(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&compQueue)), "H7-37 compute queue");
+			ComPtr<ID3D12CommandAllocator> compAlloc;
+			H7CheckHr(ctx.wrappedDevice->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE, IID_PPV_ARGS(&compAlloc)),
+				"H7-37 compute alloc");
+			ComPtr<ID3D12GraphicsCommandList> compList;
+			H7CheckHr(ctx.wrappedDevice->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, compAlloc.Get(), nullptr,
+				IID_PPV_ARGS(&compList)), "H7-37 compute list");
+			MigotoCommandVmUtils::SetGlobal(L"$val", 300.0);
+			ID3D12DescriptorHeap *heaps[] = { srvHeap.Get() };
+			compList->SetDescriptorHeaps(1, heaps);
+			compList->SetComputeRootSignature(csRoot.Get());
+			compList->SetComputeRootDescriptorTable(0, srvHeap->GetGPUDescriptorHandleForHeapStart());
+			compList->SetComputeRootUnorderedAccessView(1, dstBuf->GetGPUVirtualAddress());
+			compList->SetPipelineState(csPso.Get());
+			compList->Dispatch(1, 1, 1);
+			H7CheckHr(compList->Close(), "H7-37 close compute list");
+			ID3D12CommandList *rawList[] = { DX12WrapperRuntimeUtils::UnwrapCommandList(compList.Get()) };
+			compQueue->ExecuteCommandLists(1, rawList);
+			ComPtr<ID3D12Fence> cf;
+			H7CheckHr(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&cf)), "H7-37 compute fence");
+			H7CheckHr(compQueue->Signal(cf.Get(), 1), "H7-37 compute signal");
+			HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+			H7CheckHr(cf->SetEventOnCompletion(1, ev), "H7-37 compute wait");
+			WaitForSingleObject(ev, 5000);
+			CloseHandle(ev);
+			H7Require(readBufferU32(dstBuf.Get()) == 305u,
+				"H7-37 Part 1 async COMPUTE queue executed IniParams Texture1D patch -> 305");
+		}
+	}
+
+	// =========================================================================
+	// Part 2: SM6 ps_6_0 with ZERO original resources (no !dx.resources at all)
+	// Test BOTH dcl_resource_texture1d AND dcl_resource_buffer variants!
+	// =========================================================================
+	{
+		const char *vsHlsl =
+			"float4 main(uint vid : SV_VertexID) : SV_Position {\n"
+			"  float2 p = float2((vid == 1) ? 3.0 : -1.0, (vid == 2) ? 3.0 : -1.0);\n"
+			"  return float4(p, 0.0, 1.0);\n"
+			"}\n";
+		const char *psHlsl =
+			"float4 main() : SV_Target {\n"
+			"  return float4(1.0, 0.0, 0.0, 1.0);\n"
+			"}\n";
+		const auto vsCode = compileDxil(vsHlsl, L"vs_nores.hlsl", "vs_6_0");
+		const auto psCode = compileDxil(psHlsl, L"ps_nores.hlsl", "ps_6_0");
+
+		D3D12_ROOT_SIGNATURE_DESC emptyRs{};
+		emptyRs.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+		ComPtr<ID3DBlob> rsBlob;
+		H7CheckHr(D3D12SerializeRootSignature(&emptyRs, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, nullptr), "H7-37 empty RS");
+		ComPtr<ID3D12RootSignature> emptyRoot;
+		H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(),
+			IID_PPV_ARGS(&emptyRoot)), "H7-37 create emptyRoot");
+
+		D3D12_GRAPHICS_PIPELINE_STATE_DESC gpd{};
+		gpd.pRootSignature = emptyRoot.Get();
+		gpd.VS = { vsCode.data, vsCode.size };
+		gpd.PS = { psCode.data, psCode.size };
+		gpd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+		gpd.SampleMask = UINT_MAX;
+		gpd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+		gpd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+		gpd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+		gpd.NumRenderTargets = 1;
+		gpd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+		gpd.SampleDesc = { 1, 0 };
+		ComPtr<ID3D12PipelineState> psPso;
+		H7CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&gpd, IID_PPV_ARGS(&psPso)), "H7-37 psPso");
+		auto *nativePsPso = DX12WrapperRuntimeUtils::UnwrapPipelineState(psPso.Get());
+
+		D3D12_RESOURCE_DESC rtDesc{};
+		rtDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+		rtDesc.Width = 4;
+		rtDesc.Height = 4;
+		rtDesc.DepthOrArraySize = 1;
+		rtDesc.MipLevels = 1;
+		rtDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		rtDesc.SampleDesc = { 1, 0 };
+		rtDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+		D3D12_HEAP_PROPERTIES defHeap{ D3D12_HEAP_TYPE_DEFAULT };
+		ComPtr<ID3D12Resource> rt;
+		H7CheckHr(device->CreateCommittedResource(&defHeap, D3D12_HEAP_FLAG_NONE, &rtDesc,
+			D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&rt)), "H7-37 rt");
+		ComPtr<ID3D12DescriptorHeap> rtvHeap;
+		D3D12_DESCRIPTOR_HEAP_DESC rhd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+		H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rhd, IID_PPV_ARGS(&rtvHeap)), "H7-37 rtvHeap");
+		ctx.wrappedDevice->CreateRenderTargetView(rt.Get(), nullptr, rtvHeap->GetCPUDescriptorHandleForHeapStart());
+
+		const auto drawAndReadPx = [&]() -> std::array<uint8_t, 4> {
+			ctx.Reset();
+			const float clr[4] = { 0, 0, 0, 0 };
+			const auto rtv = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+			ctx.list->ClearRenderTargetView(rtv, clr, 0, nullptr);
+			ctx.list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+			const D3D12_VIEWPORT vp{ 0, 0, 4, 4, 0, 1 };
+			const D3D12_RECT sc{ 0, 0, 4, 4 };
+			ctx.list->RSSetViewports(1, &vp);
+			ctx.list->RSSetScissorRects(1, &sc);
+			ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+			ctx.list->SetGraphicsRootSignature(emptyRoot.Get());
+			ctx.list->SetPipelineState(psPso.Get());
+			ctx.list->DrawInstanced(3, 1, 0, 0);
+			D3D12_RESOURCE_BARRIER b{};
+			b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+			b.Transition = { rt.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+				D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE };
+			ctx.list->ResourceBarrier(1, &b);
+			ComPtr<ID3D12Resource> rb = CreateH7ReadbackBuffer(device, 1024);
+			D3D12_TEXTURE_COPY_LOCATION srcLoc{ rt.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {} };
+			D3D12_TEXTURE_COPY_LOCATION dstLoc{ rb.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {} };
+			dstLoc.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, 4, 4, 1, 256 };
+			ctx.list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+			std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+			ctx.list->ResourceBarrier(1, &b);
+			ctx.ExecuteAndWait();
+			void *p = nullptr;
+			const D3D12_RANGE rng{ 0, 1024 };
+			H7CheckHr(rb->Map(0, &rng, &p), "H7-37 map rt rb");
+			std::array<uint8_t, 4> px{};
+			std::memcpy(px.data(), p, 4);
+			rb->Unmap(0, nullptr);
+			return px;
+		};
+
+		// 2a: Texture1D<float4> injected into resource-less ps_6_0
+		WriteH7TextFile(iniPath,
+			"[Constants]\n"
+			"x0 = 0.0\n"
+			"y0 = 1.0\n"
+			"z0 = 0.5\n"
+			"w0 = 1.0\n"
+			"[ShaderRegexH737PsTex1D]\n"
+			"shader_model = ps_6_0\n"
+			"[ShaderRegexH737PsTex1D.Pattern]\n"
+			"call void @dx\\.op\\.storeOutput\\.f32\\(i32 5, i32 0, i32 0, i8 0, float 1\\.000000e\\+00\\)[^\\n]*\\n"
+			"[ \\t]*call void @dx\\.op\\.storeOutput\\.f32\\(i32 5, i32 0, i32 0, i8 1, float 0\\.000000e\\+00\\)[^\\n]*\\n"
+			"[ \\t]*call void @dx\\.op\\.storeOutput\\.f32\\(i32 5, i32 0, i32 0, i8 2, float 0\\.000000e\\+00\\)[^\\n]*\n"
+			"[ShaderRegexH737PsTex1D.Pattern.Replace]\n"
+			"%h37p = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 0, i32 ${iniparams_id}, i32 120, i1 false)\\n"
+			"%r37p = call %dx.types.ResRet.f32 @dx.op.textureLoad.f32(i32 66, %dx.types.Handle %h37p, i32 0, i32 0, i32 undef, i32 undef, i32 undef, i32 undef, i32 undef)\\n"
+			"%c0 = extractvalue %dx.types.ResRet.f32 %r37p, 0\\n"
+			"%c1 = extractvalue %dx.types.ResRet.f32 %r37p, 1\\n"
+			"%c2 = extractvalue %dx.types.ResRet.f32 %r37p, 2\\n"
+			"call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 0, float %c0)\\n"
+			"call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 1, float %c1)\\n"
+			"call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 2, float %c2)\n"
+			"[ShaderRegexH737PsTex1D.InsertDeclarations]\n"
+			"dcl_resource_texture1d (float,float,float,float) t120\n");
+		LoadH7Ini(iniPath, "H7-37 Part 2a load ps_6_0 Texture1D injection ini");
+		const auto pxTex = drawAndReadPx();
+		if (pxTex[0] != 0 || pxTex[1] != 255 || pxTex[2] < 126 || pxTex[2] > 129)
+			std::fprintf(stderr, "H7-37 Part 2a got (%u,%u,%u,%u)\n", pxTex[0], pxTex[1], pxTex[2], pxTex[3]);
+		H7Require(pxTex[0] == 0 && pxTex[1] == 255 && pxTex[2] >= 126 && pxTex[2] <= 129 && pxTex[3] == 255,
+			"H7-37 Part 2a resource-less ps_6_0 injected Texture1D IniParams -> (0,255,128,255)");
+		{
+			const auto sel = DX12ModGetReplacementPipelineState(nativePsPso);
+			H7Require(sel && sel->augmentedRootSignature && sel->shaders[4] &&
+				DX12ValidateCachedDxilReplacement({ static_cast<const uint8_t *>(psCode.data), psCode.size },
+					sel->shaders[4]->bytes, 120),
+				"H7-37 Part 2a cached DXIL validation passes for resource-less ps_6_0 Texture1D injection");
+		}
+
+		// 2b: Buffer<float4> injected into resource-less ps_6_0
+		WriteH7TextFile(iniPath,
+			"[Constants]\n"
+			"x0 = 0.5\n"
+			"y0 = 0.25\n"
+			"z0 = 1.0\n"
+			"w0 = 1.0\n"
+			"[ShaderRegexH737PsBuf]\n"
+			"shader_model = ps_6_0\n"
+			"[ShaderRegexH737PsBuf.Pattern]\n"
+			"call void @dx\\.op\\.storeOutput\\.f32\\(i32 5, i32 0, i32 0, i8 0, float 1\\.000000e\\+00\\)[^\\n]*\\n"
+			"[ \\t]*call void @dx\\.op\\.storeOutput\\.f32\\(i32 5, i32 0, i32 0, i8 1, float 0\\.000000e\\+00\\)[^\\n]*\\n"
+			"[ \\t]*call void @dx\\.op\\.storeOutput\\.f32\\(i32 5, i32 0, i32 0, i8 2, float 0\\.000000e\\+00\\)[^\\n]*\n"
+			"[ShaderRegexH737PsBuf.Pattern.Replace]\n"
+			"%h37b = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 0, i32 ${iniparams_id}, i32 120, i1 false)\\n"
+			"%r37b = call %dx.types.ResRet.f32 @dx.op.bufferLoad.f32(i32 68, %dx.types.Handle %h37b, i32 0, i32 undef)\\n"
+			"%c0 = extractvalue %dx.types.ResRet.f32 %r37b, 0\\n"
+			"%c1 = extractvalue %dx.types.ResRet.f32 %r37b, 1\\n"
+			"%c2 = extractvalue %dx.types.ResRet.f32 %r37b, 2\\n"
+			"call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 0, float %c0)\\n"
+			"call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 1, float %c1)\\n"
+			"call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 2, float %c2)\n"
+			"[ShaderRegexH737PsBuf.InsertDeclarations]\n"
+			"dcl_resource_buffer (float,float,float,float) t120\n");
+		LoadH7Ini(iniPath, "H7-37 Part 2b load ps_6_0 Buffer injection ini");
+		const auto pxBuf = drawAndReadPx();
+		if (pxBuf[0] < 126 || pxBuf[0] > 129 || pxBuf[1] < 63 || pxBuf[1] > 65 || pxBuf[2] != 255)
+			std::fprintf(stderr, "H7-37 Part 2b got (%u,%u,%u,%u)\n", pxBuf[0], pxBuf[1], pxBuf[2], pxBuf[3]);
+		H7Require(pxBuf[0] >= 126 && pxBuf[0] <= 129 && pxBuf[1] >= 63 && pxBuf[1] <= 65 && pxBuf[2] == 255 && pxBuf[3] == 255,
+			"H7-37 Part 2b resource-less ps_6_0 injected Buffer<float4> IniParams -> (128,64,255,255)");
+		{
+			const auto sel = DX12ModGetReplacementPipelineState(nativePsPso);
+			H7Require(sel && sel->augmentedRootSignature && sel->iniParamsIsBuffer && sel->shaders[4] &&
+				DX12ValidateCachedDxilReplacement({ static_cast<const uint8_t *>(psCode.data), psCode.size },
+					sel->shaders[4]->bytes, 120),
+				"H7-37 Part 2b cached DXIL validation passes for Buffer<float4> IniParams injection");
+		}
+	}
+
+	// =========================================================================
+	// Part 3: Structured UAV (stride=4) + IniParams injection (and stride tamper rejection!)
+	// =========================================================================
+	{
+		const char *structHlsl =
+			"RWStructuredBuffer<uint> outBuf : register(u0);\n"
+			"[RootSignature(\"UAV(u0)\")]\n"
+			"[numthreads(1,1,1)]\n"
+			"void main() { outBuf[1] = 17u; }\n";
+		const auto sCode = compileDxil(structHlsl, L"cs_struct.hlsl", "cs_6_0");
+
+		ComPtr<ID3D12RootSignature> sRoot;
+		H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, sCode.data, sCode.size, IID_PPV_ARGS(&sRoot)), "H7-37 sRoot");
+		D3D12_COMPUTE_PIPELINE_STATE_DESC spd{};
+		spd.pRootSignature = sRoot.Get();
+		spd.CS = { sCode.data, sCode.size };
+		ComPtr<ID3D12PipelineState> sPso;
+		H7CheckHr(ctx.wrappedDevice->CreateComputePipelineState(&spd, IID_PPV_ARGS(&sPso)), "H7-37 sPso");
+		auto *nativeSPso = DX12WrapperRuntimeUtils::UnwrapPipelineState(sPso.Get());
+
+		ComPtr<ID3D12Resource> sBuf = createUavBuffer(256);
+
+		const auto runStruct = [&]() -> uint32_t {
+			ctx.Reset();
+			ctx.list->SetComputeRootSignature(sRoot.Get());
+			ctx.list->SetComputeRootUnorderedAccessView(0, sBuf->GetGPUVirtualAddress());
+			ctx.list->SetPipelineState(sPso.Get());
+			ctx.list->Dispatch(1, 1, 1);
+			ctx.ExecuteAndWait();
+			return readBufferU32(sBuf.Get(), sizeof(uint32_t));
+		};
+
+		WriteH7TextFile(iniPath,
+			"[Constants]\n"
+			"x0 = 77\n"
+			"[ShaderRegexH737StructOk]\n"
+			"shader_model = cs_6_0\n"
+			"[ShaderRegexH737StructOk.Pattern]\n"
+			"(call void @dx\\.op\\.bufferStore\\.i32[^\\n]*?i32 0, i32 )17(, i32 undef)\n"
+			"[ShaderRegexH737StructOk.Pattern.Replace]\n"
+			"%h37s = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 0, i32 ${iniparams_id}, i32 120, i1 false)\\n"
+			"%r37s = call %dx.types.ResRet.f32 @dx.op.textureLoad.f32(i32 66, %dx.types.Handle %h37s, i32 0, i32 0, i32 undef, i32 undef, i32 undef, i32 undef, i32 undef)\\n"
+			"%f37s = extractvalue %dx.types.ResRet.f32 %r37s, 0\\n"
+			"%u37s = fptoui float %f37s to i32\\n"
+			"${1}%u37s${2}\n"
+			"[ShaderRegexH737StructOk.InsertDeclarations]\n"
+			"dcl_resource_texture1d (float,float,float,float) t120\n");
+		LoadH7Ini(iniPath, "H7-37 Part 3 structured UAV + IniParams");
+		H7Require(runStruct() == 77u, "H7-37 Part 3 structured UAV preserved stride=4 alongside injected IniParams (77)");
+
+		// Tampering structured UAV stride from 4 -> 8 MUST STILL BE REJECTED even when adding IniParams!
+		WriteH7TextFile(iniPath,
+			"[Constants]\n"
+			"x0 = 77\n"
+			"[ShaderRegex0BadStride]\n"
+			"shader_model = cs_6_0\n"
+			"[ShaderRegex0BadStride.Pattern]\n"
+			"!\\{i32 1, i32 4\\}\n"
+			"[ShaderRegex0BadStride.Pattern.Replace]\n"
+			"!{i32 1, i32 8}\n"
+			"[ShaderRegexH737StructOk]\n"
+			"shader_model = cs_6_0\n"
+			"[ShaderRegexH737StructOk.Pattern]\n"
+			"(call void @dx\\.op\\.bufferStore\\.i32[^\\n]*?i32 0, i32 )17(, i32 undef)\n"
+			"[ShaderRegexH737StructOk.Pattern.Replace]\n"
+			"%h37s = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 0, i32 ${iniparams_id}, i32 120, i1 false)\\n"
+			"%r37s = call %dx.types.ResRet.f32 @dx.op.textureLoad.f32(i32 66, %dx.types.Handle %h37s, i32 0, i32 0, i32 undef, i32 undef, i32 undef, i32 undef, i32 undef)\\n"
+			"%f37s = extractvalue %dx.types.ResRet.f32 %r37s, 0\\n"
+			"%u37s = fptoui float %f37s to i32\\n"
+			"${1}%u37s${2}\n"
+			"[ShaderRegexH737StructOk.InsertDeclarations]\n"
+			"dcl_resource_texture1d (float,float,float,float) t120\n");
+		LoadH7Ini(iniPath, "H7-37 Part 3 tampered structured stride + IniParams");
+		H7Require(runStruct() == 17u && !DX12ModGetReplacementPipelineState(nativeSPso),
+			"H7-37 Part 3 tampered structured UAV stride rejected even with IniParams addition");
+
+		// Unused dcl_resource_texture1d alone must NOT create a replacement PSO
+		WriteH7TextFile(iniPath,
+			"[ShaderRegexH737UnusedRes]\n"
+			"shader_model = cs_6_0\n"
+			"[ShaderRegexH737UnusedRes.Pattern]\n"
+			"^define void @main\n"
+			"[ShaderRegexH737UnusedRes.InsertDeclarations]\n"
+			"dcl_resource_texture1d (float,float,float,float) t120\n");
+		LoadH7Ini(iniPath, "H7-37 Part 3 unused dcl_resource_texture1d");
+		H7Require(runStruct() == 17u && !DX12ModGetReplacementPipelineState(nativeSPso),
+			"H7-37 Part 3 unused dcl_resource_texture1d preserves game PSO without replacement");
+	}
+
+	// =========================================================================
+	// Part 4: Negative parser & validator safety contracts
+	// =========================================================================
+	{
+		// Shared dcl_resource_texture1d works with BOTH ps_5_0 and ps_6_0 in one group without warnings
+		Bunny::IniDocument doc;
+		std::vector<std::wstring> warns;
+		Bunny::ShaderRegexMap parsed;
+		WriteH7TextFile(iniPath,
+			"[ShaderRegexSharedModel]\n"
+			"shader_model = ps_5_0 ps_6_0\n"
+			"[ShaderRegexSharedModel.Pattern]\n"
+			"main\n"
+			"[ShaderRegexSharedModel.InsertDeclarations]\n"
+			"dcl_resource_texture1d (float,float,float,float) t120\n");
+		H7Require(doc.LoadFromFile(iniPath.c_str()), "H7-37 Part 4 load shared model ini");
+		Bunny::MigotoShaderRegexParser::ParseSections(doc, &parsed, warns);
+		H7Require(warns.empty() && parsed.contains(L"ShaderRegexSharedModel") &&
+			parsed[L"ShaderRegexSharedModel"].shaderModels.size() == 2,
+			"H7-37 Part 4 shared dcl_resource_texture1d preserves both ps_5_0 and ps_6_0");
+
+		// Reserved !dx.* metadata in InsertDeclarations remains rejected
+		warns.clear();
+		parsed.clear();
+		WriteH7TextFile(iniPath,
+			"[ShaderRegexBadDxMeta]\n"
+			"shader_model = cs_6_0\n"
+			"[ShaderRegexBadDxMeta.Pattern]\n"
+			"main\n"
+			"[ShaderRegexBadDxMeta.InsertDeclarations]\n"
+			"!dx.resources = !{}\n");
+		H7Require(doc.LoadFromFile(iniPath.c_str()), "H7-37 Part 4 load bad dx meta ini");
+		Bunny::MigotoShaderRegexParser::ParseSections(doc, &parsed, warns);
+		H7Require(!warns.empty() && !parsed.contains(L"ShaderRegexBadDxMeta"),
+			"H7-37 Part 4 reserved !dx.resources in InsertDeclarations remains rejected");
+
+		// Non-IniParams binding addition (Texture2D at t5) MUST be rejected by DX12ValidateCachedDxilReplacement
+		const auto basePs = compileDxil("float4 main() : SV_Target { return float4(1,0,0,1); }", L"neg_base.hlsl", "ps_6_0");
+		const auto badTex2dPs = compileDxil(
+			"Texture2D<float4> bad : register(t5); float4 main() : SV_Target { return bad.Load(int3(0,0,0)); }",
+			L"neg_tex2d.hlsl", "ps_6_0");
+		H7Require(!DX12ValidateCachedDxilReplacement(
+			{ static_cast<const uint8_t *>(basePs.data), basePs.size },
+			{ static_cast<const uint8_t *>(badTex2dPs.data), badTex2dPs.size }, 120),
+			"H7-37 Part 4 non-IniParams Texture2D t5 addition rejected");
+	}
+
+	ctx.DumpDebugMessages();
+	H7Require(ctx.debugErrorCount == 0, "H7-37 WARP DXIL InsertDeclarations binding injection had 0 debug errors");
+
+	ReloadEmptyH7Ini(dir);
+	DX12HotPathState::Update();
+	std::filesystem::remove_all(dir, ec);
+	std::printf("PASS parity-h7-37-dxil-insert-declarations-binding\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -11644,6 +12157,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-36-inline-custom-draw-parity") == 0) {
 		TestH736InlineCustomDrawParity(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-37-dxil-insert-declarations-binding") == 0) {
+		TestH737DxilInsertDeclarationsBindingParity(device);
 		return true;
 	}
 	return false;

@@ -225,6 +225,11 @@ std::shared_ptr<const DX12ShaderRegexCache> DX12ShaderRegexCache::FromIni(const 
 	cache->exportFixed = exportFixed;
 	auto key = Append(0, &assembleSignatureComments, sizeof(assembleSignatureComments));
 	std::string serialized(1, static_cast<char>(assembleSignatureComments));
+	std::wstring iniParamsVal;
+	if (ini.GetString(L"Rendering", L"ini_params", &iniParamsVal) && !iniParamsVal.empty()) {
+		key = HashText(key, iniParamsVal);
+		AppendText(serialized, iniParamsVal);
+	}
 	for (const auto &section : ini.Sections()) {
 		if (_wcsnicmp(section.name.c_str(), L"ShaderRegex", 11))
 			continue;
@@ -233,7 +238,7 @@ std::shared_ptr<const DX12ShaderRegexCache> DX12ShaderRegexCache::FromIni(const 
 		AppendText(serialized, section.iniNamespace);
 		// Enabling an SM6 declaration or temps group can shift group IDs even for DXBC.
 		if (Bunny::IniDocumentText::ToLower(section.name).ends_with(L".insertdeclarations")) {
-			constexpr std::wstring_view revision = L"DXIL declare 6";
+			constexpr std::wstring_view revision = L"DXIL declare 7";
 			key = HashText(key, revision);
 			AppendText(serialized, revision);
 		}

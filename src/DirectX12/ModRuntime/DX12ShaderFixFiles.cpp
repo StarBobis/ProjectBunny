@@ -219,7 +219,8 @@ ReadResult AssembleShader(const DX12ShaderFixFile &fix, const DX12ShaderFixOptio
 		std::string diagnostics;
 		const std::span<const uint8_t> originalBytes(
 			static_cast<const uint8_t *>(original.pShaderBytecode), original.BytecodeLength);
-		const auto assembled = DX12AssembleDxilReplacement(originalBytes, listing, diagnostics);
+		const auto assembled = DX12AssembleDxilReplacement(originalBytes, listing, diagnostics, {},
+			gConfiguredIniParamsRegister.load(std::memory_order_relaxed));
 		if (!assembled || !assembled->GetBufferSize()) {
 			ReportShaderDiagnostic(path, diagnostics.empty() ? "DXIL assembly failed" : diagnostics, L"assembly failed");
 			return ReadResult::CompileError;
@@ -290,7 +291,8 @@ bool DX12ReadShaderFix(const DX12ShaderFixFile &fix, const DX12ShaderFixOptions 
 					const std::span<const uint8_t> cachedSpan(bytes.data(), bytes.size());
 					const bool identical = bytes.size() == original.BytecodeLength &&
 						!memcmp(bytes.data(), original.pShaderBytecode, bytes.size());
-					if (!identical && !DX12ValidateCachedDxilReplacement(origSpan, cachedSpan)) {
+					if (!identical && !DX12ValidateCachedDxilReplacement(origSpan, cachedSpan,
+							gConfiguredIniParamsRegister.load(std::memory_order_relaxed))) {
 						bytes.clear();
 						result = ReadResult::Absent;
 						continue;
