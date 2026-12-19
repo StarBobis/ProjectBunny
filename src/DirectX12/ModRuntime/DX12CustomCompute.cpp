@@ -3980,99 +3980,81 @@ void DX12DumpNamedResource(ID3D12Device *device, ID3D12GraphicsCommandList *comm
 
 	if (dump.targetKind == Bunny::DumpTargetKind::PoolSlot) {
 		const auto &poolOp = dump.poolOperand;
-		uint32_t startIdx = 0, endIdx = 0;
-		if (!EvaluateSlotIndexExpr(activeVm, action.iniNamespace, poolOp.index, startIdx)) {
-			wchar_t directory[MAX_PATH];
-			UINT64 number = 0, captureId = 0;
-			if (DX12FrameAnalysisState::ReserveCommandDump(directory, number, captureId))
-				DX12FrameAnalysis::LogCommandDumpSkip(directory, number, dump.label, "invalid_pool_index", captureId);
-			return;
-		}
 		const bool isRange = !poolOp.rangeEnd.empty();
 		if (isRange) {
-			if (!EvaluateSlotIndexExpr(activeVm, action.iniNamespace, poolOp.rangeEnd, endIdx) || endIdx < startIdx) {
+			if (DX12IsGeneralResourcePool(poolOp, generation)) {
+				std::vector<std::wstring> slotResourceNames;
+				if (!DX12ResolveGeneralPoolRangeNames(poolOp, action.iniNamespace, activeVm, generation, false, slotResourceNames) ||
+					slotResourceNames.empty()) {
+					wchar_t directory[MAX_PATH];
+					UINT64 number = 0, captureId = 0;
+					if (DX12FrameAnalysisState::ReserveCommandDump(directory, number, captureId))
+						DX12FrameAnalysis::LogCommandDumpSkip(directory, number, dump.label, "invalid_pool_range", captureId);
+					return;
+				}
+				for (size_t i = 0; i < slotResourceNames.size(); ++i) {
+					wchar_t directory[MAX_PATH];
+					UINT64 number = 0, captureId = 0;
+					if (!DX12FrameAnalysisState::ReserveCommandDump(directory, number, captureId))
+						return;
+					const std::wstring slotLabel = Bunny::SanitizeDumpLabel(
+						L"[" + dump.sectionName + L"]-" + poolOp.name + L"[" + std::to_wstring(i) + L"]");
+					DumpNamedTargetExtended(device, commandList, rawList, session, generation,
+						slotResourceNames[i], slotLabel, formats, directory, number, captureId, regionPtr, true);
+				}
+				return;
+			}
+			std::vector<std::shared_ptr<const DX12TextureView>> views;
+			std::vector<size_t> physicalSlots;
+			if (!DX12ResolveFilePoolRangeForDump(device, commandList, session, poolOp, action.iniNamespace,
+					activeVm, generation, views, &physicalSlots) || views.empty()) {
 				wchar_t directory[MAX_PATH];
 				UINT64 number = 0, captureId = 0;
 				if (DX12FrameAnalysisState::ReserveCommandDump(directory, number, captureId))
 					DX12FrameAnalysis::LogCommandDumpSkip(directory, number, dump.label, "invalid_pool_range", captureId);
 				return;
 			}
-			uint32_t maxSlot = endIdx;
-			{
-				DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
-				if (auto it = gFileTexturePools.find(poolOp.scopedPool); it != gFileTexturePools.end() && it->second) {
-					const auto *root = it->second->ResolveRoot();
-					maxSlot = root && root->size ? static_cast<uint32_t>(root->size - 1) : 0u;
-				} else if (auto it2 = gFileTexturePools.find(poolOp.name); it2 != gFileTexturePools.end() && it2->second) {
-					const auto *root = it2->second->ResolveRoot();
-					maxSlot = root && root->size ? static_cast<uint32_t>(root->size - 1) : 0u;
-				}
-				ReleaseSRWLockShared(&gModLock);
-			}
-			if (endIdx > maxSlot)
-				endIdx = maxSlot;
-		} else {
-			endIdx = startIdx;
-		}
-
-		for (uint32_t idx = startIdx; idx <= endIdx; ++idx) {
-			const std::wstring slotLabel = isRange ?
-				Bunny::SanitizeDumpLabel(L"[" + dump.sectionName + L"]-" + poolOp.name + L"[" + std::to_wstring(idx) + L"]") :
-				dump.label;
-			Bunny::TexturePoolOperand singleOp = poolOp;
-			singleOp.index = std::to_wstring(idx);
-			singleOp.rangeEnd.clear();
-
-			wchar_t directory[MAX_PATH];
-			UINT64 number = 0, captureId = 0;
-			if (!DX12FrameAnalysisState::ReserveCommandDump(directory, number, captureId))
-				return;
-
-			if (DX12IsGeneralResourcePool(singleOp, generation)) {
-				std::wstring slotResourceName;
-				if (!DX12ResolveGeneralPoolSlotName(singleOp, action.iniNamespace, activeVm, generation, false, false, slotResourceName)) {
+			for (size_t i = 0; i < views.size(); ++i) {
+				wchar_t directory[MAX_PATH];
+				UINT64 number = 0, captureId = 0;
+				if (!DX12FrameAnalysisState::ReserveCommandDump(directory, number, captureId))
+					return;
+				const size_t slotIdx = i < physicalSlots.size() ? physicalSlots[i] : i;
+				const std::wstring slotLabel = Bunny::SanitizeDumpLabel(
+					L"[" + dump.sectionName + L"]-" + poolOp.name + L"[" + std::to_wstring(slotIdx) + L"]");
+				if (!views[i] || !views[i]->resource) {
 					DX12FrameAnalysis::LogCommandDumpSkip(directory, number, slotLabel, "pool_slot_not_found", captureId);
 					continue;
 				}
-				DumpNamedTargetExtended(device, commandList, rawList, session, generation,
-					slotResourceName, slotLabel, formats, directory, number, captureId, regionPtr, true);
-				continue;
+				DumpResolvedTextureTarget(device, rawList, directory, number, captureId, generation,
+					slotLabel, formats, views[i]->resource.Get(), DX12ModTextureReadState, views[i], dump.hasRegion);
 			}
-
-			std::shared_ptr<const DX12TextureView> view;
-			std::wstring templateKey;
-			{
-				AcquireSRWLockExclusive(&gModLock);
-				auto it = gFileTexturePools.find(singleOp.scopedPool);
-				if (it == gFileTexturePools.end())
-					it = gFileTexturePools.find(singleOp.name);
-				if (it != gFileTexturePools.end() && it->second) {
-					auto *root = it->second->ResolveRoot();
-					uint32_t mf = UINT32_MAX;
-					if (const auto *published = root->ReadSlot(idx, mf))
-						view = *published;
-					if (!view && idx < root->size) {
-						const std::wstring rootName = root->name.empty() ? it->first : root->name;
-						templateKey = L"\x1f" + rootName + L"[" + std::to_wstring(idx) + L"]";
-						if (!gModResources.contains(templateKey)) {
-							Bunny::ResourceConfig cfg = root->resource;
-							cfg.section = templateKey;
-							cfg.originalSection = templateKey;
-							gModResources.emplace(templateKey, std::move(cfg));
-						}
-					}
-				}
-				ReleaseSRWLockExclusive(&gModLock);
-			}
-			if (!view && !templateKey.empty())
-				DX12DrawTextureCaptureUtils::ReadNamedView(device, nullptr, nullptr, templateKey, view);
-			if (!view || !view->resource) {
-				DX12FrameAnalysis::LogCommandDumpSkip(directory, number, slotLabel, "pool_slot_not_found", captureId);
-				continue;
-			}
-			DumpResolvedTextureTarget(device, rawList, directory, number, captureId, generation,
-				slotLabel, formats, view->resource.Get(), DX12ModTextureReadState, view, dump.hasRegion);
+			return;
 		}
+
+		// Single pool slot: evaluate key/expression via real pool SelectSlot (supports FIFO/Spatial/Ring/negative/float keys).
+		wchar_t directory[MAX_PATH];
+		UINT64 number = 0, captureId = 0;
+		if (!DX12FrameAnalysisState::ReserveCommandDump(directory, number, captureId))
+			return;
+		if (DX12IsGeneralResourcePool(poolOp, generation)) {
+			std::wstring slotResourceName;
+			if (!DX12ResolveGeneralPoolSlotName(poolOp, action.iniNamespace, activeVm, generation, false, false, slotResourceName)) {
+				DX12FrameAnalysis::LogCommandDumpSkip(directory, number, dump.label, "pool_slot_not_found", captureId);
+				return;
+			}
+			DumpNamedTargetExtended(device, commandList, rawList, session, generation,
+				slotResourceName, dump.label, formats, directory, number, captureId, regionPtr, true);
+			return;
+		}
+		std::shared_ptr<const DX12TextureView> view;
+		if (!DX12ResolveFilePoolSingleForDump(device, commandList, session, poolOp, action.iniNamespace,
+				activeVm, generation, view) || !view || !view->resource) {
+			DX12FrameAnalysis::LogCommandDumpSkip(directory, number, dump.label, "pool_slot_not_found", captureId);
+			return;
+		}
+		DumpResolvedTextureTarget(device, rawList, directory, number, captureId, generation,
+			dump.label, formats, view->resource.Get(), DX12ModTextureReadState, view, dump.hasRegion);
 		return;
 	}
 

@@ -2209,8 +2209,6 @@ inline bool HasTopLevelWhitespace(const std::wstring &text)
 inline bool ParseNamedResourceDump(const std::wstring &value, const std::wstring &section,
 	const std::wstring &iniNamespace, CommandListAction &action)
 {
-	constexpr unsigned formats = DX12AnalysisOptions::NamedTextureFormats | DX12AnalysisOptions::BothFormats |
-		DX12AnalysisOptions::Description;
 	if (section.empty())
 		return false;
 	NamedResourceDump dump;
@@ -2218,15 +2216,17 @@ inline bool ParseNamedResourceDump(const std::wstring &value, const std::wstring
 	for (size_t pos = value.find_first_not_of(L" \t"); pos != std::wstring::npos;) {
 		const auto end = value.find_first_of(L" \t", pos);
 		const auto option = IniDocumentText::ToLower(value.substr(pos, end - pos));
-		unsigned format = 0;
+		bool matchedOption = false;
+		unsigned optionBits = 0;
 		for (const auto &[name, flag] : FrameAnalysisOptionNames) {
 			if (name && option == name) {
-				format = DX12AnalysisOptions::Bits(flag);
+				optionBits = DX12AnalysisOptions::Bits(flag);
+				matchedOption = true;
 				break;
 			}
 		}
-		if (format && (format & formats) == format && end != std::wstring::npos) {
-			dump.formats |= format;
+		if (matchedOption && end != std::wstring::npos) {
+			dump.formats |= (optionBits & DX12AnalysisOptions::Supported);
 			pos = value.find_first_not_of(L" \t", end);
 			continue;
 		}

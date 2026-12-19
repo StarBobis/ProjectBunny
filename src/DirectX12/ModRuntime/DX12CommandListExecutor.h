@@ -84,6 +84,17 @@ bool DX12ResolveGeneralPoolRangeNames(const Bunny::TexturePoolOperand &operand, 
 	std::vector<std::wstring> &outSlotResourceNames,
 	std::vector<std::shared_ptr<Bunny::CommandFrameLimit>> *outSlotLimits = nullptr);
 
+bool DX12ResolveFilePoolSingleForDump(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	const DX12CustomComputeSession *session, const Bunny::TexturePoolOperand &operand,
+	const std::wstring &iniNamespace, MigotoCommandVmUtils::State &vm, UINT64 generation,
+	std::shared_ptr<const DX12TextureView> &outView);
+
+bool DX12ResolveFilePoolRangeForDump(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	const DX12CustomComputeSession *session, const Bunny::TexturePoolOperand &operand,
+	const std::wstring &iniNamespace, MigotoCommandVmUtils::State &vm, UINT64 generation,
+	std::vector<std::shared_ptr<const DX12TextureView>> &outViews,
+	std::vector<size_t> *outPhysicalSlots = nullptr);
+
 bool AppendResourceViewsForCommandList(
 	ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const DX12IaHashState &iaState,

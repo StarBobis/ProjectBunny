@@ -7214,6 +7214,265 @@ void TestH711CheckTextureOverrideSpecialTargetsParity(IDXGIFactory4 *factory, ID
 	std::printf("PASS parity-h7-11-checktextureoverride-special-targets\n");
 }
 
+void TestH712DumpOptionsAndPoolSelectSlotParity(ID3D12Device *device)
+{
+	H7Require(device != nullptr, "H7-12 device valid");
+
+	// 1. Parse-time check: dump accepts ALL valid FrameAnalysisOptionNames flags before target,
+	//    while still rejecting unknown tokens.
+	{
+		Bunny::CommandListAction act{};
+		H7Require(Bunny::MigotoCommandListParser::ParseActionFromEntry(L"dump", L"mono ResourceTex", &act, nullptr, L"ShaderOverrideTest") &&
+			act.kind == Bunny::CommandListActionKind::DumpResource && act.dump &&
+			(act.dump->formats & DX12AnalysisOptions::Mono) != 0 &&
+			(act.dump->formats & DX12AnalysisOptions::Fmt2dDds) != 0,
+			"H7-12 parse dump = mono ResourceTex");
+
+		act = {};
+		H7Require(Bunny::MigotoCommandListParser::ParseActionFromEntry(L"dump", L"share_dupes symlink dds ResourceTex", &act, nullptr, L"ShaderOverrideTest") &&
+			act.dump &&
+			(act.dump->formats & DX12AnalysisOptions::ShareDeduped) != 0 &&
+			(act.dump->formats & DX12AnalysisOptions::Symlink) != 0 &&
+			(act.dump->formats & DX12AnalysisOptions::Fmt2dDds) != 0,
+			"H7-12 parse dump = share_dupes symlink dds ResourceTex");
+
+		act = {};
+		H7Require(Bunny::MigotoCommandListParser::ParseActionFromEntry(L"dump", L"dump_rt_dds o0", &act, nullptr, L"ShaderOverrideTest") &&
+			act.dump &&
+			(act.dump->formats & DX12AnalysisOptions::Rt) != 0 &&
+			(act.dump->formats & DX12AnalysisOptions::Fmt2dDds) != 0,
+			"H7-12 parse dump = dump_rt_dds o0");
+
+		act = {};
+		H7Require(Bunny::MigotoCommandListParser::ParseActionFromEntry(L"dump", L"dump_tex_jps ps-t0", &act, nullptr, L"ShaderOverrideTest") &&
+			act.dump &&
+			(act.dump->formats & DX12AnalysisOptions::Srv) != 0 &&
+			(act.dump->formats & DX12AnalysisOptions::Fmt2dJps) != 0,
+			"H7-12 parse dump = dump_tex_jps ps-t0");
+
+		act = {};
+		H7Require(Bunny::MigotoCommandListParser::ParseActionFromEntry(L"dump", L"dump_cb_txt ps-cb0", &act, nullptr, L"ShaderOverrideTest") &&
+			act.dump &&
+			(act.dump->formats & DX12AnalysisOptions::Cb) != 0 &&
+			(act.dump->formats & DX12AnalysisOptions::Text) != 0,
+			"H7-12 parse dump = dump_cb_txt ps-cb0");
+
+		act = {};
+		H7Require(Bunny::MigotoCommandListParser::ParseActionFromEntry(L"dump", L"deferred_ctx_immediate log buf PoolBuf[-1]", &act, nullptr, L"ShaderOverrideTest") &&
+			act.dump && act.dump->targetKind == Bunny::DumpTargetKind::PoolSlot &&
+			(act.dump->formats & DX12AnalysisOptions::Binary) != 0,
+			"H7-12 parse dump = deferred_ctx_immediate log buf PoolBuf[-1]");
+
+		act = {};
+		H7Require(!Bunny::MigotoCommandListParser::ParseActionFromEntry(L"dump", L"totally_bogus_opt ResourceTex", &act, nullptr, L"ShaderOverrideTest"),
+			"H7-12 reject unknown dump option token");
+	}
+
+	// 2. Runtime WARP Frame Analysis verification for FIFO/Ring general & texture pools + full dump flags.
+	const auto dir = std::filesystem::temp_directory_path() / L"dx12_h7_12_dump_pool";
+	const auto faDir = dir / L"FrameAnalysis";
+	std::error_code ec;
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	H7GpuContext ctx(device);
+
+	const char *vsSrc =
+		"float4 main(uint id : SV_VertexID) : SV_Position {\n"
+		"  float2 p[3] = { float2(-1,-1), float2(-1,3), float2(3,-1) };\n"
+		"  return float4(p[id], 0, 1);\n"
+		"}\n";
+	const char *psSrc =
+		"Texture2D<float4> t0 : register(t0);\n"
+		"float4 main() : SV_Target { return t0.Load(int3(0, 0, 0)); }\n";
+	auto vsBlob = CompileH7Shader(vsSrc, "main", "vs_5_0");
+	auto psBlob = CompileH7Shader(psSrc, "main", "ps_5_0");
+
+	D3D12_DESCRIPTOR_RANGE srvRange{};
+	srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+	srvRange.NumDescriptors = 1;
+	srvRange.BaseShaderRegister = 0;
+	D3D12_ROOT_PARAMETER rp{};
+	rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	rp.DescriptorTable = { 1, &srvRange };
+	rp.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+	D3D12_ROOT_SIGNATURE_DESC rsd{};
+	rsd.NumParameters = 1;
+	rsd.pParameters = &rp;
+	ComPtr<ID3DBlob> rsBlob, rsErr;
+	H7CheckHr(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, &rsErr), "H7-12 serialize RS");
+	ComPtr<ID3D12RootSignature> rs;
+	H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(), IID_PPV_ARGS(&rs)), "H7-12 create RS");
+
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+	pd.pRootSignature = rs.Get();
+	pd.VS = { vsBlob->GetBufferPointer(), vsBlob->GetBufferSize() };
+	pd.PS = { psBlob->GetBufferPointer(), psBlob->GetBufferSize() };
+	pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+	pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+	pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+	pd.SampleMask = UINT_MAX;
+	pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+	pd.NumRenderTargets = 1;
+	pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+	pd.SampleDesc.Count = 1;
+	ComPtr<ID3D12PipelineState> pso;
+	H7CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso)), "H7-12 create PSO");
+
+	DX12PsoShaderInfo psoInfo{};
+	H7Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(pso.Get()), &psoInfo) && psoInfo.ps,
+		"H7-12 ps hash");
+
+	const auto iniPath = dir / L"d3dx.ini";
+	{
+		std::ostringstream ini;
+		ini << "[Hunting]\nhunting = 1\n"
+			<< "[ResourceBufA]\ntype = Buffer\nformat = R32_FLOAT\nstride = 4\ndata = R32_FLOAT 11.25 22.5 33.75 44.0\n"
+			<< "[ResourceBufB]\ntype = Buffer\nformat = R32_FLOAT\nstride = 4\ndata = R32_FLOAT 55.5 66.25 77.0 88.5\n"
+			<< "[PoolBufFifo]\npool_size = 4\npool_index_type = fifo\ntype = Buffer\n"
+			<< "[PoolBufRing]\npool_size = 4\npool_index_type = ring\ntype = Buffer\n"
+			<< "[PoolTexFifo]\npool_size = 4\npool_index_type = fifo\n"
+			<< "[ShaderOverrideDumpPool]\nhash = " << HexHash64(psoInfo.ps) << "\n"
+			<< "PoolBufFifo[100] = ResourceBufA\n"
+			<< "PoolBufFifo[200] = ResourceBufB\n"
+			<< "PoolBufRing[3] = ResourceBufA\n"
+			<< "PoolBufRing[0] = ResourceBufB\n"
+			<< "PoolTexFifo[50] = copy ps-t0\n"
+			<< "dump = mono txt PoolBufFifo[100]\n"
+			<< "dump = dump_cb_txt PoolBufFifo[200]\n"
+			<< "dump = txt PoolBufFifo[999]\n"
+			<< "dump = txt PoolBufRing[-1]\n"
+			<< "dump = txt PoolBufRing[3:4]\n"
+			<< "dump = share_dupes dds PoolTexFifo[50]\n"
+			<< "dump = dds PoolTexFifo[777]\n";
+		WriteH7TextFile(iniPath, ini.str());
+	}
+	LoadH7Ini(iniPath, "H7-12 load dump pool ini");
+	DX12HotPathState::Update();
+
+	// Create 4x4 green SRV texture + RTV.
+	auto greenTex = CreateH7Texture2D(ctx.wrappedDevice.Get(), 4, 4, DXGI_FORMAT_R8G8B8A8_UNORM,
+		D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+	{
+		std::vector<uint8_t> uploadBytes(4u * 256u, 0);
+		for (UINT y = 0; y < 4; ++y) {
+			for (UINT x = 0; x < 4; ++x) {
+				auto *px = uploadBytes.data() + y * 256u + x * 4u;
+				px[0] = 0; px[1] = 255; px[2] = 0; px[3] = 255;
+			}
+		}
+		auto up = CreateH7UploadBuffer(ctx.wrappedDevice.Get(), uploadBytes.size(), uploadBytes.data());
+		ctx.Reset();
+		D3D12_TEXTURE_COPY_LOCATION src{ up.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {} };
+		src.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, 4, 4, 1, 256 };
+		D3D12_TEXTURE_COPY_LOCATION dst{ greenTex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, { 0 } };
+		ctx.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+		D3D12_RESOURCE_BARRIER b{};
+		b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		b.Transition = { greenTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE };
+		ctx.list->ResourceBarrier(1, &b);
+		ctx.ExecuteAndWait();
+	}
+	D3D12_DESCRIPTOR_HEAP_DESC srvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+	ComPtr<ID3D12DescriptorHeap> srvHeap;
+	H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&srvHd, IID_PPV_ARGS(&srvHeap)), "H7-12 srv heap");
+	ctx.wrappedDevice->CreateShaderResourceView(greenTex.Get(), nullptr, srvHeap->GetCPUDescriptorHandleForHeapStart());
+
+	auto rtvTex = CreateH7Texture2D(ctx.wrappedDevice.Get(), 4, 4, DXGI_FORMAT_R8G8B8A8_UNORM,
+		D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+	D3D12_DESCRIPTOR_HEAP_DESC rtvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	ComPtr<ID3D12DescriptorHeap> rtvHeap;
+	H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHd, IID_PPV_ARGS(&rtvHeap)), "H7-12 rtv heap");
+	const auto rtvHandle = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+	ctx.wrappedDevice->CreateRenderTargetView(rtvTex.Get(), nullptr, rtvHandle);
+
+	H7Require(DX12FrameAnalysisState::BeginAtDirectoryForAudit(faDir.c_str()), "H7-12 begin FA dir");
+	DX12FrameAnalysis::RequestCapture();
+	DX12FrameAnalysis::BeginCapture();
+	wchar_t faPathBuf[MAX_PATH]{};
+	UINT64 faSession = 0;
+	H7Require(DX12FrameAnalysisState::GetPath(faPathBuf, ARRAYSIZE(faPathBuf), &faSession), "H7-12 FA active");
+
+	D3D12_VIEWPORT vp{ 0.0f, 0.0f, 4.0f, 4.0f, 0.0f, 1.0f };
+	D3D12_RECT sc{ 0, 0, 4, 4 };
+	ctx.Reset();
+	ctx.list->OMSetRenderTargets(1, &rtvHandle, FALSE, nullptr);
+	ctx.list->RSSetViewports(1, &vp);
+	ctx.list->RSSetScissorRects(1, &sc);
+	ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	ctx.list->SetGraphicsRootSignature(rs.Get());
+	ID3D12DescriptorHeap *heaps[] = { srvHeap.Get() };
+	ctx.list->SetDescriptorHeaps(1, heaps);
+	ctx.list->SetGraphicsRootDescriptorTable(0, srvHeap->GetGPUDescriptorHandleForHeapStart());
+	ctx.list->SetPipelineState(pso.Get());
+	ctx.list->DrawInstanced(3, 1, 0, 0);
+	ctx.ExecuteAndWait();
+	DX12ReadbackPublishReady();
+
+	DX12FrameAnalysis::EndCapture(faSession);
+	DX12FrameAnalysis::FinishCommandReadbacks(faDir.c_str(), faSession);
+	DX12FrameAnalysis::End(faSession);
+
+	bool foundFifo100 = false, foundFifo200 = false, foundRingNeg1 = false;
+	bool foundRingWrapA = false, foundRingWrapB = false, foundTexFifo50 = false;
+	int skipCount = 0;
+	for (const auto &entry : std::filesystem::directory_iterator(faDir, ec)) {
+		if (!entry.is_regular_file())
+			continue;
+		const auto fname = entry.path().filename().wstring();
+		const auto lower = Bunny::IniDocumentText::ToLower(fname);
+		if (lower == L"log.jsonl" || lower == L"log.txt") {
+			std::ifstream f(entry.path());
+			std::string line;
+			while (std::getline(f, line)) {
+				if (line.find("CommandDumpSkipped") != std::string::npos &&
+					(line.find("PoolBufFifo[999]") != std::string::npos ||
+					 line.find("PoolTexFifo[777]") != std::string::npos))
+					++skipCount;
+			}
+			continue;
+		}
+		if (lower.ends_with(L".txt")) {
+			std::ifstream f(entry.path());
+			std::ostringstream ss;
+			ss << f.rdbuf();
+			const std::string text = ss.str();
+			const bool hasA = text.find("11.25") != std::string::npos;
+			const bool hasB = text.find("55.5") != std::string::npos;
+			if (lower.find(L"poolbuffifo[100]") != std::wstring::npos && hasA)
+				foundFifo100 = true;
+			if (lower.find(L"poolbuffifo[200]") != std::wstring::npos && hasB)
+				foundFifo200 = true;
+			if (lower.find(L"poolbufring[-1]") != std::wstring::npos && hasA)
+				foundRingNeg1 = true;
+			if (lower.find(L"poolbufring[0]") != std::wstring::npos && hasA)
+				foundRingWrapA = true;
+			if (lower.find(L"poolbufring[1]") != std::wstring::npos && hasB)
+				foundRingWrapB = true;
+		} else if (lower.ends_with(L".dds")) {
+			if (lower.find(L"pooltexfifo[50]") != std::wstring::npos && entry.file_size() >= 128)
+				foundTexFifo50 = true;
+		}
+	}
+
+	H7Require(foundFifo100, "H7-12 dump = mono txt PoolBufFifo[100] dumped FIFO key 100 (11.25)");
+	H7Require(foundFifo200, "H7-12 dump = dump_cb_txt PoolBufFifo[200] dumped FIFO key 200 (55.5)");
+	H7Require(foundRingNeg1, "H7-12 dump = txt PoolBufRing[-1] wrapped negative ring index to slot 3 (11.25)");
+	H7Require(foundRingWrapA && foundRingWrapB, "H7-12 dump = txt PoolBufRing[3:4] dumped wrapping ring range slots 3 and 0");
+	H7Require(foundTexFifo50, "H7-12 dump = share_dupes dds PoolTexFifo[50] dumped FIFO texture key 50");
+	H7Require(skipCount >= 2, "H7-12 missing FIFO keys 999 and 777 logged pool_slot_not_found cleanly");
+
+	ctx.DumpDebugMessages();
+	H7Require(ctx.debugErrorCount == 0, "H7-12 WARP dump options and pool SelectSlot had 0 debug errors");
+
+	ReloadEmptyH7Ini(dir);
+	DX12HotPathState::Update();
+	std::filesystem::remove_all(dir, ec);
+
+	std::printf("PASS parity-h7-12-dump-options-and-pool-selectslot\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -7333,6 +7592,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-11-checktextureoverride-special-targets") == 0) {
 		TestH711CheckTextureOverrideSpecialTargetsParity(factory, device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-12-dump-options-and-pool-selectslot") == 0) {
+		TestH712DumpOptionsAndPoolSelectSlotParity(device);
 		return true;
 	}
 	return false;

@@ -2959,6 +2959,63 @@ bool DX12ResolveGeneralPoolRangeNames(const Bunny::TexturePoolOperand &operand, 
 	return true;
 }
 
+bool DX12ResolveFilePoolSingleForDump(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	const DX12CustomComputeSession *session, const Bunny::TexturePoolOperand &operand,
+	const std::wstring &iniNamespace, MigotoCommandVmUtils::State &vm, UINT64 generation,
+	std::shared_ptr<const DX12TextureView> &outView)
+{
+	outView.reset();
+	uint32_t matchFormat = UINT32_MAX;
+	const auto source = ResolveTexturePoolOperand(operand, iniNamespace, vm, generation, false, outView, matchFormat);
+	if (!source)
+		return false;
+	if (!source->empty()) {
+		const auto resolved = gResourceAliases.Resolve(*source);
+		const auto state = DX12DrawTextureCaptureUtils::ReadNamedView(device, list, session, resolved, outView);
+		if (state == DX12NamedTextureResult::OtherResource || state == DX12NamedTextureResult::Unavailable)
+			outView.reset();
+	}
+	if (outView && device && outView->device != device)
+		outView.reset();
+	return outView && outView->resource;
+}
+
+bool DX12ResolveFilePoolRangeForDump(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	const DX12CustomComputeSession *session, const Bunny::TexturePoolOperand &operand,
+	const std::wstring &iniNamespace, MigotoCommandVmUtils::State &vm, UINT64 generation,
+	std::vector<std::shared_ptr<const DX12TextureView>> &outViews,
+	std::vector<size_t> *outPhysicalSlots)
+{
+	outViews.clear();
+	if (outPhysicalSlots)
+		outPhysicalSlots->clear();
+	const auto range = ResolveTexturePoolRange(operand, iniNamespace, vm, generation);
+	if (!range)
+		return false;
+	outViews.resize(range->count);
+	if (outPhysicalSlots)
+		outPhysicalSlots->resize(range->count);
+	for (uint32_t i = 0; i < range->count; ++i) {
+		const size_t physSlot = range->PhysicalSlot(i);
+		if (outPhysicalSlots)
+			(*outPhysicalSlots)[i] = physSlot;
+		std::shared_ptr<const DX12TextureView> view;
+		uint32_t matchFormat = UINT32_MAX;
+		const auto file = AccessTexturePoolSlot(range->name, physSlot, 0.0f, false, view, matchFormat, generation, true);
+		if (!file)
+			return false;
+		if (!file->empty()) {
+			const auto state = DX12DrawTextureCaptureUtils::ReadNamedView(device, list, session, *file, view);
+			if (state == DX12NamedTextureResult::OtherResource || state == DX12NamedTextureResult::Unavailable)
+				view.reset();
+		}
+		if (view && device && view->device != device)
+			view.reset();
+		outViews[i] = std::move(view);
+	}
+	return true;
+}
+
 static void ApplyWholeGeneralPool(const Bunny::TexturePoolReference &ref, const std::wstring &iniNamespace,
 	MigotoCommandVmUtils::State &vm, ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	DX12CustomComputeSession *session, UINT64 generation)
