@@ -76,16 +76,56 @@ class DX12Runtime
 {
 public:
 	using LoadRealD3D12Fn = HMODULE (*)();
+	using EnsureInitFn = void (*)();
 
 	inline static bool Initialized = false;
 	inline static Bunny::MigotoConfig Config;
 	inline static bool ConfigLoaded = false;
 	inline static bool NativePassthrough = false;
 	inline static std::atomic<bool> HuntingHudSetupPending{false};
+	inline static std::atomic<bool> WorkerStarted{false};
 	inline static LoadRealD3D12Fn LoadRealD3D12 = nullptr;
+	inline static EnsureInitFn EnsureDeferredInit = nullptr;
+
+	static DX12DiagLog::Verbosity ResolveVerbosityFromDocument(const Bunny::IniDocument &ini)
+	{
+		std::wstring levelText;
+		ini.GetGlobalString(L"Logging", L"log_level", &levelText);
+		levelText = Bunny::IniDocumentText::Trim(levelText);
+
+		std::optional<bool> callsOpt;
+		bool callsVal = false;
+		if (ini.GetGlobalBool(L"Logging", L"calls", &callsVal))
+			callsOpt = callsVal;
+
+		std::optional<bool> debugOpt;
+		bool debugVal = false;
+		if (ini.GetGlobalBool(L"Logging", L"debug", &debugVal))
+			debugOpt = debugVal;
+
+		return DX12DiagLog::ResolveVerbosity(levelText.c_str(), callsOpt, debugOpt);
+	}
+
+	static void StartWorkerThread(EnsureInitFn ensureInit = nullptr)
+	{
+		if (ensureInit)
+			EnsureDeferredInit = ensureInit;
+		if (WorkerStarted.exchange(true, std::memory_order_acq_rel))
+			return;
+		HANDLE thread = CreateThread(nullptr, 0, WorkerThread, nullptr, 0, nullptr);
+		if (thread)
+			CloseHandle(thread);
+		else
+			WorkerStarted.store(false, std::memory_order_release);
+	}
 
 	static DWORD WINAPI WorkerThread(void*)
 	{
+		if (EnsureDeferredInit)
+			EnsureDeferredInit();
+		if (NativePassthrough)
+			return 0;
+
 		DX12_LOG_TEXT("DX12 worker thread started\n");
 		if (LoadRealD3D12)
 			LoadRealD3D12();
@@ -125,20 +165,20 @@ public:
 		const std::wstring configPath = Bunny::MigotoConfigLocator::FindDefaultConfigPath(module);
 		ConfigLoaded = Config.Load(configPath.c_str());
 		if (ConfigLoaded)
-			Config.Ini().GetBool(L"System", L"native_passthrough", &NativePassthrough);
+			Config.Ini().GetGlobalBool(L"System", L"native_passthrough", &NativePassthrough);
 		bool huntingHudOnly = false;
 		if (ConfigLoaded && !NativePassthrough)
-			Config.Ini().GetBool(L"System", L"hunting_hud_only", &huntingHudOnly);
+			Config.Ini().GetGlobalBool(L"System", L"hunting_hud_only", &huntingHudOnly);
 		DX12RuntimeState::huntingHudOnly.store(huntingHudOnly, std::memory_order_relaxed);
 		bool reserveDirectSRV = false;
 		if (ConfigLoaded && !NativePassthrough)
-			Config.Ini().GetBool(L"System", L"reserve_direct_draw_slots", &reserveDirectSRV);
+			Config.Ini().GetGlobalBool(L"System", L"reserve_direct_draw_slots", &reserveDirectSRV);
 		DX12DirectDraw::reserveSlotsAtCreation.store(reserveDirectSRV, std::memory_order_relaxed);
 		DX12DirectDraw::nextHeapReservation.store(DX12DirectDraw::MinimumReservation, std::memory_order_relaxed);
 		DX12StageGates::Configure(Config.Ini(), huntingHudOnly || NativePassthrough);
 		int recordingVariants = 0;
 		if (ConfigLoaded && !NativePassthrough)
-			Config.Ini().GetInt(L"System", L"recording_variants", &recordingVariants);
+			Config.Ini().GetGlobalInt(L"System", L"recording_variants", &recordingVariants);
 		if (recordingVariants >= 0 && recordingVariants <= static_cast<int>(DX12RecordingVariants::allowedMask))
 			DX12RecordingVariants::Set(static_cast<unsigned>(recordingVariants));
 		bool unbufferedLog = false;
@@ -152,17 +192,17 @@ public:
 		bool skipEarlyIncludesLoad = true;
 		std::optional<int> configInitDelaySeconds;
 		if (ConfigLoaded) {
-			Config.Ini().GetBool(L"Logging", L"unbuffered", &unbufferedLog);
-			Config.Ini().GetBool(L"Logging", L"show_warnings", &showWarnings);
-			Config.Ini().GetBool(L"Logging", L"debug_locks", &debugLocks);
-			Config.Ini().GetBool(L"Logging", L"force_cpu_affinity", &forceCpuAffinity);
-			Config.Ini().GetInt(L"Logging", L"waitfordebugger", &waitForDebugger);
-			Config.Ini().GetBool(L"Logging", L"crash_dump", &crashDumpEnabled);
-			Config.Ini().GetInt(L"Logging", L"crash", &legacyCrashHandler);
-			Config.Ini().GetInt(L"System", L"dll_initialization_delay", &dllInitDelayMs);
-			Config.Ini().GetBool(L"System", L"skip_early_includes_load", &skipEarlyIncludesLoad);
+			Config.Ini().GetGlobalBool(L"Logging", L"unbuffered", &unbufferedLog);
+			Config.Ini().GetGlobalBool(L"Logging", L"show_warnings", &showWarnings);
+			Config.Ini().GetGlobalBool(L"Logging", L"debug_locks", &debugLocks);
+			Config.Ini().GetGlobalBool(L"Logging", L"force_cpu_affinity", &forceCpuAffinity);
+			Config.Ini().GetGlobalInt(L"Logging", L"waitfordebugger", &waitForDebugger);
+			Config.Ini().GetGlobalBool(L"Logging", L"crash_dump", &crashDumpEnabled);
+			Config.Ini().GetGlobalInt(L"Logging", L"crash", &legacyCrashHandler);
+			Config.Ini().GetGlobalInt(L"System", L"dll_initialization_delay", &dllInitDelayMs);
+			Config.Ini().GetGlobalBool(L"System", L"skip_early_includes_load", &skipEarlyIncludesLoad);
 			int parsedConfigDelay = 0;
-			if (Config.Ini().GetInt(L"System", L"config_initialization_delay", &parsedConfigDelay))
+			if (Config.Ini().GetGlobalInt(L"System", L"config_initialization_delay", &parsedConfigDelay))
 				configInitDelaySeconds = parsedConfigDelay;
 		}
 		DX12DiagLog::SetUnbuffered(unbufferedLog);
@@ -187,11 +227,21 @@ public:
 		}
 		if (dllInitDelayMs > 0)
 			Sleep(static_cast<DWORD>(dllInitDelayMs));
-		DX12DiagLog::ConfigureFromIni(ConfigLoaded ? Config.Path().c_str() : nullptr);
-		if (!NativePassthrough && (crashDumpEnabled || legacyCrashHandler != 0)) {
-			// Works in both Release and TIMING builds; parks async log writer when active.
-			DX12CrashReportInstall();
-			DX12CrashReportSetLogQuiesce(&DX12DiagLog::QuiesceForCrash);
+		if (ConfigLoaded)
+			DX12DiagLog::ApplyVerbosity(ResolveVerbosityFromDocument(Config.Ini()));
+		else
+			DX12DiagLog::ConfigureFromIni(nullptr);
+		if (!NativePassthrough) {
+			if (legacyCrashHandler != 0) {
+				// DX11 parity: [Logging] crash = 1 / 2 installs the legacy
+				// 3DM-*.dmp / interactive handler and suppresses silent CrashDumps\.
+				DX12CrashReportSetLogQuiesce(&DX12DiagLog::QuiesceForCrash);
+				DX12CrashReportInstallLegacy(legacyCrashHandler);
+			} else if (crashDumpEnabled) {
+				// Works in both Release and TIMING builds; parks async log writer when active.
+				DX12CrashReportInstall();
+				DX12CrashReportSetLogQuiesce(&DX12DiagLog::QuiesceForCrash);
+			}
 		}
 		if (NativePassthrough) {
 			DX12_LOG_FLUSH("DX12NativePassthrough", "\"mode\":\"native\",\"config\":\"%S\"", Config.Path().c_str());
@@ -220,10 +270,10 @@ public:
 			bool mcp = false;
 			bool backgroundTimings = false;
 			int traceFrames = 0;
-			Config.Ini().GetBool(L"System", L"mcp_enabled", &mcp);
-			Config.Ini().GetBool(L"System", L"timing_background", &backgroundTimings);
+			Config.Ini().GetGlobalBool(L"System", L"mcp_enabled", &mcp);
+			Config.Ini().GetGlobalBool(L"System", L"timing_background", &backgroundTimings);
 			DX12DiagProf::SetBackgroundTimings(backgroundTimings);
-			Config.Ini().GetInt(L"System", L"mcp_trace_startup_frames", &traceFrames);
+			Config.Ini().GetGlobalInt(L"System", L"mcp_trace_startup_frames", &traceFrames);
 			DX12Mcp::Configure(mcp, traceFrames > 0 && traceFrames <= 300 ? traceFrames : 0);
 			DX12_LOG("DX12Config",
 				"\"path\":\"%S\"",
@@ -268,11 +318,7 @@ public:
 		// Start persistent resource/descriptor tracking queue (wrapper mode)
 		DX12ResourceTrackerHooks::Install(nullptr);
 
-		// CreateThread requires a DWORD WINAPI thread entry. Keep the entry
-		// as a class method so runtime startup state stays in one module.
-		HANDLE thread = CreateThread(nullptr, 0, WorkerThread, nullptr, 0, nullptr);
-		if (thread)
-			CloseHandle(thread);
+		StartWorkerThread();
 	}
 
 	static void PreparePresent()
@@ -299,9 +345,9 @@ public:
 		const auto perfInterval = keys.monitorPerformanceInterval;
 		DX12HuntingHotkeys::Instance().Install(std::move(keys), DX12HuntingHotkeys::KeyDown);
 		int hashLifetime = -1;
-		ini.GetInt(L"Hunting", L"overlay_buffer_hash_lifetime", &hashLifetime);
+		ini.GetGlobalInt(L"Hunting", L"overlay_buffer_hash_lifetime", &hashLifetime);
 		std::wstring regionOpt;
-		if (hashLifetime < 0 && ini.GetString(L"Rendering", L"track_region_hashes", &regionOpt)) {
+		if (hashLifetime < 0 && ini.GetGlobalString(L"Rendering", L"track_region_hashes", &regionOpt)) {
 			if (MigotoCommandVmUtils::ReadEarlyIniBoolean(regionOpt).value_or(false))
 				hashLifetime = 0;
 		}
@@ -320,6 +366,8 @@ public:
 			DX12DiagLog::Close();
 			DX12McpMonitor::Detach();
 			LoadRealD3D12 = nullptr;
+			EnsureDeferredInit = nullptr;
+			WorkerStarted.store(false, std::memory_order_release);
 			Initialized = false;
 			return;
 		}
@@ -338,6 +386,8 @@ public:
 		// no-op when neither the file nor the thread exists.
 		DX12DiagLog::Close();
 		LoadRealD3D12 = nullptr;
+		EnsureDeferredInit = nullptr;
+		WorkerStarted.store(false, std::memory_order_release);
 		Initialized = false;
 		DX12McpMonitor::Detach();
 	}

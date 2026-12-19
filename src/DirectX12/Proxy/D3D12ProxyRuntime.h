@@ -34,11 +34,16 @@ public:
 		UINT_PTR a1 = 0, UINT_PTR a2 = 0, UINT_PTR a3 = 0, UINT_PTR a4 = 0,
 		UINT_PTR a5 = 0, UINT_PTR a6 = 0, UINT_PTR a7 = 0, UINT_PTR a8 = 0);
 	static void Initialize(HINSTANCE module);
+	static void DeferInitialize(
+		HINSTANCE module, const wchar_t *proxyPath, const wchar_t *processPath, const wchar_t *reason);
+	static void EnsureInitialized();
+	static bool IsDeferredInitPending() noexcept;
 	static void Shutdown();
 
 	// Resolves [System] proxy_d3d12 from `configPath` (relative to modulePath's
-	// directory if not absolute), guarding against self-load recursion and
-	// falling back to System32\d3d12.dll when absent, invalid, or pointing at self.
+	// directory if not absolute, falling back to SearchPathW for bare DLL names),
+	// guarding against self-load recursion and falling back to System32\d3d12.dll
+	// when absent, invalid, or pointing at self.
 	static bool ResolveTargetPath(
 		const wchar_t *modulePath, const wchar_t *configPath,
 		std::wstring *outPath, bool *outUsedCustom = nullptr, bool *outBlockedSelf = nullptr)
@@ -91,21 +96,45 @@ public:
 					candidate.erase(candidate.begin());
 				while (!candidate.empty() && (candidate.back() == L' ' || candidate.back() == L'\t' || candidate.back() == L'"'))
 					candidate.pop_back();
+				for (wchar_t &ch : candidate) {
+					if (ch == L'/')
+						ch = L'\\';
+				}
 				if (!candidate.empty()) {
 					const bool isAbsolute =
 						(candidate.size() >= 2 && candidate[1] == L':') ||
 						(candidate.size() >= 2 && candidate[0] == L'\\' && candidate[1] == L'\\');
-					if (!isAbsolute && !baseDir.empty())
-						candidate = baseDir + L"\\" + candidate;
-					candidate = canonicalize(candidate);
-					if (!selfCanonical.empty() && _wcsicmp(candidate.c_str(), selfCanonical.c_str()) == 0) {
-						if (outBlockedSelf)
-							*outBlockedSelf = true;
-					} else if (GetFileAttributesW(candidate.c_str()) != INVALID_FILE_ATTRIBUTES) {
-						*outPath = candidate;
-						if (outUsedCustom)
-							*outUsedCustom = true;
-						return true;
+					const bool isBareName = candidate.find(L'\\') == std::wstring::npos;
+
+					auto acceptCandidate = [&](const std::wstring &resolved) -> bool {
+						const std::wstring canon = canonicalize(resolved);
+						if (!selfCanonical.empty() && _wcsicmp(canon.c_str(), selfCanonical.c_str()) == 0) {
+							if (outBlockedSelf)
+								*outBlockedSelf = true;
+							return false;
+						}
+						if (GetFileAttributesW(canon.c_str()) != INVALID_FILE_ATTRIBUTES) {
+							*outPath = canon;
+							if (outUsedCustom)
+								*outUsedCustom = true;
+							return true;
+						}
+						return false;
+					};
+
+					if (isAbsolute) {
+						if (acceptCandidate(candidate))
+							return true;
+					} else {
+						if (!baseDir.empty() && acceptCandidate(baseDir + L"\\" + candidate))
+							return true;
+						if (isBareName && !(outBlockedSelf && *outBlockedSelf)) {
+							wchar_t searched[MAX_PATH] = {};
+							const DWORD foundLen = SearchPathW(
+								nullptr, candidate.c_str(), L".dll", MAX_PATH, searched, nullptr);
+							if (foundLen > 0 && foundLen < MAX_PATH && acceptCandidate(searched))
+								return true;
+						}
 					}
 				}
 			}

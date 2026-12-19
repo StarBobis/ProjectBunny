@@ -36,6 +36,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <optional>
 
 #if defined(DX12_RELEASE_TIMING)
 #define DX12_TIMING_BUILD 1
@@ -114,30 +115,58 @@ public:
 		return false;
 	}
 
-	static Verbosity ResolveVerbosityFromIni(const wchar_t *configPath) noexcept
+	static Verbosity ResolveVerbosity(
+		const wchar_t *logLevel,
+		std::optional<bool> callsOpt,
+		std::optional<bool> debugOpt) noexcept
 	{
-		if (!configPath || !configPath[0]) {
-#if DX12_TIMING_BUILD
-			return Verbosity::INFO;
-#else
-			return Verbosity::DISABLED;
-#endif
+		if (logLevel && logLevel[0]) {
+			if (!_wcsicmp(logLevel, L"disabled")) return Verbosity::DISABLED;
+			if (!_wcsicmp(logLevel, L"warning"))  return Verbosity::WARNING;
+			if (!_wcsicmp(logLevel, L"info"))     return Verbosity::INFO;
+			if (!_wcsicmp(logLevel, L"debug"))    return Verbosity::DEBUG;
 		}
-		wchar_t level[256] = {};
-		GetPrivateProfileStringW(L"Logging", L"log_level", L"", level, ARRAYSIZE(level), configPath);
-		const bool calls = GetPrivateProfileIntW(L"Logging", L"calls", 0, configPath) != 0;
-		const bool debug = GetPrivateProfileIntW(L"Logging", L"debug", 0, configPath) != 0;
-		if (level[0]) {
-			if (!_wcsicmp(level, L"disabled")) return Verbosity::DISABLED;
-			if (!_wcsicmp(level, L"warning"))  return Verbosity::WARNING;
-			if (!_wcsicmp(level, L"info"))     return Verbosity::INFO;
-			if (!_wcsicmp(level, L"debug"))    return Verbosity::DEBUG;
-		}
+		const bool debug = debugOpt.value_or(false);
+		if (callsOpt.has_value())
+			return migoto::ParseLogVerbosity(logLevel ? logLevel : L"", *callsOpt, debug);
 #if DX12_TIMING_BUILD
 		return debug ? Verbosity::DEBUG : Verbosity::INFO;
 #else
-		return migoto::ParseLogVerbosity(level, calls, debug);
+		return migoto::ParseLogVerbosity(logLevel ? logLevel : L"", false, debug);
 #endif
+	}
+
+	static Verbosity ResolveVerbosityFromIni(const wchar_t *configPath) noexcept
+	{
+		if (!configPath || !configPath[0])
+			return ResolveVerbosity(L"", std::nullopt, std::nullopt);
+		wchar_t level[256] = {};
+		wchar_t callsBuf[64] = {};
+		wchar_t debugBuf[64] = {};
+		GetPrivateProfileStringW(L"Logging", L"log_level", L"", level, ARRAYSIZE(level), configPath);
+		const DWORD callsLen = GetPrivateProfileStringW(L"Logging", L"calls", L"", callsBuf, ARRAYSIZE(callsBuf), configPath);
+		const DWORD debugLen = GetPrivateProfileStringW(L"Logging", L"debug", L"", debugBuf, ARRAYSIZE(debugBuf), configPath);
+		auto parseBoolText = [](const wchar_t *raw) -> std::optional<bool> {
+			if (!raw || !raw[0])
+				return std::nullopt;
+			while (*raw == L' ' || *raw == L'\t')
+				++raw;
+			if (!*raw)
+				return std::nullopt;
+			if (!_wcsicmp(raw, L"true") || !_wcsicmp(raw, L"yes") || !_wcsicmp(raw, L"on"))
+				return true;
+			if (!_wcsicmp(raw, L"false") || !_wcsicmp(raw, L"no") || !_wcsicmp(raw, L"off"))
+				return false;
+			wchar_t *end = nullptr;
+			const long v = wcstol(raw, &end, 0);
+			if (end != raw)
+				return v != 0;
+			return std::nullopt;
+		};
+		return ResolveVerbosity(
+			level,
+			callsLen > 0 ? parseBoolText(callsBuf) : std::nullopt,
+			debugLen > 0 ? parseBoolText(debugBuf) : std::nullopt);
 	}
 
 	static bool ApplyVerbosity(Verbosity level, const wchar_t *overrideDirectory = nullptr);

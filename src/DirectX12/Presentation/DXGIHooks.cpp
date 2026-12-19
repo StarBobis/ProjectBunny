@@ -16,7 +16,9 @@
 
 HRESULT WINAPI DXGIHookCallbacks::HookedCreateDXGIFactory(REFIID riid, void **factory)
 {
-		HRESULT hr = DXGIHookState::OrigCreateDXGIFactory ?
+	if (DX12Runtime::EnsureDeferredInit)
+		DX12Runtime::EnsureDeferredInit();
+	HRESULT hr = DXGIHookState::OrigCreateDXGIFactory ?
 		DXGIHookState::OrigCreateDXGIFactory(riid, factory) : DXGI_ERROR_INVALID_CALL;
 	DX12_LOG("CreateDXGIFactory",
 		"riid=%p,hr=0x%lx,factory=%p",
@@ -28,7 +30,9 @@ HRESULT WINAPI DXGIHookCallbacks::HookedCreateDXGIFactory(REFIID riid, void **fa
 
 HRESULT WINAPI DXGIHookCallbacks::HookedCreateDXGIFactory1(REFIID riid, void **factory)
 {
-		HRESULT hr = DXGIHookState::OrigCreateDXGIFactory1 ?
+	if (DX12Runtime::EnsureDeferredInit)
+		DX12Runtime::EnsureDeferredInit();
+	HRESULT hr = DXGIHookState::OrigCreateDXGIFactory1 ?
 		DXGIHookState::OrigCreateDXGIFactory1(riid, factory) : DXGI_ERROR_INVALID_CALL;
 	DX12_LOG("CreateDXGIFactory1",
 		"riid=%p,hr=0x%lx,factory=%p",
@@ -40,7 +44,9 @@ HRESULT WINAPI DXGIHookCallbacks::HookedCreateDXGIFactory1(REFIID riid, void **f
 
 HRESULT WINAPI DXGIHookCallbacks::HookedCreateDXGIFactory2(UINT flags, REFIID riid, void **factory)
 {
-		HRESULT hr = DXGIHookState::OrigCreateDXGIFactory2 ?
+	if (DX12Runtime::EnsureDeferredInit)
+		DX12Runtime::EnsureDeferredInit();
+	HRESULT hr = DXGIHookState::OrigCreateDXGIFactory2 ?
 		DXGIHookState::OrigCreateDXGIFactory2(flags, riid, factory) : DXGI_ERROR_INVALID_CALL;
 	DX12_LOG("CreateDXGIFactory2",
 		"flags=0x%x,riid=%p,hr=0x%lx,factory=%p",

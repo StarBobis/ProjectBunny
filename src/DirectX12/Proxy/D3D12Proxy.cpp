@@ -9,8 +9,27 @@
 #include <crtdbg.h>
 #include <stdlib.h>
 
-static bool gD3D12ProxyRuntimeInitialized = false;
+static std::atomic<bool> gD3D12ProxyRuntimeInitialized{false};
+static std::atomic<bool> gDeferredInitPending{false};
+static INIT_ONCE gDeferredInitOnce = INIT_ONCE_STATIC_INIT;
+static HINSTANCE gDeferredProxyModule = nullptr;
+static wchar_t gDeferredProxyPath[MAX_PATH] = {};
+static wchar_t gDeferredProcessPath[MAX_PATH] = {};
+static wchar_t gDeferredReason[256] = {};
 static SRWLOCK gD3D12ProxyLoadLock = SRWLOCK_INIT;
+
+static BOOL CALLBACK RunDeferredProxyInit(PINIT_ONCE, PVOID, PVOID*)
+{
+	HINSTANCE module = gDeferredProxyModule;
+	if (!module)
+		return TRUE;
+	D3D12ProxyRuntime::Initialize(module);
+	DX12_LOG_FLUSH("DX12Bootstrap",
+		"event=attach,threadId=%lu,proxy=\"%S\",process=\"%S\",reason=\"%S\"",
+		GetCurrentThreadId(), gDeferredProxyPath, gDeferredProcessPath, gDeferredReason);
+	gDeferredInitPending.store(false, std::memory_order_release);
+	return TRUE;
+}
 
 FARPROC D3D12ProxyRuntime::GetRealProc(const char *name)
 {
@@ -60,6 +79,7 @@ UINT_PTR D3D12ProxyRuntime::CallRealProc(WORD ordinal,
 
 HMODULE D3D12ProxyRuntime::LoadRealD3D12()
 {
+	EnsureInitialized();
 	AcquireSRWLockExclusive(&gD3D12ProxyLoadLock);
 	if (D3D12ProxyState::RealD3D12) {
 		HMODULE module = D3D12ProxyState::RealD3D12;
@@ -135,15 +155,48 @@ HMODULE D3D12ProxyRuntime::LoadRealD3D12()
 	return module;
 }
 
+void D3D12ProxyRuntime::DeferInitialize(
+	HINSTANCE module, const wchar_t *proxyPath, const wchar_t *processPath, const wchar_t *reason)
+{
+	gDeferredProxyModule = module;
+	wcsncpy_s(gDeferredProxyPath, ARRAYSIZE(gDeferredProxyPath), proxyPath ? proxyPath : L"", _TRUNCATE);
+	wcsncpy_s(gDeferredProcessPath, ARRAYSIZE(gDeferredProcessPath), processPath ? processPath : L"", _TRUNCATE);
+	wcsncpy_s(gDeferredReason, ARRAYSIZE(gDeferredReason), reason ? reason : L"", _TRUNCATE);
+	gDeferredInitOnce = INIT_ONCE_STATIC_INIT;
+	DX12Runtime::EnsureDeferredInit = module ? &D3D12ProxyRuntime::EnsureInitialized : nullptr;
+	gDeferredInitPending.store(module != nullptr, std::memory_order_release);
+}
+
+void D3D12ProxyRuntime::EnsureInitialized()
+{
+	if (!gDeferredInitPending.load(std::memory_order_acquire))
+		return;
+	static thread_local bool tInEnsureInit = false;
+	if (tInEnsureInit)
+		return;
+	tInEnsureInit = true;
+	InitOnceExecuteOnce(&gDeferredInitOnce, RunDeferredProxyInit, nullptr, nullptr);
+	tInEnsureInit = false;
+}
+
+bool D3D12ProxyRuntime::IsDeferredInitPending() noexcept
+{
+	return gDeferredInitPending.load(std::memory_order_acquire);
+}
+
 void D3D12ProxyRuntime::Initialize(HINSTANCE module)
 {
+	gDeferredInitPending.store(false, std::memory_order_release);
 	DX12Runtime::Initialize(module, D3D12ProxyRuntime::LoadRealD3D12);
+	gD3D12ProxyRuntimeInitialized.store(true, std::memory_order_release);
 }
 
 void D3D12ProxyRuntime::Shutdown()
 {
+	gDeferredInitPending.store(false, std::memory_order_release);
 	DX12Runtime::Shutdown();
 	UnloadRealD3D12();
+	gD3D12ProxyRuntimeInitialized.store(false, std::memory_order_release);
 }
 
 void D3D12ProxyRuntime::UnloadRealD3D12()
@@ -521,7 +574,7 @@ extern "C" LRESULT CALLBACK CBTProc(_In_ int nCode, _In_ WPARAM wParam, _In_ LPA
 	return CallNextHookEx(nullptr, nCode, wParam, lParam);
 }
 
-BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID)
+BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID lpvReserved)
 {
 	switch (reason) {
 	case DLL_PROCESS_ATTACH:
@@ -531,32 +584,52 @@ BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID)
 
 		decision = D3D12ProcessGateUtils::Evaluate(module);
 		D3D12ProcessGateUtils::DebugDecision(decision);
-		if (decision.role != D3D12ProcessGateRoleTargetRuntime) {
-			// Global CBT hook injection can load this DLL into shell/launcher
-			// processes.  Match DX11's harmless-pass-through behavior for those
-			// processes: keep CBTProc callable, but do not initialize D3D12 hooks.
+		if (decision.role == D3D12ProcessGateRoleReject) {
+			// Match DX11 verify_intended_target: reject unintended processes so
+			// check_target_even_without_loader and target filtering unload us
+			// immediately instead of locking the DLL into unrelated tasks.
+			DX12Runtime::NativePassthrough = true;
+			return FALSE;
+		}
+		if (decision.role == D3D12ProcessGateRoleBootstrapOnly) {
+			// Global CBT hook injection / loader / rundll32 profile helper:
+			// keep CBTProc callable, but do not initialize D3D12 hooks.
+			DX12Runtime::NativePassthrough = true;
 			break;
 		}
 
-		D3D12ProxyRuntime::Initialize(module);
-		if (!DX12Runtime::NativePassthrough)
+		// Pin our DLL handle (matching DX11) so an injector exiting early cannot
+		// unload us while hooks or deferred initialization are active.
+		HMODULE pinned = nullptr;
+		GetModuleHandleExW(
+			GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+			reinterpret_cast<LPCWSTR>(&DllMain), &pinned);
+
+		// Defer heavy runtime initialization (config parse, waitfordebugger,
+		// dll_initialization_delay, MinHook user32 hooks, sync mod load) out of
+		// the Windows loader lock into first D3D12/DXGI API entry or worker wake.
+		const bool passthroughHint = D3D12ProcessGateUtils::ReadNativePassthroughLite(decision.configPath);
+		DX12Runtime::NativePassthrough = passthroughHint;
+		D3D12ProxyRuntime::DeferInitialize(module, decision.modulePath, decision.processPath, decision.reason);
+		if (!passthroughHint) {
 			RedirectMainD3D12Imports();
-		DX12_LOG_FLUSH("DX12Bootstrap",
-			"event=attach,threadId=%lu,proxy=\"%S\",process=\"%S\",reason=\"%S\"",
-			GetCurrentThreadId(), decision.modulePath, decision.processPath, decision.reason);
-		gD3D12ProxyRuntimeInitialized = true;
+			DX12Runtime::StartWorkerThread(&D3D12ProxyRuntime::EnsureInitialized);
+		}
 		break;
 	}
 	case DLL_PROCESS_DETACH:
-		if (gD3D12ProxyRuntimeInitialized) {
+		if (gD3D12ProxyRuntimeInitialized.load(std::memory_order_acquire)) {
 			if (!DX12Runtime::NativePassthrough) {
-				RestoreMainD3D12Imports();
-				// A clean exit saves settings the autosave has not written yet.
 				DX12ModSavePersistStateOnExit();
-				DX12Wrapper::Shutdown();
+				if (!lpvReserved) {
+					RestoreMainD3D12Imports();
+					DX12Wrapper::Shutdown();
+				}
 			}
-			D3D12ProxyRuntime::Shutdown();
-			gD3D12ProxyRuntimeInitialized = false;
+			if (!lpvReserved)
+				D3D12ProxyRuntime::Shutdown();
+			else
+				gD3D12ProxyRuntimeInitialized.store(false, std::memory_order_release);
 		}
 		break;
 	}

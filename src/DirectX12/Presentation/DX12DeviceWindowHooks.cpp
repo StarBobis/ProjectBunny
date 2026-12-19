@@ -186,18 +186,24 @@ BOOL WINAPI HookedSetCursorPos(int X, int Y)
 	return gOrigSetCursorPos(X, Y);
 }
 
-template <typename Fn>
+template <bool IsUnicode, typename Fn>
 LRESULT HandleDefWindowProc(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam, Fn orig)
 {
 	if (Msg == WM_SETCURSOR && LOWORD(lParam) == HTCLIENT) {
-		if (HCURSOR cursor = reinterpret_cast<HCURSOR>(GetClassLongPtrW(hWnd, GCLP_HCURSOR)))
+		const ULONG_PTR classCursor = IsUnicode
+			? GetClassLongPtrW(hWnd, GCLP_HCURSOR)
+			: GetClassLongPtrA(hWnd, GCLP_HCURSOR);
+		if (HCURSOR cursor = reinterpret_cast<HCURSOR>(classCursor))
 			gCurrentCursor.store(cursor, std::memory_order_relaxed);
 		if (DX12DeviceConfig::HideCursor()) {
 			if (HWND parent = GetAncestor(hWnd, GA_PARENT)) {
-				if (LRESULT ret = SendMessageW(parent, Msg, wParam, lParam))
+				const LRESULT ret = IsUnicode
+					? SendMessageW(parent, Msg, wParam, lParam)
+					: SendMessageA(parent, Msg, wParam, lParam);
+				if (ret)
 					return ret;
 			}
-			if (HCURSOR cursor = reinterpret_cast<HCURSOR>(GetClassLongPtrW(hWnd, GCLP_HCURSOR)))
+			if (HCURSOR cursor = reinterpret_cast<HCURSOR>(classCursor))
 				::SetCursor(cursor);
 			return FALSE;
 		}
@@ -207,12 +213,12 @@ LRESULT HandleDefWindowProc(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam, F
 
 LRESULT WINAPI HookedDefWindowProcA(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam)
 {
-	return HandleDefWindowProc(hWnd, Msg, wParam, lParam, gOrigDefWindowProcA);
+	return HandleDefWindowProc<false>(hWnd, Msg, wParam, lParam, gOrigDefWindowProcA);
 }
 
 LRESULT WINAPI HookedDefWindowProcW(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam)
 {
-	return HandleDefWindowProc(hWnd, Msg, wParam, lParam, gOrigDefWindowProcW);
+	return HandleDefWindowProc<true>(hWnd, Msg, wParam, lParam, gOrigDefWindowProcW);
 }
 
 bool EnsureMinHookInitialized()

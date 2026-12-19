@@ -127,7 +127,8 @@ public:
 			const bool wantFake =
 				select == DX12BackBufferSelect::Fake ||
 				(select == DX12BackBufferSelect::Active && DX12DeviceConfig::BbIsUpscalingBb());
-			if (wantFake && DX12DeviceConfig::AcquireFakeBackBuffer(chain, index, outBuffer)) {
+			const UINT fakeIndex = wantFake ? DX12DeviceConfig::GetFakeBackBufferIndex(chain, index) : index;
+			if (wantFake && DX12DeviceConfig::AcquireFakeBackBuffer(chain, fakeIndex, outBuffer)) {
 				ok = true;
 			} else {
 				ok = SUCCEEDED(chain->GetBuffer(index, IID_PPV_ARGS(outBuffer))) && *outBuffer != nullptr;

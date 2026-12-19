@@ -3592,6 +3592,7 @@ bool DX12ModRuntimeLoad(
 	bool showWarnings = true;
 	bool unbufferedLog = false;
 	bool debugLocks = false;
+	bool forceCpuAffinity = false;
 	if (const auto *logging = iniLoad.document.FindSection(L"Logging")) {
 		if (const auto *entry = logging->FindGlobalSetting(L"unbuffered")) {
 			const auto parsed = Vm::ReadEarlyIniBoolean(entry->value);
@@ -3611,7 +3612,15 @@ bool DX12ModRuntimeLoad(
 			if (!parsed)
 				iniLoad.warnings.push_back(L"Invalid [Logging] debug_locks: " + entry->value);
 		}
+		if (const auto *entry = logging->FindGlobalSetting(L"force_cpu_affinity")) {
+			const auto parsed = Vm::ReadEarlyIniBoolean(entry->value);
+			forceCpuAffinity = parsed.value_or(false);
+			if (!parsed)
+				iniLoad.warnings.push_back(L"Invalid [Logging] force_cpu_affinity: " + entry->value);
+		}
 	}
+	if (forceCpuAffinity)
+		SetProcessAffinityMask(GetCurrentProcess(), 1);
 	DX12HotPathState::debugLocks.store(debugLocks, std::memory_order_relaxed);
 	DX12LockOrderChecker::SetEnabled(debugLocks);
 	huntingKeys.ReadForegroundSettings(iniLoad.document, iniLoad.warnings);
@@ -3650,14 +3659,14 @@ bool DX12ModRuntimeLoad(
 	huntingKeys.ReadInputSettings(iniLoad.document, iniLoad.warnings, DX12HuntingHotkeys::Instance().NeedsInitialInputSetting());
 	DX12ShaderFixIndex shaderFixes;
 	std::wstring option;
-	if (iniLoad.document.GetString(L"Rendering", L"cache_shaders", &option))
+	if (iniLoad.document.GetGlobalString(L"Rendering", L"cache_shaders", &option))
 		shaderFixes.cacheShaders = Vm::ReadEarlyIniBoolean(option).value_or(false);
 	const auto shortcuts = ReadExpressionShortcutPolicy(iniLoad.document, configPath);
-	if (iniLoad.document.GetString(L"Rendering", L"assemble_signature_comments", &option))
+	if (iniLoad.document.GetGlobalString(L"Rendering", L"assemble_signature_comments", &option))
 		shaderFixes.assembleSignatureComments = Vm::ReadEarlyIniBoolean(option).value_or(false);
 	shaderFixes.dxbc.showCustomData = ShaderListingOption(iniLoad.document, L"disassemble_undecipherable_custom_data", &iniLoad.warnings);
 	shaderFixes.dxbc.patchCbOffsets = ShaderListingOption(iniLoad.document, L"patch_assembly_cb_offsets", &iniLoad.warnings);
-	if (iniLoad.document.GetString(L"Rendering", L"recursive_include", &option)) {
+	if (iniLoad.document.GetGlobalString(L"Rendering", L"recursive_include", &option)) {
 		bool alias = false;
 		const auto lower = Bunny::IniDocumentText::ToLower(Bunny::IniDocumentText::Trim(option));
 		shaderFixes.includeMode = migoto::ReadIniBooleanAlias(lower, alias) ? int(alias) :
@@ -3672,7 +3681,7 @@ bool DX12ModRuntimeLoad(
 	const int textureHashVersion = ReadTextureHashVersion(iniLoad.document, &iniLoad.warnings);
 	shaderFixes.exportFixed = exportFixed;
 	bool allowBufferResize = true;
-	if (iniLoad.document.GetString(L"Rendering", L"allow_buffer_resize", &option)) {
+	if (iniLoad.document.GetGlobalString(L"Rendering", L"allow_buffer_resize", &option)) {
 		const auto parsed = Vm::ReadEarlyIniBoolean(option);
 		if (parsed)
 			allowBufferResize = *parsed;
@@ -3680,7 +3689,7 @@ bool DX12ModRuntimeLoad(
 			iniLoad.warnings.push_back(L"Invalid [Rendering] allow_buffer_resize: " + option);
 	}
 	bool rasterizerDisableScissor = false;
-	if (iniLoad.document.GetString(L"Rendering", L"rasterizer_disable_scissor", &option)) {
+	if (iniLoad.document.GetGlobalString(L"Rendering", L"rasterizer_disable_scissor", &option)) {
 		const auto parsed = Vm::ReadEarlyIniBoolean(option);
 		if (parsed)
 			rasterizerDisableScissor = *parsed;
@@ -3689,7 +3698,7 @@ bool DX12ModRuntimeLoad(
 	}
 	DX12HotPathState::rasterizerDisableScissor.store(rasterizerDisableScissor, std::memory_order_relaxed);
 	bool trackImplicitIndexBuffers = false;
-	if (iniLoad.document.GetString(L"Rendering", L"track_implicit_index_buffers", &option)) {
+	if (iniLoad.document.GetGlobalString(L"Rendering", L"track_implicit_index_buffers", &option)) {
 		const auto parsed = Vm::ReadEarlyIniBoolean(option);
 		if (parsed)
 			trackImplicitIndexBuffers = *parsed;
@@ -3698,7 +3707,7 @@ bool DX12ModRuntimeLoad(
 	}
 	DX12HotPathState::trackImplicitIndexBuffers.store(trackImplicitIndexBuffers, std::memory_order_relaxed);
 	int trackTextureUpdates = 1;
-	if (iniLoad.document.GetString(L"Rendering", L"track_texture_updates", &option)) {
+	if (iniLoad.document.GetGlobalString(L"Rendering", L"track_texture_updates", &option)) {
 		bool alias = false;
 		const auto lower = Bunny::IniDocumentText::ToLower(Bunny::IniDocumentText::Trim(option));
 		if (migoto::ReadIniBooleanAlias(lower, alias)) {
@@ -3711,7 +3720,7 @@ bool DX12ModRuntimeLoad(
 	}
 	DX12HotPathState::trackTextureUpdates.store(trackTextureUpdates, std::memory_order_relaxed);
 	bool trackRegionHashes = false;
-	if (iniLoad.document.GetString(L"Rendering", L"track_region_hashes", &option)) {
+	if (iniLoad.document.GetGlobalString(L"Rendering", L"track_region_hashes", &option)) {
 		const auto parsed = Vm::ReadEarlyIniBoolean(option);
 		if (parsed)
 			trackRegionHashes = *parsed;
@@ -3727,7 +3736,7 @@ bool DX12ModRuntimeLoad(
 	const auto huntingMode = migoto::LoadedHuntingMode(configuredHunting.value_or(DX12HuntGetMode()));
 	DX12CustomShaderElementMap customShaderElements;
 	int iniParamsRegister = migoto::DefaultIniParamsRegister;
-	if (iniLoad.document.GetString(L"Rendering", L"ini_params", &option)) {
+	if (iniLoad.document.GetGlobalString(L"Rendering", L"ini_params", &option)) {
 		const auto requested = Vm::ReadEarlyIniInteger(option, huntingMode);
 		if (requested)
 			iniParamsRegister = migoto::IniParamsBindingRegister(*requested);
@@ -4742,6 +4751,33 @@ bool DX12ModRuntimeLoad(
 		}
 	}
 	if (!hasExplicitUpscalingBbFlip) {
+		for (const auto &entry : gShaderRegexes) {
+			if (hasActionKind(entry.second.actions, Bunny::CommandListActionKind::UpscalingSwitchBb)) {
+				hasExplicitUpscalingBbFlip = true;
+				break;
+			}
+		}
+	}
+	if (!hasExplicitUpscalingBbFlip) {
+		for (const auto &entry : gKeyCommandLists) {
+			if (hasActionKind(entry.second.pre, Bunny::CommandListActionKind::UpscalingSwitchBb) ||
+				hasActionKind(entry.second.post, Bunny::CommandListActionKind::UpscalingSwitchBb)) {
+				hasExplicitUpscalingBbFlip = true;
+				break;
+			}
+		}
+	}
+	if (!hasExplicitUpscalingBbFlip) {
+		for (const auto &entry : gCustomShaderElements) {
+			if (entry.second.deferredPresetBody &&
+				(hasActionKind(entry.second.deferredPresetBody->pre, Bunny::CommandListActionKind::UpscalingSwitchBb) ||
+				 hasActionKind(entry.second.deferredPresetBody->post, Bunny::CommandListActionKind::UpscalingSwitchBb))) {
+				hasExplicitUpscalingBbFlip = true;
+				break;
+			}
+		}
+	}
+	if (!hasExplicitUpscalingBbFlip) {
 		for (const auto &bucket : gTextureOverrides) {
 			for (const auto &entry : bucket.second) {
 				if (hasActionKind(entry.actions, Bunny::CommandListActionKind::UpscalingSwitchBb)) {
@@ -4764,18 +4800,19 @@ bool DX12ModRuntimeLoad(
 	DX12VmFrameVariablesUtils::SetFallbackScreenSize(fallbackScreenWidth, fallbackScreenHeight);
 	DX12OverlayStatusState::SetShowWarnings(showWarnings);
 	DX12DiagLog::SetUnbuffered(unbufferedLog);
+	const auto resolvedVerbosity = DX12Runtime::ResolveVerbosityFromDocument(iniLoad.document);
 	if (DX12Runtime::Initialized)
-		DX12DiagLog::ConfigureFromIni(configPath);
+		DX12DiagLog::ApplyVerbosity(resolvedVerbosity);
 	else
-		DX12DiagLog::SetVerbosity(DX12DiagLog::ResolveVerbosityFromIni(configPath));
+		DX12DiagLog::SetVerbosity(resolvedVerbosity);
 	DX12ProfilingHud::SetRefreshIntervalSeconds(perfInterval.value_or(0.0f));
 	bool mcpEnabled = false;
-	iniLoad.document.GetBool(L"System", L"mcp_enabled", &mcpEnabled);
+	iniLoad.document.GetGlobalBool(L"System", L"mcp_enabled", &mcpEnabled);
 	DX12Mcp::Configure(mcpEnabled);
 	DX12McpMonitor::Emit(DX12McpMonitor::Kind::Info, "mod_config_loaded");
 	int bufferHashLifetime = -1;
-	iniLoad.document.GetInt(L"Hunting", L"overlay_buffer_hash_lifetime", &bufferHashLifetime);
-	if (bufferHashLifetime < 0 && iniLoad.document.GetString(L"Rendering", L"track_region_hashes", &option)) {
+	iniLoad.document.GetGlobalInt(L"Hunting", L"overlay_buffer_hash_lifetime", &bufferHashLifetime);
+	if (bufferHashLifetime < 0 && iniLoad.document.GetGlobalString(L"Rendering", L"track_region_hashes", &option)) {
 		if (Vm::ReadEarlyIniBoolean(option).value_or(false))
 			bufferHashLifetime = 0;
 	}

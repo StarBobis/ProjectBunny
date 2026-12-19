@@ -32,6 +32,9 @@ namespace
 
 	LPTOP_LEVEL_EXCEPTION_FILTER gPreviousFilter = nullptr;
 	std::atomic<bool> gFilterInstalled{ false };
+	std::atomic<int> gLegacyCrashLevel{ 0 };
+	CRITICAL_SECTION gLegacyCrashLock;
+	std::atomic<bool> gLegacyLockReady{ false };
 	// Non-blocking reporter election. A second faulting thread must not
 	// interleave lines into the report or write a second dump - and it must
 	// never wait for the first one, because the first one may itself be stuck.
@@ -648,10 +651,112 @@ namespace
 			return gPreviousFilter(exception);
 		return EXCEPTION_CONTINUE_SEARCH;
 	}
+
+	// DX11-compatible [Logging] crash = 1 / crash = 2 legacy handler.
+	LONG WINAPI DX12LegacyCrashFilter(EXCEPTION_POINTERS *exception)
+	{
+		LONG ret = EXCEPTION_CONTINUE_EXECUTION;
+
+		// SOS beep pattern matching DX11 util.cpp
+		Beep(250, 100); Beep(250, 100); Beep(250, 100);
+		Beep(200, 300); Beep(200, 200); Beep(200, 200);
+		Beep(250, 100); Beep(250, 100); Beep(250, 100);
+
+		const bool logIsFree = gLogQuiesce ? gLogQuiesce() : true;
+		wchar_t directory[MAX_PATH] = {};
+		if (logIsFree && ModuleDirectory(directory, ARRAYSIZE(directory))) {
+			wchar_t logPath[MAX_PATH] = {};
+			swprintf(logPath, ARRAYSIZE(logPath), L"%s\\d3d12_log.txt", directory);
+			if (_wsopen_s(&gLogFd, logPath,
+					_O_WRONLY | _O_APPEND | _O_CREAT | _O_BINARY, _SH_DENYNO,
+					_S_IREAD | _S_IWRITE) != 0)
+				gLogFd = -1;
+		}
+
+		Report("DX12LegacyCrash", "event=invoked,level=%d,threadId=%lu",
+			gLegacyCrashLevel.load(std::memory_order_acquire), GetCurrentThreadId());
+
+		if (exception) {
+			unsigned recordIndex = 0;
+			for (EXCEPTION_RECORD *record = exception->ExceptionRecord;
+				record; record = record->ExceptionRecord, ++recordIndex) {
+				Report("DX12LegacyCrashRecord",
+					"record=%u,code=0x%08lx,flags=0x%lx,address=0x%llx,params=%lu",
+					recordIndex, record->ExceptionCode, record->ExceptionFlags,
+					static_cast<unsigned long long>(reinterpret_cast<ULONG_PTR>(record->ExceptionAddress)),
+					record->NumberParameters);
+			}
+		}
+
+		if (gLegacyLockReady.load(std::memory_order_acquire))
+			EnterCriticalSection(&gLegacyCrashLock);
+
+		SYSTEMTIME now = {};
+		GetLocalTime(&now);
+		wchar_t dumpPath[MAX_PATH] = {};
+		_snwprintf_s(dumpPath, _countof(dumpPath), _TRUNCATE,
+			L"3DM-%04u%02u%02u%02u%02u%02u.dmp",
+			now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond);
+
+		HANDLE fp = CreateFileW(dumpPath, GENERIC_WRITE, FILE_SHARE_READ,
+			nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (fp != INVALID_HANDLE_VALUE) {
+			MINIDUMP_EXCEPTION_INFORMATION dumpInfo = { GetCurrentThreadId(), exception, FALSE };
+			const BOOL ok = MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(),
+				fp, MiniDumpWithHandleData, exception ? &dumpInfo : nullptr, nullptr, nullptr);
+			CloseHandle(fp);
+			Report("DX12LegacyCrashDump", "file=%S,ok=%s", dumpPath, ok ? "true" : "false");
+		} else {
+			Report("DX12LegacyCrashDump", "file=%S,ok=false,error=%lu", dumpPath, GetLastError());
+		}
+
+		if (gLegacyCrashLevel.load(std::memory_order_acquire) == 2) {
+			Report("DX12LegacyCrash",
+				"interactive=ready,keys=Ctrl+Alt+Q(quit)|Ctrl+Alt+K(kill)|Ctrl+Alt+C(continue)|Ctrl+Alt+B(break)");
+			for (;;) {
+				Beep(500, 100);
+				for (int i = 0; i < 50; ++i) {
+					Sleep(100);
+					if (GetAsyncKeyState(VK_CONTROL) < 0 && GetAsyncKeyState(VK_MENU) < 0) {
+						if (GetAsyncKeyState('C') < 0) {
+							Beep(1000, 100);
+							ret = EXCEPTION_CONTINUE_EXECUTION;
+							goto done;
+						}
+						if (GetAsyncKeyState('Q') < 0) {
+							Beep(1000, 100);
+							ret = EXCEPTION_EXECUTE_HANDLER;
+							goto done;
+						}
+						if (GetAsyncKeyState('K') < 0) {
+							Beep(1000, 100);
+							ExitProcess(0x3D819070);
+						}
+						if (GetAsyncKeyState('B') < 0) {
+							Beep(1000, 100);
+							__debugbreak();
+							goto done;
+						}
+					}
+				}
+			}
+		}
+
+	done:
+		if (gLogFd >= 0) {
+			_close(gLogFd);
+			gLogFd = -1;
+		}
+		if (gLegacyLockReady.load(std::memory_order_acquire))
+			LeaveCriticalSection(&gLegacyCrashLock);
+		return ret;
+	}
 }
 
 void DX12CrashReportInstall()
 {
+	if (gLegacyCrashLevel.load(std::memory_order_acquire) != 0)
+		return;
 	if (gFilterInstalled.exchange(true, std::memory_order_acq_rel))
 		return;
 	HMODULE pinned = nullptr;
@@ -664,6 +769,35 @@ void DX12CrashReportInstall()
 bool DX12CrashReportIsInstalled() noexcept
 {
 	return gFilterInstalled.load(std::memory_order_acquire);
+}
+
+void DX12CrashReportInstallLegacy(int level)
+{
+	if (level <= 0)
+		return;
+	if (!gLegacyLockReady.exchange(true, std::memory_order_acq_rel))
+		InitializeCriticalSection(&gLegacyCrashLock);
+	gLegacyCrashLevel.store(level, std::memory_order_release);
+	gFilterInstalled.store(false, std::memory_order_release);
+	HMODULE pinned = nullptr;
+	GetModuleHandleExW(
+		GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+		reinterpret_cast<LPCWSTR>(&DX12CrashReportInstallLegacy), &pinned);
+	SetErrorMode(SEM_FAILCRITICALERRORS);
+	LPTOP_LEVEL_EXCEPTION_FILTER prev = SetUnhandledExceptionFilter(DX12LegacyCrashFilter);
+	if (prev != DX12LegacyCrashFilter && prev != DX12CrashFilter)
+		gPreviousFilter = prev;
+}
+
+int DX12CrashReportLegacyLevel() noexcept
+{
+	return gLegacyCrashLevel.load(std::memory_order_acquire);
+}
+
+void DX12CrashReportResetLegacyForTests() noexcept
+{
+	if (gLegacyCrashLevel.exchange(0, std::memory_order_acq_rel) != 0)
+		SetUnhandledExceptionFilter(gPreviousFilter);
 }
 
 void DX12CrashReportSetLogQuiesce(bool (*quiesce)())

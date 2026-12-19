@@ -39,7 +39,7 @@ public:
 	wchar_t processDirectory[MAX_PATH] = {};
 	wchar_t configPath[MAX_PATH] = {};
 	wchar_t target[MAX_PATH] = {};
-	wchar_t targets[1024] = {};
+	std::wstring targets;
 	wchar_t loader[MAX_PATH] = {};
 	bool checkTargetEvenWithoutLoader = false;
 };
@@ -55,11 +55,13 @@ public:
 				CopyReason(&decision, L"path discovery failed");
 			return decision;
 		}
-		return EvaluateDecision(&decision);
+		return EvaluateDecision(&decision, GetCommandLineW());
 	}
 
 	static D3D12ProcessGateDecision EvaluateForPaths(
-		const wchar_t *modulePath, const wchar_t *processPath, const wchar_t *configPathOverride = nullptr)
+		const wchar_t *modulePath, const wchar_t *processPath,
+		const wchar_t *configPathOverride = nullptr,
+		const wchar_t *commandLineOverride = nullptr)
 	{
 		D3D12ProcessGateDecision decision;
 		if (!modulePath || !processPath) {
@@ -71,6 +73,8 @@ public:
 			CopyReason(&decision, L"path too long");
 			return decision;
 		}
+		NormalizeSlashes(decision.modulePath);
+		NormalizeSlashes(decision.processPath);
 		NormalizeExtendedPrefix(decision.modulePath, MAX_PATH);
 		NormalizeExtendedPrefix(decision.processPath, MAX_PATH);
 		if (!CopyPathBounded(decision.moduleDirectory, MAX_PATH, decision.modulePath) ||
@@ -91,6 +95,7 @@ public:
 				CopyReason(&decision, L"config path too long");
 				return decision;
 			}
+			NormalizeSlashes(decision.configPath);
 		} else {
 			if (!CopyPathBounded(decision.configPath, MAX_PATH, decision.moduleDirectory) ||
 				!PathAppendBounded(decision.configPath, MAX_PATH, L"d3dx.ini")) {
@@ -98,16 +103,17 @@ public:
 				return decision;
 			}
 		}
-		return EvaluateDecision(&decision);
+		return EvaluateDecision(&decision, commandLineOverride);
 	}
 
-	static D3D12ProcessGateDecision EvaluateDecision(D3D12ProcessGateDecision *decision)
+	static D3D12ProcessGateDecision EvaluateDecision(
+		D3D12ProcessGateDecision *decision, const wchar_t *commandLine = nullptr)
 	{
 		if (!decision)
 			return {};
 
 		if (ReadLoaderConfig(decision)) {
-			const bool hasAnyTarget = decision->target[0] != L'\0' || decision->targets[0] != L'\0';
+			const bool hasAnyTarget = decision->target[0] != L'\0' || HasAnyPipeTarget(decision->targets);
 			const bool hasLoader = decision->loader[0] != L'\0';
 			const bool requireTargetCheck = hasLoader || decision->checkTargetEvenWithoutLoader;
 
@@ -116,7 +122,7 @@ public:
 				decision->role = D3D12ProcessGateRoleTargetRuntime;
 				CopyReason(decision, L"matched configured loader target");
 			} else if (MatchesConfiguredLoader(decision->processPath, decision->loader) ||
-					IsBootstrapProcess(decision->processPath, decision->moduleDirectory, decision->processDirectory)) {
+					IsBootstrapProcess(decision->processPath, decision->moduleDirectory, decision->processDirectory, commandLine)) {
 				decision->allowed = true;
 				decision->role = D3D12ProcessGateRoleBootstrapOnly;
 				CopyReason(decision, L"matched configured loader bootstrap");
@@ -138,6 +144,59 @@ public:
 			CopyReason(decision, L"no configured target and not within module directory tree");
 		}
 		return *decision;
+	}
+
+	static void NormalizeSlashes(wchar_t *path)
+	{
+		if (!path)
+			return;
+		for (wchar_t *p = path; *p; ++p) {
+			if (*p == L'/')
+				*p = L'\\';
+		}
+	}
+
+	static void NormalizeSlashes(std::wstring &path)
+	{
+		for (wchar_t &ch : path) {
+			if (ch == L'/')
+				ch = L'\\';
+		}
+	}
+
+	// Loader-lock-safe [System] native_passthrough lookup using Kernel32 only.
+	static bool ReadNativePassthroughLite(const wchar_t *configPath)
+	{
+		if (!configPath || !configPath[0])
+			return false;
+		HANDLE file = CreateFileW(configPath, GENERIC_READ, FILE_SHARE_READ, nullptr,
+			OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (file == INVALID_HANDLE_VALUE)
+			return false;
+		const DWORD fileSize = GetFileSize(file, nullptr);
+		bool result = false;
+		if (fileSize != INVALID_FILE_SIZE && fileSize > 0) {
+			char *buffer = new (std::nothrow) char[static_cast<size_t>(fileSize) + 1];
+			if (buffer) {
+				DWORD readSize = 0;
+				if (ReadFile(file, buffer, fileSize, &readSize, nullptr) && readSize == fileSize) {
+					buffer[fileSize] = '\0';
+					if (const char *section = find_ini_section_lite(buffer, "system")) {
+						char value[64] = {};
+						if (find_ini_setting_lite(section, "native_passthrough", value, sizeof(value))) {
+							result =
+								_stricmp(value, "1") == 0 ||
+								_stricmp(value, "true") == 0 ||
+								_stricmp(value, "yes") == 0 ||
+								_stricmp(value, "on") == 0;
+						}
+					}
+				}
+				delete [] buffer;
+			}
+		}
+		CloseHandle(file);
+		return result;
 	}
 
 	static void NormalizeExtendedPrefix(wchar_t *path, size_t capacity)
@@ -213,9 +272,9 @@ public:
 		DWORD fileSize = 0;
 		DWORD readSize = 0;
 		char *buffer = nullptr;
+		char *targetsUtf8 = nullptr;
 		const char *section = nullptr;
 		char targetUtf8[MAX_PATH] = {};
-		char targetsUtf8[1024] = {};
 		char loaderUtf8[MAX_PATH] = {};
 		char checkEvenUtf8[64] = {};
 		bool foundTarget = false;
@@ -225,6 +284,8 @@ public:
 
 		if (!decision)
 			return false;
+
+		decision->targets.clear();
 
 		file = CreateFileW(decision->configPath, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
 		if (file == INVALID_HANDLE_VALUE)
@@ -248,18 +309,34 @@ public:
 		if (find_ini_setting_lite(section, "target", targetUtf8, MAX_PATH) &&
 				MultiByteToWideChar(CP_UTF8, 0, targetUtf8, -1, decision->target, MAX_PATH)) {
 			TrimQuotes(decision->target);
+			NormalizeSlashes(decision->target);
 			foundTarget = decision->target[0] != L'\0';
 		}
 
-		if (find_ini_setting_lite(section, "targets", targetsUtf8, sizeof(targetsUtf8)) &&
-				MultiByteToWideChar(CP_UTF8, 0, targetsUtf8, -1, decision->targets, ARRAYSIZE(decision->targets))) {
-			TrimQuotes(decision->targets);
-			foundTargets = decision->targets[0] != L'\0';
+		// Dynamic allocation matching DX11: never truncate long targets lists at 1024 chars.
+		targetsUtf8 = new (std::nothrow) char[static_cast<size_t>(fileSize) + 1];
+		if (targetsUtf8 && find_ini_setting_lite(section, "targets", targetsUtf8, static_cast<size_t>(fileSize) + 1)) {
+			const int wideLen = MultiByteToWideChar(CP_UTF8, 0, targetsUtf8, -1, nullptr, 0);
+			if (wideLen > 1) {
+				try {
+					decision->targets.assign(static_cast<size_t>(wideLen - 1), L'\0');
+					if (MultiByteToWideChar(CP_UTF8, 0, targetsUtf8, -1, decision->targets.data(), wideLen) > 0) {
+						TrimQuotes(decision->targets);
+						NormalizeSlashes(decision->targets);
+						foundTargets = HasAnyPipeTarget(decision->targets);
+					} else {
+						decision->targets.clear();
+					}
+				} catch (...) {
+					decision->targets.clear();
+				}
+			}
 		}
 
 		if (find_ini_setting_lite(section, "loader", loaderUtf8, MAX_PATH) &&
 				MultiByteToWideChar(CP_UTF8, 0, loaderUtf8, -1, decision->loader, MAX_PATH)) {
 			TrimQuotes(decision->loader);
+			NormalizeSlashes(decision->loader);
 			foundLoader = decision->loader[0] != L'\0';
 		}
 
@@ -273,64 +350,75 @@ public:
 		}
 
 	out_free:
+		delete [] targetsUtf8;
 		delete [] buffer;
 	out_close:
 		CloseHandle(file);
 		return foundTarget || foundTargets || foundLoader || foundCheckEven;
 	}
 
-	static bool MatchesAnyConfiguredTarget(
-		const wchar_t *processPath, const wchar_t *singleTarget, const wchar_t *pipeTargets)
+	static bool HasAnyPipeTarget(const std::wstring &pipeTargets)
 	{
-		if (MatchesConfiguredTarget(processPath, singleTarget))
-			return true;
-		if (!pipeTargets || pipeTargets[0] == L'\0')
-			return false;
-		const wchar_t *cursor = pipeTargets;
-		while (*cursor) {
-			while (*cursor == L' ' || *cursor == L'\t' || *cursor == L'|')
-				++cursor;
-			if (!*cursor)
-				break;
-			const wchar_t *end = cursor;
-			while (*end && *end != L'|')
-				++end;
-			const wchar_t *trimmedEnd = end;
-			while (trimmedEnd > cursor && (trimmedEnd[-1] == L' ' || trimmedEnd[-1] == L'\t'))
-				--trimmedEnd;
-			const size_t len = static_cast<size_t>(trimmedEnd - cursor);
-			if (len > 0 && len < MAX_PATH) {
-				wchar_t token[MAX_PATH] = {};
-				wmemcpy(token, cursor, len);
-				token[len] = L'\0';
-				TrimQuotes(token);
-				if (MatchesConfiguredTarget(processPath, token))
-					return true;
-			}
-			cursor = *end ? end + 1 : end;
+		for (wchar_t ch : pipeTargets) {
+			if (ch != L' ' && ch != L'\t' && ch != L'|')
+				return true;
 		}
 		return false;
 	}
 
+	static bool MatchesAnyConfiguredTarget(
+		const wchar_t *processPath, const wchar_t *singleTarget, const std::wstring &pipeTargets)
+	{
+		// Match DX11 precedence: when [Loader] targets is non-empty it overrides legacy target.
+		if (HasAnyPipeTarget(pipeTargets)) {
+			const wchar_t *cursor = pipeTargets.c_str();
+			while (*cursor) {
+				while (*cursor == L' ' || *cursor == L'\t' || *cursor == L'|')
+					++cursor;
+				if (!*cursor)
+					break;
+				const wchar_t *end = cursor;
+				while (*end && *end != L'|')
+					++end;
+				const wchar_t *trimmedEnd = end;
+				while (trimmedEnd > cursor && (trimmedEnd[-1] == L' ' || trimmedEnd[-1] == L'\t'))
+					--trimmedEnd;
+				const size_t len = static_cast<size_t>(trimmedEnd - cursor);
+				if (len > 0) {
+					std::wstring token(cursor, len);
+					TrimQuotes(token);
+					NormalizeSlashes(token);
+					if (MatchesConfiguredTarget(processPath, token.c_str()))
+						return true;
+				}
+				cursor = *end ? end + 1 : end;
+			}
+			return false;
+		}
+		return MatchesConfiguredTarget(processPath, singleTarget);
+	}
+
 	static bool MatchesConfiguredTarget(const wchar_t *processPath, const wchar_t *target)
 	{
-		size_t processLength = 0;
-		size_t targetLength = 0;
-
 		if (!processPath || !target || target[0] == L'\0')
 			return false;
 
-		processLength = wcslen(processPath);
-		targetLength = wcslen(target);
+		std::wstring normProc(processPath);
+		std::wstring normTarget(target);
+		NormalizeSlashes(normProc);
+		NormalizeSlashes(normTarget);
+
+		const size_t processLength = normProc.size();
+		const size_t targetLength = normTarget.size();
 		if (processLength < targetLength)
 			return false;
 
-		if (target[0] != L'\\' && target[1] != L':' && processLength > targetLength) {
-			if (processPath[processLength - targetLength - 1] != L'\\')
+		if (normTarget[0] != L'\\' && !(targetLength >= 2 && normTarget[1] == L':') && processLength > targetLength) {
+			if (normProc[processLength - targetLength - 1] != L'\\')
 				return false;
 		}
 
-		return _wcsicmp(processPath + processLength - targetLength, target) == 0;
+		return _wcsicmp(normProc.c_str() + processLength - targetLength, normTarget.c_str()) == 0;
 	}
 
 	static bool IsSameDirectory(const wchar_t *left, const wchar_t *right)
@@ -373,8 +461,25 @@ public:
 		return _wcsicmp(baseName, loader) == 0;
 	}
 
+	static bool MatchesProfileHelperCommandLine(const wchar_t *commandLine)
+	{
+		if (!commandLine || !commandLine[0])
+			return false;
+		static constexpr wchar_t kMarker[] = L",Install3DMigotoDriverProfile";
+		constexpr size_t kMarkerLen = ARRAYSIZE(kMarker) - 1;
+		for (const wchar_t *p = commandLine; *p; ++p) {
+			if (_wcsnicmp(p, kMarker, kMarkerLen) == 0) {
+				const wchar_t next = p[kMarkerLen];
+				if (next == L'\0' || next == L' ' || next == L'\t' || next == L'"')
+					return true;
+			}
+		}
+		return false;
+	}
+
 	static bool IsBootstrapProcess(
-		const wchar_t *processPath, const wchar_t *moduleDir = nullptr, const wchar_t *processDir = nullptr)
+		const wchar_t *processPath, const wchar_t *moduleDir = nullptr,
+		const wchar_t *processDir = nullptr, const wchar_t *commandLine = nullptr)
 	{
 		const wchar_t *baseName = nullptr;
 
@@ -387,8 +492,12 @@ public:
 		else
 			baseName = processPath;
 
-		if (_wcsicmp(baseName, L"rundll32.exe") == 0)
-			return true;
+		if (_wcsicmp(baseName, L"rundll32.exe") == 0) {
+			// When a command line is supplied (always in production Evaluate()),
+			// match DX11's profile-helper command-line check so unrelated rundll32
+			// processes are rejected instead of locking the DLL.
+			return commandLine ? MatchesProfileHelperCommandLine(commandLine) : true;
+		}
 		if (moduleDir && processDir && !IsSameDirectory(moduleDir, processDir))
 			return false;
 		return _wcsicmp(baseName, L"Run.exe") == 0;
@@ -418,6 +527,12 @@ public:
 			memmove(text, text + 1, (length - 2) * sizeof(wchar_t));
 			text[length - 2] = L'\0';
 		}
+	}
+
+	static void TrimQuotes(std::wstring &text)
+	{
+		if (text.size() >= 2 && text.front() == L'"' && text.back() == L'"')
+			text = text.substr(1, text.size() - 2);
 	}
 
 	static void CopyReason(D3D12ProcessGateDecision *decision, const wchar_t *reason)

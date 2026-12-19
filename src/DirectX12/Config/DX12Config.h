@@ -90,6 +90,7 @@ public:
 	std::wstring iniNamespace;
 	migoto::InputDisableScope inputScope = migoto::InputDisableScope::ALL;
 	std::vector<IniEntry> entries;
+	std::unordered_set<std::wstring> seenRegularKeys;
 	std::optional<FileTexturePoolIndex> fileTexturePool;
 
 	// Prefixed sections are namespaced on include. DX11 keeps the first nonempty key.
@@ -138,14 +139,22 @@ public:
 	bool GetBool(const wchar_t *section, const wchar_t *key, bool *value) const;
 	bool GetInt(const wchar_t *section, const wchar_t *key, int *value) const;
 
+	// Global-section lookup matching DX11 precedence: first nonempty value in root
+	// d3dx.ini wins; included files override in load order.
+	bool GetGlobalString(const wchar_t *section, const wchar_t *key, std::wstring *value) const;
+	bool GetGlobalBool(const wchar_t *section, const wchar_t *key, bool *value) const;
+	bool GetGlobalInt(const wchar_t *section, const wchar_t *key, int *value) const;
+
 	const std::wstring &Path() const { return mPath; }
 	const std::wstring &Error() const { return mError; }
+	const std::vector<std::wstring> &Warnings() const { return mWarnings; }
 
 public:
 	std::vector<IniSection> mSections;
 	std::map<std::wstring, size_t> mSectionIndex;
 	std::wstring mPath;
 	std::wstring mError;
+	std::vector<std::wstring> mWarnings;
 };
 
 class IniDocumentText
@@ -225,6 +234,56 @@ inline static const SectionPrefixEntry kMigotoRegularSections[] = {
 	{L"Stereo", false},
 	{L"ConvergenceMap", false},
 };
+
+static bool SectionInList(
+	const std::wstring &section, const SectionPrefixEntry *entries, size_t count)
+{
+	const std::wstring lower = IniDocumentText::ToLower(section);
+	for (size_t i = 0; i < count; ++i) {
+		const std::wstring entryLower = IniDocumentText::ToLower(entries[i].prefix);
+		if (entries[i].isPrefix) {
+			if (lower.rfind(entryLower, 0) == 0)
+				return true;
+		} else {
+			if (lower == entryLower)
+				return true;
+		}
+	}
+	return false;
+}
+
+static bool IsCommandListSection(const std::wstring &section)
+{
+	return SectionInList(section, kMigotoCommandListSections,
+		sizeof(kMigotoCommandListSections) / sizeof(kMigotoCommandListSections[0]));
+}
+
+static bool IsRegularSection(const std::wstring &section)
+{
+	return SectionInList(section, kMigotoRegularSections,
+		sizeof(kMigotoRegularSections) / sizeof(kMigotoRegularSections[0]));
+}
+
+static bool DoesSectionAllowLinesWithoutEquals(const std::wstring &section)
+{
+	if (IsCommandListSection(section))
+		return true;
+	const std::wstring lower = IniDocumentText::ToLower(section);
+	return lower.rfind(L"shaderregex", 0) == 0 || lower == L"profile";
+}
+
+static bool WhitelistedDuplicateKey(const std::wstring &originalSection, const std::wstring &key)
+{
+	const std::wstring lowerSection = IniDocumentText::ToLower(originalSection);
+	if (lowerSection.rfind(L"key", 0) == 0) {
+		return _wcsicmp(key.c_str(), L"key") == 0 || _wcsicmp(key.c_str(), L"back") == 0;
+	}
+	if (lowerSection.rfind(L"shaderregex", 0) == 0 && _wcsicmp(key.c_str(), L"exclude_hash") == 0)
+		return true;
+	if (lowerSection.rfind(L"include", 0) == 0)
+		return true;
+	return false;
+}
 
 static const wchar_t *SectionPrefixFromList(
 	const std::wstring &section, const SectionPrefixEntry *entries, size_t count)
@@ -348,6 +407,7 @@ inline bool IniDocument::Parse(const wchar_t *text)
 	mSections.clear();
 	mSectionIndex.clear();
 	mError.clear();
+	mWarnings.clear();
 	return AppendParse(text, mPath, L"", L"");
 }
 
@@ -360,10 +420,21 @@ inline bool IniDocument::AppendParse(
 	if (!text)
 		return true;
 
+	auto emitWarning = [&](std::wstring message) {
+		mWarnings.push_back(message);
+		if (file)
+			file->warnings.push_back(std::move(message));
+	};
+
 	IniSection *current = nullptr;
 	IniSection *include = nullptr;
+	std::wstring currentOriginalName;
 	bool duplicateSection = false;
 	bool patternSection = false;
+	int warnDuplicates = 1;
+	bool warnLinesWithoutEquals = true;
+	bool preamble = true;
+	const bool isBuiltin = sourcePath == L"<builtin>";
 	std::wstring currentNamespace = iniNamespace;
 	std::wistringstream stream(text);
 	std::wstring line;
@@ -386,22 +457,60 @@ inline bool IniDocument::AppendParse(
 		const bool regexHeader = trimmed.front() == L'[' && (patternSection ||
 			!_wcsnicmp(trimmed.c_str(), L"[ShaderRegex", std::size(L"[ShaderRegex") - 1));
 		if (regexHeader || (trimmed.front() == L'[' && trimmed.back() == L']')) {
+			preamble = false;
 			// In a DX11 Pattern, a line starting with '[' opens another INI section.
 			const size_t end = regexHeader ? trimmed.find(L']') : trimmed.size() - 1;
 			std::wstring originalName = IniDocumentText::Trim(trimmed.substr(1, end == trimmed.npos ? end : end - 1));
+			if (originalName.empty()) {
+				emitWarning(sourcePath + L":" + std::to_wstring(lineNumber) + L": Empty section header: " + trimmed);
+				current = nullptr;
+				include = nullptr;
+				currentOriginalName.clear();
+				duplicateSection = true;
+				patternSection = false;
+				continue;
+			}
 			std::wstring sectionName = IniDocumentText::MakeNamespacedSectionName(originalName, currentNamespace);
 			std::wstring sectionKey = IniDocumentText::ToLower(sectionName);
 			auto found = mSectionIndex.find(sectionKey);
 			const bool regexSection = sectionKey.starts_with(L"shaderregex");
 			patternSection = regexSection && (sectionKey.ends_with(L".pattern") ||
 				sectionKey.ends_with(L".pattern.replace") || sectionKey.ends_with(L".insertdeclarations"));
-			// Like DX11, a duplicate Key or ShaderRegex section keeps the first definition.
-			duplicateSection = (sectionKey.starts_with(L"key") || regexSection) && found != mSectionIndex.end();
+			const bool isCommandList = IniDocumentParser::IsCommandListSection(originalName);
+			const bool isRegular = IniDocumentParser::IsRegularSection(originalName);
+			const bool isPrefixedSection = IniDocumentText::MigotoSectionPrefix(originalName) != nullptr;
+			const bool isIncludeSection = sectionKey == L"include";
+			// Named prefixed sections (Key*, ShaderRegex*, Resource*, Pool*, Filter*,
+			// TextureOverride*, ShaderOverride*, CommandList*, CustomShader*, Preset*)
+			// warn on duplicates and keep the first definition, matching DX11.
+			// Exact-match global sections ([Constants], [Present], [System], [Device],
+			// ...) and root [Include] append/override across sections and includes.
+			const bool allowDuplicateSections = !isPrefixedSection || isIncludeSection;
+			duplicateSection = found != mSectionIndex.end() && !allowDuplicateSections;
 			if (duplicateSection) {
-				if (file)
-					file->warnings.push_back(sourcePath + L":" + std::to_wstring(lineNumber) + L": duplicate [" + sectionName + L"]");
+				if (!isBuiltin) {
+					emitWarning(sourcePath + L":" + std::to_wstring(lineNumber) +
+						L": duplicate [" + sectionName + L"]");
+				}
+				current = nullptr;
+				include = nullptr;
+				currentOriginalName.clear();
 				continue;
 			}
+			if (!isBuiltin && !isCommandList && !isRegular) {
+				emitWarning(sourcePath + L":" + std::to_wstring(lineNumber) +
+					L": Unknown section type: [" + originalName + L"]");
+			}
+			const bool isIncludedGlobalOverride = !currentNamespace.empty() && sectionName == originalName;
+			if (isBuiltin || isCommandList || patternSection)
+				warnDuplicates = 0;
+			else if (isIncludedGlobalOverride)
+				warnDuplicates = 2;
+			else
+				warnDuplicates = 1;
+			warnLinesWithoutEquals = !isBuiltin && !patternSection &&
+				!IniDocumentParser::DoesSectionAllowLinesWithoutEquals(originalName);
+
 			if (found == mSectionIndex.end()) {
 				IniSection section;
 				section.name = sectionName;
@@ -416,6 +525,7 @@ inline bool IniDocument::AppendParse(
 			} else {
 				current = &mSections[found->second];
 			}
+			currentOriginalName = originalName;
 			include = nullptr;
 			if (file && sectionKey.starts_with(L"include")) {
 				include = &file->includes.emplace_back();
@@ -427,33 +537,38 @@ inline bool IniDocument::AppendParse(
 		if (duplicateSection)
 			continue;
 		if (!current) {
-			size_t equals = line.find(L'=');
-			if (equals != std::wstring::npos) {
-				std::wstring key = IniDocumentText::ToLower(IniDocumentText::Trim(line.substr(0, equals)));
-				std::wstring value = IniDocumentText::Trim(line.substr(equals + 1));
-				if (key == L"namespace") {
-					currentNamespace = value;
-					continue;
-				}
-				if (key == L"condition") {
-					const auto decision = MigotoCommandVmUtils::ReadIncludeCondition(value, huntingMode);
-					if (decision == migoto::IncludeDecision::Load)
+			if (preamble) {
+				size_t equals = line.find(L'=');
+				if (equals != std::wstring::npos) {
+					std::wstring key = IniDocumentText::ToLower(IniDocumentText::Trim(line.substr(0, equals)));
+					std::wstring value = IniDocumentText::Trim(line.substr(equals + 1));
+					if (key == L"namespace") {
+						currentNamespace = value;
 						continue;
-					if (decision == migoto::IncludeDecision::Skip)
-						return true;
-					const auto reason = decision == migoto::IncludeDecision::InvalidExpression ?
-						L": invalid include condition: " : L": include condition is not static: ";
-					auto message = sourcePath + L":" + std::to_wstring(lineNumber) + reason + value;
-					if (file) {
-						file->conditionError = std::move(message);
-						return true;
 					}
-					mError = std::move(message);
-					return false;
+					if (key == L"condition") {
+						const auto decision = MigotoCommandVmUtils::ReadIncludeCondition(value, huntingMode);
+						if (decision == migoto::IncludeDecision::Load)
+							continue;
+						if (decision == migoto::IncludeDecision::Skip)
+							return true;
+						const auto reason = decision == migoto::IncludeDecision::InvalidExpression ?
+							L": invalid include condition: " : L": include condition is not static: ";
+						auto message = sourcePath + L":" + std::to_wstring(lineNumber) + reason + value;
+						if (file) {
+							file->conditionError = std::move(message);
+							return true;
+						}
+						mError = std::move(message);
+						return false;
+					}
 				}
 			}
-			mError = L"Ini entry found before first section";
-			return false;
+			// DX11 parity (IniHandler.cpp:566-567): warn on stray entries outside
+			// any section and continue parsing the rest of the file.
+			emitWarning(sourcePath + L":" + std::to_wstring(lineNumber) +
+				L": Entry outside of section: " + trimmed);
+			continue;
 		}
 
 		IniEntry entry;
@@ -465,12 +580,40 @@ inline bool IniDocument::AppendParse(
 
 		size_t equals = line.find(L'=');
 		if (equals == std::wstring::npos) {
+			if (warnLinesWithoutEquals) {
+				emitWarning(sourcePath + L":" + std::to_wstring(lineNumber) +
+					L": Malformed line: \"" + trimmed + L"\" in [" + current->name + L"]");
+				continue;
+			}
 			entry.key = IniDocumentText::Trim(line);
 			entry.hasEquals = false;
 		} else {
 			entry.key = IniDocumentText::Trim(line.substr(0, equals));
 			entry.value = IniDocumentText::Trim(line.substr(equals + 1));
 			entry.hasEquals = true;
+			if (!patternSection && !isBuiltin && entry.value.empty() && warnDuplicates != 0) {
+				// Retain explicit empty entries so Hunting unbinds (key=),
+				// Rendering directory/slot clears (override_directory=), and
+				// Resource match_dhash/match_format masking see them; warn on
+				// regular-section empty values that are not explicit clears.
+				const bool intentionalClear =
+					_wcsicmp(currentOriginalName.c_str(), L"Hunting") == 0 ||
+					(_wcsicmp(currentOriginalName.c_str(), L"Rendering") == 0 &&
+					 (_wcsicmp(entry.key.c_str(), L"override_directory") == 0 ||
+					  _wcsicmp(entry.key.c_str(), L"draw_has_override_slots") == 0));
+				if (!intentionalClear) {
+					emitWarning(sourcePath + L":" + std::to_wstring(lineNumber) +
+						L": No value found for: \"" + trimmed + L"\" in [" + current->name + L"]");
+				}
+			}
+			if (warnDuplicates == 1 && !patternSection && !isBuiltin) {
+				const std::wstring keyLower = IniDocumentText::ToLower(entry.key);
+				if (!current->seenRegularKeys.insert(keyLower).second &&
+					!IniDocumentParser::WhitelistedDuplicateKey(currentOriginalName, entry.key)) {
+					emitWarning(sourcePath + L":" + std::to_wstring(lineNumber) +
+						L": Duplicate key found: " + entry.key + L" in [" + current->name + L"]");
+				}
+			}
 		}
 		if (include)
 			include->entries.push_back(entry);
@@ -536,6 +679,45 @@ inline bool IniDocument::GetInt(const wchar_t *section, const wchar_t *key, int 
 		return false;
 	if (value)
 		*value = static_cast<int>(parsed);
+	return true;
+}
+
+inline bool IniDocument::GetGlobalString(const wchar_t *section, const wchar_t *key, std::wstring *value) const
+{
+	const IniSection *iniSection = FindSection(section);
+	if (!iniSection || !key)
+		return false;
+	const IniEntry *entry = iniSection->FindGlobalSetting(key);
+	if (!entry)
+		return false;
+	if (value)
+		*value = entry->value;
+	return true;
+}
+
+inline bool IniDocument::GetGlobalBool(const wchar_t *section, const wchar_t *key, bool *value) const
+{
+	std::wstring text;
+	if (!GetGlobalString(section, key, &text))
+		return false;
+	const auto parsed = MigotoCommandVmUtils::ReadEarlyIniBoolean(text);
+	if (!parsed)
+		return false;
+	if (value)
+		*value = *parsed;
+	return true;
+}
+
+inline bool IniDocument::GetGlobalInt(const wchar_t *section, const wchar_t *key, int *value) const
+{
+	std::wstring text;
+	if (!GetGlobalString(section, key, &text))
+		return false;
+	const auto parsed = MigotoCommandVmUtils::ReadEarlyIniInteger(text);
+	if (!parsed)
+		return false;
+	if (value)
+		*value = *parsed;
 	return true;
 }
 

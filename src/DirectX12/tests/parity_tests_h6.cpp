@@ -97,17 +97,22 @@ public:
 		H6CheckHr(list->Reset(allocator.Get(), nullptr), "reset command list");
 	}
 
+	void WaitIdle()
+	{
+		++fenceValue;
+		H6CheckHr(queue->Signal(fence.Get(), fenceValue), "signal fence idle");
+		if (fence->GetCompletedValue() < fenceValue) {
+			H6CheckHr(fence->SetEventOnCompletion(fenceValue, fenceEvent), "set fence idle event");
+			H6Require(WaitForSingleObject(fenceEvent, 15000) == WAIT_OBJECT_0, "wait for fence idle");
+		}
+	}
+
 	void ExecuteAndWait()
 	{
 		H6CheckHr(list->Close(), "close command list");
 		ID3D12CommandList *lists[] = { list.Get() };
 		queue->ExecuteCommandLists(1, lists);
-		++fenceValue;
-		H6CheckHr(queue->Signal(fence.Get(), fenceValue), "signal fence");
-		if (fence->GetCompletedValue() < fenceValue) {
-			H6CheckHr(fence->SetEventOnCompletion(fenceValue, fenceEvent), "set fence event");
-			H6Require(WaitForSingleObject(fenceEvent, 15000) == WAIT_OBJECT_0, "wait for fence");
-		}
+		WaitIdle();
 	}
 
 	void DumpDebugMessages() const
@@ -3236,6 +3241,468 @@ static void TestH6dShadersCustomShaderParity(ID3D12Device *device)
 	std::puts("PASS DX12 H6d Shaders, CustomShader, Sampler, DepthFilter, Compilation & Export Parity");
 }
 
+// ============================================================================
+// Batch H6e: [Device], [Loader], [Logging], [System], INI Validation & Safety
+// ============================================================================
+void TestH6eDeviceLoaderIniParity(IDXGIFactory4 *factory, ID3D12Device *rawDevice)
+{
+	H6Require(factory != nullptr && rawDevice != nullptr, "H6e factory and WARP device available");
+	H6GpuContext ctx(rawDevice);
+
+	const auto dir = std::filesystem::temp_directory_path() /
+		("dx12_h6e_parity_" + std::to_string(GetCurrentProcessId()));
+	std::error_code ec;
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	// =========================================================================
+	// Part 1: [Loader] dynamic >1024 targets, targets > target precedence,
+	//         forward-slash normalization, rundll32 command-line validation,
+	//         and loader-lock-safe native_passthrough check
+	// =========================================================================
+	{
+		// 1a. Dynamic targets list > 1024 characters + targets overrides legacy target
+		const auto longTargetsIni = dir / "h6e_long_targets.ini";
+		std::string longList;
+		for (int i = 0; i < 60; ++i)
+			longList += "FillerGameNumber" + std::to_string(i) + "_LongExecutableName.exe | ";
+		longList += "SubDir/FinalTargetGame.exe";
+		H6Require(longList.size() > 1400, "H6e constructed targets list exceeding 1024 chars");
+		WriteUtf8TextFile(longTargetsIni,
+			"[Loader]\n"
+			"loader = 3DMigoto Loader.exe\n"
+			"target = LegacyOnlyTarget.exe\n"
+			"targets = " + longList + "\n"
+			"[System]\n"
+			"native_passthrough = true\n");
+
+		const auto dFinal = D3D12ProcessGateUtils::EvaluateForPaths(
+			L"C:\\Injector\\d3d12.dll",
+			L"D:\\Games\\SubDir\\FinalTargetGame.exe",
+			longTargetsIni.c_str());
+		H6Require(dFinal.allowed && dFinal.role == D3D12ProcessGateRoleTargetRuntime,
+			"H6e dynamic >1024-char targets list and forward-slash target both match");
+
+		const auto dLegacy = D3D12ProcessGateUtils::EvaluateForPaths(
+			L"C:\\Injector\\d3d12.dll",
+			L"D:\\Games\\LegacyOnlyTarget.exe",
+			longTargetsIni.c_str());
+		H6Require(!dLegacy.allowed && dLegacy.role == D3D12ProcessGateRoleReject,
+			"H6e non-empty [Loader] targets takes precedence over legacy target");
+
+		H6Require(D3D12ProcessGateUtils::ReadNativePassthroughLite(longTargetsIni.c_str()),
+			"H6e loader-lock-safe ReadNativePassthroughLite detects native_passthrough = true");
+
+		// 1b. Forward-slash normalization on single target & check_target_even_without_loader
+		const auto slashIni = dir / "h6e_slash_target.ini";
+		WriteUtf8TextFile(slashIni,
+			"[Loader]\n"
+			"target = Bin/Win64/Game.exe\n"
+			"check_target_even_without_loader = 1\n"
+			"[System]\n"
+			"native_passthrough = 0\n");
+
+		const auto dSlashOk = D3D12ProcessGateUtils::EvaluateForPaths(
+			L"C:\\Game\\d3d12.dll",
+			L"C:\\Game\\Bin\\Win64\\Game.exe",
+			slashIni.c_str());
+		H6Require(dSlashOk.allowed && dSlashOk.role == D3D12ProcessGateRoleTargetRuntime,
+			"H6e forward-slash target normalizes to backslash and matches");
+
+		const auto dSlashReject = D3D12ProcessGateUtils::EvaluateForPaths(
+			L"C:\\Game\\d3d12.dll",
+			L"C:\\Game\\OtherLauncher.exe",
+			slashIni.c_str());
+		H6Require(!dSlashReject.allowed && dSlashReject.role == D3D12ProcessGateRoleReject,
+			"H6e check_target_even_without_loader=1 rejects non-matching same-dir process");
+		H6Require(!D3D12ProcessGateUtils::ReadNativePassthroughLite(slashIni.c_str()),
+			"H6e ReadNativePassthroughLite returns false when native_passthrough = 0");
+
+		// 1c. rundll32.exe command-line validation
+		const auto dRundllUnrelated = D3D12ProcessGateUtils::EvaluateForPaths(
+			L"C:\\Injector\\d3d12.dll",
+			L"C:\\Windows\\System32\\rundll32.exe",
+			longTargetsIni.c_str(),
+			L"rundll32.exe shell32.dll,Control_RunDLL");
+		H6Require(!dRundllUnrelated.allowed && dRundllUnrelated.role == D3D12ProcessGateRoleReject,
+			"H6e unrelated rundll32.exe command line is rejected");
+
+		const auto dRundllProfile = D3D12ProcessGateUtils::EvaluateForPaths(
+			L"C:\\Injector\\d3d12.dll",
+			L"C:\\Windows\\System32\\rundll32.exe",
+			longTargetsIni.c_str(),
+			L"\"C:\\Windows\\System32\\rundll32.exe\" \"C:\\Injector\\d3d12.dll\",Install3DMigotoDriverProfile MyGame");
+		H6Require(dRundllProfile.allowed && dRundllProfile.role == D3D12ProcessGateRoleBootstrapOnly,
+			"H6e profile-helper rundll32.exe command line is allowed as BootstrapOnly");
+	}
+
+	// =========================================================================
+	// Part 2: [System] proxy_d3d12 SearchPathW bare-name fallback + self-block
+	// =========================================================================
+	{
+		const auto proxyIni = dir / "h6e_proxy_bare.ini";
+		WriteUtf8TextFile(proxyIni,
+			"[System]\n"
+			"proxy_d3d12 = kernel32.dll\n");
+		const std::wstring fakeSelf = (dir / "d3d12.dll").wstring();
+
+		std::wstring resolved;
+		bool usedCustom = false;
+		bool blockedSelf = false;
+		H6Require(D3D12ProxyRuntime::ResolveTargetPath(
+			fakeSelf.c_str(), proxyIni.c_str(), &resolved, &usedCustom, &blockedSelf),
+			"H6e ResolveTargetPath succeeds for bare DLL name");
+		H6Require(usedCustom && !blockedSelf,
+			"H6e bare DLL name resolves via SearchPathW when absent from module dir");
+		H6Require(Bunny::IniDocumentText::ToLower(resolved).ends_with(L"\\kernel32.dll"),
+			"H6e SearchPathW resolved full path to kernel32.dll");
+
+		// Self-load guard still blocks when SearchPathW resolves to our own canonical path
+		std::wstring selfResolved;
+		bool selfCustom = false;
+		bool selfBlocked = false;
+		H6Require(D3D12ProxyRuntime::ResolveTargetPath(
+			resolved.c_str(), proxyIni.c_str(), &selfResolved, &selfCustom, &selfBlocked),
+			"H6e ResolveTargetPath falls back safely when bare name resolves to self");
+		H6Require(!selfCustom && selfBlocked,
+			"H6e SearchPathW bare-name self-recursion blocked and fell back to System32\\d3d12.dll");
+	}
+
+	// =========================================================================
+	// Part 3: [Device] NeedsOutputModeHook adapter wrap, upscale_mode=1 index
+	//         sync + DXGI_PRESENT_TEST guard, DefWindowProcA ANSI hook,
+	//         and upscaling_switch_bb scan in [ShaderRegex*] / [Key*]
+	// =========================================================================
+	{
+		// 3a. Adapter wrapping activates on refresh_rate alone (without filter_refresh_rate)
+		DX12DeviceConfig::Reset();
+		DX12DeviceSettings refreshOnly{};
+		refreshOnly.refreshRate = 60;
+		DX12DeviceConfig::Apply(refreshOnly);
+		H6Require(!DX12DeviceConfig::HasFilterRefreshRates() && DX12DeviceConfig::NeedsOutputModeHook(),
+			"H6e refresh_rate alone triggers NeedsOutputModeHook");
+
+		ComPtr<IDXGIFactory4> rawFactory = factory;
+		void *wfPtr = rawFactory.Detach();
+		H6Require(DX12Wrapper::WrapDXGIFactoryResult(__uuidof(IDXGIFactory4), &wfPtr),
+			"H6e wrap factory for adapter output-mode hook");
+		ComPtr<IDXGIFactory4> wf;
+		wf.Attach(static_cast<IDXGIFactory4 *>(wfPtr));
+
+		ComPtr<IDXGIAdapter1> adapter1;
+		if (SUCCEEDED(wf->EnumAdapters1(0, &adapter1)) && adapter1) {
+			H6Require(DX12Wrapper::Unwrap(adapter1.Get()) != adapter1.Get(),
+				"H6e EnumAdapters1 wraps adapter when refresh_rate is set without filter_refresh_rate");
+		}
+		adapter1.Reset();
+
+		// 3b. upscale_mode = 1 backbuffer index sync + DXGI_PRESENT_TEST guard + AcquireCurrentBackBuffer(Fake)
+		WNDCLASSEXW wc{};
+		wc.cbSize = sizeof(wc);
+		wc.lpfnWndProc = DefWindowProcW;
+		wc.hInstance = GetModuleHandleW(nullptr);
+		wc.lpszClassName = L"DX12H6eUpscaleSyncWnd";
+		RegisterClassExW(&wc);
+		HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"H6e", WS_POPUP, 0, 0, 128, 128,
+			nullptr, nullptr, wc.hInstance, nullptr);
+		H6Require(hwnd != nullptr, "H6e test HWND created");
+
+		DX12DeviceSettings upSettings{};
+		upSettings.upscaling = 1;
+		upSettings.upscaleMode = 1;
+		upSettings.width = 128;
+		upSettings.height = 128;
+		DX12DeviceConfig::Apply(upSettings);
+
+		DXGI_SWAP_CHAIN_DESC1 scDesc{};
+		scDesc.Width = 64;
+		scDesc.Height = 64;
+		scDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		scDesc.SampleDesc.Count = 1;
+		scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+		scDesc.BufferCount = 3;
+		scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+
+		ComPtr<IDXGISwapChain1> sc1;
+		H6CheckHr(wf->CreateSwapChainForHwnd(ctx.queue.Get(), hwnd, &scDesc, nullptr, nullptr, &sc1),
+			"H6e CreateSwapChainForHwnd with upscale_mode=1 (3 buffers)");
+		ComPtr<IDXGISwapChain3> sc3;
+		H6CheckHr(sc1.As(&sc3), "H6e QI IDXGISwapChain3");
+		IDXGISwapChain *nativeSc = reinterpret_cast<IDXGISwapChain *>(DX12Wrapper::Unwrap(sc3.Get()));
+		H6Require(DX12DeviceConfig::IsFakeSwapChainActive(nativeSc), "H6e secondary swapchain active");
+		DX12RuntimeState::SetActiveSwapChain(nativeSc);
+
+		const UINT idxBeforeTest = sc3->GetCurrentBackBufferIndex();
+		H6CheckHr(sc3->Present(0, DXGI_PRESENT_TEST), "H6e Present(DXGI_PRESENT_TEST)");
+		const UINT idxAfterTest = sc3->GetCurrentBackBufferIndex();
+		H6Require(idxAfterTest == idxBeforeTest,
+			"H6e DXGI_PRESENT_TEST does not advance fake swapchain backbuffer index");
+
+		H6CheckHr(sc3->Present(0, 0), "H6e real Present advances fake swapchain");
+		ctx.WaitIdle();
+		const UINT idxAfterReal = sc3->GetCurrentBackBufferIndex();
+		H6Require(DX12DeviceConfig::GetFakeBackBufferIndex(nativeSc, 99) == idxAfterReal,
+			"H6e DX12DeviceConfig tracks current fake backbuffer index after Present");
+
+		ComPtr<ID3D12Resource> wrappedFakeBuf;
+		H6CheckHr(sc3->GetBuffer(idxAfterReal, IID_PPV_ARGS(&wrappedFakeBuf)), "H6e GetBuffer(idxAfterReal)");
+		ID3D12Resource *nativeFromGetBuffer = reinterpret_cast<ID3D12Resource *>(DX12Wrapper::Unwrap(wrappedFakeBuf.Get()));
+		ComPtr<ID3D12Resource> acquiredFakeBuf;
+		H6Require(DX12RuntimeState::AcquireCurrentBackBuffer(&acquiredFakeBuf, DX12BackBufferSelect::Fake),
+			"H6e AcquireCurrentBackBuffer(Fake) succeeds");
+		H6Require(acquiredFakeBuf.Get() == nativeFromGetBuffer,
+			"H6e AcquireCurrentBackBuffer(Fake) returns exact fake backbuffer matching GetCurrentBackBufferIndex()");
+
+		acquiredFakeBuf.Reset();
+		wrappedFakeBuf.Reset();
+		DX12RuntimeState::SetActiveSwapChain(nullptr);
+		ctx.WaitIdle();
+		sc3.Reset();
+		sc1.Reset();
+		wf.Reset();
+		DestroyWindow(hwnd);
+		UnregisterClassW(wc.lpszClassName, wc.hInstance);
+		DX12DeviceConfig::Reset();
+
+		// 3c. DefWindowProcA ANSI hook tracks ANSI class cursor cleanly
+		WNDCLASSEXA wcA{};
+		wcA.cbSize = sizeof(wcA);
+		wcA.lpfnWndProc = DefWindowProcA;
+		wcA.hInstance = GetModuleHandleA(nullptr);
+		wcA.hCursor = LoadCursorA(nullptr, MAKEINTRESOURCEA(32515)); // IDC_CROSS
+		wcA.lpszClassName = "DX12H6eAnsiCursorWnd";
+		RegisterClassExA(&wcA);
+		HWND hwndA = CreateWindowExA(0, wcA.lpszClassName, "H6eAnsi", WS_POPUP, 0, 0, 64, 64,
+			nullptr, nullptr, wcA.hInstance, nullptr);
+		H6Require(hwndA != nullptr, "H6e ANSI test HWND created");
+
+		DX12DeviceWindowHooks::InstallMouseHooksIfNeeded(false);
+		DefWindowProcA(hwndA, WM_SETCURSOR, reinterpret_cast<WPARAM>(hwndA), MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+		H6Require(DX12DeviceWindowHooks::TrackedCursor() == wcA.hCursor,
+			"H6e DefWindowProcA WM_SETCURSOR tracks ANSI class cursor via GetClassLongPtrA");
+		DX12DeviceWindowHooks::Shutdown();
+		DestroyWindow(hwndA);
+		UnregisterClassA(wcA.lpszClassName, wcA.hInstance);
+
+		// 3d. special = upscaling_switch_bb detection inside [ShaderRegex*] and [Key*]
+		const auto regexFlipIni = dir / "h6e_regex_flip.ini";
+		WriteUtf8TextFile(regexFlipIni,
+			"[Device]\n"
+			"upscaling = 1\n"
+			"[ShaderRegexFlip]\n"
+			"shader_model = ps_5_0\n"
+			"special = upscaling_switch_bb\n"
+			"[ShaderRegexFlip.Pattern]\n"
+			"dcl_temps 1\n");
+		H6Require(DX12ModRuntimeLoad(regexFlipIni.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload),
+			"H6e load regex upscaling_switch_bb INI");
+		H6Require(DX12DeviceConfig::ExplicitBbFlipUsed(),
+			"H6e detects special = upscaling_switch_bb inside [ShaderRegex*]");
+
+		const auto keyFlipIni = dir / "h6e_key_flip.ini";
+		WriteUtf8TextFile(keyFlipIni,
+			"[Device]\n"
+			"upscaling = 1\n"
+			"[KeyFlip]\n"
+			"key = F9\n"
+			"type = toggle\n"
+			"run = CommandListKeyFlip\n"
+			"[CommandListKeyFlip]\n"
+			"special = upscaling_switch_bb\n");
+		H6Require(DX12ModRuntimeLoad(keyFlipIni.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload),
+			"H6e load key upscaling_switch_bb INI");
+		H6Require(DX12DeviceConfig::ExplicitBbFlipUsed(),
+			"H6e detects special = upscaling_switch_bb via [Key*] command list");
+		DX12DeviceConfig::Reset();
+	}
+
+	// =========================================================================
+	// Part 4: [Logging] & [System] merged INI + expressions + root-first-wins
+	//         + calls=0 override + legacy [Logging] crash = 1 / 2
+	// =========================================================================
+	{
+		// 4a. Root calls = 0 resolves to DISABLED even in TIMING builds
+		Bunny::IniDocument callsOffDoc;
+		H6Require(callsOffDoc.Parse(L"[Logging]\ncalls = 0\n"), "H6e parse calls=0 doc");
+		H6Require(DX12Runtime::ResolveVerbosityFromDocument(callsOffDoc) == migoto::LogVerbosity::DISABLED,
+			"H6e explicit [Logging] calls = 0 resolves to DISABLED");
+
+		// 4b. Included file overrides [Logging] calls via static expression; root-first-wins for [System] & [Rendering]
+		const auto incOverrideIni = dir / "h6e_override_inc.ini";
+		const auto rootMergeIni = dir / "h6e_root_merge.ini";
+		WriteUtf8TextFile(incOverrideIni,
+			"[Logging]\n"
+			"calls = 1 && 1\n"
+			"[System]\n"
+			"mcp_enabled = 1\n");
+		WriteUtf8TextFile(rootMergeIni,
+			"[Include]\n"
+			"include = h6e_override_inc.ini\n"
+			"[Logging]\n"
+			"calls = 0\n"
+			"[System]\n"
+			"mcp_enabled = 0\n"
+			"mcp_enabled = 1\n"
+			"[Rendering]\n"
+			"cache_shaders = 1\n"
+			"cache_shaders = 0\n");
+
+		// First test root-only precedence (without include override)
+		Bunny::IniDocument rootOnlyDoc;
+		H6Require(rootOnlyDoc.Parse(
+			L"[System]\nmcp_enabled = 0\nmcp_enabled = 1\n"
+			L"[Rendering]\ncache_shaders = 1\ncache_shaders = 0\n"),
+			"H6e parse root-only precedence doc");
+		bool mcpVal = true;
+		bool cacheVal = false;
+		H6Require(rootOnlyDoc.GetGlobalBool(L"System", L"mcp_enabled", &mcpVal) && !mcpVal,
+			"H6e [System] mcp_enabled uses root first-wins precedence");
+		H6Require(rootOnlyDoc.GetGlobalBool(L"Rendering", L"cache_shaders", &cacheVal) && cacheVal,
+			"H6e [Rendering] cache_shaders uses root first-wins precedence");
+
+		// Now test merged INI where include overrides root [Logging] calls & [System] mcp_enabled
+		Bunny::MigotoIniLoadResult merged;
+		H6Require(Bunny::MigotoIniLoader::LoadWithIncludes(rootMergeIni.c_str(), &merged),
+			"H6e LoadWithIncludes merged config");
+		H6Require(DX12Runtime::ResolveVerbosityFromDocument(merged.document) == migoto::LogVerbosity::INFO,
+			"H6e merged INI include overrides [Logging] calls using static expression");
+		H6Require(merged.document.GetGlobalBool(L"System", L"mcp_enabled", &mcpVal) && mcpVal,
+			"H6e included file overrides root [System] mcp_enabled");
+
+		// 4c. Legacy [Logging] crash = 2 activates legacy handler and suppresses silent CrashDumps mode
+		DX12CrashReportResetLegacyForTests();
+		DX12CrashReportInstallLegacy(2);
+		H6Require(DX12CrashReportLegacyLevel() == 2, "H6e DX12CrashReportInstallLegacy(2) activates level 2");
+		DX12CrashReportInstall();
+		H6Require(!DX12CrashReportIsInstalled(),
+			"H6e legacy crash handler suppresses silent CrashDumps handler");
+		DX12CrashReportResetLegacyForTests();
+		H6Require(DX12CrashReportLegacyLevel() == 0, "H6e legacy crash handler resets cleanly");
+	}
+
+	// =========================================================================
+	// Part 5: INI structural validation warnings (DX11 IniHandler parity)
+	// =========================================================================
+	{
+		const auto incA = dir / "h6e_inc_a.ini";
+		const auto incB = dir / "h6e_inc_b.ini";
+		WriteUtf8TextFile(incA, "[Constants]\nglobal $inc_a = 1\n");
+		WriteUtf8TextFile(incB, "[Constants]\nglobal $inc_b = 2\n");
+
+		const auto validationIni = dir / "h6e_validation.ini";
+		WriteUtf8TextFile(validationIni,
+			"stray_preamble_key = 123\n"
+			"[]\n"
+			"ignored_inside_empty = 1\n"
+			"[TotallyUnknownSection]\n"
+			"foo = bar\n"
+			"[Include]\n"
+			"include = h6e_inc_a.ini\n"
+			"include = h6e_inc_b.ini\n"
+			"[ResourceDup]\n"
+			"type = Texture2D\n"
+			"width = 16\n"
+			"height = 16\n"
+			"format = R8G8B8A8_UNORM\n"
+			"byte_width =\n"
+			"[ResourceDup]\n"
+			"type = Texture2D\n"
+			"width = 999\n"
+			"[ResourceEmptyMatch]\n"
+			"original_dhash = 0123456789abcdef\n"
+			"match_dhash =\n"
+			"[Device]\n"
+			"width = 1280\n"
+			"width = 1920\n"
+			"malformed_without_equals\n"
+			"[KeyMulti]\n"
+			"key = F1\n"
+			"key = F2\n"
+			"type = toggle\n"
+			"[CommandListFlow]\n"
+			"if $inc_a == 1\n"
+			"    $inc_a = 2\n"
+			"endif\n"
+			"[ShaderRegexValid]\n"
+			"shader_model = ps_5_0\n"
+			"[ShaderRegexValid.Pattern]\n"
+			"dcl_temps 1\n");
+
+		Bunny::MigotoIniLoadResult res;
+		H6Require(Bunny::MigotoIniLoader::LoadWithIncludes(validationIni.c_str(), &res),
+			"H6e LoadWithIncludes succeeds despite stray preamble and structural warnings");
+		H6Require(res.errors.empty(), "H6e structural issues produce warnings, not fatal errors");
+
+		bool sawPreambleWarn = false;
+		bool sawEmptyHeaderWarn = false;
+		bool sawUnknownSectionWarn = false;
+		bool sawDupSectionWarn = false;
+		bool sawEmptyValueWarn = false;
+		bool sawDupKeyDeviceWarn = false;
+		bool sawMalformedDeviceWarn = false;
+		bool sawFalseDupKeyMulti = false;
+		bool sawFalseDupInclude = false;
+		bool sawFalseMalformedFlow = false;
+
+		for (const auto &w : res.warnings) {
+			if (w.find(L"Entry outside of section") != std::wstring::npos) sawPreambleWarn = true;
+			if (w.find(L"Empty section header") != std::wstring::npos) sawEmptyHeaderWarn = true;
+			if (w.find(L"Unknown section type") != std::wstring::npos &&
+				w.find(L"TotallyUnknownSection") != std::wstring::npos) sawUnknownSectionWarn = true;
+			if (w.find(L"duplicate [ResourceDup]") != std::wstring::npos) sawDupSectionWarn = true;
+			if (w.find(L"No value found for") != std::wstring::npos) sawEmptyValueWarn = true;
+			if (w.find(L"Duplicate key found") != std::wstring::npos &&
+				w.find(L"[Device]") != std::wstring::npos) sawDupKeyDeviceWarn = true;
+			if (w.find(L"Malformed line") != std::wstring::npos &&
+				w.find(L"[Device]") != std::wstring::npos) sawMalformedDeviceWarn = true;
+			if (w.find(L"Duplicate key found") != std::wstring::npos &&
+				w.find(L"KeyMulti") != std::wstring::npos) sawFalseDupKeyMulti = true;
+			if (w.find(L"Duplicate key found") != std::wstring::npos &&
+				w.find(L"[Include]") != std::wstring::npos) sawFalseDupInclude = true;
+			if (w.find(L"Malformed line") != std::wstring::npos &&
+				(w.find(L"CommandListFlow") != std::wstring::npos ||
+				 w.find(L"ShaderRegexValid") != std::wstring::npos)) sawFalseMalformedFlow = true;
+		}
+
+		H6Require(sawPreambleWarn, "H6e warns on stray preamble line and continues parsing");
+		H6Require(sawEmptyHeaderWarn, "H6e warns on empty [] section header");
+		H6Require(sawUnknownSectionWarn, "H6e warns on unknown section header");
+		H6Require(sawDupSectionWarn, "H6e warns on duplicate non-global [ResourceDup] section");
+		H6Require(sawEmptyValueWarn, "H6e warns on empty value (key =)");
+		H6Require(sawDupKeyDeviceWarn, "H6e warns on duplicate key in regular [Device] section");
+		H6Require(sawMalformedDeviceWarn, "H6e warns on malformed line without '=' in [Device]");
+		H6Require(!sawFalseDupKeyMulti, "H6e whitelists duplicate 'key' in [Key*]");
+		H6Require(!sawFalseDupInclude, "H6e whitelists duplicate 'include' in [Include]");
+		H6Require(!sawFalseMalformedFlow, "H6e allows lines without '=' in CommandList and ShaderRegex.Pattern");
+
+		// Verify duplicate [ResourceDup] kept FIRST definition (width = 16, not 999)
+		const auto *dupSec = res.document.FindSection(L"ResourceDup");
+		H6Require(dupSec != nullptr, "H6e ResourceDup section present");
+		const auto *widthEntry = dupSec->FindFirstSetting(L"width");
+		H6Require(widthEntry != nullptr && widthEntry->value == L"16",
+			"H6e duplicate [ResourceDup] preserves first definition and skips second body");
+
+		// Verify [Device] width kept first value (1280) via FindGlobalSetting
+		const auto devSettings = Bunny::ParseDeviceSettings(res.document);
+		H6Require(devSettings.width == 1280, "H6e [Device] duplicate width keeps first value 1280");
+	}
+
+	// Clean up mod runtime state
+	{
+		const auto emptyIni = dir / "empty_h6e.ini";
+		WriteUtf8TextFile(emptyIni, "[Constants]\n");
+		DX12ModRuntimeLoad(emptyIni.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload);
+		DX12ModRefreshRuntimeStateAfterReload();
+		DX12DeviceConfig::Reset();
+	}
+
+	ctx.DumpDebugMessages();
+	H6Require(ctx.debugErrorCount == 0, "H6e zero D3D12 debug layer errors");
+
+	std::filesystem::remove_all(dir, ec);
+	std::puts("PASS DX12 H6e Device, Loader, Logging, System & INI Validation Parity");
+}
+
 } // namespace
 
 bool RunDx12ParityH6AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -3254,6 +3721,10 @@ bool RunDx12ParityH6AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h6d-shaders-customshader-parity") == 0) {
 		TestH6dShadersCustomShaderParity(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h6e-device-loader-ini-parity") == 0) {
+		TestH6eDeviceLoaderIniParity(factory, device);
 		return true;
 	}
 	return false;

@@ -759,7 +759,7 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 		HRESULT STDMETHODCALLTYPE EnumAdapters(UINT Adapter, IDXGIAdapter **ppAdapter) override
 		{
 			HRESULT hr = mFactory->EnumAdapters(Adapter, ppAdapter);
-			if (SUCCEEDED(hr) && ppAdapter && *ppAdapter && DX12DeviceConfig::HasFilterRefreshRates())
+			if (SUCCEEDED(hr) && ppAdapter && *ppAdapter && DX12DeviceConfig::NeedsOutputModeHook())
 				TryWrapDxgiAdapter(__uuidof(IDXGIAdapter), reinterpret_cast<void**>(ppAdapter));
 			return hr;
 		}
@@ -803,13 +803,14 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 
 		static void ConfigureUpscalingIfRequested(
 			IDXGISwapChain *wrappedSwapChain, bool upscalingRequested,
-			UINT gameWidth, UINT gameHeight, UINT upscaleWidth, UINT upscaleHeight);
+			UINT gameWidth, UINT gameHeight, UINT upscaleWidth, UINT upscaleHeight, bool wantFullscreen);
 
 		HRESULT STDMETHODCALLTYPE CreateSwapChain(IUnknown *pDevice, DXGI_SWAP_CHAIN_DESC *pDesc, IDXGISwapChain **ppSwapChain) override
 		{
 			DXGI_SWAP_CHAIN_DESC localDesc{};
 			DXGI_SWAP_CHAIN_DESC *activeDesc = pDesc;
 			bool upscalingRequested = false;
+			bool wantFullscreen = false;
 			UINT gameWidth = 0;
 			UINT gameHeight = 0;
 			UINT upscaleWidth = 0;
@@ -817,6 +818,7 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 			if (pDesc) {
 				localDesc = *pDesc;
 				activeDesc = &localDesc;
+				const bool origWindowed = localDesc.Windowed != FALSE;
 				gameWidth = localDesc.BufferDesc.Width;
 				gameHeight = localDesc.BufferDesc.Height;
 				if ((!gameWidth || !gameHeight) && localDesc.OutputWindow && IsWindow(localDesc.OutputWindow)) {
@@ -837,6 +839,7 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 					DX12DeviceWindowHooks::InstallMouseHooksIfNeeded(DX12DeviceConfig::HideCursor());
 				if (upscaling > 0 && DX12DeviceConfig::Width() > 0 && DX12DeviceConfig::Height() > 0) {
 					upscalingRequested = true;
+					wantFullscreen = (upscaling == 2) || !origWindowed;
 					upscaleWidth = static_cast<UINT>(DX12DeviceConfig::Width());
 					upscaleHeight = static_cast<UINT>(DX12DeviceConfig::Height());
 					localDesc.Windowed = TRUE;
@@ -849,7 +852,7 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 			if (SUCCEEDED(hr)) {
 				WrapCreatedSwapChain(pDevice, __uuidof(IDXGISwapChain), reinterpret_cast<void**>(ppSwapChain));
 				if (ppSwapChain && *ppSwapChain)
-					ConfigureUpscalingIfRequested(*ppSwapChain, upscalingRequested, gameWidth, gameHeight, upscaleWidth, upscaleHeight);
+					ConfigureUpscalingIfRequested(*ppSwapChain, upscalingRequested, gameWidth, gameHeight, upscaleWidth, upscaleHeight, wantFullscreen);
 			}
 			return hr;
 		}
@@ -867,7 +870,7 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 				return hr;
 			hr = factory1->EnumAdapters1(Adapter, ppAdapter);
 			factory1->Release();
-			if (SUCCEEDED(hr) && ppAdapter && *ppAdapter && DX12DeviceConfig::HasFilterRefreshRates())
+			if (SUCCEEDED(hr) && ppAdapter && *ppAdapter && DX12DeviceConfig::NeedsOutputModeHook())
 				TryWrapDxgiAdapter(__uuidof(IDXGIAdapter1), reinterpret_cast<void**>(ppAdapter));
 			return hr;
 		}
@@ -921,6 +924,7 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 			DXGI_SWAP_CHAIN_FULLSCREEN_DESC localFsDesc{};
 			const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *activeFsDesc = pFullscreenDesc;
 			bool upscalingRequested = false;
+			bool wantFullscreen = false;
 			UINT gameWidth = 0;
 			UINT gameHeight = 0;
 			UINT upscaleWidth = 0;
@@ -928,6 +932,7 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 			if (pDesc) {
 				localDesc1 = *pDesc;
 				activeDesc1 = &localDesc1;
+				const bool origWindowed = pFullscreenDesc ? (pFullscreenDesc->Windowed != FALSE) : TRUE;
 				gameWidth = localDesc1.Width;
 				gameHeight = localDesc1.Height;
 				if ((!gameWidth || !gameHeight) && hWnd && IsWindow(hWnd)) {
@@ -955,6 +960,7 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 					localDesc1.Height = static_cast<UINT>(cfgH);
 				if (upscaling > 0 && cfgW > 0 && cfgH > 0) {
 					upscalingRequested = true;
+					wantFullscreen = (upscaling == 2) || !origWindowed;
 					upscaleWidth = static_cast<UINT>(cfgW);
 					upscaleHeight = static_cast<UINT>(cfgH);
 				}
@@ -986,7 +992,7 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 				DX12MarkStage("swapchain_wrap_call");
 				WrapCreatedSwapChain(pDevice, __uuidof(IDXGISwapChain1), reinterpret_cast<void**>(ppSwapChain));
 				if (ppSwapChain && *ppSwapChain)
-					ConfigureUpscalingIfRequested(*ppSwapChain, upscalingRequested, gameWidth, gameHeight, upscaleWidth, upscaleHeight);
+					ConfigureUpscalingIfRequested(*ppSwapChain, upscalingRequested, gameWidth, gameHeight, upscaleWidth, upscaleHeight, wantFullscreen);
 			}
 			DX12MarkStage("swapchain_factory_release");
 			factory2->Release();
@@ -1141,7 +1147,7 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 				return hr;
 			hr = factory4->EnumAdapterByLuid(AdapterLuid, riid, ppvAdapter);
 			factory4->Release();
-			if (SUCCEEDED(hr) && ppvAdapter && *ppvAdapter && DX12DeviceConfig::HasFilterRefreshRates())
+			if (SUCCEEDED(hr) && ppvAdapter && *ppvAdapter && DX12DeviceConfig::NeedsOutputModeHook())
 				TryWrapDxgiAdapter(riid, ppvAdapter);
 			return hr;
 		}
@@ -1178,7 +1184,7 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 				return hr;
 			hr = factory6->EnumAdapterByGpuPreference(Adapter, GpuPreference, riid, ppvAdapter);
 			factory6->Release();
-			if (SUCCEEDED(hr) && ppvAdapter && *ppvAdapter && DX12DeviceConfig::HasFilterRefreshRates())
+			if (SUCCEEDED(hr) && ppvAdapter && *ppvAdapter && DX12DeviceConfig::NeedsOutputModeHook())
 				TryWrapDxgiAdapter(riid, ppvAdapter);
 			return hr;
 		}
@@ -1398,8 +1404,11 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 		HRESULT STDMETHODCALLTYPE Present(UINT SyncInterval, UINT Flags) override
 		{
 			const HRESULT hr = DX12WrapperRuntimeUtils::Present(mSwapChain, SyncInterval, Flags);
-			if (SUCCEEDED(hr) && mUpscalingActive && mFakeSwapChain)
+			if (SUCCEEDED(hr) && mUpscalingActive && mFakeSwapChain &&
+				!(Flags & DXGI_PRESENT_TEST) && hr != DXGI_STATUS_OCCLUDED) {
 				mFakeSwapChain->Present(0, 0);
+				DX12DeviceConfig::SetFakeBackBufferIndex(mSwapChain, mFakeSwapChain->GetCurrentBackBufferIndex());
+			}
 			return hr;
 		}
 
@@ -1579,8 +1588,11 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 				return DXGI_ERROR_UNSUPPORTED;
 			const HRESULT hr = DX12WrapperRuntimeUtils::Present1(
 				mSwapChain1, SyncInterval, PresentFlags, pPresentParameters);
-			if (SUCCEEDED(hr) && mUpscalingActive && mFakeSwapChain)
+			if (SUCCEEDED(hr) && mUpscalingActive && mFakeSwapChain &&
+				!(PresentFlags & DXGI_PRESENT_TEST) && hr != DXGI_STATUS_OCCLUDED) {
 				mFakeSwapChain->Present(0, 0);
+				DX12DeviceConfig::SetFakeBackBufferIndex(mSwapChain, mFakeSwapChain->GetCurrentBackBufferIndex());
+			}
 			return hr;
 		}
 
@@ -1738,13 +1750,18 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 
 		UINT STDMETHODCALLTYPE GetCurrentBackBufferIndex() override
 		{
-			if (mUpscalingActive && mFakeSwapChain)
-				return mFakeSwapChain->GetCurrentBackBufferIndex();
+			if (mUpscalingActive && mFakeSwapChain) {
+				const UINT fakeIndex = mFakeSwapChain->GetCurrentBackBufferIndex();
+				DX12DeviceConfig::SetFakeBackBufferIndex(mSwapChain, fakeIndex);
+				return fakeIndex;
+			}
 			IDXGISwapChain3 *swapChain3 = nullptr;
 			if (FAILED(QuerySwapChain3(&swapChain3)))
 				return 0;
 			UINT index = swapChain3->GetCurrentBackBufferIndex();
 			swapChain3->Release();
+			if (mUpscalingActive && !mFakeBackBuffers.empty())
+				index %= static_cast<UINT>(mFakeBackBuffers.size());
 			return index;
 		}
 
@@ -1838,7 +1855,8 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 			return hr;
 		}
 
-		bool EnableUpscaling(UINT gameWidth, UINT gameHeight, UINT upscaleWidth, UINT upscaleHeight)
+		bool EnableUpscaling(
+			UINT gameWidth, UINT gameHeight, UINT upscaleWidth, UINT upscaleHeight, bool wantFullscreen = false)
 		{
 			if (!mSwapChain || !gameWidth || !gameHeight)
 				return false;
@@ -1850,11 +1868,16 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 				? desc.BufferDesc.Format : DXGI_FORMAT_R8G8B8A8_UNORM;
 			mUpscaleWidth = upscaleWidth;
 			mUpscaleHeight = upscaleHeight;
-			if (FAILED(RecreateFakeBackBuffers(count, gameWidth, gameHeight, format)))
+			if (FAILED(RecreateFakeBackBuffers(count, gameWidth, gameHeight, format))) {
+				mUpscaleWidth = 0;
+				mUpscaleHeight = 0;
+				mUpscalingActive = false;
+				ReleaseFakeBackBuffers();
 				return false;
+			}
 			mUpscalingActive = true;
 			DX12DeviceConfig::ResetBbIsUpscalingBbForFrame();
-			if (DX12DeviceConfig::Upscaling() == 2)
+			if (wantFullscreen || DX12DeviceConfig::Upscaling() == 2)
 				mSwapChain->SetFullscreenState(TRUE, nullptr);
 			return true;
 		}
@@ -1985,6 +2008,7 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 							mFakeFormat = format;
 							DX12DeviceConfig::RegisterFakeBackBuffers(mSwapChain, mFakeBackBuffers);
 							DX12DeviceConfig::SetFakeSwapChainActive(mSwapChain, true);
+							DX12DeviceConfig::SetFakeBackBufferIndex(mSwapChain, mFakeSwapChain->GetCurrentBackBufferIndex());
 							return S_OK;
 						}
 						for (ID3D12Resource *r : resized)
@@ -2007,6 +2031,7 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 					mFakeFormat = format;
 					DX12DeviceConfig::RegisterFakeBackBuffers(mSwapChain, mFakeBackBuffers);
 					DX12DeviceConfig::SetFakeSwapChainActive(mSwapChain, true);
+					DX12DeviceConfig::SetFakeBackBufferIndex(mSwapChain, mFakeSwapChain->GetCurrentBackBufferIndex());
 					return S_OK;
 				}
 				// Graceful fallback to upscale_mode = 0 fake textures if secondary swap chain fails.
@@ -2095,14 +2120,14 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 
 	inline void FactoryWrapper::ConfigureUpscalingIfRequested(
 		IDXGISwapChain *wrappedSwapChain, bool upscalingRequested,
-		UINT gameWidth, UINT gameHeight, UINT upscaleWidth, UINT upscaleHeight)
+		UINT gameWidth, UINT gameHeight, UINT upscaleWidth, UINT upscaleHeight, bool wantFullscreen)
 	{
 		if (!upscalingRequested || !wrappedSwapChain)
 			return;
 		WrapperBase *base = WrapperBase::FindByWrapperPointer(wrappedSwapChain);
 		ScopedWrapperReference ref(base);
 		if (auto *sc = dynamic_cast<SwapChainWrapper*>(base))
-			sc->EnableUpscaling(gameWidth, gameHeight, upscaleWidth, upscaleHeight);
+			sc->EnableUpscaling(gameWidth, gameHeight, upscaleWidth, upscaleHeight, wantFullscreen);
 	}
 
 	class SwapChainAssistantWrapper final : public ID3D12SwapChainAssistant, public WrapperBase

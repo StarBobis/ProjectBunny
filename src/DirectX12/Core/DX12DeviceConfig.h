@@ -278,6 +278,7 @@ public:
 			sFakeBackBuffers.erase(it);
 		}
 		sFakeSwapChainActive.erase(swapChain);
+		sFakeBackBufferIndices.erase(swapChain);
 		sHasAnyFakeBackBuffers.store(!sFakeBackBuffers.empty(), std::memory_order_release);
 		ReleaseSRWLockExclusive(&sFakeBbLock);
 		for (ID3D12Resource *res : previous) {
@@ -329,6 +330,31 @@ public:
 		return active;
 	}
 
+	static void SetFakeBackBufferIndex(IDXGISwapChain *swapChain, UINT index)
+	{
+		if (!swapChain)
+			return;
+		AcquireSRWLockExclusive(&sFakeBbLock);
+		sFakeBackBufferIndices[swapChain] = index;
+		ReleaseSRWLockExclusive(&sFakeBbLock);
+	}
+
+	static UINT GetFakeBackBufferIndex(IDXGISwapChain *swapChain, UINT fallbackIndex)
+	{
+		if (!swapChain || !sHasAnyFakeBackBuffers.load(std::memory_order_acquire))
+			return fallbackIndex;
+		AcquireSRWLockShared(&sFakeBbLock);
+		UINT resolved = fallbackIndex;
+		if (const auto idxIt = sFakeBackBufferIndices.find(swapChain); idxIt != sFakeBackBufferIndices.end()) {
+			resolved = idxIt->second;
+		} else if (const auto bbIt = sFakeBackBuffers.find(swapChain);
+			bbIt != sFakeBackBuffers.end() && !bbIt->second.empty()) {
+			resolved = fallbackIndex % static_cast<UINT>(bbIt->second.size());
+		}
+		ReleaseSRWLockShared(&sFakeBbLock);
+		return resolved;
+	}
+
 private:
 	inline static std::atomic<int> sWidth{ -1 };
 	inline static std::atomic<int> sHeight{ -1 };
@@ -359,4 +385,5 @@ private:
 	inline static SRWLOCK sFakeBbLock = SRWLOCK_INIT;
 	inline static std::unordered_map<IDXGISwapChain*, std::vector<ID3D12Resource*>> sFakeBackBuffers;
 	inline static std::unordered_map<IDXGISwapChain*, bool> sFakeSwapChainActive;
+	inline static std::unordered_map<IDXGISwapChain*, UINT> sFakeBackBufferIndices;
 };

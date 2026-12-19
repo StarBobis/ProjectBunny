@@ -87,6 +87,15 @@ inline void DX12CrashBreadcrumb(const char *) {}
 void DX12CrashReportInstall();
 bool DX12CrashReportIsInstalled() noexcept;
 
+// DX11-compatible [Logging] crash = 1 / crash = 2 legacy handler.
+// Level 1: SOS beep, exception log, 3DM-YYYYMMDDHHMMSS.dmp minidump, continue.
+// Level 2: Same + interactive Ctrl+Alt+Q/K/C/B keyboard loop.
+// When installed, suppresses the silent CrashDumps\ handler so the two
+// unhandled-exception filters do not conflict.
+void DX12CrashReportInstallLegacy(int level);
+int DX12CrashReportLegacyLevel() noexcept;
+void DX12CrashReportResetLegacyForTests() noexcept;
+
 // Tells the report how to stop the asynchronous log writer. That writer owns a
 // FILE* with its own file position, so a report appended through a second
 // handle can be overwritten by the writer's next buffered flush.
