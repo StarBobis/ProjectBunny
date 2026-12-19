@@ -1083,6 +1083,231 @@ void TestH723CubeCopyDescAndLargeUavInitParity(ID3D12Device *device)
 	std::puts("PASS DX12 H7-23 TextureCube array*6, copy_desc/resolve_msaa & Large UAV Init Parity");
 }
 
+// ============================================================================
+// H7-03: Standalone dispatchindirect in CommandListExecutor & ExecuteDispatches
+// ============================================================================
+void TestH703StandaloneDispatchIndirectParity(ID3D12Device *device)
+{
+	H7GpuContext ctx(device);
+	const auto dir = std::filesystem::temp_directory_path() / L"dx12_h7_03_dispatchindirect";
+	std::error_code ec;
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	const auto iniPath = dir / L"dispatchindirect.ini";
+	WriteH7TextFile(iniPath,
+		"[ResourceArgs]\n"
+		"type = Buffer\n"
+		"format = R32_UINT\n"
+		"stride = 4\n"
+		"data = 3 1 1 2 1 1\n\n"
+		"[CommandListIndirect0]\n"
+		"dispatchindirect = ResourceArgs, 0\n\n"
+		"[CommandListIndirect12]\n"
+		"dispatchindirect = ResourceArgs, 12\n\n"
+		"[CommandListIndirectUnaligned]\n"
+		"dispatchindirect = ResourceArgs, 2\n");
+	LoadH7Ini(iniPath, "H7-03 load dispatchindirect.ini");
+
+	// Root signature with a single root UAV (u0).
+	D3D12_ROOT_PARAMETER rp{};
+	rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+	rp.Descriptor = { 0, 0 };
+	rp.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+	D3D12_ROOT_SIGNATURE_DESC rsDesc{ 1, &rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+	ComPtr<ID3DBlob> sigBlob, errBlob;
+	H7CheckHr(D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &sigBlob, &errBlob),
+		"H7-03 serialize compute root sig");
+	ComPtr<ID3D12RootSignature> csRootSig;
+	H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, sigBlob->GetBufferPointer(), sigBlob->GetBufferSize(),
+		IID_PPV_ARGS(&csRootSig)), "H7-03 create compute root sig");
+
+	const char *csSrc =
+		"RWByteAddressBuffer gOut : register(u0);\n"
+		"[numthreads(1,1,1)]\n"
+		"void main(uint3 gid : SV_GroupID) {\n"
+		"  uint prev;\n"
+		"  gOut.InterlockedAdd(0, 1, prev);\n"
+		"  gOut.Store((gid.x + 1) * 4, gid.x + 10);\n"
+		"}\n";
+	ComPtr<ID3DBlob> csBlob = CompileH7Shader(csSrc, "main", "cs_5_0");
+	D3D12_COMPUTE_PIPELINE_STATE_DESC csDesc{};
+	csDesc.pRootSignature = csRootSig.Get();
+	csDesc.CS = { csBlob->GetBufferPointer(), csBlob->GetBufferSize() };
+	ComPtr<ID3D12PipelineState> csPso;
+	H7CheckHr(ctx.wrappedDevice->CreateComputePipelineState(&csDesc, IID_PPV_ARGS(&csPso)), "H7-03 create cs pso");
+
+	// Create UAV counter buffer (64 bytes, zeroed via upload).
+	D3D12_HEAP_PROPERTIES defaultHeap{ D3D12_HEAP_TYPE_DEFAULT };
+	D3D12_RESOURCE_DESC uavBufDesc{};
+	uavBufDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+	uavBufDesc.Width = 64;
+	uavBufDesc.Height = 1;
+	uavBufDesc.DepthOrArraySize = 1;
+	uavBufDesc.MipLevels = 1;
+	uavBufDesc.SampleDesc = { 1, 0 };
+	uavBufDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+	uavBufDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+	ComPtr<ID3D12Resource> uavBuf;
+	H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &uavBufDesc,
+		D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&uavBuf)), "H7-03 create uav buf");
+	const std::vector<uint32_t> zeros(16, 0u);
+	ComPtr<ID3D12Resource> zeroUp = CreateH7UploadBuffer(ctx.wrappedDevice.Get(), 64, zeros.data());
+	ComPtr<ID3D12Resource> rb = CreateH7ReadbackBuffer(ctx.nativeDevice.Get(), 64);
+
+	auto readWords = [&]() -> std::array<uint32_t, 4> {
+		ctx.Reset();
+		auto *rawList = static_cast<ID3D12GraphicsCommandList *>(DX12Wrapper::Unwrap(ctx.list.Get()));
+		ID3D12Resource *rawUav = DX12WrapperRuntimeUtils::UnwrapResource(uavBuf.Get());
+		D3D12_RESOURCE_BARRIER b{};
+		b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		b.Transition = { rawUav, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE };
+		rawList->ResourceBarrier(1, &b);
+		rawList->CopyBufferRegion(rb.Get(), 0, rawUav, 0, 64);
+		std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+		rawList->ResourceBarrier(1, &b);
+		ctx.ExecuteAndWait();
+		void *mapped = nullptr;
+		D3D12_RANGE rng{ 0, 64 };
+		H7CheckHr(rb->Map(0, &rng, &mapped), "H7-03 map rb");
+		std::array<uint32_t, 4> out{};
+		std::memcpy(out.data(), mapped, sizeof(out));
+		D3D12_RANGE empty{ 0, 0 };
+		rb->Unmap(0, &empty);
+		return out;
+	};
+
+	// Zero-init UAV buffer -> UNORDERED_ACCESS.
+	ctx.Reset();
+	ctx.list->CopyBufferRegion(uavBuf.Get(), 0, zeroUp.Get(), 0, 64);
+	{
+		D3D12_RESOURCE_BARRIER b{};
+		b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		b.Transition = { uavBuf.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS };
+		ctx.list->ResourceBarrier(1, &b);
+	}
+	ctx.ExecuteAndWait();
+
+	DX12IaReplacementExecutorCallbacks callbacks{};
+	callbacks.dispatch = [](ID3D12GraphicsCommandList *cl, UINT x, UINT y, UINT z) { cl->Dispatch(x, y, z); };
+	UINT dispatchCounter = 0;
+	static UINT *sCounterPtr = nullptr;
+	sCounterPtr = &dispatchCounter;
+	callbacks.recordReplacementDispatch = []() {
+		if (sCounterPtr)
+			++(*sCounterPtr);
+	};
+
+	// 1. Offset 0 -> (3, 1, 1) -> adds 3 to word[0] and writes 10, 11, 12 to words[1..3].
+	{
+		ctx.Reset();
+		ctx.list->SetPipelineState(csPso.Get());
+		ctx.list->SetComputeRootSignature(csRootSig.Get());
+		ctx.list->SetComputeRootUnorderedAccessView(0, uavBuf->GetGPUVirtualAddress());
+		auto *rawList = static_cast<ID3D12GraphicsCommandList *>(DX12Wrapper::Unwrap(ctx.list.Get()));
+		DX12ModIaReplacement rep;
+		std::vector<DX12PendingResourceViewRequest> pending;
+		H7Require(RunNamedCommandList(
+			ctx.nativeDevice.Get(), rawList, L"CommandListIndirect0", &rep, &pending),
+			"H7-03 RunNamedCommandList CommandListIndirect0");
+		H7Require(rep.dispatches.size() == 1 && rep.dispatches[0].indirect,
+			"H7-03 standalone dispatchindirect queued indirect dispatch");
+		DX12IaReplacementDrawExecutor drawExec(rawList, callbacks);
+		drawExec.ExecuteDispatches(rep);
+		ctx.ExecuteAndWait();
+		const auto words = readWords();
+		H7Require(dispatchCounter == 1 && words[0] == 3u && words[1] == 10u && words[2] == 11u && words[3] == 12u,
+			"H7-03 standalone dispatchindirect offset 0 executed 3 threadgroups on WARP");
+	}
+
+	// 2. Offset 12 -> (2, 1, 1) -> adds 2 more (word[0] == 5).
+	{
+		ctx.Reset();
+		ctx.list->SetPipelineState(csPso.Get());
+		ctx.list->SetComputeRootSignature(csRootSig.Get());
+		ctx.list->SetComputeRootUnorderedAccessView(0, uavBuf->GetGPUVirtualAddress());
+		auto *rawList = static_cast<ID3D12GraphicsCommandList *>(DX12Wrapper::Unwrap(ctx.list.Get()));
+		DX12ModIaReplacement rep;
+		std::vector<DX12PendingResourceViewRequest> pending;
+		H7Require(RunNamedCommandList(
+			ctx.nativeDevice.Get(), rawList, L"CommandListIndirect12", &rep, &pending),
+			"H7-03 RunNamedCommandList CommandListIndirect12");
+		H7Require(rep.dispatches.size() == 1 && rep.dispatches[0].indirect,
+			"H7-03 standalone dispatchindirect offset 12 queued indirect dispatch");
+		DX12IaReplacementDrawExecutor drawExec(rawList, callbacks);
+		drawExec.ExecuteDispatches(rep);
+		ctx.ExecuteAndWait();
+		const auto words = readWords();
+		H7Require(dispatchCounter == 2 && words[0] == 5u,
+			"H7-03 standalone dispatchindirect offset 12 executed 2 more threadgroups");
+	}
+
+	// 3. Unaligned offset 2 -> fails cleanly without queuing broken dispatch.
+	{
+		ctx.Reset();
+		ctx.list->SetPipelineState(csPso.Get());
+		ctx.list->SetComputeRootSignature(csRootSig.Get());
+		ctx.list->SetComputeRootUnorderedAccessView(0, uavBuf->GetGPUVirtualAddress());
+		auto *rawList = static_cast<ID3D12GraphicsCommandList *>(DX12Wrapper::Unwrap(ctx.list.Get()));
+		DX12ModIaReplacement rep;
+		std::vector<DX12PendingResourceViewRequest> pending;
+		RunNamedCommandList(
+			ctx.nativeDevice.Get(), rawList, L"CommandListIndirectUnaligned", &rep, &pending);
+		H7Require(rep.dispatches.empty(), "H7-03 unaligned dispatchindirect offset rejected cleanly");
+		ctx.ExecuteAndWait();
+	}
+
+	// 4. Graphics PSO bound (no CS) -> ExecuteDispatches skips indirect dispatch safely (0 debug errors).
+	{
+		D3D12_ROOT_SIGNATURE_DESC emptyRs{ 0, nullptr, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+		ComPtr<ID3DBlob> ersBlob, eerrBlob;
+		H7CheckHr(D3D12SerializeRootSignature(&emptyRs, D3D_ROOT_SIGNATURE_VERSION_1, &ersBlob, &eerrBlob), "H7-03 empty rs");
+		ComPtr<ID3D12RootSignature> gfxRs;
+		H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, ersBlob->GetBufferPointer(), ersBlob->GetBufferSize(),
+			IID_PPV_ARGS(&gfxRs)), "H7-03 gfx rs");
+		ComPtr<ID3DBlob> vs = CompileH7Shader(
+			"float4 main(uint id : SV_VertexID) : SV_Position { return float4(0,0,0,1); }", "main", "vs_5_0");
+		ComPtr<ID3DBlob> ps = CompileH7Shader(
+			"float4 main() : SV_Target { return float4(1,0,0,1); }", "main", "ps_5_0");
+		D3D12_GRAPHICS_PIPELINE_STATE_DESC gd{};
+		gd.pRootSignature = gfxRs.Get();
+		gd.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
+		gd.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
+		gd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+		gd.SampleMask = UINT_MAX;
+		gd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+		gd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+		gd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+		gd.NumRenderTargets = 1;
+		gd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+		gd.SampleDesc = { 1, 0 };
+		ComPtr<ID3D12PipelineState> gfxPso;
+		H7CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&gd, IID_PPV_ARGS(&gfxPso)), "H7-03 gfx pso");
+
+		ctx.Reset();
+		ctx.list->SetPipelineState(gfxPso.Get());
+		auto *rawList = static_cast<ID3D12GraphicsCommandList *>(DX12Wrapper::Unwrap(ctx.list.Get()));
+		DX12ModIaReplacement rep;
+		std::vector<DX12PendingResourceViewRequest> pending;
+		H7Require(RunNamedCommandList(
+			ctx.nativeDevice.Get(), rawList, L"CommandListIndirect0", &rep, &pending),
+			"H7-03 queue under gfx pso");
+		DX12IaReplacementDrawExecutor drawExec(rawList, callbacks);
+		drawExec.ExecuteDispatches(rep);
+		ctx.ExecuteAndWait();
+		H7Require(dispatchCounter == 2, "H7-03 indirect dispatch skipped cleanly when non-CS PSO is bound");
+	}
+
+	sCounterPtr = nullptr;
+	ReloadEmptyH7Ini(dir);
+	ctx.DumpDebugMessages();
+	H7Require(ctx.debugErrorCount == 0, "H7-03 zero D3D12 debug layer errors");
+	std::filesystem::remove_all(dir, ec);
+	std::puts("PASS DX12 H7-03 Standalone dispatchindirect Parity");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -1106,6 +1331,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-23-cube-copydesc-uavinit") == 0) {
 		TestH723CubeCopyDescAndLargeUavInitParity(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-03-standalone-dispatchindirect") == 0) {
+		TestH703StandaloneDispatchIndirectParity(device);
 		return true;
 	}
 	return false;

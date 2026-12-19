@@ -1244,6 +1244,60 @@ public:
 		MarkChanged();
 	}
 
+	void AppendIndirectDispatch(const Bunny::CommandListAction &action)
+	{
+		observedDynamicCommandState = true;
+		if (!mReplacement || !mDevice || !mCommandList)
+			return;
+		std::array<uint32_t, 5> args{};
+		if (action.argCount != 1 || !ResolveDx12CommandArguments(mVm, action, args))
+			return;
+		if (!mComputeSession)
+			mComputeSession = std::make_unique<DX12CustomComputeSession>();
+		std::shared_ptr<const DX12IndirectCommand::Draw> indirect;
+		if (action.poolReference) {
+			std::wstring slotName;
+			if (DX12ResolveGeneralPoolSlotName(action.poolReference->source, action.iniNamespace,
+					mVm, mReloadGeneration, false, false, slotName)) {
+				indirect = DX12CaptureIndirectDispatch(mDevice, mCommandList, *mComputeSession, slotName, args[0]);
+			}
+		} else if (action.sourceTarget) {
+			Bunny::CommandListTarget srcTarget = *action.sourceTarget;
+			bool slotOk = true;
+			if (srcTarget.IsDynamicSlot()) {
+				uint32_t dynSlot = 0;
+				slotOk = DX12ResolveDynamicSlot(mVm, srcTarget, action.iniNamespace, &dynSlot);
+				if (slotOk) {
+					srcTarget.slot = dynSlot;
+					srcTarget.slotExpression.clear();
+				}
+			}
+			if (slotOk) {
+				Microsoft::WRL::ComPtr<ID3D12Resource> retainedThis;
+				DX12ThisTargetInfo thisInfo{};
+				std::wstring alias;
+				const bool hasThis = srcTarget.kind == Bunny::CommandListTargetKind::This &&
+					ResolveCurrentThisInfo(retainedThis, thisInfo, alias);
+				DX12ComputeBufferSnapshot snap;
+				if (DX12ResolveIndirectSourceSlot(mDevice, mCommandList, mComputeSession.get(),
+						&mComputeResources, srcTarget, hasThis ? &thisInfo : nullptr, snap)) {
+					indirect = DX12CaptureIndirectDispatchFromSnapshot(mDevice, mCommandList, *mComputeSession, snap, args[0]);
+				}
+			}
+		} else {
+			const std::wstring stripped = Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(action.resource);
+			const std::wstring resolvedRes = ResolveLocalResourceAlias(stripped);
+			if (!resolvedRes.empty())
+				indirect = DX12CaptureIndirectDispatch(mDevice, mCommandList, *mComputeSession, resolvedRes, args[0]);
+		}
+		if (!indirect)
+			return;
+		DX12ModIaReplacement::DispatchCall call;
+		call.indirect = std::move(indirect);
+		mReplacement->dispatches.push_back(std::move(call));
+		MarkChanged();
+	}
+
 	void AppendResourceViews(
 		const std::wstring &indexResource,
 		const std::vector<DX12CompiledVertexResourceBinding> &vertexResources)
@@ -5608,6 +5662,10 @@ public:
 		case Bunny::CommandListActionKind::Dispatch:
 			if (executeActions)
 				AppendDispatch(action);
+			break;
+		case Bunny::CommandListActionKind::DispatchIndirect:
+			if (executeActions)
+				AppendIndirectDispatch(action);
 			break;
 		case Bunny::CommandListActionKind::SetRenderState:
 			ApplyOutputNullRenderState(action);

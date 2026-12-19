@@ -703,6 +703,17 @@ public:
 	void ExecuteDispatches(const DX12ModIaReplacement &replacement) const
 	{
 		for (const auto &dispatch : replacement.dispatches) {
+			if (dispatch.indirect) {
+				const auto *st = DX12CommandListRuntime::GetStatePtrFast(commandList);
+				ID3D12PipelineState *activePso = st ? st->GamePipeline() : nullptr;
+				DX12PsoShaderInfo psoInfo{};
+				if (activePso && (!DX12GetPipelineStateShaderInfo(activePso, &psoInfo) || !psoInfo.hasCS))
+					continue;
+				if (callbacks->recordReplacementDispatch)
+					callbacks->recordReplacementDispatch();
+				dispatch.indirect->Execute(commandList);
+				continue;
+			}
 			if (!dispatch.groupsX || !dispatch.groupsY || !dispatch.groupsZ || !callbacks->dispatch)
 				continue;
 			if (callbacks->recordReplacementDispatch)

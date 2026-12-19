@@ -5802,6 +5802,83 @@ std::shared_ptr<const DX12IndirectCommand::Draw> DX12CaptureIndirectDraw(ID3D12D
 	return CaptureIndirectDrawFromResolvedSource(device, list, session, std::move(source), byteOffset, indexed, maxCount);
 }
 
+static std::shared_ptr<const DX12IndirectCommand::Draw> CaptureIndirectDispatchFromResolvedSource(
+	ID3D12Device *device, ID3D12GraphicsCommandList *list, DX12CustomComputeSession &session,
+	DX12ComputeBufferSource source, UINT byteOffset)
+{
+	if (!device || !list || !source.view.resource)
+		return {};
+	auto *storage = RecordingResources(list);
+	if (!storage)
+		return {};
+	auto signature = DX12GetComputeDispatchSignature(device);
+	if (!signature)
+		return {};
+	auto dispatch = std::make_shared<DX12IndirectCommand::Draw>();
+	dispatch->signature = signature;
+	DX12InternalReplayScope replay;
+	ID3D12Resource *sourceRes = source.view.resource.Get();
+	source.view.resource = DX12WrapperRuntimeUtils::UnwrapResource(source.view.resource.Get());
+	if (!storage->drawArguments.Capture(list, std::move(source), byteOffset, sizeof(D3D12_DISPATCH_ARGUMENTS), *dispatch, false))
+		return {};
+	dispatch->maxCount = 1;
+	Retain(list, session, sourceRes);
+	Retain(list, session, dispatch->arguments.Get());
+	Retain(list, session, dispatch->signature.Get());
+	return dispatch;
+}
+
+std::shared_ptr<const DX12IndirectCommand::Draw> DX12CaptureIndirectDispatchFromSnapshot(ID3D12Device *device,
+	ID3D12GraphicsCommandList *commandList, DX12CustomComputeSession &session, const DX12ComputeBufferSnapshot &sourceSnapshot,
+	UINT byteOffset)
+{
+	auto *list = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(commandList));
+	if (!list || (list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT && list->GetType() != D3D12_COMMAND_LIST_TYPE_COMPUTE) ||
+		!sourceSnapshot.resource)
+		return {};
+	DX12ComputeBufferSource source{
+		sourceSnapshot,
+		sourceSnapshot.immutableUpload ? D3D12_RESOURCE_STATE_GENERIC_READ : sourceSnapshot.readState
+	};
+	return CaptureIndirectDispatchFromResolvedSource(device, list, session, std::move(source), byteOffset);
+}
+
+std::shared_ptr<const DX12IndirectCommand::Draw> DX12CaptureIndirectDispatch(ID3D12Device *device,
+	ID3D12GraphicsCommandList *commandList, DX12CustomComputeSession &session, const std::wstring &name,
+	UINT byteOffset)
+{
+	auto *list = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(commandList));
+	if (!list || (list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT && list->GetType() != D3D12_COMMAND_LIST_TYPE_COMPUTE))
+		return {};
+	const auto resolvedRef = DX12ComputeResourceRef::Capture(name);
+	const auto key = SnapshotKey(resolvedRef.name);
+	DX12ComputeBufferSource source{};
+	const auto entry = session.writtenBuffers.find(key);
+	if (entry != session.writtenBuffers.end()) {
+		if (!entry->second->unconditionalWrite ||
+			FindBufferSnapshot(RecordingSnapshots(list, false), key, &session))
+			return {};
+		source = { entry->second->view, entry->second->state };
+	} else {
+		DX12ComputeBufferSnapshot localView;
+		bool publishToLaterDraws = false;
+		bool fullWrite = false;
+		if (RecordingBufferLayout(resolvedRef.name, true, localView, publishToLaterDraws, fullWrite)) {
+			const auto *st = DX12CommandListRuntime::GetStatePtrFast(list);
+			const auto *published = (publishToLaterDraws && st && st->recordingComputeResources) ?
+				FindPublishedRecordingBuffer(*st->recordingComputeResources, key) : nullptr;
+			if (!published || !*published)
+				return {};
+			source = { (*published)->view, (*published)->state };
+		} else {
+			if (!ResolveComputeBufferSource(device, resolvedRef.name, RecordingSnapshots(list, false), session, source) ||
+				!source.view.resource)
+				return {};
+		}
+	}
+	return CaptureIndirectDispatchFromResolvedSource(device, list, session, std::move(source), byteOffset);
+}
+
 std::shared_ptr<const DX12IndirectCommand::Draw> DX12CaptureDrawAuto(ID3D12Device *device,
 	ID3D12GraphicsCommandList *commandList, DX12CustomComputeSession &session,
 	D3D12_GPU_VIRTUAL_ADDRESS vb0Va, UINT vb0Size, UINT vb0Stride)

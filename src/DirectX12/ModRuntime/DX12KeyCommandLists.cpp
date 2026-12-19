@@ -318,6 +318,46 @@ bool DX12CommandListExecutor::RunKeyCommandPhase(const std::wstring &name, bool 
 				gfxBindings.streamOutputMask |= (1u << action.target.slot);
 			}
 			break;
+		case Kind::DispatchIndirect: {
+			std::array<uint32_t, 5> indirectArgs{};
+			if (action.argCount != 1 || !ResolveDx12CommandArguments(vm, action, indirectArgs))
+				break;
+			auto *exec = gpu.EnsureExecutor(vm.call);
+			if (!exec || !exec->mDevice || !exec->mCommandList)
+				break;
+			const auto *st = DX12CommandListRuntime::GetStatePtrFast(exec->mCommandList);
+			ID3D12PipelineState *activePso = st ? st->GamePipeline() : nullptr;
+			DX12PsoShaderInfo psoInfo{};
+			if (!activePso || !DX12GetPipelineStateShaderInfo(activePso, &psoInfo) || !psoInfo.hasCS)
+				break;
+			if (!exec->mComputeSession)
+				exec->mComputeSession = std::make_unique<DX12CustomComputeSession>();
+			std::wstring resolvedNamed = action.resource;
+			DX12ComputeBufferSnapshot slotSnap;
+			const DX12ComputeBufferSnapshot *explicitSnap = nullptr;
+			if (action.poolReference) {
+				if (!DX12ResolveGeneralPoolSlotName(action.poolReference->source, action.iniNamespace,
+						vm, generation, false, false, resolvedNamed))
+					break;
+			} else if (action.sourceTarget) {
+				Bunny::CommandListTarget srcTarget = *action.sourceTarget;
+				if (srcTarget.IsDynamicSlot()) {
+					uint32_t dynSlot = 0;
+					if (!DX12ResolveDynamicSlot(vm, srcTarget, action.iniNamespace, &dynSlot))
+						break;
+					srcTarget.slot = dynSlot;
+					srcTarget.slotExpression.clear();
+				}
+				if (!DX12ResolveIndirectSourceSlot(exec->mDevice, exec->mCommandList, exec->mComputeSession.get(),
+						&exec->mComputeResources, srcTarget, nullptr, slotSnap))
+					break;
+				explicitSnap = &slotSnap;
+			}
+			DX12ExecuteCallerDispatchIndirect(exec->mDevice, exec->mCommandList, *exec->mComputeSession,
+				exec->mComputeResources.empty() ? nullptr : &exec->mComputeResources, generation,
+				resolvedNamed, explicitSnap, indirectArgs[0]);
+			break;
+		}
 		default:
 			if (IsKeyGraphicsDraw(action.kind) && activeGraphicsShader) {
 				DX12ModIaReplacement::DrawCall draw;

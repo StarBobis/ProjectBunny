@@ -549,6 +549,7 @@ public:
 		UINT groupsX = 0;
 		UINT groupsY = 0;
 		UINT groupsZ = 0;
+		std::shared_ptr<const DX12IndirectCommand::Draw> indirect;
 	};
 	struct GameVertexBinding {
 		UINT slot = 0;

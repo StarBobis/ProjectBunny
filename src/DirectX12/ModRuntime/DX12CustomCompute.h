@@ -276,6 +276,12 @@ std::shared_ptr<const DX12IndirectCommand::Draw> DX12CaptureIndirectDraw(ID3D12D
 std::shared_ptr<const DX12IndirectCommand::Draw> DX12CaptureIndirectDrawFromSnapshot(ID3D12Device *device,
 	ID3D12GraphicsCommandList *list, DX12CustomComputeSession &session, const DX12ComputeBufferSnapshot &sourceSnapshot,
 	UINT byteOffset, bool indexed, std::optional<UINT> maxCount = std::nullopt);
+std::shared_ptr<const DX12IndirectCommand::Draw> DX12CaptureIndirectDispatch(ID3D12Device *device,
+	ID3D12GraphicsCommandList *list, DX12CustomComputeSession &session, const std::wstring &source,
+	UINT byteOffset);
+std::shared_ptr<const DX12IndirectCommand::Draw> DX12CaptureIndirectDispatchFromSnapshot(ID3D12Device *device,
+	ID3D12GraphicsCommandList *list, DX12CustomComputeSession &session, const DX12ComputeBufferSnapshot &sourceSnapshot,
+	UINT byteOffset);
 std::shared_ptr<const DX12IndirectCommand::Draw> DX12CaptureDrawAuto(ID3D12Device *device,
 	ID3D12GraphicsCommandList *list, DX12CustomComputeSession &session,
 	D3D12_GPU_VIRTUAL_ADDRESS vb0Va, UINT vb0Size, UINT vb0Stride);
