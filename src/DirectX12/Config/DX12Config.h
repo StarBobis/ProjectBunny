@@ -2703,6 +2703,11 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 			}
 		}
 		bool validDest = migoto::ValidVariableName(action->key);
+		if (!validDest && action->key.starts_with(L"$\\")) {
+			const auto leaf = action->key.rfind(L'\\');
+			if (leaf > 2 && migoto::ValidVariableName(L"$" + action->key.substr(leaf + 1)))
+				validDest = true;
+		}
 		if (!validDest) {
 			std::wstring poolName, poolIdx;
 			if (MigotoCommandVmUtils::ParsePoolVariableSyntax(action->key, poolName, poolIdx) &&

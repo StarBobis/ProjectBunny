@@ -6526,6 +6526,158 @@ void main() {
 	std::printf("PASS parity-h7-08-unbound-source-null-clear\n");
 }
 
+void TestH709NamespacedStoreParity(ID3D12Device *device)
+{
+	H7GpuContext ctx(device);
+	std::error_code ec;
+	const auto dir = std::filesystem::temp_directory_path() / "pb_dx12_h7_09_ns_store";
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir / L"sub", ec);
+
+	// 1. Parse-level checks: valid namespaced destination accepted, malformed rejected.
+	{
+		Bunny::CommandListAction okAction{};
+		H7Require(Bunny::MigotoCommandListParser::ParseActionFromEntry(
+			L"store", L"$\\ChildNs\\Result, ResourceData, 0", &okAction),
+			"H7-09 parse accepts store = $\\ChildNs\\Result");
+		H7Require(okAction.kind == Bunny::CommandListActionKind::StoreBufferFloat &&
+			okAction.key == L"$\\childns\\result",
+			"H7-09 parsed namespaced destination key normalized");
+
+		Bunny::CommandListAction nestedOk{};
+		H7Require(Bunny::MigotoCommandListParser::ParseActionFromEntry(
+			L"store", L"$\\sub\\child.ini\\val, ps-cb0, 1", &nestedOk),
+			"H7-09 parse accepts nested path namespace store destination");
+
+		Bunny::CommandListAction badEmptyLeaf{};
+		H7Require(!Bunny::MigotoCommandListParser::ParseActionFromEntry(
+			L"store", L"$\\ChildNs\\, ResourceData, 0", &badEmptyLeaf),
+			"H7-09 parse rejects empty leaf in namespaced store destination");
+
+		Bunny::CommandListAction badEmptyNs{};
+		H7Require(!Bunny::MigotoCommandListParser::ParseActionFromEntry(
+			L"store", L"$\\\\val, ResourceData, 0", &badEmptyNs),
+			"H7-09 parse rejects empty namespace in store destination");
+	}
+
+	// 2. Runtime WARP + Present & Draw execution storing into explicit and path-based namespaced globals.
+	const char *vsSrc = R"(
+struct VSOut { float4 pos : SV_Position; };
+VSOut main(uint vid : SV_VertexID) {
+	float2 p[3] = { float2(-1,-1), float2(-1,3), float2(3,-1) };
+	VSOut o; o.pos = float4(p[vid], 0, 1); return o;
+}
+)";
+	const char *psSrc = R"(
+cbuffer CB0 : register(b0) { float4 c0; };
+float4 main(float4 pos : SV_Position) : SV_Target { return c0; }
+)";
+	auto vsBlob = CompileH7Shader(vsSrc, "main", "vs_5_0");
+	auto psBlob = CompileH7Shader(psSrc, "main", "ps_5_0");
+	D3D12_ROOT_PARAMETER cbParam{};
+	cbParam.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+	cbParam.Descriptor = { 0, 0 };
+	cbParam.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+	D3D12_ROOT_SIGNATURE_DESC rsDesc{ 1, &cbParam, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+	ComPtr<ID3DBlob> rsBlob, rsErr;
+	H7CheckHr(D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, &rsErr), "H7-09 ser rs");
+	ComPtr<ID3D12RootSignature> rs;
+	H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(),
+		IID_PPV_ARGS(&rs)), "H7-09 create rs");
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+	pd.pRootSignature = rs.Get();
+	pd.VS = { vsBlob->GetBufferPointer(), vsBlob->GetBufferSize() };
+	pd.PS = { psBlob->GetBufferPointer(), psBlob->GetBufferSize() };
+	pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+	pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+	pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+	pd.SampleMask = UINT_MAX;
+	pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+	pd.NumRenderTargets = 1;
+	pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+	pd.SampleDesc.Count = 1;
+	ComPtr<ID3D12PipelineState> pso;
+	H7CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso)), "H7-09 create pso");
+	DX12PsoShaderInfo psoInfo{};
+	H7Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(pso.Get()), &psoInfo) && psoInfo.ps,
+		"H7-09 ps hash");
+
+	WriteH7TextFile(dir / L"sub" / L"child_ns.ini",
+		"namespace = child_ns\n"
+		"[Constants]\n"
+		"global $fromBuf = -1\n"
+		"global $fromCb = -1\n"
+		"global locked $locked = 77\n");
+	WriteH7TextFile(dir / L"sub" / L"path_child.ini",
+		"[Constants]\n"
+		"global $pathVal = -1\n");
+
+	const auto iniPath = dir / L"d3dx.ini";
+	{
+		std::ostringstream ini;
+		ini << "[Include]\n"
+			<< "include = sub\\child_ns.ini\n"
+			<< "include = sub\\path_child.ini\n"
+			<< "[ResourceBuf]\n"
+			<< "type = Buffer\n"
+			<< "data = R32_FLOAT 12.5 34.25 99.0 0.0\n"
+			<< "[ShaderOverrideH709]\n"
+			<< "hash = " << HexHash64(psoInfo.ps) << "\n"
+			<< "store = $\\Child_Ns\\FromBuf, ResourceBuf, 0\n"
+			<< "store = $\\child_ns\\fromCb, ps-cb0, 1\n"
+			<< "store = $\\child_ns\\locked, ResourceBuf, 2\n"
+			<< "store = $\\child_ns\\undeclared, ResourceBuf, 2\n"
+			<< "store = $\\sub\\path_child.ini\\pathVal, ResourceBuf, 1\n";
+		WriteH7TextFile(iniPath, ini.str());
+	}
+	LoadH7Ini(iniPath, "H7-09 load ini");
+
+	std::array<float, 64> cbData{};
+	cbData[0] = 3.0f; cbData[1] = 42.5f; cbData[2] = 0.0f; cbData[3] = 1.0f;
+	auto cbBuf = CreateH7UploadBuffer(ctx.wrappedDevice.Get(), 256, cbData.data());
+	auto rtvTex = CreateH7Texture2D(ctx.wrappedDevice.Get(), 4, 4, DXGI_FORMAT_R8G8B8A8_UNORM,
+		D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+	D3D12_DESCRIPTOR_HEAP_DESC rtvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	ComPtr<ID3D12DescriptorHeap> rtvHeap;
+	H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHd, IID_PPV_ARGS(&rtvHeap)), "H7-09 rtv heap");
+	const auto rtvHandle = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+	ctx.wrappedDevice->CreateRenderTargetView(rtvTex.Get(), nullptr, rtvHandle);
+
+	D3D12_VIEWPORT vp{ 0.0f, 0.0f, 4.0f, 4.0f, 0.0f, 1.0f };
+	D3D12_RECT sc{ 0, 0, 4, 4 };
+	ctx.Reset();
+	ctx.list->OMSetRenderTargets(1, &rtvHandle, FALSE, nullptr);
+	ctx.list->RSSetViewports(1, &vp);
+	ctx.list->RSSetScissorRects(1, &sc);
+	ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	ctx.list->SetGraphicsRootSignature(rs.Get());
+	ctx.list->SetGraphicsRootConstantBufferView(0, cbBuf->GetGPUVirtualAddress());
+	ctx.list->SetPipelineState(pso.Get());
+	ctx.list->DrawInstanced(3, 1, 0, 0);
+	ctx.ExecuteAndWait();
+
+	H7Require(MigotoCommandVmUtils::LookupVariable({}, L"$\\child_ns\\frombuf") == 12.5,
+		"H7-09 store = $\\child_ns\\frombuf wrote buffer float 12.5");
+	H7Require(MigotoCommandVmUtils::LookupVariable({}, L"$\\child_ns\\fromcb") == 42.5,
+		"H7-09 store = $\\child_ns\\fromcb wrote ps-cb0 float 42.5");
+	H7Require(MigotoCommandVmUtils::LookupVariable({}, L"$\\child_ns\\locked") == 77.0,
+		"H7-09 store = $\\child_ns\\locked preserved const global");
+	bool missingUndeclared = false;
+	MigotoCommandVmUtils::LookupVariable({}, L"$\\child_ns\\undeclared", nullptr, &missingUndeclared);
+	H7Require(missingUndeclared, "H7-09 store into undeclared namespaced global did not create it");
+	H7Require(MigotoCommandVmUtils::LookupVariable({}, L"$\\sub\\path_child.ini\\pathval") == 34.25,
+		"H7-09 store = $\\sub\\path_child.ini\\pathval wrote path-namespaced global 34.25");
+
+	ctx.DumpDebugMessages();
+	H7Require(ctx.debugErrorCount == 0, "H7-09 WARP namespaced store had 0 debug errors");
+
+	ReloadEmptyH7Ini(dir);
+	DX12HotPathState::Update();
+	std::filesystem::remove_all(dir, ec);
+
+	std::printf("PASS parity-h7-09-namespaced-store\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -6633,6 +6785,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-08-unbound-source-null-clear") == 0) {
 		TestH708UnboundSourceNullClearParity(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-09-namespaced-store") == 0) {
+		TestH709NamespacedStoreParity(device);
 		return true;
 	}
 	return false;
