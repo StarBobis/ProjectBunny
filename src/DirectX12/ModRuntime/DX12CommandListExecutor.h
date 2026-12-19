@@ -1144,8 +1144,16 @@ public:
 		for (const auto &barrier : mReplacement->uavIaBarriers) {
 			if (!barrier.resource)
 				continue;
+			if (barrier.iaState == D3D12_RESOURCE_STATE_UNORDERED_ACCESS ||
+				(barrier.iaState & (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))) {
+				state->uavIaBarriers.push_back(barrier);
+				continue;
+			}
+			const auto desc = barrier.resource->GetDesc();
+			if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+				continue;
 			const UINT64 baseVa = barrier.resource->GetGPUVirtualAddress();
-			const UINT64 endVa = baseVa + barrier.resource->GetDesc().Width;
+			const UINT64 endVa = baseVa + desc.Width;
 			bool referenced = state->hasIndexBuffer &&
 				state->indexBuffer.BufferLocation >= baseVa &&
 				state->indexBuffer.BufferLocation < endVa;
@@ -1631,11 +1639,257 @@ public:
 		srvDesc.Buffer.Flags = useRaw ? D3D12_BUFFER_SRV_FLAG_RAW : D3D12_BUFFER_SRV_FLAG_NONE;
 		mDevice->CreateShaderResourceView(snap.resource.Get(), &srvDesc, heap->GetCPUDescriptorHandleForHeapStart());
 		auto view = std::make_shared<DX12TextureView>(mDevice, snap.resource.Get(), srvDesc, heap.Get(), 0);
+		if (ID3D12Resource *rawSrvRes = DX12WrapperRuntimeUtils::UnwrapResource(snap.resource.Get());
+			rawSrvRes && snap.readState == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
+			const D3D12_RESOURCE_STATES srvReadState = target.stage == Bunny::CommandListShaderStage::Pixel ?
+				D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+			mReplacement->RetainResource(rawSrvRes);
+			mReplacement->AddUavIaBarrier(rawSrvRes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, srvReadState);
+		}
 		QueueGraphicsSrv(target, label.empty() ? L"<buf_srv>" : label, view);
 		observedDynamicCommandState = true;
 		MarkChanged();
 		return true;
 	}
+
+	static bool BuildGraphicsTextureUavDesc(const D3D12_RESOURCE_DESC &desc, DXGI_FORMAT viewFormat,
+		D3D12_UNORDERED_ACCESS_VIEW_DESC &outDesc)
+	{
+		outDesc = {};
+		DXGI_FORMAT fmt = viewFormat != DXGI_FORMAT_UNKNOWN ? viewFormat : desc.Format;
+		if (fmt == DXGI_FORMAT_UNKNOWN)
+			return false;
+		const DXGI_FORMAT typed = DX12TypelessToTypedRtvFormat(fmt);
+		if (typed != DXGI_FORMAT_UNKNOWN)
+			fmt = typed;
+		outDesc.Format = fmt;
+		switch (desc.Dimension) {
+		case D3D12_RESOURCE_DIMENSION_TEXTURE1D:
+			if (desc.DepthOrArraySize > 1) {
+				outDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1DARRAY;
+				outDesc.Texture1DArray.MipSlice = 0;
+				outDesc.Texture1DArray.FirstArraySlice = 0;
+				outDesc.Texture1DArray.ArraySize = desc.DepthOrArraySize;
+			} else {
+				outDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1D;
+				outDesc.Texture1D.MipSlice = 0;
+			}
+			return true;
+		case D3D12_RESOURCE_DIMENSION_TEXTURE2D:
+			if (desc.SampleDesc.Count > 1)
+				return false;
+			if (desc.DepthOrArraySize > 1) {
+				outDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+				outDesc.Texture2DArray.MipSlice = 0;
+				outDesc.Texture2DArray.FirstArraySlice = 0;
+				outDesc.Texture2DArray.ArraySize = desc.DepthOrArraySize;
+				outDesc.Texture2DArray.PlaneSlice = 0;
+			} else {
+				outDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+				outDesc.Texture2D.MipSlice = 0;
+				outDesc.Texture2D.PlaneSlice = 0;
+			}
+			return true;
+		case D3D12_RESOURCE_DIMENSION_TEXTURE3D:
+			outDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+			outDesc.Texture3D.MipSlice = 0;
+			outDesc.Texture3D.FirstWSlice = 0;
+			outDesc.Texture3D.WSize = desc.DepthOrArraySize;
+			return true;
+		default:
+			return false;
+		}
+	}
+
+	bool ApplyGraphicsUavNull(const Bunny::CommandListTarget &target)
+	{
+		if (!mDevice || !mCommandList || !mReplacement)
+			return false;
+		if (target.kind != Bunny::CommandListTargetKind::UnorderedAccessView || !Bunny::IsGraphicsShaderStage(target.stage))
+			return false;
+		const auto visibility = DX12ShaderStageAccess(target.stage).first;
+		std::vector<DX12CurrentShaderResourceBinding> bindings;
+		if (!DX12BindingTracker::GetCurrentShaderResourceBindingsByRegister(
+				mCommandList, false, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, target.slot, 0, &bindings,
+				DX12ShaderStageAccess(target.stage).second))
+			return false;
+		bool applied = false;
+		std::vector<DX12DrawSrvPatchRequest> tableRequests;
+		for (const auto &binding : bindings) {
+			if (binding.shaderVisibility != D3D12_SHADER_VISIBILITY_ALL && binding.shaderVisibility != visibility)
+				continue;
+			if (binding.rootDescriptor) {
+				std::erase_if(mGraphicsRootCbvPatches, [&](const auto &p) {
+					return p.rootParameterIndex == binding.rootParameterIndex && p.isUav;
+				});
+				continue;
+			}
+			if (!DX12DrawSrvReplacementUtils::BindingCanBePatched(binding))
+				continue;
+			Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
+			if (!DX12DrawTextureSrvViewUtils::CreateSrvHeap(mDevice, heap.GetAddressOf()))
+				continue;
+			D3D12_UNORDERED_ACCESS_VIEW_DESC nullUav{};
+			if (binding.hasDescriptor && binding.descriptor.hasResourceDesc &&
+				binding.descriptor.resourceDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
+				BuildGraphicsTextureUavDesc(binding.descriptor.resourceDesc,
+					static_cast<DXGI_FORMAT>(binding.descriptor.viewFormat), nullUav)) {
+				// Matched the bound texture's UAV dimension/format for clean typed null descriptor.
+			} else {
+				nullUav.Format = DXGI_FORMAT_R32_TYPELESS;
+				nullUav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+				nullUav.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+			}
+			mDevice->CreateUnorderedAccessView(nullptr, nullptr, &nullUav, heap->GetCPUDescriptorHandleForHeapStart());
+			D3D12_SHADER_RESOURCE_VIEW_DESC dummyDesc{};
+			auto uavView = std::make_shared<DX12TextureView>(mDevice, nullptr, dummyDesc, heap.Get(), 0);
+			DX12DrawSrvReplacementUtils::AddOrReplaceRequest(binding, uavView, L"null", false, "uav", &tableRequests);
+			applied = true;
+		}
+		if (!tableRequests.empty())
+			DX12DrawSrvReplacementUtils::QueueRequests(tableRequests, &WritableOrderedSrvPatches());
+		if (applied) {
+			observedDynamicCommandState = true;
+			MarkChanged();
+		}
+		return applied;
+	}
+
+	bool ApplyGraphicsUavBufferSnapshot(
+		const Bunny::CommandListTarget &target,
+		const DX12ComputeBufferSnapshot &snap,
+		bool rawView,
+		const std::wstring &label)
+	{
+		if (!mDevice || !mCommandList || !mReplacement || !snap.resource || !snap.byteWidth)
+			return false;
+		if (target.kind != Bunny::CommandListTargetKind::UnorderedAccessView || !Bunny::IsGraphicsShaderStage(target.stage))
+			return false;
+		ID3D12Resource *rawRes = DX12WrapperRuntimeUtils::UnwrapResource(snap.resource.Get());
+		if (!rawRes)
+			return false;
+		const auto resDesc = rawRes->GetDesc();
+		if (resDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+			!(resDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+			return false;
+		const auto visibility = DX12ShaderStageAccess(target.stage).first;
+		std::vector<DX12CurrentShaderResourceBinding> bindings;
+		if (!DX12BindingTracker::GetCurrentShaderResourceBindingsByRegister(
+				mCommandList, false, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, target.slot, 0, &bindings,
+				DX12ShaderStageAccess(target.stage).second))
+			return false;
+		const bool useRaw = rawView || snap.rawView;
+		const UINT stride = useRaw ? 4u : (snap.structureStride ? snap.structureStride : (snap.stride ? snap.stride : 4u));
+		if (!stride || snap.resourceOffset % stride != 0)
+			return false;
+		const UINT elements = static_cast<UINT>((std::min)(snap.byteWidth / stride, UINT64{UINT_MAX}));
+		if (!elements)
+			return false;
+		const D3D12_GPU_VIRTUAL_ADDRESS gpuVa = rawRes->GetGPUVirtualAddress() + snap.resourceOffset;
+		bool applied = false;
+		std::vector<DX12DrawSrvPatchRequest> tableRequests;
+		for (const auto &binding : bindings) {
+			if (binding.shaderVisibility != D3D12_SHADER_VISIBILITY_ALL && binding.shaderVisibility != visibility)
+				continue;
+			if (binding.rootDescriptor) {
+				auto it = std::find_if(mGraphicsRootCbvPatches.begin(), mGraphicsRootCbvPatches.end(),
+					[&](const auto &p) { return p.rootParameterIndex == binding.rootParameterIndex; });
+				if (it == mGraphicsRootCbvPatches.end()) {
+					mGraphicsRootCbvPatches.push_back({ binding.rootParameterIndex, gpuVa, binding.gpuVirtualAddress, rawRes, true });
+				} else {
+					it->gpuVa = gpuVa;
+					it->retainedResource = rawRes;
+					it->isUav = true;
+				}
+				applied = true;
+			} else if (DX12DrawSrvReplacementUtils::BindingCanBePatched(binding)) {
+				Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
+				if (!DX12DrawTextureSrvViewUtils::CreateSrvHeap(mDevice, heap.GetAddressOf()))
+					continue;
+				D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
+				uavDesc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+				uavDesc.Format = useRaw ? DXGI_FORMAT_R32_TYPELESS : snap.format;
+				uavDesc.Buffer.FirstElement = snap.resourceOffset / stride;
+				uavDesc.Buffer.NumElements = elements;
+				uavDesc.Buffer.StructureByteStride = (!useRaw && snap.format == DXGI_FORMAT_UNKNOWN) ? stride : 0;
+				uavDesc.Buffer.Flags = useRaw ? D3D12_BUFFER_UAV_FLAG_RAW : D3D12_BUFFER_UAV_FLAG_NONE;
+				mDevice->CreateUnorderedAccessView(rawRes, nullptr, &uavDesc, heap->GetCPUDescriptorHandleForHeapStart());
+				D3D12_SHADER_RESOURCE_VIEW_DESC dummyDesc{};
+				auto uavView = std::make_shared<DX12TextureView>(mDevice, rawRes, dummyDesc, heap.Get(), 0);
+				DX12DrawSrvReplacementUtils::AddOrReplaceRequest(binding, uavView, label.empty() ? L"<buf_uav>" : label, false, "uav", &tableRequests);
+				applied = true;
+			}
+		}
+		if (!tableRequests.empty())
+			DX12DrawSrvReplacementUtils::QueueRequests(tableRequests, &WritableOrderedSrvPatches());
+		if (applied) {
+			mReplacement->RetainResource(rawRes);
+			mReplacement->AddUavIaBarrier(rawRes, snap.readState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+			observedDynamicCommandState = true;
+			MarkChanged();
+		}
+		return applied;
+	}
+
+	bool ApplyGraphicsUavTexture(
+		const Bunny::CommandListTarget &target,
+		ID3D12Resource *resource,
+		DXGI_FORMAT viewFormat,
+		D3D12_RESOURCE_STATES restingState,
+		const std::wstring &label)
+	{
+		if (!mDevice || !mCommandList || !mReplacement || !resource)
+			return false;
+		if (target.kind != Bunny::CommandListTargetKind::UnorderedAccessView || !Bunny::IsGraphicsShaderStage(target.stage))
+			return false;
+		ID3D12Resource *rawRes = DX12WrapperRuntimeUtils::UnwrapResource(resource);
+		if (!rawRes)
+			return false;
+		const auto resDesc = rawRes->GetDesc();
+		if (resDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
+			!(resDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+			return false;
+		D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
+		if (!BuildGraphicsTextureUavDesc(resDesc, viewFormat, uavDesc))
+			return false;
+		const auto visibility = DX12ShaderStageAccess(target.stage).first;
+		std::vector<DX12CurrentShaderResourceBinding> bindings;
+		if (!DX12BindingTracker::GetCurrentShaderResourceBindingsByRegister(
+				mCommandList, false, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, target.slot, 0, &bindings,
+				DX12ShaderStageAccess(target.stage).second))
+			return false;
+		bool applied = false;
+		std::vector<DX12DrawSrvPatchRequest> tableRequests;
+		for (const auto &binding : bindings) {
+			if (binding.shaderVisibility != D3D12_SHADER_VISIBILITY_ALL && binding.shaderVisibility != visibility)
+				continue;
+			if (!DX12DrawSrvReplacementUtils::BindingCanBePatched(binding))
+				continue;
+			Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
+			if (!DX12DrawTextureSrvViewUtils::CreateSrvHeap(mDevice, heap.GetAddressOf()))
+				continue;
+			mDevice->CreateUnorderedAccessView(rawRes, nullptr, &uavDesc, heap->GetCPUDescriptorHandleForHeapStart());
+			D3D12_SHADER_RESOURCE_VIEW_DESC dummyDesc{};
+			auto uavView = std::make_shared<DX12TextureView>(mDevice, rawRes, dummyDesc, heap.Get(), 0);
+			DX12DrawSrvReplacementUtils::AddOrReplaceRequest(binding, uavView, label.empty() ? L"<tex_uav>" : label, false, "uav", &tableRequests);
+			applied = true;
+		}
+		if (!tableRequests.empty())
+			DX12DrawSrvReplacementUtils::QueueRequests(tableRequests, &WritableOrderedSrvPatches());
+		if (applied) {
+			mReplacement->RetainResource(rawRes);
+			mReplacement->AddUavIaBarrier(rawRes, restingState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+			observedDynamicCommandState = true;
+			MarkChanged();
+		}
+		return applied;
+	}
+
+	bool ApplyGraphicsUavNamedResource(
+		const Bunny::CommandListTarget &target,
+		const std::wstring &resourceName,
+		bool preserveSrvOnNull,
+		bool rawView);
 
 	bool ApplySetDescriptorResourceAction(
 		const Bunny::CommandListTarget &target,
@@ -1705,6 +1959,12 @@ public:
 			} else if (preserveSrvOnNull && !MigotoIniCommandListUtils::EqualsI(ref.view, L"null")) {
 				return true;
 			}
+		}
+		const bool graphicsUav = target.kind == Bunny::CommandListTargetKind::UnorderedAccessView &&
+			Bunny::IsGraphicsShaderStage(target.stage);
+		bool appliedGraphicsUav = false;
+		if (graphicsUav && mReplacement && mDevice && mCommandList) {
+			appliedGraphicsUav = ApplyGraphicsUavNamedResource(target, resourceName, preserveSrvOnNull, rawView);
 		}
 		const bool graphicsSrv = target.kind == Bunny::CommandListTargetKind::ShaderResource &&
 			Bunny::IsGraphicsShaderStage(target.stage);
@@ -1813,6 +2073,7 @@ public:
 						snap.stride = 4;
 						snap.immutableUpload = loaded->uavResource == nullptr;
 						snap.immutableCpuBytes = loaded->uavResource ? nullptr : loaded->immutableCpuBytes;
+						snap.readState = loaded->uavResource ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_GENERIC_READ;
 						haveSnap = true;
 					}
 				}
@@ -1826,7 +2087,7 @@ public:
 				mDevice, mCommandList, target, source, assigned, &selectedName, graphicsSrv)) {
 			if (graphicsSrv && !preserveSrvOnNull)
 				unbind();
-			return false;
+			return appliedGraphicsUav;
 		}
 		auto &stored = mShaderResourceOverrideBindingsByTarget[cacheKey];
 		stored = std::move(assigned);
@@ -6362,6 +6623,8 @@ public:
 				ApplyGraphicsCbvSnapshot(target, snap, regionSrc);
 			} else if (target.kind == Bunny::CommandListTargetKind::ShaderResource) {
 				ApplyGraphicsBufferSrvSnapshot(target, snap, rawView, regionSrc);
+			} else if (target.kind == Bunny::CommandListTargetKind::UnorderedAccessView) {
+				ApplyGraphicsUavBufferSnapshot(target, snap, rawView, regionSrc);
 			}
 			return;
 		}
@@ -6453,6 +6716,8 @@ public:
 						ApplyGraphicsCbvSnapshot(dstSlot, snap, action.value);
 					else if (dstSlot.kind == Bunny::CommandListTargetKind::ShaderResource)
 						ApplyGraphicsBufferSrvSnapshot(dstSlot, snap, rawView || snap.rawView, action.value);
+					else if (dstSlot.kind == Bunny::CommandListTargetKind::UnorderedAccessView)
+						ApplyGraphicsUavBufferSnapshot(dstSlot, snap, rawView || snap.rawView, action.value);
 				};
 				if (src.IsRange()) {
 					uint32_t srcFirst = 0, srcCount = 0;
@@ -6620,6 +6885,8 @@ public:
 							ApplyGraphicsCbvSnapshot(target, snap, action.value);
 						else if (target.kind == Bunny::CommandListTargetKind::ShaderResource)
 							ApplyGraphicsBufferSrvSnapshot(target, snap, rawView || snap.rawView, action.value);
+						else if (target.kind == Bunny::CommandListTargetKind::UnorderedAccessView)
+							ApplyGraphicsUavBufferSnapshot(target, snap, rawView || snap.rawView, action.value);
 						return;
 					}
 				}
@@ -6630,6 +6897,26 @@ public:
 					ReadGraphicsTexture(*action.sourceTarget, single, action.sourceCopy, action.iniNamespace);
 					RememberCustomComputeTexture(target, std::move(single), action.preserveSrvOnNull);
 				}
+				return;
+			}
+			if (target.kind == Bunny::CommandListTargetKind::UnorderedAccessView && Bunny::IsGraphicsShaderStage(target.stage)) {
+				std::shared_ptr<const DX12TextureView> single;
+				if (ReadGraphicsTexture(*action.sourceTarget, single, action.sourceCopy, action.iniNamespace) &&
+					single && single->resource) {
+					D3D12_RESOURCE_STATES restState = DX12ModTextureReadState;
+					if (single->gameAllocation) {
+						restState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+						if (const auto *st = mCommandList ? DX12CommandListRuntime::GetStatePtrFast(mCommandList) : nullptr) {
+							D3D12_RESOURCE_STATES obs{};
+							if (st->capturedTextureStates.Find(single->gameAllocation, 0, obs))
+								restState = obs;
+						}
+					}
+					if (ApplyGraphicsUavTexture(target, single->resource.Get(), single->desc.Format, restState, action.value))
+						return;
+				}
+				if (!action.preserveSrvOnNull)
+					ApplyGraphicsUavNull(target);
 				return;
 			}
 			std::shared_ptr<const DX12TextureView> single;

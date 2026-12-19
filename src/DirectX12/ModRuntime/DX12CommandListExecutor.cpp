@@ -135,6 +135,74 @@ const D3D12_INDEX_BUFFER_VIEW *DX12CommandListExecutor::IndexViewForRegion(
 	return ObservedIndexView(ObservedGameIa(mCommandList));
 }
 
+bool DX12CommandListExecutor::ApplyGraphicsUavNamedResource(
+	const Bunny::CommandListTarget &target,
+	const std::wstring &resourceName,
+	bool preserveSrvOnNull,
+	bool rawView)
+{
+	const auto stripped = Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(resourceName);
+	bool wasLocal = false;
+	const auto localResolved = ResolveLocalResourceAlias(stripped, &wasLocal);
+	const auto ref = wasLocal
+		? (!MigotoIniCommandListUtils::EqualsI(localResolved, L"null")
+			? DX12ComputeResourceRef::Capture(localResolved)
+			: DX12ComputeResourceRef{ stripped, L"null" })
+		: DX12ComputeResourceRef::Capture(resourceName);
+	if (MigotoIniCommandListUtils::EqualsI(ref.name, L"null")) {
+		if (!preserveSrvOnNull || MigotoIniCommandListUtils::EqualsI(ref.view, L"null"))
+			ApplyGraphicsUavNull(target);
+		return true;
+	}
+	if (mComputeSession) {
+		const auto key = Bunny::IniDocumentText::ToLower(ref.name);
+		if (const auto it = mComputeSession->snapshots.find(key);
+			it != mComputeSession->snapshots.end() && it->second.resource &&
+			(it->second.resource->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) {
+			if (ApplyGraphicsUavBufferSnapshot(target, it->second, rawView || it->second.rawView, ref.name))
+				return true;
+		}
+	}
+	{
+		std::shared_ptr<const DX12TextureView> rwTexView;
+		EnsurePersistentRwTexture(mDevice, ref.name, &rwTexView);
+		if (rwTexView && rwTexView->resource) {
+			if (ApplyGraphicsUavTexture(target, rwTexView->resource.Get(), rwTexView->desc.Format,
+					DX12ModTextureReadState, ref.name))
+				return true;
+		}
+	}
+	{
+		DX12ComputeBufferSnapshot snap;
+		bool haveBuf = false;
+		{
+			if (const auto loaded = EnsureLoadedResourceForPreSkin(mDevice, ref.name);
+				loaded && loaded->resource && loaded->allowBufferUav) {
+				if (EnsureResourceUavLocked(mDevice, mCommandList, loaded.Get(), loaded->stride, 0, true,
+						nullptr, loaded->format, rawView || loaded->allowRawBuffer) &&
+					loaded->uavResource && loaded->uavByteWidth) {
+					snap.resource = loaded->uavResource;
+					snap.byteWidth = loaded->uavByteWidth;
+					snap.stride = loaded->uavStride ? loaded->uavStride : 4u;
+					snap.structureStride = (!loaded->uavRaw && loaded->uavFormat == DXGI_FORMAT_UNKNOWN) ? snap.stride : 0u;
+					snap.format = loaded->uavFormat;
+					snap.rawView = loaded->uavRaw;
+					snap.readState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+					haveBuf = true;
+				}
+			}
+		}
+		if (haveBuf && snap.resource) {
+			DX12MarkLoadedUavWritePending(mCommandList, snap.resource.Get());
+			if (ApplyGraphicsUavBufferSnapshot(target, snap, rawView || snap.rawView, ref.name))
+				return true;
+		}
+	}
+	if (!preserveSrvOnNull)
+		ApplyGraphicsUavNull(target);
+	return false;
+}
+
 const D3D12_VERTEX_BUFFER_VIEW *DX12CommandListExecutor::VertexViewForRegion(
 	unsigned slot, ID3D12Resource *&allocation, D3D12_RESOURCE_STATES *allocationState) const
 {

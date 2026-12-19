@@ -385,6 +385,7 @@ public:
 		D3D12_GPU_VIRTUAL_ADDRESS gpuVa = 0;
 		D3D12_GPU_VIRTUAL_ADDRESS originalGpuVa = 0;
 		Microsoft::WRL::ComPtr<ID3D12Resource> retainedResource;
+		bool isUav = false;
 	};
 
 	std::shared_ptr<const OutputOverrideState> outputOverride;
@@ -419,11 +420,18 @@ public:
 
 	void AddUavIaBarrier(ID3D12Resource *resource, D3D12_RESOURCE_STATES restingState, D3D12_RESOURCE_STATES iaState)
 	{
-		if (!resource || restingState == iaState)
+		if (!resource)
+			return;
+		const bool isUavTarget = iaState == D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+		if (restingState == iaState && !isUavTarget)
 			return;
 		for (auto &existing : uavIaBarriers) {
 			if (existing.resource.Get() == resource) {
-				existing.iaState |= iaState;
+				if (isUavTarget) {
+					existing.iaState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+				} else if (existing.iaState != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
+					existing.iaState |= iaState;
+				}
 				return;
 			}
 		}

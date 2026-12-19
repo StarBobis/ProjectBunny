@@ -161,6 +161,13 @@ private:
 
 void DX12ZeroStreamOutputCounter(ID3D12GraphicsCommandList *list, ID3D12Resource *counter);
 
+struct DX12RootDescriptorRestore
+{
+	UINT rootParameterIndex = 0;
+	D3D12_GPU_VIRTUAL_ADDRESS originalGpuVa = 0;
+	bool isUav = false;
+};
+
 class DX12CallerPipelineScope
 {
 public:
@@ -250,9 +257,12 @@ public:
 			for (const auto &patch : draw->graphicsRootCbvPatches) {
 				if (patch.retainedResource)
 					DX12RetainRecordedPipelineObject(list, state, patch.retainedResource.Get());
-				list->SetGraphicsRootConstantBufferView(patch.rootParameterIndex, patch.gpuVa);
+				if (patch.isUav)
+					list->SetGraphicsRootUnorderedAccessView(patch.rootParameterIndex, patch.gpuVa);
+				else
+					list->SetGraphicsRootConstantBufferView(patch.rootParameterIndex, patch.gpuVa);
 				if (patch.originalGpuVa)
-					restoreRootCbvs.push_back({ patch.rootParameterIndex, patch.originalGpuVa });
+					restoreRootCbvs.push_back({ patch.rootParameterIndex, patch.originalGpuVa, patch.isUav });
 			}
 		}
 		if (draw && draw->scissorEnable.has_value()) {
@@ -406,8 +416,12 @@ public:
 			restoreFallbackOutputs->Bind(commandList);
 		if (!exitBarriers.empty())
 			commandList->ResourceBarrier(static_cast<UINT>(exitBarriers.size()), exitBarriers.data());
-		for (const auto &[rootParam, origVa] : restoreRootCbvs)
-			commandList->SetGraphicsRootConstantBufferView(rootParam, origVa);
+		for (const auto &r : restoreRootCbvs) {
+			if (r.isUav)
+				commandList->SetGraphicsRootUnorderedAccessView(r.rootParameterIndex, r.originalGpuVa);
+			else
+				commandList->SetGraphicsRootConstantBufferView(r.rootParameterIndex, r.originalGpuVa);
+		}
 		if (restoreViewports && originalViewportCount > 0)
 			commandList->RSSetViewports(originalViewportCount, originalViewports.data());
 		if (restoreScissors && originalScissorCount > 0) {
@@ -445,7 +459,7 @@ private:
 	UINT originalViewportCount = 0;
 	std::array<D3D12_VIEWPORT, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> originalViewports{};
 	bool restoreViewports = false;
-	std::vector<std::pair<UINT, D3D12_GPU_VIRTUAL_ADDRESS>> restoreRootCbvs;
+	std::vector<DX12RootDescriptorRestore> restoreRootCbvs;
 	std::optional<DX12CallerOutputScope> outputScope;
 	std::optional<DX12OutputViews> restoreFallbackOutputs;
 	std::array<D3D12_STREAM_OUTPUT_BUFFER_VIEW, D3D12_SO_BUFFER_SLOT_COUNT> originalSoViews{};
@@ -535,9 +549,17 @@ public:
 		if (const auto *st = DX12CommandListRuntime::GetStatePtrFast(commandList); st && st->inRenderPass)
 			return;
 		std::vector<D3D12_RESOURCE_BARRIER> transitions;
-		transitions.reserve(barriers.size());
+		transitions.reserve(barriers.size() * 2);
 		for (const auto &entry : barriers) {
-			if (!entry.resource || entry.restingState == entry.iaState)
+			if (!entry.resource)
+				continue;
+			if (!toIa && entry.iaState == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
+				D3D12_RESOURCE_BARRIER uav{};
+				uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+				uav.UAV.pResource = entry.resource.Get();
+				transitions.push_back(uav);
+			}
+			if (entry.restingState == entry.iaState)
 				continue;
 			D3D12_RESOURCE_BARRIER b = {};
 			b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -1195,8 +1217,12 @@ public:
 										}
 									}
 								}
-								for (const auto &patch : cbvPatches)
-									list->SetGraphicsRootConstantBufferView(patch.rootParameterIndex, patch.gpuVa);
+								for (const auto &patch : cbvPatches) {
+									if (patch.isUav)
+										list->SetGraphicsRootUnorderedAccessView(patch.rootParameterIndex, patch.gpuVa);
+									else
+										list->SetGraphicsRootConstantBufferView(patch.rootParameterIndex, patch.gpuVa);
+								}
 							}
 							if (deferredSrvBatch)
 								DX12ModBindOrderedDrawBatch(list, *deferredSrvBatch, 0);
@@ -2523,7 +2549,7 @@ public:
 
 		const bool modifiesIaBindings = replacement->hasIndexBuffer ||
 			!replacement->vertexBuffers.empty() || replacement->nullVertexBufferMask != 0 ||
-			replacement->hasPerDrawIaOverride;
+			replacement->hasPerDrawIaOverride || !replacement->uavIaBarriers.empty();
 		const bool hasDrawSrvPatches = !replacement->drawSrvPatches.empty();
 		const bool orderedSrvPatches = originalHasOrderedSrvs || std::any_of(replacement->draws.begin(), replacement->draws.end(),
 			[hasDrawSrvPatches](const auto &draw) {
@@ -2723,10 +2749,11 @@ public:
 			replacement->streamOutputOverride.reset();
 			replacement->viewportOverride.reset();
 			replacement->graphicsRootCbvPatches.clear();
+			replacement->uavIaBarriers.clear();
 			DX12ModRunPostShaderOverrideReplacement(
 				commandList, runtimeState.pipelineState, iaState, draw.Parameters(), replacement);
 			const bool hasPostIa = replacement->hasIndexBuffer || !replacement->vertexBuffers.empty() ||
-				replacement->nullVertexBufferMask != 0;
+				replacement->nullVertexBufferMask != 0 || !replacement->uavIaBarriers.empty();
 			const bool hasPostDraws = !replacement->draws.empty() || !replacement->gameShaders.empty();
 			if (!replacement->dispatches.empty())
 				drawExecutor.ExecuteDispatches(*replacement);
@@ -2915,7 +2942,7 @@ public:
 		}
 
 		const bool modifiesIaBindings = replacement.hasIndexBuffer ||
-			!replacement.vertexBuffers.empty();
+			!replacement.vertexBuffers.empty() || !replacement.uavIaBarriers.empty();
 		const DX12ActiveIaState *restoreIa = &runtimeState.ia;
 		DX12ActiveIaState redirectedIa;
 		// Keep this gate aligned with the dynamic Execute path above. The resize
@@ -2981,7 +3008,7 @@ public:
 		}
 
 		const bool modifiesIaBindings = replacement.hasIndexBuffer ||
-			!replacement.vertexBuffers.empty();
+			!replacement.vertexBuffers.empty() || !replacement.uavIaBarriers.empty();
 		if (modifiesIaBindings && !runtimeState->staticTemplateIaApplied) {
 			runtimeState->staticTemplateSavedIa = runtimeState->ia;
 			// Share ownership with the caller's snapshot: the drawDecision

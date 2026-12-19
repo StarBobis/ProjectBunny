@@ -5108,6 +5108,13 @@ bool DX12CaptureBoundSlotBufferSnapshot(ID3D12Device *device, ID3D12GraphicsComm
 			}
 			if (!ref.name.empty() && _wcsicmp(ref.name.c_str(), L"null") != 0) {
 				const auto resolved = gResourceAliases.HasAny() ? gResourceAliases.Resolve(ref.name) : ref.name;
+				if (rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_UAV) {
+					if (const auto loaded = EnsureLoadedResourceForPreSkin(device, resolved);
+						loaded && loaded->allowBufferUav && !loaded->uavResource) {
+						EnsureResourceUavLocked(device, list, loaded.Get(), loaded->stride, 0, true,
+							nullptr, loaded->format, ref.rawView || loaded->allowRawBuffer);
+					}
+				}
 				DX12ComputeBufferSource bufSrc;
 				if (ResolveComputeBufferSource(device, resolved, RecordingSnapshots(list, false), session, bufSrc) &&
 					bufSrc.view.resource && bufSrc.view.byteWidth) {

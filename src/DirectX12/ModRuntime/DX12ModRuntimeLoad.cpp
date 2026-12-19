@@ -1967,10 +1967,12 @@ static RecordingRequirements FindRecordingRequirements(const Bunny::CommandListM
 			// Dispatch cannot write graphics slots, but a resource assignment can read them via ref.
 			if (allowGraphicsWrite &&
 				(action.kind == Bunny::CommandListActionKind::SetShaderResource ||
-				 action.kind == Bunny::CommandListActionKind::SetConstantBuffer) &&
+				 action.kind == Bunny::CommandListActionKind::SetConstantBuffer ||
+				 action.kind == Bunny::CommandListActionKind::SetUnorderedAccessView) &&
 				Bunny::IsGraphicsShaderStage(action.target.stage)) {
 				result.bindingProperties |= DX12GraphicsSrvTableAccess;
 				if (action.kind == Bunny::CommandListActionKind::SetConstantBuffer ||
+					action.kind == Bunny::CommandListActionKind::SetUnorderedAccessView ||
 					action.poolReference || action.sourceTarget || action.target.IsRange() ||
 					action.bufferRegion ||
 					Bunny::HasCopyOption(action.copyOptions, Bunny::ResourceCopyOptionFlags::RawView) ||
