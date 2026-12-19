@@ -6336,8 +6336,42 @@ bool DX12ResolveIndirectSourceSlot(ID3D12Device *device, ID3D12GraphicsCommandLi
 		outSnapshot.byteWidth = thisInfo->bufferBytes ?
 			(std::min)(desc.Width - (std::min)(thisInfo->bufferOffset, desc.Width), thisInfo->bufferBytes) :
 			(thisInfo->bufferOffset < desc.Width ? desc.Width - thisInfo->bufferOffset : 0);
+		if (thisInfo->structureStride) {
+			outSnapshot.stride = thisInfo->structureStride;
+			outSnapshot.structureStride = thisInfo->structureStride;
+		} else if (thisInfo->viewFormat == DXGI_FORMAT_R32_TYPELESS) {
+			outSnapshot.stride = 4;
+			outSnapshot.format = DXGI_FORMAT_R32_TYPELESS;
+			outSnapshot.rawView = true;
+		} else if (thisInfo->viewFormat != DXGI_FORMAT_UNKNOWN) {
+			const UINT fs = migoto::DxgiFormatSize(thisInfo->viewFormat);
+			outSnapshot.stride = fs ? fs : 4u;
+			outSnapshot.format = thisInfo->viewFormat;
+		} else {
+			outSnapshot.stride = 4;
+		}
 		outSnapshot.immutableUpload = isResourceUpload(thisInfo->resource);
-		outSnapshot.readState = thisInfo->hasFallbackState ? thisInfo->fallbackState : D3D12_RESOURCE_STATE_GENERIC_READ;
+		D3D12_RESOURCE_STATES readState = thisInfo->hasFallbackState ?
+			thisInfo->fallbackState : D3D12_RESOURCE_STATE_GENERIC_READ;
+		if (outSnapshot.immutableUpload) {
+			readState = D3D12_RESOURCE_STATE_GENERIC_READ;
+		} else {
+			auto *nativeRes = DX12WrapperRuntimeUtils::UnwrapResource(thisInfo->resource);
+			bool resolvedTrackedState = false;
+			if (runtime) {
+				if (const auto known = runtime->computeBufferStates.find(nativeRes);
+					known != runtime->computeBufferStates.end()) {
+					readState = known->second.state;
+					resolvedTrackedState = true;
+				}
+			}
+			if (!resolvedTrackedState && thisInfo->descriptorSummary && thisInfo->descriptorSummary->hasCurrentState) {
+				readState = static_cast<D3D12_RESOURCE_STATES>(thisInfo->descriptorSummary->currentState);
+			}
+		}
+		outSnapshot.readState = readState;
+		outSnapshot.writableRegionRef = !outSnapshot.immutableUpload &&
+			(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
 		return outSnapshot.byteWidth > 0;
 	}
 	if (target.kind == Bunny::CommandListTargetKind::IndexBuffer ||

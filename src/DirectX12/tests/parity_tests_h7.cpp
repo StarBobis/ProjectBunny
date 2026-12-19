@@ -8167,6 +8167,377 @@ void TestH714KeyPresetFixesParity(IDXGIFactory4 *factory, ID3D12Device *device)
 	std::printf("PASS parity-h7-14-key-preset-fixes\n");
 }
 
+void TestH715ComputeOverridesAndCustomShaderParity(ID3D12Device *device)
+{
+	const auto dir = std::filesystem::temp_directory_path() / L"dx12_h7_15_compute_parity";
+	std::error_code ec;
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir / L"submod", ec);
+
+	H7GpuContext ctx(device);
+
+	// 1. Game compute shader (reads t0, writes u0) + two distinct game compute shaders for duplicate/indirect tests.
+	const char *gameCsSrc =
+		"Buffer<float> gIn : register(t0);\n"
+		"RWBuffer<float> gOut : register(u0);\n"
+		"[numthreads(1,1,1)] void main() { gOut[0] = gIn[0] + 1.0f; }\n";
+	const char *gameCsAutoSrc =
+		"Buffer<float> gIn : register(t0);\n"
+		"RWBuffer<float> gOut : register(u0);\n"
+		"[numthreads(1,1,1)] void main() { gOut[0] = gIn[0] + 2.0f; }\n";
+	auto gameCsBlob = CompileH7Shader(gameCsSrc, "main", "cs_5_0");
+	auto gameCsAutoBlob = CompileH7Shader(gameCsAutoSrc, "main", "cs_5_0");
+
+	D3D12_DESCRIPTOR_RANGE csRanges[2]{};
+	csRanges[0] = { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0 };
+	csRanges[1] = { D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 1 };
+	D3D12_ROOT_PARAMETER csRp{};
+	csRp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	csRp.DescriptorTable = { 2, csRanges };
+	D3D12_ROOT_SIGNATURE_DESC csRsd{ 1, &csRp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+	ComPtr<ID3DBlob> csRsBlob, csRsErr;
+	H7CheckHr(D3D12SerializeRootSignature(&csRsd, D3D_ROOT_SIGNATURE_VERSION_1, &csRsBlob, &csRsErr), "H7-15 serialize CS RS");
+	ComPtr<ID3D12RootSignature> csRs;
+	H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, csRsBlob->GetBufferPointer(), csRsBlob->GetBufferSize(), IID_PPV_ARGS(&csRs)), "H7-15 create CS RS");
+
+	auto makeCsPso = [&](ID3DBlob *blob) {
+		D3D12_COMPUTE_PIPELINE_STATE_DESC cd{};
+		cd.pRootSignature = csRs.Get();
+		cd.CS = { blob->GetBufferPointer(), blob->GetBufferSize() };
+		ComPtr<ID3D12PipelineState> pso;
+		H7CheckHr(ctx.wrappedDevice->CreateComputePipelineState(&cd, IID_PPV_ARGS(&pso)), "H7-15 create CS PSO");
+		return pso;
+	};
+	auto psoGameCs = makeCsPso(gameCsBlob.Get());
+	auto psoGameCsAuto = makeCsPso(gameCsAutoBlob.Get());
+
+	DX12PsoShaderInfo infoGameCs{}, infoGameCsAuto{};
+	H7Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(psoGameCs.Get()), &infoGameCs) && infoGameCs.cs, "H7-15 cs hash");
+	H7Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(psoGameCsAuto.Get()), &infoGameCsAuto) && infoGameCsAuto.cs, "H7-15 csAuto hash");
+	H7Require(infoGameCs.cs != infoGameCsAuto.cs, "H7-15 distinct CS hashes");
+
+	// Graphics PSO to test [TextureOverride*] -> run = CustomShaderFromTo with cs-t0 = this and child store = ..., this, 0.
+	const char *gfxVsSrc =
+		"float4 main(uint id : SV_VertexID) : SV_Position {\n"
+		"  float2 p[3] = { float2(-1,-1), float2(-1,3), float2(3,-1) };\n"
+		"  return float4(p[id], 0, 1);\n"
+		"}\n";
+	const char *gfxPsSrc =
+		"Buffer<float> t0 : register(t0);\n"
+		"float4 main() : SV_Target { return float4(t0[0], 0, 0, 1); }\n";
+	auto gfxVsBlob = CompileH7Shader(gfxVsSrc, "main", "vs_5_0");
+	auto gfxPsBlob = CompileH7Shader(gfxPsSrc, "main", "ps_5_0");
+	D3D12_DESCRIPTOR_RANGE gfxSrvRange{ D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0 };
+	D3D12_ROOT_PARAMETER gfxRp{};
+	gfxRp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	gfxRp.DescriptorTable = { 1, &gfxSrvRange };
+	gfxRp.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+	D3D12_ROOT_SIGNATURE_DESC gfxRsd{ 1, &gfxRp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+	ComPtr<ID3DBlob> gfxRsBlob, gfxRsErr;
+	H7CheckHr(D3D12SerializeRootSignature(&gfxRsd, D3D_ROOT_SIGNATURE_VERSION_1, &gfxRsBlob, &gfxRsErr), "H7-15 serialize GFX RS");
+	ComPtr<ID3D12RootSignature> gfxRs;
+	H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, gfxRsBlob->GetBufferPointer(), gfxRsBlob->GetBufferSize(), IID_PPV_ARGS(&gfxRs)), "H7-15 create GFX RS");
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC gpd{};
+	gpd.pRootSignature = gfxRs.Get();
+	gpd.VS = { gfxVsBlob->GetBufferPointer(), gfxVsBlob->GetBufferSize() };
+	gpd.PS = { gfxPsBlob->GetBufferPointer(), gfxPsBlob->GetBufferSize() };
+	gpd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+	gpd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+	gpd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+	gpd.SampleMask = UINT_MAX;
+	gpd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+	gpd.NumRenderTargets = 1;
+	gpd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+	gpd.SampleDesc.Count = 1;
+	ComPtr<ID3D12PipelineState> psoGfx;
+	H7CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&gpd, IID_PPV_ARGS(&psoGfx)), "H7-15 create GFX PSO");
+	DX12PsoShaderInfo infoGfx{};
+	H7Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(psoGfx.Get()), &infoGfx) && infoGfx.ps, "H7-15 gfx ps hash");
+
+	// Custom compute shaders written to disk.
+	WriteH7TextFile(dir / L"cs_write_77.hlsl",
+		"RWBuffer<float> u0 : register(u0);\n"
+		"[numthreads(1,1,1)] void main() { u0[0] = 77.5f; }\n");
+	WriteH7TextFile(dir / L"cs_double_this.hlsl",
+		"Buffer<float> t0 : register(t0);\n"
+		"RWBuffer<float> u0 : register(u0);\n"
+		"[numthreads(1,1,1)] void main() { u0[0] = t0[0] * 2.0f; }\n");
+
+	// Create game buffers: inBuf (16B, float 12.25f) and outBuf (16B UAV) + indirect dispatch args buffer (1,1,1).
+	auto makeDefaultBuf = [&](UINT64 size, D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES initState) {
+		D3D12_HEAP_PROPERTIES hp{ D3D12_HEAP_TYPE_DEFAULT };
+		D3D12_RESOURCE_DESC d{};
+		d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+		d.Width = size;
+		d.Height = 1;
+		d.DepthOrArraySize = 1;
+		d.MipLevels = 1;
+		d.SampleDesc.Count = 1;
+		d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+		d.Flags = flags;
+		ComPtr<ID3D12Resource> b;
+		H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, initState, nullptr, IID_PPV_ARGS(&b)),
+			"H7-15 create default buffer");
+		return b;
+	};
+	const float initIn[4] = { 12.25f, 0.0f, 0.0f, 0.0f };
+	auto upIn = CreateH7UploadBuffer(ctx.wrappedDevice.Get(), 16, initIn);
+	auto inBuf = makeDefaultBuf(16, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+	auto outBuf = makeDefaultBuf(16, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+	const UINT dispArgs[3] = { 1, 1, 1 };
+	auto upArgs = CreateH7UploadBuffer(ctx.wrappedDevice.Get(), 12, dispArgs);
+	auto argBuf = makeDefaultBuf(16, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+	{
+		ctx.Reset();
+		ctx.list->CopyBufferRegion(inBuf.Get(), 0, upIn.Get(), 0, 16);
+		ctx.list->CopyBufferRegion(argBuf.Get(), 0, upArgs.Get(), 0, 12);
+		D3D12_RESOURCE_BARRIER bs[2]{};
+		bs[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		bs[0].Transition = { inBuf.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE };
+		bs[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		bs[1].Transition = { argBuf.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT };
+		ctx.list->ResourceBarrier(2, bs);
+		ctx.ExecuteAndWait();
+	}
+
+	// Descriptor heap for compute (t0 = inBuf, u0 = outBuf) and graphics (t0 = inBuf).
+	D3D12_DESCRIPTOR_HEAP_DESC hd{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+	ComPtr<ID3D12DescriptorHeap> descHeap;
+	H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&descHeap)), "H7-15 desc heap");
+	const UINT inc = ctx.wrappedDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+	auto cpu0 = descHeap->GetCPUDescriptorHandleForHeapStart();
+	auto cpu1 = D3D12_CPU_DESCRIPTOR_HANDLE{ cpu0.ptr + inc };
+	D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+	srvDesc.Format = DXGI_FORMAT_R32_FLOAT;
+	srvDesc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+	srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	srvDesc.Buffer = { 0, 4, 0, D3D12_BUFFER_SRV_FLAG_NONE };
+	ctx.wrappedDevice->CreateShaderResourceView(inBuf.Get(), &srvDesc, cpu0);
+	D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
+	uavDesc.Format = DXGI_FORMAT_R32_FLOAT;
+	uavDesc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+	uavDesc.Buffer = { 0, 4, 0, 0, D3D12_BUFFER_UAV_FLAG_NONE };
+	ctx.wrappedDevice->CreateUnorderedAccessView(outBuf.Get(), nullptr, &uavDesc, cpu1);
+
+	auto rt = CreateH7Texture2D(ctx.wrappedDevice.Get(), 4, 4, DXGI_FORMAT_R8G8B8A8_UNORM,
+		D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+	D3D12_DESCRIPTOR_HEAP_DESC rtvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	ComPtr<ID3D12DescriptorHeap> rtvHeap;
+	H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHd, IID_PPV_ARGS(&rtvHeap)), "H7-15 rtv heap");
+	auto rtvH = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+	ctx.wrappedDevice->CreateRenderTargetView(rt.Get(), nullptr, rtvH);
+
+	D3D12_INDIRECT_ARGUMENT_DESC indArg{};
+	indArg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+	D3D12_COMMAND_SIGNATURE_DESC sigDesc{};
+	sigDesc.ByteStride = 12;
+	sigDesc.NumArgumentDescs = 1;
+	sigDesc.pArgumentDescs = &indArg;
+	ComPtr<ID3D12CommandSignature> cmdSig;
+	H7CheckHr(ctx.wrappedDevice->CreateCommandSignature(&sigDesc, nullptr, IID_PPV_ARGS(&cmdSig)), "H7-15 cmd sig");
+
+	// Submod namespaced INI testing ResourceNsBuf->size inside ExecuteIndirect validComputeExpr.
+	WriteH7TextFile(dir / L"submod" / L"ns.ini",
+		"namespace = submod\n"
+		"[ResourceNsBuf]\n"
+		"type = Buffer\n"
+		"format = R32_FLOAT\n"
+		"stride = 4\n"
+		"data = R32_FLOAT 1.0 2.0 3.0 4.0\n"
+		"[CommandListNsIndirect]\n"
+		"$ns_buf_sz = ResourceNsBuf->size\n");
+
+	const auto iniPath = dir / L"d3dx.ini";
+	{
+		std::ostringstream ini;
+		ini << "[Include]\n"
+			<< "include = submod\\ns.ini\n"
+			<< "[Rendering]\n"
+			<< "auto_check_texture_slots = cs-t0\n"
+			<< "[Constants]\n"
+			<< "global $cs_srv_stored = 0\n"
+			<< "global $cs_stored = 0\n"
+			<< "global $cs_pass = 1\n"
+			<< "global $dup_pa = 0\n"
+			<< "global $dup_pb = 0\n"
+			<< "global $ps_named_sz = 0\n"
+			<< "global $ns_buf_sz = 0\n"
+			<< "global $auto_cs_hits = 0\n"
+			<< "global $this_doubled = 0\n"
+			<< "global $child_this_stored = 0\n"
+			<< "[ResourcePs-Foo]\n"
+			<< "type = Buffer\n"
+			<< "format = R32_FLOAT\n"
+			<< "stride = 4\n"
+			<< "data = R32_FLOAT 5.0 6.0\n"
+			<< "[ResourceModSrc]\n"
+			<< "type = Buffer\n"
+			<< "format = R32_FLOAT\n"
+			<< "stride = 4\n"
+			<< "data = R32_FLOAT 33.25\n"
+			<< "[ResourceModUav]\n"
+			<< "type = RWBuffer\n"
+			<< "format = R32_FLOAT\n"
+			<< "array = 4\n"
+			<< "[ResourceThisOut]\n"
+			<< "type = RWBuffer\n"
+			<< "format = R32_FLOAT\n"
+			<< "data = R32_FLOAT 0.0 0.0 0.0 0.0\n"
+			<< "[CustomShaderStoreFromModUav]\n"
+			<< "cs = cs_write_77.hlsl\n"
+			<< "cs-t0 = ResourceModSrc\n"
+			<< "cs-u0 = ResourceModUav\n"
+			<< "if $cs_pass == 1\n"
+			<< "  dispatch = 1, 1, 1\n"
+			<< "  store = $cs_srv_stored, cs-t0, 0\n"
+			<< "else\n"
+			<< "  store = $cs_stored, cs-u0, 0\n"
+			<< "endif\n"
+			<< "[CommandListChildFromCs]\n"
+			<< "store = $child_this_stored, this, 0\n"
+			<< "[CustomShaderFromTo]\n"
+			<< "cs = cs_double_this.hlsl\n"
+			<< "cs-t0 = this\n"
+			<< "cs-u0 = ResourceThisOut\n"
+			<< "dispatch = 1, 1, 1\n"
+			<< "run = CommandListChildFromCs\n"
+			// Duplicate compute ShaderOverrides sharing hash infoGameCs.cs with independent branch locals + validComputeExpr checks
+			<< "[ShaderOverrideCompDupA]\n"
+			<< "hash = " << HexHash64(infoGameCs.cs) << "\n"
+			<< "allow_duplicate_hash = true\n"
+			<< "if 1\n"
+			<< "  local $a = 11\n"
+			<< "  post $dup_pa = $a\n"
+			<< "endif\n"
+			<< "$ps_named_sz = ResourcePs-Foo->size\n"
+			<< "run = CommandList\\submod\\NsIndirect\n"
+			<< "run = CustomShaderStoreFromModUav\n"
+			<< "[ShaderOverrideCompDupB]\n"
+			<< "hash = " << HexHash64(infoGameCs.cs) << "\n"
+			<< "allow_duplicate_hash = true\n"
+			<< "if 1\n"
+			<< "  local $b = 22\n"
+			<< "  post $dup_pb = $b\n"
+			<< "endif\n"
+			// Auto-check compute TextureOverride matching 16-byte inBuf on cs-t0 during ExecuteIndirect!
+			<< "[TextureOverrideAutoCs]\n"
+			<< "match_type = Buffer\n"
+			<< "match_byte_width = 16\n"
+			<< "if draw_type == 9\n"
+			<< "  $auto_cs_hits = $auto_cs_hits + 1\n"
+			<< "endif\n"
+			<< "if draw_type == 3\n"
+			<< "  run = CustomShaderFromTo\n"
+			<< "endif\n"
+			<< "[ShaderOverrideGfxThis]\n"
+			<< "hash = " << HexHash64(infoGfx.ps) << "\n"
+			<< "checktextureoverride = ps-t0\n";
+		WriteH7TextFile(iniPath, ini.str());
+	}
+	LoadH7Ini(iniPath, "H7-15 load compute parity ini");
+	DX12HotPathState::Update();
+
+	auto getG = [](const wchar_t *n) { return MigotoCommandVmUtils::LookupVariable({}, n); };
+	ID3D12DescriptorHeap *heaps[] = { descHeap.Get() };
+
+	// Test A: ExecuteIndirect on psoGameCs -> verifies validComputeExpr (ResourcePs-Foo->size & namespaced ResourceNsBuf->size),
+	//         duplicate ShaderOverride local merge ($dup_pa == 11, $dup_pb == 22), and CustomShader store from cs-u0 ($cs_stored == 77.5)!
+	ctx.Reset();
+	ctx.list->SetComputeRootSignature(csRs.Get());
+	ctx.list->SetDescriptorHeaps(1, heaps);
+	ctx.list->SetComputeRootDescriptorTable(0, descHeap->GetGPUDescriptorHandleForHeapStart());
+	ctx.list->SetPipelineState(psoGameCs.Get());
+	ctx.list->ExecuteIndirect(cmdSig.Get(), 1, argBuf.Get(), 0, nullptr, 0);
+	ctx.ExecuteAndWait();
+	DX12ReadbackPublishReady();
+
+	H7Require(getG(L"$ps_named_sz") == 8.0, "H7-15 ExecuteIndirect validComputeExpr did not false-positive on ResourcePs-Foo->size");
+	H7Require(getG(L"$ns_buf_sz") == 16.0, "H7-15 ExecuteIndirect validComputeExpr resolved namespaced ResourceNsBuf->size");
+	H7Require(getG(L"$dup_pa") == 11.0 && getG(L"$dup_pb") == 22.0,
+		"H7-15 duplicate compute ShaderOverrides preserved both branch locals without slot collision");
+	H7Require(getG(L"$cs_srv_stored") == 33.25,
+		"H7-15 StoreBufferFloat inside compute CustomShader read executor.mComputeResources cs-t0 (33.25)");
+
+	// Pass 2 on a fresh command list after ResourceModUav submission: reads cs-u0 = 77.5 from executor.mComputeResources!
+	MigotoCommandVmUtils::SetGlobal(L"$cs_pass", 2.0);
+	ctx.Reset();
+	ctx.list->SetComputeRootSignature(csRs.Get());
+	ctx.list->SetDescriptorHeaps(1, heaps);
+	ctx.list->SetComputeRootDescriptorTable(0, descHeap->GetGPUDescriptorHandleForHeapStart());
+	ctx.list->SetPipelineState(psoGameCs.Get());
+	ctx.list->ExecuteIndirect(cmdSig.Get(), 1, argBuf.Get(), 0, nullptr, 0);
+	ctx.ExecuteAndWait();
+	DX12ReadbackPublishReady();
+	H7Require(getG(L"$cs_stored") == 77.5,
+		"H7-15 StoreBufferFloat inside compute CustomShader read submitted executor.mComputeResources cs-u0 (77.5)");
+
+	// Test B: ExecuteIndirect on psoGameCsAuto (NO ShaderOverride for this CS, ONLY auto_check_texture_slots = 1!)
+	MigotoCommandVmUtils::SetGlobal(L"$auto_cs_hits", 0.0);
+	ctx.Reset();
+	ctx.list->SetComputeRootSignature(csRs.Get());
+	ctx.list->SetDescriptorHeaps(1, heaps);
+	ctx.list->SetComputeRootDescriptorTable(0, descHeap->GetGPUDescriptorHandleForHeapStart());
+	ctx.list->SetPipelineState(psoGameCsAuto.Get());
+	ctx.list->ExecuteIndirect(cmdSig.Get(), 1, argBuf.Get(), 0, nullptr, 0);
+	ctx.ExecuteAndWait();
+	H7Require(getG(L"$auto_cs_hits") >= 1.0,
+		"H7-15 ExecuteIndirect honored auto_check_texture_slots on cs-t0 without a direct ShaderOverride");
+
+	// Test C: Graphics draw triggering [TextureOverrideAutoCs] -> run = CustomShaderFromTo -> cs-t0 = this + child store = ..., this, 0
+	const D3D12_VIEWPORT vp{ 0, 0, 4, 4, 0, 1 };
+	const D3D12_RECT sc{ 0, 0, 4, 4 };
+	ctx.Reset();
+	ctx.list->OMSetRenderTargets(1, &rtvH, FALSE, nullptr);
+	ctx.list->RSSetViewports(1, &vp);
+	ctx.list->RSSetScissorRects(1, &sc);
+	ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	ctx.list->SetGraphicsRootSignature(gfxRs.Get());
+	ctx.list->SetDescriptorHeaps(1, heaps);
+	ctx.list->SetGraphicsRootDescriptorTable(0, descHeap->GetGPUDescriptorHandleForHeapStart());
+	ctx.list->SetPipelineState(psoGfx.Get());
+	ctx.list->DrawInstanced(3, 1, 0, 0);
+	ctx.ExecuteAndWait();
+	DX12ReadbackPublishReady();
+
+	H7Require(getG(L"$child_this_stored") == 12.25,
+		"H7-15 RunCustomCompute forwarded mCurrentThisMatch to child CommandList store = ..., this, 0");
+	// Verify ResourceThisOut written by cs_double_this.hlsl reading cs-t0 = this (12.25 * 2 = 24.5) via GPU readback.
+	{
+		auto loaded = EnsureLoadedResourceForPreSkin(device, L"ResourceThisOut");
+		H7Require(loaded && loaded->uavResource, "H7-15 ResourceThisOut UAV allocated");
+		auto rb = CreateH7ReadbackBuffer(device, 16);
+		ctx.Reset();
+		D3D12_RESOURCE_BARRIER b{};
+		b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		b.Transition = { loaded->uavResource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE };
+		ctx.list->ResourceBarrier(1, &b);
+		ctx.list->CopyBufferRegion(rb.Get(), 0, loaded->uavResource, 0, 16);
+		b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+		b.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+		ctx.list->ResourceBarrier(1, &b);
+		ctx.ExecuteAndWait();
+		D3D12_RANGE rng{ 0, 4 }, empty{};
+		void *mapped = nullptr;
+		H7CheckHr(rb->Map(0, &rng, &mapped), "H7-15 map ResourceThisOut readback");
+		float outVal = 0.0f;
+		std::memcpy(&outVal, mapped, sizeof(float));
+		rb->Unmap(0, &empty);
+		H7Require(outVal == 24.5f, "H7-15 RunCustomCompute bound buffer `this` to cs-t0 and computed 12.25 * 2 = 24.5");
+	}
+
+	ctx.DumpDebugMessages();
+	H7Require(ctx.debugErrorCount == 0, "H7-15 WARP compute override & CustomShader test had 0 debug errors");
+
+	ReloadEmptyH7Ini(dir);
+	DX12HotPathState::Update();
+	std::filesystem::remove_all(dir, ec);
+
+	std::printf("PASS parity-h7-15-compute-overrides-and-customshader\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -8298,6 +8669,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-14-key-preset-fixes") == 0) {
 		TestH714KeyPresetFixesParity(factory, device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-15-compute-overrides-and-customshader") == 0) {
+		TestH715ComputeOverridesAndCustomShaderParity(device);
 		return true;
 	}
 	return false;

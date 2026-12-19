@@ -124,21 +124,32 @@ bool IsIndirectComputeValid(const std::wstring &key, const Bunny::CommandListAct
 		if (!Vm::ExpressionParser::ValidSyntax(expr, fullCtx))
 			return false;
 		const auto lower = Bunny::IniDocumentText::ToLower(expr);
+		const auto isIdent = [](wchar_t ch) {
+			return iswalnum(ch) || ch == L'_' || ch == L'\\' || ch == L'.';
+		};
 		for (const std::wstring_view bad : { L"ps-", L"vs-", L"hs-", L"ds-", L"gs-" }) {
-			if (lower.find(bad) != std::wstring::npos)
-				return false;
+			size_t pos = lower.find(bad);
+			while (pos != std::wstring::npos) {
+				if (pos == 0 || !isIdent(lower[pos - 1]))
+					return false;
+				pos = lower.find(bad, pos + bad.size());
+			}
 		}
 		if (lower == L"vs" || lower == L"hs" || lower == L"ds" || lower == L"gs" || lower == L"ps")
 			return false;
 		size_t arrow = lower.find(L"->");
 		while (arrow != std::wstring::npos) {
 			size_t start = arrow;
-			while (start > 0 && (iswalnum(lower[start - 1]) || lower[start - 1] == L'_' ||
-					lower[start - 1] == L'\\' || lower[start - 1] == L'.'))
+			while (start > 0 && isIdent(lower[start - 1]))
 				--start;
 			const std::wstring target = lower.substr(start, arrow - start);
-			if (target.starts_with(L"resource") && !ini.FindSection(expr.substr(start, arrow - start).c_str()))
-				return false;
+			if (target.starts_with(L"resource")) {
+				const std::wstring rawTarget = expr.substr(start, arrow - start);
+				const std::wstring scoped = Bunny::MigotoCommandListParserText::ResolveResourceReference(
+					rawTarget, action->iniNamespace);
+				if (!ini.FindSection(scoped.c_str()) && !ini.FindSection(rawTarget.c_str()))
+					return false;
+			}
 			arrow = lower.find(L"->", arrow + 2);
 		}
 		return true;
@@ -584,6 +595,33 @@ const std::wstring *FindRoot(const DX12DispatchPrograms &programs, const std::ws
 		programs.proxyDestinations.contains(it->first);
 	return active ? &it->first : nullptr;
 }
+void MergeIndirectList(DX12IndirectList &dst, const DX12IndirectList &src)
+{
+	dst.indirectScalar &= src.indirectScalar;
+	dst.indirectValid &= src.indirectValid;
+	dst.hasLateLocals |= src.hasLateLocals;
+	uint32_t maxSlot = dst.sectionLocalSlot;
+	for (const auto &a : dst.pre)
+		maxSlot = (std::max)(maxSlot, a.branchLocalSlot);
+	for (const auto &a : dst.post)
+		maxSlot = (std::max)(maxSlot, a.branchLocalSlot);
+	const auto appendShifted = [&](std::vector<Bunny::CommandListAction> &out,
+		const std::vector<Bunny::CommandListAction> &in) {
+		for (auto action : in) {
+			if (action.branchLocalSlot) {
+				if (src.sectionLocalSlot && action.branchLocalSlot == src.sectionLocalSlot && dst.sectionLocalSlot)
+					action.branchLocalSlot = dst.sectionLocalSlot;
+				else
+					action.branchLocalSlot += maxSlot;
+			}
+			out.push_back(std::move(action));
+		}
+	};
+	if (!dst.sectionLocalSlot && src.sectionLocalSlot)
+		dst.sectionLocalSlot = src.sectionLocalSlot + maxSlot;
+	appendShifted(dst.pre, src.pre);
+	appendShifted(dst.post, src.post);
+}
 }
 
 std::shared_ptr<const DX12DispatchPrograms> DX12CompileDispatchPrograms(
@@ -632,16 +670,10 @@ std::shared_ptr<const DX12DispatchPrograms> DX12CompileDispatchPrograms(
 		const auto primaryKey = Bunny::IniDocumentText::ToLower(group.section);
 		for (size_t i = 1; i < group.mergedSections.size(); ++i) {
 			const auto siblingKey = Bunny::IniDocumentText::ToLower(group.mergedSections[i]);
-			if (const auto sibIt = programs->lists.find(siblingKey); sibIt != programs->lists.end()) {
-				auto &dst = programs->lists[primaryKey];
-				dst.pre.insert(dst.pre.end(), sibIt->second.pre.begin(), sibIt->second.pre.end());
-				dst.post.insert(dst.post.end(), sibIt->second.post.begin(), sibIt->second.post.end());
-			}
-			if (const auto sibG = programs->graphics.find(siblingKey); sibG != programs->graphics.end()) {
-				auto &dst = programs->graphics[primaryKey];
-				dst.pre.insert(dst.pre.end(), sibG->second.pre.begin(), sibG->second.pre.end());
-				dst.post.insert(dst.post.end(), sibG->second.post.begin(), sibG->second.post.end());
-			}
+			if (const auto sibIt = programs->lists.find(siblingKey); sibIt != programs->lists.end())
+				MergeIndirectList(programs->lists[primaryKey], sibIt->second);
+			if (const auto sibG = programs->graphics.find(siblingKey); sibG != programs->graphics.end())
+				MergeIndirectList(programs->graphics[primaryKey], sibG->second);
 		}
 	}
 	// The cs line declares the independent pipeline. Only reachable compute
@@ -843,11 +875,12 @@ void DX12RunIndirectDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12
 	const DX12SimulateContext &state, UINT64 argumentOffset, const std::function<void()> &issueGame)
 {
 	const auto *regex = plan.LinkedRegex(state.boundExplicitStages);
-	if (!plan.direct && (!regex || regex->roots.empty())) {
+	const bool hasAutoCheck = plan.textureRules && !plan.textureRules->autoCheckComputeSlots.empty();
+	if (!plan.direct && (!regex || regex->roots.empty()) && !hasAutoCheck) {
 		issueGame();
 		return;
 	}
-	if (plan.directIndirectScalar && (!regex || regex->indirectScalar)) {
+	if (!hasAutoCheck && plan.directIndirectScalar && (!regex || regex->indirectScalar)) {
 		const auto phase = [&](bool post, const auto &frameFor, const auto &assign) {
 			const auto run = [&](const std::wstring *root) {
 				return Bunny::RunPhasedCommandList(plan.programs->lists, *root, post, frameFor,
@@ -1072,7 +1105,7 @@ static void RunDispatchCommandsInternal(const DX12DispatchCommandPlan &plan, ID3
 		case Kind::StoreBufferFloat: {
 			auto &executor = recording.Executor(vm.call);
 			DX12StoreBufferFloat(executor.mDevice, list, executor.mComputeSession.get(), plan.generation, vm, action,
-				nullptr, &callerResources);
+				nullptr, shader ? &executor.mComputeResources : &callerResources);
 			break;
 		}
 		case Kind::ClearUav:

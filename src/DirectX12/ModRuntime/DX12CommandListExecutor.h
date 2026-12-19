@@ -3514,6 +3514,20 @@ public:
 		return ResolveDx12Dispatch(vm, action, groups) && DispatchCustomShader(spec, groups, vm.localIniParams, generation);
 	}
 
+	bool CaptureComputeSourceBufferSnapshot(const Bunny::CommandListTarget &srcTarget, DX12ComputeBufferSnapshot &snap)
+	{
+		if (srcTarget.kind == Bunny::CommandListTargetKind::This) {
+			Microsoft::WRL::ComPtr<ID3D12Resource> retainedThis;
+			DX12ThisTargetInfo thisInfo{};
+			std::wstring thisAlias;
+			return ResolveCurrentThisInfo(retainedThis, thisInfo, thisAlias) &&
+				DX12ResolveIndirectSourceSlot(mDevice, mCommandList, mComputeSession.get(),
+					&mComputeResources, srcTarget, &thisInfo, snap);
+		}
+		return DX12CaptureBoundSlotBufferSnapshot(
+			mDevice, mCommandList, srcTarget, &mComputeResources, *mComputeSession, snap);
+	}
+
 	__declspec(noinline) bool RunCustomCompute(const Bunny::CommandListConfig &list, bool includePost, bool *outCompleted = nullptr, int depth = 0)
 	{
 		if (outCompleted)
@@ -3704,8 +3718,7 @@ public:
 									if (!mComputeSession)
 										mComputeSession = std::make_unique<DX12CustomComputeSession>();
 									DX12ComputeBufferSnapshot snap;
-									const bool hasSnap = DX12CaptureBoundSlotBufferSnapshot(
-										mDevice, mCommandList, srcTarget, &mComputeResources, *mComputeSession, snap);
+									const bool hasSnap = CaptureComputeSourceBufferSnapshot(srcTarget, snap);
 									std::shared_ptr<const DX12TextureView> texView;
 									const bool allowTexture = action.target.kind == Bunny::CommandListTargetKind::ShaderResource;
 									if (!hasSnap && allowTexture)
@@ -3763,7 +3776,7 @@ public:
 								if (!mComputeSession)
 									mComputeSession = std::make_unique<DX12CustomComputeSession>();
 								DX12ComputeBufferSnapshot snap;
-								if (DX12CaptureBoundSlotBufferSnapshot(mDevice, mCommandList, srcTarget, &mComputeResources, *mComputeSession, snap)) {
+								if (CaptureComputeSourceBufferSnapshot(srcTarget, snap)) {
 									RememberCustomComputeResource(resolvedTarget, {}, action.preserveSrvOnNull, rawView || snap.rawView, std::move(snap), action.copyOptions);
 								} else if (resolvedTarget.kind == Bunny::CommandListTargetKind::ShaderResource) {
 									std::shared_ptr<const DX12TextureView> texView;
@@ -3805,7 +3818,7 @@ public:
 						const bool childIncludePost = explicitChild ? true : (postPass ? true : includePost);
 						Bunny::CommandListLinks childLinks;
 						childLinks.main.push_back(action.commandList);
-						if (!RunCommandListLinks(childLinks, depth + 1, childIncludePost, nullptr,
+						if (!RunCommandListLinks(childLinks, depth + 1, childIncludePost, mCurrentThisMatch,
 							explicitChild ? false : postPass))
 							return false;
 					}
@@ -3815,9 +3828,15 @@ public:
 					ApplyUavClear(action, generation);
 				} else if (action.kind == Bunny::CommandListActionKind::StoreBufferFloat) {
 					observedDynamicCommandState = true;
-					if (mExecuteCommands && mDevice && mCommandList)
+					if (mExecuteCommands && mDevice && mCommandList) {
+						Microsoft::WRL::ComPtr<ID3D12Resource> retainedThis;
+						DX12ThisTargetInfo thisInfo{};
+						std::wstring alias;
+						const bool hasThis = action.target.kind == Bunny::CommandListTargetKind::This &&
+							ResolveCurrentThisInfo(retainedThis, thisInfo, alias);
 						DX12StoreBufferFloat(mDevice, mCommandList, mComputeSession.get(), generation, mVm, action,
-							nullptr, &mComputeResources, &mCurrentIaState, &mStreamOutputOverride);
+							hasThis ? &thisInfo : nullptr, &mComputeResources, &mCurrentIaState, &mStreamOutputOverride);
+					}
 				} else if (action.kind == Bunny::CommandListActionKind::Dispatch || action.kind == Bunny::CommandListActionKind::DispatchIndirect) {
 					if (DispatchCustomShaderAction(found->second, action, mVm, generation)) {
 						dispatched = true;
