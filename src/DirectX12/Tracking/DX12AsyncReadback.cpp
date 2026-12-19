@@ -579,9 +579,9 @@ void DX12ReadbackRecordTextureCopy(ID3D12GraphicsCommandList *list, ID3D12Resour
 	const auto desc = target->GetDesc();
 	if (!IsHashableTopMip(desc))
 		return;
-	// [Rendering] track_texture_updates=0 preserves the initial texture hash once
+	// [Rendering] track_texture_updates=0 or 2 preserves the initial texture hash once
 	// established, while still hashing the initial D3D12 upload (no pInitialData).
-	if (DX12HotPathState::trackTextureUpdates.load(std::memory_order_relaxed) == 0 &&
+	if (DX12HotPathState::trackTextureUpdates.load(std::memory_order_relaxed) != 1 &&
 		DX12HasCachedTextureHash(target))
 		return;
 	constexpr UINT64 captureFlags = DX12HotPathState::FLAG_HUNT_ENABLED |

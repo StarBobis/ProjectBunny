@@ -52,6 +52,7 @@ public:
 	inline static std::atomic<bool> rasterizerDisableScissor{ false };
 	inline static std::atomic<bool> trackImplicitIndexBuffers{ false };
 	inline static std::atomic<int> trackTextureUpdates{ 1 };
+	inline static std::atomic<bool> trackRegionHashes{ false };
 	inline static std::atomic<bool> autoCheckGraphicsActive{ false };
 	inline static std::atomic<bool> autoCheckComputeActive{ false };
 	inline static std::atomic<bool> debugLocks{ false };
@@ -375,7 +376,8 @@ public:
 
 	static bool NeedsIaBufferContentTracking(UINT64 flags)
 	{
-		return HasAnyFlag(flags, FLAG_IA_RESIDENT_STATE);
+		return HasAnyFlag(flags, FLAG_IA_RESIDENT_STATE) ||
+			trackRegionHashes.load(std::memory_order_relaxed);
 	}
 
 	static bool NeedsTextureHashTracking(UINT64 flags)

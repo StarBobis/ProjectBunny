@@ -596,6 +596,37 @@ void DX12StoreCachedBufferRegionCrc32c(
 	ReleaseSRWLockExclusive(&gBufferContentLock);
 }
 
+bool DX12ComputeOrCachedBufferRegionCrc32c(
+	UINT64 gpuVirtualAddress, UINT64 byteOffset, UINT64 byteSize, uint32_t *outCrc)
+{
+	if (outCrc)
+		*outCrc = 0;
+	if (!gpuVirtualAddress || !byteSize || !outCrc)
+		return false;
+	if (gpuVirtualAddress > UINT64_MAX - byteOffset)
+		return false;
+	const UINT64 effectiveVa = gpuVirtualAddress + byteOffset;
+	DX12BufferResourceSummary summary = {};
+	if (!DX12ResolveBufferResourceByGpuVa(effectiveVa, byteSize, &summary) || !summary.resource)
+		return false;
+	const UINT64 resourceOffset = summary.resourceOffset;
+	uint32_t cachedCrc = 0;
+	if (DX12TryGetCachedBufferRegionCrc32c(summary.resource, resourceOffset, byteSize, &cachedCrc)) {
+		*outCrc = cachedCrc;
+		return cachedCrc != 0;
+	}
+	const uint8_t *data = nullptr;
+	size_t dataSize = 0;
+	if (!DX12TryGetBufferContent(effectiveVa, byteSize, &data, &dataSize) || !data || dataSize < byteSize)
+		return false;
+	const uint32_t crc = crc32c_append(0, data, static_cast<size_t>(byteSize));
+	if (!crc)
+		return false;
+	DX12StoreCachedBufferRegionCrc32c(summary.resource, resourceOffset, byteSize, crc);
+	*outCrc = crc;
+	return true;
+}
+
 void DX12ClearBufferContentCache()
 {
 	AcquireSRWLockExclusive(&gBufferContentLock);
@@ -1069,7 +1100,15 @@ struct CachedTextureHash
 	UINT64 generation = 0;
 };
 
+struct DX12TextureHashContaminationEntry
+{
+	uint32_t origHash = 0;
+	uint32_t flags = 0;
+	bool contaminated = false;
+};
+
 static std::unordered_map<ID3D12Resource*, CachedTextureHash> gTextureHashByResource;
+static std::unordered_map<ID3D12Resource*, DX12TextureHashContaminationEntry> gTextureContaminationByResource;
 static std::unordered_map<ID3D12Resource*, size_t> gPendingGpuTextureWrites;
 static SRWLOCK gTextureHashLock = SRWLOCK_INIT;
 static std::atomic<UINT64> gTextureMatchGeneration{1};
@@ -1120,6 +1159,9 @@ bool DX12CacheTextureHash(
 
 	AcquireSRWLockExclusive(&gTextureHashLock);
 	gTextureHashByResource[resource] = entry;
+	auto &contam = gTextureContaminationByResource[resource];
+	if (contam.origHash == 0)
+		contam.origHash = hash;
 	ReleaseSRWLockExclusive(&gTextureHashLock);
 	// Hash arrived: the wanted-texture requester (if any) is satisfied.
 	DX12ReadbackForgetWantedTexture(resource, false);
@@ -1210,6 +1252,117 @@ void DX12InvalidateTextureHash(ID3D12Resource *resource)
 	// (the scene teardown half of the hash lifecycle; pair with stage=store).
 	DX12_LOG("DX12TextureHashCache",
 		"stage=invalidate,resource=%p,hash=%08x", resource, erasedHash);
+}
+
+void DX12MarkResourceHashContaminated(
+	ID3D12Resource *dst, UINT dstSubresource,
+	ID3D12Resource *src, UINT srcSubresource,
+	uint32_t flagBit, bool isPartial)
+{
+	(void)srcSubresource;
+	if (!dst || !flagBit)
+		return;
+	const int trackUpdates = DX12HotPathState::trackTextureUpdates.load(std::memory_order_relaxed);
+	// DX11 parity: track_texture_updates == 2 disables both rehashing and hash contamination tracking.
+	if (trackUpdates == 2)
+		return;
+	auto *rawDst = DX12WrapperRuntimeUtils::UnwrapResource(dst);
+	if (!rawDst)
+		return;
+	const D3D12_RESOURCE_DESC desc = rawDst->GetDesc();
+	if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+		desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+		return;
+	const UINT mipCount = desc.MipLevels ? static_cast<UINT>(desc.MipLevels) : 1u;
+	if ((dstSubresource % mipCount) != 0)
+		return;
+
+	auto *rawSrc = src ? DX12WrapperRuntimeUtils::UnwrapResource(src) : nullptr;
+	AcquireSRWLockExclusive(&gTextureHashLock);
+	auto &entry = gTextureContaminationByResource[rawDst];
+	if (entry.origHash == 0) {
+		if (const auto hashIt = gTextureHashByResource.find(rawDst); hashIt != gTextureHashByResource.end())
+			entry.origHash = hashIt->second.hash;
+	}
+	entry.flags |= flagBit;
+	bool srcDiffers = true;
+	if (rawSrc) {
+		uint32_t srcHash = 0;
+		if (const auto srcContamIt = gTextureContaminationByResource.find(rawSrc);
+			srcContamIt != gTextureContaminationByResource.end() && srcContamIt->second.origHash != 0) {
+			srcHash = srcContamIt->second.origHash;
+		} else if (const auto srcHashIt = gTextureHashByResource.find(rawSrc);
+			srcHashIt != gTextureHashByResource.end()) {
+			srcHash = srcHashIt->second.hash;
+		}
+		if (srcHash != 0 && entry.origHash != 0 && srcHash == entry.origHash)
+			srcDiffers = false;
+	}
+	if (isPartial || trackUpdates == 0 || (flagBit == DX12HashContaminationMap)) {
+		if (srcDiffers || isPartial || !rawSrc)
+			entry.contaminated = true;
+	}
+	ReleaseSRWLockExclusive(&gTextureHashLock);
+}
+
+bool DX12GetResourceHashContamination(
+	ID3D12Resource *resource,
+	uint32_t *outFlags,
+	bool *outContaminated,
+	uint32_t *outOrigHash)
+{
+	if (outFlags)
+		*outFlags = 0;
+	if (outContaminated)
+		*outContaminated = false;
+	if (outOrigHash)
+		*outOrigHash = 0;
+	if (!resource)
+		return false;
+	auto *raw = DX12WrapperRuntimeUtils::UnwrapResource(resource);
+	if (!raw)
+		return false;
+	AcquireSRWLockShared(&gTextureHashLock);
+	const auto it = gTextureContaminationByResource.find(raw);
+	if (it == gTextureContaminationByResource.end()) {
+		ReleaseSRWLockShared(&gTextureHashLock);
+		return false;
+	}
+	if (outFlags)
+		*outFlags = it->second.flags;
+	if (outContaminated)
+		*outContaminated = it->second.contaminated;
+	if (outOrigHash)
+		*outOrigHash = it->second.origHash;
+	ReleaseSRWLockShared(&gTextureHashLock);
+	return true;
+}
+
+std::string DX12FormatHashContaminationTag(uint32_t flags, bool contaminated)
+{
+	if (!contaminated && flags == 0)
+		return {};
+	std::string letters;
+	if (flags & DX12HashContaminationMap)
+		letters.push_back('M');
+	if (flags & DX12HashContaminationUpdate)
+		letters.push_back('U');
+	if (flags & DX12HashContaminationCopy)
+		letters.push_back('C');
+	if (flags & DX12HashContaminationCopySubresource)
+		letters.push_back('S');
+	if (letters.empty())
+		return contaminated ? "=!!" : std::string{};
+	return "=!" + letters + "!";
+}
+
+void DX12ForgetResourceHashContamination(ID3D12Resource *resource)
+{
+	if (!resource)
+		return;
+	AcquireSRWLockExclusive(&gTextureHashLock);
+	gTextureContaminationByResource.erase(resource);
+	ReleaseSRWLockExclusive(&gTextureHashLock);
 }
 UINT64 DX12GetIaHashContentGeneration()
 {

@@ -100,6 +100,8 @@ public:
 						queue, numCommandLists);
 				DX12_DIAG_QPC_RESET(sliceBegin);
 				DX12ReadbackExecute(queue, numCommandLists, commandLists, original);
+				if (DX12DHashIsActive())
+					DX12DHashCommitSubmittedCommandLists(numCommandLists, commandLists);
 				DX12_PROF_ADD_US_ITEMS(
 					"Queue.original_skip",
 					DX12_DIAG_ELAPSED_US(sliceBegin),
@@ -165,6 +167,8 @@ public:
 				queue, numCommandLists);
 		DX12_DIAG_QPC_RESET(sliceBegin);
 		DX12ReadbackExecute(queue, numCommandLists, commandLists, original);
+		if (DX12DHashIsActive())
+			DX12DHashCommitSubmittedCommandLists(numCommandLists, commandLists);
 		DX12_PROF_ADD_US_ITEMS(
 			"Queue.original",
 			DX12_DIAG_ELAPSED_US(sliceBegin),

@@ -322,6 +322,7 @@ class DX12CreationTextureOverrideTable
 public:
 	// Sorted lowest-priority first so highest-priority rules overwrite earlier ones (DX11 parity).
 	std::vector<std::shared_ptr<DX12CreationTextureOverrideRule>> rules;
+	std::unordered_map<uint32_t, std::vector<std::shared_ptr<DX12CreationTextureOverrideRule>>> exactHashRules;
 	bool allowBufferResize = true;
 	bool hasDescOverrides = false;
 	bool hasDenyCpuRead = false;
@@ -2161,8 +2162,8 @@ BuildDx12CommandExecutionRuntimeSnapshot(
 				0);
 			if (config.matchIndexedDraw) {
 				if (config.hash && config.hasMatchFirstIndex && config.hasMatchIndexCount &&
-					config.matchFirstIndex.op == Bunny::NumericMatchOp::Equal &&
-					config.matchIndexCount.op == Bunny::NumericMatchOp::Equal && config.matchIndexCount.value) {
+					config.matchFirstIndex.IsExactConstant() &&
+					config.matchIndexCount.IsExactConstant() && config.matchIndexCount.value) {
 					triggered.indexBuffer = true;
 					const auto range = snapshot->IndexedRangeKey(config.matchFirstIndex.value, config.matchIndexCount.value);
 					snapshot->independentIndexedOverrides[range][config.hash].push_back(triggered);
@@ -2187,13 +2188,13 @@ BuildDx12CommandExecutionRuntimeSnapshot(
 			} else {
 				// Zero counts are valid draw inputs and skip the nonzero lookup buckets.
 				if (config.hasMatchIndexCount && config.matchIndexCount.value != 0 &&
-				    config.matchIndexCount.op == Bunny::NumericMatchOp::Equal) {
+				    config.matchIndexCount.IsExactConstant()) {
 					snapshot->textureOverridesByIndexCount[config.matchIndexCount.value]
 						.push_back(triggered);
 					indexedByExactCount = true;
 				}
 				if (config.hasMatchVertexCount && config.matchVertexCount.value != 0 &&
-				    config.matchVertexCount.op == Bunny::NumericMatchOp::Equal) {
+				    config.matchVertexCount.IsExactConstant()) {
 					snapshot->textureOverridesByVertexCount[config.matchVertexCount.value]
 						.push_back(triggered);
 					indexedByExactCount = true;

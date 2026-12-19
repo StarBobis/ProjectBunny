@@ -2574,8 +2574,10 @@ static void ApplyPoolDirective(const Bunny::TexturePoolReference &ref, UINT64 ge
 		if (ref.directive == Bunny::PoolDirectiveKind::ResetPool) {
 			dst->ResetPool(false);
 		} else if (ref.directive == Bunny::PoolDirectiveKind::SetProxy) {
-			if (auto src = findDirect(ref.source))
+			if (auto src = findDirect(ref.source)) {
+				src->PropagateFlags(dst->resource.bindFlagsMask, dst->resource.miscFlagsMask, nullptr);
 				dst->SetSourcePool(src);
+			}
 		} else if (ref.directive == Bunny::PoolDirectiveKind::CopyMetadata) {
 			if (auto src = findDirect(ref.source); src && src->ResolveRoot() != dst.get()) {
 				dst->CopyMetadataFrom(*src);

@@ -939,40 +939,17 @@ bool DX12ModAdjustResourceDesc(
 	bool expandRegionCopy = false;
 
 	const auto table = gCreationTextureOverrideTable.load(std::memory_order_acquire);
-	if (table && !table->rules.empty()) {
-		const uint64_t resolution = DX12GetTextureMatchResolution();
-		Bunny::TextureMatchViewContext viewCtx{};
-		if (heapFlags & D3D12_HEAP_FLAG_SHARED)
-			viewCtx.extraMiscFlags |= static_cast<uint32_t>(Bunny::ResourceMiscFlags::Shared);
-		if (heapType == static_cast<UINT>(D3D12_HEAP_TYPE_CUSTOM)) {
-			viewCtx.hasExtraCpuAccessFlags = true;
-			if (cpuPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE)
-				viewCtx.extraCpuAccessFlags = static_cast<uint32_t>(ResourceCPUAccessFlags::WRITE);
-			else if (cpuPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK)
-				viewCtx.extraCpuAccessFlags = static_cast<uint32_t>(ResourceCPUAccessFlags::READ) |
-					static_cast<uint32_t>(ResourceCPUAccessFlags::WRITE);
-			else
-				viewCtx.extraCpuAccessFlags = 0u;
-		}
+	if (table && (!table->exactHashRules.empty() || !table->rules.empty())) {
 		const UINT matchHeapType = heapType ? heapType : static_cast<UINT>(D3D12_HEAP_TYPE_DEFAULT);
-
 		bool abortedDescOverride = false;
-		for (const auto &rule : table->rules) {
-			if (!rule || !rule->config || !rule->config->dimensions)
-				continue;
-			const auto &cfg = *rule->config;
-			if (!CreationRuleMatchesUsage(*cfg.dimensions, heapType, origDesc, cpuPageProperty))
-				continue;
-			if (!cfg.dimensions->Matches(origDesc, resolution, matchHeapType, viewCtx))
-				continue;
-			if (!CreationRuleIterationMatches(*rule, consumeIteration))
-				continue;
-
+		const auto applyMatchedCreationRule = [&](const DX12CreationTextureOverrideRule &rule) {
+			const auto &cfg = *rule.config;
+			if (!CreationRuleIterationMatches(rule, consumeIteration))
+				return;
 			denyCpuRead |= cfg.denyCpuRead;
 			expandRegionCopy |= cfg.expandRegionCopy;
-
-			if (!rule->hasDescOverride || abortedDescOverride)
-				continue;
+			if (!rule.hasDescOverride || abortedDescOverride)
+				return;
 
 			if (origDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
 				if (table->allowBufferResize && cfg.overrideByteWidth > 0 &&
@@ -980,7 +957,7 @@ bool DX12ModAdjustResourceDesc(
 					workingDesc.Width = cfg.overrideByteWidth;
 					descChanged = true;
 				}
-				continue;
+				return;
 			}
 
 			if (cfg.hasOverrideFormat && cfg.overrideFormat != DXGI_FORMAT_UNKNOWN &&
@@ -1010,7 +987,7 @@ bool DX12ModAdjustResourceDesc(
 					descChanged = false;
 					formatChanged = false;
 					abortedDescOverride = true;
-					continue;
+					return;
 				}
 				workingDesc.Width = static_cast<UINT64>(scaled);
 				descChanged = true;
@@ -1028,10 +1005,83 @@ bool DX12ModAdjustResourceDesc(
 					descChanged = false;
 					formatChanged = false;
 					abortedDescOverride = true;
-					continue;
+					return;
 				}
 				workingDesc.Height = static_cast<UINT>(scaled);
 				descChanged = true;
+			}
+		};
+
+		// 1. Evaluate exact desc-hash [TextureOverride*] rules first (DX11 parity).
+		if (!table->exactHashRules.empty()) {
+			uint32_t candidateHashes[2] = { 0, 0 };
+			size_t hashCount = 0;
+			switch (origDesc.Dimension) {
+			case D3D12_RESOURCE_DIMENSION_TEXTURE1D:
+				candidateHashes[hashCount++] = DX12TextureHashUtils::Dx11StyleTexture1DDescHash(origDesc, 0);
+				break;
+			case D3D12_RESOURCE_DIMENSION_TEXTURE2D:
+				candidateHashes[hashCount++] = DX12TextureHashUtils::Dx11StyleTexture2DDescHash(origDesc, 0);
+				break;
+			case D3D12_RESOURCE_DIMENSION_TEXTURE3D:
+				candidateHashes[hashCount++] = DX12TextureHashUtils::Dx11StyleTexture3DDescHash(origDesc, 0);
+				break;
+			case D3D12_RESOURCE_DIMENSION_BUFFER: {
+				const uint32_t dx11BufHash =
+					DX12TextureHashUtils::Dx11StyleBufferDescHash(origDesc, matchHeapType, 0);
+				if (dx11BufHash)
+					candidateHashes[hashCount++] = dx11BufHash;
+				DX12BufferResourceSummary tmpSummary{};
+				tmpSummary.hasResourceDesc = true;
+				tmpSummary.resourceDesc = origDesc;
+				tmpSummary.hasResourceHeapType = true;
+				tmpSummary.resourceHeapType = matchHeapType;
+				const uint32_t dx12BufHash = DX12HashBufferResourceView(&tmpSummary, 0, origDesc.Width);
+				if (dx12BufHash && dx12BufHash != dx11BufHash)
+					candidateHashes[hashCount++] = dx12BufHash;
+				break;
+			}
+			default:
+				break;
+			}
+			for (size_t hi = 0; hi < hashCount; ++hi) {
+				if (!candidateHashes[hi])
+					continue;
+				const auto exactIt = table->exactHashRules.find(candidateHashes[hi]);
+				if (exactIt == table->exactHashRules.end())
+					continue;
+				for (const auto &rule : exactIt->second) {
+					if (rule && rule->config)
+						applyMatchedCreationRule(*rule);
+				}
+			}
+		}
+
+		// 2. Evaluate fuzzy descriptor [TextureOverride*] rules.
+		if (!table->rules.empty()) {
+			const uint64_t resolution = DX12GetTextureMatchResolution();
+			Bunny::TextureMatchViewContext viewCtx{};
+			if (heapFlags & D3D12_HEAP_FLAG_SHARED)
+				viewCtx.extraMiscFlags |= static_cast<uint32_t>(Bunny::ResourceMiscFlags::Shared);
+			if (heapType == static_cast<UINT>(D3D12_HEAP_TYPE_CUSTOM)) {
+				viewCtx.hasExtraCpuAccessFlags = true;
+				if (cpuPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE)
+					viewCtx.extraCpuAccessFlags = static_cast<uint32_t>(ResourceCPUAccessFlags::WRITE);
+				else if (cpuPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK)
+					viewCtx.extraCpuAccessFlags = static_cast<uint32_t>(ResourceCPUAccessFlags::READ) |
+						static_cast<uint32_t>(ResourceCPUAccessFlags::WRITE);
+				else
+					viewCtx.extraCpuAccessFlags = 0u;
+			}
+			for (const auto &rule : table->rules) {
+				if (!rule || !rule->config || !rule->config->dimensions)
+					continue;
+				const auto &cfg = *rule->config;
+				if (!CreationRuleMatchesUsage(*cfg.dimensions, heapType, origDesc, cpuPageProperty))
+					continue;
+				if (!cfg.dimensions->Matches(origDesc, resolution, matchHeapType, viewCtx))
+					continue;
+				applyMatchedCreationRule(*rule);
 			}
 		}
 	}
@@ -3203,6 +3253,212 @@ static void BindGraphicsShaderBodies(const Bunny::IniDocument &ini, DX12CustomSh
 	}
 }
 
+struct DX12BindFlagEndpoint
+{
+	Bunny::ResourceConfig *resource = nullptr;
+	Bunny::FileTexturePool *pool = nullptr;
+
+	bool Valid() const noexcept { return resource != nullptr || pool != nullptr; }
+
+	const Bunny::ResourceConfig *TargetConfig() const noexcept
+	{
+		if (pool)
+			return &pool->ResolveRoot()->resource;
+		return resource;
+	}
+
+	bool Add(uint32_t extraBind, uint32_t extraMisc, std::vector<std::wstring> *warnings) const
+	{
+		if (pool)
+			return pool->PropagateFlags(extraBind, extraMisc, warnings);
+		if (resource)
+			return Bunny::AddCustomResourceFlags(*resource, extraBind, extraMisc, warnings);
+		return false;
+	}
+};
+
+struct DX12DeferredBindFlagEdge
+{
+	DX12BindFlagEndpoint src;
+	DX12BindFlagEndpoint dst;
+};
+
+static void PropagateResourceBindFlags(
+	Bunny::ResourceMap &resources,
+	Bunny::FileTexturePoolMap &texturePools,
+	const Bunny::CommandListMap &commandLists,
+	const Bunny::ShaderOverrideMap &shaderOverrides,
+	const Bunny::ShaderRegexMap &shaderRegexes,
+	const Bunny::TextureOverrideMap &textureOverrides,
+	std::vector<std::wstring> &warnings)
+{
+	std::unordered_map<std::wstring, Bunny::ResourceConfig *> resByLower;
+	resByLower.reserve(resources.size());
+	for (auto &[name, cfg] : resources)
+		resByLower.emplace(Bunny::IniDocumentText::ToLower(name), &cfg);
+
+	std::unordered_map<std::wstring, Bunny::FileTexturePool *> poolByLower;
+	poolByLower.reserve(texturePools.size());
+	for (auto &[name, pool] : texturePools) {
+		if (pool)
+			poolByLower.emplace(Bunny::IniDocumentText::ToLower(name), pool.get());
+	}
+
+	const auto resolveName = [&](const std::wstring &rawName) -> DX12BindFlagEndpoint {
+		if (rawName.empty())
+			return {};
+		std::wstring key = Bunny::IniDocumentText::ToLower(Bunny::IniDocumentText::Trim(rawName));
+		if (const size_t bracket = key.find(L'['); bracket != std::wstring::npos)
+			key.resize(bracket);
+		if (const auto pit = poolByLower.find(key); pit != poolByLower.end())
+			return { nullptr, pit->second };
+		if (const auto rit = resByLower.find(key); rit != resByLower.end())
+			return { rit->second, nullptr };
+		return {};
+	};
+
+	const auto resolvePoolOperand = [&](const Bunny::TexturePoolOperand &op) -> DX12BindFlagEndpoint {
+		if (!op.scopedPool.empty()) {
+			if (const auto ep = resolveName(op.scopedPool); ep.Valid())
+				return ep;
+		}
+		if (!op.name.empty())
+			return resolveName(op.name);
+		return {};
+	};
+
+	std::vector<DX12DeferredBindFlagEdge> edges;
+	const auto inspectActionList = [&](const std::vector<Bunny::CommandListAction> &actions) {
+		for (const auto &action : actions) {
+			const bool isDeepCopy =
+				Bunny::HasCopyOption(action.copyOptions, Bunny::ResourceCopyOptionFlags::Copy) ||
+				Bunny::HasCopyOption(action.copyOptions, Bunny::ResourceCopyOptionFlags::CopyDesc) ||
+				Bunny::HasCopyOption(action.copyOptions, Bunny::ResourceCopyOptionFlags::ResolveMsaa);
+
+			uint32_t slotBind = 0;
+			uint32_t slotMisc = 0;
+			bool isSlotBinding = false;
+			switch (action.kind) {
+			case Bunny::CommandListActionKind::SetConstantBuffer:
+				slotBind = static_cast<uint32_t>(CustomResourceBindFlags::CONSTANT_BUFFER);
+				isSlotBinding = true;
+				break;
+			case Bunny::CommandListActionKind::SetShaderResource:
+				slotBind = static_cast<uint32_t>(CustomResourceBindFlags::SHADER_RESOURCE);
+				if (Bunny::HasCopyOption(action.copyOptions, Bunny::ResourceCopyOptionFlags::RawView))
+					slotMisc = static_cast<uint32_t>(Bunny::ResourceMiscFlags::BufferAllowRawViews);
+				isSlotBinding = true;
+				break;
+			case Bunny::CommandListActionKind::SetUnorderedAccessView:
+				slotBind = static_cast<uint32_t>(CustomResourceBindFlags::UNORDERED_ACCESS);
+				if (Bunny::HasCopyOption(action.copyOptions, Bunny::ResourceCopyOptionFlags::RawView))
+					slotMisc = static_cast<uint32_t>(Bunny::ResourceMiscFlags::BufferAllowRawViews);
+				isSlotBinding = true;
+				break;
+			case Bunny::CommandListActionKind::SetRenderTarget:
+				slotBind = static_cast<uint32_t>(CustomResourceBindFlags::RENDER_TARGET);
+				isSlotBinding = true;
+				break;
+			case Bunny::CommandListActionKind::SetDepthStencil:
+				slotBind = static_cast<uint32_t>(CustomResourceBindFlags::DEPTH_STENCIL);
+				isSlotBinding = true;
+				break;
+			case Bunny::CommandListActionKind::SetIndexBuffer:
+				slotBind = static_cast<uint32_t>(CustomResourceBindFlags::INDEX_BUFFER);
+				isSlotBinding = true;
+				break;
+			case Bunny::CommandListActionKind::SetVertexBuffer:
+				slotBind = static_cast<uint32_t>(CustomResourceBindFlags::VERTEX_BUFFER);
+				isSlotBinding = true;
+				break;
+			case Bunny::CommandListActionKind::SetStreamOutput:
+				slotBind = static_cast<uint32_t>(CustomResourceBindFlags::STREAM_OUTPUT);
+				isSlotBinding = true;
+				break;
+			case Bunny::CommandListActionKind::DispatchIndirect:
+			case Bunny::CommandListActionKind::DrawInstancedIndirect:
+			case Bunny::CommandListActionKind::DrawIndexedInstancedIndirect:
+				slotMisc = static_cast<uint32_t>(Bunny::ResourceMiscFlags::DrawIndirectArgs);
+				isSlotBinding = true;
+				break;
+			default:
+				break;
+			}
+
+			if (isSlotBinding && !isDeepCopy && !action.sourceTarget) {
+				DX12BindFlagEndpoint srcEp{};
+				if (action.poolReference) {
+					if (!action.poolReference->isCopy && !action.poolReference->isCopyDesc && !action.poolReference->isResolveMsaa)
+						srcEp = resolvePoolOperand(action.poolReference->source);
+				} else if (!action.resource.empty()) {
+					srcEp = resolveName(action.resource);
+				}
+				if (srcEp.Valid())
+					srcEp.Add(slotBind, slotMisc, &warnings);
+				continue;
+			}
+
+			if (action.kind == Bunny::CommandListActionKind::ResourceAssignment) {
+				if (action.poolReference) {
+					const auto &pr = *action.poolReference;
+					const bool isRef = pr.directive == Bunny::PoolDirectiveKind::SetProxy ||
+						(pr.directive == Bunny::PoolDirectiveKind::None && !pr.isCopy && !pr.isCopyDesc && !pr.isResolveMsaa);
+					if (isRef) {
+						const auto srcEp = resolvePoolOperand(pr.source);
+						const auto dstEp = resolvePoolOperand(pr.destination);
+						if (srcEp.Valid() && dstEp.Valid() && srcEp.TargetConfig() != dstEp.TargetConfig())
+							edges.push_back({ srcEp, dstEp });
+					}
+				} else if (action.preparedResourceReference && !action.sourceTarget && !isDeepCopy) {
+					const auto srcEp = resolveName(action.preparedResourceReference->target);
+					const auto dstEp = resolveName(action.preparedResourceReference->normalizedName);
+					if (srcEp.Valid() && dstEp.Valid() && srcEp.TargetConfig() != dstEp.TargetConfig())
+						edges.push_back({ srcEp, dstEp });
+				} else if (action.bufferRegion && action.bufferRegion->IsReference() && !action.sourceTarget) {
+					const auto srcEp = action.bufferRegion->sourcePool ?
+						resolvePoolOperand(*action.bufferRegion->sourcePool) :
+						resolveName(action.bufferRegion->source);
+					const auto dstEp = action.bufferRegion->destPool ?
+						resolvePoolOperand(*action.bufferRegion->destPool) :
+						resolveName(action.resource);
+					if (srcEp.Valid() && dstEp.Valid() && srcEp.TargetConfig() != dstEp.TargetConfig())
+						edges.push_back({ srcEp, dstEp });
+				}
+			}
+		}
+	};
+
+	for (const auto &[name, cl] : commandLists)
+		inspectActionList(cl.actions);
+	for (const auto &[h, so] : shaderOverrides)
+		inspectActionList(so.actions);
+	for (const auto &[name, sr] : shaderRegexes)
+		inspectActionList(sr.actions);
+	for (const auto &[h, list] : textureOverrides) {
+		for (const auto &to : list)
+			inspectActionList(to.actions);
+	}
+
+	bool changed = false;
+	do {
+		changed = false;
+		for (const auto &edge : edges) {
+			const auto *srcCfg = edge.src.TargetConfig();
+			const auto *dstCfg = edge.dst.TargetConfig();
+			if (!srcCfg || !dstCfg)
+				continue;
+			if ((dstCfg->bindFlagsMask & ~srcCfg->bindFlagsMask) == 0 &&
+				(dstCfg->miscFlagsMask & ~srcCfg->miscFlagsMask) == 0)
+				continue;
+			const uint32_t oldBind = srcCfg->bindFlagsMask;
+			const uint32_t oldMisc = srcCfg->miscFlagsMask;
+			edge.src.Add(dstCfg->bindFlagsMask, dstCfg->miscFlagsMask, &warnings);
+			if (srcCfg->bindFlagsMask != oldBind || srcCfg->miscFlagsMask != oldMisc)
+				changed = true;
+		}
+	} while (changed);
+}
+
 bool DX12ModRuntimeLoad(
 	const wchar_t *configPath,
 	std::wstring *statusMessage,
@@ -3454,6 +3710,15 @@ bool DX12ModRuntimeLoad(
 		}
 	}
 	DX12HotPathState::trackTextureUpdates.store(trackTextureUpdates, std::memory_order_relaxed);
+	bool trackRegionHashes = false;
+	if (iniLoad.document.GetString(L"Rendering", L"track_region_hashes", &option)) {
+		const auto parsed = Vm::ReadEarlyIniBoolean(option);
+		if (parsed)
+			trackRegionHashes = *parsed;
+		else
+			iniLoad.warnings.push_back(L"Invalid [Rendering] track_region_hashes: " + option);
+	}
+	DX12HotPathState::trackRegionHashes.store(trackRegionHashes, std::memory_order_relaxed);
 	huntingKeys.ReadHuntingSettings(iniLoad.document, iniLoad.warnings);
 	huntingKeys.ReadDeviceSettings(iniLoad.document, iniLoad.warnings);
 	const auto configuredHunting = huntingKeys.configuredMode;
@@ -3727,6 +3992,7 @@ bool DX12ModRuntimeLoad(
 			for (const auto &to : list)
 				AuditActionListBindHazards(to.originalSection.empty() ? to.section : to.originalSection, to.actions, iniLoad.warnings);
 		}
+		PropagateResourceBindFlags(resources, texturePools, commandLists, shaderOverrides, shaderRegexes, textureOverrides, iniLoad.warnings);
 		gameGraphics = !shaderOverrides.empty() ||
 			std::ranges::any_of(shaderRegexes, [](const auto &entry) { return MatchesGraphicsShader(entry.second); });
 		// Only declarations can grant write access. Constants replay and later
@@ -3888,11 +4154,11 @@ bool DX12ModRuntimeLoad(
 		for (const Bunny::TextureOverrideConfig &config : bucket.second) {
 			anyDenyCpuRead |= config.denyCpuRead;
 			anyExpandRegionCopy |= config.expandRegionCopy;
-			if (!config.dimensions)
-				continue;
 			const bool hasDesc = config.HasCreationDescOverride();
 			const bool hasBehavior = config.HasCreationBehaviorOverride();
 			if (!hasDesc && !hasBehavior)
+				continue;
+			if (!config.dimensions && !config.hash)
 				continue;
 			auto rule = std::make_shared<DX12CreationTextureOverrideRule>();
 			rule->config = std::make_shared<const Bunny::TextureOverrideConfig>(config);
@@ -3901,16 +4167,24 @@ bool DX12ModRuntimeLoad(
 			creationTable->hasDescOverrides |= hasDesc;
 			creationTable->hasDenyCpuRead |= config.denyCpuRead;
 			creationTable->hasExpandRegionCopy |= config.expandRegionCopy;
-			creationTable->rules.push_back(std::move(rule));
+			if (config.dimensions)
+				creationTable->rules.push_back(std::move(rule));
+			else
+				creationTable->exactHashRules[config.hash].push_back(std::move(rule));
 		}
 	}
-	std::sort(creationTable->rules.begin(), creationTable->rules.end(),
-		[](const auto &lhs, const auto &rhs) {
-			if (lhs->config->matchPriority != rhs->config->matchPriority)
-				return lhs->config->matchPriority < rhs->config->matchPriority;
-			return Bunny::IniDocumentText::ToLower(lhs->config->section) <
-				Bunny::IniDocumentText::ToLower(rhs->config->section);
-		});
+	const auto sortCreationRules = [](std::vector<std::shared_ptr<DX12CreationTextureOverrideRule>> &list) {
+		std::sort(list.begin(), list.end(),
+			[](const auto &lhs, const auto &rhs) {
+				if (lhs->config->matchPriority != rhs->config->matchPriority)
+					return lhs->config->matchPriority < rhs->config->matchPriority;
+				return Bunny::IniDocumentText::ToLower(lhs->config->section) <
+					Bunny::IniDocumentText::ToLower(rhs->config->section);
+			});
+	};
+	sortCreationRules(creationTable->rules);
+	for (auto &[exactHash, list] : creationTable->exactHashRules)
+		sortCreationRules(list);
 	bool hasPreSkinTextureOverrideCandidates =
 		HasPreSkinTextureOverrideCandidates(
 			textureOverrides, &preSkinMatchCsHashes,
@@ -4272,7 +4546,7 @@ bool DX12ModRuntimeLoad(
 		&gHasVertexLimitRaiseConfigs,
 		gVertexLimitRaiseConfigs.empty() ? 0 : 1);
 	gAllowBufferResize.store(allowBufferResize, std::memory_order_release);
-	const bool hasCreationOverrides = !creationTable->rules.empty();
+	const bool hasCreationOverrides = !creationTable->rules.empty() || !creationTable->exactHashRules.empty();
 	gCreationTextureOverrideTable.store(
 		std::shared_ptr<const DX12CreationTextureOverrideTable>(std::move(creationTable)),
 		std::memory_order_release);

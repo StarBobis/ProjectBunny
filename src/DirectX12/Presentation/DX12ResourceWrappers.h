@@ -178,6 +178,14 @@ namespace DX12WrapperDetail
 			}
 			DX12ResourceTrackerHookRuntime::WrappedResourceUnmap(
 				mResource, Subresource, pWrittenRange, mRecord.desc.Width, _ReturnAddress());
+			if ((!pWrittenRange || pWrittenRange->End > pWrittenRange->Begin) &&
+				(mRecord.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+				 mRecord.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)) {
+				DX12MarkResourceHashContaminated(
+					mResource, Subresource, nullptr, 0, DX12HashContaminationMap, false);
+				if (mRecord.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D)
+					DX12DHashMarkSubresourceUpdatedEx(mResource, Subresource, true);
+			}
 		}
 
 		D3D12_RESOURCE_DESC STDMETHODCALLTYPE GetDesc() override
@@ -235,12 +243,14 @@ namespace DX12WrapperDetail
 				} else if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D ||
 					desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
 					desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
-					DX12DHashMarkSubresourceUpdated(mResource, DstSubresource);
+					DX12DHashMarkSubresourceUpdatedEx(mResource, DstSubresource, pDstBox == nullptr);
+					DX12MarkResourceHashContaminated(
+						mResource, DstSubresource, nullptr, 0, DX12HashContaminationUpdate, pDstBox != nullptr);
 					if (DstSubresource == 0) {
 						const UINT64 flags = DX12HotPathState::HookWorkFlags;
 						if (DX12HotPathState::NeedsTextureHashTracking(flags)) {
 							const int trackUpdates = DX12HotPathState::trackTextureUpdates.load(std::memory_order_relaxed);
-							if (trackUpdates != 0 || !DX12HasCachedTextureHash(mResource)) {
+							if (trackUpdates == 1 || !DX12HasCachedTextureHash(mResource)) {
 								if (!pDstBox) {
 									const UINT width = static_cast<UINT>(desc.Width);
 									const UINT64 rowBytes = DX12TextureHashUtils::Texture2DTopMipRowBytes(desc.Format, width);

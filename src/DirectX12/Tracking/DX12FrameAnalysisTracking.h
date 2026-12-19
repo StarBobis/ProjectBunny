@@ -278,7 +278,8 @@ public:
 
 	static bool NeedsIaContentTracking()
 	{
-		return DX12ModHasConfiguredTextureOverrides();
+		return DX12ModHasConfiguredTextureOverrides() ||
+			DX12HotPathState::trackRegionHashes.load(std::memory_order_relaxed);
 	}
 
 	static bool NeedsFullDescriptorHistory()

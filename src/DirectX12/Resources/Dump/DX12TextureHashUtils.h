@@ -287,11 +287,22 @@ public:
 		const UINT64 minSlicePitch = static_cast<UINT64>(rowCount) * sourceRowPitch;
 		const UINT64 slicePitch = sourceSlicePitch >= minSlicePitch ? sourceSlicePitch : minSlicePitch;
 		uint32_t hash = 0;
-		for (UINT z = 0; z < depth; ++z) {
+		const UINT64 totalBytes = static_cast<UINT64>(depth) * static_cast<UINT64>(rowCount) * rowBytes;
+		UINT64 byteBudget = totalBytes;
+		if (DX12GetTextureHashVersion() == 0) {
+			// Match DX11 CalcTexture3DDataHash v1.2 legacy byte budget truncation.
+			const UINT64 legacyLength = static_cast<UINT64>(width) * desc.Height * depth;
+			if (legacyLength > 0 && legacyLength < byteBudget)
+				byteBudget = legacyLength;
+		}
+		UINT64 remaining = byteBudget;
+		for (UINT z = 0; z < depth && remaining > 0; ++z) {
 			const uint8_t *sliceBase = base + static_cast<size_t>(z) * slicePitch;
-			for (UINT row = 0; row < rowCount; ++row) {
+			for (UINT row = 0; row < rowCount && remaining > 0; ++row) {
 				const uint8_t *src = sliceBase + static_cast<size_t>(row) * sourceRowPitch;
-				hash = crc32c_append(hash, src, static_cast<size_t>(rowBytes));
+				const size_t chunk = static_cast<size_t>((std::min)(remaining, rowBytes));
+				hash = crc32c_append(hash, src, chunk);
+				remaining -= chunk;
 			}
 		}
 		hash = Dx11StyleTexture3DDescHash(desc, hash);
@@ -472,6 +483,81 @@ public:
 			&descriptor, descriptor.gpuVirtualAddress, fallbackSize);
 	}
 
+	static void AdjustForConstResolution(UINT *hashWidth, UINT *hashHeight)
+	{
+		if (!hashWidth || !hashHeight)
+			return;
+		const UINT64 resolution = DX12GetTextureMatchResolution();
+		const UINT64 resWidth = static_cast<UINT>(resolution >> 32);
+		const UINT64 resHeight = static_cast<UINT>(resolution & 0xFFFFFFFFu);
+		if (!resWidth || !resHeight)
+			return;
+		const UINT64 width = *hashWidth;
+		const UINT64 height = *hashHeight;
+		if (width == resWidth && height == resHeight) {
+			*hashWidth = 'SRES';
+			*hashHeight = 'SRES';
+		} else if (width == resWidth * 2 && height == resHeight * 2) {
+			*hashWidth = 'SR*2';
+			*hashHeight = 'SR*2';
+		} else if (width == resWidth * 4 && height == resHeight * 4) {
+			*hashWidth = 'SR*4';
+			*hashHeight = 'SR*4';
+		} else if (width == resWidth * 8 && height == resHeight * 8) {
+			*hashWidth = 'SR*8';
+			*hashHeight = 'SR*8';
+		} else if (width == resWidth / 2 && height == resHeight / 2) {
+			*hashWidth = 'SR/2';
+			*hashHeight = 'SR/2';
+		}
+	}
+
+	static bool FillD3D11BufferDesc(
+		const D3D12_RESOURCE_DESC &desc,
+		UINT heapType,
+		D3D11_BUFFER_DESC *outDesc)
+	{
+		if (!outDesc || desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || desc.Width > UINT_MAX)
+			return false;
+		D3D11_BUFFER_DESC dx11Desc = {};
+		dx11Desc.ByteWidth = static_cast<UINT>(desc.Width);
+		if (heapType == static_cast<UINT>(D3D12_HEAP_TYPE_UPLOAD) ||
+			heapType == static_cast<UINT>(D3D12_HEAP_TYPE_GPU_UPLOAD)) {
+			dx11Desc.Usage = D3D11_USAGE_DYNAMIC;
+			dx11Desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+		} else if (heapType == static_cast<UINT>(D3D12_HEAP_TYPE_READBACK)) {
+			dx11Desc.Usage = D3D11_USAGE_STAGING;
+			dx11Desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+		} else {
+			dx11Desc.Usage = D3D11_USAGE_DEFAULT;
+			dx11Desc.CPUAccessFlags = 0;
+		}
+		if (heapType != static_cast<UINT>(D3D12_HEAP_TYPE_READBACK)) {
+			if ((desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0)
+				dx11Desc.BindFlags |= D3D11_BIND_SHADER_RESOURCE;
+			if ((desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0)
+				dx11Desc.BindFlags |= D3D11_BIND_UNORDERED_ACCESS;
+		}
+		dx11Desc.MiscFlags = 0;
+		dx11Desc.StructureByteStride = 0;
+		*outDesc = dx11Desc;
+		return true;
+	}
+
+	static uint32_t Dx11StyleBufferDescHash(
+		const D3D12_RESOURCE_DESC &desc,
+		UINT heapType,
+		uint32_t initialHash)
+	{
+		D3D11_BUFFER_DESC dx11Desc = {};
+		if (!FillD3D11BufferDesc(desc, heapType, &dx11Desc))
+			return 0;
+		return crc32c_append(
+			initialHash,
+			reinterpret_cast<const uint8_t*>(&dx11Desc),
+			sizeof(dx11Desc));
+	}
+
 	static bool FillD3D11Texture1DDesc(
 		const D3D12_RESOURCE_DESC &desc,
 		D3D11_TEXTURE1D_DESC *outDesc)
@@ -541,6 +627,7 @@ public:
 		D3D11_TEXTURE3D_DESC dx11Desc = {};
 		if (!FillD3D11Texture3DDesc(desc, &dx11Desc))
 			return 0;
+		AdjustForConstResolution(&dx11Desc.Width, &dx11Desc.Height);
 		return crc32c_append(
 			initialHash,
 			reinterpret_cast<const uint8_t*>(&dx11Desc),
@@ -583,6 +670,7 @@ public:
 		D3D11_TEXTURE2D_DESC dx11Desc = {};
 		if (!FillD3D11Texture2DDesc(desc, &dx11Desc))
 			return 0;
+		AdjustForConstResolution(&dx11Desc.Width, &dx11Desc.Height);
 		return crc32c_append(
 			initialHash,
 			reinterpret_cast<const uint8_t*>(&dx11Desc),

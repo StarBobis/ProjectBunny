@@ -1801,7 +1801,8 @@ bool DX12ModHasAnyDirectIaTextureOverrideCandidate(
 	if (!targetPlan.hasTextureOverrideChecks ||
 	    targetPlan.hasDescriptorTargets ||
 	    targetPlan.requireAllIaBuffers ||
-	    !targetPlan.HasIaTargets()) {
+	    !targetPlan.HasIaTargets() ||
+	    DX12HotPathState::trackRegionHashes.load(std::memory_order_relaxed)) {
 		return true;
 	}
 

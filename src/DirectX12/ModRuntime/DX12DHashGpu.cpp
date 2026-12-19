@@ -421,6 +421,203 @@ std::unordered_map<ID3D12Resource *, TextureDHashCacheEntry> gDHashCache;
 std::atomic<size_t> gDHashCacheCount{ 0 };
 std::atomic<bool> gDHashCacheAlive{ true };
 
+enum class DX12DHashUploadEventKind : uint8_t
+{
+	UpdateSubresource = 0,
+	CopyResource,
+	CopyRegion,
+	ResolveSubresource,
+	ClearAll,
+};
+
+struct DX12DHashUploadEvent
+{
+	DX12DHashUploadEventKind kind = DX12DHashUploadEventKind::UpdateSubresource;
+	ComPtr<ID3D12Resource> dst;
+	ComPtr<ID3D12Resource> src;
+	UINT dstSubresource = 0;
+	UINT srcSubresource = 0;
+	UINT dstX = 0;
+	UINT dstY = 0;
+	UINT dstZ = 0;
+	bool fullSubresource = true;
+	bool srcIsPlacedFootprint = false;
+	bool hasSrcBox = false;
+	D3D12_BOX srcBox = {};
+	UINT srcFootprintWidth = 0;
+	UINT srcFootprintHeight = 0;
+};
+
+std::mutex gDHashPendingListMutex;
+std::unordered_map<ID3D12CommandList *, std::vector<DX12DHashUploadEvent>> gDHashPendingByList;
+std::atomic<size_t> gDHashPendingListCount{ 0 };
+
+UINT DHashMipDimension(UINT64 value, UINT mip) noexcept
+{
+	const UINT64 shifted = value >> (std::min)(mip, 31u);
+	return static_cast<UINT>((std::max)(UINT64{1}, shifted));
+}
+
+TextureDHashCacheEntry *EnsureDHashEntryLocked(ID3D12Resource *raw, const D3D12_RESOURCE_DESC &desc)
+{
+	if (!raw || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+		desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1 || desc.MipLevels == 0)
+		return nullptr;
+	auto &entry = gDHashCache[raw];
+	gDHashCacheCount.store(gDHashCache.size(), std::memory_order_release);
+	if (entry.mipLevels != desc.MipLevels || entry.width != desc.Width || entry.height != desc.Height) {
+		entry = TextureDHashCacheEntry{};
+		entry.width = desc.Width;
+		entry.height = desc.Height;
+		entry.mipLevels = desc.MipLevels;
+		entry.resourceGeneration = 0;
+		entry.subresourceGenerations.assign(desc.MipLevels, 0);
+	}
+	return &entry;
+}
+
+void ApplySubresourceUpdateLocked(ID3D12Resource *raw, UINT subresource, bool fullSubresource)
+{
+	if (!raw)
+		return;
+	const auto desc = raw->GetDesc();
+	auto *entry = EnsureDHashEntryLocked(raw, desc);
+	if (!entry || subresource >= entry->subresourceGenerations.size())
+		return;
+	const bool wasInitialized = entry->subresourceGenerations[subresource] != 0;
+	++entry->resourceGeneration;
+	if (fullSubresource || wasInitialized)
+		entry->subresourceGenerations[subresource] = entry->resourceGeneration;
+}
+
+void ApplyCopyResourceLocked(ID3D12Resource *rawDst, ID3D12Resource *rawSrc)
+{
+	if (!rawDst)
+		return;
+	const auto dstDesc = rawDst->GetDesc();
+	auto *dstEntry = EnsureDHashEntryLocked(rawDst, dstDesc);
+	if (!dstEntry)
+		return;
+	++dstEntry->resourceGeneration;
+	if (!rawSrc || rawSrc == rawDst) {
+		if (!rawSrc)
+			std::fill(dstEntry->subresourceGenerations.begin(), dstEntry->subresourceGenerations.end(), 0);
+		return;
+	}
+	const auto srcIt = gDHashCache.find(rawSrc);
+	if (srcIt != gDHashCache.end() &&
+		srcIt->second.mipLevels == dstEntry->mipLevels &&
+		srcIt->second.subresourceGenerations.size() == dstEntry->subresourceGenerations.size()) {
+		// Copy initialization status per subresource, matching DX11 ProcessResourceCopy.
+		for (size_t i = 0; i < dstEntry->subresourceGenerations.size(); ++i) {
+			dstEntry->subresourceGenerations[i] =
+				srcIt->second.subresourceGenerations[i] != 0 ? dstEntry->resourceGeneration : 0;
+		}
+	} else {
+		// Source is untracked (e.g. created before dHash became active or layout mismatch):
+		// conservatively mark subresources unknown (0) matching DX11 ProcessResourceCopy.
+		std::fill(dstEntry->subresourceGenerations.begin(), dstEntry->subresourceGenerations.end(), 0);
+	}
+}
+
+void ApplyCopyRegionLocked(const DX12DHashUploadEvent &ev)
+{
+	if (!ev.dst)
+		return;
+	ID3D12Resource *rawDst = ev.dst.Get();
+	const auto dstDesc = rawDst->GetDesc();
+	auto *dstEntry = EnsureDHashEntryLocked(rawDst, dstDesc);
+	if (!dstEntry || ev.dstSubresource >= dstEntry->subresourceGenerations.size())
+		return;
+
+	const UINT dstMip = ev.dstSubresource % dstDesc.MipLevels;
+	const UINT dstMipW = DHashMipDimension(dstDesc.Width, dstMip);
+	const UINT dstMipH = DHashMipDimension(dstDesc.Height, dstMip);
+
+	bool sourceInitialized = false;
+	UINT copyW = 0;
+	UINT copyH = 0;
+	if (ev.srcIsPlacedFootprint) {
+		sourceInitialized = true;
+		if (ev.hasSrcBox) {
+			copyW = ev.srcBox.right > ev.srcBox.left ? (ev.srcBox.right - ev.srcBox.left) : 0;
+			copyH = ev.srcBox.bottom > ev.srcBox.top ? (ev.srcBox.bottom - ev.srcBox.top) : 0;
+		} else {
+			copyW = ev.srcFootprintWidth ? ev.srcFootprintWidth : dstMipW;
+			copyH = ev.srcFootprintHeight ? ev.srcFootprintHeight : dstMipH;
+		}
+	} else if (ev.src) {
+		ID3D12Resource *rawSrc = ev.src.Get();
+		const auto srcDesc = rawSrc->GetDesc();
+		if (srcDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && srcDesc.MipLevels > 0) {
+			const UINT srcMip = ev.srcSubresource % srcDesc.MipLevels;
+			const UINT srcMipW = DHashMipDimension(srcDesc.Width, srcMip);
+			const UINT srcMipH = DHashMipDimension(srcDesc.Height, srcMip);
+			if (ev.hasSrcBox) {
+				copyW = ev.srcBox.right > ev.srcBox.left ? (ev.srcBox.right - ev.srcBox.left) : 0;
+				copyH = ev.srcBox.bottom > ev.srcBox.top ? (ev.srcBox.bottom - ev.srcBox.top) : 0;
+			} else {
+				copyW = srcMipW;
+				copyH = srcMipH;
+			}
+			const auto srcIt = gDHashCache.find(rawSrc);
+			if (srcIt != gDHashCache.end() && ev.srcSubresource < srcIt->second.subresourceGenerations.size())
+				sourceInitialized = srcIt->second.subresourceGenerations[ev.srcSubresource] != 0;
+		}
+	}
+
+	const bool fullDestination = (ev.dstX == 0 && ev.dstY == 0 && ev.dstZ == 0 &&
+		copyW == dstMipW && copyH == dstMipH);
+	const bool wasInitialized = dstEntry->subresourceGenerations[ev.dstSubresource] != 0;
+	++dstEntry->resourceGeneration;
+	if (sourceInitialized && (fullDestination || wasInitialized))
+		dstEntry->subresourceGenerations[ev.dstSubresource] = dstEntry->resourceGeneration;
+	else if (!sourceInitialized)
+		dstEntry->subresourceGenerations[ev.dstSubresource] = 0;
+}
+
+void ApplyResolveLocked(ID3D12Resource *rawDst, UINT dstSubresource, ID3D12Resource *rawSrc, UINT srcSubresource)
+{
+	if (!rawDst)
+		return;
+	const auto dstDesc = rawDst->GetDesc();
+	auto *dstEntry = EnsureDHashEntryLocked(rawDst, dstDesc);
+	if (!dstEntry || dstSubresource >= dstEntry->subresourceGenerations.size())
+		return;
+	bool sourceInitialized = true;
+	if (rawSrc) {
+		const auto srcIt = gDHashCache.find(rawSrc);
+		if (srcIt != gDHashCache.end() && srcSubresource < srcIt->second.subresourceGenerations.size())
+			sourceInitialized = srcIt->second.subresourceGenerations[srcSubresource] != 0;
+	}
+	++dstEntry->resourceGeneration;
+	dstEntry->subresourceGenerations[dstSubresource] = sourceInitialized ? dstEntry->resourceGeneration : 0;
+}
+
+void ApplyClearAllLocked(ID3D12Resource *rawDst)
+{
+	if (!rawDst)
+		return;
+	const auto dstDesc = rawDst->GetDesc();
+	auto *dstEntry = EnsureDHashEntryLocked(rawDst, dstDesc);
+	if (!dstEntry)
+		return;
+	++dstEntry->resourceGeneration;
+	std::fill(dstEntry->subresourceGenerations.begin(), dstEntry->subresourceGenerations.end(), dstEntry->resourceGeneration);
+}
+
+void RecordListEvent(ID3D12GraphicsCommandList *list, DX12DHashUploadEvent &&ev)
+{
+	if (!list || !DX12DHashIsActive() || !gDHashCacheAlive.load(std::memory_order_acquire))
+		return;
+	auto *rawList = static_cast<ID3D12CommandList *>(DX12Wrapper::Unwrap(list));
+	if (!rawList)
+		return;
+	std::lock_guard lock(gDHashPendingListMutex);
+	gDHashPendingByList[rawList].push_back(std::move(ev));
+	gDHashPendingListCount.store(gDHashPendingByList.size(), std::memory_order_release);
+}
+
 struct DHashCacheLifecycleGuard
 {
 	~DHashCacheLifecycleGuard()
@@ -499,9 +696,17 @@ void DX12DHashClearCache()
 {
 	if (!gDHashCacheAlive.load(std::memory_order_acquire))
 		return;
-	std::lock_guard lock(gDHashCacheMutex);
-	gDHashCache.clear();
-	gDHashCacheCount.store(0, std::memory_order_release);
+	{
+		std::lock_guard lock(gDHashCacheMutex);
+		gDHashCache.clear();
+		gDHashCacheCount.store(0, std::memory_order_release);
+	}
+	std::unordered_map<ID3D12CommandList *, std::vector<DX12DHashUploadEvent>> drained;
+	{
+		std::lock_guard lock(gDHashPendingListMutex);
+		drained.swap(gDHashPendingByList);
+		gDHashPendingListCount.store(0, std::memory_order_release);
+	}
 }
 
 void DX12DHashResetDeviceContext()
@@ -530,28 +735,20 @@ void DX12DHashMarkTextureCreated(ID3D12Resource *resource, const D3D12_RESOURCE_
 	entry.subresourceGenerations.assign(d.MipLevels, 0);
 }
 
-void DX12DHashMarkSubresourceUpdated(ID3D12Resource *resource, UINT subresource)
+void DX12DHashMarkSubresourceUpdatedEx(ID3D12Resource *resource, UINT subresource, bool fullSubresource)
 {
 	if (!resource || !DX12DHashIsActive())
 		return;
 	auto *raw = DX12WrapperRuntimeUtils::UnwrapResource(resource);
-	const auto desc = raw->GetDesc();
-	if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1)
+	if (!raw)
 		return;
 	std::lock_guard lock(gDHashCacheMutex);
-	auto &entry = gDHashCache[raw];
-	gDHashCacheCount.store(gDHashCache.size(), std::memory_order_release);
-	if (entry.mipLevels != desc.MipLevels || entry.width != desc.Width || entry.height != desc.Height) {
-		entry = TextureDHashCacheEntry{};
-		entry.width = desc.Width;
-		entry.height = desc.Height;
-		entry.mipLevels = desc.MipLevels;
-		entry.resourceGeneration = 0;
-		entry.subresourceGenerations.assign(desc.MipLevels, 0);
-	}
-	++entry.resourceGeneration;
-	if (subresource < entry.subresourceGenerations.size())
-		entry.subresourceGenerations[subresource] = entry.resourceGeneration;
+	ApplySubresourceUpdateLocked(raw, subresource, fullSubresource);
+}
+
+void DX12DHashMarkSubresourceUpdated(ID3D12Resource *resource, UINT subresource)
+{
+	DX12DHashMarkSubresourceUpdatedEx(resource, subresource, true);
 }
 
 void DX12DHashMarkAllSubresourcesUpdated(ID3D12Resource *resource)
@@ -559,22 +756,194 @@ void DX12DHashMarkAllSubresourcesUpdated(ID3D12Resource *resource)
 	if (!resource || !DX12DHashIsActive())
 		return;
 	auto *raw = DX12WrapperRuntimeUtils::UnwrapResource(resource);
-	const auto desc = raw->GetDesc();
-	if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1)
+	if (!raw)
 		return;
 	std::lock_guard lock(gDHashCacheMutex);
-	auto &entry = gDHashCache[raw];
-	gDHashCacheCount.store(gDHashCache.size(), std::memory_order_release);
-	if (entry.mipLevels != desc.MipLevels || entry.width != desc.Width || entry.height != desc.Height) {
-		entry = TextureDHashCacheEntry{};
-		entry.width = desc.Width;
-		entry.height = desc.Height;
-		entry.mipLevels = desc.MipLevels;
-		entry.resourceGeneration = 0;
-		entry.subresourceGenerations.assign(desc.MipLevels, 0);
+	ApplyClearAllLocked(raw);
+}
+
+void DX12DHashRecordCommandListUpdate(
+	ID3D12GraphicsCommandList *list, ID3D12Resource *dst, UINT subresource, bool fullSubresource)
+{
+	if (!list || !dst || !DX12DHashIsActive())
+		return;
+	auto *rawDst = DX12WrapperRuntimeUtils::UnwrapResource(dst);
+	if (!rawDst)
+		return;
+	DX12DHashUploadEvent ev;
+	ev.kind = DX12DHashUploadEventKind::UpdateSubresource;
+	ev.dst = rawDst;
+	ev.dstSubresource = subresource;
+	ev.fullSubresource = fullSubresource;
+	RecordListEvent(list, std::move(ev));
+}
+
+void DX12DHashRecordCommandListCopy(
+	ID3D12GraphicsCommandList *list, ID3D12Resource *dst, ID3D12Resource *src)
+{
+	if (!list || !dst || !DX12DHashIsActive())
+		return;
+	auto *rawDst = DX12WrapperRuntimeUtils::UnwrapResource(dst);
+	if (!rawDst)
+		return;
+	DX12DHashUploadEvent ev;
+	ev.kind = DX12DHashUploadEventKind::CopyResource;
+	ev.dst = rawDst;
+	ev.src = src ? DX12WrapperRuntimeUtils::UnwrapResource(src) : nullptr;
+	RecordListEvent(list, std::move(ev));
+}
+
+void DX12DHashRecordCommandListCopyRegion(
+	ID3D12GraphicsCommandList *list,
+	ID3D12Resource *dst, UINT dstSubresource, UINT dstX, UINT dstY, UINT dstZ,
+	ID3D12Resource *src, UINT srcSubresource, bool srcIsPlacedFootprint,
+	const D3D12_BOX *srcBox, UINT srcFootprintWidth, UINT srcFootprintHeight)
+{
+	if (!list || !dst || !DX12DHashIsActive())
+		return;
+	auto *rawDst = DX12WrapperRuntimeUtils::UnwrapResource(dst);
+	if (!rawDst)
+		return;
+	DX12DHashUploadEvent ev;
+	ev.kind = DX12DHashUploadEventKind::CopyRegion;
+	ev.dst = rawDst;
+	ev.src = src ? DX12WrapperRuntimeUtils::UnwrapResource(src) : nullptr;
+	ev.dstSubresource = dstSubresource;
+	ev.srcSubresource = srcSubresource;
+	ev.dstX = dstX;
+	ev.dstY = dstY;
+	ev.dstZ = dstZ;
+	ev.srcIsPlacedFootprint = srcIsPlacedFootprint;
+	if (srcBox) {
+		ev.hasSrcBox = true;
+		ev.srcBox = *srcBox;
 	}
-	++entry.resourceGeneration;
-	std::fill(entry.subresourceGenerations.begin(), entry.subresourceGenerations.end(), entry.resourceGeneration);
+	ev.srcFootprintWidth = srcFootprintWidth;
+	ev.srcFootprintHeight = srcFootprintHeight;
+	RecordListEvent(list, std::move(ev));
+}
+
+void DX12DHashRecordCommandListResolve(
+	ID3D12GraphicsCommandList *list,
+	ID3D12Resource *dst, UINT dstSubresource,
+	ID3D12Resource *src, UINT srcSubresource)
+{
+	if (!list || !dst || !DX12DHashIsActive())
+		return;
+	auto *rawDst = DX12WrapperRuntimeUtils::UnwrapResource(dst);
+	if (!rawDst)
+		return;
+	DX12DHashUploadEvent ev;
+	ev.kind = DX12DHashUploadEventKind::ResolveSubresource;
+	ev.dst = rawDst;
+	ev.src = src ? DX12WrapperRuntimeUtils::UnwrapResource(src) : nullptr;
+	ev.dstSubresource = dstSubresource;
+	ev.srcSubresource = srcSubresource;
+	RecordListEvent(list, std::move(ev));
+}
+
+void DX12DHashRecordCommandListClearAll(
+	ID3D12GraphicsCommandList *list, ID3D12Resource *dst)
+{
+	if (!list || !dst || !DX12DHashIsActive())
+		return;
+	auto *rawDst = DX12WrapperRuntimeUtils::UnwrapResource(dst);
+	if (!rawDst)
+		return;
+	DX12DHashUploadEvent ev;
+	ev.kind = DX12DHashUploadEventKind::ClearAll;
+	ev.dst = rawDst;
+	RecordListEvent(list, std::move(ev));
+}
+
+void DX12DHashResetCommandList(ID3D12GraphicsCommandList *list)
+{
+	DX12DHashForgetCommandList(list);
+}
+
+void DX12DHashForgetCommandList(ID3D12CommandList *list)
+{
+	if (!list || !gDHashCacheAlive.load(std::memory_order_acquire) ||
+		gDHashPendingListCount.load(std::memory_order_acquire) == 0)
+		return;
+	auto *rawList = static_cast<ID3D12CommandList *>(DX12Wrapper::Unwrap(list));
+	std::vector<DX12DHashUploadEvent> discarded;
+	{
+		std::lock_guard lock(gDHashPendingListMutex);
+		if (auto it = gDHashPendingByList.find(rawList); it != gDHashPendingByList.end()) {
+			discarded = std::move(it->second);
+			gDHashPendingByList.erase(it);
+			gDHashPendingListCount.store(gDHashPendingByList.size(), std::memory_order_release);
+		}
+	}
+}
+
+void DX12DHashCommitSubmittedCommandLists(
+	UINT numCommandLists, ID3D12CommandList *const *commandLists)
+{
+	if (!numCommandLists || !commandLists || !gDHashCacheAlive.load(std::memory_order_acquire) ||
+		gDHashPendingListCount.load(std::memory_order_acquire) == 0)
+		return;
+	std::vector<DX12DHashUploadEvent> batch;
+	{
+		std::lock_guard lock(gDHashPendingListMutex);
+		for (UINT i = 0; i < numCommandLists; ++i) {
+			if (!commandLists[i])
+				continue;
+			auto *rawList = static_cast<ID3D12CommandList *>(DX12Wrapper::Unwrap(commandLists[i]));
+			auto it = gDHashPendingByList.find(rawList);
+			if (it == gDHashPendingByList.end())
+				continue;
+			// Keep recorded events in case the same closed command list is re-executed
+			// (D3D12 allows submitting a closed list multiple times before Reset).
+			batch.insert(batch.end(), it->second.begin(), it->second.end());
+		}
+	}
+	if (batch.empty())
+		return;
+	std::lock_guard lock(gDHashCacheMutex);
+	for (const auto &ev : batch) {
+		switch (ev.kind) {
+		case DX12DHashUploadEventKind::UpdateSubresource:
+			ApplySubresourceUpdateLocked(ev.dst.Get(), ev.dstSubresource, ev.fullSubresource);
+			break;
+		case DX12DHashUploadEventKind::CopyResource:
+			ApplyCopyResourceLocked(ev.dst.Get(), ev.src.Get());
+			break;
+		case DX12DHashUploadEventKind::CopyRegion:
+			ApplyCopyRegionLocked(ev);
+			break;
+		case DX12DHashUploadEventKind::ResolveSubresource:
+			ApplyResolveLocked(ev.dst.Get(), ev.dstSubresource, ev.src.Get(), ev.srcSubresource);
+			break;
+		case DX12DHashUploadEventKind::ClearAll:
+			ApplyClearAllLocked(ev.dst.Get());
+			break;
+		}
+	}
+}
+
+bool DX12DHashGetUploadStateSnapshot(
+	ID3D12Resource *resource, uint64_t *outResourceGen, std::vector<uint64_t> *outSubresourceGens)
+{
+	if (outResourceGen)
+		*outResourceGen = 0;
+	if (outSubresourceGens)
+		outSubresourceGens->clear();
+	if (!resource || !gDHashCacheAlive.load(std::memory_order_acquire))
+		return false;
+	auto *raw = DX12WrapperRuntimeUtils::UnwrapResource(resource);
+	if (!raw)
+		return false;
+	std::lock_guard lock(gDHashCacheMutex);
+	const auto it = gDHashCache.find(raw);
+	if (it == gDHashCache.end())
+		return false;
+	if (outResourceGen)
+		*outResourceGen = it->second.resourceGeneration;
+	if (outSubresourceGens)
+		*outSubresourceGens = it->second.subresourceGenerations;
+	return true;
 }
 
 void DX12DHashForgetResource(ID3D12Resource *resource)
@@ -690,7 +1059,7 @@ bool DX12DHashGetForTexture(
 			return false;
 	}
 
-	{
+	if (readPolicy != DX12DHashReadPolicy::Live) {
 		std::lock_guard lock(gDHashCacheMutex);
 		const auto it = gDHashCache.find(rawTexture);
 		if (it != gDHashCache.end() && it->second.resourceGeneration == observedGen &&

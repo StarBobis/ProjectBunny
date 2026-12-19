@@ -144,6 +144,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		ReleaseCachedCommandListInterface(&mCommandList10Interface);
 		if (mCommandList) {
 			DX12ReadbackForgetRecording(mCommandList);
+			DX12DHashForgetCommandList(mCommandList);
 			DX12CommandListLifecycle::Unregister(mCommandList);
 			DX12CommandListRuntime::UnregisterDirectState(mCommandList);
 		}
@@ -744,6 +745,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				mRuntimeState.deferredRenderPassDraws.clear();
 				mRuntimeState.independentComputeAllowed = true;
 				DX12DiscardDeferredRenderPassReadbacks(mCommandList, "recording_discarded");
+				DX12DHashResetCommandList(mCommandList);
 			}
 			return hr;
 		}
@@ -1032,8 +1034,25 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				}
 			}
 			mCommandList->CopyTextureRegion(activeDst, activeDstX, DstY, DstZ, activeSrc, activeSrcBox);
-			if (activeDst && activeDst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX && activeDst->pResource)
-				DX12DHashMarkSubresourceUpdated(activeDst->pResource, activeDst->SubresourceIndex);
+			if (activeDst && activeDst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX && activeDst->pResource) {
+				const bool srcIsFootprint = activeSrc && activeSrc->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+				const UINT srcSub = (activeSrc && !srcIsFootprint) ? activeSrc->SubresourceIndex : 0u;
+				const UINT fpW = srcIsFootprint ? activeSrc->PlacedFootprint.Footprint.Width : 0u;
+				const UINT fpH = srcIsFootprint ? activeSrc->PlacedFootprint.Footprint.Height : 0u;
+				DX12DHashRecordCommandListCopyRegion(
+					mCommandList, activeDst->pResource, activeDst->SubresourceIndex,
+					activeDstX, DstY, DstZ,
+					activeSrc ? activeSrc->pResource : nullptr, srcSub, srcIsFootprint,
+					activeSrcBox, fpW, fpH);
+				if (DX12HotPathState::trackTextureUpdates.load(std::memory_order_relaxed) != 2 &&
+					DX12HotPathState::NeedsTextureHashTracking(copyFlags)) {
+					const bool isPartial = (activeDstX != 0 || DstY != 0 || DstZ != 0 || activeSrcBox != nullptr);
+					DX12MarkResourceHashContaminated(
+						activeDst->pResource, activeDst->SubresourceIndex,
+						(activeSrc && !srcIsFootprint) ? activeSrc->pResource : nullptr, srcSub,
+						DX12HashContaminationCopySubresource, isPartial);
+				}
+			}
 			if (DX12HotPathState::NeedsTextureHashTracking(copyFlags) && activeSrc && activeDst &&
 				activeDst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX &&
 				activeDst->SubresourceIndex == 0 && activeDst->pResource) {
@@ -1112,8 +1131,13 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			} else {
 				mCommandList->CopyResource(dst, src);
 			}
-			if (dst)
-				DX12DHashMarkAllSubresourcesUpdated(dst);
+			if (dst) {
+				DX12DHashRecordCommandListCopy(mCommandList, dst, src);
+				if (DX12HotPathState::trackTextureUpdates.load(std::memory_order_relaxed) != 2 &&
+					DX12HotPathState::NeedsTextureHashTracking(flags)) {
+					DX12MarkResourceHashContaminated(dst, 0, src, 0, DX12HashContaminationCopy, false);
+				}
+			}
 			const bool buffers = DX12HotPathState::NeedsIaBufferContentTracking(flags);
 			const bool textures = DX12HotPathState::NeedsTextureHashTracking(flags);
 			if (haveBoth && (buffers || textures)) {
@@ -1203,7 +1227,12 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			InvalidateIaSamples(dst);
 			mCommandList->ResolveSubresource(dst, DstSubresource, src, SrcSubresource, Format);
 			if (dst) {
-				DX12DHashMarkSubresourceUpdated(dst, DstSubresource);
+				DX12DHashRecordCommandListResolve(mCommandList, dst, DstSubresource, src, SrcSubresource);
+				if (DX12HotPathState::trackTextureUpdates.load(std::memory_order_relaxed) != 2 &&
+					DX12HotPathState::NeedsTextureHashTracking(flags)) {
+					DX12MarkResourceHashContaminated(dst, DstSubresource, src, SrcSubresource,
+						DX12HashContaminationCopySubresource, false);
+				}
 				if (DstSubresource == 0 && DX12HotPathState::NeedsTextureHashTracking(flags))
 					DX12ReadbackRecordTexture(mCommandList, dst, nullptr);
 			}
@@ -1836,8 +1865,8 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				if (DX12DHashIsActive() || DX12HotPathState::NeedsTextureHashTracking(flags)) {
 					DX12DescriptorSummary viewSummary{};
 					if (DX12LookupLightOutputView(DepthStencilView.ptr, &viewSummary) && viewSummary.resource) {
-						DX12DHashMarkAllSubresourcesUpdated(viewSummary.resource);
-						if (DX12HotPathState::trackTextureUpdates.load(std::memory_order_relaxed) != 0)
+						DX12DHashRecordCommandListClearAll(mCommandList, viewSummary.resource);
+						if (DX12HotPathState::trackTextureUpdates.load(std::memory_order_relaxed) == 1)
 							DX12InvalidateTextureHash(viewSummary.resource);
 					}
 				}
@@ -1867,8 +1896,8 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				if (DX12DHashIsActive() || DX12HotPathState::NeedsTextureHashTracking(flags)) {
 					DX12DescriptorSummary viewSummary{};
 					if (DX12LookupLightOutputView(RenderTargetView.ptr, &viewSummary) && viewSummary.resource) {
-						DX12DHashMarkAllSubresourcesUpdated(viewSummary.resource);
-						if (DX12HotPathState::trackTextureUpdates.load(std::memory_order_relaxed) != 0)
+						DX12DHashRecordCommandListClearAll(mCommandList, viewSummary.resource);
+						if (DX12HotPathState::trackTextureUpdates.load(std::memory_order_relaxed) == 1)
 							DX12InvalidateTextureHash(viewSummary.resource);
 					}
 				}
@@ -1905,8 +1934,8 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 						DX12InvalidateBufferContent(resource);
 						DX12StoreCbv::MarkDefaultBufferGpuWritten(resource);
 					} else {
-						DX12DHashMarkAllSubresourcesUpdated(resource);
-						if (DX12HotPathState::trackTextureUpdates.load(std::memory_order_relaxed) != 0)
+						DX12DHashRecordCommandListClearAll(mCommandList, resource);
+						if (DX12HotPathState::trackTextureUpdates.load(std::memory_order_relaxed) == 1)
 							DX12InvalidateTextureHash(resource);
 					}
 				}
@@ -1943,8 +1972,8 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 						DX12InvalidateBufferContent(resource);
 						DX12StoreCbv::MarkDefaultBufferGpuWritten(resource);
 					} else {
-						DX12DHashMarkAllSubresourcesUpdated(resource);
-						if (DX12HotPathState::trackTextureUpdates.load(std::memory_order_relaxed) != 0)
+						DX12DHashRecordCommandListClearAll(mCommandList, resource);
+						if (DX12HotPathState::trackTextureUpdates.load(std::memory_order_relaxed) == 1)
 							DX12InvalidateTextureHash(resource);
 					}
 				}
@@ -1969,8 +1998,8 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
 					DX12InvalidateBufferContent(resource);
 				} else {
-					DX12DHashMarkAllSubresourcesUpdated(resource);
-					if (DX12HotPathState::trackTextureUpdates.load(std::memory_order_relaxed) != 0)
+					DX12DHashRecordCommandListClearAll(mCommandList, resource);
+					if (DX12HotPathState::trackTextureUpdates.load(std::memory_order_relaxed) == 1)
 						DX12InvalidateTextureHash(resource);
 				}
 			}
@@ -2151,7 +2180,12 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				dst, DstSubresource, DstX, DstY, src, SrcSubresource,
 				pSrcRect, Format, ResolveMode);
 			if (dst) {
-				DX12DHashMarkSubresourceUpdated(dst, DstSubresource);
+				DX12DHashRecordCommandListResolve(mCommandList, dst, DstSubresource, src, SrcSubresource);
+				if (DX12HotPathState::trackTextureUpdates.load(std::memory_order_relaxed) != 2 &&
+					DX12HotPathState::NeedsTextureHashTracking(flags)) {
+					DX12MarkResourceHashContaminated(dst, DstSubresource, src, SrcSubresource,
+						DX12HashContaminationCopySubresource, pSrcRect != nullptr || DstX != 0 || DstY != 0);
+				}
 				if (DstSubresource == 0 && DX12HotPathState::NeedsTextureHashTracking(flags))
 					DX12ReadbackRecordTexture(mCommandList, dst, nullptr);
 			}

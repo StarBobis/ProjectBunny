@@ -3608,6 +3608,55 @@ public:
 	NumericMatchOp op = NumericMatchOp::Equal;
 	uint32_t value = 0;
 	bool enabled = false;
+	bool isConstant = true;
+	migoto::FuzzyNumericMatch fuzzy{};
+
+	bool IsExactConstant() const noexcept
+	{
+		return enabled && isConstant && op == NumericMatchOp::Equal;
+	}
+
+	bool Matches(uint32_t actual, uint64_t resolution = 0) const noexcept
+	{
+		if (!enabled)
+			return true;
+		if (isConstant) {
+			switch (op) {
+			case NumericMatchOp::Equal:
+				return actual == value;
+			case NumericMatchOp::NotEqual:
+				return actual != value;
+			case NumericMatchOp::Less:
+				return actual < value;
+			case NumericMatchOp::LessEqual:
+				return actual <= value;
+			case NumericMatchOp::Greater:
+				return actual > value;
+			case NumericMatchOp::GreaterEqual:
+				return actual >= value;
+			default:
+				return false;
+			}
+		}
+		const auto resolveOperand = [resolution, this](migoto::FuzzyMatchOperandType type) -> unsigned {
+			switch (type) {
+			case migoto::FuzzyMatchOperandType::VALUE:
+				return fuzzy.val;
+			case migoto::FuzzyMatchOperandType::RES_WIDTH:
+				return static_cast<unsigned>(resolution >> 32);
+			case migoto::FuzzyMatchOperandType::RES_HEIGHT:
+				return static_cast<unsigned>(resolution & 0xFFFFFFFFu);
+			default:
+				return 0u;
+			}
+		};
+		if (fuzzy.uses_resolution() && resolution == 0)
+			return false;
+		unsigned effective = resolveOperand(fuzzy.rhs_type1);
+		if (fuzzy.rhs_type2 != migoto::FuzzyMatchOperandType::VALUE)
+			effective *= resolveOperand(fuzzy.rhs_type2);
+		return fuzzy.matches_common(actual, effective);
+	}
 };
 
 struct TextureMatchViewContext
@@ -3901,6 +3950,7 @@ public:
 	uint64_t csHash = 0;
 	bool hasMatchPriority = false;
 	int matchPriority = 0;
+	int allowDuplicateHash = 0;
 	bool hasVertexLimitRaise = false;
 	uint32_t overrideByteStride = 0;
 	uint32_t overrideVertexCount = 0;
@@ -4060,33 +4110,85 @@ inline bool MigotoTextureOverrideParserText::ParseNumericMatch(const std::wstrin
 		return false;
 
 	NumericMatchOp op = NumericMatchOp::Equal;
-	if (value.rfind(L"<=", 0) == 0) {
+	std::wstring operand = value;
+	if (operand.rfind(L"<=", 0) == 0) {
 		op = NumericMatchOp::LessEqual;
-		value = IniDocumentText::Trim(value.substr(2));
-	} else if (value.rfind(L">=", 0) == 0) {
+		operand = IniDocumentText::Trim(operand.substr(2));
+	} else if (operand.rfind(L">=", 0) == 0) {
 		op = NumericMatchOp::GreaterEqual;
-		value = IniDocumentText::Trim(value.substr(2));
-	} else if (value.rfind(L"!", 0) == 0) {
+		operand = IniDocumentText::Trim(operand.substr(2));
+	} else if (operand.rfind(L"!=", 0) == 0) {
 		op = NumericMatchOp::NotEqual;
-		value = IniDocumentText::Trim(value.substr(1));
-	} else if (value.rfind(L"=", 0) == 0) {
+		operand = IniDocumentText::Trim(operand.substr(2));
+	} else if (operand.rfind(L"!", 0) == 0) {
+		op = NumericMatchOp::NotEqual;
+		operand = IniDocumentText::Trim(operand.substr(1));
+	} else if (operand.rfind(L"=", 0) == 0) {
 		op = NumericMatchOp::Equal;
-		value = IniDocumentText::Trim(value.substr(1));
-	} else if (value.rfind(L"<", 0) == 0) {
+		operand = IniDocumentText::Trim(operand.substr(1));
+	} else if (operand.rfind(L"<", 0) == 0) {
 		op = NumericMatchOp::Less;
-		value = IniDocumentText::Trim(value.substr(1));
-	} else if (value.rfind(L">", 0) == 0) {
+		operand = IniDocumentText::Trim(operand.substr(1));
+	} else if (operand.rfind(L">", 0) == 0) {
 		op = NumericMatchOp::Greater;
-		value = IniDocumentText::Trim(value.substr(1));
+		operand = IniDocumentText::Trim(operand.substr(1));
 	}
 
 	uint32_t parsed = 0;
-	if (!MigotoTextureOverrideParserText::ParseUInt(value, &parsed))
+	if (MigotoTextureOverrideParserText::ParseUInt(operand, &parsed)) {
+		match->op = op;
+		match->value = parsed;
+		match->enabled = true;
+		match->isConstant = true;
+		match->fuzzy = {};
+		return true;
+	}
+
+	// Fallback to DX11 FuzzyNumericMatch expressions (e.g. res_width * 2 / 3, <= res_height).
+	std::wstring normalized = IniDocumentText::ToLower(value);
+	if (normalized.rfind(L"!=", 0) == 0)
+		normalized.erase(1, 1);
+	if (normalized.empty() || normalized.find_last_of(L" =!<>*/") == normalized.size() - 1)
+		return false;
+	migoto::FuzzyNumericMatch fuzzy{};
+	const wchar_t *error = nullptr;
+	const auto res = migoto::ParseFuzzyNumericMatch(normalized.c_str(), &fuzzy, error);
+	if (res == migoto::FuzzyParseResult::Invalid)
+		return false;
+	if (res == migoto::FuzzyParseResult::ZeroDivisor) {
+		wchar_t *end = nullptr;
+		std::wcstoul(error, &end, 10);
+		if (!end || *end)
+			return false;
+	}
+	// Draw-context selectors only support numeric values and res_width/res_height.
+	const auto validDrawOperand = [](migoto::FuzzyMatchOperandType t) {
+		return t == migoto::FuzzyMatchOperandType::VALUE ||
+			t == migoto::FuzzyMatchOperandType::RES_WIDTH ||
+			t == migoto::FuzzyMatchOperandType::RES_HEIGHT;
+	};
+	if (!validDrawOperand(fuzzy.rhs_type1) || !validDrawOperand(fuzzy.rhs_type2))
 		return false;
 
-	match->op = op;
-	match->value = parsed;
+	switch (fuzzy.op) {
+	case migoto::FuzzyMatchOp::EQUAL: match->op = NumericMatchOp::Equal; break;
+	case migoto::FuzzyMatchOp::NOT_EQUAL: match->op = NumericMatchOp::NotEqual; break;
+	case migoto::FuzzyMatchOp::LESS: match->op = NumericMatchOp::Less; break;
+	case migoto::FuzzyMatchOp::LESS_EQUAL: match->op = NumericMatchOp::LessEqual; break;
+	case migoto::FuzzyMatchOp::GREATER: match->op = NumericMatchOp::Greater; break;
+	case migoto::FuzzyMatchOp::GREATER_EQUAL: match->op = NumericMatchOp::GreaterEqual; break;
+	default: return false;
+	}
+	match->fuzzy = fuzzy;
 	match->enabled = true;
+	if (fuzzy.rhs_type1 == migoto::FuzzyMatchOperandType::VALUE &&
+		fuzzy.rhs_type2 == migoto::FuzzyMatchOperandType::VALUE) {
+		match->isConstant = true;
+		match->value = fuzzy.denominator ? (fuzzy.val * fuzzy.numerator / fuzzy.denominator) : 0u;
+	} else {
+		match->isConstant = false;
+		match->value = 0;
+	}
 	return true;
 }
 
@@ -4355,6 +4457,20 @@ inline void MigotoTextureOverrideParser::ParseSections(
 
 			if (key == L"match_priority")
 				continue;
+
+			if (key == L"allow_duplicate_hash") {
+				const std::wstring value = IniDocumentText::ToLower(IniDocumentText::Trim(entry.value));
+				bool parsedBool = false;
+				if (value == L"2" || value == L"overrule") {
+					config.allowDuplicateHash = 2;
+				} else if (migoto::ReadIniBooleanAlias(value, parsedBool)) {
+					config.allowDuplicateHash = parsedBool ? 1 : 0;
+				} else if (warnings) {
+					warnings->push_back(entry.sourcePath + L":" + std::to_wstring(entry.lineNumber) +
+						L" invalid allow_duplicate_hash=" + entry.value);
+				}
+				continue;
+			}
 
 			if (key == L"cs_hash") {
 				uint64_t value = 0;
@@ -4814,7 +4930,59 @@ inline void MigotoTextureOverrideParser::ParseSections(
 			}
 			if (const auto *filter = section.FindFirstSetting(L"filter_index"))
 				config.filterIndex = ReadShaderFilterIndex(*filter, warnings, context);
+			// Warn on duplicate exact-hash [TextureOverride*] sections lacking
+			// draw-context matching, match_priority, or allow_duplicate_hash
+			// (matching DX11 warn_if_duplicate_texture_hash).
+			if (hasHash && !config.dimensions && !hasDrawContextMatch && !config.hasMatchPriority && warnings) {
+				const auto &existingBucket = (*textureOverrides)[config.hash];
+				for (const auto &other : existingBucket) {
+					if (other.dimensions || other.hasMatchPriority)
+						continue;
+					const bool otherHasDrawContext =
+						other.hasMatchVertexCount || other.hasMatchIndexCount ||
+						other.hasMatchInstanceCount || other.hasMatchFirstVertex ||
+						other.hasMatchFirstIndex || other.hasMatchFirstInstance;
+					if (otherHasDrawContext)
+						continue;
+					const bool suppressed = (config.allowDuplicateHash == 2 || other.allowDuplicateHash == 2) ||
+						(config.allowDuplicateHash == 1 && other.allowDuplicateHash == 1);
+					if (suppressed)
+						continue;
+					wchar_t hashBuf[16];
+					swprintf_s(hashBuf, L"%08lx", static_cast<unsigned long>(config.hash));
+					warnings->push_back(
+						L"Possible Mod Conflict: Duplicate TextureOverride hash=" + std::wstring(hashBuf) +
+						L" [" + other.originalSection + L"] [" + config.originalSection +
+						L"] (add match_priority=n to suppress warning and disambiguate order)");
+				}
+			}
 			(*textureOverrides)[config.hash].push_back(std::move(config));
+		}
+	}
+
+	// Propagate the largest override_byte_width across all [TextureOverride*]
+	// sections sharing the same non-zero hash (DX11 update_byte_width_overrides).
+	if (context.allowBufferResize) {
+		for (auto &bucket : *textureOverrides) {
+			if (bucket.first == 0 || bucket.second.size() < 2)
+				continue;
+			uint64_t maxByteWidth = 0;
+			for (const auto &cfg : bucket.second) {
+				if (cfg.overrideByteWidth > maxByteWidth)
+					maxByteWidth = cfg.overrideByteWidth;
+			}
+			if (maxByteWidth == 0)
+				continue;
+			for (auto &cfg : bucket.second) {
+				if (cfg.overrideByteWidth < maxByteWidth) {
+					cfg.overrideByteWidth = maxByteWidth;
+					cfg.hasVertexLimitRaise = true;
+					if (cfg.uavByteStride)
+						cfg.overrideNumElements = cfg.overrideByteWidth / cfg.uavByteStride;
+					else if (cfg.overrideByteStride)
+						cfg.overrideNumElements = cfg.overrideByteWidth / cfg.overrideByteStride;
+				}
+			}
 		}
 	}
 
@@ -4881,6 +5049,38 @@ public:
 	bool modeUav = false;
 	bool drawLocalAlias = false;
 };
+
+inline bool CanAddCustomResourceBindFlags(uint32_t currentBind, uint32_t extraBind) noexcept
+{
+	const uint32_t combined = currentBind | extraBind;
+	const uint32_t cbFlag = static_cast<uint32_t>(CustomResourceBindFlags::CONSTANT_BUFFER);
+	return (combined & cbFlag) == 0 || combined == cbFlag;
+}
+
+inline bool AddCustomResourceFlags(
+	ResourceConfig &cfg,
+	uint32_t extraBind,
+	uint32_t extraMisc,
+	std::vector<std::wstring> *warnings = nullptr)
+{
+	if (!CanAddCustomResourceBindFlags(cfg.bindFlagsMask, extraBind)) {
+		if (warnings) {
+			const std::wstring &label = cfg.originalSection.empty() ? cfg.section : cfg.originalSection;
+			warnings->push_back(L"Cannot combine constant-buffer and other bind flags - [" + label + L"]");
+		}
+		return false;
+	}
+	const uint32_t cbFlag = static_cast<uint32_t>(CustomResourceBindFlags::CONSTANT_BUFFER);
+	const uint32_t combinedBind = cfg.bindFlagsMask | extraBind;
+	uint32_t combinedMisc = cfg.miscFlagsMask | extraMisc;
+	if ((combinedBind & cbFlag) != 0) {
+		combinedMisc &= ~(static_cast<uint32_t>(ResourceMiscFlags::BufferStructured) |
+			static_cast<uint32_t>(ResourceMiscFlags::BufferAllowRawViews));
+	}
+	cfg.bindFlagsMask = combinedBind;
+	cfg.miscFlagsMask = combinedMisc;
+	return true;
+}
 
 using ResourceMap = std::unordered_map<std::wstring, ResourceConfig>;
 
@@ -5440,6 +5640,14 @@ struct FileTexturePool {
 			indexTable[*slot].elementType = PoolElementType::None;
 		return true;
 	}
+
+	bool PropagateFlags(uint32_t extraBind, uint32_t extraMisc, std::vector<std::wstring> *warnings = nullptr)
+	{
+		FileTexturePool *root = ResolveRoot();
+		if (root != this)
+			return root->PropagateFlags(extraBind, extraMisc, warnings);
+		return AddCustomResourceFlags(resource, extraBind, extraMisc, warnings);
+	}
 };
 
 using FileTexturePoolMap = std::unordered_map<std::wstring, std::shared_ptr<FileTexturePool>>;
@@ -5807,19 +6015,18 @@ inline NamedFrameLimits MigotoResourceParser::ParseSections(IniDocument &ini, Re
 
 		if (const auto *flags = section.FindFirstSetting(L"bind_flags")) {
 			const auto parsedMask = MigotoResourceParserText::ParseBindFlagsMask(*flags, warnings);
-			if (parsedMask) {
-				config.bindFlagsMask = *parsedMask;
+			if (parsedMask && AddCustomResourceFlags(config, *parsedMask, 0, &warnings)) {
 				const auto type = IniDocumentText::ToLower(config.type);
 				if (type == L"buffer" || type == L"structuredbuffer" || type == L"rwbuffer" || type == L"rwstructuredbuffer" ||
 					type == L"byteaddressbuffer" || type == L"rwbyteaddressbuffer" ||
 					type == L"appendstructuredbuffer" || type == L"consumestructuredbuffer")
-					config.bufferUavBinding = (*parsedMask & static_cast<uint32_t>(CustomResourceBindFlags::UNORDERED_ACCESS)) != 0;
+					config.bufferUavBinding = (config.bindFlagsMask & static_cast<uint32_t>(CustomResourceBindFlags::UNORDERED_ACCESS)) != 0;
 			}
 		}
 		if (const auto *mflags = section.FindFirstSetting(L"misc_flags")) {
 			const auto parsedMisc = MigotoResourceParserText::ParseMiscFlagsMask(*mflags, warnings);
 			if (parsedMisc)
-				config.miscFlagsMask = *parsedMisc;
+				AddCustomResourceFlags(config, 0, *parsedMisc, &warnings);
 		}
 
 		if (pool) {

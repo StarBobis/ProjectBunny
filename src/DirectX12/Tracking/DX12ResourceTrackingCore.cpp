@@ -763,6 +763,7 @@ void InvalidateResourceLocked(ID3D12Resource *resource)
 		gCanonicalCache.erase(canonical);
 	ReleaseSRWLockExclusive(&gCanonicalCacheLock);
 	DX12InvalidateTextureHash(record.resource);
+	DX12ForgetResourceHashContamination(record.resource);
 	DX12DHashForgetResource(record.resource);
 	DX12ModForgetCreatedResourceBehavior(record.resource);
 	// The resource is mid-destruction: drop its wanted-texture pin without a
@@ -772,6 +773,7 @@ void InvalidateResourceLocked(ID3D12Resource *resource)
 	DX12ForgetLightOutputViewsResource(record.resource);
 	if (canonical != record.resource) {
 		DX12InvalidateTextureHash(canonical);
+		DX12ForgetResourceHashContamination(canonical);
 		DX12DHashForgetResource(canonical);
 		DX12ModForgetCreatedResourceBehavior(canonical);
 	}

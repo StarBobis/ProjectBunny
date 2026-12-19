@@ -543,6 +543,28 @@ void DX12SetTextureMatchResolution(UINT width, UINT height);
 void DX12InvalidateTextureHash(ID3D12Resource *resource);
 void DX12SetReadbackPending(ID3D12Resource *resource, bool texture, bool begin);
 
+enum DX12HashContaminationFlags : uint32_t
+{
+	DX12HashContaminationNone = 0,
+	DX12HashContaminationMap = 1u << 0,            // 'M'
+	DX12HashContaminationUpdate = 1u << 1,         // 'U'
+	DX12HashContaminationCopy = 1u << 2,           // 'C'
+	DX12HashContaminationCopySubresource = 1u << 3 // 'S'
+};
+void DX12MarkResourceHashContaminated(
+	ID3D12Resource *dst, UINT dstSubresource,
+	ID3D12Resource *src, UINT srcSubresource,
+	uint32_t flagBit, bool isPartial);
+bool DX12GetResourceHashContamination(
+	ID3D12Resource *resource,
+	uint32_t *outFlags,
+	bool *outContaminated,
+	uint32_t *outOrigHash = nullptr);
+std::string DX12FormatHashContaminationTag(uint32_t flags, bool contaminated);
+void DX12ForgetResourceHashContamination(ID3D12Resource *resource);
+bool DX12ComputeOrCachedBufferRegionCrc32c(
+	UINT64 gpuVirtualAddress, UINT64 byteOffset, UINT64 byteSize, uint32_t *outCrc);
+
 // ---------------------------------------------------------------------------
 // Asynchronous publication of command-list-local snapshots.
 //
@@ -576,8 +598,30 @@ bool DX12DHashIsActive();
 void DX12DHashSetActive(bool active);
 void DX12DHashMarkTextureCreated(ID3D12Resource *resource, const D3D12_RESOURCE_DESC *desc = nullptr);
 void DX12DHashMarkSubresourceUpdated(ID3D12Resource *resource, UINT subresource);
+void DX12DHashMarkSubresourceUpdatedEx(ID3D12Resource *resource, UINT subresource, bool fullSubresource);
 void DX12DHashMarkAllSubresourcesUpdated(ID3D12Resource *resource);
 void DX12DHashForgetResource(ID3D12Resource *resource);
+void DX12DHashRecordCommandListUpdate(
+	ID3D12GraphicsCommandList *list, ID3D12Resource *dst, UINT subresource, bool fullSubresource);
+void DX12DHashRecordCommandListCopy(
+	ID3D12GraphicsCommandList *list, ID3D12Resource *dst, ID3D12Resource *src);
+void DX12DHashRecordCommandListCopyRegion(
+	ID3D12GraphicsCommandList *list,
+	ID3D12Resource *dst, UINT dstSubresource, UINT dstX, UINT dstY, UINT dstZ,
+	ID3D12Resource *src, UINT srcSubresource, bool srcIsPlacedFootprint,
+	const D3D12_BOX *srcBox, UINT srcFootprintWidth = 0, UINT srcFootprintHeight = 0);
+void DX12DHashRecordCommandListResolve(
+	ID3D12GraphicsCommandList *list,
+	ID3D12Resource *dst, UINT dstSubresource,
+	ID3D12Resource *src, UINT srcSubresource);
+void DX12DHashRecordCommandListClearAll(
+	ID3D12GraphicsCommandList *list, ID3D12Resource *dst);
+void DX12DHashResetCommandList(ID3D12GraphicsCommandList *list);
+void DX12DHashForgetCommandList(ID3D12CommandList *list);
+void DX12DHashCommitSubmittedCommandLists(
+	UINT numCommandLists, ID3D12CommandList *const *commandLists);
+bool DX12DHashGetUploadStateSnapshot(
+	ID3D12Resource *resource, uint64_t *outResourceGen, std::vector<uint64_t> *outSubresourceGens);
 
 // ---------------------------------------------------------------------------
 // Async upload channel (ring of allocators, no per-upload CPU wait).

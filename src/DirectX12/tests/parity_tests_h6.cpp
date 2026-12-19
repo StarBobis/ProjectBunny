@@ -4,6 +4,7 @@
 #include "DX12Runtime.h"
 #include "DX12Resources.h"
 #include "DX12Presentation.h"
+#include "ModRuntime/DX12DHashGpu.h"
 #include "ModRuntime/DX12ModRuntimeInternal.h"
 
 #include <d3dcompiler.h>
@@ -1588,6 +1589,743 @@ void TestH6bContextsOutputsStoreParity(IDXGIFactory4 *factory, ID3D12Device *dev
 	std::puts("PASS DX12 H6b Outputs, Stream-Output, Store Readback, Local CBV/UAV, Clear, Key & Present GPU Parity");
 }
 
+void TestH6cResourcesHashingTrackingParity(IDXGIFactory4 *factory, ID3D12Device *device)
+{
+	(void)factory;
+	H6GpuContext ctx(device);
+
+	const auto dir = std::filesystem::temp_directory_path() /
+		(L"dx12_parity_h6c_" + std::to_wstring(GetCurrentProcessId()));
+	std::error_code ec;
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+	const UINT64 savedResolution = DX12GetTextureMatchResolution();
+	const int savedHashVersion = DX12GetTextureHashVersion();
+
+	const auto readVar = [](const wchar_t *name) -> double {
+		MigotoCommandVmUtils::State vm;
+		return vm.Evaluate(name);
+	};
+
+	// --- 1. Resolution-relative texture desc hashing ('SRES', 'SR*2', 'SR*4', 'SR*8', 'SR/2') & texture_hash=0 3D truncation ---
+	{
+		D3D12_RESOURCE_DESC d2a{};
+		d2a.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+		d2a.Width = 1280;
+		d2a.Height = 720;
+		d2a.DepthOrArraySize = 1;
+		d2a.MipLevels = 1;
+		d2a.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		d2a.SampleDesc.Count = 1;
+		d2a.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+
+		D3D12_RESOURCE_DESC d2b = d2a;
+		d2b.Width = 1920;
+		d2b.Height = 1080;
+
+		DX12SetTextureMatchResolution(0, 0);
+		const uint32_t rawA = DX12TextureHashUtils::Dx11StyleTexture2DDescHash(d2a, 0);
+		const uint32_t rawB = DX12TextureHashUtils::Dx11StyleTexture2DDescHash(d2b, 0);
+		H6Require(rawA != 0 && rawB != 0 && rawA != rawB,
+			"H6c 2D desc hashes differ when screen resolution is unset");
+
+		DX12SetTextureMatchResolution(1280, 720);
+		const uint32_t sresA = DX12TextureHashUtils::Dx11StyleTexture2DDescHash(d2a, 0);
+		DX12SetTextureMatchResolution(1920, 1080);
+		const uint32_t sresB = DX12TextureHashUtils::Dx11StyleTexture2DDescHash(d2b, 0);
+		H6Require(sresA == sresB && sresA != rawA,
+			"H6c 2D desc hash normalizes SRES consistently across 720p and 1080p");
+
+		// Verify SR*2, SR*4, SR*8, SR/2 on 2D and SRES on 3D!
+		D3D12_RESOURCE_DESC d2x2a = d2a; d2x2a.Width = 2560; d2x2a.Height = 1440;
+		D3D12_RESOURCE_DESC d2x2b = d2b; d2x2b.Width = 3840; d2x2b.Height = 2160;
+		DX12SetTextureMatchResolution(1280, 720);
+		const uint32_t sr2A = DX12TextureHashUtils::Dx11StyleTexture2DDescHash(d2x2a, 0);
+		DX12SetTextureMatchResolution(1920, 1080);
+		const uint32_t sr2B = DX12TextureHashUtils::Dx11StyleTexture2DDescHash(d2x2b, 0);
+		H6Require(sr2A == sr2B && sr2A != sresA, "H6c 2D desc hash normalizes SR*2");
+
+		D3D12_RESOURCE_DESC d2halfA = d2a; d2halfA.Width = 640; d2halfA.Height = 360;
+		D3D12_RESOURCE_DESC d2halfB = d2b; d2halfB.Width = 960; d2halfB.Height = 540;
+		DX12SetTextureMatchResolution(1280, 720);
+		const uint32_t srHalfA = DX12TextureHashUtils::Dx11StyleTexture2DDescHash(d2halfA, 0);
+		DX12SetTextureMatchResolution(1920, 1080);
+		const uint32_t srHalfB = DX12TextureHashUtils::Dx11StyleTexture2DDescHash(d2halfB, 0);
+		H6Require(srHalfA == srHalfB && srHalfA != sresA, "H6c 2D desc hash normalizes SR/2");
+
+		D3D12_RESOURCE_DESC d3a{};
+		d3a.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+		d3a.Width = 1280;
+		d3a.Height = 720;
+		d3a.DepthOrArraySize = 4;
+		d3a.MipLevels = 1;
+		d3a.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		d3a.SampleDesc.Count = 1;
+		D3D12_RESOURCE_DESC d3b = d3a;
+		d3b.Width = 1920;
+		d3b.Height = 1080;
+		DX12SetTextureMatchResolution(1280, 720);
+		const uint32_t sres3A = DX12TextureHashUtils::Dx11StyleTexture3DDescHash(d3a, 0);
+		DX12SetTextureMatchResolution(1920, 1080);
+		const uint32_t sres3B = DX12TextureHashUtils::Dx11StyleTexture3DDescHash(d3b, 0);
+		H6Require(sres3A == sres3B, "H6c 3D desc hash normalizes SRES across resolutions");
+
+		// Legacy texture_hash=0 3D truncation (width*height*depth bytes = 4*4*2 = 32B out of 128B RGBA8)
+		DX12SetTextureMatchResolution(0, 0);
+		D3D12_RESOURCE_DESC d3Small{};
+		d3Small.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+		d3Small.Width = 4;
+		d3Small.Height = 4;
+		d3Small.DepthOrArraySize = 2;
+		d3Small.MipLevels = 1;
+		d3Small.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		d3Small.SampleDesc.Count = 1;
+		std::vector<uint8_t> volA(128, 0x11);
+		std::vector<uint8_t> volB = volA;
+		volB[96] = 0xEE; // past legacy 4*4*2 = 32 bytes!
+		uint32_t h3v0a = 0, h3v0b = 0, h3v1a = 0, h3v1b = 0;
+		DX12SetTextureHashVersion(0);
+		H6Require(DX12TextureHashUtils::Texture3DTopMipHashFromSlices(d3Small, volA.data(), 16, 64, 16, 4, &h3v0a), "3D v0 A");
+		H6Require(DX12TextureHashUtils::Texture3DTopMipHashFromSlices(d3Small, volB.data(), 16, 64, 16, 4, &h3v0b), "3D v0 B");
+		H6Require(h3v0a == h3v0b, "H6c texture_hash=0 3D legacy truncation ignores bytes past W*H*D");
+		DX12SetTextureHashVersion(1);
+		H6Require(DX12TextureHashUtils::Texture3DTopMipHashFromSlices(d3Small, volA.data(), 16, 64, 16, 4, &h3v1a), "3D v1 A");
+		H6Require(DX12TextureHashUtils::Texture3DTopMipHashFromSlices(d3Small, volB.data(), 16, 64, 16, 4, &h3v1b), "3D v1 B");
+		H6Require(h3v1a != h3v1b, "H6c texture_hash=1 3D accurate hash covers full volume");
+		DX12SetTextureHashVersion(savedHashVersion);
+	}
+
+	// --- 2. Creation-time exact-hash [TextureOverride*] (Format, Width, Height, multiply, Iteration, override_byte_width, deny_cpu_read) ---
+	{
+		DX12SetTextureMatchResolution(64, 32);
+		D3D12_RESOURCE_DESC targetTexDesc{};
+		targetTexDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+		targetTexDesc.Width = 64;
+		targetTexDesc.Height = 32;
+		targetTexDesc.DepthOrArraySize = 1;
+		targetTexDesc.MipLevels = 1;
+		targetTexDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		targetTexDesc.SampleDesc.Count = 1;
+		targetTexDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+		const uint32_t exactTexHash = DX12TextureHashUtils::Dx11StyleTexture2DDescHash(targetTexDesc, 0);
+
+		D3D12_RESOURCE_DESC targetBufDesc{};
+		targetBufDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+		targetBufDesc.Width = 512;
+		targetBufDesc.Height = 1;
+		targetBufDesc.DepthOrArraySize = 1;
+		targetBufDesc.MipLevels = 1;
+		targetBufDesc.Format = DXGI_FORMAT_UNKNOWN;
+		targetBufDesc.SampleDesc.Count = 1;
+		targetBufDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+		const uint32_t exactBufHash = DX12TextureHashUtils::Dx11StyleBufferDescHash(
+			targetBufDesc, static_cast<UINT>(D3D12_HEAP_TYPE_DEFAULT), 0);
+
+		D3D12_RESOURCE_DESC targetCpuReadTexDesc{};
+		targetCpuReadTexDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+		targetCpuReadTexDesc.Width = 16;
+		targetCpuReadTexDesc.Height = 16;
+		targetCpuReadTexDesc.DepthOrArraySize = 1;
+		targetCpuReadTexDesc.MipLevels = 1;
+		targetCpuReadTexDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		targetCpuReadTexDesc.SampleDesc.Count = 1;
+		const uint32_t exactDenyHash = DX12TextureHashUtils::Dx11StyleTexture2DDescHash(targetCpuReadTexDesc, 0);
+
+		std::ostringstream ini;
+		ini << "[TextureOverrideExactCreateLow]\n"
+			<< "hash = " << std::hex << exactTexHash << "\n"
+			<< "match_priority = 1\n"
+			<< "Iteration = 2\n"
+			<< "Format = R16G16B16A16_FLOAT\n"
+			<< "width_multiply = 2\n"
+			<< "height_multiply = 2\n\n"
+			<< "[TextureOverrideExactCreateHigh]\n"
+			<< "hash = " << std::hex << exactTexHash << "\n"
+			<< "match_priority = 2\n"
+			<< "Iteration = 2\n"
+			<< "Format = R32G32B32A32_FLOAT\n\n"
+			<< "[TextureOverrideExactBufResize]\n"
+			<< "hash = " << std::hex << exactBufHash << "\n"
+			<< "override_byte_width = 2048\n\n"
+			<< "[TextureOverrideExactDenyCpuRead]\n"
+			<< "hash = " << std::hex << exactDenyHash << "\n"
+			<< "deny_cpu_read = 1\n";
+
+		const auto iniPath = dir / "h6c_exact_create.ini";
+		WriteUtf8TextFile(iniPath, ini.str());
+		H6Require(DX12ModRuntimeLoad(iniPath.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload),
+			"H6c load exact creation override INI");
+		DX12ModRefreshRuntimeStateAfterReload();
+
+		D3D12_HEAP_PROPERTIES defaultHeap{ D3D12_HEAP_TYPE_DEFAULT };
+		ComPtr<ID3D12Resource> texIter1, texIter2, bufRes;
+		H6CheckHr(ctx.wrappedDevice->CreateCommittedResource(
+			&defaultHeap, D3D12_HEAP_FLAG_NONE, &targetTexDesc,
+			D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&texIter1)), "create tex iter 1");
+		const auto d1 = texIter1->GetDesc();
+		H6Require(d1.Width == 64 && d1.Height == 32 && d1.Format == DXGI_FORMAT_R8G8B8A8_UNORM,
+			"H6c exact-hash creation override skipped Iteration=1");
+
+		H6CheckHr(ctx.wrappedDevice->CreateCommittedResource(
+			&defaultHeap, D3D12_HEAP_FLAG_NONE, &targetTexDesc,
+			D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&texIter2)), "create tex iter 2");
+		const auto d2 = texIter2->GetDesc();
+		H6Require(d2.Width == 128 && d2.Height == 64 && d2.Format == DXGI_FORMAT_R32G32B32A32_FLOAT,
+			"H6c exact-hash creation override applied multiply + priority Format on Iteration=2");
+
+		H6CheckHr(ctx.wrappedDevice->CreateCommittedResource(
+			&defaultHeap, D3D12_HEAP_FLAG_NONE, &targetBufDesc,
+			D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&bufRes)), "create exact-hash resized buffer");
+		H6Require(bufRes->GetDesc().Width == 2048,
+			"H6c exact-hash buffer creation expanded override_byte_width to 2048");
+
+		D3D12_HEAP_PROPERTIES customHeap{};
+		customHeap.Type = D3D12_HEAP_TYPE_CUSTOM;
+		customHeap.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
+		customHeap.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+		ComPtr<ID3D12Resource> denyTex;
+		H6CheckHr(ctx.wrappedDevice->CreateCommittedResource(
+			&customHeap, D3D12_HEAP_FLAG_NONE, &targetCpuReadTexDesc,
+			D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&denyTex)), "create exact-hash deny_cpu_read tex");
+		std::vector<uint8_t> readDst(16 * 16 * 4, 0);
+		H6Require(denyTex->ReadFromSubresource(readDst.data(), 16 * 4, 16 * 16 * 4, 0, nullptr) == E_ACCESSDENIED,
+			"H6c exact-hash deny_cpu_read=1 blocked ReadFromSubresource");
+	}
+
+	// --- 3. Parse-time duplicate hash conflict warning, override_byte_width max propagation, CB bind_flags rejection & transitive ref propagation ---
+	{
+		std::string iniText =
+			"[Constants]\n"
+			"global $src_flags = 0\n"
+			"global $mid_flags = 0\n"
+			"global $pool_flags = 0\n"
+			"global $cb_root_flags = 0\n"
+			"global $cb_bad_flags = 0\n"
+			"$src_flags = ResourceRefSrc->BindFlags\n"
+			"$mid_flags = ResourceRefMid->BindFlags\n"
+			"$pool_flags = PoolRefSrc[0]->BindFlags\n"
+			"$cb_root_flags = ResourceCbRoot->BindFlags\n"
+			"$cb_bad_flags = ResourceBadCb->BindFlags\n"
+			"\n"
+			"[ResourceBadCb]\n"
+			"type = Buffer\n"
+			"bind_flags = constant_buffer shader_resource\n"
+			"\n"
+			"[ResourceCbStrip]\n"
+			"type = Buffer\n"
+			"bind_flags = constant_buffer\n"
+			"misc_flags = buffer_structured buffer_allow_raw_views\n"
+			"\n"
+			"[ResourceRefSrc]\n"
+			"type = Texture2D\n"
+			"[ResourceRefMid]\n"
+			"type = Texture2D\n"
+			"[ResourceRefDst]\n"
+			"type = Texture2D\n"
+			"[ResourceCbRoot]\n"
+			"type = Buffer\n"
+			"bind_flags = constant_buffer\n"
+			"[ResourceRtAlias]\n"
+			"type = Buffer\n"
+			"\n"
+			"[PoolRefSrc]\n"
+			"pool_size = 2\n"
+			"type = Texture2D\n"
+			"[PoolRefDst]\n"
+			"pool_size = 2\n"
+			"type = Texture2D\n"
+			"\n"
+			"[CommandListPropagate]\n"
+			"ResourceRefMid = ref ResourceRefSrc\n"
+			"ResourceRefDst = ref ResourceRefMid\n"
+			"o0 = ResourceRefDst\n"
+			"PoolRefDst = PoolRefSrc\n"
+			"o0 = PoolRefDst[0]\n"
+			"ResourceRtAlias = ref ResourceCbRoot\n"
+			"o0 = ResourceRtAlias\n"
+			"\n"
+			"[TextureOverrideDupA]\n"
+			"hash = aabbcc01\n"
+			"[TextureOverrideDupB]\n"
+			"hash = aabbcc01\n"
+			"\n"
+			"[TextureOverrideDupAllowedA]\n"
+			"hash = aabbcc02\n"
+			"allow_duplicate_hash = true\n"
+			"[TextureOverrideDupAllowedB]\n"
+			"hash = aabbcc02\n"
+			"allow_duplicate_hash = true\n"
+			"\n"
+			"[TextureOverrideVlrSmall]\n"
+			"hash = aabbcc03\n"
+			"match_priority = 0\n"
+			"override_byte_width = 1024\n"
+			"[TextureOverrideVlrBig]\n"
+			"hash = aabbcc03\n"
+			"match_priority = 1\n"
+			"override_byte_width = 4096\n";
+
+		const auto iniPath = dir / "h6c_validation_flags.ini";
+		WriteUtf8TextFile(iniPath, iniText);
+
+		// Parse directly to inspect exact warnings, misc stripping, and override_byte_width propagation.
+		Bunny::MigotoIniLoadResult docLoad;
+		H6Require(Bunny::MigotoIniLoader::LoadWithIncludes(iniPath.c_str(), &docLoad), "H6c parse INI doc");
+		Bunny::ResourceMap parsedRes;
+		Bunny::FileTexturePoolMap parsedPools;
+		MigotoCommandVmUtils::GlobalVariables dummyGlobals;
+		std::vector<std::wstring> parseWarnings;
+		Bunny::MigotoResourceParser::ParseSections(docLoad.document, parsedRes, Bunny::TextureColorSpace::Automatic, 0,
+			dummyGlobals, parseWarnings, &parsedPools);
+
+		bool sawBadCbWarn = false;
+		for (const auto &w : parseWarnings) {
+			if (w.find(L"Cannot combine constant-buffer and other bind flags") != std::wstring::npos &&
+				w.find(L"ResourceBadCb") != std::wstring::npos)
+				sawBadCbWarn = true;
+		}
+		H6Require(sawBadCbWarn, "H6c [ResourceBadCb] CB+SRV bind_flags emitted DX11 conflict warning");
+		H6Require(parsedRes.at(L"ResourceBadCb").bindFlagsMask == 0,
+			"H6c [ResourceBadCb] rejected invalid combined CB bind_flags without mutation");
+		H6Require(parsedRes.at(L"ResourceCbStrip").bindFlagsMask == static_cast<uint32_t>(CustomResourceBindFlags::CONSTANT_BUFFER) &&
+			(parsedRes.at(L"ResourceCbStrip").miscFlagsMask &
+				(static_cast<uint32_t>(Bunny::ResourceMiscFlags::BufferStructured) |
+				 static_cast<uint32_t>(Bunny::ResourceMiscFlags::BufferAllowRawViews))) == 0,
+			"H6c [ResourceCbStrip] stripped BufferStructured and BufferAllowRawViews from CB");
+
+		Bunny::TextureOverrideMap parsedTos;
+		std::vector<std::wstring> toWarnings;
+		Bunny::IniNumericParseContext toCtx{ 0, &dummyGlobals, &toWarnings, true };
+		Bunny::MigotoTextureOverrideParser::ParseSections(docLoad.document, &parsedTos, &toWarnings, toCtx);
+		bool sawDupConflict = false;
+		bool sawAllowedConflict = false;
+		for (const auto &w : toWarnings) {
+			if (w.find(L"Duplicate TextureOverride hash=aabbcc01") != std::wstring::npos)
+				sawDupConflict = true;
+			if (w.find(L"Duplicate TextureOverride hash=aabbcc02") != std::wstring::npos)
+				sawAllowedConflict = true;
+		}
+		H6Require(sawDupConflict && !sawAllowedConflict,
+			"H6c duplicate TextureOverride hash warns when unguarded and suppresses with allow_duplicate_hash=true");
+		const auto &vlrBucket = parsedTos.at(0xaabbcc03u);
+		H6Require(vlrBucket.size() == 2 &&
+			vlrBucket[0].overrideByteWidth == 4096 &&
+			vlrBucket[1].overrideByteWidth == 4096,
+			"H6c cross-section override_byte_width max (4096) propagated to all sections sharing hash");
+
+		// Now load through full DX12ModRuntimeLoad to verify transitive ref-chain bind_flags propagation + CB rejection!
+		bool loadWarnings = false;
+		H6Require(DX12ModRuntimeLoad(iniPath.c_str(), nullptr, &loadWarnings, nullptr, DX12ModLoadReason::UserReload),
+			"H6c full load transitive bind_flags INI");
+		DX12ModRefreshRuntimeStateAfterReload();
+		H6Require(loadWarnings, "H6c full load reported CB bind-flag conflict warnings");
+		const double rtFlag = static_cast<double>(static_cast<uint32_t>(CustomResourceBindFlags::RENDER_TARGET));
+		const double cbFlag = static_cast<double>(static_cast<uint32_t>(CustomResourceBindFlags::CONSTANT_BUFFER));
+		H6Require(std::fabs(readVar(L"$src_flags") - rtFlag) < 0.5 &&
+			std::fabs(readVar(L"$mid_flags") - rtFlag) < 0.5,
+			"H6c transitive ref chain propagated RENDER_TARGET from Dst -> Mid -> Src");
+		H6Require(std::fabs(readVar(L"$pool_flags") - rtFlag) < 0.5,
+			"H6c pool proxy chain propagated RENDER_TARGET from PoolRefDst -> PoolRefSrc");
+		H6Require(std::fabs(readVar(L"$cb_root_flags") - cbFlag) < 0.5,
+			"H6c CB conflict on ref chain preserved CONSTANT_BUFFER without combining RENDER_TARGET");
+		H6Require(std::fabs(readVar(L"$cb_bad_flags") - 0.0) < 0.5,
+			"H6c invalid [ResourceBadCb] bind_flags remained 0 in [Constants]");
+	}
+
+	// --- 4. track_region_hashes=1 sub-region IB/VB matching & draw-context FuzzyNumericMatch expressions ---
+	{
+		const uint16_t ibData[6] = { 0, 1, 2, 10, 11, 12 };
+		const float vbData[6 * 4] = {
+			-1.f, -1.f, 0.f, 1.f,   1.f, -1.f, 0.f, 1.f,   0.f, 1.f, 0.f, 1.f,
+			 2.f,  3.f, 4.f, 5.f,   6.f,  7.f, 8.f, 9.f,  10.f, 11.f, 12.f, 13.f,
+		};
+
+		const uint32_t ibReg1 = crc32c_append(0, reinterpret_cast<const uint8_t *>(ibData), 3 * sizeof(uint16_t));
+		const uint32_t ibReg2 = crc32c_append(0, reinterpret_cast<const uint8_t *>(ibData + 3), 3 * sizeof(uint16_t));
+		const uint32_t vbReg2 = crc32c_append(0, reinterpret_cast<const uint8_t *>(vbData + 12), 3 * 16);
+		H6Require(ibReg1 != 0 && ibReg2 != 0 && ibReg1 != ibReg2 && vbReg2 != 0,
+			"H6c sub-region CRCs computed distinctly");
+
+		std::ostringstream ini;
+		ini << "[Rendering]\n"
+			<< "track_region_hashes = 1\n\n"
+			<< "[Constants]\n"
+			<< "global $region_hit = 0\n"
+			<< "global $fuzzy_draw_hit = 0\n\n"
+			<< "[TextureOverrideIbReg1]\n"
+			<< "hash = " << std::hex << ibReg1 << "\n"
+			<< "$region_hit = 1\n\n"
+			<< "[TextureOverrideIbReg2]\n"
+			<< "hash = " << std::hex << ibReg2 << "\n"
+			<< "$region_hit = 2\n\n"
+			<< "[TextureOverrideVbReg2]\n"
+			<< "hash = " << std::hex << vbReg2 << "\n"
+			<< "$region_hit = 3\n\n"
+			<< "[TextureOverrideFuzzyDraw]\n"
+			<< "match_vertex_count = >= res_width / 2\n"
+			<< "match_first_index = res_height * 2\n"
+			<< "match_instance_count = ! 0\n"
+			<< "$fuzzy_draw_hit = 1\n";
+
+		const auto iniPath = dir / "h6c_region_fuzzy_draw.ini";
+		WriteUtf8TextFile(iniPath, ini.str());
+		H6Require(DX12ModRuntimeLoad(iniPath.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload),
+			"H6c load track_region_hashes + fuzzy draw INI");
+		DX12ModRefreshRuntimeStateAfterReload();
+		H6Require(DX12HotPathState::trackRegionHashes.load(std::memory_order_relaxed),
+			"H6c track_region_hashes=1 published to DX12HotPathState");
+
+		// Create & Map/Unmap upload buffers AFTER track_region_hashes=1 is active so
+		// production Map/Unmap capture populates the buffer content cache automatically.
+		D3D12_HEAP_PROPERTIES uploadHeap{ D3D12_HEAP_TYPE_UPLOAD };
+		D3D12_RESOURCE_DESC ibDesc{};
+		ibDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+		ibDesc.Width = 256;
+		ibDesc.Height = 1;
+		ibDesc.DepthOrArraySize = 1;
+		ibDesc.MipLevels = 1;
+		ibDesc.SampleDesc.Count = 1;
+		ibDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+		ComPtr<ID3D12Resource> ibRes, vbRes;
+		H6CheckHr(ctx.wrappedDevice->CreateCommittedResource(
+			&uploadHeap, D3D12_HEAP_FLAG_NONE, &ibDesc,
+			D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&ibRes)), "create H6c IB");
+		H6CheckHr(ctx.wrappedDevice->CreateCommittedResource(
+			&uploadHeap, D3D12_HEAP_FLAG_NONE, &ibDesc,
+			D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&vbRes)), "create H6c VB");
+
+		void *mapped = nullptr;
+		H6CheckHr(ibRes->Map(0, nullptr, &mapped), "map H6c IB");
+		std::memset(mapped, 0, 256);
+		std::memcpy(mapped, ibData, sizeof(ibData));
+		ibRes->Unmap(0, nullptr);
+
+		H6CheckHr(vbRes->Map(0, nullptr, &mapped), "map H6c VB");
+		std::memset(mapped, 0, 256);
+		std::memcpy(mapped, vbData, sizeof(vbData));
+		vbRes->Unmap(0, nullptr);
+
+		DX12IaHashState iaState{};
+		iaState.hasIndexBuffer = true;
+		iaState.indexView = { ibRes->GetGPUVirtualAddress(), sizeof(ibData), DXGI_FORMAT_R16_UINT };
+		iaState.indexHash = DX12HashIaBufferContentView(iaState.indexView.BufferLocation, iaState.indexView.SizeInBytes, 0, DXGI_FORMAT_R16_UINT, 0);
+		DX12IaBufferHash vbEntry{};
+		vbEntry.slot = 0;
+		vbEntry.vertexView = { vbRes->GetGPUVirtualAddress(), sizeof(vbData), 16 };
+		vbEntry.hash = DX12HashIaBufferContentView(vbEntry.vertexView.BufferLocation, vbEntry.vertexView.SizeInBytes, 16, 0, 0);
+		iaState.vertexBuffers.push_back(vbEntry);
+
+		Bunny::CommandListTarget ibTarget{};
+		ibTarget.kind = Bunny::CommandListTargetKind::IndexBuffer;
+		Bunny::CommandListTarget vbTarget{};
+		vbTarget.kind = Bunny::CommandListTargetKind::VertexBuffer;
+		vbTarget.slot = 0;
+
+		std::vector<DX12TextureOverrideMatch> matches;
+		H6Require(FindTargetTextureOverride(nullptr, iaState, ibTarget, 0, 3, 1, 0, 0, 0, &matches) &&
+			matches.size() == 1 && matches[0].config->section == L"TextureOverrideIbReg1",
+			"H6c track_region_hashes=1 matched IB sub-region 1 (firstIndex=0, count=3)");
+		H6Require(FindTargetTextureOverride(nullptr, iaState, ibTarget, 0, 3, 1, 0, 3, 0, &matches) &&
+			matches.size() == 1 && matches[0].config->section == L"TextureOverrideIbReg2",
+			"H6c track_region_hashes=1 matched IB sub-region 2 (firstIndex=3, count=3)");
+		H6Require(FindTargetTextureOverride(nullptr, iaState, vbTarget, 3, 0, 1, 3, 0, 0, &matches) &&
+			matches.size() == 1 && matches[0].config->section == L"TextureOverrideVbReg2",
+			"H6c track_region_hashes=1 matched VB sub-region 2 (firstVertex=3, count=3)");
+
+		// Verify FuzzyNumericMatch draw-context expressions react immediately to swap-chain resolution!
+		DX12SetTextureMatchResolution(1280, 720);
+		const auto hasFuzzyMatch = [&](uint32_t vc, uint32_t fi, uint32_t inst) {
+			std::vector<DX12TextureOverrideMatch> m;
+			FindTargetTextureOverride(nullptr, iaState, ibTarget, vc, 0, inst, 0, fi, 0, &m);
+			for (const auto &entry : m)
+				if (entry.config && entry.config->section == L"TextureOverrideFuzzyDraw")
+					return true;
+			return false;
+		};
+		H6Require(hasFuzzyMatch(640, 1440, 1), "H6c FuzzyNumericMatch draw-context matched at 720p (640 >= 640, 1440 == 1440, 1 != 0)");
+		H6Require(!hasFuzzyMatch(639, 1440, 1), "H6c FuzzyNumericMatch rejected vertexCount=639 < 640");
+		H6Require(!hasFuzzyMatch(640, 1440, 0), "H6c FuzzyNumericMatch rejected instanceCount=0 (! 0)");
+		DX12SetTextureMatchResolution(1920, 1080);
+		H6Require(!hasFuzzyMatch(640, 1440, 1), "H6c FuzzyNumericMatch invalidated cache on resolution change to 1080p");
+		H6Require(hasFuzzyMatch(960, 2160, 2), "H6c FuzzyNumericMatch matched at 1080p (960 >= 960, 2160 == 2160)");
+	}
+
+	// --- 5. track_texture_updates = 2 vs 0 vs 1 & hash_contaminated flags ('M'/'U'/'C'/'S') ---
+	{
+		D3D12_HEAP_PROPERTIES defaultHeap{ D3D12_HEAP_TYPE_DEFAULT };
+		D3D12_RESOURCE_DESC rtDesc{};
+		rtDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+		rtDesc.Width = 16;
+		rtDesc.Height = 16;
+		rtDesc.DepthOrArraySize = 1;
+		rtDesc.MipLevels = 1;
+		rtDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		rtDesc.SampleDesc.Count = 1;
+		rtDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+		ComPtr<ID3D12Resource> rtTex, srcTex;
+		H6CheckHr(ctx.wrappedDevice->CreateCommittedResource(
+			&defaultHeap, D3D12_HEAP_FLAG_NONE, &rtDesc,
+			D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&rtTex)), "create H6c RT tex");
+		H6CheckHr(ctx.wrappedDevice->CreateCommittedResource(
+			&defaultHeap, D3D12_HEAP_FLAG_NONE, &rtDesc,
+			D3D12_RESOURCE_STATE_COPY_SOURCE, nullptr, IID_PPV_ARGS(&srcTex)), "create H6c src tex");
+		ID3D12Resource *rawRt = DX12WrapperRuntimeUtils::UnwrapResource(rtTex.Get());
+
+		D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc{};
+		rtvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+		rtvHeapDesc.NumDescriptors = 1;
+		ComPtr<ID3D12DescriptorHeap> rtvHeap;
+		H6CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHeapDesc, IID_PPV_ARGS(&rtvHeap)), "create H6c RTV heap");
+		const D3D12_CPU_DESCRIPTOR_HANDLE rtvCpu = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+		ctx.wrappedDevice->CreateRenderTargetView(rtTex.Get(), nullptr, rtvCpu);
+
+		const UINT64 prevHookFlags = DX12HotPathState::HookWorkFlags.exchange(
+			DX12HotPathState::FLAG_HUNT_ENABLED | DX12HotPathState::FLAG_NEEDS_MOD_WORK,
+			std::memory_order_acq_rel);
+
+		// 5a. track_texture_updates = 2: ClearRenderTargetView preserves cached hash AND suppresses contamination!
+		DX12HotPathState::trackTextureUpdates.store(2, std::memory_order_relaxed);
+		DX12ForgetResourceHashContamination(rawRt);
+		DX12CacheTextureHash(rawRt, 0x13572468u, &rtDesc, "h6c_seed");
+		{
+			ctx.Reset();
+			const float clearColor[4] = { 0.1f, 0.2f, 0.3f, 1.0f };
+			ctx.list->ClearRenderTargetView(rtvCpu, clearColor, 0, nullptr);
+			D3D12_RESOURCE_BARRIER toCopy{};
+			toCopy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+			toCopy.Transition = { rtTex.Get(), 0, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST };
+			ctx.list->ResourceBarrier(1, &toCopy);
+			ctx.list->CopyResource(rtTex.Get(), srcTex.Get());
+			std::swap(toCopy.Transition.StateBefore, toCopy.Transition.StateAfter);
+			ctx.list->ResourceBarrier(1, &toCopy);
+			ctx.ExecuteAndWait();
+		}
+		uint32_t queriedHash = 0;
+		H6Require(DX12TryGetTextureHash(rawRt, &queriedHash) && queriedHash == 0x13572468u,
+			"H6c track_texture_updates=2 preserved cached hash across ClearRTV and CopyResource");
+		uint32_t contamFlags = 0;
+		bool contaminated = false;
+		DX12GetResourceHashContamination(rawRt, &contamFlags, &contaminated);
+		H6Require(contamFlags == 0 && !contaminated,
+			"H6c track_texture_updates=2 suppressed hash contamination tracking");
+
+		// 5b. track_texture_updates = 0: preserves cached hash AND records 'C'/'S' contamination!
+		DX12HotPathState::trackTextureUpdates.store(0, std::memory_order_relaxed);
+		{
+			ctx.Reset();
+			const float clearColor[4] = { 0.4f, 0.5f, 0.6f, 1.0f };
+			ctx.list->ClearRenderTargetView(rtvCpu, clearColor, 0, nullptr);
+			D3D12_RESOURCE_BARRIER toCopy{};
+			toCopy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+			toCopy.Transition = { rtTex.Get(), 0, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST };
+			ctx.list->ResourceBarrier(1, &toCopy);
+			ctx.list->CopyResource(rtTex.Get(), srcTex.Get());
+			D3D12_TEXTURE_COPY_LOCATION dstLoc{ rtTex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, { 0 } };
+			D3D12_TEXTURE_COPY_LOCATION srcLoc{ srcTex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, { 0 } };
+			D3D12_BOX box{ 0, 0, 0, 4, 4, 1 };
+			ctx.list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, &box);
+			std::swap(toCopy.Transition.StateBefore, toCopy.Transition.StateAfter);
+			ctx.list->ResourceBarrier(1, &toCopy);
+			ctx.ExecuteAndWait();
+		}
+		H6Require(DX12TryGetTextureHash(rawRt, &queriedHash) && queriedHash == 0x13572468u,
+			"H6c track_texture_updates=0 preserved cached hash across ClearRTV/Copy");
+		uint32_t origHash = 0;
+		H6Require(DX12GetResourceHashContamination(rawRt, &contamFlags, &contaminated, &origHash) &&
+			contaminated && origHash == 0x13572468u &&
+			(contamFlags & DX12HashContaminationCopy) != 0 &&
+			(contamFlags & DX12HashContaminationCopySubresource) != 0,
+			"H6c track_texture_updates=0 recorded C and S contamination flags with origHash");
+		H6Require(DX12FormatHashContaminationTag(contamFlags, contaminated) == "=!CS!",
+			"H6c DX12FormatHashContaminationTag formatted =!CS!");
+
+		// 5c. track_texture_updates = 1: ClearRenderTargetView invalidates cached hash!
+		DX12HotPathState::trackTextureUpdates.store(1, std::memory_order_relaxed);
+		{
+			ctx.Reset();
+			const float clearColor[4] = { 0.7f, 0.8f, 0.9f, 1.0f };
+			ctx.list->ClearRenderTargetView(rtvCpu, clearColor, 0, nullptr);
+			ctx.ExecuteAndWait();
+		}
+		H6Require(!DX12TryGetTextureHash(rawRt, &queriedHash),
+			"H6c track_texture_updates=1 invalidated cached texture hash on ClearRenderTargetView");
+
+		DX12HotPathState::HookWorkFlags.store(prevHookFlags, std::memory_order_release);
+	}
+
+	// --- 6. DX12DHashReadPolicy::Live cache protection & deferred TextureUploadTracking fidelity ---
+	{
+		DX12DHashSetActive(true);
+		DX12DHashClearCache();
+
+		D3D12_HEAP_PROPERTIES defaultHeap{ D3D12_HEAP_TYPE_DEFAULT };
+		D3D12_HEAP_PROPERTIES uploadHeap{ D3D12_HEAP_TYPE_UPLOAD };
+		D3D12_RESOURCE_DESC mipDesc{};
+		mipDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+		mipDesc.Width = 16;
+		mipDesc.Height = 16;
+		mipDesc.DepthOrArraySize = 1;
+		mipDesc.MipLevels = 2;
+		mipDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		mipDesc.SampleDesc.Count = 1;
+
+		ComPtr<ID3D12Resource> texSrc, texDst;
+		H6CheckHr(ctx.wrappedDevice->CreateCommittedResource(
+			&defaultHeap, D3D12_HEAP_FLAG_NONE, &mipDesc,
+			D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&texSrc)), "create H6c mip texSrc");
+		H6CheckHr(ctx.wrappedDevice->CreateCommittedResource(
+			&defaultHeap, D3D12_HEAP_FLAG_NONE, &mipDesc,
+			D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&texDst)), "create H6c mip texDst");
+
+		D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp[2]{};
+		UINT numRows[2]{};
+		UINT64 rowBytes[2]{};
+		UINT64 totalBytes = 0;
+		ctx.nativeDevice->GetCopyableFootprints(&mipDesc, 0, 2, 0, fp, numRows, rowBytes, &totalBytes);
+
+		D3D12_RESOURCE_DESC upDesc{};
+		upDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+		upDesc.Width = totalBytes;
+		upDesc.Height = 1;
+		upDesc.DepthOrArraySize = 1;
+		upDesc.MipLevels = 1;
+		upDesc.SampleDesc.Count = 1;
+		upDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+		ComPtr<ID3D12Resource> upBufA, upBufB;
+		H6CheckHr(ctx.wrappedDevice->CreateCommittedResource(
+			&uploadHeap, D3D12_HEAP_FLAG_NONE, &upDesc,
+			D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&upBufA)), "create upBufA");
+		H6CheckHr(ctx.wrappedDevice->CreateCommittedResource(
+			&uploadHeap, D3D12_HEAP_FLAG_NONE, &upDesc,
+			D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&upBufB)), "create upBufB");
+
+		const auto fillGrad = [&](ID3D12Resource *buf, bool invert) {
+			uint8_t *p = nullptr;
+			H6CheckHr(buf->Map(0, nullptr, reinterpret_cast<void **>(&p)), "map grad upload");
+			for (UINT m = 0; m < 2; ++m) {
+				const UINT w = 16u >> m;
+				const UINT h = 16u >> m;
+				for (UINT y = 0; y < h; ++y) {
+					uint8_t *row = p + fp[m].Offset + y * fp[m].Footprint.RowPitch;
+					for (UINT x = 0; x < w; ++x) {
+						const uint8_t v = static_cast<uint8_t>(invert ? (255u - (x * 255u) / (w - 1u)) : ((x * 255u) / (w - 1u)));
+						row[x * 4 + 0] = v;
+						row[x * 4 + 1] = v;
+						row[x * 4 + 2] = v;
+						row[x * 4 + 3] = 255;
+					}
+				}
+			}
+			buf->Unmap(0, nullptr);
+		};
+		fillGrad(upBufA.Get(), false); // L->R gradient (!= UINT64_MAX)
+		fillGrad(upBufB.Get(), true);  // R->L gradient (== UINT64_MAX)
+
+		// 6a. Partial CopyTextureRegion recorded on command list must be DEFERRED until ExecuteCommandLists
+		//     AND must NOT mark an uninitialized mip 0 as uploaded!
+		uint64_t rGen = 0;
+		std::vector<uint64_t> subGens;
+		{
+			ctx.Reset();
+			D3D12_TEXTURE_COPY_LOCATION dst{ texSrc.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, { 0 } };
+			D3D12_TEXTURE_COPY_LOCATION src{ upBufA.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, { fp[0] } };
+			D3D12_BOX partialBox{ 0, 0, 0, 4, 4, 1 };
+			ctx.list->CopyTextureRegion(&dst, 0, 0, 0, &src, &partialBox);
+
+			// BEFORE ExecuteCommandLists: texSrc resourceGeneration must still be 0!
+			H6Require(DX12DHashGetUploadStateSnapshot(texSrc.Get(), &rGen, &subGens) && rGen == 0,
+				"H6c TextureUploadTracking deferred CopyTextureRegion until ExecuteCommandLists");
+
+			// Upload FULL mip 1 on the same command list.
+			D3D12_TEXTURE_COPY_LOCATION dst1{ texSrc.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, { 1 } };
+			D3D12_TEXTURE_COPY_LOCATION src1{ upBufA.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, { fp[1] } };
+			ctx.list->CopyTextureRegion(&dst1, 0, 0, 0, &src1, nullptr);
+
+			D3D12_RESOURCE_BARRIER toCopySrc{};
+			toCopySrc.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+			toCopySrc.Transition = { texSrc.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+				D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE };
+			ctx.list->ResourceBarrier(1, &toCopySrc);
+
+			// CopyResource texSrc -> texDst: must propagate (mip0=0, mip1>0) rather than marking both uploaded!
+			ctx.list->CopyResource(texDst.Get(), texSrc.Get());
+
+			D3D12_RESOURCE_BARRIER toSrv[2]{};
+			toSrv[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+			toSrv[0].Transition = { texSrc.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+				D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE };
+			toSrv[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+			toSrv[1].Transition = { texDst.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+				D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE };
+			ctx.list->ResourceBarrier(2, toSrv);
+			ctx.ExecuteAndWait();
+		}
+
+		H6Require(DX12DHashGetUploadStateSnapshot(texSrc.Get(), &rGen, &subGens) &&
+			subGens.size() == 2 && subGens[0] == 0 && subGens[1] > 0,
+			"H6c partial CopyTextureRegion kept uninitialized mip 0 at gen 0 while full mip 1 became uploaded");
+		H6Require(DX12DHashGetUploadStateSnapshot(texDst.Get(), &rGen, &subGens) &&
+			subGens.size() == 2 && subGens[0] == 0 && subGens[1] > 0,
+			"H6c CopyResource propagated per-subresource uploaded state (mip0=0, mip1>0) to texDst");
+
+		// 6b. DX12DHashReadPolicy::Live MUST NOT pollute the cached dHash entry!
+		uint64_t initialCached = 0;
+		H6Require(DX12DHashGetForTexture(ctx.wrappedDevice.Get(), texSrc.Get(), DXGI_FORMAT_R8G8B8A8_UNORM,
+			D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, true, 0, false, &initialCached, 1, 1, DX12DHashReadPolicy::Cached),
+			"H6c seed cached dHash for mip 1 (L->R)");
+		H6Require(initialCached != UINT64_MAX, "H6c initial L->R gradient dHash != UINT64_MAX");
+
+		// Overwrite mip 1 with R->L gradient (UINT64_MAX)
+		{
+			ctx.Reset();
+			D3D12_RESOURCE_BARRIER b{};
+			b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+			b.Transition = { texSrc.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+				D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST };
+			ctx.list->ResourceBarrier(1, &b);
+			D3D12_TEXTURE_COPY_LOCATION dst1{ texSrc.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, { 1 } };
+			D3D12_TEXTURE_COPY_LOCATION src1{ upBufB.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, { fp[1] } };
+			ctx.list->CopyTextureRegion(&dst1, 0, 0, 0, &src1, nullptr);
+			std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+			ctx.list->ResourceBarrier(1, &b);
+			ctx.ExecuteAndWait();
+		}
+
+		// Call Live FIRST, then Cached SECOND with allowRehash=false!
+		uint64_t liveHash = 0, cachedAfterLive = 0;
+		H6Require(DX12DHashGetForTexture(ctx.wrappedDevice.Get(), texSrc.Get(), DXGI_FORMAT_R8G8B8A8_UNORM,
+			D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, true, 0, false, &liveHash, 1, 1, DX12DHashReadPolicy::Live),
+			"H6c Live dHash read after overwrite");
+		H6Require(DX12DHashGetForTexture(ctx.wrappedDevice.Get(), texSrc.Get(), DXGI_FORMAT_R8G8B8A8_UNORM,
+			D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, true, 0, false, &cachedAfterLive, 1, 1, DX12DHashReadPolicy::Cached),
+			"H6c Cached dHash read AFTER Live read");
+		H6Require(liveHash == UINT64_MAX && cachedAfterLive == initialCached,
+			"H6c DX12DHashReadPolicy::Live returned fresh GPU hash without overwriting cached entry");
+
+		DX12DHashSetActive(false);
+		DX12DHashClearCache();
+		DX12DHashResetDeviceContext();
+	}
+
+	// Restore globals & clean up mod state before tearing down device
+	DX12SetTextureMatchResolution(
+		static_cast<UINT>(savedResolution >> 32),
+		static_cast<UINT>(savedResolution & 0xFFFFFFFFu));
+	DX12SetTextureHashVersion(savedHashVersion);
+	{
+		const auto emptyIni = dir / "empty_h6c.ini";
+		WriteUtf8TextFile(emptyIni, "[Constants]\n");
+		DX12ModRuntimeLoad(emptyIni.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload);
+		DX12ModRefreshRuntimeStateAfterReload();
+	}
+
+	ctx.DumpDebugMessages();
+	H6Require(ctx.debugErrorCount == 0, "H6c zero D3D12 debug layer errors");
+
+	std::filesystem::remove_all(dir, ec);
+	std::puts("PASS DX12 H6c Resources, Resolution-Relative Hashing, Exact Creation, Region Hashing & Upload Tracking Parity");
+}
+
 } // namespace
 
 bool RunDx12ParityH6AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -1598,6 +2336,10 @@ bool RunDx12ParityH6AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h6b-contexts-outputs-store-parity") == 0) {
 		TestH6bContextsOutputsStoreParity(factory, device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h6c-resources-hashing-tracking-parity") == 0) {
+		TestH6cResourcesHashingTrackingParity(factory, device);
 		return true;
 	}
 	return false;

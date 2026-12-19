@@ -9,23 +9,8 @@ bool NumericMatchSatisfied(const Bunny::NumericMatch &match, uint32_t actual)
 {
 	if (!match.enabled)
 		return true;
-	switch (match.op)
-	{
-	case Bunny::NumericMatchOp::Equal:
-		return actual == match.value;
-	case Bunny::NumericMatchOp::NotEqual:
-		return actual != match.value;
-	case Bunny::NumericMatchOp::Less:
-		return actual < match.value;
-	case Bunny::NumericMatchOp::LessEqual:
-		return actual <= match.value;
-	case Bunny::NumericMatchOp::Greater:
-		return actual > match.value;
-	case Bunny::NumericMatchOp::GreaterEqual:
-		return actual >= match.value;
-	default:
-		return false;
-	}
+	const uint64_t resolution = match.isConstant ? 0ull : DX12GetTextureMatchResolution();
+	return match.Matches(actual, resolution);
 }
 
 
@@ -227,7 +212,7 @@ UINT64 MakeIaVertexIndexKey(uint32_t hash, uint32_t vertexSlot)
 
 bool NumericMatchIsExactValue(const Bunny::NumericMatch &match)
 {
-	return match.enabled && match.op == Bunny::NumericMatchOp::Equal;
+	return match.IsExactConstant();
 }
 
 
@@ -559,15 +544,19 @@ bool FindIaTextureOverridesCached(
 		return false;
 
 	static thread_local UINT64 tlsIaTriggeredCacheGeneration = 0;
+	static thread_local UINT64 tlsIaTriggeredCacheResolution = 0;
 	static thread_local std::unordered_map<
 		DX12TextureOverrideLookupCacheKey,
 		std::vector<DX12TriggeredTextureOverride>,
 		DX12TextureOverrideLookupCacheKeyHash> tlsIaTriggeredCache;
 
 	const UINT64 reloadGeneration = DX12ModGetReloadGenerationFast();
-	if (tlsIaTriggeredCacheGeneration != reloadGeneration) {
+	const UINT64 currentResolution = DX12GetTextureMatchResolution();
+	if (tlsIaTriggeredCacheGeneration != reloadGeneration ||
+		tlsIaTriggeredCacheResolution != currentResolution) {
 		tlsIaTriggeredCache.clear();
 		tlsIaTriggeredCacheGeneration = reloadGeneration;
+		tlsIaTriggeredCacheResolution = currentResolution;
 	}
 
 	std::vector<DX12TriggeredTextureOverride> collectedCandidateTriggers;
@@ -676,16 +665,20 @@ static auto &IaTargetTextureOverrideCache(const DX12IaTargetTextureOverrideCache
 {
 	static thread_local UINT64 tlsReloadGeneration = 0;
 	static thread_local UINT64 tlsRuntimeGeneration = 0;
+	static thread_local UINT64 tlsResolution = 0;
 	static thread_local std::unordered_map<
 		DX12IaTargetTextureOverrideCacheKey,
 		std::vector<DX12TextureOverrideMatch>,
 		DX12IaTargetTextureOverrideCacheKeyHash> tlsCache;
 
+	const UINT64 currentResolution = DX12GetTextureMatchResolution();
 	if (tlsReloadGeneration != key.reloadGeneration ||
-			tlsRuntimeGeneration != key.runtimeGeneration) {
+			tlsRuntimeGeneration != key.runtimeGeneration ||
+			tlsResolution != currentResolution) {
 		tlsCache.clear();
 		tlsReloadGeneration = key.reloadGeneration;
 		tlsRuntimeGeneration = key.runtimeGeneration;
+		tlsResolution = currentResolution;
 	}
 	return tlsCache;
 }
@@ -1788,6 +1781,8 @@ bool FindTargetTextureOverride(
 {
 	if (matches)
 		matches->clear();
+	const bool trackRegionHashes =
+		DX12HotPathState::trackRegionHashes.load(std::memory_order_relaxed);
 	if (target.kind == Bunny::CommandListTargetKind::IndexBuffer) {
 		if (!iaState.hasIndexBuffer) {
 			return false;
@@ -1805,10 +1800,12 @@ bool FindTargetTextureOverride(
 				firstVertex,
 				firstIndex,
 				firstInstance);
-		if (const auto *cached = FindCachedIaTargetTextureOverrides(cacheKey)) {
-			if (matches)
-				*matches = *cached;
-			return !cached->empty();
+		if (!trackRegionHashes) {
+			if (const auto *cached = FindCachedIaTargetTextureOverrides(cacheKey)) {
+				if (matches)
+					*matches = *cached;
+				return !cached->empty();
+			}
 		}
 
 		std::vector<DX12TextureOverrideMatch> resolvedMatches;
@@ -1828,6 +1825,27 @@ bool FindTargetTextureOverride(
 				firstVertex, firstIndex, firstInstance, true, 0, &configs);
 		}
 		AppendTextureOverrideMatches(configs, iaState.indexHash, &resolvedMatches, &seen);
+		if (trackRegionHashes && iaState.indexView.BufferLocation) {
+			const UINT indexStride = iaState.indexView.Format == DXGI_FORMAT_R16_UINT ? 2u :
+				(iaState.indexView.Format == DXGI_FORMAT_R32_UINT ? 4u : 0u);
+			const UINT64 regionOffset = (indexStride && indexCount) ?
+				static_cast<UINT64>(firstIndex) * indexStride : 0ull;
+			const UINT64 regionSize = (indexStride && indexCount) ?
+				static_cast<UINT64>(indexCount) * indexStride :
+				static_cast<UINT64>(iaState.indexView.SizeInBytes);
+			uint32_t regionHash = 0;
+			if (regionSize &&
+				DX12ComputeOrCachedBufferRegionCrc32c(
+					iaState.indexView.BufferLocation, regionOffset, regionSize, &regionHash) &&
+				regionHash != 0 && regionHash != iaState.indexHash) {
+				configs.clear();
+				FindIaTextureOverridesCached(
+					target, regionHash,
+					vertexCount, indexCount, instanceCount,
+					firstVertex, firstIndex, firstInstance, true, 0, &configs);
+				AppendTextureOverrideMatches(configs, regionHash, &resolvedMatches, &seen);
+			}
+		}
 		if (const auto *snapshot = LoadTextureOverrideRuntimeSnapshot();
 			snapshot && snapshot->hasBufferDimensionRules && iaState.indexView.BufferLocation) {
 			DX12BufferResourceSummary bufSummary{};
@@ -1865,7 +1883,8 @@ bool FindTargetTextureOverride(
 		found = !resolvedMatches.empty();
 		if (matches)
 			*matches = resolvedMatches;
-		StoreIaTargetTextureOverrideCache(cacheKey, std::move(resolvedMatches));
+		if (!trackRegionHashes)
+			StoreIaTargetTextureOverrideCache(cacheKey, std::move(resolvedMatches));
 		return found;
 	}
 
@@ -1886,10 +1905,12 @@ bool FindTargetTextureOverride(
 				firstVertex,
 				firstIndex,
 				firstInstance);
-		if (const auto *cached = FindCachedIaTargetTextureOverrides(cacheKey)) {
-			if (matches)
-				*matches = *cached;
-			return !cached->empty();
+		if (!trackRegionHashes) {
+			if (const auto *cached = FindCachedIaTargetTextureOverrides(cacheKey)) {
+				if (matches)
+					*matches = *cached;
+				return !cached->empty();
+			}
 		}
 
 		std::vector<DX12TextureOverrideMatch> resolvedMatches;
@@ -1909,6 +1930,26 @@ bool FindTargetTextureOverride(
 				firstVertex, firstIndex, firstInstance, false, target.slot, &configs);
 		}
 		AppendTextureOverrideMatches(configs, slot->hash, &resolvedMatches, &seen);
+		if (trackRegionHashes && slot->vertexView.BufferLocation) {
+			const UINT stride = slot->vertexView.StrideInBytes;
+			const UINT64 regionOffset = (stride && vertexCount) ?
+				static_cast<UINT64>(firstVertex) * stride : 0ull;
+			const UINT64 regionSize = (stride && vertexCount) ?
+				static_cast<UINT64>(vertexCount) * stride :
+				static_cast<UINT64>(slot->vertexView.SizeInBytes);
+			uint32_t regionHash = 0;
+			if (regionSize &&
+				DX12ComputeOrCachedBufferRegionCrc32c(
+					slot->vertexView.BufferLocation, regionOffset, regionSize, &regionHash) &&
+				regionHash != 0 && regionHash != slot->hash) {
+				configs.clear();
+				FindIaTextureOverridesCached(
+					target, regionHash,
+					vertexCount, indexCount, instanceCount,
+					firstVertex, firstIndex, firstInstance, false, target.slot, &configs);
+				AppendTextureOverrideMatches(configs, regionHash, &resolvedMatches, &seen);
+			}
+		}
 		if (const auto *snapshot = LoadTextureOverrideRuntimeSnapshot();
 			snapshot && snapshot->hasBufferDimensionRules && slot->vertexView.BufferLocation) {
 			DX12BufferResourceSummary bufSummary{};
@@ -1945,7 +1986,8 @@ bool FindTargetTextureOverride(
 		found = !resolvedMatches.empty();
 		if (matches)
 			*matches = resolvedMatches;
-		StoreIaTargetTextureOverrideCache(cacheKey, std::move(resolvedMatches));
+		if (!trackRegionHashes)
+			StoreIaTargetTextureOverrideCache(cacheKey, std::move(resolvedMatches));
 		return found;
 	}
 
@@ -2050,7 +2092,7 @@ static const std::vector<size_t> *FindIaHashCandidateIndexes(
 
 bool DX12ModIaSnapshotDefinitelyAbsent(const DX12IaStateNegativeHashSnapshot &hashes)
 {
-	if (gIaPrefilterCountSensitive != 0)
+	if (DX12ModIaPrefilterCountSensitive())
 		return false;
 	if (hashes.indexHashValid) {
 		const auto *candidates = FindIaHashCandidateIndexes(true, 0, hashes.indexHash);
@@ -2069,7 +2111,7 @@ bool DX12ModIaSnapshotDefinitelyAbsent(const DX12IaStateNegativeHashSnapshot &ha
 bool IaHashDefinitelyHasNoCandidate(
 	bool indexBuffer, uint32_t vertexSlot, uint32_t hash)
 {
-	if (gIaPrefilterCountSensitive != 0)
+	if (DX12ModIaPrefilterCountSensitive())
 		return false;
 	const auto *candidateIndexes = FindIaHashCandidateIndexes(indexBuffer, vertexSlot, hash);
 	if (!candidateIndexes || candidateIndexes->empty())
@@ -2266,7 +2308,8 @@ bool DX12ModIaStateDefinitelyHasNoCandidate(
 
 bool DX12ModIaPrefilterCountSensitive()
 {
-	return gIaPrefilterCountSensitive != 0;
+	return gIaPrefilterCountSensitive != 0 ||
+		DX12HotPathState::trackRegionHashes.load(std::memory_order_relaxed);
 }
 
 
