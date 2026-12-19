@@ -554,6 +554,148 @@ void TestH701CompiledAbortParity(ID3D12Device *device)
 	std::puts("PASS DX12 H7-01 Compiled-Plan & Stage Abort Propagation Parity");
 }
 
+void TestH702CompiledUnlessNullParity(ID3D12Device *device)
+{
+	H7GpuContext ctx(device);
+	const std::filesystem::path dir =
+		std::filesystem::temp_directory_path() / ("dx12_h7_02_" + std::to_string(GetCurrentProcessId()));
+	std::error_code ec;
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	const char *vsSrc =
+		"float4 main(uint vid : SV_VertexID) : SV_Position {\n"
+		"  float2 p[3] = { float2(-1,-1), float2(-1,3), float2(3,-1) };\n"
+		"  return float4(p[vid], 0, 1);\n"
+		"}\n";
+	const char *psSrc =
+		"cbuffer cb0 : register(b0) { float4 color; };\n"
+		"float4 main(float4 pos : SV_Position) : SV_Target { return color; }\n";
+	ComPtr<ID3DBlob> vsBlob = CompileH7Shader(vsSrc, "main", "vs_5_0");
+	ComPtr<ID3DBlob> psBlob = CompileH7Shader(psSrc, "main", "ps_5_0");
+
+	D3D12_ROOT_PARAMETER rp{};
+	rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+	rp.Descriptor.ShaderRegister = 0;
+	rp.Descriptor.RegisterSpace = 0;
+	rp.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+	D3D12_ROOT_SIGNATURE_DESC rsd{};
+	rsd.NumParameters = 1;
+	rsd.pParameters = &rp;
+	ComPtr<ID3DBlob> rsBlob, rsErr;
+	H7CheckHr(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, &rsErr), "serialize RS");
+	ComPtr<ID3D12RootSignature> rs;
+	H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(),
+		IID_PPV_ARGS(&rs)), "create RS");
+
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC psoDesc{};
+	psoDesc.pRootSignature = rs.Get();
+	psoDesc.VS = { vsBlob->GetBufferPointer(), vsBlob->GetBufferSize() };
+	psoDesc.PS = { psBlob->GetBufferPointer(), psBlob->GetBufferSize() };
+	psoDesc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+	psoDesc.SampleMask = UINT_MAX;
+	psoDesc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+	psoDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+	psoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+	psoDesc.NumRenderTargets = 1;
+	psoDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+	psoDesc.SampleDesc.Count = 1;
+	ComPtr<ID3D12PipelineState> pso;
+	H7CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&pso)), "create PSO");
+
+	DX12PsoShaderInfo shaderInfo{};
+	H7Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(pso.Get()), &shaderInfo) &&
+		shaderInfo.hasPS, "H7-02 PSO PS hash available");
+
+	ComPtr<ID3D12Resource> rt = CreateH7Texture2D(ctx.wrappedDevice.Get(), 4, 4, DXGI_FORMAT_R8G8B8A8_UNORM,
+		D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+	D3D12_DESCRIPTOR_HEAP_DESC rtvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	ComPtr<ID3D12DescriptorHeap> rtvHeap;
+	H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHd, IID_PPV_ARGS(&rtvHeap)), "create RTV heap");
+	ctx.wrappedDevice->CreateRenderTargetView(rt.Get(), nullptr, rtvHeap->GetCPUDescriptorHandleForHeapStart());
+
+	float gameColor[64] = { 0.0f, 0.0f, 1.0f, 1.0f };
+	ComPtr<ID3D12Resource> gameCb = CreateH7UploadBuffer(ctx.wrappedDevice.Get(), 256, gameColor);
+
+	const auto iniPath = dir / L"compiled_unless_null.ini";
+	std::ostringstream ini;
+	ini << "[ResourceRedCb]\n"
+		<< "type = Buffer\n"
+		<< "format = R32G32B32A32_FLOAT\n"
+		<< "data = 1.0 0.0 0.0 1.0\n\n"
+		<< "[ResourceEmptyCb]\n"
+		<< "type = Buffer\n\n"
+		<< "[ResourceEmptyUav]\n"
+		<< "type = RWBuffer\n\n"
+		<< "[CommandListCompiledCbvUav]\n"
+		<< "ps-cb0 = ResourceRedCb\n"
+		<< "ps-cb0 = unless_null ResourceEmptyCb\n"
+		<< "cs-cb0 = unless_null ResourceEmptyCb\n"
+		<< "cs-u0 = unless_null ResourceEmptyUav\n\n"
+		<< "[ShaderOverrideCompiledUnlessNull]\n"
+		<< "hash = " << HexHash64(shaderInfo.ps) << "\n"
+		<< "run = CommandListCompiledCbvUav\n";
+	WriteH7TextFile(iniPath, ini.str());
+	LoadH7Ini(iniPath, "H7-02 load compiled_unless_null.ini");
+
+	// Directly verify compiled plan preserved preserveSrvOnNull for SetConstantBuffer and SetUnorderedAccessView.
+	{
+		DX12_LOCK_ACQUIRE_SHARED(&gModLock, "H7-02.Lock");
+		const auto it = gCompiledCommandListPlans.find(L"CommandListCompiledCbvUav");
+		H7Require(it != gCompiledCommandListPlans.end() && !it->second.unsupported,
+			"H7-02 CommandListCompiledCbvUav compiled into static plan");
+		bool sawPsCbvUnlessNull = false;
+		bool sawCsCbvUnlessNull = false;
+		bool sawCsUavUnlessNull = false;
+		for (const auto &op : it->second.ops) {
+			if (op.kind == DX12CompiledCommandListPlan::Op::Kind::SetConstantBuffer &&
+				op.target.stage == Bunny::CommandListShaderStage::Pixel && op.preserveSrvOnNull)
+				sawPsCbvUnlessNull = true;
+			if (op.kind == DX12CompiledCommandListPlan::Op::Kind::SetConstantBuffer &&
+				op.target.stage == Bunny::CommandListShaderStage::Compute && op.preserveSrvOnNull)
+				sawCsCbvUnlessNull = true;
+			if (op.kind == DX12CompiledCommandListPlan::Op::Kind::SetUnorderedAccessView &&
+				op.target.stage == Bunny::CommandListShaderStage::Compute && op.preserveSrvOnNull)
+				sawCsUavUnlessNull = true;
+		}
+		ReleaseSRWLockShared(&gModLock);
+		H7Require(sawPsCbvUnlessNull && sawCsCbvUnlessNull && sawCsUavUnlessNull,
+			"H7-02 compiled plan ops preserved preserveSrvOnNull on CBV and UAV");
+	}
+
+	const auto runDraw = [&]() -> std::array<uint8_t, 4> {
+		ctx.Reset();
+		const float clearColor[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+		const auto rtvHandle = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+		ctx.list->ClearRenderTargetView(rtvHandle, clearColor, 0, nullptr);
+		ctx.list->OMSetRenderTargets(1, &rtvHandle, FALSE, nullptr);
+		D3D12_VIEWPORT vp{ 0.0f, 0.0f, 4.0f, 4.0f, 0.0f, 1.0f };
+		D3D12_RECT sc{ 0, 0, 4, 4 };
+		ctx.list->RSSetViewports(1, &vp);
+		ctx.list->RSSetScissorRects(1, &sc);
+		ctx.list->SetPipelineState(pso.Get());
+		ctx.list->SetGraphicsRootSignature(rs.Get());
+		ctx.list->SetGraphicsRootConstantBufferView(0, gameCb->GetGPUVirtualAddress());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.ExecuteAndWait();
+		return ReadbackH7PixelRgba8(ctx, rt.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET);
+	};
+
+	const auto px1 = runDraw();
+	H7Require(px1[0] == 255 && px1[1] == 0 && px1[2] == 0 && px1[3] == 255,
+		"H7-02 first draw preserves ResourceRedCb across unless_null empty CBV");
+	const auto px2 = runDraw();
+	H7Require(px2[0] == 255 && px2[1] == 0 && px2[2] == 0 && px2[3] == 255,
+		"H7-02 compiled cached draw preserves ResourceRedCb across unless_null empty CBV");
+
+	ReloadEmptyH7Ini(dir);
+	ctx.DumpDebugMessages();
+	H7Require(ctx.debugErrorCount == 0, "H7-02 zero D3D12 debug layer errors");
+	std::filesystem::remove_all(dir, ec);
+	std::puts("PASS DX12 H7-02 Compiled-Plan unless_null CBV/UAV Parity");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -561,6 +703,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	(void)factory;
 	if (argc == 2 && std::strcmp(argv[1], "--h7-01-compiled-abort") == 0) {
 		TestH701CompiledAbortParity(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-02-compiled-unless-null") == 0) {
+		TestH702CompiledUnlessNullParity(device);
 		return true;
 	}
 	return false;

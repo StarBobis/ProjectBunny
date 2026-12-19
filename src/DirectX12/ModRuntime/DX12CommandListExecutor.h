@@ -1661,8 +1661,13 @@ public:
 						haveSnap = true;
 					}
 				}
-				if (haveSnap)
+				if (haveSnap) {
 					ApplyGraphicsCbvSnapshot(target, snap, ref.name);
+				} else if (preserveSrvOnNull) {
+					return true;
+				}
+			} else if (preserveSrvOnNull && !MigotoIniCommandListUtils::EqualsI(ref.view, L"null")) {
+				return true;
 			}
 		}
 		const bool graphicsSrv = target.kind == Bunny::CommandListTargetKind::ShaderResource &&
@@ -2585,10 +2590,10 @@ public:
 					ApplySetDescriptorResourceAction(op.target, op.resource, op.preserveSrvOnNull);
 					break;
 				case DX12CompiledCommandListPlan::Op::Kind::SetConstantBuffer:
-					ApplySetDescriptorResourceAction(op.target, op.resource);
+					ApplySetDescriptorResourceAction(op.target, op.resource, op.preserveSrvOnNull);
 					break;
 				case DX12CompiledCommandListPlan::Op::Kind::SetUnorderedAccessView:
-					ApplySetDescriptorResourceAction(op.target, op.resource);
+					ApplySetDescriptorResourceAction(op.target, op.resource, op.preserveSrvOnNull);
 					break;
 				case DX12CompiledCommandListPlan::Op::Kind::Draw:
 					if (executeActions)

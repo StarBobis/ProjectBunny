@@ -5267,6 +5267,7 @@ bool AppendActionToCompiledPlan(
 		op.kind = DX12CompiledCommandListPlan::Op::Kind::SetConstantBuffer;
 		op.target = action.target;
 		op.resource = action.resource;
+		op.preserveSrvOnNull = action.preserveSrvOnNull;
 		plan->ops.push_back(std::move(op));
 		return true;
 	}
@@ -5276,6 +5277,7 @@ bool AppendActionToCompiledPlan(
 		op.kind = DX12CompiledCommandListPlan::Op::Kind::SetUnorderedAccessView;
 		op.target = action.target;
 		op.resource = action.resource;
+		op.preserveSrvOnNull = action.preserveSrvOnNull;
 		plan->ops.push_back(std::move(op));
 		return true;
 	}
