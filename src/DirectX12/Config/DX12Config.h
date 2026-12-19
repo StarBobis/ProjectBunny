@@ -4499,14 +4499,23 @@ inline void MigotoTextureOverrideParser::ParseSections(
 			}
 
 			if (key == L"ib") {
-				if (MigotoIniCommandListUtils::EqualsI(IniDocumentText::Trim(entry.value), L"null")) {
+				const std::wstring trimmedVal = IniDocumentText::Trim(entry.value);
+				if (MigotoIniCommandListUtils::EqualsI(trimmedVal, L"null")) {
 					config.explicitNullBindings = true;
+					if (branchDepth == 0)
+						config.indexBufferResource.clear();
 					appendBindingAction(entry, key);
 					continue;
 				}
-				if (branchDepth == 0) {
+				const bool bareResource = branchDepth == 0 &&
+					MigotoIniCommandListUtils::IsResourceAssignmentKey(trimmedVal) &&
+					trimmedVal.find_first_of(L" \t") == std::wstring::npos &&
+					trimmedVal.find(L"->") == std::wstring::npos;
+				if (bareResource) {
 					config.indexBufferResource =
-						MigotoTextureOverrideParserText::ResolveResourceReference(entry.value, entry.iniNamespace);
+						MigotoTextureOverrideParserText::ResolveResourceReference(trimmedVal, entry.iniNamespace);
+				} else if (branchDepth == 0) {
+					config.indexBufferResource.clear();
 				}
 				appendBindingAction(entry, key);
 				continue;
@@ -4515,14 +4524,23 @@ inline void MigotoTextureOverrideParser::ParseSections(
 			uint32_t vbSlot = 0;
 			if (MigotoCommandListParserText::ParseVertexBufferTarget(key, &vbSlot) &&
 			    vbSlot < D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT) {
-				if (MigotoIniCommandListUtils::EqualsI(IniDocumentText::Trim(entry.value), L"null")) {
+				const std::wstring trimmedVal = IniDocumentText::Trim(entry.value);
+				if (MigotoIniCommandListUtils::EqualsI(trimmedVal, L"null")) {
 					config.explicitNullBindings = true;
+					if (branchDepth == 0)
+						config.vertexBufferResources.erase(vbSlot);
 					appendBindingAction(entry, key);
 					continue;
 				}
-				if (branchDepth == 0) {
+				const bool bareResource = branchDepth == 0 &&
+					MigotoIniCommandListUtils::IsResourceAssignmentKey(trimmedVal) &&
+					trimmedVal.find_first_of(L" \t") == std::wstring::npos &&
+					trimmedVal.find(L"->") == std::wstring::npos;
+				if (bareResource) {
 					config.vertexBufferResources[vbSlot] =
-						MigotoTextureOverrideParserText::ResolveResourceReference(entry.value, entry.iniNamespace);
+						MigotoTextureOverrideParserText::ResolveResourceReference(trimmedVal, entry.iniNamespace);
+				} else if (branchDepth == 0) {
+					config.vertexBufferResources.erase(vbSlot);
 				}
 				appendBindingAction(entry, key);
 				continue;

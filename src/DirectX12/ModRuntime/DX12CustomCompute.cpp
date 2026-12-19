@@ -5131,7 +5131,8 @@ bool DX12CaptureBoundSlotBufferSnapshot(ID3D12Device *device, ID3D12GraphicsComm
 			if (DX12ResolveTrackedBufferResourceByGpuVa(b.gpuVirtualAddress, 1, &summary) && summary.resource) {
 				srcResource = summary.resource;
 				offsetBytes = summary.resourceOffset;
-				viewBytes = summary.viewSize;
+				const UINT64 width = summary.hasResourceDesc ? summary.resourceDesc.Width : srcResource->GetDesc().Width;
+				viewBytes = offsetBytes < width ? (width - offsetBytes) : 0u;
 				if (sourceTarget.kind == Bunny::CommandListTargetKind::ConstantBuffer) {
 					viewBytes = (std::min)(viewBytes, UINT64{ D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16 });
 					stride = 16;

@@ -5571,6 +5571,8 @@ public:
 				const bool noViewCache = Bunny::HasCopyOption(action.copyOptions, Bunny::ResourceCopyOptionFlags::NoViewCache);
 				if (action.bufferRegion) {
 					ApplyIaRegionBinding(action, std::nullopt);
+				} else if (action.sourceTarget) {
+					ApplyIaSourceTargetBinding(action, std::nullopt);
 				} else if (action.poolReference) {
 					std::wstring slotName;
 					if (DX12ResolveGeneralPoolSlotName(action.poolReference->source, action.iniNamespace,
@@ -5605,6 +5607,8 @@ public:
 					break;
 				if (action.bufferRegion) {
 					ApplyIaRegionBinding(action, vbSlot);
+				} else if (action.sourceTarget) {
+					ApplyIaSourceTargetBinding(action, vbSlot);
 				} else if (action.poolReference) {
 					std::wstring slotName;
 					if (DX12ResolveGeneralPoolSlotName(action.poolReference->source, action.iniNamespace,
@@ -5905,6 +5909,272 @@ public:
 		return RunCheckTextureOverrideTarget(action.target, depth, includePost, explicitPostBoth);
 	}
 
+	static bool IaSourceStateNeedsTransition(ID3D12Resource *resource, D3D12_RESOURCE_STATES state)
+	{
+		if (!resource)
+			return false;
+		if (state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS &&
+			state != D3D12_RESOURCE_STATE_STREAM_OUT &&
+			state != D3D12_RESOURCE_STATE_COPY_DEST)
+			return false;
+		D3D12_HEAP_PROPERTIES hp{};
+		if (SUCCEEDED(resource->GetHeapProperties(&hp, nullptr)) &&
+			(hp.Type == D3D12_HEAP_TYPE_UPLOAD || hp.Type == D3D12_HEAP_TYPE_READBACK))
+			return false;
+		return true;
+	}
+
+	void RegisterIaSourceBarrier(ID3D12Resource *resource, D3D12_RESOURCE_STATES restingState,
+		D3D12_RESOURCE_STATES iaState)
+	{
+		if (!mReplacement || !IaSourceStateNeedsTransition(resource, restingState))
+			return;
+		ID3D12Resource *raw = DX12WrapperRuntimeUtils::UnwrapResource(resource);
+		if (!raw)
+			return;
+		for (auto &existing : mReplacement->uavIaBarriers) {
+			if (existing.resource.Get() == raw) {
+				existing.iaState |= iaState;
+				return;
+			}
+		}
+		mReplacement->uavIaBarriers.push_back(DX12ModIaReplacement::UavIaBarrier{ raw, restingState, iaState });
+	}
+
+	bool ApplyIaBufferView(D3D12_GPU_VIRTUAL_ADDRESS gpuVa, UINT64 byteWidth, UINT viewStride, DXGI_FORMAT viewFormat,
+		ID3D12Resource *resource, D3D12_RESOURCE_STATES readState, std::optional<uint32_t> vbSlot)
+	{
+		if (!mReplacement || !gpuVa || !byteWidth)
+			return false;
+		if (mPendingResourceViews && !mPendingResourceViews->empty()) {
+			mChanged |= ApplyPendingResourceViewsForCommandList(mDevice, mCommandList, mCurrentIaState,
+				*mPendingResourceViews, mReplacement);
+			mPendingResourceViews->clear();
+		}
+		InvalidateTargetCaches();
+		PrepareForIaMutation();
+		ID3D12Resource *rawRes = resource ? DX12WrapperRuntimeUtils::UnwrapResource(resource) : nullptr;
+		if (!vbSlot) {
+			ID3D12Resource *existingIbAlloc = nullptr;
+			const auto *existingIb = IndexViewForRegion(existingIbAlloc);
+			const auto fallback = (existingIb && existingIb->Format != DXGI_FORMAT_UNKNOWN) ?
+				existingIb->Format :
+				(mCurrentIaState.hasIndexBuffer && mCurrentIaState.indexView.Format != DXGI_FORMAT_UNKNOWN ?
+					mCurrentIaState.indexView.Format :
+					(viewStride == 2u ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT));
+			const auto fmt = viewFormat == DXGI_FORMAT_R16_UINT || viewFormat == DXGI_FORMAT_R32_UINT ? viewFormat : fallback;
+			mReplacement->indexBuffer = { gpuVa, static_cast<UINT>((std::min)(byteWidth, UINT64{UINT_MAX})), fmt };
+			if (rawRes) {
+				mReplacement->RetainResource(rawRes);
+				RegisterIaSourceBarrier(rawRes, readState, D3D12_RESOURCE_STATE_INDEX_BUFFER);
+				RememberIaAllocation(std::nullopt, L"", rawRes);
+			}
+			mReplacement->hasIndexBuffer = true;
+			mCurrentIaState.indexView = mReplacement->indexBuffer;
+			mCurrentIaState.hasIndexBuffer = true;
+			MarkChanged();
+			return true;
+		}
+		const uint32_t slot = *vbSlot;
+		if (slot >= 32)
+			return false;
+		ID3D12Resource *existingVbAlloc = nullptr;
+		const auto *existingVb = VertexViewForRegion(slot, existingVbAlloc);
+		const auto *orig = FindIaVertexSlot(mCurrentIaState, slot);
+		const UINT existingStride = (existingVb && existingVb->StrideInBytes) ? existingVb->StrideInBytes :
+			(orig ? orig->vertexView.StrideInBytes : 0u);
+		const UINT stride = viewStride ? viewStride : existingStride;
+		if (!stride)
+			return false;
+		if (mReplacement->vertexBuffers.empty()) {
+			mReplacement->vertexBufferStartSlot = slot;
+			mReplacement->vertexBuffers.resize(1);
+		} else if (slot < mReplacement->vertexBufferStartSlot ||
+			slot >= mReplacement->vertexBufferStartSlot + mReplacement->vertexBuffers.size()) {
+			const uint32_t newStart = (std::min)(mReplacement->vertexBufferStartSlot, slot);
+			const uint32_t oldEnd = mReplacement->vertexBufferStartSlot + static_cast<uint32_t>(mReplacement->vertexBuffers.size()) - 1;
+			const uint32_t newEnd = (std::max)(oldEnd, slot);
+			if (newEnd - newStart >= 32)
+				return false;
+			std::vector<D3D12_VERTEX_BUFFER_VIEW> resized(newEnd - newStart + 1);
+			for (size_t i = 0; i < mReplacement->vertexBuffers.size(); ++i)
+				resized[mReplacement->vertexBufferStartSlot + i - newStart] = mReplacement->vertexBuffers[i];
+			mReplacement->vertexBufferStartSlot = newStart;
+			mReplacement->vertexBuffers.swap(resized);
+		}
+		D3D12_VERTEX_BUFFER_VIEW view{ gpuVa, static_cast<UINT>((std::min)(byteWidth, UINT64{UINT_MAX})), stride };
+		mReplacement->vertexBuffers[slot - mReplacement->vertexBufferStartSlot] = view;
+		mReplacement->nullVertexBufferMask &= ~(1u << slot);
+		if (rawRes) {
+			mReplacement->RetainResource(rawRes);
+			RegisterIaSourceBarrier(rawRes, readState, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+			RememberIaAllocation(slot, L"", rawRes);
+		}
+		DX12IaBufferHash *existing = nullptr;
+		for (auto &vb : mCurrentIaState.vertexBuffers) {
+			if (vb.slot == slot) {
+				existing = &vb;
+				break;
+			}
+		}
+		if (!existing) {
+			mCurrentIaState.vertexBuffers.push_back(DX12IaBufferHash{ slot });
+			existing = &mCurrentIaState.vertexBuffers.back();
+		}
+		existing->vertexView = view;
+		MarkChanged();
+		return true;
+	}
+
+	bool ApplyIaBufferSnapshot(const DX12ComputeBufferSnapshot &snap, std::optional<uint32_t> vbSlot)
+	{
+		if (!snap.resource || !snap.byteWidth)
+			return false;
+		return ApplyIaBufferView(
+			snap.resource->GetGPUVirtualAddress() + snap.resourceOffset,
+			snap.byteWidth, snap.stride, snap.format, snap.resource.Get(), snap.readState, vbSlot);
+	}
+
+	void ApplyIaSourceTargetBinding(const Bunny::CommandListAction &action, std::optional<uint32_t> vbSlot)
+	{
+		if (!mReplacement || !action.sourceTarget)
+			return;
+		observedDynamicCommandState = true;
+		Bunny::CommandListTarget src = *action.sourceTarget;
+		if (src.IsDynamicSlot()) {
+			uint32_t dynSlot = 0;
+			if (!DX12ResolveDynamicSlot(mVm, src, action.iniNamespace, &dynSlot))
+				return;
+			src.slot = dynSlot;
+			src.slotExpression.clear();
+		}
+
+		const auto unbindTarget = [&]() {
+			if (action.preserveIaOnNull)
+				return;
+			if (!vbSlot)
+				AppendResourceViews(L"null", std::vector<DX12CompiledVertexResourceBinding>());
+			else
+				AppendResourceViews(L"", std::vector<DX12CompiledVertexResourceBinding>{{ *vbSlot, L"null" }});
+		};
+
+		if (src.kind == Bunny::CommandListTargetKind::VertexBuffer) {
+			ID3D12Resource *alloc = nullptr;
+			D3D12_RESOURCE_STATES st = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+			if (const auto *vb = VertexViewForRegion(src.slot, alloc, &st);
+				vb && vb->BufferLocation && vb->SizeInBytes) {
+				if (!alloc) {
+					DX12BufferResourceSummary summary{};
+					if (DX12ResolveTrackedBufferResourceByGpuVa(vb->BufferLocation, vb->SizeInBytes, &summary) && summary.resource)
+						alloc = summary.resource;
+				}
+				if (ApplyIaBufferView(vb->BufferLocation, vb->SizeInBytes, vb->StrideInBytes, DXGI_FORMAT_UNKNOWN,
+						alloc, st, vbSlot))
+					return;
+			}
+			unbindTarget();
+			return;
+		}
+		if (src.kind == Bunny::CommandListTargetKind::IndexBuffer) {
+			ID3D12Resource *alloc = nullptr;
+			D3D12_RESOURCE_STATES st = D3D12_RESOURCE_STATE_INDEX_BUFFER;
+			if (const auto *ib = IndexViewForRegion(alloc, &st);
+				ib && ib->BufferLocation && ib->SizeInBytes) {
+				if (!alloc) {
+					DX12BufferResourceSummary summary{};
+					if (DX12ResolveTrackedBufferResourceByGpuVa(ib->BufferLocation, ib->SizeInBytes, &summary) && summary.resource)
+						alloc = summary.resource;
+				}
+				const UINT ibStride = ib->Format == DXGI_FORMAT_R16_UINT ? 2u :
+					(ib->Format == DXGI_FORMAT_R32_UINT ? 4u : 0u);
+				if (ApplyIaBufferView(ib->BufferLocation, ib->SizeInBytes, ibStride, ib->Format,
+						alloc, st, vbSlot))
+					return;
+			}
+			unbindTarget();
+			return;
+		}
+		if (src.kind == Bunny::CommandListTargetKind::StreamOutput && src.slot < D3D12_SO_BUFFER_SLOT_COUNT) {
+			if (mStreamOutputOverride.slotMask & (1u << src.slot)) {
+				const auto &v = mStreamOutputOverride.views[src.slot];
+				if (mStreamOutputOverride.resources[src.slot] && v.BufferLocation && v.SizeInBytes) {
+					if (ApplyIaBufferView(v.BufferLocation, v.SizeInBytes, 0, DXGI_FORMAT_UNKNOWN,
+							mStreamOutputOverride.resources[src.slot].Get(),
+							mStreamOutputOverride.restoreStates[src.slot], vbSlot))
+						return;
+				}
+				unbindTarget();
+				return;
+			}
+			const auto *state = mCommandList ? DX12CommandListRuntime::GetStatePtrFast(mCommandList) : nullptr;
+			if (state && state->streamOutputViews[src.slot].BufferLocation && state->streamOutputViews[src.slot].SizeInBytes) {
+				const auto &v = state->streamOutputViews[src.slot];
+				ID3D12Resource *alloc = nullptr;
+				DX12BufferResourceSummary summary{};
+				if (DX12ResolveTrackedBufferResourceByGpuVa(v.BufferLocation,
+						static_cast<UINT>((std::min)(v.SizeInBytes, UINT64{UINT_MAX})), &summary) && summary.resource) {
+					alloc = summary.resource;
+				}
+				D3D12_RESOURCE_STATES st = D3D12_RESOURCE_STATE_STREAM_OUT;
+				if (alloc) {
+					D3D12_RESOURCE_STATES tracked = st;
+					bool known = false, barrierTracked = false;
+					if (DX12GetResourceCurrentState(alloc, &tracked, &known, &barrierTracked) && known && barrierTracked)
+						st = tracked;
+				}
+				if (ApplyIaBufferView(v.BufferLocation, v.SizeInBytes, 0, DXGI_FORMAT_UNKNOWN, alloc, st, vbSlot))
+					return;
+			}
+			unbindTarget();
+			return;
+		}
+		if (src.kind == Bunny::CommandListTargetKind::This) {
+			Microsoft::WRL::ComPtr<ID3D12Resource> retainedThis;
+			DX12ThisTargetInfo thisInfo{};
+			std::wstring alias;
+			if (ResolveCurrentThisInfo(retainedThis, thisInfo, alias) && retainedThis &&
+				retainedThis->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+				const UINT64 w = retainedThis->GetDesc().Width;
+				const UINT64 avail = thisInfo.bufferOffset < w ? (w - thisInfo.bufferOffset) : 0;
+				const UINT64 bytes = thisInfo.bufferBytes ? (std::min)(avail, thisInfo.bufferBytes) : avail;
+				const D3D12_RESOURCE_STATES st = thisInfo.hasFallbackState ?
+					thisInfo.fallbackState : D3D12_RESOURCE_STATE_GENERIC_READ;
+				const UINT thisStride = thisInfo.structureStride;
+				if (bytes && ApplyIaBufferView(retainedThis->GetGPUVirtualAddress() + thisInfo.bufferOffset,
+						bytes, thisStride, thisInfo.viewFormat, retainedThis.Get(), st, vbSlot))
+					return;
+			}
+			unbindTarget();
+			return;
+		}
+		if (src.kind == Bunny::CommandListTargetKind::ConstantBuffer ||
+			src.kind == Bunny::CommandListTargetKind::ShaderResource ||
+			src.kind == Bunny::CommandListTargetKind::UnorderedAccessView) {
+			if (mDevice && mCommandList) {
+				if (!mComputeSession)
+					mComputeSession = std::make_unique<DX12CustomComputeSession>();
+				DX12ComputeBufferSnapshot snap;
+				if (DX12CaptureBoundSlotBufferSnapshot(mDevice, mCommandList, src, &mComputeResources, *mComputeSession, snap) &&
+					snap.resource && snap.byteWidth) {
+					// When binding a CBV/SRV/UAV to VB, prefer the caller VB stride if present unless
+					// the source carries an explicit structured stride.
+					if (vbSlot && !snap.structureStride) {
+						ID3D12Resource *existingVbAlloc = nullptr;
+						const auto *existingVb = VertexViewForRegion(*vbSlot, existingVbAlloc);
+						const auto *origVb = FindIaVertexSlot(mCurrentIaState, *vbSlot);
+						if ((existingVb && existingVb->StrideInBytes) || (origVb && origVb->vertexView.StrideInBytes))
+							snap.stride = 0;
+					}
+					if (ApplyIaBufferSnapshot(snap, vbSlot))
+						return;
+				}
+			}
+			unbindTarget();
+			return;
+		}
+		unbindTarget();
+	}
+
 	void ApplyIaRegionBinding(const Bunny::CommandListAction &action, std::optional<uint32_t> vbSlot)
 	{
 		if (!mDevice || !mCommandList || !mReplacement || !action.bufferRegion)
@@ -5957,60 +6227,7 @@ public:
 		if (!DX12ResolveBufferRegionRef(mDevice, mCommandList, regionSrc, srcTarget, *region,
 				false, copy.IsRaw(), *mComputeSession, snap, vbView, ibView, allocation, allocationState, &mComputeResources) || !snap.resource)
 			return;
-		PrepareForIaMutation();
-		if (!vbSlot) {
-			const auto fallback = mCurrentIaState.hasIndexBuffer && mCurrentIaState.indexView.Format != DXGI_FORMAT_UNKNOWN ?
-				mCurrentIaState.indexView.Format : DXGI_FORMAT_R32_UINT;
-			const auto fmt = snap.format == DXGI_FORMAT_R16_UINT || snap.format == DXGI_FORMAT_R32_UINT ? snap.format : fallback;
-			mReplacement->indexBuffer = { snap.resource->GetGPUVirtualAddress() + snap.resourceOffset,
-				static_cast<UINT>((std::min)(snap.byteWidth, UINT64{UINT_MAX})), fmt };
-			mReplacement->RetainResource(snap.resource.Get());
-			mReplacement->hasIndexBuffer = true;
-			mCurrentIaState.indexView = mReplacement->indexBuffer;
-			mCurrentIaState.hasIndexBuffer = true;
-			MarkChanged();
-			return;
-		}
-		const uint32_t slot = *vbSlot;
-		if (slot >= 32)
-			return;
-		const auto *orig = FindIaVertexSlot(mCurrentIaState, slot);
-		const UINT stride = snap.stride ? snap.stride : (orig ? orig->vertexView.StrideInBytes : 0);
-		if (!stride)
-			return;
-		if (mReplacement->vertexBuffers.empty()) {
-			mReplacement->vertexBufferStartSlot = slot;
-			mReplacement->vertexBuffers.resize(1);
-		} else if (slot < mReplacement->vertexBufferStartSlot ||
-			slot >= mReplacement->vertexBufferStartSlot + mReplacement->vertexBuffers.size()) {
-			const uint32_t newStart = (std::min)(mReplacement->vertexBufferStartSlot, slot);
-			const uint32_t oldEnd = mReplacement->vertexBufferStartSlot + static_cast<uint32_t>(mReplacement->vertexBuffers.size()) - 1;
-			const uint32_t newEnd = (std::max)(oldEnd, slot);
-			if (newEnd - newStart >= 32)
-				return;
-			std::vector<D3D12_VERTEX_BUFFER_VIEW> resized(newEnd - newStart + 1);
-			for (size_t i = 0; i < mReplacement->vertexBuffers.size(); ++i)
-				resized[mReplacement->vertexBufferStartSlot + i - newStart] = mReplacement->vertexBuffers[i];
-			mReplacement->vertexBufferStartSlot = newStart;
-			mReplacement->vertexBuffers.swap(resized);
-		}
-		D3D12_VERTEX_BUFFER_VIEW view{ snap.resource->GetGPUVirtualAddress() + snap.resourceOffset,
-			static_cast<UINT>((std::min)(snap.byteWidth, UINT64{UINT_MAX})), stride };
-		mReplacement->vertexBuffers[slot - mReplacement->vertexBufferStartSlot] = view;
-		mReplacement->RetainResource(snap.resource.Get());
-		DX12IaBufferHash *existing = nullptr;
-		for (auto &vb : mCurrentIaState.vertexBuffers) {
-			if (vb.slot == slot) {
-				existing = &vb;
-				break;
-			}
-		}
-		if (!existing) {
-			mCurrentIaState.vertexBuffers.push_back(DX12IaBufferHash{ slot });
-			existing = &mCurrentIaState.vertexBuffers.back();
-		}
-		existing->vertexView = view;
-		MarkChanged();
+		ApplyIaBufferSnapshot(snap, vbSlot);
 	}
 
 	void ApplyDescriptorTargetAction(const Bunny::CommandListAction &action)

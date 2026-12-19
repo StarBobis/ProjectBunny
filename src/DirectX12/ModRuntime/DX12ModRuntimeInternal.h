@@ -1575,8 +1575,14 @@ BuildDx12StaticIaReplacementTable(
 			const bool hasNonGeometryAction = std::any_of(
 				config.actions.begin(), config.actions.end(),
 				[](const Bunny::CommandListAction &action) {
-					return action.kind != Bunny::CommandListActionKind::SetIndexBuffer &&
-						action.kind != Bunny::CommandListActionKind::SetVertexBuffer;
+					if (action.kind != Bunny::CommandListActionKind::SetIndexBuffer &&
+						action.kind != Bunny::CommandListActionKind::SetVertexBuffer)
+						return true;
+					return action.sourceTarget.has_value() || action.bufferRegion != nullptr ||
+						action.poolReference != nullptr || action.preserveIaOnNull ||
+						action.phase != Bunny::CommandListActionPhase::Default ||
+						action.target.HasDynamicTarget() ||
+						action.copyOptions != Bunny::ResourceCopyOptionFlags::None;
 				});
 			const bool clean =
 				!config.handlingSkip && !config.matchIndexedDraw &&
