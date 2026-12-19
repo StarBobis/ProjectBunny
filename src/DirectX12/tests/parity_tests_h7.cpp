@@ -1308,6 +1308,111 @@ void TestH703StandaloneDispatchIndirectParity(ID3D12Device *device)
 	std::puts("PASS DX12 H7-03 Standalone dispatchindirect Parity");
 }
 
+// ============================================================================
+// H7-24: Non-lazy pool bind-flag propagation, UsesMissingTemplate properties & static pool hazards
+// ============================================================================
+void TestH724NonLazyPoolAndHazardParity(ID3D12Device *device)
+{
+	H7GpuContext ctx(device);
+	const auto dir = std::filesystem::temp_directory_path() / L"dx12_h7_24_pool_bindflags";
+	std::error_code ec;
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	// 1 & 2. Clean INI: non-lazy pool RT bind propagation + FIFO missing-key template property queries + distinct slots (no hazard).
+	const auto cleanIni = dir / L"pool_clean.ini";
+	WriteH7TextFile(cleanIni,
+		"[PoolNonLazy]\n"
+		"pool_lazy_initialization = 0\n"
+		"pool_size = 2\n"
+		"type = Texture2D\n"
+		"format = R8G8B8A8_UNORM\n"
+		"width = 4\n"
+		"height = 4\n\n"
+		"[PoolFifoTemplate]\n"
+		"pool_index_type = fifo\n"
+		"pool_size = 2\n"
+		"pool_allocate_on_read = 0\n"
+		"type = Texture2D\n"
+		"format = R8G8B8A8_UNORM\n"
+		"width = 64\n"
+		"height = 32\n\n"
+		"[Constants]\n"
+		"global $miss_w = 0\n"
+		"global $miss_h = 0\n"
+		"$miss_w = PoolFifoTemplate[999]->width\n"
+		"$miss_h = PoolFifoTemplate[999]->height\n\n"
+		"[CommandListBindDistinct]\n"
+		"ps-t0 = PoolNonLazy[0]\n"
+		"o0 = PoolNonLazy[1]\n");
+
+	std::wstring status;
+	bool hasWarnings = false, hasErrors = false;
+	H7Require(DX12ModRuntimeLoad(cleanIni.c_str(), &status, &hasWarnings, &hasErrors, DX12ModLoadReason::UserReload),
+		"H7-24 load pool_clean.ini");
+	DX12ModRefreshRuntimeStateAfterReload();
+	DX12HotPathState::Update();
+	H7Require(!hasWarnings && !hasErrors, "H7-24 distinct static pool slots emit zero bind hazard warnings");
+
+	// Check propagated RENDER_TARGET bind flag on BOTH materialized non-lazy slots!
+	{
+		AcquireSRWLockShared(&gModLock);
+		const auto it0 = gModResources.find(L"\x1fpoolnonlazy[0]");
+		const auto it1 = gModResources.find(L"\x1fpoolnonlazy[1]");
+		const bool ok0 = it0 != gModResources.end() &&
+			(it0->second.bindFlagsMask & static_cast<uint32_t>(CustomResourceBindFlags::RENDER_TARGET)) != 0;
+		const bool ok1 = it1 != gModResources.end() &&
+			(it1->second.bindFlagsMask & static_cast<uint32_t>(CustomResourceBindFlags::RENDER_TARGET)) != 0;
+		ReleaseSRWLockShared(&gModLock);
+		H7Require(ok0 && ok1, "H7-24 non-lazy pool slots inherited propagated RENDER_TARGET bind flag");
+
+		ComPtr<ID3D12Resource> rtRes;
+		D3D12_CPU_DESCRIPTOR_HANDLE rtv{};
+		ComPtr<ID3D12DescriptorHeap> rtvHeap;
+		D3D12_RESOURCE_STATES restoreState = DX12ModTextureReadState;
+		H7Require(DX12EnsureNamedRenderTargetView(ctx.nativeDevice.Get(), L"\x1fpoolnonlazy[0]",
+			rtRes, rtv, rtvHeap, restoreState) && rtRes && rtv.ptr,
+			"H7-24 non-lazy pool slot 0 creates valid RTV with propagated bind flag");
+	}
+
+	// Check FIFO missing-key UsesMissingTemplate property reads!
+	{
+		MigotoCommandVmUtils::State vm;
+		H7Require(std::fabs(MigotoCommandVmUtils::LookupVariable(vm.Context(), L"$miss_w") - 64.0f) < 0.01f &&
+			std::fabs(MigotoCommandVmUtils::LookupVariable(vm.Context(), L"$miss_h") - 32.0f) < 0.01f,
+			"H7-24 FIFO missing key honors UsesMissingTemplate declared width/height");
+	}
+
+	// 3. Static pool slot bind hazard: ps-t0 = PoolNonLazy[0] + o0 = PoolNonLazy[0] must warn!
+	{
+		const auto hazardIni = dir / L"pool_hazard.ini";
+		WriteH7TextFile(hazardIni,
+			"[PoolNonLazy]\n"
+			"pool_lazy_initialization = 0\n"
+			"pool_size = 2\n"
+			"type = Texture2D\n"
+			"format = R8G8B8A8_UNORM\n"
+			"width = 4\n"
+			"height = 4\n\n"
+			"[CommandListHazard]\n"
+			"ps-t0 = PoolNonLazy[0]\n"
+			"o0 = PoolNonLazy[0]\n");
+		status.clear();
+		hasWarnings = false;
+		hasErrors = false;
+		H7Require(DX12ModRuntimeLoad(hazardIni.c_str(), &status, &hasWarnings, &hasErrors, DX12ModLoadReason::UserReload),
+			"H7-24 load pool_hazard.ini");
+		H7Require(hasWarnings && !hasErrors,
+			"H7-24 static pool slot simultaneous SRV+RTV emits bind hazard warning");
+	}
+
+	ReloadEmptyH7Ini(dir);
+	ctx.DumpDebugMessages();
+	H7Require(ctx.debugErrorCount == 0, "H7-24 zero D3D12 debug layer errors");
+	std::filesystem::remove_all(dir, ec);
+	std::puts("PASS DX12 H7-24 Non-Lazy Pool Bind Flags, Missing Template Props & Static Pool Hazards");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -1335,6 +1440,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-03-standalone-dispatchindirect") == 0) {
 		TestH703StandaloneDispatchIndirectParity(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-24-pool-bindflags-hazards") == 0) {
+		TestH724NonLazyPoolAndHazardParity(device);
 		return true;
 	}
 	return false;

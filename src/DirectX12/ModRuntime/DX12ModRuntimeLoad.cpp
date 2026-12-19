@@ -2755,12 +2755,25 @@ public:
 		case Kind::LocalVariableAssignment:
 			return std::nullopt;
 		case Kind::ResourceAssignment: {
-			if (action.poolReference || action.target.IsRange() || action.target.IsDynamicSlot()) {
+			if (action.target.IsRange() || action.target.IsDynamicSlot()) {
 				Reset();
 				return std::nullopt;
 			}
-			const std::wstring assigned = Bunny::IniDocumentText::ToLower(
-				Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(action.resource));
+			std::wstring assigned;
+			if (action.poolReference) {
+				if (action.poolReference->directive != Bunny::PoolDirectiveKind::None) {
+					Reset();
+					return std::nullopt;
+				}
+				assigned = StaticPoolSlotKey(action.poolReference->destination);
+				if (assigned.empty()) {
+					Reset();
+					return std::nullopt;
+				}
+			} else {
+				assigned = Bunny::IniDocumentText::ToLower(
+					Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(action.resource));
+			}
 			if (!assigned.empty()) {
 				for (auto it = mBindings.begin(); it != mBindings.end();) {
 					if (it->second.resource == assigned)
@@ -2784,10 +2797,21 @@ public:
 			Reset();
 			return std::nullopt;
 		}
-		if (action.target.HasDynamicTarget() || action.target.IsRange() || action.poolReference ||
+		if (action.target.HasDynamicTarget() || action.target.IsRange() ||
 			action.preserveSrvOnNull || action.preserveIaOnNull || action.sourceTarget || action.bufferRegion) {
 			Reset();
 			return std::nullopt;
+		}
+		std::wstring staticPoolKey;
+		if (action.poolReference) {
+			const auto &pr = *action.poolReference;
+			if (pr.isCopy || pr.isCopyDesc || pr.isResolveMsaa)
+				return std::nullopt;
+			staticPoolKey = StaticPoolSlotKey(pr.source);
+			if (staticPoolKey.empty()) {
+				Reset();
+				return std::nullopt;
+			}
 		}
 		const auto slot = PipelineSlotForAction(action);
 		if (!slot)
@@ -2799,7 +2823,7 @@ public:
 		const std::wstring raw = Bunny::IniDocumentText::Trim(action.resource);
 		const bool isExplicitRef = Bunny::HasCopyOption(action.copyOptions, Bunny::ResourceCopyOptionFlags::Reference) ||
 			MigotoIniCommandListUtils::StartsWithI(raw, L"ref ");
-		const std::wstring resName = Bunny::IniDocumentText::ToLower(
+		const std::wstring resName = !staticPoolKey.empty() ? staticPoolKey : Bunny::IniDocumentText::ToLower(
 			Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(raw));
 		const auto isNamedResourceRef = [](const std::wstring &name) {
 			if (name.starts_with(L"resource"))
@@ -2812,7 +2836,7 @@ public:
 			return false;
 		};
 		if (isCopy || resName.empty() || resName == L"null" || resName == L"this" ||
-			!isNamedResourceRef(resName)) {
+			(staticPoolKey.empty() && !isNamedResourceRef(resName))) {
 			return std::nullopt;
 		}
 		// Plain `ps-t0 = ResourceX` / `o0 = ResourceX` binds by reference unless copy_* is specified.
@@ -2839,6 +2863,25 @@ public:
 	}
 
 private:
+	static std::wstring StaticPoolSlotKey(const Bunny::TexturePoolOperand &op)
+	{
+		if (op.allSlots || !op.rangeEnd.empty())
+			return {};
+		const std::wstring &pool = !op.scopedPool.empty() ? op.scopedPool : op.name;
+		if (pool.empty())
+			return {};
+		if (op.staticSlot.has_value())
+			return Bunny::IniDocumentText::ToLower(pool) + L"[" + std::to_wstring(*op.staticSlot) + L"]";
+		const std::wstring trimmed = Bunny::IniDocumentText::Trim(op.index);
+		if (trimmed.empty())
+			return {};
+		for (wchar_t ch : trimmed) {
+			if (ch < L'0' || ch > L'9')
+				return {};
+		}
+		return Bunny::IniDocumentText::ToLower(pool) + L"[" + trimmed + L"]";
+	}
+
 	static std::wstring StagePrefix(Bunny::CommandListShaderStage stage)
 	{
 		switch (stage) {
@@ -3806,16 +3849,6 @@ bool DX12ModRuntimeLoad(
 						}
 					}
 				}
-				if (!pool->lazyInitialization) {
-					for (uint32_t i = 0; i < pool->size; ++i) {
-						const std::wstring slotResName = L"\x1f" + name + L"[" + std::to_wstring(i) + L"]";
-						Bunny::ResourceConfig slotCfg = pool->resource;
-						slotCfg.section = slotResName;
-						slotCfg.name = slotResName;
-						slotCfg.originalSection = slotResName;
-						resources[slotResName] = std::move(slotCfg);
-					}
-				}
 				pool->onResetSlotResource = [poolName = name](size_t slotIndex) {
 					const std::wstring slotResName = L"\x1f" + poolName + L"[" + std::to_wstring(slotIndex) + L"]";
 					gResourceAliases.Remove(slotResName);
@@ -3922,6 +3955,8 @@ bool DX12ModRuntimeLoad(
 							uint32_t fmt = UINT32_MAX;
 							if (const auto *entry = root->ReadSlot(slot, fmt))
 								view = *entry;
+						} else if (root->UsesMissingTemplate(index, false, timing.frameTime)) {
+							validSlot = true;
 						}
 					}
 					ReleaseSRWLockExclusive(&gModLock);
@@ -4014,6 +4049,18 @@ bool DX12ModRuntimeLoad(
 			}
 		}
 		PropagateResourceBindFlags(resources, texturePools, commandLists, shaderOverrides, shaderRegexes, textureOverrides, iniLoad.warnings);
+		for (const auto &[name, pool] : texturePools) {
+			if (!pool || pool->lazyInitialization)
+				continue;
+			for (uint32_t i = 0; i < pool->size; ++i) {
+				const std::wstring slotResName = L"\x1f" + name + L"[" + std::to_wstring(i) + L"]";
+				Bunny::ResourceConfig slotCfg = pool->resource;
+				slotCfg.section = slotResName;
+				slotCfg.name = slotResName;
+				slotCfg.originalSection = slotResName;
+				resources[slotResName] = std::move(slotCfg);
+			}
+		}
 		gameGraphics = !shaderOverrides.empty() ||
 			std::ranges::any_of(shaderRegexes, [](const auto &entry) { return MatchesGraphicsShader(entry.second); });
 		// Only declarations can grant write access. Constants replay and later
