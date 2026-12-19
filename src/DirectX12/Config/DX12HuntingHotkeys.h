@@ -379,12 +379,14 @@ public:
 				if (const auto *ma = hunting->FindGlobalSetting(L"marking_actions")) {
 					markingActions = ParseMarkingActions(ma->value, warnings);
 				}
-				if (const auto *so = hunting->FindGlobalSetting(L"show_original")) {
-					showOriginalText = so->value.substr(0, MAX_PATH - 1);
-					if (!showOriginalText.empty()) {
-						if (!showOriginal.Parse(showOriginalText))
-							warnings.push_back(L"Invalid [Hunting] show_original: " + so->value);
-						IncludeDevices(showOriginal);
+				if (registerHunting) {
+					if (const auto *so = hunting->FindGlobalSetting(L"show_original")) {
+						showOriginalText = so->value.substr(0, MAX_PATH - 1);
+						if (!showOriginalText.empty()) {
+							if (!showOriginal.Parse(showOriginalText))
+								warnings.push_back(L"Invalid [Hunting] show_original: " + so->value);
+							IncludeDevices(showOriginal);
+						}
 					}
 				}
 			}

@@ -51,6 +51,43 @@ public:
 	}
 };
 
+// Active hunting marking PSO scope (Pink / Zero) carried across mod overrides
+// so ShaderOverride/TextureOverride mesh & draw replacements render with the
+// marking PS just like DX11 (without binding ShaderFix augmented roots).
+class DX12HuntActiveMarkingScope
+{
+public:
+	DX12HuntActiveMarkingScope(DX12HuntMarkingMode mode, ID3D12PipelineState *pso)
+		: prevActive(sActive), prevMode(sMode), prevPso(sPso)
+	{
+		sActive = (pso != nullptr);
+		sMode = mode;
+		sPso = pso;
+	}
+
+	~DX12HuntActiveMarkingScope()
+	{
+		sActive = prevActive;
+		sMode = prevMode;
+		sPso = prevPso;
+	}
+
+	DX12HuntActiveMarkingScope(const DX12HuntActiveMarkingScope &) = delete;
+	DX12HuntActiveMarkingScope &operator=(const DX12HuntActiveMarkingScope &) = delete;
+
+	static bool Active() { return sActive; }
+	static DX12HuntMarkingMode Mode() { return sMode; }
+	static ID3D12PipelineState *Pipeline() { return sPso; }
+
+private:
+	inline static thread_local bool sActive = false;
+	inline static thread_local DX12HuntMarkingMode sMode = DX12HuntMarkingMode::Skip;
+	inline static thread_local ID3D12PipelineState *sPso = nullptr;
+	bool prevActive = false;
+	DX12HuntMarkingMode prevMode = DX12HuntMarkingMode::Skip;
+	ID3D12PipelineState *prevPso = nullptr;
+};
+
 
 class DX12IaCommandSignatures
 {
@@ -154,7 +191,8 @@ public:
 		if (pipeline && !state->pipelineState)
 			return;
 		DX12InternalReplayScope replay;
-		if (hasAugmentedRoot) {
+		const bool huntMarking = DX12HuntActiveMarkingScope::Active();
+		if (hasAugmentedRoot && !huntMarking) {
 			augmentedRoot.emplace();
 			if (!augmentedRoot->Bind(list, *state, draw->callerRootSignature.Get(),
 					draw->iniParamsRootParam, draw->iniParamsIsBuffer, false,
@@ -170,9 +208,20 @@ public:
 				augmentedRoot.reset();
 				return;
 			}
-			original = state->BoundPipeline();
-			list->SetPipelineState(pipeline);
-			DX12RetainRecordedPipelineObject(list, state, pipeline);
+			ID3D12PipelineState *effectivePipeline = pipeline;
+			if (huntMarking) {
+				ID3D12PipelineState *derived = DX12ModGetHuntMarkingPipeline(pipeline, DX12HuntActiveMarkingScope::Mode());
+				effectivePipeline = derived ? derived : DX12HuntActiveMarkingScope::Pipeline();
+				original = DX12HuntActiveMarkingScope::Pipeline();
+			} else {
+				original = state->BoundPipeline();
+			}
+			if (effectivePipeline && effectivePipeline != original) {
+				list->SetPipelineState(effectivePipeline);
+				DX12RetainRecordedPipelineObject(list, state, effectivePipeline);
+			} else {
+				original = nullptr;
+			}
 			if (draw && draw->blendFactorMask) {
 				originalFactor = state->blendFactor;
 				auto factor = *originalFactor;
@@ -433,7 +482,8 @@ public:
 		std::optional<DX12AugmentedRootBindScope> shaderFixRoot;
 		if (auto *st = DX12CommandListRuntime::GetStatePtrFast(commandList)) {
 			++st->depthWriteVersion;
-			if (useShaderFixRoot && !DX12InternalReplayState::IsActive() && !DX12HuntIsShowingOriginal() &&
+			if (useShaderFixRoot && !DX12HuntActiveMarkingScope::Active() &&
+				!DX12InternalReplayState::IsActive() && !DX12HuntIsShowingOriginal() &&
 				DX12RuntimeState::IsModsMasterEnabled() &&
 				st->boundReplacement && st->boundReplacement->augmentedRootSignature) {
 				DX12InternalReplayScope replay;
@@ -2618,6 +2668,7 @@ public:
 				}
 			}
 			if (replacement->useOriginalPipeline && !original.callerPipeline &&
+				!DX12HuntActiveMarkingScope::Active() &&
 				runtimeState.boundReplacement && runtimeState.boundGamePipeline) {
 				{
 					DX12InternalReplayScope replay;

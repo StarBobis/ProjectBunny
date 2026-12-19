@@ -4512,6 +4512,297 @@ void TestH754FaClearRtAndDumpIndirectParity(ID3D12Device *device)
 	std::printf("PASS parity-h7-54-fa-clear-rt-and-dump-indirect\n");
 }
 
+void TestH755HuntingParityDetails(ID3D12Device *device)
+{
+	H7GpuContext ctx(device);
+	const auto dir = std::filesystem::temp_directory_path() / L"projectbunny_h7_55_hunting_parity";
+	const auto sfDir = dir / L"ShaderFixes";
+	std::error_code ec;
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(sfDir, ec);
+
+	// 1. Shaders: VS reads float2 POSITION from VB0; PS outputs green.
+	const char *vsSrc = R"(
+		float4 main(float2 pos : POSITION) : SV_Position {
+			return float4(pos, 0.0f, 1.0f);
+		}
+	)";
+	const char *psSrc = R"(
+		float4 main() : SV_Target {
+			return float4(0.0f, 1.0f, 0.0f, 1.0f);
+		}
+	)";
+	auto vsBlob = CompileH7Shader(vsSrc, "main", "vs_5_0");
+	auto psBlob = CompileH7Shader(psSrc, "main", "ps_5_0");
+
+	D3D12_ROOT_SIGNATURE_DESC rsDesc{};
+	rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+	ComPtr<ID3DBlob> rsBlob, rsErr;
+	H7CheckHr(D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, &rsErr), "H7-55 serialize rs");
+	ComPtr<ID3D12RootSignature> rs;
+	H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(),
+		IID_PPV_ARGS(&rs)), "H7-55 create rs");
+
+	D3D12_INPUT_ELEMENT_DESC ie{};
+	ie.SemanticName = "POSITION";
+	ie.Format = DXGI_FORMAT_R32G32_FLOAT;
+	ie.InputSlot = 0;
+	ie.InputSlotClass = D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA;
+
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+	pd.pRootSignature = rs.Get();
+	pd.InputLayout = { &ie, 1 };
+	pd.VS = { vsBlob->GetBufferPointer(), vsBlob->GetBufferSize() };
+	pd.PS = { psBlob->GetBufferPointer(), psBlob->GetBufferSize() };
+	pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+	pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+	pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+	pd.SampleMask = UINT_MAX;
+	pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+	pd.NumRenderTargets = 1;
+	pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+	pd.SampleDesc.Count = 1;
+	ComPtr<ID3D12PipelineState> pso;
+	H7CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso)), "H7-55 create pso");
+
+	DX12PsoShaderInfo psoInfo{};
+	H7Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(pso.Get()), &psoInfo) && psoInfo.ps,
+		"H7-55 pso ps hash");
+
+	// Left-half triangle (x in [-1, 0], covers pixels x=0..1) and Right-half replacement triangle (x in [0, 1], covers pixels x=2..3).
+	const std::array<float, 6> leftVerts{ -1.0f, -1.0f, -1.0f, 3.0f, 0.0f, -1.0f };
+	const std::array<float, 6> rightVerts{ 0.0f, -1.0f, 0.0f, 3.0f, 2.0f, -1.0f };
+	const std::array<float, 8> slot1Verts{ -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, 3.0f, 0.0f, -1.0f };
+	const std::array<uint16_t, 3> ibData{ 0, 1, 2 };
+	auto vbLeft = CreateH7UploadBuffer(ctx.wrappedDevice.Get(), sizeof(leftVerts), leftVerts.data());
+	auto vbSlot1 = CreateH7UploadBuffer(ctx.wrappedDevice.Get(), sizeof(slot1Verts), slot1Verts.data());
+	auto ibBuf = CreateH7UploadBuffer(ctx.wrappedDevice.Get(), sizeof(ibData), ibData.data());
+	D3D12_VERTEX_BUFFER_VIEW vbvLeft{ vbLeft->GetGPUVirtualAddress(), sizeof(leftVerts), 8 };
+	D3D12_VERTEX_BUFFER_VIEW vbvSlot1{ vbSlot1->GetGPUVirtualAddress(), sizeof(slot1Verts), 8 };
+	D3D12_INDEX_BUFFER_VIEW ibv{ ibBuf->GetGPUVirtualAddress(), sizeof(ibData), DXGI_FORMAT_R16_UINT };
+
+	// Write raw binary VB file for ResourceRightHalf.
+	const auto rightVbPath = dir / L"right_half.buf";
+	{
+		std::ofstream f(rightVbPath, std::ios::binary | std::ios::trunc);
+		H7Require(f.good(), "H7-55 open right_half.buf");
+		f.write(reinterpret_cast<const char *>(rightVerts.data()), sizeof(rightVerts));
+	}
+
+	// Write ShaderFix with top comment line for verbose_overlay ShaderFix info text check.
+	WriteH7TextFile(sfDir / (HexHash64(psoInfo.ps) + "-ps_replace.txt"),
+		"// H7-55 custom PS info\n"
+		"float4 main() : SV_Target { return float4(0.0f, 1.0f, 0.0f, 1.0f); }\n");
+
+	auto rtvTex = CreateH7Texture2D(ctx.wrappedDevice.Get(), 4, 4, DXGI_FORMAT_R8G8B8A8_UNORM,
+		D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+	D3D12_DESCRIPTOR_HEAP_DESC rtvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	ComPtr<ID3D12DescriptorHeap> rtvHeap;
+	H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHd, IID_PPV_ARGS(&rtvHeap)), "H7-55 create rtv heap");
+	const auto rtvHandle = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+	ctx.wrappedDevice->CreateRenderTargetView(rtvTex.Get(), nullptr, rtvHandle);
+
+	auto readPixelAt = [&](UINT x, UINT y) {
+		auto rb = CreateH7ReadbackBuffer(ctx.wrappedDevice.Get(), 1024);
+		ctx.Reset();
+		D3D12_RESOURCE_BARRIER b1{};
+		b1.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		b1.Transition = { rtvTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE };
+		ctx.list->ResourceBarrier(1, &b1);
+		D3D12_TEXTURE_COPY_LOCATION src{ rtvTex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, { 0 } };
+		D3D12_TEXTURE_COPY_LOCATION dst{ rb.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {} };
+		dst.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, 4, 4, 1, 256 };
+		ctx.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+		D3D12_RESOURCE_BARRIER b2{};
+		b2.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		b2.Transition = { rtvTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET };
+		ctx.list->ResourceBarrier(1, &b2);
+		ctx.ExecuteAndWait();
+		std::array<uint8_t, 4> px{};
+		void *p = nullptr;
+		D3D12_RANGE rng{ 0, 1024 };
+		H7CheckHr(rb->Map(0, &rng, &p), "H7-55 map rb");
+		std::memcpy(px.data(), static_cast<const uint8_t *>(p) + y * 256u + x * 4u, 4);
+		D3D12_RANGE empty{ 0, 0 };
+		rb->Unmap(0, &empty);
+		return px;
+	};
+
+	const auto iniPath = dir / L"d3dx.ini";
+	{
+		std::ostringstream ini;
+		ini << "[Rendering]\noverride_directory = " << sfDir.string() << "\n"
+			<< "[Hunting]\nhunting = 1\nverbose_overlay = 1\nmarking_mode = pink\nshow_original = VK_F21\n"
+			<< "[ResourceRightHalf]\ntype = Buffer\nstride = 8\nfilename = right_half.buf\n"
+			<< "[ShaderOverrideModMesh]\nhash = " << HexHash64(psoInfo.ps) << "\n"
+			<< "vb0 = ResourceRightHalf\nhandling = skip\ndraw = 3, 0\n";
+		WriteH7TextFile(iniPath, ini.str());
+	}
+	LoadH7Ini(iniPath, "H7-55 load pink/modded hunting ini");
+	DX12HuntResetSelection();
+	DX12HuntApplyConfiguration(HUNTING_MODE_ENABLED, -1, true, false, 1.0f, DX12HuntMarkingMode::Pink);
+	DX12HotPathState::Update();
+
+	auto renderWithClear = [&](const std::array<float, 4> &clearCol, bool bindSlot2Too) {
+		ctx.Reset();
+		D3D12_VIEWPORT vp{ 0.0f, 0.0f, 4.0f, 4.0f, 0.0f, 1.0f };
+		D3D12_RECT sc{ 0, 0, 4, 4 };
+		ctx.list->OMSetRenderTargets(1, &rtvHandle, FALSE, nullptr);
+		ctx.list->ClearRenderTargetView(rtvHandle, clearCol.data(), 0, nullptr);
+		ctx.list->RSSetViewports(1, &vp);
+		ctx.list->RSSetScissorRects(1, &sc);
+		ctx.list->SetGraphicsRootSignature(rs.Get());
+		ctx.list->SetPipelineState(pso.Get());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->IASetVertexBuffers(0, 1, &vbvLeft);
+		if (bindSlot2Too)
+			ctx.list->IASetVertexBuffers(2, 1, &vbvLeft);
+		ctx.list->IASetIndexBuffer(&ibv);
+		ctx.list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+		ctx.ExecuteAndWait();
+		DX12HuntOnPresent();
+	};
+
+	// Baseline modded draw (no hunting target selected yet): right half (3,2) = green, left half (0,2) = black.
+	renderWithClear({ 0.0f, 0.0f, 0.0f, 1.0f }, true);
+	{
+		const auto leftPx = readPixelAt(0, 2);
+		const auto rightPx = readPixelAt(3, 2);
+		H7Require(leftPx[1] == 0 && rightPx[1] == 255 && rightPx[0] == 0,
+			"H7-55 baseline modded draw renders replacement right-half mesh in green");
+	}
+
+	// Arm PS + VB + IB hunting and run one draw so selections populate, then select PS/VB/IB.
+	DX12HuntNextPS();
+	DX12HuntNextVB();
+	DX12HuntNextIB();
+	renderWithClear({ 0.0f, 0.0f, 0.0f, 1.0f }, true);
+
+	// 1a. marking_mode = pink with modded ShaderOverride replacement:
+	//     Right half (modded mesh!) MUST be pink (255,0,255,255), left half MUST remain black!
+	DX12HuntSetMarkingMode(DX12HuntMarkingMode::Pink);
+	renderWithClear({ 0.0f, 0.0f, 0.0f, 1.0f }, true);
+	{
+		const auto leftPx = readPixelAt(0, 2);
+		const auto rightPx = readPixelAt(3, 2);
+		H7Require(leftPx[0] == 0 && leftPx[1] == 0 && leftPx[2] == 0,
+			"H7-55 marking_mode=pink preserves handling=skip on original left-half mesh");
+		H7Require(rightPx[0] == 255 && rightPx[1] == 0 && rightPx[2] == 255 && rightPx[3] == 255,
+			"H7-55 marking_mode=pink renders modded replacement right-half mesh in bright pink");
+	}
+
+	// 1b. marking_mode = zero with modded ShaderOverride replacement:
+	//     Clear to red -> right half MUST be zeroed (0,0,0,0), left half stays red (255,0,0,255)!
+	DX12HuntSetMarkingMode(DX12HuntMarkingMode::Zero);
+	renderWithClear({ 1.0f, 0.0f, 0.0f, 1.0f }, true);
+	{
+		const auto leftPx = readPixelAt(0, 2);
+		const auto rightPx = readPixelAt(3, 2);
+		H7Require(leftPx[0] == 255 && leftPx[1] == 0 && leftPx[2] == 0,
+			"H7-55 marking_mode=zero preserves handling=skip on original left-half mesh");
+		H7Require(rightPx[0] == 0 && rightPx[1] == 0 && rightPx[2] == 0 && rightPx[3] == 0,
+			"H7-55 marking_mode=zero renders modded replacement right-half mesh as (0,0,0,0)");
+	}
+
+	// 1c. marking_mode = original:
+	//     Reverts to original unmodded left-half mesh in green; right half stays black!
+	DX12HuntSetMarkingMode(DX12HuntMarkingMode::Original);
+	renderWithClear({ 0.0f, 0.0f, 0.0f, 1.0f }, true);
+	{
+		const auto leftPx = readPixelAt(0, 2);
+		const auto rightPx = readPixelAt(3, 2);
+		H7Require(leftPx[0] == 0 && leftPx[1] == 255 && leftPx[2] == 0,
+			"H7-55 marking_mode=original restores unmodded original left-half mesh in green");
+		H7Require(rightPx[0] == 0 && rightPx[1] == 0 && rightPx[2] == 0,
+			"H7-55 marking_mode=original skips ShaderOverride replacement draw");
+	}
+
+	// 2. verbose_overlay = 1: verify [slots:0/2], VB(IndexCount:3,FirstIndex:0), IB(IndexCount:3,FirstIndex:0),
+	//    and PS info line!
+	{
+		wchar_t overlay[2048]{};
+		DX12HuntComposeOverlayText(overlay, ARRAYSIZE(overlay));
+		const std::wstring text(overlay);
+		H7Require(text.find(L"[slots:0/2]") != std::wstring::npos,
+			"H7-55 verbose_overlay reports visited VB slot list [slots:0/2]");
+		H7Require(text.find(L"VB(IndexCount:3,FirstIndex:0)") != std::wstring::npos,
+			"H7-55 verbose_overlay reports real IndexCount/FirstIndex for indexed-only VB");
+		H7Require(text.find(L"IB(IndexCount:3,FirstIndex:0)") != std::wstring::npos,
+			"H7-55 verbose_overlay reports IB(IndexCount:3,FirstIndex:0)");
+		H7Require(text.find(L"PS: H7-55 custom PS info") != std::wstring::npos,
+			"H7-55 verbose_overlay includes ShaderFix info line");
+	}
+
+	// 2b. Non-indexed draw on VB slot 1: verify [slots:1] and VB(VertexCount:3,FirstVertex:1).
+	DX12HuntResetSelection();
+	DX12HuntApplyConfiguration(HUNTING_MODE_ENABLED, -1, true, false, 1.0f, DX12HuntMarkingMode::Skip);
+	DX12HuntNextVB();
+	{
+		ctx.Reset();
+		D3D12_VIEWPORT vp{ 0.0f, 0.0f, 4.0f, 4.0f, 0.0f, 1.0f };
+		D3D12_RECT sc{ 0, 0, 4, 4 };
+		ctx.list->OMSetRenderTargets(1, &rtvHandle, FALSE, nullptr);
+		ctx.list->RSSetViewports(1, &vp);
+		ctx.list->RSSetScissorRects(1, &sc);
+		ctx.list->SetGraphicsRootSignature(rs.Get());
+		ctx.list->SetPipelineState(pso.Get());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->IASetVertexBuffers(1, 1, &vbvSlot1);
+		ctx.list->DrawInstanced(3, 1, 1, 0);
+		ctx.ExecuteAndWait();
+		DX12HuntOnPresent();
+
+		wchar_t overlay[2048]{};
+		DX12HuntComposeOverlayText(overlay, ARRAYSIZE(overlay));
+		const std::wstring text(overlay);
+		H7Require(text.find(L"[slots:1]") != std::wstring::npos &&
+			text.find(L"VB(VertexCount:3,FirstVertex:1)") != std::wstring::npos,
+			"H7-55 verbose_overlay reports [slots:1] and VB(VertexCount:3,FirstVertex:1) for non-indexed draw");
+	}
+
+	// 3. show_original gating: works in hunting=2 (soft disabled), blocked and cleared in hunting=0 (disabled).
+	{
+		std::ostringstream iniSoft;
+		iniSoft << "[Hunting]\nhunting = 2\nshow_original = VK_F21\n";
+		WriteH7TextFile(iniPath, iniSoft.str());
+		LoadH7Ini(iniPath, "H7-55 load hunting=2");
+		InterlockedExchange64(&DX12UiActions::PendingActions, 0);
+		DX12UiActions::PollKeyboard([](int vk) { return vk == VK_F21; }, 40000);
+		DX12UiActions::Consume();
+		H7Require(DX12HuntIsShowingOriginal(), "H7-55 show_original works under hunting=2");
+
+		std::ostringstream iniOff;
+		iniOff << "[Hunting]\nhunting = 0\nshow_original = VK_F21\n";
+		WriteH7TextFile(iniPath, iniOff.str());
+		LoadH7Ini(iniPath, "H7-55 load hunting=0");
+		H7Require(!DX12HuntIsShowingOriginal(),
+			"H7-55 reloading to hunting=0 clears active show_original");
+		InterlockedExchange64(&DX12UiActions::PendingActions, 0);
+		DX12UiActions::PollKeyboard([](int) { return false; }, 40100);
+		DX12UiActions::Consume();
+		DX12UiActions::PollKeyboard([](int vk) { return vk == VK_F21; }, 40200);
+		DX12UiActions::Consume();
+		H7Require(!DX12HuntIsShowingOriginal(),
+			"H7-55 show_original hotkey is disabled when hunting=0");
+		DX12UiActions::PollKeyboard([](int) { return false; }, 40300);
+		DX12UiActions::Consume();
+	}
+
+	ctx.DumpDebugMessages();
+	H7Require(ctx.debugErrorCount == 0, "H7-55 WARP hunting parity had 0 debug errors");
+
+	DX12HuntSetShowOriginal(false);
+	DX12HuntResetSelection();
+	DX12HuntApplyConfiguration(HUNTING_MODE_DISABLED);
+	ReloadEmptyH7Ini(dir);
+	DX12HotPathState::Update();
+	std::filesystem::remove_all(dir, ec);
+
+	std::printf("PASS parity-h7-55-hunting-parity-details\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -4595,6 +4886,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-54-fa-clear-rt-and-dump-indirect") == 0) {
 		TestH754FaClearRtAndDumpIndirectParity(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-55-hunting-parity-details") == 0) {
+		TestH755HuntingParityDetails(device);
 		return true;
 	}
 	return false;

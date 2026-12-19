@@ -65,6 +65,7 @@ struct IaVisit
 	UINT lastFirstIndex = 0;
 	UINT lastVertexCount = 0;
 	UINT lastFirstVertex = 0;
+	uint32_t slotMask = 0;
 };
 
 struct IaSelection
@@ -100,6 +101,14 @@ struct HuntIaVisitRecord
 	UINT firstIndex = 0;
 	UINT vertexCount = 0;
 	UINT firstVertex = 0;
+	uint32_t slotMask = 0;
+};
+
+struct HuntVbDrawVisit
+{
+	uint32_t selection = 0;
+	uint32_t hash = 0;
+	UINT slot = 0;
 };
 
 struct ShaderInfoCacheKey
@@ -451,9 +460,10 @@ void PublishIaVisitsLocked(IaSelection &selection, const std::map<uint32_t, Hunt
 	for (const auto &[selectionHash, record] : visits) {
 		const auto [item, inserted] = selection.active.try_emplace(selectionHash, IaVisit{
 			record.viewHash, gPresentFrames,
-			record.indexCount, record.firstIndex, record.vertexCount, record.firstVertex
+			record.indexCount, record.firstIndex, record.vertexCount, record.firstVertex, record.slotMask
 		});
 		item->second.lastSubmittedPresent = gPresentFrames;
+		item->second.slotMask |= record.slotMask;
 		if (record.indexCount) {
 			item->second.lastIndexCount = record.indexCount;
 			item->second.lastFirstIndex = record.firstIndex;
@@ -1026,7 +1036,7 @@ void DX12HuntRecordDraw(
 		}
 	}
 
-	std::array<std::pair<uint32_t, uint32_t>, ARRAYSIZE(runtimeState->ia.vertexBuffers)> vbHashes;
+	std::array<HuntVbDrawVisit, ARRAYSIZE(runtimeState->ia.vertexBuffers)> vbHashes;
 	std::array<uint32_t, ARRAYSIZE(runtimeState->ia.vertexBuffers)> drawVbHashes;
 	UINT vbCount = 0;
 	UINT drawVbCount = 0;
@@ -1047,7 +1057,7 @@ void DX12HuntRecordDraw(
 		if (hash) {
 			drawVbHashes[drawVbCount++] = hash;
 			if ((cats & kCatVB) && (filterSlot < 0 || static_cast<int>(slot) == filterSlot))
-				vbHashes[vbCount++] = { selection, hash };
+				vbHashes[vbCount++] = HuntVbDrawVisit{ selection, hash, slot };
 		}
 	}
 
@@ -1086,7 +1096,7 @@ void DX12HuntRecordDraw(
 		if (hsHash) visits.hs.insert(hsHash);
 		if (ibHash) {
 			auto [it, inserted] = visits.ib.try_emplace(ibSelection, HuntIaVisitRecord{
-				ibHash, indexCount, firstIndex, vertexCount, firstVertex
+				ibHash, indexCount, firstIndex, vertexCount, firstVertex, 0u
 			});
 			if (!inserted && indexCount) {
 				it->second.indexCount = indexCount;
@@ -1095,15 +1105,21 @@ void DX12HuntRecordDraw(
 		}
 		visits.vbSlotMask |= observedSlotMask;
 		for (UINT i = 0; i < vbCount; ++i) {
-			const auto &[selection, hash] = vbHashes[i];
-			const UINT drawnVertices = indexed ? indexCount : vertexCount;
-			const UINT drawnFirst = indexed ? firstIndex : firstVertex;
-			auto [it, inserted] = visits.vb.try_emplace(selection, HuntIaVisitRecord{
-				hash, indexCount, firstIndex, drawnVertices, drawnFirst
+			const auto &entry = vbHashes[i];
+			const uint32_t slotBit = entry.slot < 32 ? (1u << entry.slot) : 0u;
+			auto [it, inserted] = visits.vb.try_emplace(entry.selection, HuntIaVisitRecord{
+				entry.hash, indexed ? indexCount : 0u, indexed ? firstIndex : 0u,
+				indexed ? 0u : vertexCount, indexed ? 0u : firstVertex, slotBit
 			});
-			if (!inserted && drawnVertices) {
-				it->second.vertexCount = drawnVertices;
-				it->second.firstVertex = drawnFirst;
+			if (!inserted) {
+				it->second.slotMask |= slotBit;
+				if (indexed && indexCount) {
+					it->second.indexCount = indexCount;
+					it->second.firstIndex = firstIndex;
+				} else if (!indexed && vertexCount) {
+					it->second.vertexCount = vertexCount;
+					it->second.firstVertex = firstVertex;
+				}
 			}
 		}
 		for (UINT i = 0; i < rtCount; ++i) {
@@ -1408,6 +1424,10 @@ void DX12HuntApplyConfiguration(
 		gMarkingMode.store(static_cast<uint32_t>(*markingMode), std::memory_order_release);
 	}
 	gHuntingKeysEnabled = !configured || *configured != HUNTING_MODE_DISABLED;
+	if (!gHuntingKeysEnabled && gShowOriginal.exchange(false, std::memory_order_acq_rel)) {
+		DX12HotPathState::Update();
+		DX12CommandListRuntime::BumpTrackingGeneration();
+	}
 	SetHuntingModeLocked(migoto::LoadedHuntingMode(configured.value_or(DX12HuntGetMode())));
 }
 
@@ -1937,6 +1957,24 @@ void DX12HuntComposeOverlayText(wchar_t *buffer, size_t bufferCount)
 			DisplayIndexLocked(gRT), gRT.active.size());
 	}
 
+	const bool verbose = gVerboseOverlay.load(std::memory_order_relaxed);
+	UINT ibIndexCount = 0, ibFirstIndex = 0;
+	UINT vbIndexCount = 0, vbFirstIndex = 0, vbVertexCount = 0, vbFirstVertex = 0;
+	uint32_t vbSlotsMask = 0;
+	if (verbose) {
+		if (const auto it = gIB.active.find(gIB.selectedHash); it != gIB.active.end()) {
+			ibIndexCount = it->second.lastIndexCount;
+			ibFirstIndex = it->second.lastFirstIndex;
+		}
+		if (const auto it = gVB.active.find(gVB.selectedHash); it != gVB.active.end()) {
+			vbIndexCount = it->second.lastIndexCount;
+			vbFirstIndex = it->second.lastFirstIndex;
+			vbVertexCount = it->second.lastVertexCount;
+			vbFirstVertex = it->second.lastFirstVertex;
+			vbSlotsMask = it->second.slotMask;
+		}
+	}
+
 	// Line 2: all armed selections with their hashes (multi-target DX11 info lines).
 	const bool anyArmed = gVS.armed || gPS.armed || gCS.armed || gGS.armed || gDS.armed || gHS.armed ||
 		gIB.selectedHash || gVB.selectedHash || gRT.selectedKey;
@@ -1979,22 +2017,24 @@ void DX12HuntComposeOverlayText(wchar_t *buffer, size_t bufferCount)
 		if (gVB.selectedHash && offset + 16 < bufferCount) {
 			appendSep();
 			offset += swprintf_s(buffer + offset, bufferCount - offset, L"VB %08x", vb);
+			if (verbose && vbSlotsMask && offset + 32 < bufferCount) {
+				std::wstring slotsText;
+				for (UINT s = 0; s < 32; ++s) {
+					if (vbSlotsMask & (1u << s)) {
+						if (!slotsText.empty())
+							slotsText.push_back(L'/');
+						slotsText += std::to_wstring(s);
+					}
+				}
+				if (!slotsText.empty() && offset + slotsText.size() + 10 < bufferCount) {
+					offset += swprintf_s(buffer + offset, bufferCount - offset,
+						L"[slots:%ls]", slotsText.c_str());
+				}
+			}
 		}
 		if (gRT.selectedKey && offset + 16 < bufferCount) {
 			appendSep();
 			offset += swprintf_s(buffer + offset, bufferCount - offset, L"RT %08x", rt);
-		}
-	}
-	const bool verbose = gVerboseOverlay.load(std::memory_order_relaxed);
-	UINT ibIndexCount = 0, ibFirstIndex = 0, vbVertexCount = 0, vbFirstVertex = 0;
-	if (verbose) {
-		if (const auto it = gIB.active.find(gIB.selectedHash); it != gIB.active.end()) {
-			ibIndexCount = it->second.lastIndexCount;
-			ibFirstIndex = it->second.lastFirstIndex;
-		}
-		if (const auto it = gVB.active.find(gVB.selectedHash); it != gVB.active.end()) {
-			vbVertexCount = it->second.lastVertexCount;
-			vbFirstVertex = it->second.lastFirstVertex;
 		}
 	}
 	const bool vsArmed = gVS.armed, psArmed = gPS.armed, csArmed = gCS.armed;
@@ -2011,6 +2051,9 @@ void DX12HuntComposeOverlayText(wchar_t *buffer, size_t bufferCount)
 		if (vbVertexCount && offset + 48 < bufferCount) {
 			offset += swprintf_s(buffer + offset, bufferCount - offset,
 				L"  VB(VertexCount:%u,FirstVertex:%u)", vbVertexCount, vbFirstVertex);
+		} else if (vbIndexCount && offset + 48 < bufferCount) {
+			offset += swprintf_s(buffer + offset, bufferCount - offset,
+				L"  VB(IndexCount:%u,FirstIndex:%u)", vbIndexCount, vbFirstIndex);
 		}
 		if (gShowOriginal.load(std::memory_order_relaxed) && offset + 20 < bufferCount)
 			offset += swprintf_s(buffer + offset, bufferCount - offset, L"  [ShowOriginal]");

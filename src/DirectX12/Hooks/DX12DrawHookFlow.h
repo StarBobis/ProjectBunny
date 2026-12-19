@@ -277,6 +277,34 @@ public:
 			RecordHuntDraw(commandList, draw);
 			const auto huntAction = GetHuntDrawAction(commandList, draw);
 			if (huntAction != DX12HuntDrawAction::Normal) {
+				if ((huntAction == DX12HuntDrawAction::Pink || huntAction == DX12HuntDrawAction::Zero) &&
+					needsModWork) {
+					DX12SimulateContext *state = runtimeState ? runtimeState :
+						DX12CommandListRuntime::GetStatePtrFast(commandList);
+					ID3D12PipelineState *gamePso = state ?
+						(state->boundGamePipeline ? state->boundGamePipeline : state->pipelineState) : nullptr;
+					const DX12HuntMarkingMode markMode = huntAction == DX12HuntDrawAction::Pink ?
+						DX12HuntMarkingMode::Pink : DX12HuntMarkingMode::Zero;
+					ID3D12PipelineState *markPso = DX12ModGetHuntMarkingPipeline(gamePso, markMode);
+					if (!markPso)
+						return;
+					ID3D12PipelineState *restorePso = state ? state->BoundPipeline() : gamePso;
+					DX12RetainRecordedPipelineObject(commandList, state, markPso);
+					{
+						DX12InternalReplayScope replay;
+						commandList->SetPipelineState(markPso);
+					}
+					{
+						DX12HuntActiveMarkingScope markingScope(markMode, markPso);
+						DX12DrawHookFlow::Execute(
+							commandList, draw, runtimeState, callbacks, residentDrawDecision, flagsWord);
+					}
+					if (restorePso) {
+						DX12InternalReplayScope replay;
+						commandList->SetPipelineState(restorePso);
+					}
+					return;
+				}
 				if (huntAction != DX12HuntDrawAction::Skip && analysisCall &&
 					(DX12AnalysisOptions::CurrentCallOptionsFast() & DX12AnalysisOptions::ClearRt)) {
 					DX12FrameAnalysisClearBoundTargets(commandList, runtimeState, false);
