@@ -10534,6 +10534,201 @@ void TestH732CustomShaderStateMergeParity(ID3D12Device *device)
 	std::printf("PASS parity-h7-32-customshader-state-merge\n");
 }
 
+struct H733Vertex
+{
+	float x, y;
+	float r, g, b, a;
+};
+
+void TestH733StandaloneInputLayoutAndDepthOnlyParity(IDXGIFactory4 *factory, ID3D12Device *device)
+{
+	H7GpuContext ctx(device);
+	const auto dir = std::filesystem::temp_directory_path() / "pb_dx12_h7_33_il_depth";
+	std::error_code ec;
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+	const auto iniPath = dir / "d3dx.ini";
+
+	// Shaders for Part 1 (VS with POSITION + COLOR0 vertex attributes) and Part 2 (ps=null depth-only + depth sample).
+	WriteH7TextFile(dir / L"il_vs.hlsl",
+		"struct Vin { float2 pos : POSITION; float4 col : COLOR0; };\n"
+		"struct Vout { float4 pos : SV_Position; float4 col : COLOR0; };\n"
+		"Vout main(Vin v) { Vout o; o.pos = float4(v.pos, 0.5, 1.0); o.col = v.col; return o; }\n");
+	WriteH7TextFile(dir / L"il_ps.hlsl",
+		"float4 main(float4 pos : SV_Position, float4 col : COLOR0) : SV_Target { return col; }\n");
+	WriteH7TextFile(dir / L"depth_only_vs.hlsl",
+		"float4 main(uint id : SV_VertexID) : SV_Position {\n"
+		"  float2 p[3] = { float2(-1,-1), float2(-1,3), float2(3,-1) };\n"
+		"  return float4(p[id], 0.25, 1.0);\n"
+		"}\n");
+	WriteH7TextFile(dir / L"sample_depth_vs.hlsl",
+		"float4 main(uint id : SV_VertexID) : SV_Position {\n"
+		"  float2 p[3] = { float2(-1,-1), float2(-1,3), float2(3,-1) };\n"
+		"  return float4(p[id], 0.5, 1.0);\n"
+		"}\n");
+	WriteH7TextFile(dir / L"sample_depth_ps.hlsl",
+		"Texture2D<float> depthTex : register(t0);\n"
+		"float4 main() : SV_Target {\n"
+		"  float d = depthTex.Load(int3(1, 1, 0));\n"
+		"  return float4(d, d, d, 1.0);\n"
+		"}\n");
+
+	// Part 1: Standalone EnsurePipelineEx reflects VS InputLayout (POSITION + COLOR0) and renders real VB data.
+	{
+		WriteH7TextFile(iniPath,
+			"[CustomShaderH733Input]\n"
+			"vs = il_vs.hlsl\n"
+			"ps = il_ps.hlsl\n"
+			"cull = none\n"
+			"draw = 3, 0\n");
+		LoadH7Ini(iniPath, "H7-33 load InputLayout custom shader");
+		DX12HotPathState::Update();
+
+		const auto elements = gCustomShaderElementSnapshot.load();
+		H7Require(elements != nullptr, "H7-33 custom shader snapshot loaded");
+		const auto it = std::find_if(elements->begin(), elements->end(), [](const auto &item) {
+			return _wcsicmp(item.first.c_str(), L"CustomShaderH733Input") == 0;
+		});
+		H7Require(it != elements->end(), "H7-33 found CustomShaderH733Input spec");
+
+		std::array<DXGI_FORMAT, 8> rtvFmts{};
+		rtvFmts[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+		const auto pipe = Bunny::DX12CustomShaderPipelineCache::EnsurePipelineEx(
+			device, it->second, 1, rtvFmts, DXGI_FORMAT_UNKNOWN, false);
+		H7Require(pipe.state != nullptr, "H7-33 EnsurePipelineEx built PSO with reflected VS InputLayout");
+		ID3D12RootSignature *rootSig = pipe.rootSignature ?
+			pipe.rootSignature : Bunny::DX12CustomShaderPipelineCache::EnsureRootSignature(device);
+		H7Require(rootSig != nullptr, "H7-33 standalone root signature available");
+
+		const H733Vertex verts[3] = {
+			{ -1.0f, -1.0f, 0.0f, 1.0f, 0.0f, 1.0f },
+			{ -1.0f,  3.0f, 0.0f, 1.0f, 0.0f, 1.0f },
+			{  3.0f, -1.0f, 0.0f, 1.0f, 0.0f, 1.0f },
+		};
+		auto vb = CreateH7UploadBuffer(device, sizeof(verts), verts);
+		const D3D12_VERTEX_BUFFER_VIEW vbv{ vb->GetGPUVirtualAddress(), sizeof(verts), sizeof(H733Vertex) };
+
+		auto rt = CreateH7Texture2D(device, 4, 4, DXGI_FORMAT_R8G8B8A8_UNORM,
+			D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+		D3D12_DESCRIPTOR_HEAP_DESC rtvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+		ComPtr<ID3D12DescriptorHeap> rtvHeap;
+		H7CheckHr(device->CreateDescriptorHeap(&rtvHd, IID_PPV_ARGS(&rtvHeap)), "H7-33 create RTV heap");
+		const auto rtvH = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+		device->CreateRenderTargetView(rt.Get(), nullptr, rtvH);
+
+		const float black[4] = { 0, 0, 0, 0 };
+		const D3D12_VIEWPORT vp{ 0, 0, 4, 4, 0, 1 };
+		const D3D12_RECT sc{ 0, 0, 4, 4 };
+		ctx.Reset();
+		ID3D12GraphicsCommandList *rawList = static_cast<ID3D12GraphicsCommandList *>(
+			DX12WrapperRuntimeUtils::UnwrapCommandList(ctx.list.Get()));
+		rawList->ClearRenderTargetView(rtvH, black, 0, nullptr);
+		rawList->OMSetRenderTargets(1, &rtvH, FALSE, nullptr);
+		rawList->RSSetViewports(1, &vp);
+		rawList->RSSetScissorRects(1, &sc);
+		rawList->SetGraphicsRootSignature(rootSig);
+		rawList->SetPipelineState(pipe.state);
+		rawList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		rawList->IASetVertexBuffers(0, 1, &vbv);
+		rawList->DrawInstanced(3, 1, 0, 0);
+		ctx.ExecuteAndWait();
+
+		const auto px = ReadbackH7PixelRgba8(ctx, rt.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET);
+		H7Require(px[0] == 0 && px[1] == 255 && px[2] == 0 && px[3] == 255,
+			"H7-33 standalone reflected InputLayout rendered vertex COLOR0=(0,1,0,1)");
+	}
+
+	// Part 2: Depth-only (ps = null) CustomShader in [Present] writes z=0.25 to oD=ResourceDepthH733,
+	// then a second Present CustomShader samples ResourceDepthH733 onto the backbuffer.
+	{
+		WNDCLASSW wc{};
+		wc.lpfnWndProc = DefWindowProcW;
+		wc.hInstance = GetModuleHandleW(nullptr);
+		wc.lpszClassName = L"H733DepthOnlyWindow";
+		RegisterClassW(&wc);
+		HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"H733", WS_OVERLAPPEDWINDOW,
+			0, 0, 64, 64, nullptr, nullptr, wc.hInstance, nullptr);
+		H7Require(hwnd != nullptr, "H7-33 create hidden window");
+
+		ComPtr<IDXGIFactory4> wf = factory;
+		void *rawFactory = wf.Detach();
+		H7Require(DX12Wrapper::WrapDXGIFactoryResult(__uuidof(IDXGIFactory4), &rawFactory), "H7-33 wrap factory");
+		wf.Attach(static_cast<IDXGIFactory4 *>(rawFactory));
+		DXGI_SWAP_CHAIN_DESC1 scDesc{};
+		scDesc.Width = 4;
+		scDesc.Height = 4;
+		scDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		scDesc.SampleDesc.Count = 1;
+		scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+		scDesc.BufferCount = 2;
+		scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+		ComPtr<IDXGISwapChain1> sc1;
+		H7CheckHr(wf->CreateSwapChainForHwnd(ctx.queue.Get(), hwnd, &scDesc, nullptr, nullptr, &sc1),
+			"H7-33 CreateSwapChainForHwnd");
+		ComPtr<IDXGISwapChain3> sc3;
+		H7CheckHr(sc1.As(&sc3), "H7-33 QI IDXGISwapChain3");
+
+		WriteH7TextFile(iniPath,
+			"[ResourceDepthH733]\n"
+			"type = Texture2D\n"
+			"format = D32_FLOAT\n"
+			"width = 4\n"
+			"height = 4\n"
+			"bind_flags = depth_stencil shader_resource\n"
+			"[CustomShaderH733DepthOnly]\n"
+			"vs = depth_only_vs.hlsl\n"
+			"ps = null\n"
+			"cull = none\n"
+			"o0 = null\n"
+			"oD = ResourceDepthH733\n"
+			"depth_enable = true\n"
+			"depth_write_mask = all\n"
+			"depth_func = always\n"
+			"draw = 3, 0\n"
+			"[CustomShaderH733SampleDepth]\n"
+			"vs = sample_depth_vs.hlsl\n"
+			"ps = sample_depth_ps.hlsl\n"
+			"cull = none\n"
+			"ps-t0 = ResourceDepthH733\n"
+			"o0 = bb\n"
+			"oD = null\n"
+			"draw = 3, 0\n"
+			"[Present]\n"
+			"post run = CustomShaderH733DepthOnly\n"
+			"post run = CustomShaderH733SampleDepth\n");
+		LoadH7Ini(iniPath, "H7-33 load Present depth-only ini");
+		DX12HotPathState::Update();
+		H7Require(!DX12ModPresentReplacementPendingForCurrentPresent(),
+			"H7-33 depth-only ps=null CustomShader accepted by Present fast path");
+
+		H7CheckHr(sc3->Present(0, 0), "H7-33 Present depth-only + sample");
+		const UINT backIdx = sc3->GetCurrentBackBufferIndex();
+		ComPtr<ID3D12Resource> bb;
+		H7CheckHr(sc3->GetBuffer(backIdx, IID_PPV_ARGS(&bb)), "H7-33 GetBuffer");
+		const auto px = ReadbackH7PixelRgba8(ctx, DX12WrapperRuntimeUtils::UnwrapResource(bb.Get()),
+			D3D12_RESOURCE_STATE_PRESENT);
+		// z = 0.25 -> ~64/255 (allow +/-2 rounding tolerance)
+		if (px[0] < 62 || px[0] > 66 || px[1] < 62 || px[1] > 66 || px[2] < 62 || px[2] > 66)
+			std::fprintf(stderr, "H7-33 depth sample pixel got (%u,%u,%u,%u) expected ~64\n", px[0], px[1], px[2], px[3]);
+		H7Require(px[0] >= 62 && px[0] <= 66 && px[1] >= 62 && px[1] <= 66 && px[2] >= 62 && px[2] <= 66,
+			"H7-33 ps=null depth-only Present CustomShader wrote depth 0.25 into ResourceDepthH733");
+
+		DX12RuntimeState::SetActiveSwapChain(nullptr);
+		sc3.Reset();
+		sc1.Reset();
+		DestroyWindow(hwnd);
+		UnregisterClassW(wc.lpszClassName, wc.hInstance);
+	}
+
+	ctx.DumpDebugMessages();
+	H7Require(ctx.debugErrorCount == 0, "H7-33 WARP InputLayout & depth-only test had 0 debug errors");
+
+	ReloadEmptyH7Ini(dir);
+	DX12HotPathState::Update();
+	std::filesystem::remove_all(dir, ec);
+	std::printf("PASS parity-h7-33-standalone-inputlayout-and-depth-only\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -10705,6 +10900,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-32-customshader-state-merge") == 0) {
 		TestH732CustomShaderStateMergeParity(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-33-standalone-inputlayout-and-depth-only") == 0) {
+		TestH733StandaloneInputLayoutAndDepthOnlyParity(factory, device);
 		return true;
 	}
 	return false;

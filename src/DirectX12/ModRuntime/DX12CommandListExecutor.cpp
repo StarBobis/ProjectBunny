@@ -1126,8 +1126,11 @@ bool DX12ModRecordPresentOverlay(
 		const Bunny::DX12CustomShaderElementSpec &spec = record.spec;
 		const bool hasStreamOutput = (record.streamOutputOverride && record.streamOutputOverride->Any()) ||
 			spec.HasStreamOutputConfig();
+		const bool hasDepthOutput = record.outputOverride && record.outputOverride->hasDepth &&
+			record.outputOverride->dsv.ptr != 0;
 		const bool hasPs = spec.hasStage[4] && _wcsicmp(spec.stageFiles[4].c_str(), L"null") != 0;
-		if (!spec.hasStage[0] || !_wcsicmp(spec.stageFiles[0].c_str(), L"null") || (!hasPs && !hasStreamOutput)) {
+		if (!spec.hasStage[0] || !_wcsicmp(spec.stageFiles[0].c_str(), L"null") ||
+			(!hasPs && !hasStreamOutput && !hasDepthOutput)) {
 			DX12_LOG("DX12CustomShaderDiag",
 				"event=replay_skip reason=invalid_spec");
 			continue;
@@ -1409,6 +1412,10 @@ bool DX12ModRecordPresentOverlay(
 		UINT vpW = backBufferWidth, vpH = backBufferHeight;
 		if (record.outputOverride && record.outputOverride->rtResources[0]) {
 			const auto d = record.outputOverride->rtResources[0]->GetDesc();
+			vpW = static_cast<UINT>(d.Width);
+			vpH = d.Height;
+		} else if (record.outputOverride && record.outputOverride->dsvResource) {
+			const auto d = record.outputOverride->dsvResource->GetDesc();
 			vpW = static_cast<UINT>(d.Width);
 			vpH = d.Height;
 		}

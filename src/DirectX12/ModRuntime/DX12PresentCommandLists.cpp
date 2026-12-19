@@ -103,7 +103,7 @@ std::shared_ptr<DX12PresentProgram> presentProgram;
 std::atomic<bool> hasPresentProgram = false;
 std::atomic<bool> hasDrawTriggeredPresentPresets = false;
 
-bool StandaloneElement(const Bunny::DX12CustomShaderElementSpec &spec)
+bool StandaloneElement(const Bunny::DX12CustomShaderElementSpec &spec, bool hasDepthBinding)
 {
 	if (spec.IsComputeOnly(true))
 		return true;
@@ -113,7 +113,7 @@ bool StandaloneElement(const Bunny::DX12CustomShaderElementSpec &spec)
 		return false;
 	const bool hasPs = spec.hasStage[4] && _wcsicmp(spec.stageFiles[4].c_str(), L"null");
 	const bool hasSo = spec.HasStreamOutputConfig();
-	return hasPs || hasSo;
+	return hasPs || hasSo || hasDepthBinding;
 }
 
 bool NeedsGameInputLayout(const Bunny::DX12CustomShaderElementSpec &spec)
@@ -472,10 +472,27 @@ std::shared_ptr<DX12PresentProgram> BuildDx12PresentProgram(const Bunny::IniDocu
 		return item.second.deferredPresetBody && lists.contains(Bunny::IniDocumentText::ToLower(item.first));
 	});
 	auto program = std::make_shared<DX12PresentProgram>();
+	bool hasAnyDepthBinding = false;
+	for (const auto &[listName, body] : lists) {
+		for (const auto *actions : {&body.pre, &body.post}) {
+			for (const auto &action : *actions) {
+				if ((action.kind == Bunny::CommandListActionKind::SetDepthStencil ||
+					 (action.kind == Bunny::CommandListActionKind::SetRenderState && action.key == L"od")) &&
+					_wcsicmp(action.value.c_str(), L"null") != 0) {
+					hasAnyDepthBinding = true;
+					break;
+				}
+			}
+			if (hasAnyDepthBinding)
+				break;
+		}
+		if (hasAnyDepthBinding)
+			break;
+	}
 	for (const auto &[name, spec] : elements) {
 		const auto key = Bunny::IniDocumentText::ToLower(name);
 		if (lists.contains(key)) {
-			if (!StandaloneElement(spec))
+			if (!StandaloneElement(spec, hasAnyDepthBinding))
 				return {};
 			program->elements.emplace(key, spec);
 		}

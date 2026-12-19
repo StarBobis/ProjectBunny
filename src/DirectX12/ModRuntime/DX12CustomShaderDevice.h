@@ -432,7 +432,8 @@ public:
 		}
 		if (!stages[0])
 			return {};
-		const bool allowNullPs = hasStreamOutput || spec.HasStreamOutputConfig();
+		const bool allowNullPs = hasStreamOutput || spec.HasStreamOutputConfig() ||
+			dsvFormat != DXGI_FORMAT_UNKNOWN;
 		if (!stages[4] && !allowNullPs)
 			return {};
 
@@ -442,6 +443,11 @@ public:
 		layout.hasRootConstants = needsRootConstants;
 		layout.allowStreamOutput = hasStreamOutput || spec.HasStreamOutputConfig();
 		layout.samplerMode = spec.samplerMode;
+		DX12ReflectedInputLayout reflectedInput;
+		if (DX12CustomShaderCompile::ReflectInputLayout(stages[0].data, stages[0].size, reflectedInput) &&
+			!reflectedInput.elements.empty()) {
+			layout.allowInputLayout = true;
+		}
 		IniTextureSlots floatTextures1D;
 		for (size_t s = 0; s < 5; ++s) {
 			if (!stages[s])
@@ -486,6 +492,10 @@ public:
 		DX12CustomShaderPipelineAssembler::FillGraphicsPipelineDesc(
 			spec, key.rtvFormat, nullptr, nullptr, &desc);
 		desc.pRootSignature = activeRoot;
+		if (!reflectedInput.elements.empty()) {
+			desc.InputLayout.pInputElementDescs = reflectedInput.elements.data();
+			desc.InputLayout.NumElements = static_cast<UINT>(reflectedInput.elements.size());
+		}
 		desc.VS = { stages[0].data, stages[0].size };
 		if (stages[1]) desc.HS = { stages[1].data, stages[1].size };
 		if (stages[2]) desc.DS = { stages[2].data, stages[2].size };
