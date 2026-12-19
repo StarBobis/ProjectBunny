@@ -1270,8 +1270,21 @@ static bool ResolveTexture(ID3D12Device *device, ID3D12GraphicsCommandList *list
 			return false;
 		if (view->gameAllocation) {
 			DX12CapturedTextureRange range;
-			if (state.computeBufferStateGeneration != generation || !range.Set(desc, view->desc, view->gameAllocation) ||
-				!reads.Add(state.capturedTextureStates, view->resource.Get(), range, list->GetType()))
+			std::optional<D3D12_RESOURCE_STATES> fallbackState;
+			D3D12_RESOURCE_STATES tracked{};
+			bool known = false, barrierTracked = false;
+			constexpr UINT safeRead = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+				D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
+				D3D12_RESOURCE_STATE_GENERIC_READ;
+			if (DX12GetResourceCurrentState(view->resource.Get(), &tracked, &known, &barrierTracked) && known &&
+				(tracked == D3D12_RESOURCE_STATE_COMMON || (UINT(tracked) & safeRead) != 0)) {
+				fallbackState = tracked;
+			}
+			const bool observedFresh = state.computeBufferStateGeneration == generation;
+			static const DX12TextureTransitions kEmptyTransitions;
+			const DX12TextureTransitions &observedStates = observedFresh ? state.capturedTextureStates : kEmptyTransitions;
+			if ((!observedFresh && !fallbackState) || !range.Set(desc, view->desc, view->gameAllocation) ||
+				!reads.Add(observedStates, view->resource.Get(), range, list->GetType(), fallbackState))
 				return false;
 		} else if (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
 			// Include the underlying allocation in alias checks even through a named SRV.

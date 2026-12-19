@@ -2,6 +2,7 @@
 
 #include "Core/CommandState/DX12TextureTransitions.h"
 #include <map>
+#include <optional>
 #include <vector>
 
 // File textures and owned snapshots can be sampled and copied without changing their shared read state.
@@ -18,7 +19,7 @@ struct DX12CapturedTextureRange {
 class DX12CapturedTextureReads {
 public:
 	bool Add(const DX12TextureTransitions &observed, ID3D12Resource *resource, const DX12CapturedTextureRange &range,
-		D3D12_COMMAND_LIST_TYPE type);
+		D3D12_COMMAND_LIST_TYPE type, std::optional<D3D12_RESOURCE_STATES> fallbackState = std::nullopt);
 	void Append(std::vector<D3D12_RESOURCE_BARRIER> &before, std::vector<D3D12_RESOURCE_BARRIER> &after) const;
 
 private:

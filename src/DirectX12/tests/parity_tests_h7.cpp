@@ -5129,6 +5129,331 @@ void TestH704DirectSlotToIaParity(ID3D12Device *device)
 	std::printf("PASS parity-h7-04-direct-slot-to-ia\n");
 }
 
+void TestH705GraphicsTextureToComputeSrvParity(ID3D12Device *device)
+{
+	H7GpuContext ctx(device);
+	const auto dir = std::filesystem::temp_directory_path() / L"projectbunny_h7_05_gfx_tex_to_cs";
+	std::error_code ec;
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	const char *vsSrc = R"(
+		float4 main(uint vid : SV_VertexID) : SV_Position {
+			float2 p = float2((vid == 1) ? 3.0f : -1.0f, (vid == 2) ? 3.0f : -1.0f);
+			return float4(p, 0.0f, 1.0f);
+		}
+	)";
+	const char *psSrc = R"(
+		Texture2D<float4> t0 : register(t0);
+		Texture2D<float4> t1 : register(t1);
+		Texture2D<float4> t2 : register(t2);
+		float4 main(float4 pos : SV_Position) : SV_Target {
+			int x = (int)pos.x;
+			if (x == 0) return t0.Load(int3(0, 0, 0));
+			if (x == 1) return t1.Load(int3(0, 0, 0));
+			return t2.Load(int3(0, 0, 0));
+		}
+	)";
+	const char *csSrc = R"(
+		Texture2D<float4> t0 : register(t0);
+		Texture2D<float4> t1 : register(t1);
+		Texture2D<float4> t2 : register(t2);
+		RWTexture2D<float4> outTex : register(u0);
+		[numthreads(1, 1, 1)]
+		void main(uint3 id : SV_DispatchThreadID) {
+			outTex[uint2(0, 0)] = t0.Load(int3(0, 0, 0));
+			outTex[uint2(1, 0)] = t1.Load(int3(0, 0, 0));
+			outTex[uint2(2, 0)] = t2.Load(int3(0, 0, 0));
+		}
+	)";
+	WriteH7TextFile(dir / L"copy_tex.hlsl", csSrc);
+
+	auto vsBlob = CompileH7Shader(vsSrc, "main", "vs_5_0");
+	auto psBlob = CompileH7Shader(psSrc, "main", "ps_5_0");
+
+	D3D12_DESCRIPTOR_RANGE srvRange{};
+	srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+	srvRange.NumDescriptors = 3;
+	srvRange.BaseShaderRegister = 0;
+	D3D12_ROOT_PARAMETER rp{};
+	rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	rp.DescriptorTable = { 1, &srvRange };
+	rp.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+	D3D12_ROOT_SIGNATURE_DESC rsDesc{ 1, &rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+	ComPtr<ID3DBlob> rsBlob, rsErr;
+	H7CheckHr(D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, &rsErr), "H7-05 serialize rs");
+	ComPtr<ID3D12RootSignature> rs;
+	H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(),
+		IID_PPV_ARGS(&rs)), "H7-05 create rs");
+
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+	pd.pRootSignature = rs.Get();
+	pd.VS = { vsBlob->GetBufferPointer(), vsBlob->GetBufferSize() };
+	pd.PS = { psBlob->GetBufferPointer(), psBlob->GetBufferSize() };
+	pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+	pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+	pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+	pd.SampleMask = UINT_MAX;
+	pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+	pd.NumRenderTargets = 1;
+	pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+	pd.SampleDesc.Count = 1;
+	ComPtr<ID3D12PipelineState> pso;
+	H7CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso)), "H7-05 create pso");
+
+	DX12PsoShaderInfo psoInfo{};
+	H7Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(pso.Get()), &psoInfo) && psoInfo.ps,
+		"H7-05 ps hash");
+
+	const char *readOutPsSrc = R"(
+		Texture2D<float4> outTex : register(t0);
+		float4 main(float4 pos : SV_Position) : SV_Target {
+			return outTex.Load(int3((int)pos.x, 0, 0));
+		}
+	)";
+	auto readOutPsBlob = CompileH7Shader(readOutPsSrc, "main", "ps_5_0");
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC pdRead = pd;
+	pdRead.PS = { readOutPsBlob->GetBufferPointer(), readOutPsBlob->GetBufferSize() };
+	ComPtr<ID3D12PipelineState> psoRead;
+	H7CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&pdRead, IID_PPV_ARGS(&psoRead)), "H7-05 create read pso");
+	DX12PsoShaderInfo readPsoInfo{};
+	H7Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(psoRead.Get()), &readPsoInfo) && readPsoInfo.ps,
+		"H7-05 read ps hash");
+
+	const auto iniPath = dir / L"d3dx.ini";
+	{
+		std::ostringstream ini;
+		ini << "[Constants]\n"
+			<< "global $mode = 0\n"
+			<< "[ResourceOut]\n"
+			<< "type = RWTexture2D\n"
+			<< "format = R8G8B8A8_UNORM\n"
+			<< "width = 4\n"
+			<< "height = 1\n"
+			<< "[CustomShaderReadExt]\n"
+			<< "cs = copy_tex.hlsl\n"
+			<< "cs-u0 = ResourceOut\n"
+			<< "dispatch = 1, 1, 1\n"
+			<< "[CustomShaderReadSingle]\n"
+			<< "cs = copy_tex.hlsl\n"
+			<< "cs-t0 = ps-t2\n"
+			<< "cs-t1 = ps-t0\n"
+			<< "cs-t2 = ps-t1\n"
+			<< "cs-u0 = ResourceOut\n"
+			<< "dispatch = 1, 1, 1\n"
+			<< "[CustomShaderReadRange]\n"
+			<< "cs = copy_tex.hlsl\n"
+			<< "cs-t[0:2] = ps-t[0:2]\n"
+			<< "cs-u0 = ResourceOut\n"
+			<< "dispatch = 1, 1, 1\n"
+			<< "[CustomShaderReadBroadcast]\n"
+			<< "cs = copy_tex.hlsl\n"
+			<< "cs-t[0:2] = ps-t2\n"
+			<< "cs-u0 = ResourceOut\n"
+			<< "dispatch = 1, 1, 1\n"
+			<< "[ShaderOverrideGfxTexToCs]\n"
+			<< "hash = " << HexHash64(psoInfo.ps) << "\n"
+			<< "if $mode == 1\n"
+			<< "  cs-t0 = ps-t0\n"
+			<< "  cs-t1 = ps-t1\n"
+			<< "  cs-t2 = ps-t2\n"
+			<< "  run = CustomShaderReadExt\n"
+			<< "elif $mode == 2\n"
+			<< "  cs-t[0:2] = ps-t[0:2]\n"
+			<< "  run = CustomShaderReadExt\n"
+			<< "elif $mode == 3\n"
+			<< "  cs-t[0:2] = ps-t1\n"
+			<< "  run = CustomShaderReadExt\n"
+			<< "elif $mode == 4\n"
+			<< "  run = CustomShaderReadSingle\n"
+			<< "elif $mode == 5\n"
+			<< "  run = CustomShaderReadRange\n"
+			<< "elif $mode == 6\n"
+			<< "  run = CustomShaderReadBroadcast\n"
+			<< "elif $mode == 7\n"
+			<< "  cs-t0 = ps-t0\n"
+			<< "  cs-t0 = unless_null ps-t5\n"
+			<< "  cs-t1 = ps-t1\n"
+			<< "  cs-t2 = ps-t2\n"
+			<< "  run = CustomShaderReadExt\n"
+			<< "endif\n"
+			<< "[ShaderOverrideReadOut]\n"
+			<< "hash = " << HexHash64(readPsoInfo.ps) << "\n"
+			<< "ps-t0 = ResourceOut\n";
+		WriteH7TextFile(iniPath, ini.str());
+	}
+	LoadH7Ini(iniPath, "H7-05 load ini");
+
+	// Create 3 distinct 4x1 PS textures AFTER INI load so transition tracking observes them.
+	// tex0 (red) and tex1 (green) are transitioned on a prior command list; tex2 (blue) is transitioned on the draw list.
+	auto makeColorTex = [&](uint8_t r, uint8_t g, uint8_t b, bool transitionNow) {
+		auto tex = CreateH7Texture2D(ctx.wrappedDevice.Get(), 4, 1, DXGI_FORMAT_R8G8B8A8_UNORM,
+			D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+		std::array<uint8_t, 256> row{};
+		for (int x = 0; x < 4; ++x) {
+			row[x * 4 + 0] = r;
+			row[x * 4 + 1] = g;
+			row[x * 4 + 2] = b;
+			row[x * 4 + 3] = 255;
+		}
+		auto up = CreateH7UploadBuffer(ctx.wrappedDevice.Get(), 256, row.data());
+		ctx.Reset();
+		D3D12_TEXTURE_COPY_LOCATION src{ up.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {} };
+		src.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, 4, 1, 1, 256 };
+		D3D12_TEXTURE_COPY_LOCATION dst{ tex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, { 0 } };
+		ctx.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+		if (transitionNow) {
+			D3D12_RESOURCE_BARRIER tr{};
+			tr.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+			tr.Transition = { tex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+				D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE };
+			ctx.list->ResourceBarrier(1, &tr);
+		}
+		ctx.ExecuteAndWait();
+		return tex;
+	};
+	auto tex0 = makeColorTex(255, 0, 0, true);
+	auto tex1 = makeColorTex(0, 255, 0, true);
+	auto tex2 = makeColorTex(0, 0, 255, false);
+
+	D3D12_DESCRIPTOR_HEAP_DESC srvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 3, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+	ComPtr<ID3D12DescriptorHeap> srvHeap;
+	H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&srvHd, IID_PPV_ARGS(&srvHeap)), "H7-05 create srv heap");
+	const UINT inc = ctx.wrappedDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+	const auto srvCpu0 = srvHeap->GetCPUDescriptorHandleForHeapStart();
+	D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+	srvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+	srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	srvDesc.Texture2D.MipLevels = 1;
+	ctx.wrappedDevice->CreateShaderResourceView(tex0.Get(), &srvDesc, { srvCpu0.ptr + 0 * inc });
+	ctx.wrappedDevice->CreateShaderResourceView(tex1.Get(), &srvDesc, { srvCpu0.ptr + 1 * inc });
+	ctx.wrappedDevice->CreateShaderResourceView(tex2.Get(), &srvDesc, { srvCpu0.ptr + 2 * inc });
+
+	auto rtvTex = CreateH7Texture2D(ctx.wrappedDevice.Get(), 4, 1, DXGI_FORMAT_R8G8B8A8_UNORM,
+		D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+	D3D12_DESCRIPTOR_HEAP_DESC rtvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	ComPtr<ID3D12DescriptorHeap> rtvHeap;
+	H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHd, IID_PPV_ARGS(&rtvHeap)), "H7-05 create rtv heap");
+	const auto rtvHandle = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+	ctx.wrappedDevice->CreateRenderTargetView(rtvTex.Get(), nullptr, rtvHandle);
+
+	bool tex2Transitioned = false;
+	auto runAndRead3 = [&](int mode) {
+		MigotoCommandVmUtils::SetGlobal(L"$mode", static_cast<double>(mode));
+		const float black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+		D3D12_VIEWPORT vp{ 0.0f, 0.0f, 4.0f, 1.0f, 0.0f, 1.0f };
+		D3D12_RECT sc{ 0, 0, 4, 1 };
+		ctx.Reset();
+		if (!tex2Transitioned) {
+			D3D12_RESOURCE_BARRIER tr{};
+			tr.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+			tr.Transition = { tex2.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+				D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE };
+			ctx.list->ResourceBarrier(1, &tr);
+			tex2Transitioned = true;
+		}
+		ID3D12DescriptorHeap *heaps[] = { srvHeap.Get() };
+		ctx.list->SetDescriptorHeaps(1, heaps);
+		ctx.list->OMSetRenderTargets(1, &rtvHandle, FALSE, nullptr);
+		ctx.list->ClearRenderTargetView(rtvHandle, black, 0, nullptr);
+		ctx.list->RSSetViewports(1, &vp);
+		ctx.list->RSSetScissorRects(1, &sc);
+		ctx.list->SetGraphicsRootSignature(rs.Get());
+		ctx.list->SetGraphicsRootDescriptorTable(0, srvHeap->GetGPUDescriptorHandleForHeapStart());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		// Draw 1 triggers [ShaderOverrideGfxTexToCs] which binds ps-t* -> cs-t* and dispatches CustomShader.
+		ctx.list->SetPipelineState(pso.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		// Draw 2 triggers [ShaderOverrideReadOut] (`ps-t0 = ResourceOut`) to blit ResourceOut into rtvTex.
+		ctx.list->ClearRenderTargetView(rtvHandle, black, 0, nullptr);
+		ctx.list->SetPipelineState(psoRead.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		// Readback rtvTex.
+		auto rb = CreateH7ReadbackBuffer(ctx.wrappedDevice.Get(), 256);
+		D3D12_RESOURCE_BARRIER b1{};
+		b1.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		b1.Transition = { rtvTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE };
+		ctx.list->ResourceBarrier(1, &b1);
+		D3D12_TEXTURE_COPY_LOCATION srcLoc{ rtvTex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, { 0 } };
+		D3D12_TEXTURE_COPY_LOCATION dstLoc{ rb.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {} };
+		dstLoc.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, 4, 1, 1, 256 };
+		ctx.list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+		D3D12_RESOURCE_BARRIER b2{};
+		b2.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		b2.Transition = { rtvTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET };
+		ctx.list->ResourceBarrier(1, &b2);
+		ctx.ExecuteAndWait();
+		std::array<std::array<uint8_t, 4>, 3> out{};
+		void *p = nullptr;
+		D3D12_RANGE rng{ 0, 256 };
+		H7CheckHr(rb->Map(0, &rng, &p), "H7-05 map rb");
+		for (int i = 0; i < 3; ++i)
+			std::memcpy(out[i].data(), static_cast<const uint8_t *>(p) + i * 4, 4);
+		D3D12_RANGE empty{ 0, 0 };
+		rb->Unmap(0, &empty);
+		return out;
+	};
+
+	auto eqRgb = [](const std::array<uint8_t, 4> &px, uint8_t r, uint8_t g, uint8_t b) {
+		return px[0] == r && px[1] == g && px[2] == b;
+	};
+
+	// Mode 1: single cs-tN = ps-tN in [ShaderOverride] before run = CustomShader
+	{
+		const auto px = runAndRead3(1);
+		H7Require(eqRgb(px[0], 255, 0, 0) && eqRgb(px[1], 0, 255, 0) && eqRgb(px[2], 0, 0, 255),
+			"H7-05 mode1 single cs-tN = ps-tN copies RGB textures");
+	}
+	// Mode 2: range cs-t[0:2] = ps-t[0:2] in [ShaderOverride]
+	{
+		const auto px = runAndRead3(2);
+		H7Require(eqRgb(px[0], 255, 0, 0) && eqRgb(px[1], 0, 255, 0) && eqRgb(px[2], 0, 0, 255),
+			"H7-05 mode2 range cs-t[0:2] = ps-t[0:2] copies RGB textures");
+	}
+	// Mode 3: broadcast cs-t[0:2] = ps-t1 in [ShaderOverride]
+	{
+		const auto px = runAndRead3(3);
+		H7Require(eqRgb(px[0], 0, 255, 0) && eqRgb(px[1], 0, 255, 0) && eqRgb(px[2], 0, 255, 0),
+			"H7-05 mode3 broadcast cs-t[0:2] = ps-t1 copies green to all 3 slots");
+	}
+	// Mode 4: single cs-tN = ps-tM inside [CustomShader*] (swizzled B, R, G)
+	{
+		const auto px = runAndRead3(4);
+		H7Require(eqRgb(px[0], 0, 0, 255) && eqRgb(px[1], 255, 0, 0) && eqRgb(px[2], 0, 255, 0),
+			"H7-05 mode4 CustomShader single cs-tN = ps-tM copies swizzled BRG textures");
+	}
+	// Mode 5: range cs-t[0:2] = ps-t[0:2] inside [CustomShader*]
+	{
+		const auto px = runAndRead3(5);
+		H7Require(eqRgb(px[0], 255, 0, 0) && eqRgb(px[1], 0, 255, 0) && eqRgb(px[2], 0, 0, 255),
+			"H7-05 mode5 CustomShader range cs-t[0:2] = ps-t[0:2] copies RGB textures");
+	}
+	// Mode 6: broadcast cs-t[0:2] = ps-t2 inside [CustomShader*]
+	{
+		const auto px = runAndRead3(6);
+		H7Require(eqRgb(px[0], 0, 0, 255) && eqRgb(px[1], 0, 0, 255) && eqRgb(px[2], 0, 0, 255),
+			"H7-05 mode6 CustomShader broadcast cs-t[0:2] = ps-t2 copies blue to all 3 slots");
+	}
+	// Mode 7: cs-t0 = unless_null ps-t5 (unbound) preserves prior cs-t0 = ps-t0 (red)
+	{
+		const auto px = runAndRead3(7);
+		H7Require(eqRgb(px[0], 255, 0, 0) && eqRgb(px[1], 0, 255, 0) && eqRgb(px[2], 0, 0, 255),
+			"H7-05 mode7 unless_null ps-t5 preserves prior cs-t0 red texture");
+	}
+
+	ctx.DumpDebugMessages();
+	H7Require(ctx.debugErrorCount == 0, "H7-05 WARP graphics texture -> compute SRV had 0 debug errors");
+
+	ReloadEmptyH7Ini(dir);
+	DX12HotPathState::Update();
+	std::filesystem::remove_all(dir, ec);
+
+	std::printf("PASS parity-h7-05-gfx-tex-to-compute-srv\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -5220,6 +5545,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-04-direct-slot-to-ia") == 0) {
 		TestH704DirectSlotToIaParity(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-05-gfx-tex-to-compute-srv") == 0) {
+		TestH705GraphicsTextureToComputeSrvParity(device);
 		return true;
 	}
 	return false;

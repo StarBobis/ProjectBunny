@@ -606,8 +606,11 @@ void DX12CommandListRuntime::ObserveComputeResourceBarriers(
 		if (!relevantBuffer || !resourceGeneration || dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
 			if (!known.empty())
 				known.erase(resource);
-			if (trackTextures && resourceGeneration && dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+			if (trackTextures && resourceGeneration && dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
 				state->capturedTextureStates.Observe(resourceGeneration, transition, pending);
+				if (!pending)
+					DX12RecordResourceBarrierImmediate(1, &barrier);
+			}
 			continue;
 		}
 		if (reinsert)

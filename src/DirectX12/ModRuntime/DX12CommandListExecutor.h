@@ -2928,6 +2928,25 @@ public:
 		return true;
 	}
 
+	bool RememberCustomComputeTexture(const Bunny::CommandListTarget &target,
+		std::shared_ptr<const DX12TextureView> view, bool unlessNull)
+	{
+		if (!mExecuteCommands)
+			return true;
+		if (target.kind != Bunny::CommandListTargetKind::ShaderResource)
+			return false;
+		if (view && view->resource) {
+			DX12ComputeResourceRef ref;
+			ref.texture = std::move(view);
+			mComputeResources.insert_or_assign({ D3D12_DESCRIPTOR_RANGE_TYPE_SRV, target.slot }, std::move(ref));
+			observedDynamicCommandState = true;
+			return true;
+		}
+		if (unlessNull)
+			return false;
+		return RememberCustomComputeResource(target, L"null", false);
+	}
+
 	bool DispatchCustomShader(const Bunny::DX12CustomShaderElementSpec &spec, const std::array<UINT, 3> &groups,
 		const float *localIniParams, UINT64 generation, const DX12NamedDispatchOffset *indirect = nullptr)
 	{
@@ -3133,6 +3152,8 @@ public:
 										mComputeSession = std::make_unique<DX12CustomComputeSession>();
 									std::vector<DX12ComputeBufferSnapshot> snaps(count);
 									std::vector<bool> hasSnap(count, false);
+									std::vector<std::shared_ptr<const DX12TextureView>> texViews(count);
+									const bool allowTexture = action.target.kind == Bunny::CommandListTargetKind::ShaderResource;
 									for (uint32_t i = 0; i < count; ++i) {
 										Bunny::CommandListTarget s = *action.sourceTarget;
 										s.slot = srcFirst + i;
@@ -3140,15 +3161,50 @@ public:
 										s.rangeEndExpression.clear();
 										hasSnap[i] = DX12CaptureBoundSlotBufferSnapshot(
 											mDevice, mCommandList, s, &mComputeResources, *mComputeSession, snaps[i]);
+										if (!hasSnap[i] && allowTexture)
+											ReadGraphicsTexture(s, texViews[i], action.sourceCopy, action.iniNamespace);
 									}
 									for (uint32_t i = 0; i < count; ++i) {
-										if (!hasSnap[i])
-											continue;
 										Bunny::CommandListTarget slotTarget = action.target;
 										slotTarget.slot = first + i;
 										slotTarget.rangeStartExpression.clear();
 										slotTarget.rangeEndExpression.clear();
-										RememberCustomComputeResource(slotTarget, {}, action.preserveSrvOnNull, rawView || snaps[i].rawView, std::move(snaps[i]), action.copyOptions);
+										if (hasSnap[i]) {
+											RememberCustomComputeResource(slotTarget, {}, action.preserveSrvOnNull, rawView || snaps[i].rawView, std::move(snaps[i]), action.copyOptions);
+										} else if (texViews[i] && texViews[i]->resource) {
+											RememberCustomComputeTexture(slotTarget, std::move(texViews[i]), action.preserveSrvOnNull);
+										} else if (allowTexture && !action.preserveSrvOnNull) {
+											RememberCustomComputeTexture(slotTarget, {}, false);
+										}
+									}
+								}
+							} else if (action.sourceTarget) {
+								Bunny::CommandListTarget srcTarget = *action.sourceTarget;
+								uint32_t srcSlot = srcTarget.slot;
+								if (!srcTarget.IsDynamicSlot() || DX12ResolveDynamicSlot(mVm, srcTarget, action.iniNamespace, &srcSlot)) {
+									srcTarget.slot = srcSlot;
+									srcTarget.slotExpression.clear();
+									if (!mComputeSession)
+										mComputeSession = std::make_unique<DX12CustomComputeSession>();
+									DX12ComputeBufferSnapshot snap;
+									const bool hasSnap = DX12CaptureBoundSlotBufferSnapshot(
+										mDevice, mCommandList, srcTarget, &mComputeResources, *mComputeSession, snap);
+									std::shared_ptr<const DX12TextureView> texView;
+									const bool allowTexture = action.target.kind == Bunny::CommandListTargetKind::ShaderResource;
+									if (!hasSnap && allowTexture)
+										ReadGraphicsTexture(srcTarget, texView, action.sourceCopy, action.iniNamespace);
+									for (uint32_t i = 0; i < count; ++i) {
+										Bunny::CommandListTarget slotTarget = action.target;
+										slotTarget.slot = first + i;
+										slotTarget.rangeStartExpression.clear();
+										slotTarget.rangeEndExpression.clear();
+										if (hasSnap) {
+											RememberCustomComputeResource(slotTarget, {}, action.preserveSrvOnNull, rawView || snap.rawView, snap, action.copyOptions);
+										} else if (texView && texView->resource) {
+											RememberCustomComputeTexture(slotTarget, texView, action.preserveSrvOnNull);
+										} else if (allowTexture && !action.preserveSrvOnNull) {
+											RememberCustomComputeTexture(slotTarget, {}, false);
+										}
 									}
 								}
 							} else {
@@ -3187,8 +3243,13 @@ public:
 								if (!mComputeSession)
 									mComputeSession = std::make_unique<DX12CustomComputeSession>();
 								DX12ComputeBufferSnapshot snap;
-								if (DX12CaptureBoundSlotBufferSnapshot(mDevice, mCommandList, srcTarget, &mComputeResources, *mComputeSession, snap))
+								if (DX12CaptureBoundSlotBufferSnapshot(mDevice, mCommandList, srcTarget, &mComputeResources, *mComputeSession, snap)) {
 									RememberCustomComputeResource(resolvedTarget, {}, action.preserveSrvOnNull, rawView || snap.rawView, std::move(snap), action.copyOptions);
+								} else if (resolvedTarget.kind == Bunny::CommandListTargetKind::ShaderResource) {
+									std::shared_ptr<const DX12TextureView> texView;
+									ReadGraphicsTexture(srcTarget, texView, action.sourceCopy, action.iniNamespace);
+									RememberCustomComputeTexture(resolvedTarget, std::move(texView), action.preserveSrvOnNull);
+								}
 							}
 						}
 					} else if (action.target.IsDynamicSlot()) {
@@ -6403,6 +6464,9 @@ public:
 							mComputeSession = std::make_unique<DX12CustomComputeSession>();
 						std::vector<DX12ComputeBufferSnapshot> snaps(srcCount);
 						std::vector<bool> hasSnap(srcCount, false);
+						std::vector<std::shared_ptr<const DX12TextureView>> texViews(srcCount);
+						const bool computeSrvDest = action.target.stage == Bunny::CommandListShaderStage::Compute &&
+							action.target.kind == Bunny::CommandListTargetKind::ShaderResource;
 						for (uint32_t i = 0; i < srcCount; ++i) {
 							Bunny::CommandListTarget s = src;
 							s.slot = srcFirst + i;
@@ -6410,15 +6474,21 @@ public:
 							s.rangeEndExpression.clear();
 							hasSnap[i] = DX12CaptureBoundSlotBufferSnapshot(
 								mDevice, mCommandList, s, &mComputeResources, *mComputeSession, snaps[i]);
+							if (!hasSnap[i] && computeSrvDest)
+								ReadGraphicsTexture(s, texViews[i], action.sourceCopy, action.iniNamespace);
 						}
 						for (uint32_t i = 0; i < count; ++i) {
-							if (!hasSnap[i])
-								continue;
 							Bunny::CommandListTarget d = action.target;
 							d.slot = first + i;
 							d.rangeStartExpression.clear();
 							d.rangeEndExpression.clear();
-							bindBufferSnap(d, std::move(snaps[i]));
+							if (hasSnap[i]) {
+								bindBufferSnap(d, std::move(snaps[i]));
+							} else if (texViews[i] && texViews[i]->resource) {
+								RememberCustomComputeTexture(d, std::move(texViews[i]), action.preserveSrvOnNull);
+							} else if (computeSrvDest && !action.preserveSrvOnNull) {
+								RememberCustomComputeTexture(d, {}, false);
+							}
 						}
 						return;
 					}
@@ -6459,6 +6529,17 @@ public:
 								d.rangeStartExpression.clear();
 								d.rangeEndExpression.clear();
 								bindBufferSnap(d, snap);
+							}
+						} else if (action.target.stage == Bunny::CommandListShaderStage::Compute &&
+							action.target.kind == Bunny::CommandListTargetKind::ShaderResource) {
+							std::shared_ptr<const DX12TextureView> singleTex;
+							ReadGraphicsTexture(resolvedSrc, singleTex, action.sourceCopy, action.iniNamespace);
+							for (uint32_t i = 0; i < count; ++i) {
+								Bunny::CommandListTarget d = action.target;
+								d.slot = first + i;
+								d.rangeStartExpression.clear();
+								d.rangeEndExpression.clear();
+								RememberCustomComputeTexture(d, singleTex, action.preserveSrvOnNull);
 							}
 						}
 					}
@@ -6542,6 +6623,14 @@ public:
 						return;
 					}
 				}
+			}
+			if (target.stage == Bunny::CommandListShaderStage::Compute) {
+				if (target.kind == Bunny::CommandListTargetKind::ShaderResource) {
+					std::shared_ptr<const DX12TextureView> single;
+					ReadGraphicsTexture(*action.sourceTarget, single, action.sourceCopy, action.iniNamespace);
+					RememberCustomComputeTexture(target, std::move(single), action.preserveSrvOnNull);
+				}
+				return;
 			}
 			std::shared_ptr<const DX12TextureView> single;
 			const bool read = ReadGraphicsTexture(*action.sourceTarget, single, action.sourceCopy, action.iniNamespace);

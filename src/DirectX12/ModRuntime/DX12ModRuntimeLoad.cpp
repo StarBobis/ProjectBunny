@@ -1996,6 +1996,7 @@ static RecordingRequirements FindRecordingRequirements(const Bunny::CommandListM
 				result.bindingProperties |= DX12GraphicsSrvTableAccess;
 				if (action.sourceTarget->kind == Bunny::CommandListTargetKind::ConstantBuffer ||
 					action.sourceTarget->kind == Bunny::CommandListTargetKind::UnorderedAccessView ||
+					action.target.stage == Bunny::CommandListShaderStage::Compute ||
 					action.kind == Bunny::CommandListActionKind::SetRenderTarget ||
 					action.kind == Bunny::CommandListActionKind::SetDepthStencil ||
 					action.kind == Bunny::CommandListActionKind::SetStreamOutput ||
@@ -4359,6 +4360,17 @@ bool DX12ModRuntimeLoad(
 					if (const auto source = DX12GraphicsTextureSource::Parse(entry.value)) {
 						capturesSlot |= source->resource.empty();
 						copiesSlot |= source->resource.empty() && source->operation != DX12GraphicsTextureSource::Operation::Reference;
+					} else if (lhsTarget.stage == Bunny::CommandListShaderStage::Compute &&
+						lhsTarget.kind == Bunny::CommandListTargetKind::ShaderResource) {
+						Bunny::ResourceCopyOptionFlags copyFlags = Bunny::ResourceCopyOptionFlags::None;
+						const std::wstring strippedRhs = Bunny::MigotoCommandListParserText::StripCopyOptions(entry.value, copyFlags);
+						Bunny::CommandListTarget rhsTarget;
+						if (Bunny::MigotoCommandListParser::ParseTarget(strippedRhs, &rhsTarget, true, true)) {
+							capturesSlot = true;
+							if (Bunny::HasCopyOption(copyFlags, Bunny::ResourceCopyOptionFlags::Copy) ||
+								Bunny::HasCopyOption(copyFlags, Bunny::ResourceCopyOptionFlags::CopyDesc))
+								copiesSlot = true;
+						}
 					}
 				}
 				continue;

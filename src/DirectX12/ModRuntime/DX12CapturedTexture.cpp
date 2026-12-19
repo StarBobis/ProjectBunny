@@ -114,7 +114,8 @@ bool DX12CapturedTextureRange::OverlapsUav(const D3D12_RESOURCE_DESC &resource,
 }
 
 bool DX12CapturedTextureReads::Add(const DX12TextureTransitions &observed, ID3D12Resource *resource,
-	const DX12CapturedTextureRange &range, D3D12_COMMAND_LIST_TYPE type)
+	const DX12CapturedTextureRange &range, D3D12_COMMAND_LIST_TYPE type,
+	std::optional<D3D12_RESOURCE_STATES> fallbackState)
 {
 	constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 	constexpr UINT computeStates = read | D3D12_RESOURCE_STATE_UNORDERED_ACCESS | D3D12_RESOURCE_STATE_COPY_SOURCE |
@@ -123,9 +124,12 @@ bool DX12CapturedTextureReads::Add(const DX12TextureTransitions &observed, ID3D1
 		for (UINT mip = 0; mip < range.mipCount; ++mip) {
 			const UINT sub = range.firstSubresource + slice * range.sliceStride + mip;
 			D3D12_RESOURCE_STATES state;
-			if (!observed.Find(range.allocation, sub, state))
-				return false;
-			if (state & read)
+			if (!observed.Find(range.allocation, sub, state)) {
+				if (!fallbackState)
+					return false;
+				state = *fallbackState;
+			}
+			if ((state & read) || state == D3D12_RESOURCE_STATE_COMMON)
 				continue;
 			if (type == D3D12_COMMAND_LIST_TYPE_COMPUTE && (UINT(state) & ~computeStates))
 				return false;
