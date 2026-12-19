@@ -14,6 +14,27 @@ std::atomic<UINT64> LiveCaptureId{0};
 namespace
 {
 constexpr unsigned MaxBytes = 16 * 1024 * 1024;
+constexpr unsigned kMultiSlotPhaseBase = 0x1000u;
+
+struct TextureSlotResult
+{
+	unsigned slot = 0;
+	unsigned mip = 0;
+	UINT64 width = 0;
+	UINT height = 0;
+	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+	const void *resource = nullptr;
+	std::string state;
+	const char *reason = "";
+	std::string dhash;
+	bool completed = false;
+};
+
+struct QueuedTextureSlot
+{
+	size_t resultIndex = 0;
+	LiveSource source;
+};
 
 struct LiveJob
 {
@@ -25,6 +46,7 @@ struct LiveJob
 	unsigned framesRemaining = 0;
 	unsigned matches = 0;
 	unsigned published = 0;
+	unsigned pendingMultiSlots = 0;
 	const void *commandList = nullptr;
 	const void *resource = nullptr;
 	UINT64 offset = 0;
@@ -36,6 +58,7 @@ struct LiveJob
 	unsigned slot = 0;
 	std::string bytes[2];
 	std::string dhash;
+	std::vector<TextureSlotResult> slotResults;
 };
 
 std::mutex liveLock;
@@ -57,7 +80,7 @@ std::string Hex(UINT64 value)
 
 std::string Describe()
 {
-	return "{\"capture_id\":" + std::to_string(job.id) + ",\"state\":" + Quote(job.state) +
+	std::string out = "{\"capture_id\":" + std::to_string(job.id) + ",\"state\":" + Quote(job.state) +
 		",\"reason\":" + Quote(job.reason) + ",\"matches\":" + std::to_string(job.matches) +
 		",\"frames_remaining\":" + std::to_string(job.framesRemaining) +
 		",\"command_list\":" + Pointer(job.commandList) + ",\"resource\":" + Pointer(job.resource) +
@@ -68,7 +91,31 @@ std::string Describe()
 		",\"ps\":" + (job.shaders.hasPS ? Hex(job.shaders.ps) : "null") +
 		",\"cs\":" + (job.shaders.hasCS ? Hex(job.shaders.cs) : "null") +
 		",\"slot\":" + std::to_string(job.slot) +
-		",\"mip\":" + std::to_string(job.mip) + ",\"dhash\":" + (job.dhash.empty() ? "null" : job.dhash) + "}";
+		",\"mip\":" + std::to_string(job.mip) + ",\"dhash\":" + (job.dhash.empty() ? "null" : job.dhash);
+	if (!job.slotResults.empty()) {
+		out += ",\"slots\":[";
+		for (size_t i = 0; i < job.slotResults.size(); ++i) {
+			const auto &entry = job.slotResults[i];
+			if (i)
+				out += ',';
+			out += "{\"slot\":" + std::to_string(entry.slot) +
+				",\"state\":" + Quote(entry.state);
+			if (entry.resource) {
+				out += ",\"mip\":" + std::to_string(entry.mip) +
+					",\"width\":" + std::to_string(entry.width) +
+					",\"height\":" + std::to_string(entry.height) +
+					",\"format\":" + std::to_string(static_cast<unsigned>(entry.format)) +
+					",\"resource\":" + Pointer(entry.resource) +
+					",\"dhash\":" + (entry.dhash.empty() ? "null" : entry.dhash);
+			}
+			if (entry.reason && *entry.reason)
+				out += ",\"reason\":" + Quote(entry.reason);
+			out += '}';
+		}
+		out += ']';
+	}
+	out += '}';
+	return out;
 }
 
 void ResetJob(const LiveSelector &selector)
@@ -123,6 +170,64 @@ bool MatchShader(const LiveSelector &selector, const DX12PsoShaderInfo &shaders)
 {
 	return !selector.shader || (shaders.hasVS && shaders.vs == selector.shader) ||
 		(shaders.hasPS && shaders.ps == selector.shader) || (shaders.hasCS && shaders.cs == selector.shader);
+}
+
+const char *PrepareTextureViewSource(const DX12CurrentShaderResourceBinding &match, const LiveSelector &selector,
+	LiveSource &source, UINT64 *widthOut = nullptr, UINT *heightOut = nullptr, DXGI_FORMAT *formatOut = nullptr)
+{
+	const auto &descriptor = match.descriptor;
+	if (!match.hasDescriptor || !Retain(descriptor.resource, source))
+		return "unsupported_texture_view";
+	const auto desc = source.resource->GetDesc();
+	if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+		source.resource.Reset();
+		return "not_texture2d";
+	}
+	auto srv = descriptor.srvDesc;
+	if (!descriptor.hasSrvDesc) {
+		srv.Format = desc.Format;
+		srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+		srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+		srv.Texture2D.MipLevels = desc.MipLevels;
+	}
+	const unsigned base = srv.Texture2D.MostDetailedMip;
+	if (desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1 || base >= desc.MipLevels ||
+		srv.Texture2D.PlaneSlice || srv.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D ||
+		srv.Format == DXGI_FORMAT_UNKNOWN || (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) ||
+		!srv.Texture2D.MipLevels || srv.Shader4ComponentMapping != D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING) {
+		source.resource.Reset();
+		return "unsupported_texture_view";
+	}
+	const unsigned last = base + (std::min)(srv.Texture2D.MipLevels, unsigned{desc.MipLevels} - base) - 1;
+	unsigned mip = selector.mipMin ? last : base;
+	while (mip > base && ((std::min)(desc.Width, UINT64{desc.Height}) >> mip) < selector.mipMin)
+		--mip;
+	source.matchedSlot = match.shaderRegister;
+	source.subresource = mip;
+	source.sampleFormat = srv.Format;
+	if (widthOut)
+		*widthOut = desc.Width;
+	if (heightOut)
+		*heightOut = desc.Height;
+	if (formatOut)
+		*formatOut = srv.Format;
+	return nullptr;
+}
+
+const char *ValidateSourceHeapAndState(const ReadbackRecording &recording, UINT64 id, LiveSource &source)
+{
+	D3D12_HEAP_TYPE heap{};
+	if (!HeapAllowsCopy(source.resource.Get(), heap))
+		return "unsupported_heap";
+	if (heap != D3D12_HEAP_TYPE_UPLOAD && heap != D3D12_HEAP_TYPE_GPU_UPLOAD) {
+		if (!recording.TryState(id, source.resource.Get(), source.subresource, source.state))
+			return "source_state_unobserved";
+		if (heap == D3D12_HEAP_TYPE_DEFAULT && source.state == D3D12_RESOURCE_STATE_COMMON)
+			return "source_uses_implicit_promotion";
+	} else {
+		source.state = D3D12_RESOURCE_STATE_GENERIC_READ;
+	}
+	return nullptr;
 }
 
 const char *FindBinding(ID3D12GraphicsCommandList *list, const DX12SimulateContext &runtime,
@@ -216,30 +321,8 @@ const char *FindBinding(ID3D12GraphicsCommandList *list, const DX12SimulateConte
 	source.matchedSlot = match->shaderRegister;
 	const auto &descriptor = match->descriptor;
 	if (selector.binding == Binding::Texture) {
-		if (!match->hasDescriptor || !Retain(descriptor.resource, source))
-			return "unsupported_texture_view";
-		const auto desc = source.resource->GetDesc();
-		auto srv = descriptor.srvDesc;
-		if (!descriptor.hasSrvDesc) {
-			srv.Format = desc.Format;
-			srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-			srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-			srv.Texture2D.MipLevels = desc.MipLevels;
-		}
-		const unsigned base = srv.Texture2D.MostDetailedMip;
-		if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1 ||
-			desc.SampleDesc.Count != 1 || base >= desc.MipLevels || srv.Texture2D.PlaneSlice ||
-			srv.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D || srv.Format == DXGI_FORMAT_UNKNOWN ||
-			(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) ||
-			!srv.Texture2D.MipLevels || srv.Shader4ComponentMapping != D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING)
-			return "unsupported_texture_view";
-		const unsigned last = base + (std::min)(srv.Texture2D.MipLevels, unsigned{desc.MipLevels} - base) - 1;
-		unsigned mip = selector.mipMin ? last : base;
-		while (mip > base && ((std::min)(desc.Width, UINT64{desc.Height}) >> mip) < selector.mipMin)
-			--mip;
-		source.subresource = mip;
-		source.sampleFormat = srv.Format;
-		return nullptr;
+		const char *texErr = PrepareTextureViewSource(*match, selector, source);
+		return texErr ? "unsupported_texture_view" : nullptr;
 	}
 	const UINT64 address = match->gpuVirtualAddress ? match->gpuVirtualAddress : descriptor.gpuVirtualAddress;
 	const UINT64 viewSize = descriptor.bufferViewBytes ? descriptor.bufferViewBytes :
@@ -374,7 +457,7 @@ LiveCall::LiveCall(ID3D12GraphicsCommandList *target, const DX12SimulateContext 
 			return;
 	}
 	DX12PsoShaderInfo shaders{};
-	if (!DX12GetPipelineStateShaderInfo(runtime.pipelineState, &shaders) && selector.shader)
+	if (!DX12GetPipelineStateShaderInfo(runtime.GamePipeline(), &shaders) && selector.shader)
 		return;
 	if (!MatchShader(selector, shaders))
 		return;
@@ -383,19 +466,157 @@ LiveCall::LiveCall(ID3D12GraphicsCommandList *target, const DX12SimulateContext 
 		failure = "recording_state_unavailable";
 	else if (!allowed || target->GetType() == D3D12_COMMAND_LIST_TYPE_BUNDLE)
 		failure = "copy_forbidden_in_recording";
-	else
+	if (!failure && selector.binding == Binding::Texture && !selector.slots.empty()) {
+		std::vector<DX12CurrentShaderResourceBinding> bindings;
+		DX12BindingTracker::GetCurrentShaderResourceBindings(
+			target, call == Call::Dispatch, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, &bindings);
+		std::vector<unsigned> uniqueSlots;
+		uniqueSlots.reserve(selector.slots.size());
+		for (unsigned reqSlot : selector.slots) {
+			if (std::find(uniqueSlots.begin(), uniqueSlots.end(), reqSlot) == uniqueSlots.end())
+				uniqueSlots.push_back(reqSlot);
+		}
+		std::vector<TextureSlotResult> slotResults;
+		slotResults.reserve(uniqueSlots.size());
+		std::vector<QueuedTextureSlot> queuedSlots;
+		queuedSlots.reserve(uniqueSlots.size());
+		unsigned boundSlots = 0;
+		const char *firstSlotFailure = nullptr;
+		for (unsigned reqSlot : uniqueSlots) {
+			TextureSlotResult entry;
+			entry.slot = reqSlot;
+			const DX12CurrentShaderResourceBinding *slotMatch = nullptr;
+			for (const auto &item : bindings) {
+				if (item.shaderRegister != reqSlot || item.registerSpace != selector.space)
+					continue;
+				if (selector.resource && item.descriptor.resource != selector.resource && !item.rootDescriptor)
+					continue;
+				slotMatch = &item;
+				if (item.hasDescriptor && item.descriptor.resource)
+					break;
+			}
+			if (!slotMatch) {
+				entry.state = "unbound";
+				entry.completed = true;
+				slotResults.push_back(std::move(entry));
+				continue;
+			}
+			++boundSlots;
+			LiveSource slotSource;
+			UINT64 texWidth = 0;
+			UINT texHeight = 0;
+			DXGI_FORMAT texFormat = DXGI_FORMAT_UNKNOWN;
+			const char *slotErr = PrepareTextureViewSource(*slotMatch, selector, slotSource, &texWidth, &texHeight, &texFormat);
+			if (slotErr) {
+				entry.state = (std::string_view(slotErr) == "not_texture2d") ? "not_texture2d" : "unavailable";
+				entry.reason = slotErr;
+				entry.completed = true;
+				if (!firstSlotFailure)
+					firstSlotFailure = slotErr;
+				slotResults.push_back(std::move(entry));
+				continue;
+			}
+			entry.mip = slotSource.subresource;
+			entry.width = texWidth;
+			entry.height = texHeight;
+			entry.format = texFormat;
+			entry.resource = slotSource.resource.Get();
+			const char *stateErr = ValidateSourceHeapAndState(recording, id, slotSource);
+			if (stateErr) {
+				entry.state = "unavailable";
+				entry.reason = stateErr;
+				entry.completed = true;
+				if (!firstSlotFailure)
+					firstSlotFailure = stateErr;
+				slotResults.push_back(std::move(entry));
+				continue;
+			}
+			entry.state = "pending";
+			entry.completed = false;
+			const size_t resultIndex = slotResults.size();
+			slotResults.push_back(std::move(entry));
+			queuedSlots.push_back({resultIndex, std::move(slotSource)});
+		}
+		if (boundSlots == 0)
+			failure = "no_binding";
+		else if (queuedSlots.empty())
+			failure = firstSlotFailure ? firstSlotFailure : "unsupported_texture_view";
+		size_t primaryQueuedIdx = 0;
+		for (size_t i = 1; i < queuedSlots.size(); ++i) {
+			if (slotResults[queuedSlots[i].resultIndex].slot < slotResults[queuedSlots[primaryQueuedIdx].resultIndex].slot)
+				primaryQueuedIdx = i;
+		}
+		{
+			std::lock_guard lock(liveLock);
+			if (id != job.id || LiveCaptureId.load(std::memory_order_relaxed) != id)
+				return;
+			if (failure) {
+				job.reason = failure;
+				return;
+			}
+			if (++job.matches < selector.ordinal)
+				return;
+			const auto &primary = slotResults[queuedSlots[primaryQueuedIdx].resultIndex];
+			job.state = "recorded";
+			job.reason = "";
+			job.commandList = target;
+			job.resource = primary.resource;
+			job.offset = 0;
+			job.gpuAddress = 0;
+			job.length = 0;
+			job.pso = shaders.psoIndex;
+			job.shaders = shaders;
+			job.slot = primary.slot;
+			job.mip = primary.mip;
+			job.slotResults = std::move(slotResults);
+			job.pendingMultiSlots = static_cast<unsigned>(queuedSlots.size());
+			LiveCaptureId.store(0, std::memory_order_release);
+		}
+		unsigned recordedCount = 0;
+		bool primaryRecorded = false;
+		size_t firstRecordedResultIdx = SIZE_MAX;
+		for (size_t i = 0; i < queuedSlots.size(); ++i) {
+			const size_t resultIndex = queuedSlots[i].resultIndex;
+			const auto phase = static_cast<ReadPhase>(kMultiSlotPhaseBase + static_cast<unsigned>(resultIndex));
+			if (RecordLiveCopy(target, queuedSlots[i].source, {id, phase})) {
+				++recordedCount;
+				if (i == primaryQueuedIdx)
+					primaryRecorded = true;
+				if (firstRecordedResultIdx == SIZE_MAX ||
+					queuedSlots[i].source.matchedSlot < queuedSlots[firstRecordedResultIdx].source.matchedSlot) {
+					firstRecordedResultIdx = i;
+				}
+			} else {
+				std::lock_guard lock(liveLock);
+				if (id == job.id && resultIndex < job.slotResults.size()) {
+					job.slotResults[resultIndex].state = "unavailable";
+					job.slotResults[resultIndex].reason = "could_not_record_copy";
+					job.slotResults[resultIndex].completed = true;
+					if (job.pendingMultiSlots > 0)
+						--job.pendingMultiSlots;
+				}
+			}
+		}
+		if (recordedCount == 0) {
+			LiveFail(id, "could_not_record_before_copy");
+		} else if (!primaryRecorded && firstRecordedResultIdx != SIZE_MAX) {
+			std::lock_guard lock(liveLock);
+			if (id == job.id) {
+				const size_t rIdx = queuedSlots[firstRecordedResultIdx].resultIndex;
+				if (rIdx < job.slotResults.size()) {
+					job.slot = job.slotResults[rIdx].slot;
+					job.mip = job.slotResults[rIdx].mip;
+					job.resource = job.slotResults[rIdx].resource;
+				}
+			}
+		}
+		return;
+	}
+	if (!failure)
 		failure = FindBinding(target, runtime, selector, call, count, first, source,
 			indirectArgumentBuffer, indirectArgumentOffset);
-	D3D12_HEAP_TYPE heap{};
-	if (!failure && !HeapAllowsCopy(source.resource.Get(), heap))
-		failure = "unsupported_heap";
-	if (!failure && heap != D3D12_HEAP_TYPE_UPLOAD && heap != D3D12_HEAP_TYPE_GPU_UPLOAD &&
-		!recording.TryState(id, source.resource.Get(), source.subresource, source.state))
-		failure = "source_state_unobserved";
-	if (!failure && heap == D3D12_HEAP_TYPE_DEFAULT && source.state == D3D12_RESOURCE_STATE_COMMON)
-		failure = "source_uses_implicit_promotion";
-	if (!failure && (heap == D3D12_HEAP_TYPE_UPLOAD || heap == D3D12_HEAP_TYPE_GPU_UPLOAD))
-		source.state = D3D12_RESOURCE_STATE_GENERIC_READ;
+	if (!failure)
+		failure = ValidateSourceHeapAndState(recording, id, source);
 	{
 		std::lock_guard lock(liveLock);
 		if (id != job.id || LiveCaptureId.load(std::memory_order_relaxed) != id)
@@ -578,6 +799,40 @@ bool LiveWantsResult(UINT64 id)
 
 void LivePublish(LiveCopy copy, const void *data, size_t size, DXGI_FORMAT format, UINT width, UINT height, UINT rowPitch)
 {
+	const unsigned phaseRaw = static_cast<unsigned>(copy.phase);
+	if (phaseRaw >= kMultiSlotPhaseBase) {
+		const size_t idx = phaseRaw - kMultiSlotPhaseBase;
+		UINT64 hash = 0;
+		bool ok = false;
+		if (format != DXGI_FORMAT_UNKNOWN) {
+			static thread_local DHashWorker worker;
+			ok = worker.Calculate(data, format, width, height, rowPitch, hash);
+		}
+		std::lock_guard lock(liveLock);
+		if (copy.id != job.id || !InFlight() || idx >= job.slotResults.size())
+			return;
+		auto &entry = job.slotResults[idx];
+		if (entry.completed)
+			return;
+		entry.completed = true;
+		if (ok) {
+			entry.dhash = Hex(hash);
+			entry.state = "ready";
+			entry.reason = "";
+			if (entry.slot == job.slot || job.dhash.empty())
+				job.dhash = entry.dhash;
+		} else {
+			entry.state = "unavailable";
+			entry.reason = "dhash_sampling_failed";
+		}
+		if (job.pendingMultiSlots > 0)
+			--job.pendingMultiSlots;
+		if (job.pendingMultiSlots == 0) {
+			job.state = "ready";
+			pending.store(false, std::memory_order_release);
+		}
+		return;
+	}
 	UINT64 hash = 0;
 	if (format != DXGI_FORMAT_UNKNOWN) {
 		static thread_local DHashWorker worker;

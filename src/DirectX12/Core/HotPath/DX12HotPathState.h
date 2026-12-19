@@ -275,7 +275,7 @@ public:
 
 		bool NeedsGraphicsBindingState() const
 		{
-			return NeedsHeavyTracking() || skinProbe || shaderDescriptorTrack || customCompute || dispatchBindings || textureCapture || storeCbv || graphicsSrvProperty ||
+			return NeedsHeavyTracking() || liveReadback || skinProbe || shaderDescriptorTrack || customCompute || dispatchBindings || textureCapture || storeCbv || graphicsSrvProperty ||
 				drawSrvSlotReplacement || augmentedRoot;
 		}
 

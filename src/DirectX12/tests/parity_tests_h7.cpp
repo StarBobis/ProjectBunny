@@ -9,6 +9,8 @@
 #include "ModRuntime/DX12DerivedRootSignature.h"
 #include "ModRuntime/DX12ModRuntimeInternal.h"
 #include "ModRuntime/DX12ShaderFixIndex.h"
+#include "Runtime/DX12Mcp.h"
+#include "Runtime/DX12McpReadback.h"
 #include "ShaderTools/DX12HlslDecompile.h"
 
 #include <d3dcompiler.h>
@@ -1867,6 +1869,301 @@ void TestH719ScopedVlrUavExpansionParity(ID3D12Device *device)
 	std::puts("PASS DX12 H7-19 Scoped VLR UAV Expansion & Exact-Hash Rules Parity");
 }
 
+void UploadH7PatternTexture2DRgba8(H7GpuContext &ctx, ID3D12Resource *dstTex, UINT w, UINT h,
+	bool horizontalGradient, D3D12_RESOURCE_STATES afterState)
+{
+	const UINT rowPitch = (w * 4u + 255u) & ~255u;
+	std::vector<uint8_t> pixels(static_cast<size_t>(rowPitch) * h, 0);
+	for (UINT y = 0; y < h; ++y) {
+		for (UINT x = 0; x < w; ++x) {
+			uint8_t *p = pixels.data() + static_cast<size_t>(y) * rowPitch + static_cast<size_t>(x) * 4u;
+			if (horizontalGradient) {
+				const uint8_t v = static_cast<uint8_t>((x * 255u) / (w > 1 ? w - 1 : 1));
+				p[0] = v;
+				p[1] = static_cast<uint8_t>(255u - v);
+				p[2] = (x < w / 2) ? 20u : 230u;
+				p[3] = 255u;
+			} else {
+				const uint8_t v = static_cast<uint8_t>((y * 255u) / (h > 1 ? h - 1 : 1));
+				p[0] = (y < h / 2) ? 240u : 15u;
+				p[1] = v;
+				p[2] = static_cast<uint8_t>(255u - v);
+				p[3] = 255u;
+			}
+		}
+	}
+	ComPtr<ID3D12Resource> upload = CreateH7UploadBuffer(ctx.wrappedDevice.Get(), pixels.size(), pixels.data());
+	ctx.Reset();
+	D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+	dstLoc.pResource = dstTex;
+	dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+	dstLoc.SubresourceIndex = 0;
+	D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+	srcLoc.pResource = upload.Get();
+	srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+	srcLoc.PlacedFootprint.Offset = 0;
+	srcLoc.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	srcLoc.PlacedFootprint.Footprint.Width = w;
+	srcLoc.PlacedFootprint.Footprint.Height = h;
+	srcLoc.PlacedFootprint.Footprint.Depth = 1;
+	srcLoc.PlacedFootprint.Footprint.RowPitch = rowPitch;
+	ctx.list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+	if (afterState != D3D12_RESOURCE_STATE_COPY_DEST) {
+		D3D12_RESOURCE_BARRIER b{};
+		b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		b.Transition.pResource = dstTex;
+		b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+		b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+		b.Transition.StateAfter = afterState;
+		ctx.list->ResourceBarrier(1, &b);
+	}
+	ctx.ExecuteAndWait();
+}
+
+std::string ExtractJsonStringField(const std::string &json, size_t startPos, const std::string &key)
+{
+	const std::string needle = "\"" + key + "\":\"";
+	const size_t pos = json.find(needle, startPos);
+	if (pos == std::string::npos)
+		return {};
+	const size_t begin = pos + needle.size();
+	const size_t end = json.find('"', begin);
+	if (end == std::string::npos)
+		return {};
+	return json.substr(begin, end - begin);
+}
+
+void TestH756McpTextureDHashMultiSlotParity(ID3D12Device *device)
+{
+	H7GpuContext ctx(device);
+	DX12Mcp::LiveStop();
+
+	const UINT texW = 32, texH = 32;
+	ComPtr<ID3D12Resource> tex0 = CreateH7Texture2D(ctx.wrappedDevice.Get(), texW, texH,
+		DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+	ComPtr<ID3D12Resource> tex2 = CreateH7Texture2D(ctx.wrappedDevice.Get(), texW, texH,
+		DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+	UploadH7PatternTexture2DRgba8(ctx, tex0.Get(), texW, texH, true, D3D12_RESOURCE_STATE_COPY_DEST);
+	UploadH7PatternTexture2DRgba8(ctx, tex2.Get(), texW, texH, false, D3D12_RESOURCE_STATE_COPY_DEST);
+
+	const uint32_t bufData[4] = { 1, 2, 3, 4 };
+	ComPtr<ID3D12Resource> buf1 = CreateH7UploadBuffer(ctx.wrappedDevice.Get(), sizeof(bufData), bufData);
+
+	ComPtr<ID3D12Resource> rt = CreateH7Texture2D(ctx.wrappedDevice.Get(), 16, 16,
+		DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+	D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc{};
+	rtvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+	rtvHeapDesc.NumDescriptors = 1;
+	ComPtr<ID3D12DescriptorHeap> rtvHeap;
+	H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHeapDesc, IID_PPV_ARGS(&rtvHeap)), "H7-56 RTV heap");
+	ctx.wrappedDevice->CreateRenderTargetView(rt.Get(), nullptr, rtvHeap->GetCPUDescriptorHandleForHeapStart());
+
+	D3D12_DESCRIPTOR_HEAP_DESC srvHeapDesc{};
+	srvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+	srvHeapDesc.NumDescriptors = 3;
+	srvHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+	ComPtr<ID3D12DescriptorHeap> srvHeap;
+	H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&srvHeapDesc, IID_PPV_ARGS(&srvHeap)), "H7-56 SRV heap");
+	const UINT srvInc = ctx.wrappedDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+	auto srvCpu = srvHeap->GetCPUDescriptorHandleForHeapStart();
+
+	D3D12_SHADER_RESOURCE_VIEW_DESC texSrv{};
+	texSrv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	texSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+	texSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	texSrv.Texture2D.MipLevels = 1;
+	ctx.wrappedDevice->CreateShaderResourceView(tex0.Get(), &texSrv, srvCpu);
+
+	D3D12_SHADER_RESOURCE_VIEW_DESC bufSrv{};
+	bufSrv.Format = DXGI_FORMAT_R32_UINT;
+	bufSrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+	bufSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	bufSrv.Buffer.FirstElement = 0;
+	bufSrv.Buffer.NumElements = 4;
+	D3D12_CPU_DESCRIPTOR_HANDLE srvCpu1{ srvCpu.ptr + srvInc };
+	ctx.wrappedDevice->CreateShaderResourceView(buf1.Get(), &bufSrv, srvCpu1);
+
+	D3D12_CPU_DESCRIPTOR_HANDLE srvCpu2{ srvCpu.ptr + 2 * srvInc };
+	ctx.wrappedDevice->CreateShaderResourceView(tex2.Get(), &texSrv, srvCpu2);
+
+	D3D12_DESCRIPTOR_RANGE srvRange{};
+	srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+	srvRange.NumDescriptors = 3;
+	srvRange.BaseShaderRegister = 0;
+	srvRange.RegisterSpace = 0;
+	srvRange.OffsetInDescriptorsFromTableStart = 0;
+	D3D12_ROOT_PARAMETER rootParam{};
+	rootParam.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	rootParam.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+	rootParam.DescriptorTable.NumDescriptorRanges = 1;
+	rootParam.DescriptorTable.pDescriptorRanges = &srvRange;
+	D3D12_ROOT_SIGNATURE_DESC rsDesc{};
+	rsDesc.NumParameters = 1;
+	rsDesc.pParameters = &rootParam;
+	rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+	ComPtr<ID3DBlob> rsBlob, rsErr;
+	H7CheckHr(D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, &rsErr), "H7-56 serialize RS");
+	ComPtr<ID3D12RootSignature> rs;
+	H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(),
+		IID_PPV_ARGS(&rs)), "H7-56 create RS");
+
+	const char *vsSrc = R"(
+		float4 main(uint id : SV_VertexID) : SV_Position {
+			float2 p = float2((id == 1) ? 3.0 : -1.0, (id == 2) ? 3.0 : -1.0);
+			return float4(p, 0.0, 1.0);
+		}
+	)";
+	const char *psSrc = R"(
+		Texture2D<float4> t0 : register(t0);
+		Buffer<uint> t1 : register(t1);
+		Texture2D<float4> t2 : register(t2);
+		float4 main() : SV_Target {
+			return t0.Load(int3(0, 0, 0)) + t2.Load(int3(0, 0, 0)) + float(t1[0]) * 0.001;
+		}
+	)";
+	auto vs = CompileH7Shader(vsSrc, "main", "vs_5_0");
+	auto ps = CompileH7Shader(psSrc, "main", "ps_5_0");
+
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC psoDesc{};
+	psoDesc.pRootSignature = rs.Get();
+	psoDesc.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
+	psoDesc.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
+	psoDesc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+	psoDesc.SampleMask = UINT_MAX;
+	psoDesc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+	psoDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+	psoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+	psoDesc.NumRenderTargets = 1;
+	psoDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+	psoDesc.SampleDesc.Count = 1;
+	ComPtr<ID3D12PipelineState> pso;
+	H7CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&pso)), "H7-56 create PSO");
+
+	const uint16_t indices[3] = { 0, 1, 2 };
+	ComPtr<ID3D12Resource> ib = CreateH7UploadBuffer(ctx.wrappedDevice.Get(), sizeof(indices), indices);
+	const D3D12_INDEX_BUFFER_VIEW ibv{ ib->GetGPUVirtualAddress(), sizeof(indices), DXGI_FORMAT_R16_UINT };
+
+	// 1. Arm multi-slot TEXTURE_DHASH for slots 0,1,2,3 (0=Tex2D, 1=Buffer, 2=Tex2D, 3=Unbound)
+	const std::string arm1 = DX12Mcp::DispatchForAudit("TEXTURE_DHASH\tdraw_indexed\t0,1,2,3\t0\t1\t5\t0\t0");
+	const size_t idPos1 = arm1.find("\"capture_id\":");
+	H7Require(idPos1 != std::string::npos && arm1.find("\"state\":\"searching\"") != std::string::npos,
+		"H7-56 TEXTURE_DHASH 0,1,2,3 armed");
+	const UINT64 capId1 = std::strtoull(arm1.c_str() + idPos1 + 13, nullptr, 10);
+
+	ctx.Reset();
+	D3D12_RESOURCE_BARRIER toSrv[2]{};
+	toSrv[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+	toSrv[0].Transition = { tex0.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+		D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE };
+	toSrv[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+	toSrv[1].Transition = { tex2.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+		D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE };
+	ctx.list->ResourceBarrier(2, toSrv);
+
+	ID3D12DescriptorHeap *heaps[] = { srvHeap.Get() };
+	ctx.list->SetDescriptorHeaps(1, heaps);
+	ctx.list->SetGraphicsRootSignature(rs.Get());
+	ctx.list->SetPipelineState(pso.Get());
+	ctx.list->SetGraphicsRootDescriptorTable(0, srvHeap->GetGPUDescriptorHandleForHeapStart());
+	D3D12_VIEWPORT vp{ 0.0f, 0.0f, 16.0f, 16.0f, 0.0f, 1.0f };
+	D3D12_RECT sc{ 0, 0, 16, 16 };
+	ctx.list->RSSetViewports(1, &vp);
+	ctx.list->RSSetScissorRects(1, &sc);
+	const auto rtvHandle = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+	ctx.list->OMSetRenderTargets(1, &rtvHandle, FALSE, nullptr);
+	ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	ctx.list->IASetIndexBuffer(&ibv);
+	ctx.list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+	ctx.ExecuteAndWait();
+	DX12ReadbackPublishReady();
+
+	const std::string status1 = DX12Mcp::DispatchForAudit("LIVE_STATUS\t" + std::to_string(capId1));
+	if (status1.find("\"state\":\"ready\"") == std::string::npos)
+		std::fprintf(stderr, "H7-56 status1=%s\n", status1.c_str());
+	H7Require(status1.find("\"state\":\"ready\"") != std::string::npos, "H7-56 multi-slot capture reached ready");
+	H7Require(status1.find("\"slot\":0,") != std::string::npos, "H7-56 top-level slot is lowest captured slot (0)");
+	const size_t slotsPos = status1.find("\"slots\":[");
+	H7Require(slotsPos != std::string::npos, "H7-56 status includes slots array");
+
+	const size_t s0Pos = status1.find("{\"slot\":0,", slotsPos);
+	const size_t s1Pos = status1.find("{\"slot\":1,", slotsPos);
+	const size_t s2Pos = status1.find("{\"slot\":2,", slotsPos);
+	const size_t s3Pos = status1.find("{\"slot\":3,", slotsPos);
+	H7Require(s0Pos != std::string::npos && s1Pos != std::string::npos &&
+		s2Pos != std::string::npos && s3Pos != std::string::npos,
+		"H7-56 all 4 requested slots reported in slots array");
+
+	const std::string s0State = ExtractJsonStringField(status1, s0Pos, "state");
+	const std::string s0Hash = ExtractJsonStringField(status1, s0Pos, "dhash");
+	const std::string s1State = ExtractJsonStringField(status1, s1Pos, "state");
+	const std::string s2State = ExtractJsonStringField(status1, s2Pos, "state");
+	const std::string s2Hash = ExtractJsonStringField(status1, s2Pos, "dhash");
+	const std::string s3State = ExtractJsonStringField(status1, s3Pos, "state");
+	const std::string topHash = ExtractJsonStringField(status1, 0, "dhash");
+
+	H7Require(s0State == "ready" && s0Hash.size() == 16, "H7-56 slot 0 ready with 64-bit dHash");
+	H7Require(s1State == "not_texture2d", "H7-56 slot 1 buffer SRV reported as not_texture2d");
+	H7Require(s2State == "ready" && s2Hash.size() == 16, "H7-56 slot 2 ready with 64-bit dHash");
+	H7Require(s0Hash != s2Hash, "H7-56 distinct textures in slots 0 and 2 produce distinct dHashes");
+	H7Require(s3State == "unbound", "H7-56 unbound slot 3 reported as unbound");
+	H7Require(topHash == s0Hash, "H7-56 top-level backward-compatible dhash matches lowest captured slot");
+
+	// 2. Duplicate / reversed slot list ("2,0,2") deduplicates and matches previous hashes cleanly
+	const std::string arm2 = DX12Mcp::DispatchForAudit("TEXTURE_DHASH\tdraw_indexed\t2,0,2\t0\t1\t5\t0\t0");
+	const size_t idPos2 = arm2.find("\"capture_id\":");
+	H7Require(idPos2 != std::string::npos, "H7-56 TEXTURE_DHASH 2,0,2 armed");
+	const UINT64 capId2 = std::strtoull(arm2.c_str() + idPos2 + 13, nullptr, 10);
+
+	ctx.Reset();
+	// Re-observe SRV state on fresh recording via COPY_SOURCE -> PIXEL_SHADER_RESOURCE roundtrip
+	D3D12_RESOURCE_BARRIER bounceA[2]{};
+	bounceA[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+	bounceA[0].Transition = { tex0.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+		D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE };
+	bounceA[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+	bounceA[1].Transition = { tex2.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+		D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE };
+	ctx.list->ResourceBarrier(2, bounceA);
+	D3D12_RESOURCE_BARRIER bounceB[2] = { bounceA[0], bounceA[1] };
+	std::swap(bounceB[0].Transition.StateBefore, bounceB[0].Transition.StateAfter);
+	std::swap(bounceB[1].Transition.StateBefore, bounceB[1].Transition.StateAfter);
+	ctx.list->ResourceBarrier(2, bounceB);
+	ctx.list->SetDescriptorHeaps(1, heaps);
+	ctx.list->SetGraphicsRootSignature(rs.Get());
+	ctx.list->SetPipelineState(pso.Get());
+	ctx.list->SetGraphicsRootDescriptorTable(0, srvHeap->GetGPUDescriptorHandleForHeapStart());
+	ctx.list->RSSetViewports(1, &vp);
+	ctx.list->RSSetScissorRects(1, &sc);
+	ctx.list->OMSetRenderTargets(1, &rtvHandle, FALSE, nullptr);
+	ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	ctx.list->IASetIndexBuffer(&ibv);
+	ctx.list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+	ctx.ExecuteAndWait();
+	DX12ReadbackPublishReady();
+
+	const std::string status2 = DX12Mcp::DispatchForAudit("LIVE_STATUS\t" + std::to_string(capId2));
+	H7Require(status2.find("\"state\":\"ready\"") != std::string::npos, "H7-56 dedup multi-slot capture ready");
+	const size_t slotsPos2 = status2.find("\"slots\":[");
+	H7Require(slotsPos2 != std::string::npos, "H7-56 dedup capture has slots array");
+	const size_t d2Pos = status2.find("{\"slot\":2,", slotsPos2);
+	const size_t d0Pos = status2.find("{\"slot\":0,", slotsPos2);
+	H7Require(d2Pos != std::string::npos && d0Pos != std::string::npos && d2Pos < d0Pos,
+		"H7-56 preserves requested slot order (2 before 0)");
+	H7Require(status2.find("{\"slot\":2,", d2Pos + 1) == std::string::npos,
+		"H7-56 deduplicates repeated slot 2");
+	H7Require(ExtractJsonStringField(status2, d2Pos, "dhash") == s2Hash &&
+		ExtractJsonStringField(status2, d0Pos, "dhash") == s0Hash,
+		"H7-56 dedup capture hashes match first capture identically");
+	H7Require(status2.find("\"slot\":0,") != std::string::npos &&
+		ExtractJsonStringField(status2, 0, "dhash") == s0Hash,
+		"H7-56 top-level slot/dhash still picks lowest captured slot (0)");
+
+	DX12Mcp::LiveStop();
+	ctx.DumpDebugMessages();
+	H7Require(ctx.debugErrorCount == 0, "H7-56 zero D3D12 debug layer errors");
+	std::puts("PASS DX12 H7-56 MCP TEXTURE_DHASH True Multi-Slot Capture Parity");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -1914,6 +2211,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-19-vlr-uav-scoping") == 0) {
 		TestH719ScopedVlrUavExpansionParity(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-56-mcp-texture-dhash-multislot") == 0) {
+		TestH756McpTextureDHashMultiSlotParity(device);
 		return true;
 	}
 	return false;
