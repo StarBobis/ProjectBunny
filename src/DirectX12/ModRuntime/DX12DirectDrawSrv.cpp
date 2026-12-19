@@ -1446,6 +1446,8 @@ void DX12BindDirectDrawBatch(ID3D12GraphicsCommandList *list, const DX12DirectDr
 		const auto gpu = batch.replacements[draw][i];
 		if (draw == 0 || gpu.ptr != batch.replacements[draw - 1][i].ptr) {
 			DX12_PROF_COUNT("Rm.DirectDrawPatchedTableBindings");
+			if (DX12ProfilingHud::IsEnabled())
+				DX12ProfilingHud::AddModOpTextureOverride();
 			list->SetGraphicsRootDescriptorTable(batch.pipeline->slots[i].targetRoot, gpu);
 		}
 	}

@@ -500,6 +500,17 @@ bool RunResolvedPhasedCommandList(Lists &lists, Body &commands, bool post, const
 	const auto &actions = post ? commands.post : commands.pre;
 	if (actions.empty())
 		return true;
+	if (!post && DX12ProfilingHud::IsEnabled() && !commands.sectionName.empty()) {
+		if (MigotoIniCommandListUtils::StartsWithI(commands.sectionName, L"ShaderOverride") ||
+			MigotoIniCommandListUtils::StartsWithI(commands.sectionName, L"ShaderRegex")) {
+			DX12ProfilingHud::AddModOpShaderOverride();
+		} else if (IsCpuCustomShader(commands.sectionName)) {
+			DX12ProfilingHud::AddModOpCustomShader();
+		} else if (MigotoIniCommandListUtils::StartsWithI(commands.sectionName, L"CommandList") ||
+			MigotoIniCommandListUtils::StartsWithI(commands.sectionName, L"BuiltInCommandList")) {
+			DX12ProfilingHud::AddModOpCommandList();
+		}
+	}
 	DX12CommandListProfileScope listProfileScope(commands.sectionName, post);
 	const bool profileCommands = DX12ProfilingHud::IsCommandProfilingActive();
 	auto &outerBody = executionFor(commands);

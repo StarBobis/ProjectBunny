@@ -3143,6 +3143,171 @@ void TestH750TopCommandListsAllExecutorsParity(ID3D12Device *device)
 	std::puts("PASS DX12 H7-50 TopCommandLists/TopCommands All-Executor, Exclusive & Pre/Post Profiling Parity");
 }
 
+void TestH749ModOpsLiveCountersParity(ID3D12Device *device)
+{
+	H7GpuContext ctx(device);
+	std::error_code ec;
+	const auto dir = std::filesystem::temp_directory_path() / "pb_dx12_h7_49_mod_ops";
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	// Write a tiny compute custom shader
+	const auto csPath = dir / L"custom_h749.hlsl";
+	{
+		std::ofstream ofs(csPath, std::ios::binary);
+		ofs << "[numthreads(1, 1, 1)] void main() {}\n";
+	}
+
+	// Build a graphics PSO + IB so we can trigger real ShaderOverride, TextureOverride,
+	// CustomShader, CommandList, and ResourceCopy through live execution.
+	D3D12_ROOT_SIGNATURE_DESC rsDesc{ 0, nullptr, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT };
+	ComPtr<ID3DBlob> rsBlob, rsErr;
+	H7CheckHr(D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, &rsErr), "H7-49 RS");
+	ComPtr<ID3D12RootSignature> rs;
+	H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(),
+		IID_PPV_ARGS(&rs)), "H7-49 create RS");
+
+	const char *vsSrc = "float4 main(uint id : SV_VertexID) : SV_Position { return float4(0, 0, 0, 1); }";
+	const char *psSrc = "float4 main() : SV_Target { return float4(1, 0, 0, 1); }";
+	auto vs = CompileH7Shader(vsSrc, "main", "vs_5_0");
+	auto ps = CompileH7Shader(psSrc, "main", "ps_5_0");
+
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC psoDesc{};
+	psoDesc.pRootSignature = rs.Get();
+	psoDesc.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
+	psoDesc.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
+	psoDesc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+	psoDesc.SampleMask = UINT_MAX;
+	psoDesc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+	psoDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+	psoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+	psoDesc.NumRenderTargets = 1;
+	psoDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+	psoDesc.SampleDesc.Count = 1;
+	ComPtr<ID3D12PipelineState> pso;
+	H7CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&pso)), "H7-49 PSO");
+
+	DX12PsoShaderInfo psoInfo{};
+	H7Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(pso.Get()), &psoInfo) &&
+		psoInfo.hasPS, "H7-49 PS hash available");
+
+	const uint16_t indices[3] = { 0, 1, 2 };
+	ComPtr<ID3D12Resource> ib = CreateH7UploadBuffer(ctx.wrappedDevice.Get(), sizeof(indices), indices);
+	const D3D12_INDEX_BUFFER_VIEW ibv{ ib->GetGPUVirtualAddress(), sizeof(indices), DXGI_FORMAT_R16_UINT };
+	const uint32_t ibHash = DX12HashIaBufferContentView(ibv.BufferLocation, ibv.SizeInBytes, 0, ibv.Format, 0);
+	H7Require(ibHash != 0, "H7-49 IB hash computed");
+
+	char ibHashHex[16]{};
+	sprintf_s(ibHashHex, "%08x", ibHash);
+
+	const auto iniPath = dir / L"d3dx.ini";
+	{
+		std::ofstream ofs(iniPath, std::ios::binary);
+		ofs << "[Constants]\n"
+			<< "global $hit = 0\n"
+			<< "[ResourceSrc]\n"
+			<< "type = Buffer\n"
+			<< "stride = 4\n"
+			<< "data = 1 2 3 4\n"
+			<< "[ResourceDst]\n"
+			<< "[CustomShaderH749]\n"
+			<< "cs = custom_h749.hlsl\n"
+			<< "dispatch = 1, 1, 1\n"
+			<< "[CommandListH749Work]\n"
+			<< "$hit = $hit + 1\n"
+			<< "ResourceDst = copy ResourceSrc\n"
+			<< "run = CustomShaderH749\n"
+			<< "[TextureOverrideH749Ib]\n"
+			<< "hash = " << ibHashHex << "\n"
+			<< "match_first_index = 0\n"
+			<< "run = CommandListH749Work\n"
+			<< "[ShaderOverrideH749Ps]\n"
+			<< "hash = " << HexHash64(psoInfo.ps) << "\n"
+			<< "checktextureoverride = ib\n"
+			<< "$hit = $hit + 10\n";
+	}
+	DX12ModRuntimeLoad(iniPath.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload);
+	DX12ModRefreshRuntimeStateAfterReload();
+	DX12HotPathState::Update();
+
+	ComPtr<ID3D12Resource> rt = CreateH7Texture2D(ctx.wrappedDevice.Get(), 8, 8,
+		DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+	D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	ComPtr<ID3D12DescriptorHeap> rtvHeap;
+	H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHeapDesc, IID_PPV_ARGS(&rtvHeap)), "H7-49 RTV heap");
+	ctx.wrappedDevice->CreateRenderTargetView(rt.Get(), nullptr, rtvHeap->GetCPUDescriptorHandleForHeapStart());
+	const auto rtvHandle = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+	const D3D12_VIEWPORT vp{ 0.0f, 0.0f, 8.0f, 8.0f, 0.0f, 1.0f };
+	const D3D12_RECT sc{ 0, 0, 8, 8 };
+
+	auto runDraw = [&]() {
+		ctx.Reset();
+		ctx.list->SetGraphicsRootSignature(rs.Get());
+		ctx.list->SetPipelineState(pso.Get());
+		ctx.list->RSSetViewports(1, &vp);
+		ctx.list->RSSetScissorRects(1, &sc);
+		ctx.list->OMSetRenderTargets(1, &rtvHandle, FALSE, nullptr);
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->IASetIndexBuffer(&ibv);
+		ctx.list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+		ctx.ExecuteAndWait();
+	};
+
+	// 1. When HUD is Off, hot-path mod-op counters must stay 0 (zero atomic overhead).
+	DX12ProfilingHud::SetMode(DX12ProfilingHud::Mode::Off);
+	DX12ProfilingHud::ResetModSummary();
+	runDraw();
+	{
+		const auto offSummary = DX12ProfilingHud::SnapshotModSummary();
+		H7Require(offSummary.shaderOverrideRuns == 0 && offSummary.textureOverrideRuns == 0 &&
+			offSummary.customShaderRuns == 0 && offSummary.commandListRuns == 0 &&
+			offSummary.resourceCopyRuns == 0,
+			"H7-49 mod-op counters stay zero when Profiling HUD is Off");
+	}
+
+	// 2. When HUD is enabled (Counters mode), all 5 counters increment live from real execution!
+	DX12ProfilingHud::SetMode(DX12ProfilingHud::Mode::Counters);
+	DX12ProfilingHud::ResetModSummary();
+	runDraw();
+	{
+		const auto liveSummary = DX12ProfilingHud::SnapshotModSummary();
+		const bool allLive = liveSummary.shaderOverrideRuns >= 1 &&
+			liveSummary.textureOverrideRuns >= 1 &&
+			liveSummary.customShaderRuns >= 1 &&
+			liveSummary.commandListRuns >= 1 &&
+			liveSummary.resourceCopyRuns >= 1;
+		if (!allLive) {
+			std::fprintf(stderr, "H7-49 counters so=%lld to=%lld cs=%lld cl=%lld copy=%lld\n",
+				static_cast<long long>(liveSummary.shaderOverrideRuns),
+				static_cast<long long>(liveSummary.textureOverrideRuns),
+				static_cast<long long>(liveSummary.customShaderRuns),
+				static_cast<long long>(liveSummary.commandListRuns),
+				static_cast<long long>(liveSummary.resourceCopyRuns));
+		}
+		H7Require(allLive, "H7-49 all five mod-op counters increment from real production hot paths");
+
+		// Verify Counters page text renders non-zero live mod ops line
+		DX12ProfilingWindow win{};
+		win.frames = 60;
+		win.frameIntervalUs = 1000000;
+		char buf[DX12ProfilingHud::kTextBytes]{};
+		const size_t len = DX12ProfilingText::Format(buf, sizeof(buf),
+			DX12ProfilingHud::Mode::Counters, win, nullptr, 0);
+		const std::string plain = DX12ProfilingHud::StripColumnMarkers(std::string_view(buf, len));
+		H7Require(plain.find("mod ops: so=0") == std::string::npos &&
+			plain.find("mod ops: so=") != std::string::npos,
+			"H7-49 Counters HUD renders live non-zero mod ops summary");
+	}
+
+	DX12ProfilingHud::ResetModSummary();
+	DX12ProfilingHud::SetMode(DX12ProfilingHud::Mode::Off);
+	ReloadEmptyH7Ini(dir);
+	ctx.DumpDebugMessages();
+	H7Require(ctx.debugErrorCount == 0, "H7-49 zero D3D12 debug layer errors");
+	std::filesystem::remove_all(dir, ec);
+	std::puts("PASS DX12 H7-49 Profiling HUD Live Mod-Op Counters Parity");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -3210,6 +3375,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-50-top-commandlists-all-executors") == 0) {
 		TestH750TopCommandListsAllExecutorsParity(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-49-mod-ops-live-counters") == 0) {
+		TestH749ModOpsLiveCountersParity(device);
 		return true;
 	}
 	return false;

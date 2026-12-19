@@ -718,6 +718,8 @@ public:
 	{
 		if (!mReplacement)
 			return true;
+		if (DX12ProfilingHud::IsEnabled())
+			DX12ProfilingHud::AddModOpShaderOverride();
 		BoolScope directDescriptorSkipScope(
 			&mSkipDirectDescriptorTargetsActive,
 			mSkipDirectDescriptorTargets);
@@ -2228,6 +2230,8 @@ public:
 		const Bunny::TextureOverrideConfig *config = match.config;
 		if (!mReplacement || depth > static_cast<int>(Bunny::MaxCommandListDepth) || !config)
 			return true;
+		if (!includePost && DX12ProfilingHud::IsEnabled())
+			DX12ProfilingHud::AddModOpTextureOverride();
 		ThisMatchScope thisScope(&mCurrentThisMatch, &match);
 		BoolScope directDescriptorSkipScope(
 			&mSkipDirectDescriptorTargetsActive,
@@ -4546,6 +4550,8 @@ public:
 	{
 		if (action.kind != Bunny::CommandListActionKind::ResourceAssignment || action.value.empty())
 			return;
+		if (DX12ProfilingHud::IsEnabled())
+			DX12ProfilingHud::AddModOpResourceCopy();
 		DX12_PROF_STAGE_SCOPE(DrawModResourceAssignment);
 		observedDynamicCommandState = true;
 		Bunny::ResourceCopyAdmission admission(limits, action.resource);
@@ -5324,6 +5330,12 @@ public:
 		if (depth >= static_cast<int>(Bunny::MaxCommandListDepth))
 			return true;
 		DX12_PROF_STAGE_SCOPE(DrawModRunCommandList);
+		if (!postOnly && DX12ProfilingHud::IsEnabled()) {
+			if (Bunny::IsCustomShaderName(commandList.section))
+				DX12ProfilingHud::AddModOpCustomShader();
+			else
+				DX12ProfilingHud::AddModOpCommandList();
+		}
 		DX12CommandListProfileScope commandListProfile(commandList.section, postOnly);
 		if (commandList.frameLimit) {
 			observedDynamicCommandState = true;

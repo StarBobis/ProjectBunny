@@ -46,6 +46,8 @@ bool DX12ModApplyDrawSrvReplacement(
 		return false;
 	const bool applied = DX12DrawSrvReplacementUtils::ApplyPending(
 		device, commandList, replacement, executeOriginalDraw);
+	if (applied && DX12ProfilingHud::IsEnabled())
+		DX12ProfilingHud::AddModOpTextureOverride();
 #if DX12_TIMING_BUILD
 	if (applied && DX12DiagLog::DebugEnabled()) {
 		for (const auto &patch : replacement->drawSrvPatches) {

@@ -729,7 +729,10 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 			call.indexResource = resolvePresentBindingOrPool(vm, action);
 		} else if (action.kind == Kind::ResourceAssignment) {
 			Bunny::ResourceCopyAdmission admission(program.frameLimits.get(), action.resource);
-			if (!DX12CommandListExecutor::AssignNamedReference(action, inputs.Device(), nullptr, nullptr, generation, &admission, &vm)) {
+			if (DX12CommandListExecutor::AssignNamedReference(action, inputs.Device(), nullptr, nullptr, generation, &admission, &vm)) {
+				if (DX12ProfilingHud::IsEnabled())
+					DX12ProfilingHud::AddModOpResourceCopy();
+			} else {
 				if (const auto source = ParsePresentPixelTextureSlotReference(action, program.iniParamsRegister)) {
 					const auto found = std::find_if(call.pixelTextures.begin(), call.pixelTextures.end(),
 						[slot = source->target.slot](const auto &item) { return item.first == slot; });
@@ -739,6 +742,8 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 					if (view && view->resource && !admission.Enter())
 						return;
 					DX12DrawTextureCaptureUtils::Save(action.resource, view, generation);
+					if (DX12ProfilingHud::IsEnabled())
+						DX12ProfilingHud::AddModOpResourceCopy();
 				} else if (auto *exec = gpu.EnsureExecutor(vm.call)) {
 					exec->ApplyResourceAssignment(action, program.frameLimits.get(), vm);
 				}
