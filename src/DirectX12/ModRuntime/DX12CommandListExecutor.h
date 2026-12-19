@@ -1079,7 +1079,9 @@ public:
 			return;
 		observedDynamicCommandState = true;
 		for (const auto *state : states) {
-			if (state->scissorEnable.has_value())
+			if (state->rasterizerStateMerge.has_value() && !*state->rasterizerStateMerge)
+				draw.scissorEnable = state->scissorEnable.value_or(false);
+			else if (state->scissorEnable.has_value())
 				draw.scissorEnable = state->scissorEnable;
 			if (state->deferToRenderPassEnd)
 				draw.deferToRenderPassEnd = true;
@@ -1111,12 +1113,22 @@ public:
 				if (resolved.iniParamsRootParam != UINT_MAX || resolved.iniParamsTableSlot >= 0)
 					draw.callerIniParams = SnapshotDx12ElementIniParams();
 				for (const auto *state : states) {
-					for (unsigned i = 0; i < draw.blendFactor.size(); ++i) {
-						if (state->blendFactorMask & (1u << i))
-							draw.blendFactor[i] = state->blendFactor[i];
+					if (state->blendStateMerge.has_value() && !*state->blendStateMerge) {
+						for (unsigned i = 0; i < draw.blendFactor.size(); ++i) {
+							draw.blendFactor[i] = (state->blendFactorMask & (1u << i)) ?
+								state->blendFactor[i] : 0.0f;
+						}
+						draw.blendFactorMask = 0xFu;
+					} else {
+						for (unsigned i = 0; i < draw.blendFactor.size(); ++i) {
+							if (state->blendFactorMask & (1u << i))
+								draw.blendFactor[i] = state->blendFactor[i];
+						}
+						draw.blendFactorMask |= state->blendFactorMask;
 					}
-					draw.blendFactorMask |= state->blendFactorMask;
-					if (state->stencilRef)
+					if (state->depthStencilStateMerge.has_value() && !*state->depthStencilStateMerge)
+						draw.stencilRef = state->stencilRef.value_or(0u);
+					else if (state->stencilRef)
 						draw.stencilRef = state->stencilRef;
 				}
 				if (mDynamicBlendFactorMask) {

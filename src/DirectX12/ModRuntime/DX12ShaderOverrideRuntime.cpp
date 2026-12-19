@@ -3079,10 +3079,18 @@ bool DX12CommandListExecutor::PrepareGameShader(const Bunny::DX12CustomShaderEle
 			draw.sampler0IsComparison = resolved.sampler0IsComparison;
 			if (resolved.iniParamsRootParam != UINT_MAX || resolved.iniParamsTableSlot >= 0)
 				draw.callerIniParams = SnapshotDx12ElementIniParams();
-			draw.blendFactor = spec.blendFactor;
-			draw.blendFactorMask = spec.blendFactorMask;
-			draw.stencilRef = spec.stencilRef;
-			draw.scissorEnable = spec.scissorEnable;
+			if (spec.blendStateMerge.has_value() && !*spec.blendStateMerge) {
+				for (unsigned i = 0; i < draw.blendFactor.size(); ++i)
+					draw.blendFactor[i] = (spec.blendFactorMask & (1u << i)) ? spec.blendFactor[i] : 0.0f;
+				draw.blendFactorMask = 0xFu;
+			} else {
+				draw.blendFactor = spec.blendFactor;
+				draw.blendFactorMask = spec.blendFactorMask;
+			}
+			draw.stencilRef = (spec.depthStencilStateMerge.has_value() && !*spec.depthStencilStateMerge) ?
+				spec.stencilRef.value_or(0u) : spec.stencilRef;
+			draw.scissorEnable = (spec.rasterizerStateMerge.has_value() && !*spec.rasterizerStateMerge) ?
+				spec.scissorEnable.value_or(false) : spec.scissorEnable;
 			invocation.draws.push_back(std::move(draw));
 		}
 	};

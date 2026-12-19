@@ -10363,6 +10363,177 @@ void TestH731HashAndTrackingFixesParity(ID3D12Device *device)
 	std::printf("PASS parity-h7-31-hash-and-tracking-fixes\n");
 }
 
+void TestH732CustomShaderStateMergeParity(ID3D12Device *device)
+{
+	H7GpuContext ctx(device);
+	const auto dir = std::filesystem::temp_directory_path() / "pb_dx12_h7_32_state_merge";
+	std::error_code ec;
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+	const auto iniPath = dir / "d3dx.ini";
+
+	const auto vs = CompileH7Shader(
+		"float4 main(uint id : SV_VertexID) : SV_Position {\n"
+		"  float2 p[3] = { float2(-1,-1), float2(-1,3), float2(3,-1) };\n"
+		"  return float4(p[id], 0.5, 1.0);\n"
+		"}\n", "main", "vs_5_0");
+	const auto psWhite = CompileH7Shader(
+		"float4 main() : SV_Target { return float4(1, 1, 1, 1); }\n", "main", "ps_5_0");
+	const uint64_t psHash = DX12ModHashShaderBytecode(psWhite->GetBufferPointer(), psWhite->GetBufferSize());
+
+	D3D12_ROOT_SIGNATURE_DESC rsDesc{};
+	rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+	ComPtr<ID3DBlob> rsBlob, rsErr;
+	H7CheckHr(D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, &rsErr), "H7-32 serialize RS");
+	ComPtr<ID3D12RootSignature> rs;
+	H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(), IID_PPV_ARGS(&rs)), "H7-32 create RS");
+
+	// RT (4x4 RGBA8) + DSV (4x4 D24S8)
+	auto rt = CreateH7Texture2D(ctx.wrappedDevice.Get(), 4, 4, DXGI_FORMAT_R8G8B8A8_UNORM,
+		D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+	auto dsvTex = CreateH7Texture2D(ctx.wrappedDevice.Get(), 4, 4, DXGI_FORMAT_D24_UNORM_S8_UINT,
+		D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+	D3D12_DESCRIPTOR_HEAP_DESC rtvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	D3D12_DESCRIPTOR_HEAP_DESC dsvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	ComPtr<ID3D12DescriptorHeap> rtvHeap, dsvHeap;
+	H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHd, IID_PPV_ARGS(&rtvHeap)), "H7-32 rtvHeap");
+	H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&dsvHd, IID_PPV_ARGS(&dsvHeap)), "H7-32 dsvHeap");
+	const auto rtvH = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+	const auto dsvH = dsvHeap->GetCPUDescriptorHandleForHeapStart();
+	ctx.wrappedDevice->CreateRenderTargetView(rt.Get(), nullptr, rtvH);
+	ctx.wrappedDevice->CreateDepthStencilView(dsvTex.Get(), nullptr, dsvH);
+
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+	pd.pRootSignature = rs.Get();
+	pd.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
+	pd.PS = { psWhite->GetBufferPointer(), psWhite->GetBufferSize() };
+	pd.BlendState.RenderTarget[0].BlendEnable = TRUE;
+	pd.BlendState.RenderTarget[0].SrcBlend = D3D12_BLEND_BLEND_FACTOR;
+	pd.BlendState.RenderTarget[0].DestBlend = D3D12_BLEND_ZERO;
+	pd.BlendState.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD;
+	pd.BlendState.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ONE;
+	pd.BlendState.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_ZERO;
+	pd.BlendState.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_ADD;
+	pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+	pd.SampleMask = UINT_MAX;
+	pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+	pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+	pd.RasterizerState.DepthClipEnable = TRUE;
+	pd.DepthStencilState.DepthEnable = FALSE;
+	pd.DepthStencilState.StencilEnable = TRUE;
+	pd.DepthStencilState.StencilReadMask = 0xFF;
+	pd.DepthStencilState.StencilWriteMask = 0xFF;
+	pd.DepthStencilState.FrontFace = { D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_EQUAL };
+	pd.DepthStencilState.BackFace = pd.DepthStencilState.FrontFace;
+	pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+	pd.NumRenderTargets = 1;
+	pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+	pd.DSVFormat = DXGI_FORMAT_D24_UNORM_S8_UINT;
+	pd.SampleDesc.Count = 1;
+	ComPtr<ID3D12PipelineState> pso;
+	H7CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso)), "H7-32 create PSO");
+
+	auto readPx = [&](UINT x, UINT y) {
+		ComPtr<ID3D12Resource> rb = CreateH7ReadbackBuffer(ctx.wrappedDevice.Get(), 256);
+		ctx.Reset();
+		D3D12_RESOURCE_BARRIER b{};
+		b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		b.Transition = { rt.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE };
+		ctx.list->ResourceBarrier(1, &b);
+		D3D12_TEXTURE_COPY_LOCATION srcLoc{}, dstLoc{};
+		srcLoc.pResource = rt.Get();
+		srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+		dstLoc.pResource = rb.Get();
+		dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+		dstLoc.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, 1, 1, 1, 256 };
+		D3D12_BOX box{ x, y, 0, x + 1, y + 1, 1 };
+		ctx.list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, &box);
+		std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+		ctx.list->ResourceBarrier(1, &b);
+		ctx.ExecuteAndWait();
+		std::array<uint8_t, 4> px{};
+		void *mapped = nullptr;
+		D3D12_RANGE range{ 0, 4 };
+		H7CheckHr(rb->Map(0, &range, &mapped), "H7-32 map rb");
+		std::memcpy(px.data(), mapped, 4);
+		D3D12_RANGE empty{ 0, 0 };
+		rb->Unmap(0, &empty);
+		return px;
+	};
+
+	auto runCase = [&](const std::string &customSection, const D3D12_RECT &scissor, UINT callerStencilRef, UINT8 clearStencil) {
+		std::ostringstream ini;
+		ini << "[ShaderOverrideH732]\nhash = " << std::hex << psHash << std::dec << "\n"
+			<< "handling = skip\nrun = CustomShaderH732\n"
+			<< "[CustomShaderH732]\n" << customSection << "\ndraw = from_caller\n";
+		WriteH7TextFile(iniPath, ini.str());
+		LoadH7Ini(iniPath, "H7-32 reload");
+		DX12HotPathState::Update();
+
+		const float black[4] = { 0, 0, 0, 0 };
+		const float callerFactor[4] = { 1, 1, 1, 1 };
+		const D3D12_VIEWPORT vp{ 0, 0, 4, 4, 0, 1 };
+		ctx.Reset();
+		ctx.list->ClearRenderTargetView(rtvH, black, 0, nullptr);
+		ctx.list->ClearDepthStencilView(dsvH, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 1.0f, clearStencil, 0, nullptr);
+		ctx.list->OMSetRenderTargets(1, &rtvH, FALSE, &dsvH);
+		ctx.list->RSSetViewports(1, &vp);
+		ctx.list->RSSetScissorRects(1, &scissor);
+		ctx.list->OMSetBlendFactor(callerFactor);
+		ctx.list->OMSetStencilRef(callerStencilRef);
+		ctx.list->SetGraphicsRootSignature(rs.Get());
+		ctx.list->SetPipelineState(pso.Get());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.ExecuteAndWait();
+	};
+
+	// 1. blend_state_merge = false resets unspecified blend_factor channels from caller's 1.0 to 0.0.
+	const D3D12_RECT fullSc{ 0, 0, 4, 4 };
+	runCase("blend_state_merge = true\nblend_factor[0] = 1.0\n", fullSc, 0, 0);
+	const auto pxBlendTrue = readPx(1, 1);
+	H7Require(pxBlendTrue[0] == 255 && pxBlendTrue[1] == 255 && pxBlendTrue[2] == 255,
+		"H7-32 blend_state_merge=true preserved caller blend_factor G/B=1.0");
+
+	runCase("blend_state_merge = false\nblend = ADD BLEND_FACTOR ZERO\nblend_factor[0] = 1.0\n", fullSc, 0, 0);
+	const auto pxBlendFalse = readPx(1, 1);
+	H7Require(pxBlendFalse[0] == 255 && pxBlendFalse[1] == 0 && pxBlendFalse[2] == 0,
+		"H7-32 blend_state_merge=false reset unspecified blend_factor G/B channels to 0.0");
+
+	// 2. depth_stencil_state_merge = false resets stencil_ref from caller's 7 to 0.
+	runCase("depth_stencil_state_merge = true\ndepth_enable = false\n", fullSc, 7, 0);
+	const auto pxDsTrue = readPx(1, 1);
+	H7Require(pxDsTrue[0] == 0 && pxDsTrue[1] == 0 && pxDsTrue[2] == 0,
+		"H7-32 depth_stencil_state_merge=true preserved caller stencil_ref=7 (EQUAL against 0 rejected)");
+
+	runCase("depth_stencil_state_merge = false\ndepth_enable = false\nstencil_enable = true\n"
+		"stencil_front = EQUAL KEEP KEEP KEEP\nstencil_back = EQUAL KEEP KEEP KEEP\n", fullSc, 7, 0);
+	const auto pxDsFalse = readPx(1, 1);
+	H7Require(pxDsFalse[0] == 255 && pxDsFalse[1] == 255 && pxDsFalse[2] == 255,
+		"H7-32 depth_stencil_state_merge=false reset stencil_ref to 0 (EQUAL against 0 passed)");
+
+	// 3. rasterizer_state_merge = false resets scissor_enable to false (disabling caller's tight 1x1 scissor).
+	const D3D12_RECT tightSc{ 0, 0, 1, 1 };
+	runCase("rasterizer_state_merge = true\ncull = none\n", tightSc, 0, 0);
+	const auto pxRsTrue = readPx(3, 3);
+	H7Require(pxRsTrue[0] == 0 && pxRsTrue[1] == 0 && pxRsTrue[2] == 0,
+		"H7-32 rasterizer_state_merge=true preserved caller 1x1 scissor rect (pixel 3,3 clipped)");
+
+	runCase("rasterizer_state_merge = false\ncull = none\n", tightSc, 0, 0);
+	const auto pxRsFalse = readPx(3, 3);
+	H7Require(pxRsFalse[0] == 255 && pxRsFalse[1] == 255 && pxRsFalse[2] == 255,
+		"H7-32 rasterizer_state_merge=false reset scissor_enable=false (pixel 3,3 rendered)");
+
+	ctx.DumpDebugMessages();
+	H7Require(ctx.debugErrorCount == 0, "H7-32 WARP state merge test had 0 debug errors");
+
+	ReloadEmptyH7Ini(dir);
+	DX12HotPathState::Update();
+	std::filesystem::remove_all(dir, ec);
+	std::printf("PASS parity-h7-32-customshader-state-merge\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -10530,6 +10701,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-31-hash-and-tracking-fixes") == 0) {
 		TestH731HashAndTrackingFixesParity(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-32-customshader-state-merge") == 0) {
+		TestH732CustomShaderStateMergeParity(device);
 		return true;
 	}
 	return false;

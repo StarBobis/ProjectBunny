@@ -1391,10 +1391,9 @@ bool DX12ModRecordPresentOverlay(
 		commandList->SetGraphicsRootSignature(activeRoot);
 		commandList->SetGraphicsRootDescriptorTable(0, boundTableGpu);
 		commandList->SetPipelineState(pipeline.state);
-		if (spec.blendFactorMask)
-			commandList->OMSetBlendFactor(spec.blendFactor.data());
-		if (spec.stencilRef)
-			commandList->OMSetStencilRef(*spec.stencilRef);
+		constexpr float kDefaultBlendFactor[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+		commandList->OMSetBlendFactor(spec.blendFactorMask ? spec.blendFactor.data() : kDefaultBlendFactor);
+		commandList->OMSetStencilRef(spec.stencilRef.value_or(0u));
 		const D3D12_PRIMITIVE_TOPOLOGY topology =
 			Bunny::DX12CustomShaderPipelineAssembler::TopologyForBind(
 				spec.topology, spec.patchControlPoints);
