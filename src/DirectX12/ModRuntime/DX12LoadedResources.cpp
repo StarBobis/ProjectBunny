@@ -1240,7 +1240,8 @@ DX12NamedTextureResult DX12DrawTextureCaptureUtils::ReadNamedView(ID3D12Device *
 	if (!consistent)
 		return DX12NamedTextureResult::Unavailable;
 	if (view)
-		return !device || view->device == device ? DX12NamedTextureResult::Resolved : DX12NamedTextureResult::Unavailable;
+		return !device || DX12Wrapper::Unwrap(view->device) == DX12Wrapper::Unwrap(device) ?
+			DX12NamedTextureResult::Resolved : DX12NamedTextureResult::Unavailable;
 	if ((fileTexture || persistentRwTexture) && device) {
 		DX12DdsTextureLoadUtils::EnsureResidentTexture(device, name, false, &view);
 		if (view && properties) {
@@ -1251,7 +1252,7 @@ DX12NamedTextureResult DX12DrawTextureCaptureUtils::ReadNamedView(ID3D12Device *
 			if (!same)
 				return DX12NamedTextureResult::Unavailable;
 		}
-		if ((view && view->device != device) || (!view && persistentRwTexture))
+		if ((view && DX12Wrapper::Unwrap(view->device) != DX12Wrapper::Unwrap(device)) || (!view && persistentRwTexture))
 			return DX12NamedTextureResult::Unavailable;
 		return view ? DX12NamedTextureResult::Resolved : DX12NamedTextureResult::MissingFile;
 	}
@@ -2492,6 +2493,211 @@ bool DX12EnsureNamedStreamOutputBuffer(ID3D12Device *device, const std::wstring 
 	return true;
 }
 
+namespace {
+struct DX12DynamicSoCounterEntry
+{
+	ID3D12Device *device = nullptr;
+	D3D12_GPU_VIRTUAL_ADDRESS baseVa = 0;
+	UINT64 byteWidth = 0;
+	UINT64 generation = 0;
+	Microsoft::WRL::ComPtr<ID3D12Resource> counter;
+};
+
+std::mutex gDynamicSoCounterMutex;
+std::vector<DX12DynamicSoCounterEntry> gDynamicSoCounters;
+} // namespace
+
+bool DX12CreateTypedRtvForResource(ID3D12Device *device, ID3D12Resource *resource,
+	D3D12_CPU_DESCRIPTOR_HANDLE &outRtv, Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> &outHeap,
+	DXGI_FORMAT preferredFormat)
+{
+	outRtv = {};
+	outHeap.Reset();
+	if (!device || !resource)
+		return false;
+	auto *rawDev = static_cast<ID3D12Device *>(DX12Wrapper::Unwrap(device));
+	auto *rawRes = DX12WrapperRuntimeUtils::UnwrapResource(resource);
+	if (!rawDev || !rawRes)
+		return false;
+	const auto desc = rawRes->GetDesc();
+	if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
+		!(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET))
+		return false;
+	Microsoft::WRL::ComPtr<ID3D12Device> owner;
+	if (FAILED(rawRes->GetDevice(IID_PPV_ARGS(&owner))) ||
+		DX12Wrapper::Unwrap(owner.Get()) != rawDev)
+		return false;
+	const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
+	if (FAILED(rawDev->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&heap))) || !heap)
+		return false;
+	const auto isDepthOnlyFmt = [](DXGI_FORMAT f) {
+		return f == DXGI_FORMAT_D16_UNORM || f == DXGI_FORMAT_D24_UNORM_S8_UINT ||
+			f == DXGI_FORMAT_D32_FLOAT || f == DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+	};
+	DXGI_FORMAT typedFmt = ResolveTypedRtvFormat(desc.Format);
+	if (preferredFormat != DXGI_FORMAT_UNKNOWN && !isDepthOnlyFmt(preferredFormat) &&
+		!DirectX::IsTypeless(preferredFormat) &&
+		DirectX::MakeTypeless(preferredFormat) == DirectX::MakeTypeless(desc.Format))
+		typedFmt = preferredFormat;
+	const auto cpu = heap->GetCPUDescriptorHandleForHeapStart();
+	if (typedFmt != desc.Format && typedFmt != DXGI_FORMAT_UNKNOWN) {
+		D3D12_RENDER_TARGET_VIEW_DESC rtvDesc{};
+		rtvDesc.Format = typedFmt;
+		if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D) {
+			rtvDesc.ViewDimension = desc.DepthOrArraySize > 1 ?
+				D3D12_RTV_DIMENSION_TEXTURE1DARRAY : D3D12_RTV_DIMENSION_TEXTURE1D;
+			if (rtvDesc.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE1DARRAY)
+				rtvDesc.Texture1DArray.ArraySize = desc.DepthOrArraySize;
+		} else if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
+			rtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE3D;
+			rtvDesc.Texture3D.WSize = desc.DepthOrArraySize;
+		} else {
+			rtvDesc.ViewDimension = desc.SampleDesc.Count > 1
+				? (desc.DepthOrArraySize > 1 ? D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY : D3D12_RTV_DIMENSION_TEXTURE2DMS)
+				: (desc.DepthOrArraySize > 1 ? D3D12_RTV_DIMENSION_TEXTURE2DARRAY : D3D12_RTV_DIMENSION_TEXTURE2D);
+			if (rtvDesc.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2DARRAY)
+				rtvDesc.Texture2DArray.ArraySize = desc.DepthOrArraySize;
+			else if (rtvDesc.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY)
+				rtvDesc.Texture2DMSArray.ArraySize = desc.DepthOrArraySize;
+		}
+		rawDev->CreateRenderTargetView(rawRes, &rtvDesc, cpu);
+	} else {
+		rawDev->CreateRenderTargetView(rawRes, nullptr, cpu);
+	}
+	outRtv = cpu;
+	outHeap = std::move(heap);
+	return true;
+}
+
+bool DX12CreateTypedDsvForResource(ID3D12Device *device, ID3D12Resource *resource,
+	D3D12_CPU_DESCRIPTOR_HANDLE &outDsv, Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> &outHeap,
+	DXGI_FORMAT preferredFormat)
+{
+	outDsv = {};
+	outHeap.Reset();
+	if (!device || !resource)
+		return false;
+	auto *rawDev = static_cast<ID3D12Device *>(DX12Wrapper::Unwrap(device));
+	auto *rawRes = DX12WrapperRuntimeUtils::UnwrapResource(resource);
+	if (!rawDev || !rawRes)
+		return false;
+	const auto desc = rawRes->GetDesc();
+	if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
+		desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ||
+		!(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
+		return false;
+	Microsoft::WRL::ComPtr<ID3D12Device> owner;
+	if (FAILED(rawRes->GetDevice(IID_PPV_ARGS(&owner))) ||
+		DX12Wrapper::Unwrap(owner.Get()) != rawDev)
+		return false;
+	const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
+	if (FAILED(rawDev->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&heap))) || !heap)
+		return false;
+	const auto isValidDsvFormat = [](DXGI_FORMAT f) {
+		return f == DXGI_FORMAT_D16_UNORM || f == DXGI_FORMAT_D24_UNORM_S8_UINT ||
+			f == DXGI_FORMAT_D32_FLOAT || f == DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+	};
+	D3D12_DEPTH_STENCIL_VIEW_DESC dsvDesc{};
+	switch (desc.Format) {
+	case DXGI_FORMAT_R16_TYPELESS:
+	case DXGI_FORMAT_R16_UNORM:
+		dsvDesc.Format = DXGI_FORMAT_D16_UNORM; break;
+	case DXGI_FORMAT_R24G8_TYPELESS:
+	case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+	case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
+		dsvDesc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT; break;
+	case DXGI_FORMAT_R32G8X24_TYPELESS:
+	case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+	case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
+		dsvDesc.Format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT; break;
+	case DXGI_FORMAT_R32_TYPELESS:
+	case DXGI_FORMAT_R32_FLOAT:
+		dsvDesc.Format = DXGI_FORMAT_D32_FLOAT; break;
+	default:
+		dsvDesc.Format = desc.Format; break;
+	}
+	if (isValidDsvFormat(preferredFormat) &&
+		DirectX::MakeTypeless(preferredFormat) == DirectX::MakeTypeless(desc.Format))
+		dsvDesc.Format = preferredFormat;
+	if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D) {
+		if (desc.DepthOrArraySize > 1) {
+			dsvDesc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE1DARRAY;
+			dsvDesc.Texture1DArray.ArraySize = desc.DepthOrArraySize;
+		} else {
+			dsvDesc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE1D;
+		}
+	} else if (desc.SampleDesc.Count > 1) {
+		if (desc.DepthOrArraySize > 1) {
+			dsvDesc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY;
+			dsvDesc.Texture2DMSArray.ArraySize = desc.DepthOrArraySize;
+		} else {
+			dsvDesc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMS;
+		}
+	} else if (desc.DepthOrArraySize > 1) {
+		dsvDesc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
+		dsvDesc.Texture2DArray.ArraySize = desc.DepthOrArraySize;
+	} else {
+		dsvDesc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+	}
+	const auto cpu = heap->GetCPUDescriptorHandleForHeapStart();
+	rawDev->CreateDepthStencilView(rawRes, &dsvDesc, cpu);
+	outDsv = cpu;
+	outHeap = std::move(heap);
+	return true;
+}
+
+bool DX12EnsureStreamOutputCounterForBuffer(ID3D12Device *device, ID3D12Resource *buffer,
+	Microsoft::WRL::ComPtr<ID3D12Resource> &outCounter)
+{
+	outCounter.Reset();
+	if (!device || !buffer)
+		return false;
+	const auto desc = buffer->GetDesc();
+	if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || !desc.Width)
+		return false;
+	const D3D12_GPU_VIRTUAL_ADDRESS baseVa = buffer->GetGPUVirtualAddress();
+	if (!baseVa)
+		return false;
+	auto *rawDev = static_cast<ID3D12Device *>(DX12Wrapper::Unwrap(device));
+	const UINT64 gen = DX12ModGetReloadGenerationFast();
+	{
+		std::lock_guard lock(gDynamicSoCounterMutex);
+		std::erase_if(gDynamicSoCounters, [gen](const DX12DynamicSoCounterEntry &e) {
+			return e.generation != gen;
+		});
+		for (const auto &e : gDynamicSoCounters) {
+			if (e.device == rawDev && e.baseVa == baseVa && e.byteWidth == desc.Width && e.counter) {
+				outCounter = e.counter;
+				return true;
+			}
+		}
+	}
+	D3D12_HEAP_PROPERTIES defaultHeap{ D3D12_HEAP_TYPE_DEFAULT };
+	defaultHeap.CreationNodeMask = defaultHeap.VisibleNodeMask = 1;
+	D3D12_RESOURCE_DESC counterDesc{};
+	counterDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+	counterDesc.Width = 256;
+	counterDesc.Height = 1;
+	counterDesc.DepthOrArraySize = 1;
+	counterDesc.MipLevels = 1;
+	counterDesc.SampleDesc.Count = 1;
+	counterDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+	Microsoft::WRL::ComPtr<ID3D12Resource> counter;
+	if (FAILED(rawDev->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &counterDesc,
+			D3D12_RESOURCE_STATE_STREAM_OUT, nullptr, IID_PPV_ARGS(&counter))) || !counter)
+		return false;
+	{
+		std::lock_guard lock(gDynamicSoCounterMutex);
+		if (gDynamicSoCounters.size() >= 128)
+			gDynamicSoCounters.erase(gDynamicSoCounters.begin());
+		gDynamicSoCounters.push_back({ rawDev, baseVa, desc.Width, gen, counter });
+	}
+	outCounter = std::move(counter);
+	return true;
+}
+
 bool DX12FindNamedStreamOutputCounter(D3D12_GPU_VIRTUAL_ADDRESS bufferVa,
 	Microsoft::WRL::ComPtr<ID3D12Resource> &outCounter, UINT64 &outCounterOffset)
 {
@@ -2511,7 +2717,18 @@ bool DX12FindNamedStreamOutputCounter(D3D12_GPU_VIRTUAL_ADDRESS bufferVa,
 		}
 	}
 	ReleaseSRWLockShared(&gModLock);
-	return found;
+	if (found)
+		return true;
+	const UINT64 gen = DX12ModGetReloadGenerationFast();
+	std::lock_guard lock(gDynamicSoCounterMutex);
+	for (const auto &e : gDynamicSoCounters) {
+		if (e.generation == gen && e.counter && bufferVa >= e.baseVa && bufferVa < e.baseVa + e.byteWidth) {
+			outCounter = e.counter;
+			outCounterOffset = 0;
+			return true;
+		}
+	}
+	return false;
 }
 
 void DX12ZeroStreamOutputCounter(ID3D12GraphicsCommandList *list, ID3D12Resource *counter)

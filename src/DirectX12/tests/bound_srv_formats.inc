@@ -886,7 +886,7 @@ void TestBoundSrvProperties(ID3D12Device *device)
 			"[ResourcePending]\ntype=Buffer\nformat=R32_UINT\narray=128\n", DX12_MOD_HOT_COMPUTE_SRV_PROPERTY, false);
 		bindOutputs();
 		outputList->Dispatch(1, 1, 1);
-		Require(value(L"$probe") == -12, "pending output and explicit null hide the native slot without replay");
+		Require(value(L"$probe") == 5118, "pending output reports assigned resource size (512) and explicit null hides the native slot without replay");
 		checkOutput(L"cs-u0->size", 256);
 		// A pending assignment can be inspected without executing a replay.
 		// The logical result alone cannot establish which address the GPU used.
@@ -894,7 +894,7 @@ void TestBoundSrvProperties(ID3D12Device *device)
 			"[ResourcePending]\ntype=Buffer\nstride=4\narray=128\n", DX12_MOD_HOT_COMPUTE_SRV_PROPERTY, false);
 		bindOutputs();
 		outputList->Dispatch(1, 1, 1);
-		Require(value(L"$probe") == -12, "pending root assignments mask the original without changing it");
+		Require(value(L"$probe") == 5118, "pending root assignments report assigned resource size (512) and mask the original without changing it");
 		checkOutput(L"cs-u63->size", 256);
 		reload("1", 0);
 		reload("cs-u0->format || cs-u63->size", DX12_MOD_HOT_COMPUTE_SRV_PROPERTY);

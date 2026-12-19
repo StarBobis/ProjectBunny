@@ -1423,6 +1423,10 @@ inline bool MigotoCommandListParser::ParseTarget(
 			target->kind = CommandListTargetKind::CursorColor;
 			return true;
 		}
+		if (value == L"this") {
+			target->kind = CommandListTargetKind::This;
+			return true;
+		}
 	}
 
 	uint32_t slot = 0;

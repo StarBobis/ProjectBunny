@@ -2663,10 +2663,18 @@ public:
 					std::array<D3D12_STREAM_OUTPUT_BUFFER_VIEW, D3D12_SO_BUFFER_SLOT_COUNT> mergedSo{};
 					if (mutState)
 						std::copy_n(mutState->streamOutputViews, D3D12_SO_BUFFER_SLOT_COUNT, mergedSo.begin());
+					std::vector<D3D12_RESOURCE_BARRIER> soBarriers;
 					for (UINT slot = 0; slot < D3D12_SO_BUFFER_SLOT_COUNT; ++slot) {
 						if (!(ov.slotMask & (1u << slot)))
 							continue;
 						mergedSo[slot] = ov.views[slot];
+						if (ov.resources[slot] && ov.restoreStates[slot] != D3D12_RESOURCE_STATE_STREAM_OUT) {
+							D3D12_RESOURCE_BARRIER b{};
+							b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+							b.Transition = { ov.resources[slot].Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+								ov.restoreStates[slot], D3D12_RESOURCE_STATE_STREAM_OUT };
+							soBarriers.push_back(b);
+						}
 						if (mutState) {
 							mutState->streamOutputViews[slot] = ov.views[slot];
 							if (ov.views[slot].BufferLocation)
@@ -2675,13 +2683,18 @@ public:
 								mutState->streamOutputMask &= ~(1u << slot);
 							if (ov.resources[slot])
 								DX12RetainRecordedPipelineObject(commandList, mutState, ov.resources[slot].Get());
-							if (ov.counterResources[slot])
+							if (ov.counterResources[slot]) {
 								DX12RetainRecordedPipelineObject(commandList, mutState, ov.counterResources[slot].Get());
+								if (!mutState->inRenderPass)
+									DX12ZeroStreamOutputCounter(commandList, ov.counterResources[slot].Get());
+							}
 							if (ov.views[slot].BufferLocation && ov.views[slot].BufferFilledSizeLocation)
 								mutState->soFilledSizeByBufferVa[ov.views[slot].BufferLocation] = ov.views[slot].BufferFilledSizeLocation;
 						}
 					}
 					DX12InternalReplayScope replay;
+					if (!soBarriers.empty())
+						commandList->ResourceBarrier(static_cast<UINT>(soBarriers.size()), soBarriers.data());
 					commandList->SOSetTargets(0, D3D12_SO_BUFFER_SLOT_COUNT, mergedSo.data());
 				}
 			}

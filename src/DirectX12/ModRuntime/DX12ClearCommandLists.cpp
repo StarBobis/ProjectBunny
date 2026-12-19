@@ -115,7 +115,9 @@ void ResolveClearViewSummary(
 {
 	summary = {};
 	hasSummary = false;
-	if (cpuHandle.ptr != 0 && DX12FindDescriptorSummaryByCpuHandle(cpuHandle.ptr, &summary))
+	if (cpuHandle.ptr != 0 &&
+		(DX12FindDescriptorSummaryByCpuHandle(cpuHandle.ptr, &summary) ||
+		 DX12LookupLightOutputView(cpuHandle.ptr, &summary)))
 		hasSummary = true;
 	if (uavResource) {
 		if (!summary.resource)
@@ -324,8 +326,10 @@ void RunClearEventPhase(DX12ClearEventInvocation &inv, bool post, bool &skip)
 				auto *invocation = const_cast<DX12ClearEventInvocation *>(static_cast<const DX12ClearEventInvocation *>(ctx));
 				if (view == migoto::BoundView::Srv)
 					return DX12BoundSrvProperty(invocation->commandList, stage, slot, property);
+				auto *exec = invocation->executor.get();
 				static const DX12DispatchSlotMap emptySlots;
-				return DX12BoundCbvOrUavProperty(invocation->EnsureDevice(), invocation->commandList, stage, slot, property, view, emptySlots);
+				return DX12BoundCbvOrUavProperty(invocation->EnsureDevice(), invocation->commandList, stage, slot, property, view,
+					exec ? exec->mComputeResources : emptySlots, exec ? exec->mComputeSession.get() : nullptr);
 			};
 			vm.textureFilter = [](void *ctx, MigotoCommandVmUtils::SrvStage stage, unsigned slot, bool candidateOnly) {
 				auto *invocation = static_cast<DX12ClearEventInvocation *>(ctx);
@@ -414,8 +418,8 @@ void RunClearEventPhase(DX12ClearEventInvocation &inv, bool post, bool &skip)
 			} else {
 				auto &executor = inv.EnsureExecutor(vm.call);
 				inv.dummyReplacement.skip = false;
-				const bool explicitPostBoth = post && action.phase == Bunny::CommandListActionPhase::PostOnly;
-				const bool completed = executor.RunCheckTextureOverrideAction(action, 1, post, explicitPostBoth);
+				const bool explicitBoth = action.phase != Bunny::CommandListActionPhase::Default;
+				const bool completed = executor.RunCheckTextureOverrideAction(action, 1, post, explicitBoth);
 				if (!post && inv.dummyReplacement.skip)
 					skip = true;
 				if (!completed)
@@ -444,7 +448,7 @@ void RunClearEventPhase(DX12ClearEventInvocation &inv, bool post, bool &skip)
 			DX12ThisTargetInfo thisInfo{};
 			const bool hasThis = FillClearThisTarget(inv, retained, thisInfo);
 			DX12StoreBufferFloat(executor.mDevice, inv.commandList, executor.mComputeSession.get(), inv.generation,
-				vm, action, hasThis ? &thisInfo : nullptr);
+				vm, action, hasThis ? &thisInfo : nullptr, &executor.mComputeResources);
 			break;
 		}
 		case Kind::ClearUav: {
@@ -456,8 +460,24 @@ void RunClearEventPhase(DX12ClearEventInvocation &inv, bool post, bool &skip)
 			break;
 		}
 		case Kind::ResourceAssignment:
-			if (inv.generation == DX12ModGetReloadGenerationFast())
-				inv.EnsureExecutor(vm.call).ApplyResourceAssignment(action, programs.frameLimits.get(), vm);
+			if (inv.generation == DX12ModGetReloadGenerationFast()) {
+				auto &executor = inv.EnsureExecutor(vm.call);
+				Microsoft::WRL::ComPtr<ID3D12Resource> retained;
+				DX12ThisTargetInfo thisInfo{};
+				const bool hasThis = FillClearThisTarget(inv, retained, thisInfo);
+				DX12TextureOverrideMatch clearThisMatch;
+				if (hasThis && retained) {
+					clearThisMatch.thisResource = retained;
+					clearThisMatch.thisFormat = thisInfo.viewFormat;
+					clearThisMatch.thisExtraBindFlags = thisInfo.extraBindFlags;
+					clearThisMatch.matchedHash = thisInfo.huntHash;
+				}
+				const DX12TextureOverrideMatch *prevThis = executor.mCurrentThisMatch;
+				if (hasThis && retained)
+					executor.mCurrentThisMatch = &clearThisMatch;
+				executor.ApplyResourceAssignment(action, programs.frameLimits.get(), vm);
+				executor.mCurrentThisMatch = prevThis;
+			}
 			break;
 		case Kind::SetConstantBuffer:
 		case Kind::SetShaderResource:

@@ -1543,6 +1543,22 @@ public:
 		return true;
 	}
 
+	bool WaitForLastSubmit()
+	{
+		if (!mFence)
+			return false;
+		const UINT64 target = mSlots[mCursor].submittedFenceValue;
+		if (!target || mFence->GetCompletedValue() >= target)
+			return true;
+		HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+		if (!event)
+			return false;
+		const bool ok = SUCCEEDED(mFence->SetEventOnCompletion(target, event)) &&
+			WaitForSingleObject(event, kSlotWaitMs) == WAIT_OBJECT_0;
+		CloseHandle(event);
+		return ok;
+	}
+
 private:
 	static constexpr UINT kModSlots = DX12CustomShaderTableHeap::kHeapSlots;
 	static constexpr UINT kSlots = 2 * kModSlots;

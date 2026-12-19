@@ -215,7 +215,8 @@ UINT64 DX12CustomComputeBufferSnapshotSize(ID3D12GraphicsCommandList *commandLis
 float DX12ViewProperty(ID3D12Resource *resource, DXGI_FORMAT format, migoto::ResourceProperty property, UINT structureStride = 0);
 uint32_t DX12InferD3D11BindFlags(ID3D12Resource *resource, uint32_t extraFlags = 0);
 float DX12BoundCbvOrUavProperty(ID3D12Device *device, ID3D12GraphicsCommandList *list, Bunny::CommandListShaderStage stage,
-	UINT slot, migoto::ResourceProperty property, migoto::BoundView kind, const DX12DispatchSlotMap &assignments);
+	UINT slot, migoto::ResourceProperty property, migoto::BoundView kind, const DX12DispatchSlotMap &assignments,
+	const DX12CustomComputeSession *session = nullptr);
 float DX12BoundSrvProperty(ID3D12GraphicsCommandList *list, Bunny::CommandListShaderStage stage, UINT slot, migoto::ResourceProperty property);
 float DX12AssignedComputeSrvProperty(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	const DX12CustomComputeSession *session, const DX12ComputeResourceRef &reference, migoto::ResourceProperty property, UINT callerSlot = UINT_MAX);

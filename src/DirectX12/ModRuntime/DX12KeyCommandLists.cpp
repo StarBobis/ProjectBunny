@@ -86,6 +86,47 @@ private:
 };
 } // namespace
 
+namespace {
+std::wstring ResolveKeyPresentBinding(const std::wstring &resource)
+{
+	auto name = gResourceAliases.Resolve(Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(resource));
+	if (!_wcsicmp(name.c_str(), L"null"))
+		name.clear();
+	return name;
+}
+
+template<typename T>
+void BindKeyPresentSlot(std::vector<std::pair<UINT, T>> &slots, UINT slot, T value)
+{
+	auto found = std::find_if(slots.begin(), slots.end(), [slot](const auto &item) { return item.first == slot; });
+	if (value == T{}) {
+		if (found != slots.end())
+			slots.erase(found);
+	} else if (found == slots.end()) {
+		slots.emplace_back(slot, std::move(value));
+	} else {
+		found->second = std::move(value);
+	}
+}
+
+bool IsKeyStandaloneGraphicsElement(const Bunny::DX12CustomShaderElementSpec &spec)
+{
+	if (spec.callerGraphics || !spec.hasStage[0] || !_wcsicmp(spec.stageFiles[0].c_str(), L"null"))
+		return false;
+	if (spec.hasStage[5] && _wcsicmp(spec.stageFiles[5].c_str(), L"null"))
+		return false;
+	const bool hasPs = spec.hasStage[4] && _wcsicmp(spec.stageFiles[4].c_str(), L"null");
+	return hasPs || spec.HasStreamOutputConfig();
+}
+
+bool IsKeyGraphicsDraw(Bunny::CommandListActionKind kind)
+{
+	using Kind = Bunny::CommandListActionKind;
+	return kind == Kind::Draw || kind == Kind::DrawAuto || kind == Kind::DrawIndexed || kind == Kind::DrawIndexedAuto ||
+		Bunny::IsIndirectGraphicsDraw(kind);
+}
+} // namespace
+
 Bunny::CpuCommandLists BuildKeyCommandLists(const Bunny::IniDocument &ini,
 	const std::vector<Bunny::MigotoKeyBindingUtils::Binding> &bindings, const Bunny::Presets &presets)
 {
@@ -95,16 +136,6 @@ Bunny::CpuCommandLists BuildKeyCommandLists(const Bunny::IniDocument &ini,
 	for (const auto &[name, preset] : presets)
 		roots.insert(roots.end(), preset.binding.runCommandLists.begin(), preset.binding.runCommandLists.end());
 	auto lists = Bunny::CompileCpuCommandLists(ini, std::move(roots), true);
-	// Input and preset callbacks have no recording context. Do not run part
-	// of a shader body or consume its allowance when its stages need a GPU.
-	std::erase_if(lists, [](const auto &item) {
-		if (!Bunny::IsCpuCustomShader(item.first))
-			return false;
-		const auto setsStage = [](const Bunny::CommandListAction &action) {
-			return action.kind == Bunny::CommandListActionKind::SetShader;
-		};
-		return std::ranges::any_of(item.second.pre, setsStage) || std::ranges::any_of(item.second.post, setsStage);
-	});
 	for (auto &[name, list] : lists) {
 		list.vm.resourceDeclared = DX12NamedResourceDeclared;
 		list.vm.resourceProperty = DX12KeyEvalContext::ResourceProperty;
@@ -120,42 +151,268 @@ Bunny::CpuCommandLists BuildKeyCommandLists(const Bunny::IniDocument &ini,
 
 bool DX12CommandListExecutor::RunKeyCommandPhase(const std::wstring &name, bool post, unsigned depth, IDXGISwapChain *swapChain)
 {
-	Microsoft::WRL::ComPtr<ID3D12Device> device;
-	DX12KeyEvalContext evalCtx(swapChain);
+	DX12ImmediatePresentGpuRunner gpu(swapChain, DX12ModGetReloadGenerationFast());
+	DX12KeyEvalContext evalCtx(gpu.ActiveSwapChain());
 	DX12KeyVmContextScope ctxScope(gKeyCommandLists, &evalCtx);
 	const auto generation = DX12ModGetReloadGenerationFast();
 	const auto *snapshot = LoadCommandExecutionRuntimeSnapshot();
 	const auto *limits = snapshot ? snapshot->frameLimits.get() : nullptr;
-	const auto runChild = [&](const Bunny::CommandListAction &action, bool childPost, const auto &run, MigotoCommandVmUtils::State &vm) {
+	DX12PresentCall gfxBindings;
+	std::vector<DX12ModIaReplacement::CustomElementRecord> drawRecords;
+	const Bunny::DX12CustomShaderElementSpec *activeGraphicsShader = nullptr;
+	bool insideComputeShader = false;
+
+	const auto findCustomSpec = [](const std::wstring &section) -> std::optional<Bunny::DX12CustomShaderElementSpec> {
+		DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+		const auto it = gCustomShaderElements.find(section);
+		std::optional<Bunny::DX12CustomShaderElementSpec> out;
+		if (it != gCustomShaderElements.end())
+			out = it->second;
+		ReleaseSRWLockShared(&gModLock);
+		return out;
+	};
+
+	const auto runChild = [&](const Bunny::CommandListAction &action, bool childPost, const auto &run, MigotoCommandVmUtils::State &vm) -> bool {
 		if (!Bunny::IsCpuCustomShader(action.commandList))
 			return Bunny::RunNamedCpuChild{}(action, childPost, run, vm);
-		const auto shader = Bunny::IniDocumentText::ToLower(action.commandList);
-		if (!gKeyCommandLists.contains(shader))
+		const auto shaderKey = Bunny::IniDocumentText::ToLower(action.commandList);
+		if (!gKeyCommandLists.contains(shaderKey))
 			return true;
-		auto *limit = Bunny::FindCommandFrameLimit(limits, shader);
+		auto *limit = Bunny::FindCommandFrameLimit(limits, shaderKey);
 		if (limit && !limit->Enter())
+			return true;
+		const auto spec = findCustomSpec(action.commandList);
+		if (spec && spec->IsComputeOnly(true)) {
+			if (spec->hasStage[5] && _wcsicmp(spec->stageFiles[5].c_str(), L"null") != 0) {
+				const auto path = Bunny::DX12CustomShaderCompile::ResolveStageFilePath(
+					spec->stageFiles[5], spec->sourceDir, L"");
+				if (!Bunny::DX12CustomShaderCompile::CompileStage(path, 5, nullptr, spec->compileFlags))
+					return true;
+			}
+			if (auto *exec = gpu.EnsureExecutor(vm.call)) {
+				const bool prevCompute = std::exchange(insideComputeShader, true);
+				exec->RunNamedRootBothPhases(action.commandList);
+				insideComputeShader = prevCompute;
+			}
+			return true;
+		}
+		if (spec && IsKeyStandaloneGraphicsElement(*spec)) {
+			if (!gpu.ActiveSwapChain())
+				return true;
+			const auto *prevShader = std::exchange(activeGraphicsShader, &*spec);
+			const bool completed = run(false) && run(true);
+			activeGraphicsShader = prevShader;
+			return completed;
+		}
+		if (spec)
 			return true;
 		return run(false) && run(true);
 	};
-	return Bunny::RunCpuCommandPhase(gKeyCommandLists, name, post,
-		[](const std::wstring &section) { return !IsRegisteredCustomShaderElement(section); },
-		[&](MigotoCommandVmUtils::State &vm, const Bunny::CommandListAction &action) {
-			if (ApplyDx12CommandVmAction(vm, action, false, limits) || action.kind != Bunny::CommandListActionKind::ResourceAssignment)
-				return;
-			const bool readsSource = action.poolReference ? !action.poolReference->source.name.empty() :
-				action.preparedResourceReference && !action.preparedResourceReference->target.empty();
-			if (!device && swapChain && readsSource) {
-				const HRESULT hr = swapChain->GetDevice(IID_PPV_ARGS(&device));
-				if (FAILED(hr) || !device) {
-					device.Reset();
-					DX12_LOG("DX12ResourceAliasDiag",
-						"event=copy_device_unavailable,target=%S,phase=Key,hr=0x%08lx",
-						action.value.c_str(), static_cast<unsigned long>(hr));
-					return;
+
+	const auto apply = [&](MigotoCommandVmUtils::State &vm, const Bunny::CommandListAction &action) {
+		using Kind = Bunny::CommandListActionKind;
+		if (ApplyDx12CommandVmAction(vm, action, false, limits))
+			return;
+		switch (action.kind) {
+		case Kind::ResourceAssignment: {
+			ID3D12Device *dev = evalCtx.EnsureDevice();
+			Bunny::ResourceCopyAdmission admission(limits, action.resource);
+			if (!AssignNamedReference(action, dev, nullptr, nullptr, generation, &admission, &vm)) {
+				if (auto *exec = gpu.EnsureExecutor(vm.call))
+					exec->ApplyResourceAssignment(action, limits, vm);
+				else
+					DX12_LOG("DX12ResourceAliasDiag", "event=unsupported_copy target=%S phase=Key", action.value.c_str());
+			}
+			break;
+		}
+		case Kind::ClearUav:
+			if (auto *exec = gpu.EnsureExecutor(vm.call))
+				exec->ApplyUavClear(action, generation);
+			break;
+		case Kind::StoreBufferFloat:
+			gpu.Flush(true);
+			if (ID3D12Device *dev = gpu.EnsureDevice())
+				DX12StoreBufferFloat(dev, nullptr, nullptr, generation, vm, action);
+			break;
+		case Kind::DumpResource:
+			if (DX12FrameAnalysisState::IsCapturing()) {
+				if (auto *exec = gpu.EnsureExecutor(vm.call))
+					DX12DumpNamedResource(exec->mDevice, exec->mCommandList, exec->mComputeSession.get(), generation, action, &vm);
+			}
+			break;
+		case Kind::SetShaderResource:
+			if (action.target.stage == Bunny::CommandListShaderStage::Compute) {
+				if (auto *exec = gpu.EnsureExecutor(vm.call))
+					exec->ApplyDescriptorTargetAction(action);
+			} else {
+				std::wstring source = Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(action.resource);
+				if (action.poolReference) {
+					std::wstring slotName;
+					if (DX12ResolveGeneralPoolSlotName(action.poolReference->source, action.iniNamespace, vm, generation, false, false, slotName))
+						source = std::move(slotName);
+				}
+				const auto loweredSource = Bunny::IniDocumentText::ToLower(source);
+				std::shared_ptr<const DX12TextureView> view;
+				if (loweredSource == L"bb" || loweredSource == L"r_bb" || loweredSource == L"f_bb") {
+					const DX12BackBufferSelect select =
+						loweredSource == L"r_bb" ? DX12BackBufferSelect::Real :
+						loweredSource == L"f_bb" ? DX12BackBufferSelect::Fake :
+						DX12BackBufferSelect::Active;
+					view = DX12DrawTextureCaptureUtils::ReadBackBuffer(evalCtx.EnsureDevice(), nullptr, generation, false, select);
+				} else {
+					const auto resName = gResourceAliases.Resolve(source);
+					if (!resName.empty() && DX12DrawTextureCaptureUtils::ReadNamedView(evalCtx.EnsureDevice(), nullptr, nullptr, resName, view)
+						!= DX12NamedTextureResult::Resolved)
+						view.reset();
+				}
+				if (view || !action.preserveSrvOnNull || !_wcsicmp(source.c_str(), L"null"))
+					BindKeyPresentSlot(gfxBindings.pixelTextures, action.target.slot, std::move(view));
+			}
+			break;
+		case Kind::SetConstantBuffer:
+			if (action.target.stage == Bunny::CommandListShaderStage::Compute) {
+				if (auto *exec = gpu.EnsureExecutor(vm.call))
+					exec->ApplyDescriptorTargetAction(action);
+			} else {
+				BindKeyPresentSlot(gfxBindings.constantBuffers, action.target.slot, ResolveKeyPresentBinding(action.resource));
+			}
+			break;
+		case Kind::SetUnorderedAccessView:
+			if (action.target.stage == Bunny::CommandListShaderStage::Compute) {
+				if (auto *exec = gpu.EnsureExecutor(vm.call))
+					exec->ApplyDescriptorTargetAction(action);
+			} else {
+				BindKeyPresentSlot(gfxBindings.uavBuffers, action.target.slot, ResolveKeyPresentBinding(action.resource));
+			}
+			break;
+		case Kind::SetRenderTarget:
+			if (action.target.slot < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT) {
+				const auto lowered = Bunny::IniDocumentText::ToLower(action.value);
+				if (lowered == L"r_bb" || lowered == L"set_viewport r_bb" ||
+					((lowered == L"bb" || lowered == L"set_viewport bb") && !DX12DeviceConfig::BbIsUpscalingBb())) {
+					gfxBindings.renderTargets[action.target.slot].clear();
+					gfxBindings.renderTargetMask &= ~(1u << action.target.slot);
+				} else if (lowered == L"f_bb" || lowered == L"set_viewport f_bb" ||
+					((lowered == L"bb" || lowered == L"set_viewport bb") && DX12DeviceConfig::BbIsUpscalingBb())) {
+					gfxBindings.renderTargets[action.target.slot] = L"__dx12_fake_bb__";
+					gfxBindings.renderTargetMask |= (1u << action.target.slot);
+				} else {
+					gfxBindings.renderTargets[action.target.slot] = ResolveKeyPresentBinding(action.resource);
+					gfxBindings.renderTargetMask |= (1u << action.target.slot);
 				}
 			}
-			Bunny::ResourceCopyAdmission admission(limits, action.resource);
-			if (!AssignNamedReference(action, device.Get(), nullptr, nullptr, generation, &admission, &vm))
-				DX12_LOG("DX12ResourceAliasDiag", "event=unsupported_copy target=%S phase=Key", action.value.c_str());
-		}, depth, runChild);
+			break;
+		case Kind::SetDepthStencil:
+			gfxBindings.depthTarget = ResolveKeyPresentBinding(action.resource);
+			gfxBindings.hasDepthTarget = true;
+			break;
+		case Kind::SetVertexBuffer:
+			BindKeyPresentSlot(gfxBindings.vertexBuffers, action.target.slot, ResolveKeyPresentBinding(action.resource));
+			break;
+		case Kind::SetIndexBuffer:
+			gfxBindings.indexResource = ResolveKeyPresentBinding(action.resource);
+			break;
+		case Kind::SetStreamOutput:
+			if (action.target.slot < D3D12_SO_BUFFER_SLOT_COUNT) {
+				gfxBindings.streamOutputs[action.target.slot] = ResolveKeyPresentBinding(action.resource);
+				gfxBindings.streamOutputMask |= (1u << action.target.slot);
+			}
+			break;
+		default:
+			if (IsKeyGraphicsDraw(action.kind) && activeGraphicsShader) {
+				DX12ModIaReplacement::DrawCall draw;
+				std::wstring argBuf;
+				UINT argOff = 0;
+				if (Bunny::IsIndirectGraphicsDraw(action.kind)) {
+					std::array<uint32_t, 5> args{};
+					if (action.argCount != 1 || !ResolveDx12CommandArguments(vm, action, args) || args[0] % sizeof(UINT))
+						return;
+					argBuf = ResolveKeyPresentBinding(action.resource);
+					if (argBuf.empty())
+						return;
+					argOff = args[0];
+					draw.indexed = action.kind == Kind::DrawIndexedInstancedIndirect;
+				} else if (!ResolveDx12Draw(vm, action, draw) || (!draw.count && !draw.autoCount) ||
+					(draw.explicitInstances && !draw.instanceCount)) {
+					return;
+				}
+				if (draw.indexed && gfxBindings.indexResource.empty())
+					return;
+				if (drawRecords.size() >= Bunny::DX12CustomShaderRegisters::kMaxCustomElementsPerFrame)
+					return;
+				auto &record = drawRecords.emplace_back();
+				record.spec = *activeGraphicsShader;
+				record.indirectResource = std::move(argBuf);
+				record.indirectOffset = argOff;
+				if (activeGraphicsShader->iniParamsRegister >= 0)
+					record.iniParams = SnapshotDx12ElementIniParams();
+				record.textureSlots = gfxBindings.pixelTextures;
+				record.cbvSlots = gfxBindings.constantBuffers;
+				record.uavSlots = gfxBindings.uavBuffers;
+				if (gfxBindings.renderTargetMask != 0 || gfxBindings.hasDepthTarget) {
+					auto outState = std::make_shared<DX12ModIaReplacement::OutputOverrideState>();
+					ID3D12Device *dev = evalCtx.EnsureDevice();
+					for (UINT s = 0; s < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; ++s) {
+						if (!(gfxBindings.renderTargetMask & (1u << s)))
+							continue;
+						outState->rtMask |= (1u << s);
+						if (gfxBindings.renderTargets[s].empty() || !dev)
+							continue;
+						Microsoft::WRL::ComPtr<ID3D12Resource> res;
+						D3D12_CPU_DESCRIPTOR_HANDLE rtv{};
+						Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
+						D3D12_RESOURCE_STATES restoreState = DX12ModTextureReadState;
+						if (DX12EnsureNamedRenderTargetView(dev, gfxBindings.renderTargets[s], res, rtv, heap, restoreState) && res && rtv.ptr) {
+							outState->rts[s] = rtv;
+							outState->rtFormats[s] = Bunny::DX12CustomShaderSurfaceCache::MakeTypedRtvFormat(res->GetDesc().Format);
+							outState->rtResources[s] = std::move(res);
+							outState->rtRestoreStates[s] = restoreState;
+							if (heap)
+								outState->retainedHeaps.push_back(std::move(heap));
+						}
+					}
+					if (gfxBindings.hasDepthTarget) {
+						outState->hasDepth = true;
+						if (!gfxBindings.depthTarget.empty() && dev) {
+							Microsoft::WRL::ComPtr<ID3D12Resource> res;
+							D3D12_CPU_DESCRIPTOR_HANDLE dsv{};
+							Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
+							D3D12_RESOURCE_STATES restoreState = DX12ModTextureReadState;
+							if (DX12EnsureNamedDepthStencilView(dev, gfxBindings.depthTarget, res, dsv, heap, restoreState) && res && dsv.ptr) {
+								outState->dsv = dsv;
+								outState->dsvFormat = DX12TypelessToTypedDsvFormat(res->GetDesc().Format);
+								outState->dsvResource = std::move(res);
+								outState->dsvRestoreState = restoreState;
+								if (heap)
+									outState->retainedHeaps.push_back(std::move(heap));
+							}
+						}
+					}
+					if (outState->Any())
+						record.outputOverride = std::move(outState);
+				}
+				record.generation = generation;
+				if (draw.indexed) {
+					record.indexResource = gfxBindings.indexResource;
+					record.baseVertex = draw.baseVertex;
+				}
+				record.vertexBuffers = gfxBindings.vertexBuffers;
+				record.autoCount = draw.autoCount;
+				record.drawCount = draw.count;
+				record.drawStart = draw.start;
+				record.drawInstanceCount = draw.explicitInstances ? draw.instanceCount : 1;
+				record.drawFirstInstance = draw.firstInstance;
+			}
+			break;
+		}
+	};
+
+	const bool ok = Bunny::RunCpuCommandPhase(gKeyCommandLists, name, post,
+		[](const std::wstring &) { return true; }, apply, depth, runChild);
+	gpu.Flush(true);
+	if (!drawRecords.empty()) {
+		if (IDXGISwapChain *chain = gpu.ActiveSwapChain())
+			DX12PresentOverlayCompose(chain, std::move(drawRecords), false);
+	}
+	return ok;
 }

@@ -2806,6 +2806,7 @@ static DX12ComputeBufferSnapshot ResolveNamedReadOnlyUploadLocked(ID3D12Device *
 			*texture = std::move(view);
 		else if (!view && !loaded->second.primaryTextureView) {
 			upload = {loaded->second.resource, loaded->second.byteWidth, loaded->second.stride, loaded->second.format};
+			upload.structureStride = loaded->second.structureStride;
 			upload.immutableUpload = true;
 			upload.immutableCpuBytes = loaded->second.immutableCpuBytes;
 		}
@@ -3623,8 +3624,20 @@ void DX12DumpNamedResource(ID3D12Device *device, ID3D12GraphicsCommandList *comm
 					DX12FrameAnalysis::LogCommandDumpSkip(directory, number, dump.label, "invalid_pool_range", captureId);
 				return;
 			}
-			if (endIdx - startIdx >= 64u)
-				endIdx = startIdx + 63u;
+			uint32_t maxSlot = endIdx;
+			{
+				DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+				if (auto it = gFileTexturePools.find(poolOp.scopedPool); it != gFileTexturePools.end() && it->second) {
+					const auto *root = it->second->ResolveRoot();
+					maxSlot = root && root->size ? static_cast<uint32_t>(root->size - 1) : 0u;
+				} else if (auto it2 = gFileTexturePools.find(poolOp.name); it2 != gFileTexturePools.end() && it2->second) {
+					const auto *root = it2->second->ResolveRoot();
+					maxSlot = root && root->size ? static_cast<uint32_t>(root->size - 1) : 0u;
+				}
+				ReleaseSRWLockShared(&gModLock);
+			}
+			if (endIdx > maxSlot)
+				endIdx = maxSlot;
 		} else {
 			endIdx = startIdx;
 		}
@@ -4054,9 +4067,11 @@ static bool ValidateStoreExpressionVariables(const MigotoCommandVmUtils::Express
 
 void DX12StoreBufferFloat(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const DX12CustomComputeSession *session, UINT64 generation, MigotoCommandVmUtils::State &vm,
-	const Bunny::CommandListAction &action, const DX12ThisTargetInfo *thisInfo)
+	const Bunny::CommandListAction &action, const DX12ThisTargetInfo *thisInfo,
+	const DX12DispatchSlotMap *computeResources, const DX12IaHashState *localIa,
+	const DX12ModIaReplacement::StreamOutputOverrideState *localSo)
 {
-	if (!device || !commandList)
+	if (!device)
 		return;
 	const auto context = vm.Context(action.iniNamespace);
 	std::wstring destPoolName, destPoolIndexExpr;
@@ -4094,17 +4109,107 @@ void DX12StoreBufferFloat(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 	if (!boundPools)
 		boundPools = index.BoundPools();
 
-	auto *list = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(commandList));
+	auto *list = commandList ?
+		static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(commandList)) : nullptr;
 	ComPtr<ID3D12Resource> srcBuffer;
 	std::shared_ptr<const std::vector<unsigned char>> srcCpuBytes;
 	UINT64 baseOffset = 0;
 	UINT64 bytes = 0;
+	UINT structureStride = 0;
 	D3D12_RESOURCE_STATES srcState = D3D12_RESOURCE_STATE_COMMON;
 	bool isUpload = false;
 	const auto isResourceUploadHeap = [](ID3D12Resource *res) -> bool {
 		D3D12_HEAP_PROPERTIES props{};
 		D3D12_HEAP_FLAGS flags{};
 		return res && SUCCEEDED(res->GetHeapProperties(&props, &flags)) && IsUploadHeap(props.Type);
+	};
+
+	const auto resolveNamedBuffer = [&](const std::wstring &namedSource) {
+		const auto reference = DX12ComputeResourceRef::Capture(namedSource);
+		const auto resolved = gResourceAliases.HasAny() ? gResourceAliases.Resolve(reference.name) : reference.name;
+		const auto snapKey = SnapshotKey(resolved);
+		const auto *recording = list ? RecordingSnapshots(list, false) : nullptr;
+		const void *clId = list ? PreSkinCommandListIdentity(list) : nullptr;
+		const auto *localSnap = FindBufferSnapshot(recording, snapKey, session);
+		DX12ComputeBufferSnapshot frameSnap;
+		bool fromSubmittedPersistentCopy = false;
+		const auto *snap = localSnap;
+		if (!snap) {
+			if (FindPersistentCopySnapshot(device, snapKey, clId, true, frameSnap)) {
+				snap = &frameSnap;
+				fromSubmittedPersistentCopy = true;
+			} else {
+				snap = FindInputBufferSnapshot(device, nullptr, snapKey, nullptr, frameSnap);
+			}
+		}
+		const bool writtenInSession = session && (session->writtenBuffers.contains(snapKey) || session->writtenTextures.contains(snapKey));
+		if (snap) {
+			if (snap->resource && snap->byteWidth &&
+				(fromSubmittedPersistentCopy || !snap->ownsCopy || snap->immutableCpuBytes || snap->immutableUpload)) {
+				if (snap->immutableUpload || snap->immutableCpuBytes) {
+					srcBuffer = snap->resource;
+					srcCpuBytes = snap->immutableCpuBytes;
+					baseOffset = snap->resourceOffset;
+					bytes = snap->byteWidth;
+					structureStride = snap->structureStride;
+					isUpload = !srcCpuBytes && isResourceUploadHeap(srcBuffer.Get());
+					srcState = D3D12_RESOURCE_STATE_GENERIC_READ;
+				} else if (fromSubmittedPersistentCopy) {
+					srcBuffer = snap->resource;
+					srcCpuBytes = snap->immutableCpuBytes;
+					baseOffset = snap->resourceOffset;
+					bytes = snap->byteWidth;
+					structureStride = snap->structureStride;
+					isUpload = !srcCpuBytes && isResourceUploadHeap(srcBuffer.Get());
+					srcState = snap->readState;
+				} else if (snap->writableRegionRef) {
+					auto *rawSnap = DX12WrapperRuntimeUtils::UnwrapResource(snap->resource.Get());
+					bool submittedClean = false;
+					DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+					for (const auto &[k, rec] : gLoadedResources) {
+						if (rec.uavResource && DX12WrapperRuntimeUtils::UnwrapResource(rec.uavResource) == rawSnap) {
+							submittedClean = std::atomic_ref(rec.uavGpuSubmitted).load(std::memory_order_acquire) != 0 &&
+								(!clId || std::atomic_ref(rec.uavDirtyOnList).load(std::memory_order_acquire) != clId);
+							break;
+						}
+					}
+					ReleaseSRWLockShared(&gModLock);
+					if (submittedClean) {
+						srcBuffer = snap->resource;
+						baseOffset = snap->resourceOffset;
+						bytes = snap->byteWidth;
+						structureStride = snap->structureStride;
+						srcState = snap->readState;
+					}
+				}
+			}
+		} else if (!writtenInSession) {
+			auto named = ResolveNamedReadOnlyUploadLocked(device, commandList, session, generation, reference);
+			if (named.resource) {
+				srcBuffer = std::move(named.resource);
+				srcCpuBytes = std::move(named.immutableCpuBytes);
+				baseOffset = named.resourceOffset;
+				bytes = named.byteWidth;
+				structureStride = named.structureStride;
+				isUpload = !srcCpuBytes && isResourceUploadHeap(srcBuffer.Get());
+				srcState = D3D12_RESOURCE_STATE_GENERIC_READ;
+			} else if (const auto loaded = EnsureLoadedResourceForPreSkin(device, resolved)) {
+				if (loaded->uavResource && loaded->uavByteWidth &&
+					loaded->uavState == D3D12_RESOURCE_STATE_UNORDERED_ACCESS &&
+					std::atomic_ref(loaded->uavGpuSubmitted).load(std::memory_order_acquire) != 0 &&
+					(!clId || std::atomic_ref(loaded->uavDirtyOnList).load(std::memory_order_acquire) != clId)) {
+					srcBuffer = loaded->uavResource;
+					bytes = loaded->uavByteWidth;
+					structureStride = loaded->structureStride;
+					srcState = loaded->uavState;
+				} else if (loaded->soBuffer && loaded->soByteWidth) {
+					srcBuffer = loaded->soBuffer;
+					bytes = loaded->soByteWidth;
+					structureStride = loaded->structureStride;
+					srcState = D3D12_RESOURCE_STATE_STREAM_OUT;
+				}
+			}
+		}
 	};
 
 	{
@@ -4127,91 +4232,7 @@ void DX12StoreBufferFloat(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 						vm, generation, false, false, namedSource))
 					return;
 			}
-			// Named Resource*:
-			// 1. Immutable upload buffers resolve immediately with zero GPU sync.
-			// 2. Unsubmitted recording-local copies/writes (ownsCopy / session->writtenBuffers /
-			//    uavResource never submitted or dirtied on this unsubmitted command list) are
-			//    skipped so store never reads unexecuted zero/stale bytes.
-			// 3. Previously submitted persistent DEFAULT-heap UAV / Region / SO buffers are read
-			//    synchronously via DX12SyncReadDefaultBufferBytes.
-			const auto reference = DX12ComputeResourceRef::Capture(namedSource);
-			const auto resolved = gResourceAliases.HasAny() ? gResourceAliases.Resolve(reference.name) : reference.name;
-			const auto snapKey = SnapshotKey(resolved);
-			const auto *recording = RecordingSnapshots(list, false);
-			const void *clId = PreSkinCommandListIdentity(list);
-			const auto *localSnap = FindBufferSnapshot(recording, snapKey, session);
-			DX12ComputeBufferSnapshot frameSnap;
-			bool fromSubmittedPersistentCopy = false;
-			const auto *snap = localSnap;
-			if (!snap) {
-				if (FindPersistentCopySnapshot(device, snapKey, clId, true, frameSnap)) {
-					snap = &frameSnap;
-					fromSubmittedPersistentCopy = true;
-				} else {
-					snap = FindInputBufferSnapshot(device, nullptr, snapKey, nullptr, frameSnap);
-				}
-			}
-			const bool writtenInSession = session && (session->writtenBuffers.contains(snapKey) || session->writtenTextures.contains(snapKey));
-			if (snap) {
-				if (snap->resource && snap->byteWidth && (fromSubmittedPersistentCopy || !snap->ownsCopy)) {
-					if (snap->immutableUpload) {
-						srcBuffer = snap->resource;
-						srcCpuBytes = snap->immutableCpuBytes;
-						baseOffset = snap->resourceOffset;
-						bytes = snap->byteWidth;
-						isUpload = !srcCpuBytes && isResourceUploadHeap(srcBuffer.Get());
-						srcState = D3D12_RESOURCE_STATE_GENERIC_READ;
-					} else if (fromSubmittedPersistentCopy) {
-						srcBuffer = snap->resource;
-						srcCpuBytes = snap->immutableCpuBytes;
-						baseOffset = snap->resourceOffset;
-						bytes = snap->byteWidth;
-						isUpload = !srcCpuBytes && isResourceUploadHeap(srcBuffer.Get());
-						srcState = snap->readState;
-					} else if (snap->writableRegionRef) {
-						auto *rawSnap = DX12WrapperRuntimeUtils::UnwrapResource(snap->resource.Get());
-						bool submittedClean = false;
-						DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
-						for (const auto &[k, rec] : gLoadedResources) {
-							if (rec.uavResource && DX12WrapperRuntimeUtils::UnwrapResource(rec.uavResource) == rawSnap) {
-								submittedClean = std::atomic_ref(rec.uavGpuSubmitted).load(std::memory_order_acquire) != 0 &&
-									std::atomic_ref(rec.uavDirtyOnList).load(std::memory_order_acquire) != clId;
-								break;
-							}
-						}
-						ReleaseSRWLockShared(&gModLock);
-						if (submittedClean) {
-							srcBuffer = snap->resource;
-							baseOffset = snap->resourceOffset;
-							bytes = snap->byteWidth;
-							srcState = snap->readState;
-						}
-					}
-				}
-			} else if (!writtenInSession) {
-				auto named = ResolveNamedReadOnlyUploadLocked(device, commandList, session, generation, reference);
-				if (named.resource) {
-					srcBuffer = std::move(named.resource);
-					srcCpuBytes = std::move(named.immutableCpuBytes);
-					baseOffset = named.resourceOffset;
-					bytes = named.byteWidth;
-					isUpload = !srcCpuBytes && isResourceUploadHeap(srcBuffer.Get());
-					srcState = D3D12_RESOURCE_STATE_GENERIC_READ;
-				} else if (const auto loaded = EnsureLoadedResourceForPreSkin(device, resolved)) {
-					if (loaded->uavResource && loaded->uavByteWidth &&
-						loaded->uavState == D3D12_RESOURCE_STATE_UNORDERED_ACCESS &&
-						std::atomic_ref(loaded->uavGpuSubmitted).load(std::memory_order_acquire) != 0 &&
-						std::atomic_ref(loaded->uavDirtyOnList).load(std::memory_order_acquire) != clId) {
-						srcBuffer = loaded->uavResource;
-						bytes = loaded->uavByteWidth;
-						srcState = loaded->uavState;
-					} else if (loaded->soBuffer && loaded->soByteWidth) {
-						srcBuffer = loaded->soBuffer;
-						bytes = loaded->soByteWidth;
-						srcState = D3D12_RESOURCE_STATE_STREAM_OUT;
-					}
-				}
-			}
+			resolveNamedBuffer(namedSource);
 		} else if (resolvedTarget.kind == Bunny::CommandListTargetKind::This) {
 			if (thisInfo && thisInfo->resource && thisInfo->resource->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
 				srcBuffer = thisInfo->resource;
@@ -4219,66 +4240,139 @@ void DX12StoreBufferFloat(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 				const UINT64 totalW = srcBuffer->GetDesc().Width;
 				const UINT64 avail = baseOffset < totalW ? totalW - baseOffset : 0;
 				bytes = thisInfo->bufferBytes ? (std::min)(avail, thisInfo->bufferBytes) : avail;
+				structureStride = thisInfo->structureStride;
 				srcState = thisInfo->hasFallbackState ? thisInfo->fallbackState : D3D12_RESOURCE_STATE_GENERIC_READ;
 				isUpload = isResourceUploadHeap(srcBuffer.Get());
 			}
 		} else if (resolvedTarget.kind == Bunny::CommandListTargetKind::ConstantBuffer) {
-			// Tracked upload CBV (fast path, zero GPU sync) or GPU-populated DEFAULT-heap CBV.
-			// Preserves generation, recordingClosed, placed-alias, and expiry checks.
-			srcBuffer = BoundStoreBuffer(device, list, resolvedTarget, generation, bytes, isUpload, srcState);
+			bool handledLocal = false;
+			if (resolvedTarget.stage == Bunny::CommandListShaderStage::Compute && computeResources) {
+				const auto assigned = computeResources->find({ D3D12_DESCRIPTOR_RANGE_TYPE_CBV, resolvedTarget.slot });
+				if (assigned != computeResources->end()) {
+					handledLocal = true;
+					if (assigned->second.directRegion && assigned->second.directRegion->resource) {
+						const auto &s = *assigned->second.directRegion;
+						srcBuffer = s.resource;
+						srcCpuBytes = s.immutableCpuBytes;
+						baseOffset = s.resourceOffset;
+						bytes = s.byteWidth;
+						structureStride = s.structureStride;
+						srcState = s.readState;
+						isUpload = !srcCpuBytes && (s.immutableUpload || isResourceUploadHeap(srcBuffer.Get()));
+					} else if (_wcsicmp(assigned->second.name.c_str(), L"null") != 0) {
+						resolveNamedBuffer(assigned->second.name);
+					}
+				}
+			}
+			if (!handledLocal && list)
+				srcBuffer = BoundStoreBuffer(device, list, resolvedTarget, generation, bytes, isUpload, srcState);
 		} else if (resolvedTarget.kind == Bunny::CommandListTargetKind::ShaderResource ||
 			resolvedTarget.kind == Bunny::CommandListTargetKind::UnorderedAccessView) {
 			const bool isCompute = resolvedTarget.stage == Bunny::CommandListShaderStage::Compute;
 			const bool isUav = resolvedTarget.kind == Bunny::CommandListTargetKind::UnorderedAccessView;
 			const auto rangeType = isUav ? D3D12_DESCRIPTOR_RANGE_TYPE_UAV : D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-			const auto [vis, deny] = isCompute ?
-				std::pair<D3D12_SHADER_VISIBILITY, D3D12_ROOT_SIGNATURE_FLAGS>{ D3D12_SHADER_VISIBILITY_ALL, D3D12_ROOT_SIGNATURE_FLAG_NONE } :
-				DX12ShaderStageAccess(resolvedTarget.stage);
-			std::vector<DX12CurrentShaderResourceBinding> slotBindings;
-			if (DX12BindingTracker::GetCurrentShaderResourceBindingsByRegister(
-					list, isCompute, rangeType, resolvedTarget.slot, 0, &slotBindings, deny)) {
-				const D3D12_RESOURCE_STATES fallbackState = isUav ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS :
-					(isCompute ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-				for (const auto &b : slotBindings) {
-					if (!isCompute && b.shaderVisibility != D3D12_SHADER_VISIBILITY_ALL && b.shaderVisibility != vis)
-						continue;
-					if (b.rootDescriptor && b.gpuVirtualAddress) {
-						DX12BufferResourceSummary summary;
-						if (DX12ResolveTrackedBufferResourceByGpuVa(b.gpuVirtualAddress, 1, &summary) && summary.resource) {
-							srcBuffer = summary.resource;
-							baseOffset = summary.resourceOffset;
-							const UINT64 totalW = summary.hasResourceDesc ? summary.resourceDesc.Width : srcBuffer->GetDesc().Width;
-							bytes = baseOffset < totalW ? totalW - baseOffset : 0;
-							srcState = summary.hasCurrentState ? static_cast<D3D12_RESOURCE_STATES>(summary.currentState) : fallbackState;
-							isUpload = summary.hasResourceHeapType && IsUploadHeap(static_cast<D3D12_HEAP_TYPE>(summary.resourceHeapType));
+			bool handledLocal = false;
+			if (isCompute && computeResources) {
+				const auto assigned = computeResources->find({ rangeType, resolvedTarget.slot });
+				if (assigned != computeResources->end()) {
+					handledLocal = true;
+					if (assigned->second.directRegion && assigned->second.directRegion->resource) {
+						const auto &s = *assigned->second.directRegion;
+						srcBuffer = s.resource;
+						srcCpuBytes = s.immutableCpuBytes;
+						baseOffset = s.resourceOffset;
+						bytes = s.byteWidth;
+						structureStride = s.structureStride;
+						srcState = s.readState;
+						isUpload = !srcCpuBytes && (s.immutableUpload || isResourceUploadHeap(srcBuffer.Get()));
+					} else if (_wcsicmp(assigned->second.name.c_str(), L"null") != 0) {
+						resolveNamedBuffer(assigned->second.name);
+					}
+				}
+			}
+			if (!handledLocal && list) {
+				const auto [vis, deny] = isCompute ?
+					std::pair<D3D12_SHADER_VISIBILITY, D3D12_ROOT_SIGNATURE_FLAGS>{ D3D12_SHADER_VISIBILITY_ALL, D3D12_ROOT_SIGNATURE_FLAG_NONE } :
+					DX12ShaderStageAccess(resolvedTarget.stage);
+				std::vector<DX12CurrentShaderResourceBinding> slotBindings;
+				if (DX12BindingTracker::GetCurrentShaderResourceBindingsByRegister(
+						list, isCompute, rangeType, resolvedTarget.slot, 0, &slotBindings, deny)) {
+					const D3D12_RESOURCE_STATES fallbackState = isUav ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS :
+						(isCompute ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+					for (const auto &b : slotBindings) {
+						if (!isCompute && b.shaderVisibility != D3D12_SHADER_VISIBILITY_ALL && b.shaderVisibility != vis)
+							continue;
+						if (b.rootDescriptor && b.gpuVirtualAddress) {
+							DX12BufferResourceSummary summary;
+							if (DX12ResolveTrackedBufferResourceByGpuVa(b.gpuVirtualAddress, 1, &summary) && summary.resource) {
+								srcBuffer = summary.resource;
+								baseOffset = summary.resourceOffset;
+								const UINT64 totalW = summary.hasResourceDesc ? summary.resourceDesc.Width : srcBuffer->GetDesc().Width;
+								bytes = baseOffset < totalW ? totalW - baseOffset : 0;
+								srcState = summary.hasCurrentState ? static_cast<D3D12_RESOURCE_STATES>(summary.currentState) : fallbackState;
+								isUpload = summary.hasResourceHeapType && IsUploadHeap(static_cast<D3D12_HEAP_TYPE>(summary.resourceHeapType));
+								break;
+							}
+						} else if (b.hasDescriptor && b.descriptor.resource) {
+							const auto d = b.descriptor.resource->GetDesc();
+							if (d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+								continue;
+							srcBuffer = b.descriptor.resource;
+							structureStride = b.descriptor.structureByteStride;
+							UINT stride = b.descriptor.structureByteStride;
+							if (!stride && b.descriptor.viewFormat)
+								stride = DX12PsoInputLayoutUtils::FormatSize(static_cast<DXGI_FORMAT>(b.descriptor.viewFormat));
+							if (!stride) stride = 4u;
+							baseOffset = b.descriptor.firstElement * UINT64(stride);
+							const UINT64 avail = baseOffset < d.Width ? d.Width - baseOffset : 0;
+							bytes = b.descriptor.numElements ? (std::min)(avail, UINT64(b.descriptor.numElements) * UINT64(stride)) : avail;
+							srcState = b.descriptor.hasCurrentState ? static_cast<D3D12_RESOURCE_STATES>(b.descriptor.currentState) : fallbackState;
+							isUpload = b.descriptor.hasResourceHeapType && IsUploadHeap(static_cast<D3D12_HEAP_TYPE>(b.descriptor.resourceHeapType));
 							break;
 						}
-					} else if (b.hasDescriptor && b.descriptor.resource) {
-						const auto d = b.descriptor.resource->GetDesc();
-						if (d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
-							continue;
-						srcBuffer = b.descriptor.resource;
-						UINT stride = b.descriptor.structureByteStride;
-						if (!stride && b.descriptor.viewFormat)
-							stride = DX12PsoInputLayoutUtils::FormatSize(static_cast<DXGI_FORMAT>(b.descriptor.viewFormat));
-						if (!stride) stride = 4u;
-						baseOffset = b.descriptor.firstElement * UINT64(stride);
-						const UINT64 avail = baseOffset < d.Width ? d.Width - baseOffset : 0;
-						bytes = b.descriptor.numElements ? (std::min)(avail, UINT64(b.descriptor.numElements) * UINT64(stride)) : avail;
-						srcState = b.descriptor.hasCurrentState ? static_cast<D3D12_RESOURCE_STATES>(b.descriptor.currentState) : fallbackState;
-						isUpload = b.descriptor.hasResourceHeapType && IsUploadHeap(static_cast<D3D12_HEAP_TYPE>(b.descriptor.resourceHeapType));
-						break;
 					}
 				}
 			}
 		} else if (resolvedTarget.kind == Bunny::CommandListTargetKind::VertexBuffer ||
 			resolvedTarget.kind == Bunny::CommandListTargetKind::IndexBuffer ||
 			resolvedTarget.kind == Bunny::CommandListTargetKind::StreamOutput) {
-			const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(list);
+			const auto *runtime = list ? DX12CommandListRuntime::GetStatePtrFast(list) : nullptr;
 			UINT64 gpuVa = 0;
 			UINT64 viewBytes = 0;
 			D3D12_RESOURCE_STATES fallbackState = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
-			if (runtime) {
+			bool resolvedLocalOverride = false;
+			if (resolvedTarget.kind == Bunny::CommandListTargetKind::VertexBuffer && localIa) {
+				for (const auto &vb : localIa->vertexBuffers) {
+					if (vb.slot == resolvedTarget.slot && vb.vertexView.BufferLocation) {
+						gpuVa = vb.vertexView.BufferLocation;
+						viewBytes = vb.vertexView.SizeInBytes;
+						fallbackState = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+						break;
+					}
+				}
+			} else if (resolvedTarget.kind == Bunny::CommandListTargetKind::IndexBuffer && localIa &&
+				localIa->hasIndexBuffer && localIa->indexView.BufferLocation) {
+				gpuVa = localIa->indexView.BufferLocation;
+				viewBytes = localIa->indexView.SizeInBytes;
+				fallbackState = D3D12_RESOURCE_STATE_INDEX_BUFFER;
+			} else if (resolvedTarget.kind == Bunny::CommandListTargetKind::StreamOutput && localSo &&
+				resolvedTarget.slot < D3D12_SO_BUFFER_SLOT_COUNT &&
+				(localSo->slotMask & (1u << resolvedTarget.slot))) {
+				resolvedLocalOverride = true;
+				if (localSo->resources[resolvedTarget.slot] && localSo->views[resolvedTarget.slot].BufferLocation) {
+					srcBuffer = localSo->resources[resolvedTarget.slot];
+					const UINT64 base = srcBuffer->GetGPUVirtualAddress();
+					const UINT64 loc = localSo->views[resolvedTarget.slot].BufferLocation;
+					baseOffset = loc >= base ? (loc - base) : 0;
+					const UINT64 totalW = srcBuffer->GetDesc().Width;
+					const UINT64 avail = baseOffset < totalW ? totalW - baseOffset : 0;
+					bytes = localSo->views[resolvedTarget.slot].SizeInBytes ?
+						(std::min)(avail, localSo->views[resolvedTarget.slot].SizeInBytes) : avail;
+					srcState = localSo->restoreStates[resolvedTarget.slot];
+					isUpload = isResourceUploadHeap(srcBuffer.Get());
+				}
+			}
+			if (!resolvedLocalOverride && !gpuVa && runtime) {
 				if (resolvedTarget.kind == Bunny::CommandListTargetKind::VertexBuffer &&
 					resolvedTarget.slot < D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT &&
 					runtime->ia.hasVertexBuffer[resolvedTarget.slot]) {
@@ -4296,16 +4390,80 @@ void DX12StoreBufferFloat(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 					fallbackState = D3D12_RESOURCE_STATE_STREAM_OUT;
 				}
 			}
-			DX12BufferResourceSummary summary;
-			if (gpuVa && DX12ResolveTrackedBufferResourceByGpuVa(gpuVa, viewBytes ? static_cast<UINT>((std::min)(viewBytes, UINT64{UINT_MAX})) : 1u, &summary) &&
-				summary.resource) {
-				srcBuffer = summary.resource;
-				baseOffset = summary.resourceOffset;
-				const UINT64 totalW = summary.hasResourceDesc ? summary.resourceDesc.Width : srcBuffer->GetDesc().Width;
-				const UINT64 avail = baseOffset < totalW ? totalW - baseOffset : 0;
-				bytes = viewBytes ? (std::min)(avail, viewBytes) : avail;
-				srcState = summary.hasCurrentState ? static_cast<D3D12_RESOURCE_STATES>(summary.currentState) : fallbackState;
-				isUpload = summary.hasResourceHeapType && IsUploadHeap(static_cast<D3D12_HEAP_TYPE>(summary.resourceHeapType));
+			if (!resolvedLocalOverride && gpuVa) {
+				DX12BufferResourceSummary summary;
+				if (DX12ResolveTrackedBufferResourceByGpuVa(gpuVa, viewBytes ? static_cast<UINT>((std::min)(viewBytes, UINT64{UINT_MAX})) : 1u, &summary) &&
+					summary.resource) {
+					srcBuffer = summary.resource;
+					baseOffset = summary.resourceOffset;
+					const UINT64 totalW = summary.hasResourceDesc ? summary.resourceDesc.Width : srcBuffer->GetDesc().Width;
+					const UINT64 avail = baseOffset < totalW ? totalW - baseOffset : 0;
+					bytes = viewBytes ? (std::min)(avail, viewBytes) : avail;
+					srcState = summary.hasCurrentState ? static_cast<D3D12_RESOURCE_STATES>(summary.currentState) : fallbackState;
+					isUpload = summary.hasResourceHeapType && IsUploadHeap(static_cast<D3D12_HEAP_TYPE>(summary.resourceHeapType));
+				} else {
+					auto tryMatchModBuffer = [&](ID3D12Resource *candidate, UINT64 capBytes, UINT candStride,
+						D3D12_RESOURCE_STATES candState, const std::shared_ptr<const std::vector<unsigned char>> &cpuBytes) -> bool {
+						if (!candidate)
+							return false;
+						const auto d = candidate->GetDesc();
+						if (d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+							return false;
+						const UINT64 base = candidate->GetGPUVirtualAddress();
+						const UINT64 totalW = capBytes ? (std::min)(d.Width, capBytes) : d.Width;
+						if (!base || gpuVa < base || gpuVa >= base + totalW)
+							return false;
+						srcBuffer = candidate;
+						srcCpuBytes = cpuBytes;
+						baseOffset = gpuVa - base;
+						const UINT64 avail = totalW - baseOffset;
+						bytes = viewBytes ? (std::min)(avail, viewBytes) : avail;
+						structureStride = candStride;
+						srcState = candState;
+						isUpload = !srcCpuBytes && isResourceUploadHeap(candidate);
+						return true;
+					};
+					bool matched = false;
+					if (session) {
+						for (const auto &[k, written] : session->writtenBuffers) {
+							if (written && tryMatchModBuffer(written->view.resource.Get(), 0,
+									written->view.structureStride, written->state, written->view.immutableCpuBytes)) {
+								matched = true;
+								break;
+							}
+						}
+						if (!matched) {
+							for (const auto &[k, snap] : session->snapshots) {
+								if (tryMatchModBuffer(snap.resource.Get(), 0,
+										snap.structureStride, snap.readState, snap.immutableCpuBytes)) {
+									matched = true;
+									break;
+								}
+							}
+						}
+					}
+					if (!matched) {
+						DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+						for (const auto &[k, rec] : gLoadedResources) {
+							if (rec.resource && tryMatchModBuffer(rec.resource, rec.byteWidth,
+									rec.structureStride, D3D12_RESOURCE_STATE_GENERIC_READ, rec.immutableCpuBytes)) {
+								matched = true;
+								break;
+							}
+							if (rec.uavResource && tryMatchModBuffer(rec.uavResource, rec.uavByteWidth,
+									rec.structureStride, rec.uavState, nullptr)) {
+								matched = true;
+								break;
+							}
+							if (rec.soBuffer && tryMatchModBuffer(rec.soBuffer, rec.soByteWidth,
+									rec.structureStride, D3D12_RESOURCE_STATE_STREAM_OUT, nullptr)) {
+								matched = true;
+								break;
+							}
+						}
+						ReleaseSRWLockShared(&gModLock);
+					}
+				}
 			}
 		}
 	}
@@ -4319,7 +4477,14 @@ void DX12StoreBufferFloat(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 		return;
 
 	float value = 0.0f;
-	if (*offset + sizeof(value) <= bytes) {
+	bool inBounds = (*offset + sizeof(value) <= bytes);
+	if (inBounds && structureStride > 0) {
+		const UINT64 copyOffset = (*offset / structureStride) * structureStride;
+		const UINT64 copyEnd = ((*offset + sizeof(value) + structureStride - 1) / structureStride) * structureStride;
+		if (copyEnd > bytes || copyEnd <= copyOffset)
+			inBounds = false;
+	}
+	if (inBounds) {
 		const UINT64 readOffset = baseOffset + *offset;
 		bool ok = false;
 		if (srcCpuBytes && readOffset <= srcCpuBytes->size() &&
@@ -4332,7 +4497,7 @@ void DX12StoreBufferFloat(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 				DX12SyncReadDefaultBufferBytes(device, srcBuffer.Get(), readOffset, sizeof(value), srcState, &value);
 		}
 		if (!ok)
-			return;
+			value = 0.0f;
 	}
 	if (isPoolDest)
 		MigotoCommandVmUtils::WritePoolVariable(context, destPoolName, poolIndexValue, value, boundPools);
@@ -6543,7 +6708,8 @@ static ComPtr<ID3D12Resource> AcquireRootBuffer(ID3D12Device *device, D3D12_GPU_
 }
 
 float DX12BoundCbvOrUavProperty(ID3D12Device *device, ID3D12GraphicsCommandList *list, Bunny::CommandListShaderStage stage,
-	UINT slot, migoto::ResourceProperty property, migoto::BoundView kind, const DX12DispatchSlotMap &assignments)
+	UINT slot, migoto::ResourceProperty property, migoto::BoundView kind, const DX12DispatchSlotMap &assignments,
+	const DX12CustomComputeSession *session)
 {
 	const float missingValue = (property == migoto::ResourceProperty::BindFlags || property == migoto::ResourceProperty::Identity) ?
 		0.0f : ResourcePropertyResult::RESOURCE_NOT_FOUND;
@@ -6551,10 +6717,31 @@ float DX12BoundCbvOrUavProperty(ID3D12Device *device, ID3D12GraphicsCommandList 
 	if (stage == Bunny::CommandListShaderStage::Compute) {
 		const auto assigned = assignments.find({type, slot});
 		if (assigned != assignments.end()) {
-			// The physical view is prepared only when the dispatch is issued. Do not
-			// expose the old game window as the window of a pending substitution.
-			return !_wcsicmp(assigned->second.name.c_str(), L"null") ?
-				missingValue : ResourcePropertyResult::UNKNOWN;
+			const auto &ref = assigned->second;
+			if (!ref.directRegion && !ref.texture && !_wcsicmp(ref.name.c_str(), L"null"))
+				return missingValue;
+			if (ref.directRegion && ref.directRegion->resource) {
+				if (property == migoto::ResourceProperty::BindFlags) {
+					const uint32_t extra = static_cast<uint32_t>(kind == migoto::BoundView::Uav ?
+						CustomResourceBindFlags::UNORDERED_ACCESS : CustomResourceBindFlags::CONSTANT_BUFFER);
+					return static_cast<float>(DX12InferD3D11BindFlags(ref.directRegion->resource.Get(), extra));
+				}
+				return ReadBufferProperty(*ref.directRegion, property);
+			}
+			if (ref.texture && ref.texture->resource) {
+				if (property == migoto::ResourceProperty::BindFlags) {
+					const uint32_t extra = static_cast<uint32_t>(kind == migoto::BoundView::Uav ?
+						CustomResourceBindFlags::UNORDERED_ACCESS : CustomResourceBindFlags::CONSTANT_BUFFER);
+					return static_cast<float>(DX12InferD3D11BindFlags(ref.texture->resource.Get(), extra));
+				}
+				return DX12ViewProperty(ref.texture->resource.Get(), ref.texture->desc.Format, property);
+			}
+			if (!ref.name.empty()) {
+				const auto named = DX12ReadNamedResourceProperty(device, list, session, ref.name, {}, property);
+				if (named)
+					return *named;
+			}
+			return missingValue;
 		}
 	}
 	std::vector<DX12CurrentShaderResourceBinding> bindings;
@@ -6926,7 +7113,7 @@ float DX12EvaluateTargetIdentity(ID3D12Device *device, ID3D12GraphicsCommandList
 		}
 		static const DX12DispatchSlotMap emptySlots;
 		return DX12BoundCbvOrUavProperty(device, list, stage, slot, migoto::ResourceProperty::Identity,
-			cbv ? migoto::BoundView::Cbv : migoto::BoundView::Uav, computeResources ? *computeResources : emptySlots);
+			cbv ? migoto::BoundView::Cbv : migoto::BoundView::Uav, computeResources ? *computeResources : emptySlots, session);
 	}
 	return DX12EvaluateOutputProperty(list, key, migoto::ResourceProperty::Identity, thisTarget);
 }

@@ -15,6 +15,14 @@
 
 namespace Bunny {
 
+namespace {
+struct DX12ConstantsVmEvalContext
+{
+	const ResourceMap *resources = nullptr;
+	const ResourceFilterMap *filters = nullptr;
+};
+} // namespace
+
 class DX12ConstantsVmUtils
 {
 public:
@@ -22,7 +30,12 @@ public:
 
 	static const ResourceConfig *DeclaredResource(const void *context, const std::wstring &name, std::wstring_view ns)
 	{
-		const auto &resources = *static_cast<const ResourceMap *>(context);
+		if (!context)
+			return nullptr;
+		const auto *eval = static_cast<const DX12ConstantsVmEvalContext *>(context);
+		if (!eval->resources)
+			return nullptr;
+		const auto &resources = *eval->resources;
 		const auto scoped = MigotoCommandListParserText::ResolveResourceReference(name, std::wstring(ns));
 		for (const auto *key : {&scoped, &name}) {
 			const auto found = std::ranges::find_if(resources, [&](const auto &item) { return !_wcsicmp(item.first.c_str(), key->c_str()); });
@@ -30,6 +43,76 @@ public:
 				return &found->second;
 		}
 		return nullptr;
+	}
+
+	static std::optional<float> EvaluateConstantsResourceProperty(
+		const void *context, const std::wstring &name, std::wstring_view ns, migoto::ResourceProperty property)
+	{
+		const auto *resource = DeclaredResource(context, name, ns);
+		if (!resource)
+			return {};
+		const uint32_t fmtRaw = resource->format.empty() ? UINT32_MAX :
+			ParseFormatString(IniDocumentText::Trim(resource->format).c_str(), true);
+		const DXGI_FORMAT fmt = fmtRaw == UINT32_MAX ? DXGI_FORMAT_UNKNOWN : static_cast<DXGI_FORMAT>(fmtRaw);
+		switch (property) {
+		case migoto::ResourceProperty::MatchFormat:
+			return resource->matchFormat == UINT32_MAX ? -1.f : static_cast<float>(resource->matchFormat);
+		case migoto::ResourceProperty::Width:
+			return resource->textureWidth != UINT32_MAX ?
+				static_cast<float>(static_cast<int32_t>(resource->textureWidth)) : ResourcePropertyResult::RESOURCE_NOT_FOUND;
+		case migoto::ResourceProperty::Height:
+			return resource->textureHeight != UINT32_MAX ?
+				static_cast<float>(static_cast<int32_t>(resource->textureHeight)) : ResourcePropertyResult::RESOURCE_NOT_FOUND;
+		case migoto::ResourceProperty::ArraySize:
+			return resource->hasArraySize ?
+				static_cast<float>(static_cast<int32_t>(resource->arraySize)) : ResourcePropertyResult::RESOURCE_NOT_FOUND;
+		case migoto::ResourceProperty::MipLevels:
+			return resource->textureMipLevels != UINT32_MAX ?
+				static_cast<float>(static_cast<int32_t>(resource->textureMipLevels)) : ResourcePropertyResult::RESOURCE_NOT_FOUND;
+		case migoto::ResourceProperty::ByteSize:
+			if (resource->hasByteWidth)
+				return static_cast<float>(resource->byteWidth);
+			if (resource->hasArraySize && !resource->negativeArraySize) {
+				const uint32_t elemStride = resource->hasStride && resource->stride > 0 ? resource->stride :
+					(fmt != DXGI_FORMAT_UNKNOWN ? migoto::DxgiFormatSize(fmt) : 0u);
+				if (elemStride > 0)
+					return static_cast<float>(UINT64(resource->arraySize) * elemStride);
+			}
+			return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+		case migoto::ResourceProperty::Stride: {
+			const uint32_t s = ResourcePropertyResult::DeclaredStride(
+				resource->hasStride ? resource->stride : UINT32_MAX, fmt);
+			return s == UINT32_MAX ? ResourcePropertyResult::RESOURCE_NOT_FOUND : static_cast<float>(static_cast<int32_t>(s));
+		}
+		case migoto::ResourceProperty::Format:
+			return fmt == DXGI_FORMAT_UNKNOWN ? ResourcePropertyResult::RESOURCE_NOT_FOUND : static_cast<float>(fmt);
+		case migoto::ResourceProperty::BindFlags:
+			return static_cast<float>(resource->bindFlagsMask);
+		case migoto::ResourceProperty::Identity:
+			return migoto::EncodePointerIdentity(resource);
+		case migoto::ResourceProperty::SourceStride:
+			return 0.0f;
+		default:
+			return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+		}
+	}
+
+	static float EvaluateConstantsTargetIdentity(
+		const void *context, std::wstring_view targetName, std::wstring_view ns)
+	{
+		if (!context || targetName.empty())
+			return 0.0f;
+		const auto *eval = static_cast<const DX12ConstantsVmEvalContext *>(context);
+		const std::wstring name(targetName);
+		if (MigotoIniCommandListUtils::StartsWithI(name, L"Resource")) {
+			const auto *resource = DeclaredResource(context, name, ns);
+			return resource ? migoto::EncodePointerIdentity(resource) : 0.0f;
+		}
+		if (MigotoIniCommandListUtils::StartsWithI(name, L"Filter") && eval->filters) {
+			if (const auto filter = FindResourceFilterInMap(*eval->filters, name, std::wstring(ns)))
+				return migoto::EncodePointerIdentity(filter.get());
+		}
+		return 0.0f;
 	}
 
 	static Vm::SettingsLoadResult Initialize(const IniDocument &ini, const std::wstring &userConfigPath = {},
@@ -56,23 +139,21 @@ public:
 		DX12CommandListProxyStore localProxies;
 		DX12CommandListProxyStore &activeProxies = stagedProxies ? *stagedProxies : localProxies;
 		activeProxies.Clear();
+		DX12ConstantsVmEvalContext evalContext{ resources, stagedFilters };
 		auto lists = CompileCpuCommandLists(ini, {L"constants"});
 		const auto root = lists.find(L"constants");
 		if (root != lists.end()) {
 			for (auto &[name, body] : lists) {
 				body.vm.initializing = &globals;
 				body.vm.huntingMode = huntingMode;
-				if (resources) {
-					body.vm.resourceContext = resources;
-					body.vm.resourceDeclared = [](const void *context, const std::wstring &name, std::wstring_view ns, bool matchFormatOnly) {
-						return matchFormatOnly && DeclaredResource(context, name, ns) != nullptr;
+				if (resources || stagedFilters) {
+					body.vm.resourceContext = &evalContext;
+					body.vm.drawContext = &evalContext;
+					body.vm.resourceDeclared = [](const void *context, const std::wstring &name, std::wstring_view ns, bool) {
+						return DeclaredResource(context, name, ns) != nullptr;
 					};
-					body.vm.resourceProperty = [](const void *context, const std::wstring &name, std::wstring_view ns, migoto::ResourceProperty property) -> std::optional<float> {
-						const auto *resource = DeclaredResource(context, name, ns);
-						if (!resource || property != migoto::ResourceProperty::MatchFormat)
-							return {};
-						return resource->matchFormat == UINT32_MAX ? -1.f : static_cast<float>(resource->matchFormat);
-					};
+					body.vm.resourceProperty = EvaluateConstantsResourceProperty;
+					body.vm.targetIdentity = EvaluateConstantsTargetIdentity;
 				}
 			}
 			auto &constants = root->second;

@@ -4059,3 +4059,36 @@ void DX12ModForgetPreSkinOutputResizesForCommandList(
 
 void DX12ModClearPreSkinOutputResizeMap();
 
+// Shared immediate GPU command batch for [Key*], [Preset*], and native [Present]
+// actions that require a live direct command list (GPU copy/copy_desc/resolve_msaa,
+// clear, dump, compute CustomShader dispatch). Zero overhead when unused.
+class DX12ImmediatePresentGpuRunner
+{
+public:
+	DX12ImmediatePresentGpuRunner(IDXGISwapChain *swapChain, UINT64 generation);
+	~DX12ImmediatePresentGpuRunner();
+
+	DX12ImmediatePresentGpuRunner(const DX12ImmediatePresentGpuRunner &) = delete;
+	DX12ImmediatePresentGpuRunner &operator=(const DX12ImmediatePresentGpuRunner &) = delete;
+
+	IDXGISwapChain *ActiveSwapChain();
+	ID3D12Device *EnsureDevice();
+	DX12CommandListExecutor *EnsureExecutor(const DrawCallParameters &call);
+	bool Flush(bool waitForGpu = true);
+
+private:
+	IDXGISwapChain *mSwapChain = nullptr;
+	Microsoft::WRL::ComPtr<IDXGISwapChain> mFallbackSwapChain;
+	UINT64 mGeneration = 0;
+	Microsoft::WRL::ComPtr<ID3D12Device> mDevice;
+	Microsoft::WRL::ComPtr<ID3D12CommandQueue> mQueue;
+	Bunny::DX12PresentOverlayChannel *mChannel = nullptr;
+	std::unique_lock<std::mutex> mComposeLock;
+	std::unique_ptr<Bunny::DX12PresentOverlayChannel::RecordScope> mRecordScope;
+	ID3D12GraphicsCommandList *mList = nullptr;
+	DX12IaHashState mEmptyIa;
+	DX12ModIaReplacement mReplacement;
+	std::unique_ptr<DX12CommandListExecutor> mExecutor;
+	bool mRecording = false;
+};
+

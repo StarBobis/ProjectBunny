@@ -41,6 +41,14 @@ bool DX12EnsureNamedDepthStencilView(ID3D12Device *device, const std::wstring &n
 bool DX12EnsureNamedStreamOutputBuffer(ID3D12Device *device, const std::wstring &name,
 	Microsoft::WRL::ComPtr<ID3D12Resource> &outBuffer, Microsoft::WRL::ComPtr<ID3D12Resource> &outCounter,
 	UINT64 &outByteWidth, D3D12_RESOURCE_STATES &outRestoreState);
+bool DX12EnsureStreamOutputCounterForBuffer(ID3D12Device *device, ID3D12Resource *buffer,
+	Microsoft::WRL::ComPtr<ID3D12Resource> &outCounter);
+bool DX12CreateTypedRtvForResource(ID3D12Device *device, ID3D12Resource *resource,
+	D3D12_CPU_DESCRIPTOR_HANDLE &outRtv, Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> &outHeap,
+	DXGI_FORMAT preferredFormat = DXGI_FORMAT_UNKNOWN);
+bool DX12CreateTypedDsvForResource(ID3D12Device *device, ID3D12Resource *resource,
+	D3D12_CPU_DESCRIPTOR_HANDLE &outDsv, Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> &outHeap,
+	DXGI_FORMAT preferredFormat = DXGI_FORMAT_UNKNOWN);
 bool DX12FindNamedStreamOutputCounter(D3D12_GPU_VIRTUAL_ADDRESS bufferVa,
 	Microsoft::WRL::ComPtr<ID3D12Resource> &outCounter, UINT64 &outCounterOffset);
 void DX12ZeroStreamOutputCounter(ID3D12GraphicsCommandList *list, ID3D12Resource *counter);
@@ -68,7 +76,8 @@ public:
 		ID3D12Device *device, ID3D12GraphicsCommandList *list, UINT64 generation, bool copy,
 		DX12BackBufferSelect select = DX12BackBufferSelect::Active);
 	static std::shared_ptr<const DX12TextureView> ReadOutputTarget(ID3D12Device *device, ID3D12GraphicsCommandList *list,
-		const DX12OutputDescriptor &output, bool isDepth, bool copy, UINT64 generation);
+		const DX12OutputDescriptor &output, bool isDepth, bool copy, UINT64 generation,
+		std::optional<D3D12_RESOURCE_STATES> explicitBeforeState = std::nullopt);
 	static std::shared_ptr<const DX12TextureView> ReadDepthTargetReusable(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 		const DX12OutputDescriptor &output, const std::wstring &destinationName, UINT64 generation);
 };

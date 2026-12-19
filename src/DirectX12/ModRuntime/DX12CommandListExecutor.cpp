@@ -3914,3 +3914,112 @@ bool DX12SnapshotObservedPixelSrv(
 	}
 	return true;
 }
+
+DX12ImmediatePresentGpuRunner::DX12ImmediatePresentGpuRunner(IDXGISwapChain *swapChain, UINT64 generation)
+	: mSwapChain(swapChain), mGeneration(generation)
+{
+}
+
+DX12ImmediatePresentGpuRunner::~DX12ImmediatePresentGpuRunner()
+{
+	Flush(true);
+}
+
+IDXGISwapChain *DX12ImmediatePresentGpuRunner::ActiveSwapChain()
+{
+	if (mSwapChain)
+		return mSwapChain;
+	if (!mFallbackSwapChain)
+		DX12RuntimeState::AcquireActiveSwapChain(&mFallbackSwapChain);
+	return mFallbackSwapChain.Get();
+}
+
+ID3D12Device *DX12ImmediatePresentGpuRunner::EnsureDevice()
+{
+	if (mDevice)
+		return mDevice.Get();
+	IDXGISwapChain *chain = ActiveSwapChain();
+	if (!chain)
+		return nullptr;
+	Microsoft::WRL::ComPtr<ID3D12Device> dev;
+	if (FAILED(chain->GetDevice(IID_PPV_ARGS(&dev))) || !dev)
+		return nullptr;
+	if (auto *rawDev = static_cast<ID3D12Device *>(DX12Wrapper::Unwrap(dev.Get())))
+		mDevice = rawDev;
+	return mDevice.Get();
+}
+
+DX12CommandListExecutor *DX12ImmediatePresentGpuRunner::EnsureExecutor(const DrawCallParameters &call)
+{
+	if (mRecording && mExecutor)
+		return mExecutor.get();
+	IDXGISwapChain *chain = ActiveSwapChain();
+	ID3D12Device *device = EnsureDevice();
+	if (!chain || !device)
+		return nullptr;
+	if (!mQueue) {
+		Microsoft::WRL::ComPtr<ID3D12CommandQueue> acquired;
+		acquired.Attach(DX12SwapChainQueues::Acquire(chain));
+		if (!acquired)
+			return nullptr;
+		if (auto *rawQueue = static_cast<ID3D12CommandQueue *>(DX12Wrapper::Unwrap(acquired.Get())))
+			mQueue = rawQueue;
+		if (!mQueue)
+			return nullptr;
+	}
+	mComposeLock = std::unique_lock<std::mutex>(Bunny::DX12PresentOverlayChannel::ComposeMutex());
+	mChannel = Bunny::DX12PresentOverlayChannel::ForDevice(device);
+	if (!mChannel) {
+		mComposeLock.unlock();
+		return nullptr;
+	}
+	mRecordScope = std::make_unique<Bunny::DX12PresentOverlayChannel::RecordScope>(mChannel);
+	mList = mChannel->BeginRecord(true);
+	if (!mList) {
+		mRecordScope.reset();
+		mComposeLock.unlock();
+		return nullptr;
+	}
+	DX12CommandListRuntime::Register(mList);
+	DX12CommandListRuntime::Reset(mList, nullptr);
+	if (auto *st = DX12CommandListRuntime::GetStatePtrFast(mList)) {
+		st->recordingClosed = false;
+		st->independentComputeAllowed = true;
+	}
+	mReplacement = DX12ModIaReplacement();
+	mExecutor = std::make_unique<DX12CommandListExecutor>(device, mList, mEmptyIa, call, &mReplacement, nullptr);
+	mExecutor->SetExecutionMode(true, true);
+	mRecording = true;
+	return mExecutor.get();
+}
+
+bool DX12ImmediatePresentGpuRunner::Flush(bool waitForGpu)
+{
+	if (!mRecording)
+		return false;
+	bool submitted = false;
+	if (mList && mChannel && mQueue) {
+		if (auto *st = DX12CommandListRuntime::GetStatePtrFast(mList)) {
+			if (st->recordingComputeResources)
+				DX12FinishRecordingComputeResources(mList, *st->recordingComputeResources);
+			st->recordingClosed = true;
+			st->storeCbv.reset();
+			st->callerOutputs.Invalidate();
+		}
+		DX12UploadChannelWaitOnQueue(mQueue.Get());
+		submitted = mChannel->Submit(mQueue.Get());
+		if (submitted) {
+			ID3D12CommandList *submittedList = mList;
+			DX12NotifyLoadedUavWritesSubmitted(1, &submittedList);
+			if (waitForGpu)
+				mChannel->WaitForLastSubmit();
+		}
+	}
+	mExecutor.reset();
+	mList = nullptr;
+	mRecordScope.reset();
+	if (mComposeLock.owns_lock())
+		mComposeLock.unlock();
+	mRecording = false;
+	return submitted;
+}

@@ -1939,11 +1939,24 @@ static RecordingRequirements FindRecordingRequirements(const Bunny::CommandListM
 			}
 			if (action.sourceTarget &&
 				(action.sourceTarget->kind == Bunny::CommandListTargetKind::ShaderResource ||
-				 action.sourceTarget->kind == Bunny::CommandListTargetKind::ConstantBuffer) &&
+				 action.sourceTarget->kind == Bunny::CommandListTargetKind::ConstantBuffer ||
+				 action.sourceTarget->kind == Bunny::CommandListTargetKind::UnorderedAccessView) &&
 				Bunny::IsGraphicsShaderStage(action.sourceTarget->stage)) {
 				result.bindingProperties |= DX12GraphicsSrvTableAccess;
-				if (action.sourceTarget->kind == Bunny::CommandListTargetKind::ConstantBuffer)
+				if (action.sourceTarget->kind == Bunny::CommandListTargetKind::ConstantBuffer ||
+					action.sourceTarget->kind == Bunny::CommandListTargetKind::UnorderedAccessView ||
+					action.kind == Bunny::CommandListActionKind::SetRenderTarget ||
+					action.kind == Bunny::CommandListActionKind::SetDepthStencil ||
+					action.kind == Bunny::CommandListActionKind::SetStreamOutput)
 					result.bindingProperties |= MigotoCommandVmUtils::GraphicsSrvProperties;
+			}
+			if (action.kind == Bunny::CommandListActionKind::SetStreamOutput &&
+				((action.sourceTarget && (action.sourceTarget->kind == Bunny::CommandListTargetKind::VertexBuffer ||
+					action.sourceTarget->kind == Bunny::CommandListTargetKind::IndexBuffer)) ||
+				 (action.bufferRegion && (action.bufferRegion->sourceTarget.kind == Bunny::CommandListTargetKind::VertexBuffer ||
+					action.bufferRegion->sourceTarget.kind == Bunny::CommandListTargetKind::IndexBuffer)))) {
+				result.drawNeedsIa = true;
+				result.bindingProperties |= MigotoCommandVmUtils::IaProperties;
 			}
 			if (action.kind == Bunny::CommandListActionKind::StoreBufferFloat &&
 				action.target.kind != Bunny::CommandListTargetKind::Unknown) {

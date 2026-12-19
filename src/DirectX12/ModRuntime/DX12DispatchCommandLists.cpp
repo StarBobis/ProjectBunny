@@ -509,7 +509,7 @@ public:
 	{
 		const auto &slots = shader && executor ? executor->mComputeResources : callerResources;
 		if (view != migoto::BoundView::Srv)
-			return DX12BoundCbvOrUavProperty(Device(), list, stage, slot, property, view, slots);
+			return DX12BoundCbvOrUavProperty(Device(), list, stage, slot, property, view, slots, CurrentSession());
 		if (stage != MigotoCommandVmUtils::SrvStage::Compute)
 			return executor ? executor->ReadBoundSrvProperty(stage, slot, property) : DX12BoundSrvProperty(list, stage, slot, property);
 		const auto found = slots.find({D3D12_DESCRIPTOR_RANGE_TYPE_SRV, slot});
@@ -1071,7 +1071,8 @@ static void RunDispatchCommandsInternal(const DX12DispatchCommandPlan &plan, ID3
 			break;
 		case Kind::StoreBufferFloat: {
 			auto &executor = recording.Executor(vm.call);
-			DX12StoreBufferFloat(executor.mDevice, list, executor.mComputeSession.get(), plan.generation, vm, action);
+			DX12StoreBufferFloat(executor.mDevice, list, executor.mComputeSession.get(), plan.generation, vm, action,
+				nullptr, &callerResources);
 			break;
 		}
 		case Kind::ClearUav:
