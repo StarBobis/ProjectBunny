@@ -9660,6 +9660,217 @@ void TestH726UavBytesAndTieBreakerParity(ID3D12Device *device)
 	std::printf("PASS parity-h7-26-uav-bytes-and-tiebreaker\n");
 }
 
+void TestH727OutputSoCheckTextureOverrideParity(ID3D12Device *device)
+{
+	H7GpuContext ctx(device);
+	const auto dir = std::filesystem::temp_directory_path() / "pb_dx12_h7_27_output_so_cto";
+	std::error_code ec;
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	D3D12_ROOT_SIGNATURE_DESC rsDesc{ 0, nullptr, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+	ComPtr<ID3DBlob> rsBlob, errBlob;
+	H7CheckHr(D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, &errBlob), "H7-27 RS");
+	ComPtr<ID3D12RootSignature> gfxRs;
+	H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(), IID_PPV_ARGS(&gfxRs)), "H7-27 create RS");
+
+	auto vsBlob = CompileH7Shader(
+		"float4 main(uint id : SV_VertexID) : SV_Position {\n"
+		"  float2 p = float2((id << 1) & 2, id & 2);\n"
+		"  return float4(p * 2.0 - 1.0, 0.5, 1.0);\n"
+		"}\n", "main", "vs_5_0");
+	auto psBlob = CompileH7Shader("float4 main() : SV_Target { return float4(0,1,0,1); }\n", "main", "ps_5_0");
+
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC gpd{};
+	gpd.pRootSignature = gfxRs.Get();
+	gpd.VS = { vsBlob->GetBufferPointer(), vsBlob->GetBufferSize() };
+	gpd.PS = { psBlob->GetBufferPointer(), psBlob->GetBufferSize() };
+	gpd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+	gpd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+	gpd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+	gpd.SampleMask = UINT_MAX;
+	gpd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+	gpd.NumRenderTargets = 1;
+	gpd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+	gpd.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+	gpd.DepthStencilState.DepthEnable = TRUE;
+	gpd.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+	gpd.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+	gpd.SampleDesc.Count = 1;
+	ComPtr<ID3D12PipelineState> psoGfx;
+	H7CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&gpd, IID_PPV_ARGS(&psoGfx)), "H7-27 PSO");
+	DX12PsoShaderInfo infoGfx{};
+	H7Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(psoGfx.Get()), &infoGfx) && infoGfx.ps, "H7-27 ps hash");
+
+	// Caller 4x4 RT, 4x4 D32_FLOAT DSV, and 48B SO buffer.
+	auto callerRt = CreateH7Texture2D(ctx.wrappedDevice.Get(), 4, 4, DXGI_FORMAT_R8G8B8A8_UNORM,
+		D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+	auto callerDsv = CreateH7Texture2D(ctx.wrappedDevice.Get(), 4, 4, DXGI_FORMAT_D32_FLOAT,
+		D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+	D3D12_DESCRIPTOR_HEAP_DESC rtvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	ComPtr<ID3D12DescriptorHeap> rtvHeap;
+	H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHd, IID_PPV_ARGS(&rtvHeap)), "H7-27 rtv heap");
+	const auto rtvH = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+	ctx.wrappedDevice->CreateRenderTargetView(callerRt.Get(), nullptr, rtvH);
+
+	D3D12_DESCRIPTOR_HEAP_DESC dsvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	ComPtr<ID3D12DescriptorHeap> dsvHeap;
+	H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&dsvHd, IID_PPV_ARGS(&dsvHeap)), "H7-27 dsv heap");
+	const auto dsvH = dsvHeap->GetCPUDescriptorHandleForHeapStart();
+	ctx.wrappedDevice->CreateDepthStencilView(callerDsv.Get(), nullptr, dsvH);
+
+	// Cache a deterministic texture content hash on callerRt (distinct from its desc hash).
+	constexpr uint32_t kCallerRtContentHash = 0x7A5C2701u;
+	const D3D12_RESOURCE_DESC callerRtDesc = callerRt->GetDesc();
+	DX12CacheTextureHash(DX12WrapperRuntimeUtils::UnwrapResource(callerRt.Get()), kCallerRtContentHash, &callerRtDesc, "h7_27");
+
+	// Caller 48B SO buffer + 8B counter buffer.
+	D3D12_HEAP_PROPERTIES defaultHeap{ D3D12_HEAP_TYPE_DEFAULT };
+	D3D12_RESOURCE_DESC soDesc{};
+	soDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+	soDesc.Width = 48;
+	soDesc.Height = 1;
+	soDesc.DepthOrArraySize = 1;
+	soDesc.MipLevels = 1;
+	soDesc.Format = DXGI_FORMAT_UNKNOWN;
+	soDesc.SampleDesc.Count = 1;
+	soDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+	ComPtr<ID3D12Resource> callerSo, callerSoCounter;
+	H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &soDesc,
+		D3D12_RESOURCE_STATE_STREAM_OUT, nullptr, IID_PPV_ARGS(&callerSo)), "H7-27 callerSo");
+	soDesc.Width = 8;
+	H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &soDesc,
+		D3D12_RESOURCE_STATE_STREAM_OUT, nullptr, IID_PPV_ARGS(&callerSoCounter)), "H7-27 callerSoCounter");
+	D3D12_STREAM_OUTPUT_BUFFER_VIEW callerSoView{
+		callerSo->GetGPUVirtualAddress(), 48, callerSoCounter->GetGPUVirtualAddress()
+	};
+
+	const auto iniPath = dir / L"d3dx.ini";
+	{
+		std::ostringstream ini;
+		ini << "[Constants]\n"
+			<< "global $caller_rt_hits = 0\n"
+			<< "global $mod_rt_hits = 0\n"
+			<< "global $caller_dsv_hits = 0\n"
+			<< "global $mod_dsv_hits = 0\n"
+			<< "global $caller_so_hits = 0\n"
+			<< "global $mod_so_hits = 0\n"
+			<< "global $caller_rt_filter = 0\n"
+			<< "global $mod_so_filter = 0\n"
+			<< "[ResourceModRt]\n"
+			<< "type = Texture2D\n"
+			<< "width = 8\n"
+			<< "height = 8\n"
+			<< "format = R8G8B8A8_UNORM\n"
+			<< "bind_flags = render_target shader_resource\n"
+			<< "[ResourceModDsv]\n"
+			<< "type = Texture2D\n"
+			<< "width = 8\n"
+			<< "height = 8\n"
+			<< "format = D32_FLOAT\n"
+			<< "bind_flags = depth_stencil\n"
+			<< "[ResourceModSo]\n"
+			<< "type = Buffer\n"
+			<< "stride = 16\n"
+			<< "array = 6\n"
+			<< "bind_flags = stream_output\n"
+			<< "[TextureOverrideCallerRtContent]\n"
+			<< "hash = " << HexHash32(kCallerRtContentHash) << "\n"
+			<< "filter_index = 41\n"
+			<< "$caller_rt_hits = $caller_rt_hits + 1\n"
+			<< "[TextureOverrideModRt8x8]\n"
+			<< "match_type = Texture2D\n"
+			<< "match_width = 8\n"
+			<< "match_height = 8\n"
+			<< "match_bind_flags = +render_target\n"
+			<< "$mod_rt_hits = $mod_rt_hits + 1\n"
+			<< "[TextureOverrideCallerDsv4x4]\n"
+			<< "match_type = Texture2D\n"
+			<< "match_width = 4\n"
+			<< "match_height = 4\n"
+			<< "match_bind_flags = +depth_stencil\n"
+			<< "$caller_dsv_hits = $caller_dsv_hits + 1\n"
+			<< "[TextureOverrideModDsv8x8]\n"
+			<< "match_type = Texture2D\n"
+			<< "match_width = 8\n"
+			<< "match_height = 8\n"
+			<< "match_bind_flags = +depth_stencil\n"
+			<< "$mod_dsv_hits = $mod_dsv_hits + 1\n"
+			<< "[TextureOverrideCallerSo48]\n"
+			<< "match_type = Buffer\n"
+			<< "match_byte_width = 48\n"
+			<< "match_bind_flags = +stream_output\n"
+			<< "$caller_so_hits = $caller_so_hits + 1\n"
+			<< "[TextureOverrideModSo96]\n"
+			<< "match_type = Buffer\n"
+			<< "match_byte_width = 96\n"
+			<< "match_bind_flags = +stream_output\n"
+			<< "filter_index = 96\n"
+			<< "$mod_so_hits = $mod_so_hits + 1\n"
+			<< "[ShaderOverrideOutSo]\n"
+			<< "hash = " << HexHash64(infoGfx.ps) << "\n"
+			// 1) Caller outputs & SO (before override):
+			<< "checktextureoverride = o0\n"
+			<< "$caller_rt_filter = o0\n"
+			<< "checktextureoverride = oD\n"
+			<< "checktextureoverride = so0\n"
+			// 2) Override o0, oD, so0 with mod resources and re-check (must honor overrides, not stale cache or caller!):
+			<< "o0 = ResourceModRt\n"
+			<< "oD = ResourceModDsv\n"
+			<< "so0 = ResourceModSo\n"
+			<< "checktextureoverride = o0\n"
+			<< "checktextureoverride = oD\n"
+			<< "checktextureoverride = so0\n"
+			<< "$mod_so_filter = so0\n"
+			// 3) Null out o0, oD, so0 and re-check (must NOT fall back to caller!):
+			<< "o0 = null\n"
+			<< "oD = null\n"
+			<< "so0 = null\n"
+			<< "checktextureoverride = o0\n"
+			<< "checktextureoverride = oD\n"
+			<< "checktextureoverride = so0\n"
+			// Restore caller bindings before actual draw so PSO formats match cleanly.
+			<< "o0 = caller\n"
+			<< "oD = caller\n"
+			<< "so0 = caller\n";
+		WriteH7TextFile(iniPath, ini.str());
+	}
+	LoadH7Ini(iniPath, "H7-27 load output/SO checktextureoverride ini");
+	DX12HotPathState::Update();
+
+	const D3D12_VIEWPORT vp{ 0, 0, 4, 4, 0, 1 };
+	const D3D12_RECT sc{ 0, 0, 4, 4 };
+	ctx.Reset();
+	ctx.list->OMSetRenderTargets(1, &rtvH, FALSE, &dsvH);
+	ctx.list->SOSetTargets(0, 1, &callerSoView);
+	ctx.list->RSSetViewports(1, &vp);
+	ctx.list->RSSetScissorRects(1, &sc);
+	ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	ctx.list->SetGraphicsRootSignature(gfxRs.Get());
+	ctx.list->SetPipelineState(psoGfx.Get());
+	ctx.list->DrawInstanced(3, 1, 0, 0);
+	ctx.ExecuteAndWait();
+
+	auto getG = [](const wchar_t *n) { return MigotoCommandVmUtils::LookupVariable({}, n); };
+	H7Require(getG(L"$caller_rt_hits") == 1.0 && getG(L"$caller_rt_filter") == 41.0,
+		"H7-27 checktextureoverride=o0 and $f=o0 matched caller RT via content hash (not null fallback)");
+	H7Require(getG(L"$mod_rt_hits") == 1.0,
+		"H7-27 checktextureoverride=o0 honored mod-overridden ResourceModRt (8x8)");
+	H7Require(getG(L"$caller_dsv_hits") == 1.0 && getG(L"$mod_dsv_hits") == 1.0,
+		"H7-27 checktextureoverride=oD matched caller 4x4 DSV then mod-overridden 8x8 ResourceModDsv");
+	H7Require(getG(L"$caller_so_hits") == 1.0 && getG(L"$mod_so_hits") == 1.0 && getG(L"$mod_so_filter") == 96.0,
+		"H7-27 checktextureoverride=so0 and $f=so0 matched caller 48B SO then mod-overridden 96B ResourceModSo");
+
+	ctx.DumpDebugMessages();
+	H7Require(ctx.debugErrorCount == 0, "H7-27 WARP output/SO checktextureoverride test had 0 debug errors");
+
+	ReloadEmptyH7Ini(dir);
+	DX12HotPathState::Update();
+	std::filesystem::remove_all(dir, ec);
+
+	std::printf("PASS parity-h7-27-output-so-checktextureoverride\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -9815,6 +10026,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-26-uav-bytes-and-tiebreaker") == 0) {
 		TestH726UavBytesAndTieBreakerParity(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-27-output-so-checktextureoverride") == 0) {
+		TestH727OutputSoCheckTextureOverrideParity(device);
 		return true;
 	}
 	return false;

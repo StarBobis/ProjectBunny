@@ -8392,14 +8392,45 @@ static float MatchResourceTextureFilterValue(const DX12CommandExecutionRuntimeSn
 		desc = resource->GetDesc();
 		hasDesc = true;
 	}
-	if (hash == 0 && summary && summary->huntHash)
-		hash = summary->huntHash;
-	if (hash == 0 && resource)
-		DX12TryGetTextureHash(DX12WrapperRuntimeUtils::UnwrapResource(resource), &hash);
-	if (hash == 0 && summary && summary->resource && summary->hasResourceDesc && device)
-		hash = DX12TextureHashUtils::DescriptorHuntHash(device, *summary);
-	if (hash == 0 && hasDesc && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D)
-		hash = DX12TextureHashUtils::Dx11StyleTexture2DDescHash(desc, 0);
+	uint32_t candidateHashes[6]{};
+	size_t candidateHashCount = 0;
+	const auto pushCandidateHash = [&](uint32_t h) {
+		if (h == 0)
+			return;
+		for (size_t i = 0; i < candidateHashCount; ++i) {
+			if (candidateHashes[i] == h)
+				return;
+		}
+		if (candidateHashCount < std::size(candidateHashes))
+			candidateHashes[candidateHashCount++] = h;
+	};
+	pushCandidateHash(hash);
+	if (summary && summary->huntHash)
+		pushCandidateHash(summary->huntHash);
+	if (resource) {
+		uint32_t trackedHash = 0;
+		if (DX12TryGetTextureHash(DX12WrapperRuntimeUtils::UnwrapResource(resource), &trackedHash))
+			pushCandidateHash(trackedHash);
+	}
+	if (summary && summary->resource && summary->hasResourceDesc && device)
+		pushCandidateHash(DX12TextureHashUtils::DescriptorHuntHash(device, *summary));
+	if (hasDesc) {
+		if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D)
+			pushCandidateHash(DX12TextureHashUtils::Dx11StyleTexture2DDescHash(desc, 0));
+		else if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D)
+			pushCandidateHash(DX12TextureHashUtils::Dx11StyleTexture1DDescHash(desc, 0));
+		else if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+			pushCandidateHash(DX12TextureHashUtils::Dx11StyleTexture3DDescHash(desc, 0));
+		else if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && resource) {
+			const D3D12_GPU_VIRTUAL_ADDRESS va = resource->GetGPUVirtualAddress();
+			if (va) {
+				DX12BufferResourceSummary bufSummary{};
+				const UINT64 queryBytes = (summary && summary->bufferViewBytes) ? summary->bufferViewBytes : desc.Width;
+				if (DX12ResolveBufferResourceByGpuVa(va, queryBytes ? queryBytes : 1u, &bufSummary))
+					pushCandidateHash(DX12HashBufferResourceView(&bufSummary, va, queryBytes ? queryBytes : 1u));
+			}
+		}
+	}
 
 	const auto drawMatches = [&](const Bunny::TextureOverrideConfig &cfg) {
 		return TextureOverrideMatchesDrawContext(cfg,
@@ -8475,8 +8506,8 @@ static float MatchResourceTextureFilterValue(const DX12CommandExecutionRuntimeSn
 		if (!selected || later(*cfg, *selected))
 			selected = cfg;
 	};
-	if (hash != 0) {
-		if (const auto bucket = snapshot.textureOverridesByHash.find(hash); bucket != snapshot.textureOverridesByHash.end()) {
+	for (size_t hi = 0; hi < candidateHashCount; ++hi) {
+		if (const auto bucket = snapshot.textureOverridesByHash.find(candidateHashes[hi]); bucket != snapshot.textureOverridesByHash.end()) {
 			for (const auto &triggered : bucket->second) {
 				if (triggered.config && triggered.config->hasMatchUavBytes &&
 					(!viewCtx.hasUavByteWidth || !triggered.config->MatchesUavBytes(viewCtx.uavByteWidth)))

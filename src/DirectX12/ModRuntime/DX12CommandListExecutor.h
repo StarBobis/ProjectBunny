@@ -2265,7 +2265,8 @@ public:
 		ID3D12Resource *resource,
 		const DX12DescriptorSummary *summary,
 		uint32_t hash,
-		std::vector<DX12TextureOverrideMatch> *matches)
+		std::vector<DX12TextureOverrideMatch> *matches,
+		uint32_t extraBindFlags = 0)
 	{
 		if (matches)
 			matches->clear();
@@ -2281,7 +2282,7 @@ public:
 			desc = resource->GetDesc();
 			hasDesc = true;
 		}
-		uint32_t candidateHashes[4]{};
+		uint32_t candidateHashes[6]{};
 		size_t candidateHashCount = 0;
 		const auto pushCandidateHash = [&](uint32_t h) {
 			if (h == 0)
@@ -2308,6 +2309,15 @@ public:
 				pushCandidateHash(DX12TextureHashUtils::Dx11StyleTexture1DDescHash(desc, 0));
 			else if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
 				pushCandidateHash(DX12TextureHashUtils::Dx11StyleTexture3DDescHash(desc, 0));
+			else if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && resource) {
+				const D3D12_GPU_VIRTUAL_ADDRESS va = resource->GetGPUVirtualAddress();
+				if (va) {
+					DX12BufferResourceSummary bufSummary{};
+					const UINT64 queryBytes = (summary && summary->bufferViewBytes) ? summary->bufferViewBytes : desc.Width;
+					if (DX12ResolveBufferResourceByGpuVa(va, queryBytes ? queryBytes : 1u, &bufSummary))
+						pushCandidateHash(DX12HashBufferResourceView(&bufSummary, va, queryBytes ? queryBytes : 1u));
+				}
+			}
 		}
 		if (summary && summary->resource && summary->hasResourceDesc && mDevice)
 			pushCandidateHash(DX12TextureHashUtils::DescriptorHuntHash(mDevice, *summary));
@@ -2318,6 +2328,7 @@ public:
 				call.FirstVertex, call.FirstIndex, call.FirstInstance);
 		};
 		Bunny::TextureMatchViewContext viewCtx{};
+		viewCtx.extraBindFlags |= extraBindFlags;
 		if (summary) {
 			if (summary->kind == DescriptorKind::SRV) {
 				viewCtx.extraBindFlags |= static_cast<uint32_t>(CustomResourceBindFlags::SHADER_RESOURCE);
@@ -2426,6 +2437,7 @@ public:
 			m.descriptorHash = matchedHash;
 			m.thisResource = resource;
 			m.thisFormat = summary ? static_cast<DXGI_FORMAT>(summary->viewFormat) : DXGI_FORMAT_UNKNOWN;
+			m.thisExtraBindFlags |= extraBindFlags;
 			matches->push_back(std::move(m));
 		}
 		return !matches->empty();
@@ -2692,19 +2704,72 @@ public:
 		}
 		if (target.kind == Bunny::CommandListTargetKind::RenderTarget ||
 		    target.kind == Bunny::CommandListTargetKind::DepthStencil) {
+			const bool isDepth = target.kind == Bunny::CommandListTargetKind::DepthStencil;
+			const uint32_t extraBindFlags = static_cast<uint32_t>(
+				isDepth ? CustomResourceBindFlags::DEPTH_STENCIL : CustomResourceBindFlags::RENDER_TARGET);
+			const DX12ModIaReplacement::OutputOverrideState *activeOut = mOutputOverride.Any() ? &mOutputOverride :
+				(mReplacement && mReplacement->outputOverride ? mReplacement->outputOverride.get() : nullptr);
+			if (activeOut && isDepth && activeOut->hasDepth) {
+				if (!activeOut->dsvResource)
+					return false;
+				DX12DescriptorSummary d{};
+				d.kind = DescriptorKind::DSV;
+				d.resource = activeOut->dsvResource.Get();
+				d.hasResourceDesc = true;
+				d.resourceDesc = d.resource->GetDesc();
+				d.viewFormat = static_cast<UINT>(activeOut->dsvFormat);
+				return MatchTextureOverridesForResource(d.resource, &d, 0, matches, extraBindFlags);
+			}
+			if (activeOut && !isDepth && target.slot < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT &&
+				(activeOut->rtMask & (1u << target.slot))) {
+				if (!activeOut->rtResources[target.slot])
+					return false;
+				DX12DescriptorSummary d{};
+				d.kind = DescriptorKind::RTV;
+				d.resource = activeOut->rtResources[target.slot].Get();
+				d.hasResourceDesc = true;
+				d.resourceDesc = d.resource->GetDesc();
+				d.viewFormat = static_cast<UINT>(activeOut->rtFormats[target.slot]);
+				return MatchTextureOverridesForResource(d.resource, &d, 0, matches, extraBindFlags);
+			}
 			const auto *state = mCommandList ? DX12CommandListRuntime::GetStatePtrFast(mCommandList) : nullptr;
 			const auto meta = state ? state->callerOutputs.Metadata() : nullptr;
-			const size_t idx = target.kind == Bunny::CommandListTargetKind::DepthStencil ?
+			const size_t idx = isDepth ?
 				D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT : static_cast<size_t>(target.slot);
 			bool found = false;
 			if (meta && idx < meta->size() && (*meta)[idx].tracked) {
 				const auto &out = (*meta)[idx];
-				found = MatchTextureOverridesForResource(out.retainedResource.get(), &out.descriptor, out.descriptor.huntHash, matches);
+				ID3D12Resource *res = out.retainedResource ? out.retainedResource.get() : out.descriptor.resource;
+				found = MatchTextureOverridesForResource(res, &out.descriptor, out.descriptor.huntHash, matches, extraBindFlags);
 			}
-			mTargetTextureOverrideCache.emplace(cacheKey, matches ? *matches : std::vector<DX12TextureOverrideMatch>());
 			return found;
 		}
 		if (target.kind == Bunny::CommandListTargetKind::StreamOutput) {
+			constexpr uint32_t soBindFlags = static_cast<uint32_t>(CustomResourceBindFlags::STREAM_OUTPUT);
+			const DX12ModIaReplacement::StreamOutputOverrideState *activeSo = mStreamOutputOverride.Any() ? &mStreamOutputOverride :
+				(mReplacement && mReplacement->streamOutputOverride ? mReplacement->streamOutputOverride.get() : nullptr);
+			if (activeSo && target.slot < D3D12_SO_BUFFER_SLOT_COUNT &&
+				(activeSo->slotMask & (1u << target.slot))) {
+				if (!activeSo->resources[target.slot])
+					return false;
+				const auto &soView = activeSo->views[target.slot];
+				ID3D12Resource *res = activeSo->resources[target.slot].Get();
+				DX12DescriptorSummary d{};
+				d.resource = res;
+				d.hasResourceDesc = true;
+				d.resourceDesc = res->GetDesc();
+				const UINT64 viewBytes = soView.SizeInBytes ? soView.SizeInBytes : d.resourceDesc.Width;
+				d.bufferViewBytes = viewBytes;
+				d.viewSize = viewBytes;
+				const D3D12_GPU_VIRTUAL_ADDRESS va = soView.BufferLocation ? soView.BufferLocation : res->GetGPUVirtualAddress();
+				uint32_t hash = 0;
+				if (va) {
+					DX12BufferResourceSummary summary{};
+					if (DX12ResolveBufferResourceByGpuVa(va, viewBytes ? viewBytes : 1u, &summary))
+						hash = DX12HashBufferResourceView(&summary, va, viewBytes ? viewBytes : 1u);
+				}
+				return MatchTextureOverridesForResource(res, &d, hash, matches, soBindFlags);
+			}
 			const auto *state = mCommandList ? DX12CommandListRuntime::GetStatePtrFast(mCommandList) : nullptr;
 			bool found = false;
 			if (state && target.slot < D3D12_SO_BUFFER_SLOT_COUNT && state->streamOutputViews[target.slot].BufferLocation) {
@@ -2715,12 +2780,15 @@ public:
 					d.resource = summary.resource;
 					d.hasResourceDesc = summary.hasResourceDesc;
 					d.resourceDesc = summary.resourceDesc;
+					d.hasResourceHeapType = summary.hasResourceHeapType;
+					d.resourceHeapType = summary.resourceHeapType;
+					d.bufferViewBytes = soView.SizeInBytes ? soView.SizeInBytes : (summary.hasResourceDesc ? summary.resourceDesc.Width : 0);
+					d.viewSize = d.bufferViewBytes;
 					const uint32_t hash = DX12HashBufferResourceView(&summary, soView.BufferLocation,
 						soView.SizeInBytes ? soView.SizeInBytes : 1u);
-					found = MatchTextureOverridesForResource(summary.resource, &d, hash, matches);
+					found = MatchTextureOverridesForResource(summary.resource, &d, hash, matches, soBindFlags);
 				}
 			}
-			mTargetTextureOverrideCache.emplace(cacheKey, matches ? *matches : std::vector<DX12TextureOverrideMatch>());
 			return found;
 		}
 		const bool found = ::FindTargetTextureOverride(
