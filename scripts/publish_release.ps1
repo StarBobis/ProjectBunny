@@ -281,6 +281,28 @@ Write-Host "===== Publishing $tag to $releaseRepoUrl =====" -ForegroundColor Cya
 # the version never requires touching this switch.
 $releaseBody = "ProjectBunny $tag - DirectX 11 + DirectX 12, Release x64."
 switch ($tag) {
+    'v1.3.45' {
+        $releaseBody = @'
+## DX12 全子系统与 DX11 语义深度对齐（H1–H5b）
+
+对 DX12 运行时相对 DX11 的剩余语义缺口与边界偏差进行了全面排查与分批修复（排除 NVAPI 3D Vision `[Stereo]`/`[ConvergenceMap]`/`[Profile]`、Win7/DX11 专有桥接及游戏专属硬编码项）：
+
+- **表达式、动态槽与运行时查询（H1）**：补齐动态槽表达式、`$Pool[*]`、`->Region->HashRegion`/`SpatialHash`、`this`/`bb`/`r_bb`/`f_bb`/`cursor_*`/`iniparams` 只读源与属性查询、通用纹理过滤器、`#target`/`->index`/`->lastframe`/`->offset`，以及实时 `cursor_showing` 与当前绑定 RTV/DSV 的 `rt_width`/`rt_height`。
+- **命令列表语义、`ExecuteIndirect` 与原生 GPU `drawauto`（H2）**：补齐 `TextureOverride` 按 `match_priority` 升序与精确优先于模糊排序、IA-only 匹配、`ib`/`vbN = null`、非 PreSkin `cs-tN`、条件 `pre/post run`、256 层递归保护、`local` PRE→POST 传递、`checktextureoverride = Resource*`、`clear`/`store`/`dump = this`、`[Clear*]` 裸 `dispatch`/`dispatchindirect`、`[Constants]` `Resource = ref`/`reset_per_frame_limits`/`analyse_options`、`ExecuteIndirect` 完整命令列表支持与原生 GPU Stream-Out `drawauto`。
+- **资源池、槽区间、`->Region`、资源加载与 UAV 计数器（H3）**：补齐 `Pool[*]`、`ps-uN`/`cs-uN`/`o-uN`（含 `o-uN` 别名）、`resolve_msaa`、`CopyMetadataFrom`/`ExpireElements`/Ring NaN 与 FIFO 默认值、`HammingDistance` 防护、槽区间↔池区间/槽区间、`->Region` 括号内逗号/`Pool[i]`/`this`/缓冲 SRV+UAV、`Resource = copy ib|ps-tN|ps-uN|o-uN`、`ib`/`vbN = unless_null`、跨命令列表 `PersistentCopySnapshots`、`.ico`/`.jxr`/`.wdp`/`.webp` 与内联 `data=`/`Texture1DArray`/`Cube`/`CubeArray`/`mips=0` 加载、Append/Consume UAV 计数器、纹理副本复用池与 `uavGpuSubmitted` 保护。
+- **`[Rendering]` 追踪、1D/3D 贴图哈希、VLR 与绑定冒险诊断（H4）**：补齐 `cache_resource_data` 与有界 L2 缓冲区 CRC32C 缓存、`auto_check_texture_slots`（图形+计算+零 `ShaderOverride`+去重+`handling=skip`）、`track_implicit_index_buffers`、`track_texture_updates`（`0`/`1`/`2`）、1D/3D 纹理内容哈希、`ResolveSubresource*`/`Clear*`/`DiscardResource`/`WriteBufferImmediate` 失效链、创建期覆写失败回退重试、`override_vertex_count` 告警、typed UAV VLR 扩容、`CopyResource` 缓冲宽不匹配改写、`CUSTOM` 堆 `match_cpu_access_flags`/`match_usage`、dHash gen-0 跳过/SRV mip 钳位/`Live` 策略、`SnapshotOriginalTextures` 清理及静态 `BindHazards` 告警。
+- **`[ShaderOverride]` 重复哈希合并、`[CustomShader]` 缓存与 `sampler=null`、3D/MSAA 抓帧与 Hunting（H5a）**：补齐 `allow_duplicate_hash` 真正多段合并执行、`sampler = null` + DXC/FXC `#include` + `-O3` + 磁盘着色器缓存、F8 3D DDS 与 MSAA 解析导出 + 二次按 `analyse_frame` 取消 + `ShaderUsage.txt`，以及 Hunting 60 秒无操作自动超时、同文件冲突告警、Peer Shader/Buffer 标记日志、`overlay_buffer_hash_lifetime` 钳位与 `lower_bound` 步进。
+- **版本资源、全构建日志/崩溃转储、`debug_locks`、`upscale_mode=1`、CJK 叠字、Profiler 与 MCP（H5b）**：
+  - `d3d12.dll` 嵌入 Windows 版本资源；Release 与 TIMING 全构建均支持 4 级 `[Logging]`（`disabled`/`warning`/`info`/`debug`，Release 默认关闭保持零开销）、`CrashDumps/` 专用工作线程 minidump（无写权限时回退 `%TEMP%\3Dmigoto-DX12-CrashDumps`）与 `[Logging] debug_locks` 运行期锁顺序死锁环检测。
+  - `[Device] upscale_mode = 1` 创建隐藏窗口真实次级 `IDXGISwapChain3`（支持就地 `ResizeBuffers` 与失败回退）；完善窗口钩子 `WM_SETCURSOR` 追踪、失败回滚与退出卸载；`[Loader]` 支持多目标 `targets = A | B`、`check_target_even_without_loader`、`\\?\`/UNC 规范化与 `rundll32.exe` 引导；`[System] proxy_d3d12` 代理链含自加载保护；新增冲突 `d3dx.ini` 告警、UTF-16 BOM 拒绝与非法 UTF-8 行号告警；`[Input] optimize_hotkey_dispatch` 对齐 DX11 每帧共享 VK 快照并新增 `[Key*]` 锁定/未声明变量告警。
+  - 叠加层升级为 10 槽堆叠 5 级通知、半透明底框、狩猎文字描边与 208 槽动态 Unicode/CJK 字形图集；性能 HUD 新增 `TopCommandLists` 与 `TopCommands` 全宽排行页，按 `F12` 冻结时同步写入 `d3d12_log.txt`；MCP 补齐 `STATUS` 版本号、`SHADERS`/`SHADER`、`CUSTOMS`/`CUSTOM`（结构化错误码）、`PROFILE_BEGIN`/`META`/`READ`、`TEXTURE_DHASH`、`TRACE_EVENT`/`CHAIN` 与 `LIVE_ARM` 的 `execute_indirect`/`indirect`、`so` 目标。
+
+## 验证
+
+- DX12 Release x64 全量 CTest **71/71** 通过（含 H1–H5b 共 6 项新增 WARP + D3D12 Debug Layer 零报错专项回归与 `dx12_analysis_options_capture`），DX11 Release x64 C++17 全量 CTest **20/20** 通过（验证 `src/common/` 共享改动零回归），TIMING 构建与 `dx12_stage_gates` **1/1** 通过，VitePress 2 文档构建通过。
+- 目标游戏与真实硬件显卡下的实机帧率、中文叠字观感及复杂多 Mod 组合尚待目标环境复测；DX11 保持现有实现未引入行为回退。
+'@
+    }
     'v1.3.44' {
         $releaseBody = @'
 ## DX12 修复与兼容性增强（PR #27）
