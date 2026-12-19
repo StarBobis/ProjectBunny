@@ -49,6 +49,20 @@ public:
 		return false;
 	}
 
+	static bool PathLooksLikeBufferExtension(const std::wstring &path)
+	{
+		std::wstring lower = Bunny::IniDocumentText::ToLower(path);
+		static const wchar_t *const kBufferExtensions[] = {
+			L".buf", L".ib", L".vb", L".cb", L".raw", L".bin"
+		};
+		for (const wchar_t *ext : kBufferExtensions) {
+			const size_t len = wcslen(ext);
+			if (lower.size() >= len && lower.compare(lower.size() - len, len, ext) == 0)
+				return true;
+		}
+		return false;
+	}
+
 	static bool ResourceConfigLooksLikeTexture(const Bunny::ResourceConfig &config)
 	{
 		std::wstring type = Bunny::IniDocumentText::ToLower(Bunny::IniDocumentText::Trim(config.type));
@@ -58,7 +72,16 @@ public:
 			type == L"rwtexture1d" || type == L"rwtexture1darray" ||
 			type == L"rwtexture2d" || type == L"rwtexture2darray" || type == L"rwtexture3d")
 			return true;
-		return DX12DdsTextureLoadUtils::PathLooksLikeLoadableImage(config.filename);
+		if (!type.empty())
+			return false;
+		if (DX12DdsTextureLoadUtils::PathLooksLikeLoadableImage(config.filename))
+			return true;
+		// DX11 parity: CustomResource::LoadFromFile passes any non-buffer, non-.dds
+		// filename unconditionally to WIC. Preserve DX12's untyped buffer-file convention
+		// (.buf/.ib/.vb/... or explicit stride/byte_width/array/format).
+		return !config.filename.empty() &&
+			!config.hasStride && !config.hasByteWidth && !config.hasArraySize &&
+			config.format.empty() && !PathLooksLikeBufferExtension(config.filename);
 	}
 
 	static bool LoadTextureBytesForResource(
@@ -634,7 +657,9 @@ public:
 			bool srgb = false;
 			unsigned decodedWidth = 0, decodedHeight = 0;
 			const bool flat = info.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && info.arraySize == 1 && info.mipLevels == 1;
-			if ((parseReason != "not_dds" && !(flat && parseReason == "unsupported_format")) ||
+			const bool allowWicFallback = !PathLooksLikeDds(path) ||
+				parseReason == "not_dds" || (flat && parseReason == "unsupported_format");
+			if (!allowWicFallback ||
 				!DX12WicTextureDecodeUtils::DecodeToRgba32(bytes, &decodedPixels, &decodedWidth, &decodedHeight, colorSpace, srgb, &parseReason)) {
 				DX12_LOG_FLUSH("DX12DrawSrvReplacement",
 					"stage=texture_load_fail,reason=%s,resource=%S,path=%S,bytes=%zu",

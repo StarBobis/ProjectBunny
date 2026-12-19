@@ -498,8 +498,10 @@ bool EnsureResourceUavLocked(
 		desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
 		desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
 
+		const bool hasCpuInit = resource->immutableCpuBytes && !resource->immutableCpuBytes->empty();
+		const bool hasUploadInit = resource->resource != nullptr;
 		const UINT64 initCopyBytes = (resource->hasInitialData && resource->byteWidth > 0 &&
-			resource->immutableCpuBytes && !resource->immutableCpuBytes->empty()) ?
+			(hasCpuInit || hasUploadInit)) ?
 			(std::min)(capacity, resource->byteWidth) : 0u;
 		const D3D12_RESOURCE_STATES initialState = initCopyBytes > 0 ?
 			D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
@@ -515,29 +517,34 @@ bool EnsureResourceUavLocked(
 			return false;
 		}
 		if (initCopyBytes > 0) {
-			D3D12_HEAP_PROPERTIES upHeap = {};
-			upHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
-			upHeap.CreationNodeMask = 1;
-			upHeap.VisibleNodeMask = 1;
-			D3D12_RESOURCE_DESC upDesc = desc;
-			upDesc.Width = initCopyBytes;
-			upDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
-			ID3D12Resource *staging = nullptr;
 			bool uploaded = false;
-			if (SUCCEEDED(device->CreateCommittedResource(&upHeap, D3D12_HEAP_FLAG_NONE, &upDesc,
-					D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&staging))) && staging) {
-				void *mapped = nullptr;
-				D3D12_RANGE noRead{};
-				if (SUCCEEDED(staging->Map(0, &noRead, &mapped)) && mapped) {
-					const size_t n = (std::min)(static_cast<size_t>(initCopyBytes), resource->immutableCpuBytes->size());
-					memcpy(mapped, resource->immutableCpuBytes->data(), n);
-					if (initCopyBytes > n)
-						memset(static_cast<unsigned char *>(mapped) + n, 0, static_cast<size_t>(initCopyBytes) - n);
-					staging->Unmap(0, nullptr);
-					uploaded = DX12DdsTextureLoadUtils::ExecuteBufferUpload(
-						device, uavResource, staging, initCopyBytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+			if (hasCpuInit) {
+				D3D12_HEAP_PROPERTIES upHeap = {};
+				upHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
+				upHeap.CreationNodeMask = 1;
+				upHeap.VisibleNodeMask = 1;
+				D3D12_RESOURCE_DESC upDesc = desc;
+				upDesc.Width = initCopyBytes;
+				upDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+				ID3D12Resource *staging = nullptr;
+				if (SUCCEEDED(device->CreateCommittedResource(&upHeap, D3D12_HEAP_FLAG_NONE, &upDesc,
+						D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&staging))) && staging) {
+					void *mapped = nullptr;
+					D3D12_RANGE noRead{};
+					if (SUCCEEDED(staging->Map(0, &noRead, &mapped)) && mapped) {
+						const size_t n = (std::min)(static_cast<size_t>(initCopyBytes), resource->immutableCpuBytes->size());
+						memcpy(mapped, resource->immutableCpuBytes->data(), n);
+						if (initCopyBytes > n)
+							memset(static_cast<unsigned char *>(mapped) + n, 0, static_cast<size_t>(initCopyBytes) - n);
+						staging->Unmap(0, nullptr);
+						uploaded = DX12DdsTextureLoadUtils::ExecuteBufferUpload(
+							device, uavResource, staging, initCopyBytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+					}
+					staging->Release();
 				}
-				staging->Release();
+			} else if (hasUploadInit) {
+				uploaded = DX12DdsTextureLoadUtils::ExecuteBufferUpload(
+					device, uavResource, resource->resource, initCopyBytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 			}
 			if (!uploaded) {
 				uavResource->Release();
@@ -989,18 +996,18 @@ DX12LoadedResource *EnsurePersistentRwTexture(
 	UINT width = config.textureWidth != UINT32_MAX ? config.textureWidth : 0u;
 	UINT height = is1D ? 1u : (config.textureHeight != UINT32_MAX ? config.textureHeight : 0u);
 	if (width > 0 && config.widthMultiply > 0.0f && config.widthMultiply != 1.0f)
-		width = (std::max)(1u, static_cast<UINT>(std::llround(double(width) * config.widthMultiply)));
+		width = (std::max)(1u, static_cast<UINT>(double(width) * config.widthMultiply));
 	if (!is1D && height > 0 && config.heightMultiply > 0.0f && config.heightMultiply != 1.0f)
-		height = (std::max)(1u, static_cast<UINT>(std::llround(double(height) * config.heightMultiply)));
+		height = (std::max)(1u, static_cast<UINT>(double(height) * config.heightMultiply));
 	UINT depthOrSlices = 1u;
 	if (is3D) {
 		depthOrSlices = config.textureDepth != UINT32_MAX ? config.textureDepth : 0u;
 	} else if (isCubeType) {
-		if (lowerType == L"texturecubearray") {
+		if (lowerType == L"texturecube" || lowerType == L"texturecubearray") {
 			const UINT cubes = config.hasArraySize && config.arraySize > 0 ? config.arraySize : 1u;
 			depthOrSlices = cubes * 6u;
 		} else if (config.hasArraySize && config.arraySize > 0) {
-			depthOrSlices = (config.arraySize % 6u == 0u) ? config.arraySize : config.arraySize * 6u;
+			depthOrSlices = config.arraySize;
 		} else {
 			depthOrSlices = 6u;
 		}
@@ -2094,17 +2101,17 @@ bool DX12EnsureNamedRenderTargetView(ID3D12Device *device, const std::wstring &n
 	UINT width = cfg.textureWidth != UINT32_MAX && cfg.textureWidth > 0 ? cfg.textureWidth : 1u;
 	UINT height = rtIs1D ? 1u : (cfg.textureHeight != UINT32_MAX && cfg.textureHeight > 0 ? cfg.textureHeight : 1u);
 	if (cfg.widthMultiply > 0.0f && cfg.widthMultiply != 1.0f)
-		width = (std::max)(1u, static_cast<UINT>(std::llround(double(width) * cfg.widthMultiply)));
+		width = (std::max)(1u, static_cast<UINT>(double(width) * cfg.widthMultiply));
 	if (!rtIs1D && cfg.heightMultiply > 0.0f && cfg.heightMultiply != 1.0f)
-		height = (std::max)(1u, static_cast<UINT>(std::llround(double(height) * cfg.heightMultiply)));
+		height = (std::max)(1u, static_cast<UINT>(double(height) * cfg.heightMultiply));
 	UINT depthOrArray = 1u;
 	if (rtIs3D) {
 		depthOrArray = cfg.textureDepth != UINT32_MAX && cfg.textureDepth > 0 ? cfg.textureDepth : 1u;
 	} else if (rtIsCube) {
-		if (lowerRtType == L"texturecubearray")
+		if (lowerRtType == L"texturecube" || lowerRtType == L"texturecubearray")
 			depthOrArray = (cfg.hasArraySize && cfg.arraySize > 0 ? cfg.arraySize : 1u) * 6u;
 		else if (cfg.hasArraySize && cfg.arraySize > 0)
-			depthOrArray = (cfg.arraySize % 6u == 0u) ? cfg.arraySize : cfg.arraySize * 6u;
+			depthOrArray = cfg.arraySize;
 		else
 			depthOrArray = 6u;
 	} else {
@@ -2283,9 +2290,9 @@ bool DX12EnsureNamedDepthStencilView(ID3D12Device *device, const std::wstring &n
 	UINT width = cfg.textureWidth != UINT32_MAX && cfg.textureWidth > 0 ? cfg.textureWidth : 1u;
 	UINT height = dsIs1D ? 1u : (cfg.textureHeight != UINT32_MAX && cfg.textureHeight > 0 ? cfg.textureHeight : 1u);
 	if (cfg.widthMultiply > 0.0f && cfg.widthMultiply != 1.0f)
-		width = (std::max)(1u, static_cast<UINT>(std::llround(double(width) * cfg.widthMultiply)));
+		width = (std::max)(1u, static_cast<UINT>(double(width) * cfg.widthMultiply));
 	if (!dsIs1D && cfg.heightMultiply > 0.0f && cfg.heightMultiply != 1.0f)
-		height = (std::max)(1u, static_cast<UINT>(std::llround(double(height) * cfg.heightMultiply)));
+		height = (std::max)(1u, static_cast<UINT>(double(height) * cfg.heightMultiply));
 	const UINT dsArraySize = cfg.hasArraySize && cfg.arraySize > 0 ? cfg.arraySize : 1u;
 	const UINT msaaCount = (!dsIs1D && cfg.msaaCount > 1) ? static_cast<UINT>(cfg.msaaCount) : 1u;
 	const UINT msaaQuality = (msaaCount > 1 && cfg.msaaQuality >= 0) ? static_cast<UINT>(cfg.msaaQuality) : 0u;

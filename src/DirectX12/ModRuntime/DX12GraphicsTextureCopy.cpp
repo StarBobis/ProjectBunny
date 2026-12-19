@@ -333,6 +333,32 @@ static DXGI_FORMAT CopyDescDepthToTypeless(DXGI_FORMAT format)
 	}
 }
 
+static UINT ComputeCopyDescFullMipLevels(UINT64 width, UINT height, UINT depth)
+{
+	UINT64 maxDim = (std::max)(width, static_cast<UINT64>((std::max)(height, depth)));
+	UINT mips = 1;
+	while (maxDim > 1) {
+		maxDim >>= 1;
+		++mips;
+	}
+	return mips;
+}
+
+static DXGI_FORMAT LookupDestinationOverrideFormat(const std::wstring *destinationName)
+{
+	if (!destinationName || destinationName->empty())
+		return DXGI_FORMAT_UNKNOWN;
+	std::wstring formatStr;
+	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+	auto it = gModResources.find(*destinationName);
+	if (it == gModResources.end())
+		it = gModResources.find(Bunny::IniDocumentText::ToLower(*destinationName));
+	if (it != gModResources.end())
+		formatStr = it->second.format;
+	ReleaseSRWLockShared(&gModLock);
+	return formatStr.empty() ? DXGI_FORMAT_UNKNOWN : ParseDx12ResourceFormat(formatStr);
+}
+
 static bool ApplyDestinationTextureOverrides(D3D12_RESOURCE_DESC &desc, DXGI_FORMAT &srvFormat, const std::wstring *destinationName)
 {
 	if (!destinationName || destinationName->empty())
@@ -356,15 +382,25 @@ static bool ApplyDestinationTextureOverrides(D3D12_RESOURCE_DESC &desc, DXGI_FOR
 	if (cfg.textureHeight != UINT32_MAX && cfg.textureHeight > 0 && desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE1D)
 		desc.Height = cfg.textureHeight;
 	if (cfg.widthMultiply > 0.0f && cfg.widthMultiply != 1.0f)
-		desc.Width = (std::max)(UINT64{1}, static_cast<UINT64>(std::llround(double(desc.Width) * cfg.widthMultiply)));
+		desc.Width = (std::max)(UINT64{1}, static_cast<UINT64>(double(desc.Width) * cfg.widthMultiply));
 	if (cfg.heightMultiply > 0.0f && cfg.heightMultiply != 1.0f && desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE1D)
-		desc.Height = (std::max)(UINT{1}, static_cast<UINT>(std::llround(double(desc.Height) * cfg.heightMultiply)));
+		desc.Height = (std::max)(UINT{1}, static_cast<UINT>(double(desc.Height) * cfg.heightMultiply));
+	const std::wstring lowerType = Bunny::IniDocumentText::ToLower(Bunny::IniDocumentText::Trim(cfg.type));
+	const bool isExplicitCube = lowerType == L"texturecube" || lowerType == L"texturecubearray";
 	if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D && cfg.textureDepth != UINT32_MAX && cfg.textureDepth > 0)
 		desc.DepthOrArraySize = static_cast<UINT16>(cfg.textureDepth);
+	else if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D && isExplicitCube)
+		desc.DepthOrArraySize = static_cast<UINT16>((cfg.hasArraySize && cfg.arraySize > 0 ? cfg.arraySize : 1u) * 6u);
 	else if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D && cfg.hasArraySize && cfg.arraySize > 0)
 		desc.DepthOrArraySize = static_cast<UINT16>(cfg.arraySize);
-	if (cfg.textureMipLevels != UINT32_MAX && cfg.textureMipLevels > 0)
+	if (cfg.textureMipLevels == 0u) {
+		desc.MipLevels = static_cast<UINT16>(ComputeCopyDescFullMipLevels(
+			desc.Width,
+			desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D ? 1u : desc.Height,
+			desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? desc.DepthOrArraySize : 1u));
+	} else if (cfg.textureMipLevels != UINT32_MAX) {
 		desc.MipLevels = static_cast<UINT16>(cfg.textureMipLevels);
+	}
 	if (!cfg.format.empty()) {
 		const DXGI_FORMAT parsed = ParseDx12ResourceFormat(cfg.format);
 		if (parsed != DXGI_FORMAT_UNKNOWN) {
@@ -372,9 +408,13 @@ static bool ApplyDestinationTextureOverrides(D3D12_RESOURCE_DESC &desc, DXGI_FOR
 			srvFormat = CopyDescDepthToSrvFormat(parsed);
 		}
 	}
-	if (cfg.msaaCount > 0 && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
-		desc.SampleDesc.Count = static_cast<UINT>(cfg.msaaCount);
-		desc.SampleDesc.Quality = cfg.msaaQuality >= 0 ? static_cast<UINT>(cfg.msaaQuality) : 0u;
+	if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+		if (cfg.msaaCount > 0) {
+			desc.SampleDesc.Count = static_cast<UINT>(cfg.msaaCount);
+			desc.SampleDesc.Quality = cfg.msaaQuality >= 0 ? static_cast<UINT>(cfg.msaaQuality) : 0u;
+		} else if (cfg.msaaQuality >= 0) {
+			desc.SampleDesc.Quality = static_cast<UINT>(cfg.msaaQuality);
+		}
 	}
 	D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE;
 	if (cfg.bindFlagsMask) {
@@ -439,7 +479,9 @@ std::shared_ptr<const DX12TextureView> DX12DrawTextureCaptureUtils::Copy(ID3D12D
 		return std::make_shared<DX12TextureView>(device, texture.Get(), view, heap.Get(), 0);
 	}
 	const bool resolve = operation == DX12GraphicsTextureSource::Operation::ResolveMsaa;
-	if (resolve && (listType != D3D12_COMMAND_LIST_TYPE_DIRECT || !SupportsColorResolve(device, desc, source.desc.Format)))
+	const DXGI_FORMAT overrideResolveFmt = resolve ? LookupDestinationOverrideFormat(destinationName) : DXGI_FORMAT_UNKNOWN;
+	const DXGI_FORMAT resolveFormat = overrideResolveFmt != DXGI_FORMAT_UNKNOWN ? overrideResolveFmt : source.desc.Format;
+	if (resolve && (listType != D3D12_COMMAND_LIST_TYPE_DIRECT || !SupportsColorResolve(device, desc, resolveFormat)))
 		return {};
 	std::vector<D3D12_RESOURCE_BARRIER> barriers;
 	if (!SourceBarriers(device, source, desc, state->capturedTextureStates,
@@ -447,13 +489,13 @@ std::shared_ptr<const DX12TextureView> DX12DrawTextureCaptureUtils::Copy(ID3D12D
 		return {};
 	if (resolve) {
 		desc.SampleDesc = {1, 0};
-		desc.Format = source.desc.Format;
+		desc.Format = resolveFormat;
 	}
 	desc.Alignment = 0;
 	desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
 	desc.Flags = desc.SampleDesc.Count == 1 ? D3D12_RESOURCE_FLAG_NONE :
 		desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
-	DXGI_FORMAT srvFormat = source.desc.Format;
+	DXGI_FORMAT srvFormat = resolve ? resolveFormat : source.desc.Format;
 	ApplyDestinationCopyOverrides(device, desc, srvFormat, destinationName);
 	// An owned MSAA snapshot can be resolved and sampled by independent readers without changing its state.
 	const bool colorMsaa = desc.SampleDesc.Count > 1 && !(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);

@@ -885,6 +885,204 @@ void TestH722DepthSrvFirstParity(ID3D12Device *device)
 	std::puts("PASS DX12 H7-22 SRV-First Depth Resource Typeless Creation Parity");
 }
 
+void TestH723CubeCopyDescAndLargeUavInitParity(ID3D12Device *device)
+{
+	H7GpuContext ctx(device);
+	const std::filesystem::path dir =
+		std::filesystem::temp_directory_path() / ("dx12_h7_23_" + std::to_string(GetCurrentProcessId()));
+	std::error_code ec;
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	// Create a >64 KiB binary initial data file (70 KiB) filled with known uint32 sentinel values.
+	const auto bigBin = dir / L"big70k.bin";
+	{
+		std::vector<uint32_t> words(17920u, 0x11223344u);
+		words[0] = 0xCAFEBABEu;
+		words[17919] = 0xDEADBEEFu;
+		std::ofstream out(bigBin, std::ios::binary | std::ios::trunc);
+		out.write(reinterpret_cast<const char *>(words.data()), static_cast<std::streamsize>(words.size() * sizeof(uint32_t)));
+	}
+
+	// Write a minimal 1x1 24-bit BMP under a non-standard ".tex" extension to verify unconditional WIC fallback.
+	{
+		const unsigned char bmp1x1[58] = {
+			0x42, 0x4D, 0x3A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x36, 0x00, 0x00, 0x00,
+			0x28, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00,
+			0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+			0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+			0x00, 0xFF, 0x00, 0x00
+		};
+		std::ofstream bf(dir / L"custom_icon.tex", std::ios::binary | std::ios::trunc);
+		bf.write(reinterpret_cast<const char *>(bmp1x1), sizeof(bmp1x1));
+		H7Require(bf.good(), "write custom_icon.tex");
+	}
+
+	const auto iniPath = dir / L"cube_copydesc_uav.ini";
+	WriteH7TextFile(iniPath,
+		"[ResourceWicFallback]\n"
+		"filename = custom_icon.tex\n\n"
+		"[ResourceCube6]\n"
+		"type = TextureCube\n"
+		"format = R8G8B8A8_UNORM\n"
+		"width = 8\n"
+		"height = 8\n"
+		"array = 6\n"
+		"width_multiply = 1.9\n"
+		"height_multiply = 1.9\n\n"
+		"[ResourceCopyDescFullMip]\n"
+		"type = TextureCube\n"
+		"array = 2\n"
+		"mips = 0\n"
+		"width_multiply = 0.7\n"
+		"height_multiply = 0.7\n\n"
+		"[ResourceResolveTyped]\n"
+		"format = R8G8B8A8_UNORM\n\n"
+		"[ResourceLargeNonRw]\n"
+		"type = Buffer\n"
+		"format = R32_UINT\n"
+		"stride = 4\n"
+		"filename = big70k.bin\n");
+	LoadH7Ini(iniPath, "H7-23 load cube_copydesc_uav.ini");
+
+	// 1. TextureCube array=6 -> 36 slices (not 6!), and width_multiply=1.9 on 8 truncates to 15 (not rounded to 15/16; 8*1.9=15.2 -> 15; test 5*1.9=9.5 -> 9!).
+	{
+		std::shared_ptr<const DX12TextureView> cubeView;
+		H7Require(DX12DrawTextureCaptureUtils::ReadNamedView(ctx.nativeDevice.Get(), nullptr, nullptr, L"ResourceCube6", cubeView) ==
+			DX12NamedTextureResult::Resolved && cubeView && cubeView->resource,
+			"H7-23 TextureCube array=6 created");
+		const auto cd = cubeView->resource->GetDesc();
+		H7Require(cd.DepthOrArraySize == 36, "H7-23 TextureCube array=6 produces 36 array slices (6 cubes)");
+		H7Require(cubeView->desc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBEARRAY &&
+			cubeView->desc.TextureCubeArray.NumCubes == 6,
+			"H7-23 TextureCube array=6 SRV has NumCubes=6");
+	}
+
+	// 2. copy_desc: mips=0 full mip chain, TextureCube array=2 -> 12 slices, width_multiply=0.7 on 10 -> floor(7.0)=7, on 9 -> floor(6.3)=6, on 8 -> floor(5.6)=5 (vs round=6!).
+	{
+		ComPtr<ID3D12Resource> srcTex = CreateH7Texture2D(ctx.wrappedDevice.Get(), 8, 8, DXGI_FORMAT_R8G8B8A8_UNORM,
+			D3D12_RESOURCE_FLAG_NONE, DX12ModTextureReadState);
+		D3D12_DESCRIPTOR_HEAP_DESC hd{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+		ComPtr<ID3D12DescriptorHeap> srcHeap;
+		H7CheckHr(ctx.nativeDevice->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&srcHeap)), "create src srv heap");
+		D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+		srvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+		srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+		srvDesc.Texture2D.MipLevels = 1;
+		ctx.nativeDevice->CreateShaderResourceView(DX12WrapperRuntimeUtils::UnwrapResource(srcTex.Get()), &srvDesc,
+			srcHeap->GetCPUDescriptorHandleForHeapStart());
+		DX12TextureView srcView(ctx.nativeDevice.Get(), DX12WrapperRuntimeUtils::UnwrapResource(srcTex.Get()), srvDesc, srcHeap.Get(), 0);
+
+		ctx.Reset();
+		const std::wstring dstName = L"ResourceCopyDescFullMip";
+		auto *rawList = static_cast<ID3D12GraphicsCommandList *>(DX12Wrapper::Unwrap(ctx.list.Get()));
+		auto copied = DX12DrawTextureCaptureUtils::Copy(ctx.nativeDevice.Get(),
+			rawList, srcView,
+			DX12ModGetReloadGenerationFast(), DX12GraphicsTextureSource::Operation::CopyDesc, &dstName);
+		ctx.ExecuteAndWait();
+		H7Require(copied && copied->resource, "H7-23 copy_desc with mips=0 & TextureCube array=2 succeeded");
+		const auto cd = copied->resource->GetDesc();
+		H7Require(cd.Width == 5 && cd.Height == 5,
+			"H7-23 width_multiply=0.7 on 8 truncates 5.6 -> 5 (DX11 parity, not llround 6)");
+		H7Require(cd.DepthOrArraySize == 12, "H7-23 copy_desc TextureCube array=2 -> 12 slices");
+		H7Require(cd.MipLevels == 3, "H7-23 copy_desc mips=0 expands 5x5 to full 3-level mip chain");
+	}
+
+	// 3. resolve_msaa from TYPELESS MSAA texture into destination with concrete format=R8G8B8A8_UNORM.
+	{
+		D3D12_HEAP_PROPERTIES hp{ D3D12_HEAP_TYPE_DEFAULT };
+		D3D12_RESOURCE_DESC msDesc{};
+		msDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+		msDesc.Width = 4;
+		msDesc.Height = 4;
+		msDesc.DepthOrArraySize = 1;
+		msDesc.MipLevels = 1;
+		msDesc.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+		msDesc.SampleDesc = { 4, 0 };
+		msDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+		ComPtr<ID3D12Resource> msTex;
+		H7CheckHr(ctx.nativeDevice->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &msDesc,
+			DX12ModTextureReadState | D3D12_RESOURCE_STATE_RESOLVE_SOURCE, nullptr, IID_PPV_ARGS(&msTex)), "create typeless msaa");
+		D3D12_DESCRIPTOR_HEAP_DESC hd{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+		ComPtr<ID3D12DescriptorHeap> msHeap;
+		H7CheckHr(ctx.nativeDevice->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&msHeap)), "create ms heap");
+		D3D12_SHADER_RESOURCE_VIEW_DESC msSrv{};
+		msSrv.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS; // intentionally typeless to prove destination format override wins
+		msSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
+		msSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+		DX12TextureView msView(ctx.nativeDevice.Get(), msTex.Get(), msSrv, msHeap.Get(), 0);
+
+		ctx.Reset();
+		const std::wstring dstName = L"ResourceResolveTyped";
+		auto *rawList = static_cast<ID3D12GraphicsCommandList *>(DX12Wrapper::Unwrap(ctx.list.Get()));
+		auto resolved = DX12DrawTextureCaptureUtils::Copy(ctx.nativeDevice.Get(),
+			rawList, msView,
+			DX12ModGetReloadGenerationFast(), DX12GraphicsTextureSource::Operation::ResolveMsaa, &dstName);
+		ctx.ExecuteAndWait();
+		H7Require(resolved && resolved->resource && resolved->resource->GetDesc().Format == DXGI_FORMAT_R8G8B8A8_UNORM &&
+			resolved->resource->GetDesc().SampleDesc.Count == 1,
+			"H7-23 resolve_msaa resolves typeless MSAA source using destination format override");
+	}
+
+	// 4. Large (>64 KiB) non-RW initial-data buffer promoted to UAV must retain its initial bytes!
+	{
+		H7Require(EnsureLoadedResourceForCommandList(ctx.nativeDevice.Get(), L"ResourceLargeNonRw"),
+			"H7-23 loaded 70 KiB buffer");
+		ComPtr<ID3D12Resource> uavRes;
+		{
+			ctx.Reset();
+			auto *rawList = static_cast<ID3D12GraphicsCommandList *>(DX12Wrapper::Unwrap(ctx.list.Get()));
+			AcquireSRWLockExclusive(&gModLock);
+			auto it = gLoadedResources.find(L"ResourceLargeNonRw");
+			H7Require(it != gLoadedResources.end() && it->second.resource && it->second.byteWidth == 17920u * 4u,
+				"H7-23 loaded 70 KiB buffer record");
+			H7Require(!it->second.immutableCpuBytes, "H7-23 >64 KiB non-RW buffer has no CPU shadow copy");
+			const bool uavOk = EnsureResourceUavLocked(ctx.nativeDevice.Get(), rawList, &it->second,
+				4, it->second.byteWidth, true, nullptr, DXGI_FORMAT_R32_UINT, false);
+			if (uavOk && it->second.uavResource)
+				uavRes = it->second.uavResource;
+			ReleaseSRWLockExclusive(&gModLock);
+			H7Require(uavOk && uavRes, "H7-23 EnsureResourceUavLocked succeeded for >64 KiB non-RW buffer");
+			ComPtr<ID3D12Resource> rb = CreateH7ReadbackBuffer(ctx.nativeDevice.Get(), 17920u * 4u);
+			D3D12_RESOURCE_BARRIER toCopy{};
+			toCopy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+			toCopy.Transition = { uavRes.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+				D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE };
+			rawList->ResourceBarrier(1, &toCopy);
+			rawList->CopyBufferRegion(rb.Get(), 0, uavRes.Get(), 0, 17920u * 4u);
+			std::swap(toCopy.Transition.StateBefore, toCopy.Transition.StateAfter);
+			rawList->ResourceBarrier(1, &toCopy);
+			ctx.ExecuteAndWait();
+			void *mapped = nullptr;
+			D3D12_RANGE rng{ 0, 17920u * 4u };
+			H7CheckHr(rb->Map(0, &rng, &mapped), "map large uav readback");
+			const auto *words = static_cast<const uint32_t *>(mapped);
+			H7Require(words[0] == 0xCAFEBABEu && words[100] == 0x11223344u && words[17919] == 0xDEADBEEFu,
+				"H7-23 >64 KiB non-RW buffer preserved initial data when promoted to UAV");
+			D3D12_RANGE empty{ 0, 0 };
+			rb->Unmap(0, &empty);
+		}
+	}
+
+	// 5. Unconditional WIC fallback for non-standard extension (custom_icon.tex without type=).
+	{
+		std::shared_ptr<const DX12TextureView> wicView;
+		const auto res = DX12DrawTextureCaptureUtils::ReadNamedView(
+			ctx.nativeDevice.Get(), nullptr, nullptr, L"ResourceWicFallback", wicView);
+		H7Require(res == DX12NamedTextureResult::Resolved && wicView && wicView->resource,
+			"H7-23 WIC fallback decodes non-standard .tex image file without explicit type=");
+		const auto wd = wicView->resource->GetDesc();
+		H7Require(wd.Width == 1 && wd.Height == 1, "H7-23 WIC fallback decoded 1x1 texture dimensions");
+	}
+
+	ReloadEmptyH7Ini(dir);
+	ctx.DumpDebugMessages();
+	H7Require(ctx.debugErrorCount == 0, "H7-23 zero D3D12 debug layer errors");
+	std::filesystem::remove_all(dir, ec);
+	std::puts("PASS DX12 H7-23 TextureCube array*6, copy_desc/resolve_msaa & Large UAV Init Parity");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -904,6 +1102,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-22-depth-srv-first") == 0) {
 		TestH722DepthSrvFirstParity(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-23-cube-copydesc-uavinit") == 0) {
+		TestH723CubeCopyDescAndLargeUavInitParity(device);
 		return true;
 	}
 	return false;
