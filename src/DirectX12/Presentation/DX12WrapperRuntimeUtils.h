@@ -1186,11 +1186,16 @@ public:
 		if (type != DrawCall::Invalid && !DX12InternalReplayState::IsActive()) {
 			const UINT64 flags = DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed);
 			const bool overrides = (flags & DX12HotPathState::FLAG_SHADER_OVERRIDES) != 0;
+			const bool capturingFa = (flags & DX12HotPathState::FLAG_FRAME_ANALYSIS_ACTIVE) &&
+				DX12FrameAnalysisState::IsCapturing();
 			if (overrides && type == DrawCall::DispatchIndirect &&
 				DX12StageGates::Enabled(DX12StageGates::Gate::ModDispatch)) {
 				const auto *decision = DX12CommandListRuntime::EnsureDispatchDecision(&state, true,
 					(flags & DX12HotPathState::FLAG_PRE_SKIN_PROBE) != 0);
 				if (decision && decision->commands) {
+					std::optional<DX12AnalysisOptions::Call> analysisCall;
+					if (capturingFa)
+						analysisCall.emplace();
 					const auto commands = decision->commands;
 					DX12RunIndirectDispatchCommands(*commands, commandList, state,
 						argumentBufferOffset, std::cref(issueGame));
@@ -1203,6 +1208,9 @@ public:
 				DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawApply)) {
 				const auto *decision = DX12CommandListRuntime::EnsureDrawDecision(&state, true);
 				if (decision && decision->indirectDraw && !decision->hasShaderOverrideSkip) {
+					std::optional<DX12AnalysisOptions::Call> analysisCall;
+					if (capturingFa)
+						analysisCall.emplace();
 					const auto plan = decision->indirectDraw;
 					DX12RunIndirectDrawCommands(*plan, commandList, state, type, argumentBufferOffset, std::cref(issueGame));
 					return;
@@ -1224,6 +1232,12 @@ public:
 					return;
 				}
 			}
+		}
+		std::optional<DX12AnalysisOptions::Call> analysisCall;
+		if (!DX12InternalReplayState::IsActive() &&
+			(DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed) & DX12HotPathState::FLAG_FRAME_ANALYSIS_ACTIVE) &&
+			DX12FrameAnalysisState::IsCapturing()) {
+			analysisCall.emplace();
 		}
 		issueGame();
 	}

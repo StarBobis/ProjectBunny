@@ -3591,6 +3591,363 @@ void TestH752OverlayCjkAndNoticesParity(ID3D12Device *device)
 	std::printf("PASS parity-h7-52-overlay-cjk-and-notices\n");
 }
 
+void TestH753AnalyseOptionsOutsideDrawAndPostParity(ID3D12Device *device)
+{
+	const std::filesystem::path dir = std::filesystem::temp_directory_path() / "pb_h7_53_analyse_options";
+	std::error_code ec;
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	H7GpuContext ctx(device);
+	const ComPtr<ID3DBlob> vsBlob = CompileH7Shader(
+		"float4 main(uint vid : SV_VertexID) : SV_Position { return float4(0, 0, 0, 1); }",
+		"main", "vs_5_0");
+	const ComPtr<ID3DBlob> psPlainBlob = CompileH7Shader(
+		"float4 main() : SV_Target { return float4(0.1, 0.2, 0.3, 1.0); }",
+		"main", "ps_5_0");
+	const ComPtr<ID3DBlob> psPostOneShotBlob = CompileH7Shader(
+		"float4 main() : SV_Target { return float4(0.4, 0.5, 0.6, 1.0); }",
+		"main", "ps_5_0");
+	const ComPtr<ID3DBlob> psPreOnePostPersistBlob = CompileH7Shader(
+		"float4 main() : SV_Target { return float4(0.7, 0.8, 0.9, 1.0); }",
+		"main", "ps_5_0");
+	const ComPtr<ID3DBlob> psPreAndPostOneShotBlob = CompileH7Shader(
+		"float4 main() : SV_Target { return float4(0.2, 0.9, 0.4, 1.0); }",
+		"main", "ps_5_0");
+	const ComPtr<ID3DBlob> psIndirectBlob = CompileH7Shader(
+		"float4 main() : SV_Target { return float4(0.9, 0.1, 0.5, 1.0); }",
+		"main", "ps_5_0");
+	const ComPtr<ID3DBlob> csPostBlob = CompileH7Shader(
+		"[numthreads(1,1,1)] void main() {}",
+		"main", "cs_5_0");
+
+	D3D12_ROOT_SIGNATURE_DESC rsDesc{};
+	rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+	ComPtr<ID3DBlob> rsBlob, rsErr;
+	H7CheckHr(D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, &rsErr),
+		"H7-53 serialize empty RS");
+	ComPtr<ID3D12RootSignature> rs;
+	H7CheckHr(ctx.wrappedDevice->CreateRootSignature(
+		0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(), IID_PPV_ARGS(&rs)),
+		"H7-53 create empty RS");
+
+	auto makeGfxPso = [&](ID3DBlob *psBlob, uint64_t &outPsHash) -> ComPtr<ID3D12PipelineState> {
+		D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+		pd.pRootSignature = rs.Get();
+		pd.VS = { vsBlob->GetBufferPointer(), vsBlob->GetBufferSize() };
+		pd.PS = { psBlob->GetBufferPointer(), psBlob->GetBufferSize() };
+		pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+		pd.SampleMask = UINT_MAX;
+		pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+		pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+		pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+		pd.NumRenderTargets = 1;
+		pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+		pd.SampleDesc.Count = 1;
+		ComPtr<ID3D12PipelineState> pso;
+		H7CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso)),
+			"H7-53 create gfx PSO");
+		DX12PsoShaderInfo info{};
+		H7Require(DX12GetPipelineStateShaderInfo(
+			DX12WrapperRuntimeUtils::UnwrapPipelineState(pso.Get()), &info) && info.hasPS,
+			"H7-53 gfx PSO PS hash available");
+		outPsHash = info.ps;
+		return pso;
+	};
+
+	uint64_t psPlainHash = 0, psPostOneShotHash = 0, psPreOnePostPersistHash = 0;
+	uint64_t psPreAndPostOneShotHash = 0, psIndirectHash = 0;
+	ComPtr<ID3D12PipelineState> psoPlain = makeGfxPso(psPlainBlob.Get(), psPlainHash);
+	ComPtr<ID3D12PipelineState> psoPostOneShot = makeGfxPso(psPostOneShotBlob.Get(), psPostOneShotHash);
+	ComPtr<ID3D12PipelineState> psoPreOnePostPersist = makeGfxPso(psPreOnePostPersistBlob.Get(), psPreOnePostPersistHash);
+	ComPtr<ID3D12PipelineState> psoPreAndPostOneShot = makeGfxPso(psPreAndPostOneShotBlob.Get(), psPreAndPostOneShotHash);
+	ComPtr<ID3D12PipelineState> psoIndirect = makeGfxPso(psIndirectBlob.Get(), psIndirectHash);
+
+	D3D12_COMPUTE_PIPELINE_STATE_DESC cpd{};
+	cpd.pRootSignature = rs.Get();
+	cpd.CS = { csPostBlob->GetBufferPointer(), csPostBlob->GetBufferSize() };
+	ComPtr<ID3D12PipelineState> psoCsPost;
+	H7CheckHr(ctx.wrappedDevice->CreateComputePipelineState(&cpd, IID_PPV_ARGS(&psoCsPost)),
+		"H7-53 create cs PSO");
+	DX12PsoShaderInfo csInfo{};
+	H7Require(DX12GetPipelineStateShaderInfo(
+		DX12WrapperRuntimeUtils::UnwrapPipelineState(psoCsPost.Get()), &csInfo) && csInfo.hasCS,
+		"H7-53 cs PSO CS hash available");
+
+	ComPtr<ID3D12Resource> rt = CreateH7Texture2D(
+		ctx.wrappedDevice.Get(), 16, 16, DXGI_FORMAT_R8G8B8A8_UNORM,
+		D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+	D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc{};
+	rtvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+	rtvHeapDesc.NumDescriptors = 1;
+	ComPtr<ID3D12DescriptorHeap> rtvHeap;
+	H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHeapDesc, IID_PPV_ARGS(&rtvHeap)),
+		"H7-53 create RTV heap");
+	const D3D12_CPU_DESCRIPTOR_HANDLE rtvH = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+	ctx.wrappedDevice->CreateRenderTargetView(rt.Get(), nullptr, rtvH);
+
+	const D3D12_DRAW_ARGUMENTS drawArgs{ 3, 1, 0, 0 };
+	ComPtr<ID3D12Resource> indirectArgBuf = CreateH7UploadBuffer(
+		ctx.wrappedDevice.Get(), sizeof(drawArgs), &drawArgs);
+	D3D12_INDIRECT_ARGUMENT_DESC indArgDesc{};
+	indArgDesc.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
+	D3D12_COMMAND_SIGNATURE_DESC cmdSigDesc{};
+	cmdSigDesc.ByteStride = sizeof(D3D12_DRAW_ARGUMENTS);
+	cmdSigDesc.NumArgumentDescs = 1;
+	cmdSigDesc.pArgumentDescs = &indArgDesc;
+	ComPtr<ID3D12CommandSignature> drawIndirectSig;
+	H7CheckHr(ctx.wrappedDevice->CreateCommandSignature(&cmdSigDesc, nullptr, IID_PPV_ARGS(&drawIndirectSig)),
+		"H7-53 create DrawInstancedIndirect command signature");
+
+	// Write INI covering [Constants], [Present], [ClearRenderTargetView], [Key*],
+	// ExecuteIndirect ShaderOverride, and pre/post analyse_options ShaderOverrides.
+	const auto iniPath = dir / L"h7_53.ini";
+	{
+		std::ostringstream ini;
+		ini << "[Hunting]\n"
+			<< "hunting = 1\n"
+			<< "analyse_options = dump_ib\n"
+			<< "[Constants]\n"
+			<< "global $present_mode = 0\n"
+			<< "global $clear_mode = 0\n"
+			<< "global $indirect_mode = 0\n"
+			<< "analyse_options = dump_vb persist\n"
+			<< "[Present]\n"
+			<< "if $present_mode == 1\n"
+			<< "  analyse_options = dump_rt persist\n"
+			<< "elif $present_mode == 2\n"
+			<< "  analyse_options = dump_cb\n"
+			<< "endif\n"
+			<< "[ClearRenderTargetView]\n"
+			<< "if $clear_mode == 1\n"
+			<< "  analyse_options = dump_tex persist\n"
+			<< "elif $clear_mode == 2\n"
+			<< "  post analyse_options = dump_cb\n"
+			<< "endif\n"
+			<< "[KeyH753Trigger]\n"
+			<< "key = F16\n"
+			<< "run = CommandListH753Key\n"
+			<< "[CommandListH753Key]\n"
+			<< "analyse_options = dump_rt dump_cb persist\n"
+			<< "[ShaderOverridePostOneShot]\n"
+			<< "hash = " << HexHash64(psPostOneShotHash) << "\n"
+			<< "post analyse_options = dump_rt\n"
+			<< "[ShaderOverridePreOnePostPersist]\n"
+			<< "hash = " << HexHash64(psPreOnePostPersistHash) << "\n"
+			<< "analyse_options = dump_cb\n"
+			<< "post analyse_options = dump_vb persist\n"
+			<< "[ShaderOverridePreAndPostOneShot]\n"
+			<< "hash = " << HexHash64(psPreAndPostOneShotHash) << "\n"
+			<< "analyse_options = dump_cb\n"
+			<< "post analyse_options = dump_rt\n"
+			<< "[ShaderOverrideIndirect]\n"
+			<< "hash = " << HexHash64(psIndirectHash) << "\n"
+			<< "if $indirect_mode == 1\n"
+			<< "  analyse_options = dump_indirect\n"
+			<< "elif $indirect_mode == 2\n"
+			<< "  post analyse_options = dump_vb persist\n"
+			<< "endif\n"
+			<< "[ShaderOverrideCsPost]\n"
+			<< "hash = " << HexHash64(csInfo.cs) << "\n"
+			<< "post analyse_options = dump_cb\n";
+		WriteH7TextFile(iniPath, ini.str());
+	}
+	LoadH7Ini(iniPath, "H7-53 initial load");
+
+	// Start a real Frame Analysis capture session with default = dump_ib.
+	const auto faDir = dir / L"FrameAnalysis-h7-53";
+	wchar_t faDirBuf[MAX_PATH]{};
+	UINT64 faSession = 0;
+	H7Require(DX12FrameAnalysisState::BeginAtDirectoryForAudit(faDir.c_str()), "H7-53 begin FA dir");
+	DX12FrameAnalysis::RequestCapture();
+	DX12FrameAnalysis::BeginCapture();
+	H7Require(DX12FrameAnalysisState::GetPath(faDirBuf, ARRAYSIZE(faDirBuf), &faSession), "H7-53 FA path active");
+	DX12CaptureLedger::BeginCapture(faSession);
+	const UINT64 ledgerId = DX12CaptureLedger::CurrentCaptureSessionId();
+	DX12AnalysisOptions::CaptureSettings baseSettings{};
+	baseSettings.options = DX12AnalysisOptions::Ib;
+	DX12AnalysisOptions::Reset(ledgerId, baseSettings);
+	DX12HotPathState::Update();
+
+	auto resetCaptureToIb = [&]() {
+		DX12AnalysisOptions::Reset(ledgerId, baseSettings);
+	};
+
+	// 1. [Constants] analyse_options = dump_vb persist without any active Draw/Dispatch Call!
+	resetCaptureToIb();
+	LoadH7Ini(iniPath, "H7-53 reload [Constants] during active FA");
+	H7Require(DX12AnalysisOptions::ActiveOptionsFast() == DX12AnalysisOptions::Vb,
+		"H7-53 [Constants] persist analyse_options applies outside Draw/Dispatch");
+
+	// 2. [Present] persist + one-shot outside Draw/Dispatch.
+	resetCaptureToIb();
+	DX12PresentCall presCall{};
+	MigotoCommandVmUtils::SetGlobal(L"$present_mode", 1.0);
+	DX12ModRunPresentPhase(nullptr, presCall, false);
+	H7Require(DX12AnalysisOptions::ActiveOptionsFast() == DX12AnalysisOptions::Rt,
+		"H7-53 [Present] persist analyse_options updates ActiveOptionsFast");
+
+	// [Present] one-shot (dump_cb) should apply ONLY to the next draw, then revert to persistent (dump_rt).
+	MigotoCommandVmUtils::SetGlobal(L"$present_mode", 2.0);
+	DX12ModRunPresentPhase(nullptr, presCall, false);
+	H7Require(DX12AnalysisOptions::ActiveOptionsFast() == DX12AnalysisOptions::Rt,
+		"H7-53 [Present] one-shot does not clobber persistent options");
+	H7Require(DX12AnalysisOptions::CurrentCallOptionsFast() == DX12AnalysisOptions::Cb,
+		"H7-53 [Present] one-shot visible via CurrentCallOptionsFast before next draw");
+
+	const D3D12_VIEWPORT vp{ 0, 0, 16, 16, 0, 1 };
+	const D3D12_RECT sc{ 0, 0, 16, 16 };
+	auto recordPlainDraw = [&](ID3D12PipelineState *pso) -> UINT64 {
+		ctx.list->SetGraphicsRootSignature(rs.Get());
+		ctx.list->SetPipelineState(pso);
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->RSSetViewports(1, &vp);
+		ctx.list->RSSetScissorRects(1, &sc);
+		ctx.list->OMSetRenderTargets(1, &rtvH, FALSE, nullptr);
+		const UINT64 before = static_cast<UINT64>(DX12BindingTrackerState::GlobalDrawSerial);
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		const UINT64 after = static_cast<UINT64>(DX12BindingTrackerState::GlobalDrawSerial);
+		H7Require(after > before, "H7-53 draw recorded binding serial");
+		return after;
+	};
+
+	ctx.Reset();
+	const UINT64 drawAfterPresentOneShot = recordPlainDraw(psoPlain.Get());
+	const UINT64 drawAfterPresentRevert = recordPlainDraw(psoPlain.Get());
+
+	// 3. [Key*] persist outside Draw/Dispatch.
+	H7Require(DX12CommandListExecutor::RunKeyCommandPhase(L"CommandListH753Key", false),
+		"H7-53 RunKeyCommandPhase executed");
+	H7Require(DX12AnalysisOptions::ActiveOptionsFast() == (DX12AnalysisOptions::Rt | DX12AnalysisOptions::Cb),
+		"H7-53 [Key*] persist analyse_options applies outside Draw/Dispatch");
+	const UINT64 drawAfterKeyPersist = recordPlainDraw(psoPlain.Get());
+
+	// 4. [ClearRenderTargetView] persist + post one-shot outside Draw/Dispatch.
+	const float clearColor[4] = { 0, 0, 0, 1 };
+	MigotoCommandVmUtils::SetGlobal(L"$clear_mode", 1.0);
+	ctx.list->ClearRenderTargetView(rtvH, clearColor, 0, nullptr);
+	H7Require(DX12AnalysisOptions::ActiveOptionsFast() == DX12AnalysisOptions::Srv,
+		"H7-53 [ClearRenderTargetView] persist analyse_options updates ActiveOptionsFast");
+	const UINT64 drawAfterClearPersist = recordPlainDraw(psoPlain.Get());
+
+	MigotoCommandVmUtils::SetGlobal(L"$clear_mode", 2.0);
+	ctx.list->ClearRenderTargetView(rtvH, clearColor, 0, nullptr);
+	const UINT64 drawAfterClearPostOneShot = recordPlainDraw(psoPlain.Get());
+	const UINT64 drawAfterClearPostRevert = recordPlainDraw(psoPlain.Get());
+	MigotoCommandVmUtils::SetGlobal(L"$clear_mode", 0.0);
+
+	// 5. post analyse_options timing parity on direct Draw & Compute Dispatch.
+	ctx.ExecuteAndWait();
+	{
+		const auto snap = DX12AnalysisOptions::Snapshot();
+		H7Require(snap.Options(drawAfterPresentOneShot, 0) == DX12AnalysisOptions::Cb,
+			"H7-53 draw 1 consumes [Present] pending one-shot (dump_cb)");
+		H7Require(snap.Options(drawAfterPresentRevert, 0) == DX12AnalysisOptions::Rt,
+			"H7-53 draw 2 reverts to [Present] persistent (dump_rt)");
+		H7Require(snap.Options(drawAfterKeyPersist, 0) == (DX12AnalysisOptions::Rt | DX12AnalysisOptions::Cb),
+			"H7-53 draw 3 inherits [Key*] persistent (dump_rt | dump_cb)");
+		H7Require(snap.Options(drawAfterClearPersist, 0) == DX12AnalysisOptions::Srv,
+			"H7-53 draw 4 inherits [Clear*] persistent (dump_srv)");
+		H7Require(snap.Options(drawAfterClearPostOneShot, 0) == DX12AnalysisOptions::Cb,
+			"H7-53 draw 5 consumes [Clear*] post one-shot (dump_cb)");
+		H7Require(snap.Options(drawAfterClearPostRevert, 0) == DX12AnalysisOptions::Srv,
+			"H7-53 draw 6 reverts to [Clear*] persistent (dump_srv)");
+	}
+
+	resetCaptureToIb();
+	ctx.Reset();
+	// 5a: post-only one-shot (dump_rt) applies to this draw, NOT next draw.
+	const UINT64 drawPostOneShot = recordPlainDraw(psoPostOneShot.Get());
+	const UINT64 drawAfterPostOneShot = recordPlainDraw(psoPlain.Get());
+	// 5b: pre one-shot (dump_cb) + post persist (dump_vb persist): this draw gets dump_cb, next gets dump_vb.
+	const UINT64 drawPreOnePostPersist = recordPlainDraw(psoPreOnePostPersist.Get());
+	const UINT64 drawAfterPreOnePostPersist = recordPlainDraw(psoPlain.Get());
+	// 5c: pre one-shot (dump_cb) + post one-shot (dump_rt): this draw gets dump_cb|dump_rt, next reverts to dump_vb.
+	const UINT64 drawPreAndPostOneShot = recordPlainDraw(psoPreAndPostOneShot.Get());
+	const UINT64 drawAfterPreAndPostOneShot = recordPlainDraw(psoPlain.Get());
+	// 5d: compute Dispatch with post one-shot (dump_cb).
+	ctx.list->SetComputeRootSignature(rs.Get());
+	ctx.list->SetPipelineState(psoCsPost.Get());
+	const UINT64 dispBefore = static_cast<UINT64>(DX12BindingTrackerState::GlobalDispatchSerial);
+	ctx.list->Dispatch(1, 1, 1);
+	const UINT64 dispPostOneShot = static_cast<UINT64>(DX12BindingTrackerState::GlobalDispatchSerial);
+	H7Require(dispPostOneShot > dispBefore, "H7-53 dispatch recorded binding serial");
+	ctx.ExecuteAndWait();
+	{
+		const auto snap = DX12AnalysisOptions::Snapshot();
+		H7Require(snap.Options(drawPostOneShot, 0) == DX12AnalysisOptions::Rt,
+			"H7-53 post analyse_options one-shot applies to its own draw");
+		H7Require(snap.Options(drawAfterPostOneShot, 0) == DX12AnalysisOptions::Ib,
+			"H7-53 post analyse_options one-shot does not leak to next draw");
+		H7Require(snap.Options(drawPreOnePostPersist, 0) == DX12AnalysisOptions::Cb,
+			"H7-53 pre one-shot wins over post persist on same draw");
+		H7Require(snap.Options(drawAfterPreOnePostPersist, 0) == DX12AnalysisOptions::Vb,
+			"H7-53 post persist applies to subsequent draw");
+		H7Require(snap.Options(drawPreAndPostOneShot, 0) == (DX12AnalysisOptions::Cb | DX12AnalysisOptions::Rt),
+			"H7-53 pre + post one-shots merge on same draw");
+		H7Require(snap.Options(drawAfterPreAndPostOneShot, 0) == DX12AnalysisOptions::Vb,
+			"H7-53 merged pre+post one-shots do not leak to next draw");
+		H7Require(snap.Options(0, dispPostOneShot) == DX12AnalysisOptions::Cb,
+			"H7-53 compute Dispatch post analyse_options one-shot applies to dispatch");
+	}
+
+	// 6. ExecuteIndirect: pre one-shot dump_indirect triggers indirect arg readback without leaking,
+	//    and post persist updates ActiveOptionsFast for subsequent draws.
+	resetCaptureToIb();
+	ctx.Reset();
+	MigotoCommandVmUtils::SetGlobal(L"$indirect_mode", 1.0);
+	ctx.list->SetGraphicsRootSignature(rs.Get());
+	ctx.list->SetPipelineState(psoIndirect.Get());
+	ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	ctx.list->RSSetViewports(1, &vp);
+	ctx.list->RSSetScissorRects(1, &sc);
+	ctx.list->OMSetRenderTargets(1, &rtvH, FALSE, nullptr);
+	ctx.list->ExecuteIndirect(drawIndirectSig.Get(), 1, indirectArgBuf.Get(), 0, nullptr, 0);
+	const UINT64 drawAfterIndirectOneShot = recordPlainDraw(psoPlain.Get());
+
+	MigotoCommandVmUtils::SetGlobal(L"$indirect_mode", 2.0);
+	ctx.list->SetPipelineState(psoIndirect.Get());
+	ctx.list->ExecuteIndirect(drawIndirectSig.Get(), 1, indirectArgBuf.Get(), 0, nullptr, 0);
+	H7Require(DX12AnalysisOptions::ActiveOptionsFast() == DX12AnalysisOptions::Vb,
+		"H7-53 ExecuteIndirect post persist updates ActiveOptionsFast");
+	const UINT64 drawAfterIndirectPersist = recordPlainDraw(psoPlain.Get());
+
+	ctx.ExecuteAndWait();
+	ctx.DumpDebugMessages();
+	H7Require(ctx.debugErrorCount == 0, "H7-53 WARP draws/clears/ExecuteIndirect had 0 debug errors");
+
+	{
+		const auto snap = DX12AnalysisOptions::Snapshot();
+		H7Require(snap.Options(drawAfterIndirectOneShot, 0) == DX12AnalysisOptions::Ib,
+			"H7-53 ExecuteIndirect one-shot dump_indirect does not leak to next draw");
+		H7Require(snap.Options(drawAfterIndirectPersist, 0) == DX12AnalysisOptions::Vb,
+			"H7-53 ExecuteIndirect post persist applies to subsequent draw");
+	}
+	DX12FrameAnalysis::EndCapture(faSession);
+	{
+		const auto jobs = DX12FrameAnalysisState::TakeCommandReadbacks(faSession);
+		bool sawIndirectArgs = false;
+		for (const auto &job : jobs) {
+			if (job && job->filePrefix == L"indirect" && job->label == L"args")
+				sawIndirectArgs = true;
+		}
+		H7Require(sawIndirectArgs,
+			"H7-53 ExecuteIndirect pre one-shot analyse_options = dump_indirect captured indirect args");
+	}
+
+	// Clean up Frame Analysis state & reload empty INI.
+	DX12AnalysisOptions::EndCapture();
+	DX12CaptureLedger::EndCapture(ledgerId, faSession);
+	DX12CaptureLedger::Clear(ledgerId);
+	DX12FrameAnalysis::End(faSession);
+	DX12AnalysisOptions::Reset(0);
+	ReloadEmptyH7Ini(dir);
+	DX12HotPathState::Update();
+	std::filesystem::remove_all(dir, ec);
+
+	std::printf("PASS parity-h7-53-analyse-options-outside-draw-and-post\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -3666,6 +4023,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-52-overlay-cjk-and-notices") == 0) {
 		TestH752OverlayCjkAndNoticesParity(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-53-analyse-options-outside-draw-and-post") == 0) {
+		TestH753AnalyseOptionsOutsideDrawAndPostParity(device);
 		return true;
 	}
 	return false;

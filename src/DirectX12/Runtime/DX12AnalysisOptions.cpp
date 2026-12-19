@@ -12,6 +12,8 @@ constexpr unsigned InheritSettings = ~0u;
 std::atomic<unsigned> persistent = InheritSettings;
 std::atomic<unsigned> activeDefaultOptions = 0;
 std::atomic<bool> captureActiveFast = false;
+std::atomic<bool> pendingOneShotValid = false;
+std::atomic<unsigned> pendingOneShot = 0;
 Selection recording;
 }
 
@@ -41,6 +43,8 @@ void Reset(std::uint64_t session, CaptureSettings settings)
 	recording = {};
 	recording.settings = settings;
 	persistent.store(InheritSettings, std::memory_order_relaxed);
+	pendingOneShotValid.store(false, std::memory_order_relaxed);
+	pendingOneShot.store(0u, std::memory_order_relaxed);
 	activeDefaultOptions.store(session ? settings.options : 0u, std::memory_order_release);
 	captureActiveFast.store(session != 0, std::memory_order_release);
 	activeSession = session;
@@ -51,6 +55,8 @@ void EndCapture()
 	std::lock_guard lock(selectionMutex);
 	activeSession = 0;
 	captureActiveFast.store(false, std::memory_order_release);
+	pendingOneShotValid.store(false, std::memory_order_release);
+	pendingOneShot.store(0u, std::memory_order_release);
 	activeDefaultOptions.store(0u, std::memory_order_release);
 }
 
@@ -72,10 +78,21 @@ unsigned CurrentCallOptionsFast()
 {
 	if (const auto oneShot = Call::CurrentOneShot())
 		return *oneShot;
+	if (captureActiveFast.load(std::memory_order_acquire) &&
+		pendingOneShotValid.load(std::memory_order_acquire)) {
+		return pendingOneShot.load(std::memory_order_acquire);
+	}
 	return ActiveOptionsFast();
 }
 
-Call::Call() : parent(std::exchange(current, this)) {}
+Call::Call() : parent(std::exchange(current, this))
+{
+	if (!parent && pendingOneShotValid.load(std::memory_order_acquire)) {
+		std::lock_guard lock(selectionMutex);
+		if (activeSession && pendingOneShotValid.exchange(false, std::memory_order_acq_rel))
+			oneShot = pendingOneShot.exchange(0u, std::memory_order_acq_rel);
+	}
+}
 
 Call::~Call()
 {
@@ -102,21 +119,43 @@ void Call::Bind(std::uint64_t session, std::uint64_t id, bool dispatch)
 
 void Call::Trigger(unsigned options)
 {
-	if (!current || !current->id)
+	if (!captureActiveFast.load(std::memory_order_acquire))
 		return;
 	if (options & Persist) {
 		std::lock_guard lock(selectionMutex);
-		if (activeSession == current->session) {
-			const auto mask = options & ~Persist;
-			persistent.store(mask == recording.settings.options ? InheritSettings : mask, std::memory_order_release);
-		}
-	} else {
-		current->oneShot = current->oneShot.value_or(0) | options;
+		if (!activeSession || (current && current->session && activeSession != current->session))
+			return;
+		const auto mask = options & ~Persist;
+		persistent.store(mask == recording.settings.options ? InheritSettings : mask, std::memory_order_release);
+		return;
 	}
+	if (current) {
+		if (current->session) {
+			std::lock_guard lock(selectionMutex);
+			if (activeSession != current->session)
+				return;
+		}
+		current->oneShot = current->oneShot.value_or(0) | options;
+		return;
+	}
+	// Triggered outside a Draw/Dispatch (e.g. [Present], [Constants], [Clear*], [Key*]):
+	// stage as a pending one-shot consumed by the next Draw/Dispatch/ExecuteIndirect (DX11 parity).
+	std::lock_guard lock(selectionMutex);
+	if (!activeSession)
+		return;
+	const unsigned merged = pendingOneShotValid.load(std::memory_order_relaxed)
+		? (pendingOneShot.load(std::memory_order_relaxed) | options)
+		: options;
+	pendingOneShot.store(merged, std::memory_order_relaxed);
+	pendingOneShotValid.store(true, std::memory_order_release);
 }
 
 std::optional<unsigned> Call::CurrentOneShot()
 {
-	return current ? current->oneShot : std::nullopt;
+	for (const Call *c = current; c; c = c->parent) {
+		if (c->oneShot)
+			return c->oneShot;
+	}
+	return std::nullopt;
 }
 } // namespace DX12AnalysisOptions
