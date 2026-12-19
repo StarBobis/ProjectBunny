@@ -39,8 +39,9 @@ draw = 3, 0
 | `mask` / `mask[0]`–`mask[7]` / `write_mask[0]`–`write_mask[7]` | 颜色通道写掩码（`r`/`g`/`b`/`a`/`all`/`none` 或十六进制 `0x0`–`0xF`），可作用于全局或单个渲染目标；整数格式与未绑定 MRT 槽位在构建 PSO 时自动禁用混合以符合 D3D12 校验 |
 | `rasterizer_state_merge` / `blend_state_merge` / `depth_stencil_state_merge` | 布尔表达式；省略或为 `true` 时未指定字段继承调用者对应光栅化/混合/深度模板状态，显式设为 `false` 时先重置对应状态块为 D3D 默认值（实心填充、背面剔除、深度裁剪开启；混合关闭、全通道写入、`SampleMask = 0xFFFFFFFF`；`LESS` 深度比较与全深度写入）再应用本节显式指定的字段 |
 | `flags` | HLSL 编译标志列表（空格、逗号或 `|` 分隔，可带可选 `d3dcompile_` 前缀），支持全部 22 个 DX11 `D3DCompileFlags`（如 `debug`、`skip_validation`、`skip_optimization`、`pack_matrix_row_major`/`column_major`、`optimization_level0..3`、`warnings_are_errors`、`resources_may_alias`、`all_resources_bound` 等）；同步转发到 FXC SM5 与 DXC SM6（`-Zi`/`-Vd`/`-Od`/`-Zpr`/`-Zpc`/`-Gfa`/`-Gfp`/`-Ges`/`-Gec`/`-Gis`/`-O0..3`/`-WX`/`-res-may-alias`/`-all-resources-bound`），并按编译标志隔离着色器缓存 |
-| `depth` / `stencil` | 深度/模板快捷预设（如 `depth = off/on/read/write`、`stencil = off/on`），可与细粒度 `depth_*`/`stencil_*` 搭配 |
-| `sampler` | 自定义采样器描述（过滤、寻址与比较模式），或设 `sampler = null` 显式关闭默认采样器，用于独立图形元素 |
+| `depth` / `stencil` | 深度/模板快捷预设（如 `depth = off/on/read/write`、`stencil = off/on`），可与细粒度 `depth_*`/`stencil_*` 搭配，同时支持独立图形与游戏绘制 |
+| `sampler` | 自定义采样器描述（过滤、寻址与比较模式），或设 `sampler = null` 显式关闭默认采样器，同时支持独立图形与调用者图形元素 |
+| `scissor_enable` | 在独立图形与游戏绘制中显式控制裁剪矩形开关（`on`/`off`/`true`/`false`） |
 | `so_decl` / `stream_output` / `so_stride` / `so_rasterized_stream` | 流输出语义声明（如 `0:TEXCOORD0.xyzw`）、最多 4 个槽位步长字节数（如 `so_stride = 32`）与光栅化流索引（`0`–`3` 或 `no_rasterized_stream`/`none` 禁用光栅化并自动清空 PS/RTV/DSV），配合 `so0`–`so3` 捕获顶点/几何阶段输出（必要时自动增强 `ALLOW_STREAM_OUTPUT` 根签名） |
 | `blend_factor[0]`–`blend_factor[3]` | 混合常数因子（支持有限浮点字面量及每绘制运行时表达式，如 `blend_factor[0] = $opacity`，对应 `OMSetBlendFactor`）；在游戏绘制、`scope = caller` 与 `scope = inline` 中生效并在返回后恢复原值，独立 Present 绘制不应用 |
 | `scope` | `caller`（沿用调用者 VS/输入布局/根签名）或 `inline`（在当前游戏命令列表上内联执行自定义全屏/合成绘制并自动恢复调用者状态） |

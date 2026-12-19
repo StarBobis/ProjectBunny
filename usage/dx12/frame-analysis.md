@@ -5,7 +5,7 @@
 1. 进入目标可见且动作稳定的场景，按小键盘 0 开启 Hunting。
 2. 按 F8 一次，等待完成提示（抓帧进行中再次按 F8 可立即中止当前抓取）。
 3. 打开 DLL 旁的 `FrameAnalysis-日期-时间`。
-4. 按 draw/dispatch 编号对照资源、绑定和着色器信息（3D 纹理自动导出 3D DDS，MSAA 渲染目标自动先解析为单采样再导出 DDS，启用 `[Rendering] dump_usage = 1` 时生成 `ShaderUsage.txt`）。
+4. 按 draw/dispatch 编号对照资源、绑定和着色器信息（支持全部 6 阶段 `vs`/`hs`/`ds`/`gs`/`ps`/`cs` 命名；3D 纹理自动导出 3D DDS，MSAA 渲染目标自动解析单采样导出 DDS，默认生成人类可读伴随 `log.txt` 含 `dhash`、哈希污染标签 `=!<MUCS>!` 与转储耗时汇总，并写出包含 5 类资源汇总的 `ShaderUsage.txt`）。
 
 按绘制导出资源时（启用了任一资源导出标志且未启用 `hold`），只有 Present、没有提交 Draw 或 Dispatch 的插帧会延后本次 F8。若连续 8 次实际呈现都没有可捕获的绘制或派发，抓取会结束，`log.jsonl` 会记录 `FrameCaptureNoSubmittedWork`。测试呈现不计入这 8 次。若未请求任何绘制资源导出标志，则在首个 Present 结束。
 
@@ -27,16 +27,16 @@ F8 捕获一帧，前提是 `[DX12Gates]` 的 `descriptor_history`（及从设�
 | `persist` | 修改本次捕获后续调用的默认选项 |
 | `clear_rt` | 每次捕获中首次见到绑定的渲染目标时先清零为 `(0,0,0,0)`，同帧后续绘制不重复清零 |
 | `hold` | 按住 `analyse_frame`（F8）期间跨多帧持续抓帧，文件加 `<frameNo>.` 前缀，松开后结束（单次最多 64 帧） |
-| `dump_on_unmap` | 捕获期间拦截上传缓冲 `Map`/`Unmap` 写入并导出为 `unmap-*` |
-| `dump_on_update` | 捕获期间拦截 `WriteToSubresource`、`CopyBufferRegion`、`CopyTextureRegion` 与 `CopyResource` 并导出为 `update-*` |
+| `dump_on_unmap` | 捕获期间拦截上传缓冲 `Map`/`Unmap` 写入并导出为 `unmap-*`（配合 `desc` 同步写出伴随 `.dsc`） |
+| `dump_on_update` | 捕获期间拦截 `WriteToSubresource`、`CopyBufferRegion`、`CopyTextureRegion` 与 `CopyResource` 并导出为 `update-*`（配合 `desc` 同步写出伴随 `.dsc`） |
 | `share_dupes` | 将去重文件放入捕获目录同级的共享 `FrameAnalysisDeduped` 目录，跨多次 F8 复用 |
-| `symlink`、`filename_reg`、`filename_handle`、`mono` | 在捕获目录顶层为去重文件创建按调用链接（优先相对符号链接，依次回退硬链接与复制），支持寄存器优先命名（`filename_reg`）与附加资源句柄（`filename_handle`） |
+| `symlink`、`filename_reg`、`filename_handle`、`mono` | F8 默认在捕获目录顶层为去重产物与 `.dsc` 创建按调用链接（`symlink` 优先相对符号链接，否则优先硬链接并在接近 NTFS 1024 链接上限时原位轮转 inode，失败时依次回退 `.lnk` 快捷方式与复制），支持寄存器优先命名（`filename_reg`）、附加资源句柄（`filename_handle`）与 `track_texture_updates = 2` 污染标记（`=!<MUCS>!`） |
 
 多个选项以空格分隔。普通命令默认在 pre 执行。同一次调用里的普通选项会合并，作为该次调用的完整选择。`persist` 设置本次捕获后续调用的默认选项。如果一次性选项和 `persist` 同时出现，当前调用采用一次性选项。下一次 F8 恢复默认范围。无法识别的选项会产生配置警告，同一行中的有效选项继续生效。空值或只含无效选项的命令会让当前调用跳过绑定资源导出。
 
 `buf` 导出缓冲区的原始字节，`txt` 导出文本。两者可以合用。这两个选项只决定文件格式，还需要用上表的选项选取绑定。选了 `dump_cb`、`dump_vb` 或 `dump_ib` 但省略格式时，当前调用选中的所有缓冲区均导出文本，包括同时选中的 SRV 或 UAV 缓冲区。仅选 `dump_tex` 或 `dump_rt` 时，添加 `buf` 或 `txt` 才会导出其中的缓冲区。省略纹理格式时，选中的纹理默认导出 DDS。`dump_cb_txt`、`dump_vb_txt`、`dump_ib_txt` 分别等价于对应的绑定选项加 `txt`。
 
-`dds`、`jpg`/`jpeg`/`jps` 与 `jpg_dds`/`jps_dds` 可与绑定选项组合。例如 `analyse_options = dump_tex jpg_dds` 会对普通 2D 纹理导出 `.jpg`，对 BC 压缩等不支持 JPEG 的格式自动回退 `.dds`。DX11 兼容写法 `dump_tex_dds`、`dump_rt_dds`、`dump_depth_dds`、`dump_tex_jps`、`dump_rt_jps`、`dump_depth_jps` 均已支持并保留对应绑定与格式标志。启用 `share_dupes`、`symlink`、`filename_reg`、`filename_handle` 或 `hold` 时，会在捕获目录顶层自动为每次调用的去重产物生成链接文件（优先相对符号链接，失败时依次回退硬链接与复制）。
+`dds`、`jpg`/`jpeg`/`jps` 与 `jpg_dds`/`jps_dds` 可与绑定选项组合。例如 `analyse_options = dump_tex jpg_dds` 会对普通 2D 纹理导出 `.jpg`，对 BC 压缩等不支持 JPEG 的格式自动回退 `.dds`。DX11 兼容写法 `dump_tex_dds`、`dump_rt_dds`、`dump_depth_dds`、`dump_tex_jps`、`dump_rt_jps`、`dump_depth_jps` 均已支持并保留对应绑定与格式标志。F8 默认会在捕获目录顶层为每次调用的去重产物与 `.dsc` 生成按调用链接（启用 `symlink` 时优先相对符号链接，默认优先硬链接并在接近 NTFS 1024 硬链接上限时原位轮转 inode，失败时依次回退 Windows `.lnk` 快捷方式与文件复制）；对于索引绘制的 `vb*.txt`，F8 会扫描本次调用实际消费的 IB 索引范围自动收敛导出顶点数（`determine_vb_count`）；对于包含已反射 SRV 声明的像素着色器，自动跳过未声明的冗余 `ps-t*` 槽位以减少无关贴图导出。
 
 在 `[Hunting]` 中，`dump_mips = 1`（默认）会把普通二维纹理的全部 mip 和数组切片写进同一个 DDS。通过立方体 SRV 观察到的资源还会保留立方体面。设为 `0` 时只读回第一张图的最高分辨率层。设置在 F10 重载后生效。多个 mip 或切片的 DDS 文件名以 `-full`、`-cube` 或 `-top` 区分。对于使用独立深度／模板平面或视频平面的多层资源，当前沿用首表面导出，并在抓帧日志中记录 `TextureDumpTopSurface`。
 
@@ -52,7 +52,7 @@ F8 捕获一帧，前提是 `[DX12Gates]` 的 `descriptor_history`（及从设�
 
 清单的 `BindResource`、`BindIA` 行在 `description` 字段给出对应文件。相同描述可共用文件。描述的 `byte_width` 是整项分配的字节数，绑定窗口见清单的 `offset` 和 `bytes`。D3D12 缓冲的分配描述没有结构步长，自动导出的 `.dsc` 记为 0。结构化视图的步长见 `BindResource.structure_byte_stride`，顶点绑定步长见 `BindIA.stride`。如果资源已销毁、地址已复用，或多个放置资源重叠导致绑定不明确，日志会记录 `BufferDescriptionSkipped`。
 
-二维纹理也支持 `desc`。`dump_tex` 选取 SRV，`dump_rt` 选取颜色目标和纹理 UAV，`dump_depth` 选取深度目标。例如，`analyse_options = dump_tex desc` 只保存二维纹理的描述，无需复制像素；`analyse_options = dump_depth dds desc` 同时请求深度 DDS 和描述。`BindResource.description` 指向包含分配宽高、完整 mip 数、数组层数、原始格式、采样参数及资源标志的 `.dsc`。即使 SRV 只绑定了一个 mip，或 `dump_mips = 0` 让 DDS 只保存最高分辨率层，描述仍保留整张纹理的信息。
+一维、二维与三维纹理均支持 `desc`。`dump_tex` 选取 SRV，`dump_rt` 选取颜色目标和纹理 UAV，`dump_depth` 选取深度目标。例如，`analyse_options = dump_tex desc` 只保存纹理描述，无需复制像素；`analyse_options = dump_depth dds desc` 同时请求深度 DDS 和描述。`BindResource.description` 指向包含资源维度（`Texture1D`/`Texture2D`/`Texture3D`）、分配宽高（3D 含 `depth`）、完整 mip 数、数组层数、原始格式、采样参数及资源标志的 `.dsc`。即使 SRV 只绑定了一个 mip，或 `dump_mips = 0` 让 DDS 只保存最高分辨率层，描述仍保留整张纹理的信息。
 
 若深度纹理的各个子资源处于不同状态，F8 仍可生成描述，对应绑定行的 `file` 为空并记录 `unknown_depth_resource_state`。当 SRV 或 UAV 所指的原分配已失效，捕获会记录 `TextureDescriptionSkipped`。渲染目标和深度目标使用绘制时保存的绑定。
 
@@ -182,7 +182,7 @@ F9 抓取帧内着色器，输出目录由 `[Rendering] override_directory` 控�
 
 ## 性能面板
 
-F11 循环切换 `Off`、`Overview`、`Buckets`、`Counters`、`TopCommandLists`、`TopCommands`（共 5 页）。F12 冻结或恢复当前显示，冻结时若日志已开启则同步将当前报告快照写入 `d3d12_log.txt`。TIMING 版额外提供热路径逐项 API 计时。
+F11 循环切换 `Off`、`Overview`、`Buckets`、`Counters`、`TopCommandLists`、`TopCommands`（存在隐式 post `CheckTextureOverride` 警告时额外显示 `CtoWarning` 页，无警告时自动跳过；`Counters` 与 `CtoWarning` 页同时展示 Mod 操作计数汇总）。F12 冻结或恢复当前显示，冻结时若日志已开启则同步将当前报告快照写入 `d3d12_log.txt`。TIMING 版额外提供热路径逐项 API 计时。
 
 定位工具与抓帧会引入额外开销。比较 Mod 性能时保持同场景、同 DLL 构建与相同面板/工具状态，不把抓取期间的停顿当作正常帧率。
 

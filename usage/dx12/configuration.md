@@ -1,6 +1,6 @@
 # INI 与命名空间
 
-DX12 优先读取进程工作目录的 `d3dx.ini`，其次读取 DLL 目录（若两处存在内容不同的 `d3dx.ini`，启动时会发出冲突警告）。INI 文件推荐使用 UTF-8（带或不带 BOM 均可）；UTF-16 BOM 文件会被直接拒绝并报错，含非法 UTF-8 字节的文件会输出带具体行号的警告后回退到系统 ANSI 代码页。配置路径确定后，include 与资源以所属文件的位置解析。
+DX12 优先读取进程工作目录的 `d3dx.ini`，其次读取 DLL 目录（若两处存在内容不同的 `d3dx.ini`，启动时会发出冲突警告）。INI 文件推荐使用 UTF-8（带或不带 BOM 均可）；UTF-16 BOM 文件会被直接拒绝并报错，含非法 UTF-8 字节的文件会输出带具体行号的警告后回退到系统 ANSI 代码页；加载期同时会对节外孤立行、缺少 `=` 的无效行与未闭合括号等结构异常输出诊断警告。配置路径确定后，include 与资源以所属文件的位置解析。
 
 ```ini
 [Include]
@@ -104,13 +104,13 @@ additional_foreground_window = My Controller
 
 切到其他窗口时，正在进行的变量过渡会继续。已按下的 `hold` 会保持，回到允许的窗口后才检查按键是否已经松开。窗口标题最多可配置 259 个 UTF-16 代码单元。更换标题后按 F10 即可生效。删除标题再按 F10 会沿用上次的标题，重启游戏后才会清除该例外。
 
-模板中的 `[Loader] target/targets/loader/check_target_even_without_loader` 驱动进程门控（`targets` 可用 `|` 分隔多个可执行文件名，自动规范化 `\\?\` 与 UNC 路径并放行 `rundll32.exe` 引导）；`module` 为 `d3d12.dll`，`launch`、`require_admin`、`delay` 等是否生效由外部加载器决定。
+模板中的 `[Loader] target/targets/loader/check_target_even_without_loader` 驱动进程门控（`targets` 支持任意长度的 `|` 分隔可执行文件名列表且优先于 `target`，自动规范化 `/`→`\`、`\\?\` 与 UNC 路径并严格校验 `rundll32.exe` 引导参数）；`module` 为 `d3d12.dll`，`launch`、`require_admin`、`delay` 等是否生效由外部加载器决定。
 
 `[System]` 还支持以下运行期控制项（标“需重启”的项只在进程启动时读取）：
 
 | 键 | 默认值 | 说明 |
 | --- | --- | --- |
-| `proxy_d3d12` | 空（默认 `System32\d3d12.dll`，需重启） | 自定义代理链下游 `d3d12` DLL 路径（支持相对 DLL 目录或绝对路径），带自加载递归保护并在失败时自动回退至 `System32\d3d12.dll` |
+| `proxy_d3d12` | 空（默认 `System32\d3d12.dll`，需重启） | 自定义代理链下游 `d3d12` DLL 路径（支持相对 DLL 目录、绝对路径或按 `SearchPathW` 系统搜索），带自加载递归保护并在失败时自动回退至 `System32\d3d12.dll` |
 | `clear_unknown_settings` | `1`（模板显式设为 `0`） | `0` 保留未加载 Mod 的已保存变量；`1` 在连续两次显式重载观察到相同未知项后清理 |
 | `settings_auto_save_interval` | `60` | 持久设置自动保存间隔（秒）；负值禁用周期自动保存 |
 | `screen_width` / `screen_height` | 自动探测（无效范围回退 `1920`/`1080`） | 窗口/后备缓冲尺寸无效时的 `window_width`/`window_height` 回退值（有效范围 `640..15360` / `480..8640`） |
@@ -140,8 +140,8 @@ additional_foreground_window = My Controller
 | `ini_params` | `120` | `IniParams` 在自定义计算着色器和独立 Present 着色器中绑定的 `t` 槽号（`0`–`127`；负值禁用） |
 | `export_fixed` | `0` | 设为 `1` 时导出 `ShaderRegex` 候选文本（`_regex.txt`）与 `ShaderFixes` 编译/汇编二进制（`_fixed.bin`） |
 | `export_shaders` | `0` | 设为 `1` 时自动将首次见到的游戏着色器反汇编为 `cache_directory/<哈希>-<阶段>.txt`（支持 DXBC 与 DXIL） |
-| `export_hlsl` | `0` | 自动使用内置反编译器将 DXBC SM4/SM5 着色器导出为 `_replace.txt`（`1` 仅 HLSL、`2` 含原 ASM、`3` 含重编译 ASM；同时作用于 F9 导出） |
-| `export_binary` | `0` | 设为 `1` 时自动将首次见到的游戏着色器原始字节码导出为 `cache_directory/<哈希>-<阶段>.bin` |
+| `export_hlsl` | `0` | 自动使用内置反编译器将 DXBC SM4/SM5 着色器导出为 `_replace.txt`（`1` 仅 HLSL、`2` 含原 ASM、`3` 含重编译 ASM 并遵循 `[ShaderOverride*] model =` 目标模型；同时作用于 F9 导出） |
+| `export_binary` | `0` | 设为 `1` 时自动将首次见到的游戏着色器原始字节码导出为 `cache_directory/<哈希>-<阶段>.bin`（遇到同哈希字节码冲突时自动附加后缀避免覆盖） |
 | `dump_usage` | `0` | 设为 `1` 时按 DX11 XML 格式导出含 `<PeerShaders>` 与静态反射寄存器的 `ShaderUsage.txt` |
 | `assemble_signature_comments` | `1` | DXBC 汇编时是否校验/保留签名注释 |
 | `disassemble_undecipherable_custom_data` | `0` | F9 反汇编 DXBC 时保留无法识别的自定义数据段 |
@@ -149,7 +149,7 @@ additional_foreground_window = My Controller
 | `recursive_include` | `1` | `ShaderFixes` 编译 HLSL 时是否允许递归查找头文件 |
 | `draw_has_override_slots` | 空 | 为 `draw_has_override` 配置参与检测的绑定槽位列表（支持 `ib`/`vb0..31`/`o0..7`/`oD`/`so0..3` 及 6 阶段 `-t`/`-cb`/`ps-u`/`cs-u` 与区间） |
 | `auto_check_texture_slots` | 空 | 为每次图形绘制与计算派发自动执行 `CheckTextureOverride` 的固定槽位列表（如 `ps-t0 cs-t0`，支持无 `ShaderOverride` 触发、同绘制去重与 `handling = skip`） |
-| `track_texture_updates` | `1` | 纹理更新内容哈希策略：`0` 保持首次哈希不随更新重算；`1` 在 `CopyTextureRegion`/`WriteToSubresource` 等更新时重算并在 `Clear*`/`ResolveSubresource*`/`DiscardResource` 时失效；`2` 完整更新追踪 |
+| `track_texture_updates` | `1` | 纹理更新内容哈希策略：`0` 保持首次哈希不随更新重算；`1` 在 `CopyTextureRegion`/`WriteToSubresource` 等更新时重算并在 `Clear*`/`ResolveSubresource*`/`DiscardResource` 时失效；`2` 启用完整更新与哈希污染追踪（记录 `orig_hash` 与 `M`/`U`/`C`/`S` 污染来源，导出至 F8 文件名、`log.txt` 与 `ShaderUsage.txt`） |
 | `cache_resource_data` | `none` | 控制允许 `->HashRegion` / `->SpatialHash` 读取的缓冲类别（`none`/`vertex_buffer`/`index_buffer`/`constant_buffer`/`all`，空格分隔；无效项告警并复位为 `none`） |
 | `track_region_hashes` | `0` | 设为 `1` 时启用全部缓冲数据缓存（覆盖 `cache_resource_data` 为 `all`）并放宽 `draw_has_override` 对已绑定 IB/VB 的快速放行 |
 | `dhash_mip_size` | `256` | GPU 感知哈希（dHash）计算优先选取的最小 mip 尺寸（`0` 表示始终使用 mip 0） |
@@ -168,7 +168,7 @@ expression_short_circuit = 1
 
 例如在 `if $enabled && vertex_count > 0` 中，若 `$enabled` 为 0，就会跳过右侧比较。整个逻辑子表达式都满足 DX11 的可跳过条件时才会短路。`0 && random(1)` 仍会取一次随机数，含有时间读取或普通加减法的逻辑子表达式也会对两侧求值。
 
-任一开关关闭、正在捕获帧或主 INI 的 `[Logging] log_level = debug` 生效时，逻辑运算对两侧求值。旧式 `calls = 1` 和 `debug = 1` 同时生效时也使用此规则。`[Logging]` 在 **Release 与 TIMING 全构建**均支持 4 级 `log_level`（`disabled`/`warning`/`info`/`debug`，Release 默认 `disabled` 保持零开销）、`show_warnings`（默认 `1`，设为 `0` 抑制全部非 Info 级告警叠字）、`unbuffered`（实时刷新日志）、`debug_locks`（运行期锁顺序死锁环检测，发现 AB-BA 或传递成环时写日志并弹出叠字告警）、`force_cpu_affinity`、`waitfordebugger` 与 `crash_dump`/`crash`（控制 `CrashDumps/` 专用工作线程 minidump）。
+任一开关关闭、正在捕获帧或主 INI 的 `[Logging] log_level = debug` 生效时，逻辑运算对两侧求值。旧式 `calls = 1` 和 `debug = 1` 同时生效时也使用此规则。`[Logging]` 在 **Release 与 TIMING 全构建**均支持 4 级 `log_level`（`disabled`/`warning`/`info`/`debug`，Release 默认 `disabled` 保持零开销）、`show_warnings`（默认 `1`，设为 `0` 抑制全部非 Info 级告警叠字）、`unbuffered`（实时刷新日志）、`debug_locks`（运行期锁顺序死锁环检测，发现 AB-BA 或传递成环时写日志并弹出叠字告警）、`force_cpu_affinity`、`waitfordebugger` 与 `crash_dump`/`crash`（`1` 写常规 `CrashDumps/` 专用工作线程 minidump，`2` 启用完整内存 `MiniDumpWithFullMemory`）。
 
 ### 显示器与交换链（`[Device]`）
 

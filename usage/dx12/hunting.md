@@ -29,7 +29,7 @@ IB 和 VB 的分母是本轮定位已发现的缓冲区布局数。相同布局�
 | 渲染目标 RT | `previous_rendertarget` | `next_rendertarget` | `mark_rendertarget` |
 | VB 槽位过滤（`vb0`–`vb31` / 全部） | `previous_vertexbuffer_slot` | `next_vertexbuffer_slot` | — |
 
-按**小键盘 `+`**（`done_hunting`）清除当前选中状态，并清空全部类别候选列表重新积累；无操作 60 秒后自动超时退回未选中状态以释放跟踪开销。DX12 支持**同时锁定多类目标**（例如同时选中 PS、IB、VB、GS/DS/HS 与 RT），切换新类别时保留先前已选中的类别与位置，步进采用 `lower_bound` 有序定位；未激活任何类别时保持闲置零额外开销。使用 `previous_vertexbuffer_slot` / `next_vertexbuffer_slot` 可将 VB 搜索范围限定到单个槽位（`vb0`–`vb31`），叠字以 `VB:1/1[slot0]` 标示；`mark_*` 时自动输出关联的 Peer Shader / Buffer 标记日志，若同哈希文件已存在且被外部修改会发出冲突警告。叠加层支持 10 槽堆叠 5 级通知（`Dire`/`Warning`/`WarningMonospace`/`Notice`/`Info`）、半透明底框、狩猎文字描边以及 208 槽动态 Unicode/CJK 字形渲染。
+按**小键盘 `+`**（`done_hunting`）清除当前选中状态，并清空全部类别候选列表重新积累；无操作 60 秒后自动超时退回未选中状态以释放跟踪开销。DX12 支持**同时锁定多类目标**（例如同时选中 PS、IB、VB、GS/DS/HS 与 RT），切换新类别时保留先前已选中的类别与位置，步进采用 `lower_bound` 有序定位；未激活任何类别时保持闲置零额外开销。使用 `previous_vertexbuffer_slot` / `next_vertexbuffer_slot` 可将 VB 搜索范围限定到单个槽位（`vb0`–`vb31`），叠字以 `VB:1/1[slot0]` 标示，底部状态栏实时显示当前 `marking_mode`，页眉同时支持读取 `ShaderFixes` 与命中 `ShaderRegex` 的首行说明文本。`mark_*` 时自动输出基于同一绘制关联统计的 Peer Shader / Buffer 共现标记日志，即使仅启用 `marking_actions = clipboard` 也会检测同哈希文件冲突并刷新 mtime。叠加层支持 5 级严格优先级队列（`Dire` > `Warning` > `WarningMonospace` > `Notice` > `Info`，同级上限 10 槽，避免 `Info` 刷屏挤掉错误告警）、长文自动折行与等宽对齐、半透明底框、狩猎文字描边以及 208 槽动态 Unicode/CJK 字形渲染。
 
 ## 标记模式、标记动作与原画面对比
 
@@ -52,15 +52,15 @@ reload_fixes = ctrl VK_F10
   - `mono`：保持正常渲染不跳过；
   - `zero`：使用派生的全零像素着色器 `(0, 0, 0, 0)`（关闭混合）渲染绘制目标；计算派发按跳过处理。
 - **`marking_actions`**：按下 `mark_*` 标记目标时触发的动作组合（默认 `clipboard hlsl`）：
-  - `clipboard`：将目标 Hash 复制到剪贴板；
-  - `hlsl`：将 DXBC SM4/SM5 着色器自动反编译写入 `ShaderFixes/<hash>-<stage>_replace.txt`；
+  - `clipboard`：将目标 Hash 复制到剪贴板（同时检查 `ShaderFixes` 既有文件冲突与刷新 mtime）；
+  - `hlsl`：将 DXBC SM4/SM5 着色器自动反编译（固定附带原 ASM 注释）写入 `ShaderFixes/<hash>-<stage>_replace.txt` 并立即做编译校验——若与 `asm` 同用且 HLSL 编译通过，仅保留 `_replace.txt` 避免同哈希自冲突；若反编译或编译失败且启用了 `asm`，自动删除失败的 `_replace.txt`、弹出提示并回退写出含报错注释的 `.txt` 汇编；
   - `asm`：导出着色器汇编或 SM6 DXIL 文本到 `ShaderFixes/<hash>-<stage>.txt`；
-  - `regex`：目标命中 `ShaderRegex` 补丁时，导出补丁后的着色器指令；
+  - `regex`：目标命中 `ShaderRegex` 补丁时，在首行添加 `// MANUALLY DUMPED` 标记并保留 RDEF 注释导出补丁后的着色器指令；成功导出新文件后自动解绑该哈希的 `ShaderRegex` 并热重载 `ShaderFixes`；
   - `mono_snapshot`：在下次 Present 叠字合成前捕获当前后缓冲并保存为 `ShaderFixes/<hash>-<stage>.jpg`；
   - `snapshot_if_pink`：与 `mono_snapshot` 合用时，仅在 `marking_mode = pink` 时触发快照。
 - **`show_original`**：长按热键（即使 `hunting = 2` 软关闭时也生效）。按住期间临时跳过全部图形/计算 ShaderFix、`ShaderOverride`、`ShaderRegex`、Present 覆盖与间接绘制修改，显示游戏原生画面，松开后立即恢复。
 - **`toggle_mods`**：全局 Mod 开关（默认 `no_modifiers no_VK_DECIMAL VK_F6`，即使 `hunting = 0` 也会注册；留空 `toggle_mods =` 可禁用）。按一次暂停全部 Mod 替换钩子（Draw/Dispatch/ExecuteIndirect 覆盖、ShaderFix PSO、PreSkin、Mod 热键与 `[Present]` 命令列表）并在屏幕显示 `MODS: OFF` 提示，同时保留 F8 帧分析、F10 重载与定位功能；再按一次恢复 `MODS: ON`，无需重新加载磁盘资源。
-- **`reload_fixes`**：仅重新扫描并热重载 `override_directory` 中的 `ShaderFixes` 着色器文件，不重新解析 `d3dx.ini`，保留运行中的 `[Constants]` 标量、资源池与 Preset 状态。
+- **`reload_fixes`**：仅重新扫描并热重载 `override_directory` 中的 `ShaderFixes` 着色器文件，不重新解析 `d3dx.ini`，保留运行中的 `[Constants]` 标量、资源池与 Preset 状态；重载时立即编译校验全部扫描到的修复文件，语法或绑定错误第一时间以 `Dire` 级告警显示在叠加层上。
 
 ## 更改定位快捷键
 
@@ -95,6 +95,6 @@ F9 的汇编或分析输出不等于可直接编辑的 HLSL。导出失败时检
 
 ## 性能面板
 
-默认按 F11 循环切换性能面板（`Off` → `Overview` → `Buckets` → `Counters` → `TopCommandLists` → `TopCommands` 共 5 页），按 F12 冻结或恢复显示（冻结瞬间若 `[Logging]` 日志已开启，同时将当前报告快照写入 `d3d12_log.txt`）。对应的配置键为 `monitor_performance` 和 `freeze_performance_monitor`。`TopCommandLists` 与 `TopCommands` 采用全宽行按总耗时降序排行，仅在切到对应页时启用命令采样（其余页零开销）；更细粒度的 API 逐项计时需使用 TIMING 版。
+默认按 F11 循环切换性能面板（`Off` → `Overview` → `Buckets` → `Counters` → `TopCommandLists` → `TopCommands`，若当前配置存在隐式 post `CheckTextureOverride` 警告则额外切入 `CtoWarning` 诊断页，无警告时自动跳过；`Counters` 与 `CtoWarning` 页同时展示 Mod 操作计数汇总），按 F12 冻结或恢复显示（冻结瞬间若 `[Logging]` 日志已开启，同时将当前报告快照写入 `d3d12_log.txt`）。对应的配置键为 `monitor_performance` 和 `freeze_performance_monitor`。`TopCommandLists` 与 `TopCommands` 采用全宽行按总耗时降序排行，仅在切到对应页时启用命令采样（其余页零开销）；更细粒度的 API 逐项计时需使用 TIMING 版。
 
 `Overview` 顶部显示最近一帧的游戏 FPS、帧间隔和采样窗口平均 FPS。阶段表汇总绘制、派发、`ExecuteIndirect`、网格/光追/工作图、管线状态、图形/计算根参数、描述符堆、资源屏障、命令列表 Reset/Close、Draw/Dispatch 钩子、队列提交/等待/信号、系统等待、Present 与覆盖层文字，列出每帧调用次数、每帧 CPU 耗时和平均单次耗时。各行的 CPU 墙钟时间可能重叠，横杠表示当前窗口没有该行的样本。
