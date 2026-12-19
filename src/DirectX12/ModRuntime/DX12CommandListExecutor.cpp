@@ -1113,6 +1113,7 @@ bool DX12ModRecordPresentOverlay(
 			return false;
 		if (!tableHeap->BeginPresent(slotIndex))
 			return false;
+		iniParamsTexture->BeginPresent(slotIndex);
 	}
 
 	bool anyDrawn = false;
@@ -1178,10 +1179,11 @@ bool DX12ModRecordPresentOverlay(
 					if (rtvHandles[s].ptr)
 						numRenderTargets = s + 1;
 				}
+				const D3D12_CPU_DESCRIPTOR_HANDLE nullRtv = tableHeap->NullRtvHandle();
 				for (UINT s = 0; s < numRenderTargets; ++s) {
 					if (!rtvHandles[s].ptr) {
-						numRenderTargets = s;
-						break;
+						rtvHandles[s] = nullRtv;
+						rtvFormats[s] = DXGI_FORMAT_UNKNOWN;
 					}
 				}
 			}
@@ -1227,14 +1229,24 @@ bool DX12ModRecordPresentOverlay(
 		ID3D12RootSignature *activeRoot = pipeline.rootSignature ? pipeline.rootSignature : rootSignature;
 		std::vector<D3D12_RESOURCE_BARRIER> enterBarriers, exitBarriers;
 
-		if (pipeline.rootLayout.extended && pipeline.rootLayout.totalDescriptors > Bunny::DX12CustomShaderPipelineAssembler::kTableRegisterCount) {
+		const bool inFixedHeap =
+			elementIndex < Bunny::DX12CustomShaderRegisters::kMaxCustomElementsPerFrame;
+		const bool useDynamicHeap = !inFixedHeap ||
+			(pipeline.rootLayout.extended &&
+			 pipeline.rootLayout.totalDescriptors > Bunny::DX12CustomShaderPipelineAssembler::kTableRegisterCount);
+		if (useDynamicHeap) {
 			D3D12_CPU_DESCRIPTOR_HANDLE extCpu{};
 			D3D12_GPU_DESCRIPTOR_HANDLE extGpu{};
 			UINT extInc = 0;
 			ID3D12DescriptorHeap *extHeap = nullptr;
+			Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> retainedExtHeap;
+			const UINT totalDescs = (std::max)(
+				pipeline.rootLayout.totalDescriptors,
+				Bunny::DX12CustomShaderPipelineAssembler::kTableRegisterCount);
 			if (!DX12AllocateInheritedComputeTable(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-					pipeline.rootLayout.totalDescriptors, extCpu, extGpu, extInc, extHeap))
+					totalDescs, extCpu, extGpu, extInc, extHeap, &retainedExtHeap))
 				continue;
+			channel.RetainObject(retainedExtHeap.Get());
 			tableHeap->FillTableAt(extCpu, pipeline.floatTextures1D, registerIndex,
 				hasParams ? iniParamsTexture->SrvCpuHandle() : D3D12_CPU_DESCRIPTOR_HANDLE{});
 			for (const auto &[slot, view] : record.textureSlots) {
@@ -1254,17 +1266,101 @@ bool DX12ModRecordPresentOverlay(
 					if (slot >= 14 || name.empty())
 						continue;
 					const auto &input = channel.ResolveInputBuffer(name);
-					if (!input.resource)
+					Microsoft::WRL::ComPtr<ID3D12Resource> srcRes = input.resource;
+					std::shared_ptr<const std::vector<unsigned char>> cpuBytes = input.immutableCpuBytes;
+					D3D12_RESOURCE_STATES srcState = D3D12_RESOURCE_STATE_GENERIC_READ;
+					if (!srcRes) {
+						DX12ComputeBufferSnapshot snap{};
+						if (DX12LookupNamedBufferSnapshot(device, commandList, name, nullptr, snap) && snap.resource) {
+							srcRes = snap.resource;
+							cpuBytes = snap.immutableCpuBytes;
+							srcState = snap.readState;
+						}
+					}
+					if (!srcRes)
 						continue;
-					const UINT64 rawSize = input.resource->GetDesc().Width;
+					const UINT64 rawSize = srcRes->GetDesc().Width;
 					const UINT alignedSize = static_cast<UINT>((std::min)(UINT64{65536},
 						((rawSize + 255u) & ~UINT64{255})));
-					if (alignedSize > 0 && rawSize >= alignedSize) {
-						D3D12_CONSTANT_BUFFER_VIEW_DESC cbv{ input.resource->GetGPUVirtualAddress(), alignedSize };
-						D3D12_CPU_DESCRIPTOR_HANDLE dst{ extCpu.ptr + SIZE_T(pipeline.rootLayout.cbvBaseOffset + slot) * extInc };
-						device->CreateConstantBufferView(&cbv, dst);
-						channel.RetainTexture(input.resource.Get());
+					if (alignedSize == 0)
+						continue;
+					Microsoft::WRL::ComPtr<ID3D12Resource> cbvRes = srcRes;
+					if (rawSize < alignedSize) {
+						const UINT64 copyBytes = (std::min)(rawSize, UINT64{alignedSize});
+						D3D12_RESOURCE_DESC stageDesc{};
+						stageDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+						stageDesc.Width = alignedSize;
+						stageDesc.Height = 1;
+						stageDesc.DepthOrArraySize = 1;
+						stageDesc.MipLevels = 1;
+						stageDesc.SampleDesc.Count = 1;
+						stageDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+						D3D12_HEAP_PROPERTIES srcHeap{};
+						const bool srcIsUpload = SUCCEEDED(srcRes->GetHeapProperties(&srcHeap, nullptr)) &&
+							srcHeap.Type == D3D12_HEAP_TYPE_UPLOAD;
+						if ((cpuBytes && !cpuBytes->empty()) || srcIsUpload) {
+							D3D12_HEAP_PROPERTIES upHeap{};
+							upHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
+							Microsoft::WRL::ComPtr<ID3D12Resource> staged;
+							if (FAILED(device->CreateCommittedResource(&upHeap, D3D12_HEAP_FLAG_NONE, &stageDesc,
+									D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&staged))) || !staged)
+								continue;
+							void *dstPtr = nullptr;
+							if (FAILED(staged->Map(0, nullptr, &dstPtr)) || !dstPtr)
+								continue;
+							std::memset(dstPtr, 0, alignedSize);
+							if (cpuBytes && !cpuBytes->empty()) {
+								std::memcpy(dstPtr, cpuBytes->data(),
+									(std::min)(static_cast<size_t>(copyBytes), cpuBytes->size()));
+							} else {
+								void *srcPtr = nullptr;
+								const D3D12_RANGE readRange{ 0, static_cast<SIZE_T>(copyBytes) };
+								if (SUCCEEDED(srcRes->Map(0, &readRange, &srcPtr)) && srcPtr) {
+									std::memcpy(dstPtr, srcPtr, static_cast<size_t>(copyBytes));
+									const D3D12_RANGE noWrite{ 0, 0 };
+									srcRes->Unmap(0, &noWrite);
+								}
+							}
+							staged->Unmap(0, nullptr);
+							cbvRes = std::move(staged);
+						} else {
+							D3D12_HEAP_PROPERTIES defHeap{};
+							defHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
+							Microsoft::WRL::ComPtr<ID3D12Resource> staged;
+							if (FAILED(device->CreateCommittedResource(&defHeap, D3D12_HEAP_FLAG_NONE, &stageDesc,
+									D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&staged))) || !staged)
+								continue;
+							const bool needSrcBarrier = (srcState & D3D12_RESOURCE_STATE_COPY_SOURCE) == 0 &&
+								srcState != D3D12_RESOURCE_STATE_COMMON;
+							if (needSrcBarrier) {
+								D3D12_RESOURCE_BARRIER sb{};
+								sb.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+								sb.Transition = { srcRes.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+									srcState, D3D12_RESOURCE_STATE_COPY_SOURCE };
+								commandList->ResourceBarrier(1, &sb);
+							}
+							commandList->CopyBufferRegion(staged.Get(), 0, srcRes.Get(), 0, copyBytes);
+							D3D12_RESOURCE_BARRIER postBarriers[2]{};
+							UINT postCount = 0;
+							postBarriers[postCount].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+							postBarriers[postCount].Transition = { staged.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+								D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER };
+							++postCount;
+							if (needSrcBarrier) {
+								postBarriers[postCount].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+								postBarriers[postCount].Transition = { srcRes.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+									D3D12_RESOURCE_STATE_COPY_SOURCE, srcState };
+								++postCount;
+							}
+							commandList->ResourceBarrier(postCount, postBarriers);
+							channel.RetainTexture(srcRes.Get());
+							cbvRes = std::move(staged);
+						}
 					}
+					D3D12_CONSTANT_BUFFER_VIEW_DESC cbv{ cbvRes->GetGPUVirtualAddress(), alignedSize };
+					D3D12_CPU_DESCRIPTOR_HANDLE dst{ extCpu.ptr + SIZE_T(pipeline.rootLayout.cbvBaseOffset + slot) * extInc };
+					device->CreateConstantBufferView(&cbv, dst);
+					channel.RetainTexture(cbvRes.Get());
 				}
 			}
 			if (pipeline.rootLayout.hasUav) {
@@ -1410,14 +1506,21 @@ bool DX12ModRecordPresentOverlay(
 			commandList->SOSetTargets(0, D3D12_SO_BUFFER_SLOT_COUNT, record.streamOutputOverride->views.data());
 		D3D12_VIEWPORT viewport = {};
 		UINT vpW = backBufferWidth, vpH = backBufferHeight;
-		if (record.outputOverride && record.outputOverride->rtResources[0]) {
-			const auto d = record.outputOverride->rtResources[0]->GetDesc();
-			vpW = static_cast<UINT>(d.Width);
-			vpH = d.Height;
-		} else if (record.outputOverride && record.outputOverride->dsvResource) {
-			const auto d = record.outputOverride->dsvResource->GetDesc();
-			vpW = static_cast<UINT>(d.Width);
-			vpH = d.Height;
+		if (record.outputOverride) {
+			ID3D12Resource *vpRes = nullptr;
+			for (UINT s = 0; s < 8; ++s) {
+				if (record.outputOverride->rtResources[s]) {
+					vpRes = record.outputOverride->rtResources[s].Get();
+					break;
+				}
+			}
+			if (!vpRes && record.outputOverride->dsvResource)
+				vpRes = record.outputOverride->dsvResource.Get();
+			if (vpRes) {
+				const auto d = vpRes->GetDesc();
+				vpW = static_cast<UINT>(d.Width);
+				vpH = d.Height;
+			}
 		}
 		viewport.Width = static_cast<float>(vpW);
 		viewport.Height = static_cast<float>(vpH);

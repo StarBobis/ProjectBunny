@@ -85,6 +85,12 @@ public:
 	// and lands before submission, so two elements sharing a region would
 	// both read the later element's values when the GPU executes the
 	// ordered CopyTextureRegion.
+	void BeginPresent(UINT slot)
+	{
+		if (slot < kUploadSlots)
+			mOverflowUploads[slot].clear();
+	}
+
 	bool UpdateAndUpload(
 		ID3D12GraphicsCommandList *commandList,
 		UINT slot,
@@ -93,15 +99,40 @@ public:
 	{
 		if (!commandList || !float4 || !EnsureResources())
 			return false;
-		if (elementIndex >= DX12CustomShaderRegisters::kMaxCustomElementsPerFrame)
-			return false;
 		if (slot >= kUploadSlots || !mUploads[slot] || !mUploadMap[slot])
 			return false;
-		const UINT64 offset =
-			static_cast<UINT64>(elementIndex) * kUploadBytes;
-		memcpy(static_cast<unsigned char*>(mUploadMap[slot]) + offset,
-			float4, kUploadBytes);
-		ID3D12Resource *upload = mUploads[slot];
+
+		ID3D12Resource *upload = nullptr;
+		UINT64 offset = 0;
+		if (elementIndex < DX12CustomShaderRegisters::kMaxCustomElementsPerFrame) {
+			offset = static_cast<UINT64>(elementIndex) * kUploadBytes;
+			memcpy(static_cast<unsigned char*>(mUploadMap[slot]) + offset,
+				float4, kUploadBytes);
+			upload = mUploads[slot];
+		} else {
+			const D3D12_HEAP_PROPERTIES uploadHeap = UploadHeap();
+			D3D12_RESOURCE_DESC overflowDesc = {};
+			overflowDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+			overflowDesc.Width = kUploadBytes;
+			overflowDesc.Height = 1;
+			overflowDesc.DepthOrArraySize = 1;
+			overflowDesc.MipLevels = 1;
+			overflowDesc.SampleDesc.Count = 1;
+			overflowDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+			Microsoft::WRL::ComPtr<ID3D12Resource> overflowBuf;
+			if (FAILED(mDevice->CreateCommittedResource(
+					&uploadHeap, D3D12_HEAP_FLAG_NONE, &overflowDesc,
+					D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+					IID_PPV_ARGS(&overflowBuf))) || !overflowBuf)
+				return false;
+			void *mapped = nullptr;
+			if (FAILED(overflowBuf->Map(0, nullptr, &mapped)) || !mapped)
+				return false;
+			memcpy(mapped, float4, kUploadBytes);
+			overflowBuf->Unmap(0, nullptr);
+			upload = overflowBuf.Get();
+			mOverflowUploads[slot].push_back(std::move(overflowBuf));
+		}
 
 		// A discarded recording must leave the same initial state for its successor.
 		Transition(commandList, kIniParamsReadState, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -254,6 +285,7 @@ private:
 	void ReleaseResources()
 	{
 		for (UINT i = 0; i < kUploadSlots; ++i) {
+			mOverflowUploads[i].clear();
 			if (mUploadMap[i] && mUploads[i]) {
 				mUploads[i]->Unmap(0, nullptr);
 				mUploadMap[i] = nullptr;
@@ -306,6 +338,7 @@ private:
 	D3D12_PLACED_SUBRESOURCE_FOOTPRINT mUploadFootprint = {};
 	ID3D12Resource *mUploads[kUploadSlots] = {};
 	void *mUploadMap[kUploadSlots] = {};
+	std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> mOverflowUploads[kUploadSlots];
 };
 
 // Root signature + pipeline state cache for custom elements.
@@ -805,17 +838,11 @@ public:
 		return EnsureHeap();
 	}
 
-	// Advances to the next per-element table region inside the active
-	// frame-slot heap and reports its ordinal (the same ordinal indexes the
-	// ini-params upload regions). Returns false when the frame capacity is
-	// exhausted; the caller must skip that element - drawing with a reused
-	// region would corrupt earlier elements of this frame (descriptor writes
-	// are CPU-side and land before the GPU executes any draw of the list).
+	// Advances to the next per-element table region ordinal. Elements within
+	// kMaxCustomElementsPerFrame use the preallocated fixed table heap; elements
+	// beyond that spill cleanly to dynamically allocated shader-visible tables.
 	bool AcquireElementRegion(UINT *elementIndexOut)
 	{
-		if (mElementCursor >=
-		    DX12CustomShaderRegisters::kMaxCustomElementsPerFrame)
-			return false;
 		if (elementIndexOut)
 			*elementIndexOut = mElementCursor;
 		mCurrentRegion = mElementCursor++;
@@ -895,6 +922,20 @@ public:
 			mGpuStart[slot] = mHeaps[slot]->GetGPUDescriptorHandleForHeapStart();
 			mCpuStart[slot] = mHeaps[slot]->GetCPUDescriptorHandleForHeapStart();
 		}
+		D3D12_DESCRIPTOR_HEAP_DESC nullRtvHeapDesc = {};
+		nullRtvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+		nullRtvHeapDesc.NumDescriptors = 1;
+		hr = mDevice->CreateDescriptorHeap(&nullRtvHeapDesc, IID_PPV_ARGS(&mNullRtvHeap));
+		if (FAILED(hr) || !mNullRtvHeap) {
+			ReleaseResources();
+			return false;
+		}
+		mNullRtv = mNullRtvHeap->GetCPUDescriptorHandleForHeapStart();
+		D3D12_RENDER_TARGET_VIEW_DESC nullRtvDesc = {};
+		nullRtvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		nullRtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+		mDevice->CreateRenderTargetView(nullptr, &nullRtvDesc, mNullRtv);
+
 		mIncrement = mDevice->GetDescriptorHandleIncrementSize(
 			D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 		mHeapReady.store(true, std::memory_order_release);
@@ -949,6 +990,11 @@ public:
 		return EnsureHeap() ? mDefaultSrv : D3D12_CPU_DESCRIPTOR_HANDLE{};
 	}
 
+	D3D12_CPU_DESCRIPTOR_HANDLE NullRtvHandle()
+	{
+		return EnsureHeap() ? mNullRtv : D3D12_CPU_DESCRIPTOR_HANDLE{};
+	}
+
 	// GPU handle of the current element region's table base.
 	D3D12_GPU_DESCRIPTOR_HANDLE GpuStart() const
 	{
@@ -988,6 +1034,11 @@ private:
 			mDefaultTexture->Release();
 			mDefaultTexture = nullptr;
 		}
+		if (mNullRtvHeap) {
+			mNullRtvHeap->Release();
+			mNullRtvHeap = nullptr;
+		}
+		mNullRtv = {};
 		mDefaultSrv = {};
 		mHeapReady.store(false, std::memory_order_release);
 	}
@@ -1011,8 +1062,10 @@ private:
 	D3D12_GPU_DESCRIPTOR_HANDLE mGpuStart[kHeapSlots] = {};
 	D3D12_CPU_DESCRIPTOR_HANDLE mCpuStart[kHeapSlots] = {};
 	ID3D12DescriptorHeap *mDefaultHeap = nullptr;
+	ID3D12DescriptorHeap *mNullRtvHeap = nullptr;
 	ID3D12Resource *mDefaultTexture = nullptr;
 	D3D12_CPU_DESCRIPTOR_HANDLE mDefaultSrv = {};
+	D3D12_CPU_DESCRIPTOR_HANDLE mNullRtv = {};
 	UINT mActiveSlot = 0;
 	UINT mElementCursor = 0;
 	UINT mCurrentRegion = 0;
@@ -1408,6 +1461,7 @@ public:
 
 	UINT RecordingSlot() const { return mCursor; }
 	void RetainTexture(ID3D12Resource *resource) { mSlots[mCursor].textures.emplace_back(resource); }
+	void RetainObject(IUnknown *object) { if (object) mSlots[mCursor].objects.emplace_back(object); }
 
 	bool Valid() const
 	{
@@ -1500,6 +1554,7 @@ public:
 			return nullptr;
 		}
 		slot.textures.clear(); // The previous submission using this descriptor region has retired.
+		slot.objects.clear();
 		mLastFailure = "none";
 		return slot.list;
 	}
@@ -1568,6 +1623,7 @@ private:
 		ID3D12GraphicsCommandList *list = nullptr;
 		UINT64 submittedFenceValue = 0;
 		std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> textures;
+		std::vector<Microsoft::WRL::ComPtr<IUnknown>> objects;
 	};
 
 	bool CreateSlot(Slot &slot)

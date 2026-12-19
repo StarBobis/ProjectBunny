@@ -610,7 +610,6 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 		program.firstSample = false;
 	}
 	std::vector<DX12ModIaReplacement::CustomElementRecord> records;
-	bool overflowReported = false;
 	const Bunny::DX12CustomShaderElementSpec *shader = nullptr;
 	std::vector<std::shared_ptr<const Bunny::PresetCommand>> *elementSignals = nullptr;
 	DX12ImmediatePresentGpuRunner gpu(swapChain, generation);
@@ -804,13 +803,6 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 			}
 			if (draw.indexed && call.indexResource.empty())
 				return true;
-			if (records.size() == Bunny::DX12CustomShaderRegisters::kMaxCustomElementsPerFrame) {
-				if (!overflowReported) {
-					DX12_LOG("DX12CustomShaderDiag", "event=replay_skip reason=element_capacity_exceeded section=%S", shader->section.c_str());
-					overflowReported = true;
-				}
-				return true;
-			}
 			auto &record = records.emplace_back();
 			record.spec = *shader;
 			record.indirectResource = std::move(argumentBuffer);

@@ -10729,6 +10729,170 @@ void TestH733StandaloneInputLayoutAndDepthOnlyParity(IDXGIFactory4 *factory, ID3
 	std::printf("PASS parity-h7-33-standalone-inputlayout-and-depth-only\n");
 }
 
+void TestH734PresentCbvMrtAndCapacityParity(IDXGIFactory4 *factory, ID3D12Device *device)
+{
+	H7GpuContext ctx(device);
+	const auto dir = std::filesystem::temp_directory_path() / "pb_dx12_h7_34_cbv_mrt_cap";
+	std::error_code ec;
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+	const auto iniPath = dir / "d3dx.ini";
+
+	WriteH7TextFile(dir / L"fs_vs.hlsl",
+		"float4 main(uint id : SV_VertexID) : SV_Position {\n"
+		"  float2 p[3] = { float2(-1,-1), float2(-1,3), float2(3,-1) };\n"
+		"  return float4(p[id], 0.5, 1.0);\n"
+		"}\n");
+	WriteH7TextFile(dir / L"small_cb_ps.hlsl",
+		"cbuffer Cb0 : register(b0) { float4 val; };\n"
+		"float4 main() : SV_Target { return val; }\n");
+	WriteH7TextFile(dir / L"sparse_mrt_ps.hlsl",
+		"struct Out { float4 c0 : SV_Target0; float4 c1 : SV_Target1; };\n"
+		"Out main() { Out o; o.c0 = float4(1, 0, 0, 1); o.c1 = float4(0, 1, 0, 1); return o; }\n");
+	WriteH7TextFile(dir / L"sample_rt1_ps.hlsl",
+		"Texture2D<float4> tex0 : register(t0);\n"
+		"float4 main() : SV_Target { return tex0.Load(int3(1, 1, 0)); }\n");
+	WriteH7TextFile(dir / L"iniparams_ps.hlsl",
+		"Texture1D<float4> IniParams : register(t120);\n"
+		"float4 main() : SV_Target { return float4(IniParams.Load(int2(0, 0)).x, 0, 0, 1); }\n");
+
+	WNDCLASSW wc{};
+	wc.lpfnWndProc = DefWindowProcW;
+	wc.hInstance = GetModuleHandleW(nullptr);
+	wc.lpszClassName = L"H734PresentWindow";
+	RegisterClassW(&wc);
+	HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"H734", WS_OVERLAPPEDWINDOW,
+		0, 0, 64, 64, nullptr, nullptr, wc.hInstance, nullptr);
+	H7Require(hwnd != nullptr, "H7-34 create hidden window");
+
+	ComPtr<IDXGIFactory4> wf = factory;
+	void *rawFactory = wf.Detach();
+	H7Require(DX12Wrapper::WrapDXGIFactoryResult(__uuidof(IDXGIFactory4), &rawFactory), "H7-34 wrap factory");
+	wf.Attach(static_cast<IDXGIFactory4 *>(rawFactory));
+
+	DXGI_SWAP_CHAIN_DESC1 scDesc{};
+	scDesc.Width = 4;
+	scDesc.Height = 4;
+	scDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	scDesc.SampleDesc.Count = 1;
+	scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+	scDesc.BufferCount = 2;
+	scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+	ComPtr<IDXGISwapChain1> sc1;
+	H7CheckHr(wf->CreateSwapChainForHwnd(ctx.queue.Get(), hwnd, &scDesc, nullptr, nullptr, &sc1),
+		"H7-34 CreateSwapChainForHwnd");
+	ComPtr<IDXGISwapChain3> sc3;
+	H7CheckHr(sc1.As(&sc3), "H7-34 QI IDXGISwapChain3");
+
+	auto presentAndRead = [&]() {
+		H7CheckHr(sc3->Present(0, 0), "H7-34 Present");
+		const UINT idx = sc3->GetCurrentBackBufferIndex();
+		ComPtr<ID3D12Resource> bb;
+		H7CheckHr(sc3->GetBuffer(idx, IID_PPV_ARGS(&bb)), "H7-34 GetBuffer");
+		return ReadbackH7PixelRgba8(ctx, DX12WrapperRuntimeUtils::UnwrapResource(bb.Get()),
+			D3D12_RESOURCE_STATE_PRESENT);
+	};
+
+	// 1. Non-256B CBV staging (16-byte buffer bound to ps-cb0 in Present CustomShader).
+	{
+		WriteH7TextFile(iniPath,
+			"[ResourceSmallCb]\n"
+			"type = Buffer\n"
+			"format = R32G32B32A32_FLOAT\n"
+			"data = 0.25 0.5 0.75 1.0\n"
+			"[CustomShaderSmallCb]\n"
+			"vs = fs_vs.hlsl\n"
+			"ps = small_cb_ps.hlsl\n"
+			"cull = none\n"
+			"ps-cb0 = ResourceSmallCb\n"
+			"o0 = bb\n"
+			"draw = 3, 0\n"
+			"[Present]\n"
+			"post run = CustomShaderSmallCb\n");
+		LoadH7Ini(iniPath, "H7-34 load non-256B CBV ini");
+		DX12HotPathState::Update();
+		const auto px = presentAndRead();
+		if (px[0] < 62 || px[0] > 66 || px[1] < 126 || px[1] > 130 || px[2] < 189 || px[2] > 193)
+			std::fprintf(stderr, "H7-34 small CBV got (%u,%u,%u,%u)\n", px[0], px[1], px[2], px[3]);
+		H7Require(px[0] >= 62 && px[0] <= 66 && px[1] >= 126 && px[1] <= 130 &&
+			px[2] >= 189 && px[2] <= 193 && px[3] == 255,
+			"H7-34 16-byte non-256B CBV staged and read (0.25, 0.5, 0.75, 1.0) in Present CustomShader");
+	}
+
+	// 2. Sparse MRT preservation: o0 = null, o1 = ResourceRt1 writes green to o1 without truncating at o0.
+	{
+		WriteH7TextFile(iniPath,
+			"[ResourceRt1]\n"
+			"type = Texture2D\n"
+			"format = R8G8B8A8_UNORM\n"
+			"width = 4\n"
+			"height = 4\n"
+			"bind_flags = render_target shader_resource\n"
+			"[CustomShaderSparseMrt]\n"
+			"vs = fs_vs.hlsl\n"
+			"ps = sparse_mrt_ps.hlsl\n"
+			"cull = none\n"
+			"o0 = null\n"
+			"o1 = ResourceRt1\n"
+			"draw = 3, 0\n"
+			"[CustomShaderReadRt1]\n"
+			"vs = fs_vs.hlsl\n"
+			"ps = sample_rt1_ps.hlsl\n"
+			"cull = none\n"
+			"ps-t0 = ResourceRt1\n"
+			"o0 = bb\n"
+			"o1 = null\n"
+			"draw = 3, 0\n"
+			"[Present]\n"
+			"post run = CustomShaderSparseMrt\n"
+			"post run = CustomShaderReadRt1\n");
+		LoadH7Ini(iniPath, "H7-34 load sparse MRT ini");
+		DX12HotPathState::Update();
+		const auto px = presentAndRead();
+		if (px[0] != 0 || px[1] != 255 || px[2] != 0)
+			std::fprintf(stderr, "H7-34 sparse MRT got (%u,%u,%u,%u)\n", px[0], px[1], px[2], px[3]);
+		H7Require(px[0] == 0 && px[1] == 255 && px[2] == 0 && px[3] == 255,
+			"H7-34 sparse MRT (o0=null, o1=ResourceRt1) rendered green into slot 1");
+	}
+
+	// 3. >64 CustomShader elements per Present frame (70 draws; draw #69 writes x0 = 0.75).
+	{
+		std::ostringstream ini;
+		ini << "[CustomShaderMany]\n"
+			<< "vs = fs_vs.hlsl\n"
+			<< "ps = iniparams_ps.hlsl\n"
+			<< "cull = none\n"
+			<< "o0 = bb\n"
+			<< "draw = 3, 0\n"
+			<< "[Present]\n";
+		for (int i = 0; i < 69; ++i)
+			ini << "post x0 = 0.1\npost run = CustomShaderMany\n";
+		ini << "post x0 = 0.75\npost run = CustomShaderMany\n";
+		WriteH7TextFile(iniPath, ini.str());
+		LoadH7Ini(iniPath, "H7-34 load 70-element Present ini");
+		DX12HotPathState::Update();
+		const auto px = presentAndRead();
+		if (px[0] < 189 || px[0] > 193)
+			std::fprintf(stderr, "H7-34 70-element Present got (%u,%u,%u,%u)\n", px[0], px[1], px[2], px[3]);
+		H7Require(px[0] >= 189 && px[0] <= 193 && px[1] == 0 && px[2] == 0 && px[3] == 255,
+			"H7-34 70th Present CustomShader element (past 64 cap) executed with its own IniParams x0=0.75");
+	}
+
+	DX12RuntimeState::SetActiveSwapChain(nullptr);
+	sc3.Reset();
+	sc1.Reset();
+	DestroyWindow(hwnd);
+	UnregisterClassW(wc.lpszClassName, wc.hInstance);
+
+	ctx.DumpDebugMessages();
+	H7Require(ctx.debugErrorCount == 0, "H7-34 WARP Present CBV/MRT/capacity test had 0 debug errors");
+
+	ReloadEmptyH7Ini(dir);
+	DX12HotPathState::Update();
+	std::filesystem::remove_all(dir, ec);
+	std::printf("PASS parity-h7-34-present-cbv-mrt-and-capacity\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -10904,6 +11068,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-33-standalone-inputlayout-and-depth-only") == 0) {
 		TestH733StandaloneInputLayoutAndDepthOnlyParity(factory, device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-34-present-cbv-mrt-and-capacity") == 0) {
+		TestH734PresentCbvMrtAndCapacityParity(factory, device);
 		return true;
 	}
 	return false;

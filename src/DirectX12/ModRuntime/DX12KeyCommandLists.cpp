@@ -384,8 +384,6 @@ bool DX12CommandListExecutor::RunKeyCommandPhase(const std::wstring &name, bool 
 				}
 				if (draw.indexed && gfxBindings.indexResource.empty())
 					return true;
-				if (drawRecords.size() >= Bunny::DX12CustomShaderRegisters::kMaxCustomElementsPerFrame)
-					return true;
 				auto &record = drawRecords.emplace_back();
 				record.spec = *activeGraphicsShader;
 				record.indirectResource = std::move(argBuf);
