@@ -2,6 +2,7 @@
 // Split from DX12Wrapper.cpp; COM wrapper class definitions (inline).
 #pragma once
 
+#include "Config/DX12ShaderDirectory.h"
 #include "Runtime/DX12McpReadback.h"
 #include "Runtime/DX12GpuTimeline.h"
 #include "Runtime/DX12SkinProbe.h"
@@ -951,6 +952,8 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			if (DX12Mcp::Tracing.load(std::memory_order_relaxed))
 				DX12Mcp::Record(DX12Mcp::Operation::CopyBuffer, mCommandList, dstResource, srcResource,
 					DstOffset, SrcOffset, NumBytes);
+			if ((flags & DX12HotPathState::FLAG_DUMP_USAGE) && !DX12InternalReplayState::IsActive() && srcResource)
+				DX12RecordCopySourceRuntimeUsage(srcResource);
 			mCommandList->CopyBufferRegion(
 				dstResource,
 				DstOffset,
@@ -1032,6 +1035,10 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 						*activeSrcBox, &activeDstX, &expandedSrcBox)) {
 					activeSrcBox = &expandedSrcBox;
 				}
+			}
+			if ((copyFlags & DX12HotPathState::FLAG_DUMP_USAGE) && !DX12InternalReplayState::IsActive() &&
+				activeSrc && activeSrc->pResource) {
+				DX12RecordCopySourceRuntimeUsage(activeSrc->pResource);
 			}
 			mCommandList->CopyTextureRegion(activeDst, activeDstX, DstY, DstZ, activeSrc, activeSrcBox);
 			if (activeDst && activeDst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX && activeDst->pResource) {
@@ -1125,6 +1132,8 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				DX12Mcp::Record(DX12Mcp::Operation::CopyResource, mCommandList, dst, src,
 					0, 0, dstDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? effectiveBufferBytes : 0);
 			}
+			if ((flags & DX12HotPathState::FLAG_DUMP_USAGE) && !DX12InternalReplayState::IsActive() && src)
+				DX12RecordCopySourceRuntimeUsage(src);
 			if (bufferWidthMismatch) {
 				if (effectiveBufferBytes)
 					mCommandList->CopyBufferRegion(dst, 0, src, 0, effectiveBufferBytes);
@@ -2278,6 +2287,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				mRuntimeState.callerOutputs.Invalidate();
 				const bool needsRpMetadata = DX12FrameAnalysisState::CapturesDraws() ||
 					DX12HuntTracksRenderTargets() ||
+					DX12HotPathState::dumpUsageActive.load(std::memory_order_relaxed) ||
 					gDX12CallerOutputGeneration.load(std::memory_order_acquire) != 0;
 				if (needsRpMetadata &&
 					NumRenderTargets <= D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT &&

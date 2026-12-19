@@ -636,6 +636,8 @@ void DX12SetShaderExportConfig(const DX12ShaderExportConfig &config)
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
 	gShaderExportConfig = config;
 	ReleaseSRWLockExclusive(&gModLock);
+	DX12HotPathState::dumpUsageActive.store(config.dumpUsage, std::memory_order_release);
+	DX12HotPathState::Update();
 }
 
 DX12ShaderExportConfig DX12GetShaderExportConfig()
@@ -669,12 +671,17 @@ void DX12SetShaderDumpDirectory(const Bunny::IniDocument &ini, const wchar_t *co
 	}
 	DX12SetShaderHashType(hashType);
 	DX12SetTextureHashVersion(texHashVersion);
+	const bool dumpUsageEnabled = evaluateListingOption && exportCfg.dumpUsage;
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
 	gShaderFixesDir.swap(directory);
 	shaderDumpPatchCbOffsets = patchCbOffsets;
 	if (evaluateListingOption)
 		gShaderExportConfig = std::move(exportCfg);
 	ReleaseSRWLockExclusive(&gModLock);
+	if (evaluateListingOption) {
+		DX12HotPathState::dumpUsageActive.store(dumpUsageEnabled, std::memory_order_release);
+		DX12HotPathState::Update();
+	}
 }
 
 std::wstring DX12GetShaderFixesDirectory(bool *patchCbOffsets)
@@ -4739,6 +4746,7 @@ bool DX12ModRuntimeLoad(
 		}
 		Bunny::DX12CustomShaderRegisters::SetActiveIniParamsFloat4Count(maxIniSlotCount);
 	}
+	DX12HotPathState::dumpUsageActive.store(exportConfig.dumpUsage, std::memory_order_release);
 	gShaderExportConfig = std::move(exportConfig);
 	gShaderFixesDir = shaderFixes.directory.native();
 	Bunny::DX12CustomShaderCompile::SetDiskCacheEnabled(shaderFixes.cacheShaders);

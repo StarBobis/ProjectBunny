@@ -3,6 +3,7 @@
 // Draw hook flow.
 // Split out of DX12Hooks.h; include that umbrella header from existing code.
 
+#include "../Config/DX12ShaderDirectory.h"
 #include "../Core/CommandState/DX12AnalysisOptions.h"
 #include "../DX12Core.h"
 
@@ -32,7 +33,8 @@ public:
 		constexpr UINT64 blocked = DX12HotPathState::FLAG_HUNT_ENABLED |
 			DX12HotPathState::FLAG_FRAME_ANALYSIS_ACTIVE | DX12HotPathState::FLAG_SHADER_DUMP_ACTIVE |
 			DX12HotPathState::FLAG_LIVE_READBACK | DX12HotPathState::FLAG_PRESENT_REPLACEMENT |
-			DX12HotPathState::FLAG_DRAWSRV_PENDING_RESTORE | DX12HotPathState::FLAG_AUTO_CHECK_GRAPHICS;
+			DX12HotPathState::FLAG_DRAWSRV_PENDING_RESTORE | DX12HotPathState::FLAG_AUTO_CHECK_GRAPHICS |
+			DX12HotPathState::FLAG_DUMP_USAGE;
 		if ((flags & blocked) || !(flags & DX12HotPathState::FLAG_SHADER_OVERRIDES) ||
 			DX12FrameAnalysisState::IsCaptureRequested() || DX12IaReplacementDrawScope::IsExecuting())
 			return false;
@@ -91,7 +93,8 @@ public:
 				DX12HotPathState::FLAG_SHADER_DUMP_ACTIVE |
 				DX12HotPathState::FLAG_SHADER_DESCRIPTOR_TRACK |
 				DX12HotPathState::FLAG_LIVE_READBACK |
-				DX12HotPathState::FLAG_AUTO_CHECK_GRAPHICS))
+				DX12HotPathState::FLAG_AUTO_CHECK_GRAPHICS |
+				DX12HotPathState::FLAG_DUMP_USAGE))
 			return false;
 		if (DX12FrameAnalysisState::IsCaptureRequested())
 			return false;
@@ -192,6 +195,10 @@ public:
 					commandList->IASetIndexBuffer(&runtimeState->ia.indexBuffer);
 			}
 			runtimeState->ia.indexBufferExplicit = false;
+		}
+		if ((flagsWord & DX12HotPathState::FLAG_DUMP_USAGE) &&
+			!DX12InternalReplayState::IsActive() && !draw.indirectIssuer) {
+			DX12RecordDrawOrDispatchRuntimeUsage(commandList, runtimeState, false);
 		}
 
 		if (DX12HuntIsShowingOriginal() ||

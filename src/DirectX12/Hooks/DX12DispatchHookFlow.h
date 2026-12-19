@@ -3,6 +3,7 @@
 // Dispatch hook flow: pre-skin probes, fingerprint cache, guards.
 // Split out of DX12Hooks.h; include that umbrella header from existing code.
 
+#include "../Config/DX12ShaderDirectory.h"
 #include "../Core/CommandState/DX12AnalysisOptions.h"
 #include "../DX12Core.h"
 #include "../ModRuntime/DX12DerivedRootSignature.h"
@@ -277,6 +278,8 @@ public:
 			originalDispatch(commandList, threadGroupCountX, threadGroupCountY, threadGroupCountZ);
 			return;
 		}
+		if (flagsWord & DX12HotPathState::FLAG_DUMP_USAGE)
+			DX12RecordDrawOrDispatchRuntimeUsage(commandList, runtimeState, true);
 		const bool huntEnabled = (flagsWord & DX12HotPathState::FLAG_HUNT_ENABLED) != 0;
 		const auto executeRawOriginalDispatch = [&]() {
 			DX12SimulateContext *st = runtimeState ? runtimeState :

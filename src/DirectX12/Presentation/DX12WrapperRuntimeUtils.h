@@ -2,6 +2,7 @@
 // Split from DX12Presentation.h; keep declarations in the layer that owns them.
 #pragma once
 
+#include "../Config/DX12ShaderDirectory.h"
 #include "../Core/DX12RecordingVariants.h"
 
 #include "DXGIHookRuntime.h"
@@ -1184,6 +1185,10 @@ public:
 					DX12ExecuteIndirectRuntime::ObserveRootChanges(unwrappedCommandSignature, state, trackCompute);
 			}
 		};
+		if (!DX12InternalReplayState::IsActive() && type != DrawCall::Invalid &&
+			(DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed) & DX12HotPathState::FLAG_DUMP_USAGE)) {
+			DX12RecordDrawOrDispatchRuntimeUsage(commandList, &state, type == DrawCall::DispatchIndirect);
+		}
 		if ((DX12HuntIsShowingOriginal() ||
 			 (!DX12RuntimeState::IsModsMasterEnabled() && !DX12FrameAnalysisState::IsCapturing())) &&
 			!DX12InternalReplayState::IsActive()) {

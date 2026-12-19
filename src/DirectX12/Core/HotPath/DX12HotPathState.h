@@ -55,6 +55,7 @@ public:
 	inline static std::atomic<bool> trackRegionHashes{ false };
 	inline static std::atomic<bool> autoCheckGraphicsActive{ false };
 	inline static std::atomic<bool> autoCheckComputeActive{ false };
+	inline static std::atomic<bool> dumpUsageActive{ false };
 	inline static std::atomic<bool> debugLocks{ false };
 
 	// Hook entry points read their work flags from this shared word.
@@ -104,6 +105,7 @@ public:
 	static constexpr UINT64 FLAG_AUGMENTED_ROOT = 1ull << 24;
 	static constexpr UINT64 FLAG_AUTO_CHECK_GRAPHICS = 1ull << 25;
 	static constexpr UINT64 FLAG_AUTO_CHECK_COMPUTE = 1ull << 26;
+	static constexpr UINT64 FLAG_DUMP_USAGE = 1ull << 27;
 	// Odd epochs mean that the stage has been observed continuously since its last activation.
 	inline static std::atomic<UINT64> iaPropertyEpoch{};
 	inline static std::atomic<UINT64> srvPropertyEpoch[2]{};
@@ -112,7 +114,7 @@ public:
 	static constexpr UINT64 MASK_DRAW_WORK =
 		FLAG_NEEDS_MOD_WORK | FLAG_HUNT_ENABLED |
 		FLAG_FRAME_ANALYSIS_ACTIVE | FLAG_SHADER_DUMP_ACTIVE | FLAG_AUGMENTED_ROOT |
-		FLAG_AUTO_CHECK_GRAPHICS;
+		FLAG_AUTO_CHECK_GRAPHICS | FLAG_DUMP_USAGE;
 	static constexpr UINT64 MASK_DISPATCH_WORK =
 		MASK_DRAW_WORK | FLAG_PRE_SKIN_PROBE | FLAG_AUTO_CHECK_COMPUTE;
 
@@ -142,6 +144,7 @@ public:
 		bool augmentedRoot = false;
 		bool autoCheckGraphics = false;
 		bool autoCheckCompute = false;
+		bool dumpUsage = false;
 		bool trackImplicitIb = false;
 
 		static SourceState Capture()
@@ -181,6 +184,7 @@ public:
 			state.augmentedRoot = DX12HotPathState::augmentedRootActive.load(std::memory_order_relaxed);
 			state.autoCheckGraphics = DX12HotPathState::autoCheckGraphicsActive.load(std::memory_order_relaxed);
 			state.autoCheckCompute = DX12HotPathState::autoCheckComputeActive.load(std::memory_order_relaxed);
+			state.dumpUsage = DX12HotPathState::dumpUsageActive.load(std::memory_order_relaxed);
 			state.trackImplicitIb = DX12HotPathState::trackImplicitIndexBuffers.load(std::memory_order_relaxed);
 			if (state.trackImplicitIb)
 				state.iaResidentState = true;
@@ -240,6 +244,8 @@ public:
 				flags |= FLAG_AUTO_CHECK_GRAPHICS;
 			if (autoCheckCompute)
 				flags |= FLAG_AUTO_CHECK_COMPUTE;
+			if (dumpUsage)
+				flags |= FLAG_DUMP_USAGE;
 			// Nested writes and refs may use a table already tracked for another
 			// feature. They must not enable new hooks or native descriptor getters.
 			if (graphicsSrvProperty || drawSrvSlotReplacement || textureCapture ||
@@ -255,7 +261,7 @@ public:
 
 		bool NeedsRecordWork() const
 		{
-			return liveReadback || skinProbe || huntEnabled || presentReplacement || customCompute || textureCapture || storeCbv || iaProperty || augmentedRoot || autoCheckCompute || NeedsModDrawWork();
+			return liveReadback || skinProbe || huntEnabled || presentReplacement || customCompute || textureCapture || storeCbv || iaProperty || augmentedRoot || autoCheckCompute || dumpUsage || NeedsModDrawWork();
 		}
 
 		bool NeedsModDrawWork() const
@@ -277,7 +283,7 @@ public:
 		bool NeedsGraphicsBindingState() const
 		{
 			return NeedsHeavyTracking() || liveReadback || skinProbe || shaderDescriptorTrack || customCompute || dispatchBindings || textureCapture || storeCbv || graphicsSrvProperty ||
-				drawSrvSlotReplacement || augmentedRoot;
+				drawSrvSlotReplacement || augmentedRoot || dumpUsage;
 		}
 
 		const char *ModeName() const
@@ -306,7 +312,8 @@ public:
 			FLAG_STORE_CBV | FLAG_LIVE_READBACK | FLAG_SKIN_PROBE |
 			FLAG_AUGMENTED_ROOT |
 			FLAG_FRAME_ANALYSIS_ACTIVE |
-			FLAG_SHADER_DUMP_ACTIVE);
+			FLAG_SHADER_DUMP_ACTIVE |
+			FLAG_DUMP_USAGE);
 	}
 
 	static bool NeedsGraphicsResidentRootDescriptorState(UINT64 flags)
@@ -320,7 +327,8 @@ public:
 			FLAG_STORE_CBV | FLAG_LIVE_READBACK |
 			FLAG_AUGMENTED_ROOT |
 			FLAG_FRAME_ANALYSIS_ACTIVE |
-			FLAG_SHADER_DUMP_ACTIVE);
+			FLAG_SHADER_DUMP_ACTIVE |
+			FLAG_DUMP_USAGE);
 	}
 
 	static bool NeedsGraphicsResidentRootValueState(UINT64 flags)
@@ -355,7 +363,8 @@ public:
 			FLAG_PRE_SKIN_BINDING_TRACK |
 			FLAG_AUGMENTED_ROOT |
 			FLAG_FRAME_ANALYSIS_ACTIVE |
-			FLAG_SHADER_DUMP_ACTIVE);
+			FLAG_SHADER_DUMP_ACTIVE |
+			FLAG_DUMP_USAGE);
 	}
 
 	static bool NeedsAnyResidentDescriptorState(UINT64 flags)
@@ -394,7 +403,8 @@ public:
 			FLAG_FRAME_ANALYSIS_ACTIVE |
 			FLAG_SHADER_DUMP_ACTIVE |
 			FLAG_SHADER_DESCRIPTOR_TRACK | FLAG_TEXTURE_FILTER_HASH |
-			FLAG_AUTO_CHECK_COMPUTE) ||
+			FLAG_AUTO_CHECK_COMPUTE |
+			FLAG_DUMP_USAGE) ||
 			// With logical descriptors off, fixed slots use root layout and
 			// Mod resources. No rule can consume a native texture content hash.
 			(HasAnyFlag(flags, FLAG_DRAW_SRV_SLOT_REPLACEMENT) && DX12StageGates::CompleteLogicalViews());

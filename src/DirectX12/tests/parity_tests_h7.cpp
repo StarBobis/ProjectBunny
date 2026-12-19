@@ -12281,6 +12281,313 @@ void TestH738ShaderOverrideRegexExportsIniParamsPathsParity(ID3D12Device *device
 	std::printf("PASS parity-h7-38-shaderoverride-regex-exports-iniparams-paths\n");
 }
 
+void TestH739DumpUsageContinuousRecordingParity(ID3D12Device *device)
+{
+	std::error_code ec;
+	const std::filesystem::path dir =
+		std::filesystem::temp_directory_path() / L"projectbunny_h7_39_dump_usage";
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+	const std::filesystem::path shaderFixesDir = dir / L"ShaderFixes";
+	std::filesystem::create_directories(shaderFixesDir, ec);
+
+	H7GpuContext ctx(device);
+	DX12ClearShaderRuntimeUsage();
+
+	// Compile simple VS, PS (t0 + b0), and CS (u0 + b0)
+	const char *vsSrc = R"(
+float4 main(uint vid : SV_VertexID) : SV_Position {
+	float2 p[3] = { float2(-1, -1), float2(-1, 3), float2(3, -1) };
+	return float4(p[vid % 3], 0.5, 1.0);
+}
+)";
+	const char *psSrc = R"(
+Texture2D<float4> gTex : register(t0);
+cbuffer Cb0 : register(b0) { float4 gTint; };
+float4 main(float4 pos : SV_Position) : SV_Target0 {
+	return gTex.Load(int3(0, 0, 0)) + gTint;
+}
+)";
+	const char *csSrc = R"(
+cbuffer Cb0 : register(b0) { uint4 gVal; };
+RWBuffer<uint> gOut : register(u0);
+[numthreads(1,1,1)]
+void main(uint3 id : SV_DispatchThreadID) {
+	gOut[0] = gVal.x + 7u;
+}
+)";
+	ComPtr<ID3DBlob> vsBlob, psBlob, csBlob, errBlob;
+	H7CheckHr(D3DCompile(vsSrc, std::strlen(vsSrc), "h739_vs.hlsl", nullptr, nullptr, "main", "vs_5_0", 0, 0, &vsBlob, &errBlob), "H7-39 compile VS");
+	H7CheckHr(D3DCompile(psSrc, std::strlen(psSrc), "h739_ps.hlsl", nullptr, nullptr, "main", "ps_5_0", 0, 0, &psBlob, &errBlob), "H7-39 compile PS");
+	H7CheckHr(D3DCompile(csSrc, std::strlen(csSrc), "h739_cs.hlsl", nullptr, nullptr, "main", "cs_5_0", 0, 0, &csBlob, &errBlob), "H7-39 compile CS");
+
+	// Graphics root signature: [0]=DescriptorTable(SRV t0, PS), [1]=RootCBV(b0, PS)
+	D3D12_DESCRIPTOR_RANGE gfxRange{};
+	gfxRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+	gfxRange.NumDescriptors = 1;
+	gfxRange.BaseShaderRegister = 0;
+	D3D12_ROOT_PARAMETER gfxParams[2]{};
+	gfxParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	gfxParams[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+	gfxParams[0].DescriptorTable = { 1, &gfxRange };
+	gfxParams[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+	gfxParams[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+	gfxParams[1].Descriptor = { 0, 0 };
+	D3D12_ROOT_SIGNATURE_DESC gfxRsDesc{ 2, gfxParams, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+	ComPtr<ID3DBlob> gfxRsBlob, csRsBlob;
+	H7CheckHr(D3D12SerializeRootSignature(&gfxRsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &gfxRsBlob, &errBlob), "H7-39 serialize gfx RS");
+	ComPtr<ID3D12RootSignature> gfxRootSig;
+	H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, gfxRsBlob->GetBufferPointer(), gfxRsBlob->GetBufferSize(), IID_PPV_ARGS(&gfxRootSig)), "H7-39 create gfx RS");
+
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC gpsoDesc{};
+	gpsoDesc.pRootSignature = gfxRootSig.Get();
+	gpsoDesc.VS = { vsBlob->GetBufferPointer(), vsBlob->GetBufferSize() };
+	gpsoDesc.PS = { psBlob->GetBufferPointer(), psBlob->GetBufferSize() };
+	gpsoDesc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+	gpsoDesc.SampleMask = UINT_MAX;
+	gpsoDesc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+	gpsoDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+	gpsoDesc.DepthStencilState.DepthEnable = TRUE;
+	gpsoDesc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+	gpsoDesc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+	gpsoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+	gpsoDesc.NumRenderTargets = 1;
+	gpsoDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+	gpsoDesc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+	gpsoDesc.SampleDesc.Count = 1;
+	ComPtr<ID3D12PipelineState> gfxPso;
+	H7CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&gpsoDesc, IID_PPV_ARGS(&gfxPso)), "H7-39 create gfx PSO");
+
+	// Compute root signature: [0]=DescriptorTable(UAV u0), [1]=RootCBV(b0)
+	D3D12_DESCRIPTOR_RANGE csRange{};
+	csRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+	csRange.NumDescriptors = 1;
+	csRange.BaseShaderRegister = 0;
+	D3D12_ROOT_PARAMETER csParams[2]{};
+	csParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	csParams[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+	csParams[0].DescriptorTable = { 1, &csRange };
+	csParams[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+	csParams[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+	csParams[1].Descriptor = { 0, 0 };
+	D3D12_ROOT_SIGNATURE_DESC csRsDesc{ 2, csParams, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+	H7CheckHr(D3D12SerializeRootSignature(&csRsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &csRsBlob, &errBlob), "H7-39 serialize cs RS");
+	ComPtr<ID3D12RootSignature> csRootSig;
+	H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, csRsBlob->GetBufferPointer(), csRsBlob->GetBufferSize(), IID_PPV_ARGS(&csRootSig)), "H7-39 create cs RS");
+
+	D3D12_COMPUTE_PIPELINE_STATE_DESC cpsoDesc{};
+	cpsoDesc.pRootSignature = csRootSig.Get();
+	cpsoDesc.CS = { csBlob->GetBufferPointer(), csBlob->GetBufferSize() };
+	ComPtr<ID3D12PipelineState> csPso;
+	H7CheckHr(ctx.wrappedDevice->CreateComputePipelineState(&cpsoDesc, IID_PPV_ARGS(&csPso)), "H7-39 create cs PSO");
+
+	// Resources (all via wrappedDevice so descriptor/resource tracking records them)
+	D3D12_HEAP_PROPERTIES defHeap{};
+	defHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
+	D3D12_HEAP_PROPERTIES uplHeap{};
+	uplHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
+
+	D3D12_RESOURCE_DESC texDesc{};
+	texDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+	texDesc.Width = 16;
+	texDesc.Height = 16;
+	texDesc.DepthOrArraySize = 1;
+	texDesc.MipLevels = 1;
+	texDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	texDesc.SampleDesc.Count = 1;
+	ComPtr<ID3D12Resource> srvTex, copySrcTex, copyDstTex;
+	H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&defHeap, D3D12_HEAP_FLAG_NONE, &texDesc,
+		D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&srvTex)), "H7-39 srvTex");
+	H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&defHeap, D3D12_HEAP_FLAG_NONE, &texDesc,
+		D3D12_RESOURCE_STATE_COPY_SOURCE, nullptr, IID_PPV_ARGS(&copySrcTex)), "H7-39 copySrcTex");
+	H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&defHeap, D3D12_HEAP_FLAG_NONE, &texDesc,
+		D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&copyDstTex)), "H7-39 copyDstTex");
+
+	D3D12_RESOURCE_DESC rtDesc = texDesc;
+	rtDesc.Width = 32;
+	rtDesc.Height = 32;
+	rtDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+	ComPtr<ID3D12Resource> rtTex;
+	H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&defHeap, D3D12_HEAP_FLAG_NONE, &rtDesc,
+		D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&rtTex)), "H7-39 rtTex");
+
+	D3D12_RESOURCE_DESC dsDesc = rtDesc;
+	dsDesc.Format = DXGI_FORMAT_D32_FLOAT;
+	dsDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+	ComPtr<ID3D12Resource> dsTex;
+	H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&defHeap, D3D12_HEAP_FLAG_NONE, &dsDesc,
+		D3D12_RESOURCE_STATE_DEPTH_WRITE, nullptr, IID_PPV_ARGS(&dsTex)), "H7-39 dsTex");
+
+	D3D12_RESOURCE_DESC cbDesc{};
+	cbDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+	cbDesc.Width = 256;
+	cbDesc.Height = 1;
+	cbDesc.DepthOrArraySize = 1;
+	cbDesc.MipLevels = 1;
+	cbDesc.SampleDesc.Count = 1;
+	cbDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+	ComPtr<ID3D12Resource> cbBuf, copySrcBuf, copyDstBuf;
+	H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&uplHeap, D3D12_HEAP_FLAG_NONE, &cbDesc,
+		D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&cbBuf)), "H7-39 cbBuf");
+	H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&uplHeap, D3D12_HEAP_FLAG_NONE, &cbDesc,
+		D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&copySrcBuf)), "H7-39 copySrcBuf");
+	H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&defHeap, D3D12_HEAP_FLAG_NONE, &cbDesc,
+		D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&copyDstBuf)), "H7-39 copyDstBuf");
+
+	D3D12_RESOURCE_DESC uavBufDesc = cbDesc;
+	uavBufDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+	ComPtr<ID3D12Resource> uavBuf;
+	H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&defHeap, D3D12_HEAP_FLAG_NONE, &uavBufDesc,
+		D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&uavBuf)), "H7-39 uavBuf");
+
+	// Heaps & Views
+	D3D12_DESCRIPTOR_HEAP_DESC srvHeapDesc{};
+	srvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+	srvHeapDesc.NumDescriptors = 4;
+	srvHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+	ComPtr<ID3D12DescriptorHeap> srvHeap;
+	H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&srvHeapDesc, IID_PPV_ARGS(&srvHeap)), "H7-39 srvHeap");
+	const UINT srvInc = ctx.wrappedDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+	const D3D12_CPU_DESCRIPTOR_HANDLE srvCpu0 = srvHeap->GetCPUDescriptorHandleForHeapStart();
+	const D3D12_CPU_DESCRIPTOR_HANDLE uavCpu1{ srvCpu0.ptr + srvInc };
+	const D3D12_GPU_DESCRIPTOR_HANDLE srvGpu0 = srvHeap->GetGPUDescriptorHandleForHeapStart();
+	const D3D12_GPU_DESCRIPTOR_HANDLE uavGpu1{ srvGpu0.ptr + srvInc };
+
+	D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+	srvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+	srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	srvDesc.Texture2D.MipLevels = 1;
+	ctx.wrappedDevice->CreateShaderResourceView(srvTex.Get(), &srvDesc, srvCpu0);
+
+	D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
+	uavDesc.Format = DXGI_FORMAT_R32_UINT;
+	uavDesc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+	uavDesc.Buffer.FirstElement = 0;
+	uavDesc.Buffer.NumElements = 64;
+	ctx.wrappedDevice->CreateUnorderedAccessView(uavBuf.Get(), nullptr, &uavDesc, uavCpu1);
+
+	D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	ComPtr<ID3D12DescriptorHeap> rtvHeap;
+	H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHeapDesc, IID_PPV_ARGS(&rtvHeap)), "H7-39 rtvHeap");
+	const D3D12_CPU_DESCRIPTOR_HANDLE rtvCpu = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+	ctx.wrappedDevice->CreateRenderTargetView(rtTex.Get(), nullptr, rtvCpu);
+
+	D3D12_DESCRIPTOR_HEAP_DESC dsvHeapDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	ComPtr<ID3D12DescriptorHeap> dsvHeap;
+	H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&dsvHeapDesc, IID_PPV_ARGS(&dsvHeap)), "H7-39 dsvHeap");
+	const D3D12_CPU_DESCRIPTOR_HANDLE dsvCpu = dsvHeap->GetCPUDescriptorHandleForHeapStart();
+	ctx.wrappedDevice->CreateDepthStencilView(dsTex.Get(), nullptr, dsvCpu);
+
+	auto runFrame = [&]() {
+		ctx.Reset();
+		ID3D12DescriptorHeap *heaps[] = { srvHeap.Get() };
+		ctx.list->SetDescriptorHeaps(1, heaps);
+
+		D3D12_VIEWPORT vp{ 0.f, 0.f, 32.f, 32.f, 0.f, 1.f };
+		D3D12_RECT sc{ 0, 0, 32, 32 };
+		ctx.list->RSSetViewports(1, &vp);
+		ctx.list->RSSetScissorRects(1, &sc);
+		ctx.list->OMSetRenderTargets(1, &rtvCpu, FALSE, &dsvCpu);
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->SetGraphicsRootSignature(gfxRootSig.Get());
+		ctx.list->SetGraphicsRootDescriptorTable(0, srvGpu0);
+		ctx.list->SetGraphicsRootConstantBufferView(1, cbBuf->GetGPUVirtualAddress());
+		ctx.list->SetPipelineState(gfxPso.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+
+		ctx.list->SetComputeRootSignature(csRootSig.Get());
+		ctx.list->SetComputeRootDescriptorTable(0, uavGpu1);
+		ctx.list->SetComputeRootConstantBufferView(1, cbBuf->GetGPUVirtualAddress());
+		ctx.list->SetPipelineState(csPso.Get());
+		ctx.list->Dispatch(1, 1, 1);
+
+		ctx.list->CopyResource(copyDstTex.Get(), copySrcTex.Get());
+		ctx.list->CopyBufferRegion(copyDstBuf.Get(), 0, copySrcBuf.Get(), 0, 64);
+		ctx.ExecuteAndWait();
+	};
+
+	// Phase 1: dump_usage = 0 -> hot-path flag OFF, nothing recorded, dump disabled
+	{
+		const std::filesystem::path iniPath = dir / L"d3dx_off.ini";
+		std::ofstream out(iniPath, std::ios::binary);
+		out << "[Rendering]\noverride_directory = " << shaderFixesDir.string() << "\ndump_usage = 0\n";
+		out.close();
+		LoadH7Ini(iniPath, "H7-39 load dump_usage=0 INI");
+		DX12HotPathState::Update();
+		H7Require(!DX12HotPathState::dumpUsageActive.load(std::memory_order_acquire), "H7-39 dumpUsageActive false when dump_usage=0");
+		H7Require((DX12HotPathState::HookWorkFlags.load(std::memory_order_acquire) & DX12HotPathState::FLAG_DUMP_USAGE) == 0,
+			"H7-39 FLAG_DUMP_USAGE cleared when dump_usage=0");
+		DX12ClearShaderRuntimeUsage();
+		runFrame();
+		H7Require(!DX12DumpShaderUsageIfEnabled(), "H7-39 DX12DumpShaderUsageIfEnabled false when dump_usage=0");
+		const std::filesystem::path probeDir = dir / L"probe_off";
+		H7Require(DX12DumpShaderUsageToDirectory(probeDir.c_str()), "H7-39 direct dump probe_off");
+		std::ifstream in(probeDir / L"ShaderUsage.txt", std::ios::binary);
+		const std::string xml((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+		H7Require(xml.find("<CopySource ") == std::string::npos, "H7-39 dump_usage=0 did not record CopySource");
+		H7Require(xml.find("<RenderTarget>") == std::string::npos, "H7-39 dump_usage=0 did not record RenderTarget usage");
+	}
+
+	// Phase 2: dump_usage = 1 WITHOUT F8 Frame Analysis -> continuous SRV/CBV/UAV/RT/DSV/CopySource recording
+	{
+		const std::filesystem::path iniPath = dir / L"d3dx_on.ini";
+		std::ofstream out(iniPath, std::ios::binary);
+		out << "[Rendering]\noverride_directory = " << shaderFixesDir.string() << "\ndump_usage = 1\n";
+		out.close();
+		LoadH7Ini(iniPath, "H7-39 load dump_usage=1 INI");
+		DX12HotPathState::Update();
+		H7Require(!DX12FrameAnalysisState::IsActive(), "H7-39 Frame Analysis is NOT active");
+		H7Require(DX12HotPathState::dumpUsageActive.load(std::memory_order_acquire), "H7-39 dumpUsageActive true when dump_usage=1");
+		H7Require((DX12HotPathState::HookWorkFlags.load(std::memory_order_acquire) & DX12HotPathState::FLAG_DUMP_USAGE) != 0,
+			"H7-39 FLAG_DUMP_USAGE set when dump_usage=1");
+
+		DX12ClearShaderRuntimeUsage();
+		runFrame();
+		H7Require(DX12DumpShaderUsageIfEnabled(), "H7-39 DX12DumpShaderUsageIfEnabled writes ShaderUsage.txt");
+
+		std::ifstream in(shaderFixesDir / L"ShaderUsage.txt", std::ios::binary);
+		H7Require(in.good(), "H7-39 open ShaderUsage.txt");
+		const std::string xml((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+		H7Require(xml.find("<PixelShader ") != std::string::npos, "H7-39 ShaderUsage.txt contains PixelShader");
+		H7Require(xml.find("<VertexShader ") != std::string::npos, "H7-39 ShaderUsage.txt contains VertexShader");
+		H7Require(xml.find("<ComputeShader ") != std::string::npos, "H7-39 ShaderUsage.txt contains ComputeShader");
+		// Populated (non-self-closing) per-shader register/UAV/output tags:
+		H7Require(xml.find("id=\"t0\"") != std::string::npos && xml.find("</Register>") != std::string::npos,
+			"H7-39 ShaderUsage.txt recorded populated t0 SRV binding");
+		H7Require(xml.find("id=\"cb0\"") != std::string::npos,
+			"H7-39 ShaderUsage.txt recorded cb0 CBV binding");
+		H7Require(xml.find("id=\"u0\"") != std::string::npos && xml.find("</UAV>") != std::string::npos,
+			"H7-39 ShaderUsage.txt recorded populated u0 UAV binding");
+		H7Require(xml.find("  <RenderTarget>") != std::string::npos && xml.find("</RenderTarget>") != std::string::npos,
+			"H7-39 ShaderUsage.txt recorded per-shader RenderTarget usage");
+		H7Require(xml.find("  <DepthTarget>") != std::string::npos && xml.find("</DepthTarget>") != std::string::npos,
+			"H7-39 ShaderUsage.txt recorded per-shader DepthTarget usage");
+		// Top-level summary sections:
+		H7Require(xml.find("<RenderTarget hash=\"") != std::string::npos, "H7-39 summary RenderTarget present");
+		H7Require(xml.find("<DepthTarget hash=\"") != std::string::npos, "H7-39 summary DepthTarget present");
+		H7Require(xml.find("<UAV hash=\"") != std::string::npos, "H7-39 summary UAV present");
+		H7Require(xml.find("<Register hash=\"") != std::string::npos, "H7-39 summary Register present");
+		H7Require(xml.find("<CopySource hash=\"") != std::string::npos, "H7-39 summary CopySource present");
+		H7Require(xml.find("type=\"Texture2D\" width=\"16\" height=\"16\"") != std::string::npos,
+			"H7-39 CopySource/Register captured Texture2D 16x16 metadata");
+		H7Require(xml.find("type=\"Buffer\" byte_width=\"256\"") != std::string::npos,
+			"H7-39 CopySource/UAV/Register captured Buffer 256B metadata");
+	}
+
+	ctx.DumpDebugMessages();
+	H7Require(ctx.debugErrorCount == 0, "H7-39 WARP parity test had 0 debug errors");
+
+	DX12ClearShaderRuntimeUsage();
+	ReloadEmptyH7Ini(dir);
+	DX12HotPathState::Update();
+	H7Require(!DX12HotPathState::dumpUsageActive.load(std::memory_order_acquire), "H7-39 reload empty resets dumpUsageActive");
+	H7Require((DX12HotPathState::HookWorkFlags.load(std::memory_order_acquire) & DX12HotPathState::FLAG_DUMP_USAGE) == 0,
+		"H7-39 reload empty clears FLAG_DUMP_USAGE");
+	std::filesystem::remove_all(dir, ec);
+	std::printf("PASS parity-h7-39-dump-usage-continuous-recording\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -12476,6 +12783,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-38-shaderoverride-regex-exports-iniparams-paths") == 0) {
 		TestH738ShaderOverrideRegexExportsIniParamsPathsParity(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-39-dump-usage-continuous-recording") == 0) {
+		TestH739DumpUsageContinuousRecordingParity(device);
 		return true;
 	}
 	return false;

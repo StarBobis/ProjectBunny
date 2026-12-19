@@ -2187,6 +2187,376 @@ void DX12ClearShaderRuntimeUsage()
 	ReleaseSRWLockExclusive(&gUsageLock);
 }
 
+static size_t CollectUsageShadersForVisibility(
+	const DX12PsoShaderInfo &info, bool isCompute, UINT visibility, uint64_t outHashes[6])
+{
+	size_t count = 0;
+	if (isCompute) {
+		if (info.hasCS && info.cs)
+			outHashes[count++] = info.cs;
+		return count;
+	}
+	const bool all = (visibility == D3D12_SHADER_VISIBILITY_ALL);
+	if ((all || visibility == D3D12_SHADER_VISIBILITY_VERTEX) && info.hasVS && info.vs)
+		outHashes[count++] = info.vs;
+	if ((all || visibility == D3D12_SHADER_VISIBILITY_PIXEL) && info.hasPS && info.ps)
+		outHashes[count++] = info.ps;
+	if (info.extraGraphics) {
+		if ((all || visibility == D3D12_SHADER_VISIBILITY_HULL) && info.extraGraphics->hull.hash)
+			outHashes[count++] = info.extraGraphics->hull.hash;
+		if ((all || visibility == D3D12_SHADER_VISIBILITY_DOMAIN) && info.extraGraphics->domain.hash)
+			outHashes[count++] = info.extraGraphics->domain.hash;
+		if ((all || visibility == D3D12_SHADER_VISIBILITY_GEOMETRY) && info.extraGraphics->geometry.hash)
+			outHashes[count++] = info.extraGraphics->geometry.hash;
+	}
+	return count;
+}
+
+static uint32_t ComputeFallbackResourceDescHash(const D3D12_RESOURCE_DESC &desc, UINT heapType)
+{
+	switch (desc.Dimension) {
+	case D3D12_RESOURCE_DIMENSION_TEXTURE1D:
+		return DX12TextureHashUtils::Dx11StyleTexture1DDescHash(desc, 0);
+	case D3D12_RESOURCE_DIMENSION_TEXTURE2D:
+		return DX12TextureHashUtils::Dx11StyleTexture2DDescHash(desc, 0);
+	case D3D12_RESOURCE_DIMENSION_TEXTURE3D:
+		return DX12TextureHashUtils::Dx11StyleTexture3DDescHash(desc, 0);
+	case D3D12_RESOURCE_DIMENSION_BUFFER:
+		return DX12TextureHashUtils::Dx11StyleBufferDescHash(desc, heapType, 0);
+	default:
+		return 0;
+	}
+}
+
+static uint32_t ResolveUsageDescriptorHashAndMeta(
+	ID3D12Device *device,
+	const DX12DescriptorSummary &summary,
+	uint32_t *outOrigHash,
+	bool *outContaminated,
+	D3D12_RESOURCE_DESC *outDesc)
+{
+	if (outOrigHash)
+		*outOrigHash = 0;
+	if (outContaminated)
+		*outContaminated = false;
+	D3D12_RESOURCE_DESC desc{};
+	UINT heapType = static_cast<UINT>(D3D12_HEAP_TYPE_DEFAULT);
+	if (summary.hasResourceDesc) {
+		desc = summary.resourceDesc;
+		if (summary.hasResourceHeapType)
+			heapType = summary.resourceHeapType;
+	} else if (summary.resource) {
+		UINT trackedHeap = 0;
+		bool hasHeap = false;
+		if (DX12LookupTrackedResourceFast(summary.resource, &desc, nullptr, &trackedHeap, &hasHeap, nullptr)) {
+			if (hasHeap)
+				heapType = trackedHeap;
+		} else {
+			desc = summary.resource->GetDesc();
+		}
+	}
+	if (outDesc)
+		*outDesc = desc;
+
+	uint32_t resHash = 0;
+	const bool isTexture = summary.resource &&
+		(desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D ||
+		 desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+		 desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D);
+	if (isTexture) {
+		DX12TryGetTextureHash(summary.resource, &resHash);
+		if (!resHash && summary.huntHash)
+			resHash = summary.huntHash;
+		if (!resHash)
+			resHash = ComputeFallbackResourceDescHash(desc, heapType);
+		if (!resHash && device)
+			resHash = DX12TextureHashUtils::DescriptorHuntHash(device, summary);
+	} else {
+		if (summary.huntHash)
+			resHash = summary.huntHash;
+		if (!resHash) {
+			const UINT64 fallbackSize = summary.viewSize ? summary.viewSize : desc.Width;
+			resHash = DX12HashDescriptorBufferView(&summary, summary.gpuVirtualAddress, fallbackSize);
+		}
+		if (!resHash && desc.Width)
+			resHash = ComputeFallbackResourceDescHash(desc, heapType);
+	}
+	if (summary.resource) {
+		uint32_t contFlags = 0;
+		bool cont = false;
+		uint32_t origHash = 0;
+		if (DX12GetResourceHashContamination(summary.resource, &contFlags, &cont, &origHash)) {
+			if (outContaminated)
+				*outContaminated = cont;
+			if (outOrigHash)
+				*outOrigHash = origHash;
+		}
+	}
+	return resHash;
+}
+
+static void RecordSingleOutputUsage(
+	ID3D12Device *device,
+	const uint64_t *stageHashes,
+	size_t stageCount,
+	SIZE_T cpuHandlePtr,
+	const DX12DescriptorSummary *preResolvedSummary,
+	bool isDepth)
+{
+	if (!stageCount)
+		return;
+	DX12DescriptorSummary summary{};
+	bool found = false;
+	if (preResolvedSummary && (preResolvedSummary->resource || preResolvedSummary->hasResourceDesc)) {
+		summary = *preResolvedSummary;
+		found = true;
+	} else if (cpuHandlePtr) {
+		found = DX12FindDescriptorSummaryByCpuHandle(cpuHandlePtr, &summary) ||
+			DX12LookupLightOutputView(cpuHandlePtr, &summary);
+	}
+	if (!found)
+		return;
+	uint32_t origHash = 0;
+	bool cont = false;
+	D3D12_RESOURCE_DESC desc{};
+	const uint32_t resHash = ResolveUsageDescriptorHashAndMeta(device, summary, &origHash, &cont, &desc);
+	if (!resHash)
+		return;
+	for (size_t s = 0; s < stageCount; ++s)
+		DX12RecordShaderOutputUsage(stageHashes[s], isDepth, resHash);
+	DX12RecordResourceUsageSummary(isDepth ? "DepthTarget" : "RenderTarget", resHash, origHash, cont, desc);
+}
+
+void DX12RecordDrawOrDispatchRuntimeUsage(
+	ID3D12GraphicsCommandList *commandList, DX12SimulateContext *state, bool isCompute)
+{
+	if (!commandList || !DX12HotPathState::dumpUsageActive.load(std::memory_order_relaxed))
+		return;
+	if (!state)
+		state = DX12CommandListRuntime::GetStatePtrFast(commandList);
+	if (!state)
+		return;
+
+	ID3D12PipelineState *pso = state->GamePipeline();
+	DX12PsoShaderInfo shaderInfo{};
+	if (!pso || !DX12GetPipelineStateShaderInfo(pso, &shaderInfo))
+		return;
+
+	uint64_t allStageHashes[6]{};
+	const size_t allStageCount = CollectUsageShadersForVisibility(
+		shaderInfo, isCompute, D3D12_SHADER_VISIBILITY_ALL, allStageHashes);
+	if (!allStageCount)
+		return;
+
+	ID3D12RootSignature *rootSig = isCompute ? state->computeRootSignature : state->graphicsRootSignature;
+	DX12RootSignatureSummary rootSummary{};
+	if (rootSig && DX12GetRootSignatureSummary(rootSig, &rootSummary) && rootSummary.parsed) {
+		const RootDescriptorState *rootDescs = isCompute ? state->computeRootDescriptors : state->graphicsRootDescriptors;
+		const RootTableState *rootTables = isCompute ? state->computeRootTables : state->graphicsRootTables;
+
+		UINT64 heapGpuStart = 0;
+		SIZE_T heapCpuStart = 0;
+		UINT heapIncrement = 0;
+		UINT heapNumDescriptors = 0;
+		bool hasBoundHeap = false;
+		if (state->runtimeCbvSrvUavHeapResolved && state->runtimeCbvSrvUavHeap.increment) {
+			heapGpuStart = state->runtimeCbvSrvUavHeap.gpuStart;
+			heapCpuStart = state->runtimeCbvSrvUavHeap.cpuStart;
+			heapIncrement = state->runtimeCbvSrvUavHeap.increment;
+			heapNumDescriptors = state->runtimeCbvSrvUavHeap.numDescriptors;
+			hasBoundHeap = true;
+		} else if (state->cbvSrvUavHeap && state->device) {
+			heapGpuStart = state->cbvSrvUavHeap->GetGPUDescriptorHandleForHeapStart().ptr;
+			heapCpuStart = state->cbvSrvUavHeap->GetCPUDescriptorHandleForHeapStart().ptr;
+			heapIncrement = state->device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+			heapNumDescriptors = state->cbvSrvUavHeap->GetDesc().NumDescriptors;
+			hasBoundHeap = (heapIncrement != 0);
+		}
+
+		for (const auto &param : rootSummary.parameters) {
+			if (param.rootParameterIndex >= MaxRootParameters)
+				continue;
+			uint64_t visShaders[6]{};
+			const size_t visCount = CollectUsageShadersForVisibility(
+				shaderInfo, isCompute, param.shaderVisibility, visShaders);
+			if (!visCount)
+				continue;
+
+			if (param.parameterType == D3D12_ROOT_PARAMETER_TYPE_CBV ||
+				param.parameterType == D3D12_ROOT_PARAMETER_TYPE_SRV ||
+				param.parameterType == D3D12_ROOT_PARAMETER_TYPE_UAV) {
+				const RootDescriptorState &rd = rootDescs[param.rootParameterIndex];
+				if (!rd.valid || !rd.address)
+					continue;
+				const char *prefix = param.parameterType == D3D12_ROOT_PARAMETER_TYPE_CBV ? "cb" :
+					(param.parameterType == D3D12_ROOT_PARAMETER_TYPE_SRV ? "t" : "u");
+				const char *summaryTag = (param.parameterType == D3D12_ROOT_PARAMETER_TYPE_UAV) ? "UAV" : "Register";
+				DX12BufferResourceSummary bufSummary{};
+				const bool resolved = DX12ResolveBufferResourceByGpuVa(rd.address, 1, &bufSummary);
+				const D3D12_RESOURCE_DESC desc = (resolved && bufSummary.hasResourceDesc) ?
+					bufSummary.resourceDesc : D3D12_RESOURCE_DESC{};
+				const uint32_t resHash = DX12HashBufferResourceView(
+					resolved ? &bufSummary : nullptr, rd.address, desc.Width);
+				if (!resHash)
+					continue;
+				uint32_t contFlags = 0, origHash = 0;
+				bool cont = false;
+				if (resolved && bufSummary.resource)
+					DX12GetResourceHashContamination(bufSummary.resource, &contFlags, &cont, &origHash);
+				for (size_t s = 0; s < visCount; ++s)
+					DX12RecordShaderRuntimeUsage(visShaders[s], prefix, param.shaderRegister, resHash);
+				DX12RecordResourceUsageSummary(summaryTag, resHash, origHash, cont, desc);
+				continue;
+			}
+
+			if (param.parameterType != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE || param.ranges.empty())
+				continue;
+			if (param.ranges.front().rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER)
+				continue;
+
+			const RootTableState &rt = rootTables[param.rootParameterIndex];
+			if (!rt.valid || !rt.baseDescriptor.ptr)
+				continue;
+
+			SIZE_T tableCpuBase = 0;
+			UINT64 tableBaseIndex = 0;
+			UINT tableIncrement = 0;
+			UINT tableHeapCap = 0;
+			if (rt.runtimeHeapResolved && rt.runtimeTableCpuStart && rt.runtimeHeapIncrement) {
+				tableCpuBase = rt.runtimeTableCpuStart;
+				tableBaseIndex = rt.runtimeTableBaseIndex;
+				tableIncrement = rt.runtimeHeapIncrement;
+				tableHeapCap = rt.runtimeHeapNumDescriptors;
+			} else if (hasBoundHeap && rt.baseDescriptor.ptr >= heapGpuStart &&
+				(rt.baseDescriptor.ptr - heapGpuStart) % heapIncrement == 0) {
+				tableBaseIndex = (rt.baseDescriptor.ptr - heapGpuStart) / heapIncrement;
+				tableCpuBase = heapCpuStart + SIZE_T(tableBaseIndex) * heapIncrement;
+				tableIncrement = heapIncrement;
+				tableHeapCap = heapNumDescriptors;
+			} else {
+				DX12DescriptorHeapSummary heapSum{};
+				if (DX12FindDescriptorHeapByGpuHandle(rt.baseDescriptor, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, &heapSum) &&
+					heapSum.increment && rt.baseDescriptor.ptr >= heapSum.gpuStart) {
+					tableBaseIndex = (rt.baseDescriptor.ptr - heapSum.gpuStart) / heapSum.increment;
+					tableCpuBase = heapSum.cpuStart + SIZE_T(tableBaseIndex) * heapSum.increment;
+					tableIncrement = heapSum.increment;
+					tableHeapCap = heapSum.numDescriptors;
+				}
+			}
+			if (!tableCpuBase || !tableIncrement || tableBaseIndex >= tableHeapCap)
+				continue;
+
+			for (const auto &range : param.ranges) {
+				if (range.rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER)
+					continue;
+				const char *prefix = range.rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_CBV ? "cb" :
+					(range.rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV ? "t" : "u");
+				const char *summaryTag = (range.rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_UAV) ? "UAV" : "Register";
+				const UINT64 avail = (tableHeapCap > tableBaseIndex + range.effectiveOffset) ?
+					(tableHeapCap - tableBaseIndex - range.effectiveOffset) : 0;
+				const UINT cap = (range.numDescriptors == UINT_MAX) ? 64u : range.numDescriptors;
+				const UINT count = static_cast<UINT>((std::min<UINT64>)(cap, avail));
+				for (UINT i = 0; i < count; ++i) {
+					const SIZE_T cpuHandle = tableCpuBase + SIZE_T(range.effectiveOffset + i) * tableIncrement;
+					DX12DescriptorSummary descSum{};
+					if (!DX12FindDescriptorSummaryByCpuHandle(cpuHandle, &descSum))
+						continue;
+					uint32_t origHash = 0;
+					bool cont = false;
+					D3D12_RESOURCE_DESC desc{};
+					const uint32_t resHash = ResolveUsageDescriptorHashAndMeta(
+						state->device, descSum, &origHash, &cont, &desc);
+					if (!resHash)
+						continue;
+					const uint32_t slot = range.baseShaderRegister + i;
+					for (size_t s = 0; s < visCount; ++s)
+						DX12RecordShaderRuntimeUsage(visShaders[s], prefix, slot, resHash);
+					DX12RecordResourceUsageSummary(summaryTag, resHash, origHash, cont, desc);
+				}
+			}
+		}
+	}
+
+	if (!isCompute) {
+		if (state->inRenderPass) {
+			if (const auto &meta = state->callerOutputs.Metadata()) {
+				for (UINT i = 0; i < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
+					const DX12OutputDescriptor &out = (*meta)[i];
+					if (out.source.ptr || out.tracked) {
+						RecordSingleOutputUsage(state->device, allStageHashes, allStageCount,
+							out.source.ptr, out.tracked ? &out.descriptor : nullptr, false);
+					}
+				}
+				const DX12OutputDescriptor &dsvOut = (*meta)[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT];
+				if (dsvOut.source.ptr || dsvOut.tracked) {
+					RecordSingleOutputUsage(state->device, allStageHashes, allStageCount,
+						dsvOut.source.ptr, dsvOut.tracked ? &dsvOut.descriptor : nullptr, true);
+				}
+			} else {
+				if (state->renderPassColorTargetCount > 0 && state->renderPassFirstRtv.ptr) {
+					RecordSingleOutputUsage(state->device, allStageHashes, allStageCount,
+						state->renderPassFirstRtv.ptr, nullptr, false);
+				}
+				if (state->renderPassDsv.ptr) {
+					RecordSingleOutputUsage(state->device, allStageHashes, allStageCount,
+						state->renderPassDsv.ptr, nullptr, true);
+				}
+			}
+		} else {
+			const UINT rtCount = (std::min<UINT>)(state->omColorTargetCount, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT);
+			for (UINT i = 0; i < rtCount; ++i) {
+				if (state->omRtvs[i].ptr) {
+					RecordSingleOutputUsage(state->device, allStageHashes, allStageCount,
+						state->omRtvs[i].ptr, nullptr, false);
+				}
+			}
+			if (state->omDsv.ptr) {
+				RecordSingleOutputUsage(state->device, allStageHashes, allStageCount,
+					state->omDsv.ptr, nullptr, true);
+			}
+		}
+	}
+}
+
+void DX12RecordCopySourceRuntimeUsage(ID3D12Resource *srcResource)
+{
+	if (!srcResource || !DX12HotPathState::dumpUsageActive.load(std::memory_order_relaxed))
+		return;
+	ID3D12Resource *rawSrc = DX12WrapperRuntimeUtils::UnwrapResource(srcResource);
+	if (!rawSrc)
+		return;
+
+	D3D12_RESOURCE_DESC desc{};
+	UINT64 gpuVa = 0;
+	UINT heapType = static_cast<UINT>(D3D12_HEAP_TYPE_DEFAULT);
+	bool hasHeap = false;
+	if (!DX12LookupTrackedResourceFast(rawSrc, &desc, &gpuVa, &heapType, &hasHeap, nullptr)) {
+		desc = rawSrc->GetDesc();
+		if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+			gpuVa = rawSrc->GetGPUVirtualAddress();
+	}
+
+	uint32_t resHash = 0;
+	if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+		DX12BufferResourceSummary bufSummary{};
+		if (gpuVa && DX12ResolveBufferResourceByGpuVa(gpuVa, desc.Width ? desc.Width : 1, &bufSummary))
+			resHash = DX12HashBufferResourceView(&bufSummary, gpuVa, desc.Width);
+		if (!resHash)
+			resHash = ComputeFallbackResourceDescHash(desc, heapType);
+	} else {
+		DX12TryGetTextureHash(rawSrc, &resHash);
+		if (!resHash)
+			resHash = ComputeFallbackResourceDescHash(desc, heapType);
+	}
+	if (!resHash)
+		return;
+
+	uint32_t contFlags = 0, origHash = 0;
+	bool cont = false;
+	DX12GetResourceHashContamination(rawSrc, &contFlags, &cont, &origHash);
+	DX12RecordResourceUsageSummary("CopySource", resHash, origHash, cont, desc);
+}
+
 std::vector<uint64_t> DX12GetShaderPeerHashes(const char *stage, uint64_t hash)
 {
 	std::vector<uint64_t> result;
