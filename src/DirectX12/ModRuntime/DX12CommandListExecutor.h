@@ -747,10 +747,8 @@ public:
 		// particular shader. The section-only cache predates that match.
 		const std::shared_ptr<const DX12CompiledShaderOverridePlan> compiledPlan =
 			config.drawAborts.Any() ? nullptr : GetCompiledShaderOverridePlan(config.section);
-		if (compiledPlan && !compiledPlan->unsupported) {
-			RunCompiledShaderOverridePlan(*compiledPlan);
-			return true;
-		}
+		if (compiledPlan && !compiledPlan->unsupported)
+			return RunCompiledShaderOverridePlan(*compiledPlan);
 		const bool hasSkipAction = std::any_of(config.actions.begin(), config.actions.end(),
 			[](const Bunny::CommandListAction &action) {
 				return action.kind == Bunny::CommandListActionKind::HandlingSkip;
@@ -798,9 +796,9 @@ public:
 		const bool compiledTextureOverride =
 			compiledPlanView && !compiledPlanView->hasUnsupportedCommandActions;
 		if (compiledTextureOverride) {
-			if (compiledPlanView->hasPostCommandListPlan)
-				ExecuteCompiledCommandListPlan(
-					compiledPlanView->postCommandListPlan, 0, true);
+			if (compiledPlanView->hasPostCommandListPlan &&
+				!ExecuteCompiledCommandListPlan(compiledPlanView->postCommandListPlan, 0, true))
+				return false;
 			return true;
 		}
 
@@ -2206,10 +2204,10 @@ public:
 			if (!match.postRuntimeEffect)
 				return true;
 			if (compiledTextureOverride) {
-				if (compiledPlanView->hasPostCommandListPlan) {
-					ExecuteCompiledCommandListPlan(
-						compiledPlanView->postCommandListPlan, depth + 1, true);
-				}
+				if (compiledPlanView->hasPostCommandListPlan &&
+					!ExecuteCompiledCommandListPlan(
+						compiledPlanView->postCommandListPlan, depth + 1, true))
+					return false;
 			} else {
 				if (!config->actions.empty()) {
 					if (!RunActions(config->actions, depth, true, &match, nullptr, true, seedLocals, nullptr))
@@ -2240,10 +2238,19 @@ public:
 		const bool capturePreLocals = match.postRuntimeEffect || outSavedLocals != nullptr;
 
 		if (compiledTextureOverride) {
-			if (compiledPlanView->hasPreCommandListPlan)
-				ExecuteCompiledCommandListPlan(
+			bool compiledCompleted = true;
+			if (compiledPlanView->hasPreCommandListPlan) {
+				compiledCompleted = ExecuteCompiledCommandListPlan(
 					compiledPlanView->preCommandListPlan, depth + 1, false);
-			RunCompiledTextureOverridePlan(*compiledPlanView, depth, includePost);
+			}
+			if (compiledCompleted)
+				compiledCompleted = RunCompiledTextureOverridePlan(*compiledPlanView, depth, includePost);
+			QueuePostTextureOverride(match);
+			if (!compiledCompleted)
+				return false;
+			if (!config->drawReplaceThisResource.empty())
+				ApplySetThisResourceAction(config->drawReplaceThisResource, &match);
+			return true;
 		} else {
 			if (mExecuteCommands) {
 				for (const std::wstring &list : config->commandLists.pre) {
@@ -2301,20 +2308,13 @@ public:
 				ApplySetThisResourceAction(config->drawReplaceThisResource, &match);
 			return true;
 		}
-
-		QueuePostTextureOverride(match);
-		if (!config->drawReplaceThisResource.empty())
-			ApplySetThisResourceAction(config->drawReplaceThisResource, &match);
-		return true;
 	}
 
 	bool RunCompiledTextureOverridePlan(
 		const DX12CompiledTextureOverridePlan &plan, int depth, bool includePost)
 	{
-		if (plan.hasMainActionPlan) {
-			ExecuteCompiledCommandListPlan(plan.mainActionPlan, depth, includePost);
-			return true;
-		}
+		if (plan.hasMainActionPlan)
+			return ExecuteCompiledCommandListPlan(plan.mainActionPlan, depth, includePost);
 		AppendResourceViews(plan.indexResource, plan.vertexResources);
 		const bool executeActions = mExecuteCommands || mExecuteDrawActions;
 		if (executeActions && plan.handlingSkip)
@@ -2331,10 +2331,10 @@ public:
 		return true;
 	}
 
-	void RunCompiledShaderOverridePlan(const DX12CompiledShaderOverridePlan &plan)
+	bool RunCompiledShaderOverridePlan(const DX12CompiledShaderOverridePlan &plan)
 	{
 		if (plan.unsupported)
-			return;
+			return true;
 		BoolScope directDescriptorSkipScope(
 			&mSkipDirectDescriptorTargetsActive,
 			mSkipDirectDescriptorTargets);
@@ -2342,7 +2342,7 @@ public:
 			for (const std::wstring &list : plan.postCommandLists)
 				mReplacement->AddPostCommandList(list);
 		}
-		ExecuteCompiledCommandListPlan(plan.mainPlan, 0, false);
+		return ExecuteCompiledCommandListPlan(plan.mainPlan, 0, false);
 	}
 
 	void CollectDescriptorCheckTargetsFromCompiledPlans(
@@ -2534,8 +2534,10 @@ public:
 	}
 
 	bool RunCompiledCommandListPlan(
-		const std::wstring &name, int depth, bool includePost)
+		const std::wstring &name, int depth, bool includePost, bool *outCompleted = nullptr)
 	{
+		if (outCompleted)
+			*outCompleted = true;
 		if (!mReplacement || IsCustomComputeCommandList(name))
 			return false;
 		if (!HasCommandListRuntimeEffect(name, includePost))
@@ -2548,12 +2550,14 @@ public:
 			LeaveCommandList();
 			return false;
 		}
-		ExecuteCompiledCommandListPlan(*plan, depth, includePost);
+		const bool completed = ExecuteCompiledCommandListPlan(*plan, depth, includePost);
+		if (outCompleted)
+			*outCompleted = completed;
 		LeaveCommandList();
 		return true;
 	}
 
-	void ExecuteCompiledCommandListPlan(
+	bool ExecuteCompiledCommandListPlan(
 		const DX12CompiledCommandListPlan &plan, int depth, bool includePost)
 	{
 		const bool executeActions = mReplacement && (mExecuteCommands || mExecuteDrawActions);
@@ -2603,15 +2607,17 @@ public:
 				case DX12CompiledCommandListPlan::Op::Kind::CheckTextureOverride:
 					if (!mExecuteCommands)
 						break;
-					RunCheckTextureOverrideTarget(op.target, depth, includePost);
+					if (!RunCheckTextureOverrideTarget(op.target, depth, includePost))
+						return false;
 					break;
 				}
 			}
-			return;
+			return true;
 		}
 		AppendResourceViews(plan.indexResource, plan.vertexResources);
 		if (plan.handlingSkip)
 			SetSkip();
+		return true;
 	}
 
 	const std::vector<DX12CurrentShaderResourceBinding> *GetGraphicsSrvBindings()
@@ -5324,8 +5330,9 @@ public:
 			if (!fallthroughInline)
 				return elemCompleted;
 		}
-		if (!postOnly && RunCompiledCommandListPlan(commandList.section, depth, includePost))
-			return true;
+		bool planCompleted = true;
+		if (!postOnly && RunCompiledCommandListPlan(commandList.section, depth, includePost, &planCompleted))
+			return planCompleted;
 		if (!EnterCommandList(commandList.section))
 			return true;
 		// The config address identifies the immutable actions in this generation.
@@ -6997,8 +7004,12 @@ public:
 		for (const std::wstring &list : links.pre) {
 			if (!HasCommandListRuntimeEffect(list, false))
 				continue;
-			if (RunCompiledCommandListPlan(list, depth + 1, false))
+			bool planCompleted = true;
+			if (RunCompiledCommandListPlan(list, depth + 1, false, &planCompleted)) {
+				if (!planCompleted)
+					return false;
 				continue;
+			}
 			const auto *config = SnapshotCommandListConfig(list);
 			if (config && !RunCommandList(*config, depth + 1, false, thisMatch, false))
 				return false;
@@ -7006,8 +7017,12 @@ public:
 		for (const std::wstring &list : links.main) {
 			if (!HasCommandListRuntimeEffect(list, includePost))
 				continue;
-			if (!postOnly && RunCompiledCommandListPlan(list, depth + 1, includePost))
+			bool planCompleted = true;
+			if (!postOnly && RunCompiledCommandListPlan(list, depth + 1, includePost, &planCompleted)) {
+				if (!planCompleted)
+					return false;
 				continue;
+			}
 			const auto *config = SnapshotCommandListConfig(list);
 			if (config && !RunCommandList(*config, depth + 1, includePost, thisMatch, postOnly))
 				return false;
@@ -7016,8 +7031,12 @@ public:
 			for (const std::wstring &list : links.post) {
 				if (!HasCommandListRuntimeEffect(list, true))
 					continue;
-				if (RunCompiledCommandListPlan(list, depth + 1, true))
+				bool planCompleted = true;
+				if (RunCompiledCommandListPlan(list, depth + 1, true, &planCompleted)) {
+					if (!planCompleted)
+						return false;
 					continue;
+				}
 				const auto *config = SnapshotCommandListConfig(list);
 				if (config && !RunCommandList(*config, depth + 1, true, thisMatch, false))
 					return false;

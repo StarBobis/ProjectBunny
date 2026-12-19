@@ -3727,6 +3727,7 @@ BuildCompiledShaderOverridePlanSnapshot(
 			gCompiledCommandListPlans,
 			&plan,
 			config.depthFilter);
+		plan.shaderHash = config.hash;
 		if (plan.unsupported)
 			return nullptr;
 		compiledPlans->push_back(std::move(plan));

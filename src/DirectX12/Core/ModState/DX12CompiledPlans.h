@@ -161,6 +161,7 @@ class DX12CompiledShaderOverridePlan
 public:
 	bool unsupported = false;
 	bool hasPostCommandListPlan = false;
+	uint64_t shaderHash = 0;
 	Bunny::ShaderDepthFilter depthFilter = Bunny::ShaderDepthFilter::None;
 	DX12CompiledCommandListPlan mainPlan;
 	DX12CompiledCommandListPlan postCommandListPlan;

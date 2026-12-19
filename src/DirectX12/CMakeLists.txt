@@ -397,7 +397,7 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
     # the executable away from the proxy DLL so it loads the system runtime.
     get_target_property(dx12_sources DirectX12 SOURCES)
     list(FILTER dx12_sources EXCLUDE REGEX "(Proxy/D3D12Proxy\\.cpp|d3d12Wrapper\\.def|DirectX12\\.rc)$")
-    add_executable(dx12_runtime_audit tests/runtime_audit.cpp tests/parity_tests.cpp tests/parity_tests_g.cpp tests/parity_tests_h.cpp tests/parity_tests_h6.cpp ${dx12_sources})
+    add_executable(dx12_runtime_audit tests/runtime_audit.cpp tests/parity_tests.cpp tests/parity_tests_g.cpp tests/parity_tests_h.cpp tests/parity_tests_h6.cpp tests/parity_tests_h7.cpp ${dx12_sources})
     add_dependencies(dx12_runtime_audit dx12_version_header)
     target_include_directories(dx12_runtime_audit PRIVATE
         $<TARGET_PROPERTY:DirectX12,INCLUDE_DIRECTORIES>)
@@ -493,6 +493,7 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
 	add_test(NAME dx12_h6d_shaders_customshader_parity COMMAND dx12_runtime_audit --h6d-shaders-customshader-parity)
 	add_test(NAME dx12_h6e_device_loader_ini_parity COMMAND dx12_runtime_audit --h6e-device-loader-ini-parity)
 	add_test(NAME dx12_h6f_hunting_fa_overlay_mcp_parity COMMAND dx12_runtime_audit --h6f-hunting-fa-overlay-mcp-parity)
+	add_test(NAME dx12_h7_01_compiled_abort COMMAND dx12_runtime_audit --h7-01-compiled-abort)
     set_tests_properties(dx12_runtime_audit dx12_game_graphics_shaders dx12_static_draw_abort dx12_graphics_preset_signals dx12_gpu_timeline_reload dx12_present_command_lists dx12_gpu_draw_arguments dx12_gpu_indexed_draw_arguments dx12_early_configuration dx12_declared_mod_buffer_arrays
         dx12_gpu_index_gate dx12_gpu_index_gate_typed dx12_legacy_barrier_resources dx12_direct_srv_slot_lifetime
         dx12_named_compute_buffer_views dx12_custom_compute_commands dx12_bound_srv_formats dx12_physical_descriptor_shadow

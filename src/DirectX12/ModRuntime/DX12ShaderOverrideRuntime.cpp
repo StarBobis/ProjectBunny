@@ -2245,6 +2245,26 @@ bool DX12ModPrepareAutoCheckDrawReplacement(ID3D12GraphicsCommandList *list,
 	return DX12ModGetReloadGenerationFast() == generation && (executor.Changed() || ReplacementHasAnyEffect(*replacement));
 }
 
+static uint8_t ShaderOverrideStageMaskForPso(const DX12PsoShaderInfo &shaderInfo, uint64_t shaderHash)
+{
+	if (!shaderHash)
+		return uint8_t{ 0x1Fu };
+	uint8_t mask = 0;
+	if (shaderInfo.hasVS && shaderInfo.vs == shaderHash)
+		mask |= (1u << 0);
+	if (shaderInfo.extraGraphics) {
+		if (shaderInfo.extraGraphics->hull.hash == shaderHash)
+			mask |= (1u << 1);
+		if (shaderInfo.extraGraphics->domain.hash == shaderHash)
+			mask |= (1u << 2);
+		if (shaderInfo.extraGraphics->geometry.hash == shaderHash)
+			mask |= (1u << 3);
+	}
+	if (shaderInfo.hasPS && shaderInfo.ps == shaderHash)
+		mask |= (1u << 4);
+	return mask ? mask : uint8_t{ 0x1Fu };
+}
+
 bool DX12ModPrepareShaderOverrideReplacement(
 	ID3D12GraphicsCommandList *commandList, ID3D12PipelineState *pipelineState,
 	bool hasActiveShaderOverrides,
@@ -2372,12 +2392,33 @@ bool DX12ModPrepareShaderOverrideReplacement(
 				&executor.mDescriptorTargetScratch);
 		}
 		DX12_PROF_STAGE_SCOPE(DrawPrepareRunCompiledPlans);
-		for (const DX12CompiledShaderOverridePlan &plan : *compiledPlanSnapshot)
-			executor.RunCompiledShaderOverridePlan(plan);
+		uint8_t abortedStageMask = 0;
+		for (size_t idx = 0; idx < compiledPlanSnapshot->size(); ++idx) {
+			const DX12CompiledShaderOverridePlan &plan = (*compiledPlanSnapshot)[idx];
+			const uint64_t hash = plan.shaderHash ? plan.shaderHash :
+				(idx < configSnapshot.size() ? configSnapshot[idx].hash : 0);
+			const uint8_t stageMask = ShaderOverrideStageMaskForPso(shaderInfo, hash);
+			if ((stageMask & ~abortedStageMask) == 0) {
+				for (const std::wstring &list : plan.postCommandLists)
+					replacement->AddPostCommandList(list);
+				continue;
+			}
+			if (!executor.RunCompiledShaderOverridePlan(plan))
+				abortedStageMask |= stageMask;
+		}
 	} else {
 		DX12_PROF_STAGE_SCOPE(DrawPrepareRunFallbackPlans);
-		for (const Bunny::ShaderOverrideConfig &config : configSnapshot)
-			executor.RunShaderOverride(config);
+		uint8_t abortedStageMask = 0;
+		for (const Bunny::ShaderOverrideConfig &config : configSnapshot) {
+			const uint8_t stageMask = ShaderOverrideStageMaskForPso(shaderInfo, config.hash);
+			if ((stageMask & ~abortedStageMask) == 0) {
+				for (const std::wstring &list : config.commandLists.post)
+					replacement->AddPostCommandList(list);
+				continue;
+			}
+			if (!executor.RunShaderOverride(config))
+				abortedStageMask |= stageMask;
+		}
 	}
 	bool hasDepthFilter = false;
 	for (const Bunny::ShaderOverrideConfig &config : configSnapshot) {
@@ -2394,22 +2435,7 @@ bool DX12ModPrepareShaderOverrideReplacement(
 		for (const Bunny::ShaderOverrideConfig &config : configSnapshot) {
 			if ((config.depthFilter == Bunny::ShaderDepthFilter::DepthActive && !depthActive) ||
 				(config.depthFilter == Bunny::ShaderDepthFilter::DepthInactive && depthActive)) {
-				uint8_t matchedMask = 0;
-				if (config.hash != 0) {
-					if (shaderInfo.hasVS && shaderInfo.vs == config.hash)
-						matchedMask |= (1u << 0);
-					if (shaderInfo.extraGraphics) {
-						if (shaderInfo.extraGraphics->hull.hash == config.hash)
-							matchedMask |= (1u << 1);
-						if (shaderInfo.extraGraphics->domain.hash == config.hash)
-							matchedMask |= (1u << 2);
-						if (shaderInfo.extraGraphics->geometry.hash == config.hash)
-							matchedMask |= (1u << 3);
-					}
-					if (shaderInfo.hasPS && shaderInfo.ps == config.hash)
-						matchedMask |= (1u << 4);
-				}
-				revertStageMask |= matchedMask ? matchedMask : uint8_t{ 0x1Fu };
+				revertStageMask |= ShaderOverrideStageMaskForPso(shaderInfo, config.hash);
 			}
 		}
 		if (revertStageMask != 0 && runtimeState && runtimeState->boundReplacement) {

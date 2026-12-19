@@ -5848,6 +5848,7 @@ void BuildDx12CompiledShaderOverridePlans(
 			compiledCommandListPlans,
 			&plan,
 			item.second.depthFilter);
+		plan.shaderHash = item.first;
 		(*compiledPlans)[item.second.section] = std::move(plan);
 	}
 	for (const auto &item : shaderRegexes) {
