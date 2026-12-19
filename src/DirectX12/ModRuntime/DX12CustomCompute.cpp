@@ -2252,7 +2252,9 @@ bool DX12ClearCommandTarget(ID3D12Device *device, ID3D12GraphicsCommandList *com
 	DX12CustomComputeSession &session, UINT64 generation,
 	const DX12ModIaReplacement::OutputOverrideState *activeOutputOverride,
 	const DX12DispatchSlotMap *activeComputeResources,
-	const DX12ThisTargetInfo *thisInfo)
+	const DX12ThisTargetInfo *thisInfo,
+	const DX12ModIaReplacement *activeReplacement,
+	const DX12ModIaReplacement::StreamOutputOverrideState *activeSoOverride)
 {
 	if (!device || !commandList)
 		return false;
@@ -2518,6 +2520,197 @@ bool DX12ClearCommandTarget(ID3D12Device *device, ID3D12GraphicsCommandList *com
 					static_cast<DXGI_FORMAT>(b.descriptor.viewFormat), b.descriptor.structureByteStride,
 					byteOffset, byteLen, curState, curState, spec, regionPtr))
 				return true;
+		}
+		return false;
+	}
+
+	auto resolveBufferClearState = [&](ID3D12Resource *res, UINT64 resGen, D3D12_RESOURCE_STATES fallbackState) {
+		if (!res)
+			return fallbackState;
+		auto *raw = DX12WrapperRuntimeUtils::UnwrapResource(res);
+		if (state->computeBufferStateGeneration == generation) {
+			if (const auto it = state->computeBufferStates.find(raw);
+				it != state->computeBufferStates.end() && (!resGen || it->second.resourceGeneration == resGen)) {
+				return it->second.state;
+			}
+		}
+		D3D12_RESOURCE_STATES tracked = fallbackState;
+		bool known = false, barrierTracked = false;
+		if (DX12GetResourceCurrentState(raw, &tracked, &known, &barrierTracked) && known && barrierTracked)
+			return tracked;
+		return fallbackState;
+	};
+
+	auto clearBufferByGpuVa = [&](D3D12_GPU_VIRTUAL_ADDRESS gpuVa, UINT64 viewBytes,
+		D3D12_RESOURCE_STATES fallbackState) -> bool {
+		if (!gpuVa)
+			return false;
+		DX12BufferResourceSummary summary{};
+		const UINT querySize = viewBytes ? static_cast<UINT>((std::min)(viewBytes, UINT64{ UINT_MAX })) : 1u;
+		if (DX12ResolveTrackedBufferResourceByGpuVa(gpuVa, querySize, &summary) && summary.resource) {
+			const UINT64 totalW = summary.hasResourceDesc ? summary.resourceDesc.Width : summary.resource->GetDesc().Width;
+			const UINT64 avail = summary.resourceOffset < totalW ? (totalW - summary.resourceOffset) : 0;
+			const UINT64 len = viewBytes ? (std::min)(avail, viewBytes) : avail;
+			const D3D12_RESOURCE_STATES curState = resolveBufferClearState(
+				summary.resource, summary.resourceGeneration, fallbackState);
+			return ClearDirectResourceTarget(device, list, state, session, summary.resource,
+				DXGI_FORMAT_UNKNOWN, 0, summary.resourceOffset, len, curState, curState, spec, regionPtr);
+		}
+		auto tryModBuffer = [&](ID3D12Resource *cand, UINT64 capBytes, D3D12_RESOURCE_STATES candState) -> bool {
+			if (!cand)
+				return false;
+			const auto d = cand->GetDesc();
+			if (d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+				!(d.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+				return false;
+			const UINT64 base = cand->GetGPUVirtualAddress();
+			const UINT64 totalW = capBytes ? (std::min)(d.Width, capBytes) : d.Width;
+			if (!base || gpuVa < base || gpuVa >= base + totalW)
+				return false;
+			const UINT64 off = gpuVa - base;
+			const UINT64 avail = totalW - off;
+			const UINT64 len = viewBytes ? (std::min)(avail, viewBytes) : avail;
+			return ClearDirectResourceTarget(device, list, state, session, cand,
+				DXGI_FORMAT_UNKNOWN, 0, off, len, candState, candState, spec, regionPtr);
+		};
+		for (const auto &[k, written] : session.writtenBuffers) {
+			if (written && tryModBuffer(written->view.resource.Get(), 0, written->state))
+				return true;
+		}
+		ComPtr<ID3D12Resource> modRes;
+		UINT64 modCap = 0;
+		D3D12_RESOURCE_STATES modState = fallbackState;
+		{
+			DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+			for (const auto &[k, rec] : gLoadedResources) {
+				auto matchRec = [&](ID3D12Resource *cand, UINT64 cap, D3D12_RESOURCE_STATES st) -> bool {
+					if (!cand)
+						return false;
+					const auto d = cand->GetDesc();
+					if (d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+						!(d.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+						return false;
+					const UINT64 base = cand->GetGPUVirtualAddress();
+					const UINT64 totalW = cap ? (std::min)(d.Width, cap) : d.Width;
+					if (!base || gpuVa < base || gpuVa >= base + totalW)
+						return false;
+					modRes = cand;
+					modCap = totalW;
+					modState = st;
+					return true;
+				};
+				if (matchRec(rec.uavResource, rec.uavByteWidth, rec.uavState) ||
+					matchRec(rec.soBuffer, rec.soByteWidth, D3D12_RESOURCE_STATE_STREAM_OUT) ||
+					matchRec(rec.resource, rec.byteWidth, fallbackState))
+					break;
+			}
+			ReleaseSRWLockShared(&gModLock);
+		}
+		if (modRes)
+			return tryModBuffer(modRes.Get(), modCap, modState);
+		return false;
+	};
+
+	if (target.kind == Bunny::CommandListTargetKind::VertexBuffer) {
+		uint32_t slot = target.slot;
+		if (target.IsDynamicSlot() && !DX12ResolveDynamicSlot(vm, target, action.iniNamespace, &slot))
+			return false;
+		if (slot >= D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT)
+			return false;
+		if (activeReplacement) {
+			if (activeReplacement->nullVertexBufferMask & (1u << slot))
+				return false;
+			if (!activeReplacement->vertexBuffers.empty() &&
+				slot >= activeReplacement->vertexBufferStartSlot &&
+				slot < activeReplacement->vertexBufferStartSlot + activeReplacement->vertexBuffers.size()) {
+				const auto &vb = activeReplacement->vertexBuffers[slot - activeReplacement->vertexBufferStartSlot];
+				if (vb.BufferLocation && vb.SizeInBytes)
+					return clearBufferByGpuVa(vb.BufferLocation, vb.SizeInBytes, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+			}
+		}
+		if (state->ia.hasVertexBuffer[slot]) {
+			const auto &vb = state->ia.vertexBuffers[slot];
+			return clearBufferByGpuVa(vb.BufferLocation, vb.SizeInBytes, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+		}
+		return false;
+	}
+
+	if (target.kind == Bunny::CommandListTargetKind::IndexBuffer) {
+		if (activeReplacement && activeReplacement->hasIndexBuffer) {
+			const auto &ib = activeReplacement->indexBuffer;
+			if (!ib.BufferLocation || !ib.SizeInBytes)
+				return false;
+			return clearBufferByGpuVa(ib.BufferLocation, ib.SizeInBytes, D3D12_RESOURCE_STATE_INDEX_BUFFER);
+		}
+		if (state->ia.hasIndexBuffer) {
+			const auto &ib = state->ia.indexBuffer;
+			return clearBufferByGpuVa(ib.BufferLocation, ib.SizeInBytes, D3D12_RESOURCE_STATE_INDEX_BUFFER);
+		}
+		return false;
+	}
+
+	if (target.kind == Bunny::CommandListTargetKind::StreamOutput) {
+		uint32_t slot = target.slot;
+		if (target.IsDynamicSlot() && !DX12ResolveDynamicSlot(vm, target, action.iniNamespace, &slot))
+			return false;
+		if (slot >= D3D12_SO_BUFFER_SLOT_COUNT)
+			return false;
+		if (activeSoOverride && (activeSoOverride->slotMask & (1u << slot))) {
+			if (!activeSoOverride->resources[slot] || !activeSoOverride->views[slot].BufferLocation)
+				return false;
+			const auto &v = activeSoOverride->views[slot];
+			const UINT64 base = activeSoOverride->resources[slot]->GetGPUVirtualAddress();
+			const UINT64 off = v.BufferLocation >= base ? (v.BufferLocation - base) : 0;
+			const D3D12_RESOURCE_STATES st = activeSoOverride->restoreStates[slot];
+			return ClearDirectResourceTarget(device, list, state, session, activeSoOverride->resources[slot].Get(),
+				DXGI_FORMAT_UNKNOWN, 0, off, v.SizeInBytes, st, st, spec, regionPtr);
+		}
+		const auto &so = state->streamOutputViews[slot];
+		if (so.BufferLocation && so.SizeInBytes)
+			return clearBufferByGpuVa(so.BufferLocation, so.SizeInBytes, D3D12_RESOURCE_STATE_STREAM_OUT);
+		return false;
+	}
+
+	if (target.kind == Bunny::CommandListTargetKind::ConstantBuffer) {
+		uint32_t slot = target.slot;
+		if (target.IsDynamicSlot() && !DX12ResolveDynamicSlot(vm, target, action.iniNamespace, &slot))
+			return false;
+		const bool isCompute = target.stage == Bunny::CommandListShaderStage::Compute;
+		if (isCompute && activeComputeResources) {
+			if (const auto it = activeComputeResources->find({ D3D12_DESCRIPTOR_RANGE_TYPE_CBV, slot });
+				it != activeComputeResources->end()) {
+				if (it->second.directRegion && it->second.directRegion->resource) {
+					const auto &dr = *it->second.directRegion;
+					const D3D12_RESOURCE_STATES st = dr.immutableUpload ?
+						D3D12_RESOURCE_STATE_GENERIC_READ : dr.readState;
+					return ClearDirectResourceTarget(device, list, state, session, dr.resource.Get(),
+						DXGI_FORMAT_UNKNOWN, 0, dr.resourceOffset, dr.byteWidth, st, st, spec, regionPtr);
+				}
+				if (!it->second.name.empty())
+					return ClearNamedResourceTarget(device, list, state, it->second.name, spec, session, generation, regionPtr);
+				return false;
+			}
+		}
+		const auto [visibility, denyAccess] = isCompute ?
+			std::pair<D3D12_SHADER_VISIBILITY, D3D12_ROOT_SIGNATURE_FLAGS>{ D3D12_SHADER_VISIBILITY_ALL, D3D12_ROOT_SIGNATURE_FLAG_NONE } :
+			DX12ShaderStageAccess(target.stage);
+		std::vector<DX12CurrentShaderResourceBinding> bindings;
+		if (!DX12BindingTracker::GetCurrentShaderResourceBindingsByRegister(
+				list, isCompute, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, slot, 0, &bindings, denyAccess))
+			return false;
+		for (const auto &b : bindings) {
+			if (!isCompute && b.shaderVisibility != D3D12_SHADER_VISIBILITY_ALL && b.shaderVisibility != visibility)
+				continue;
+			if (b.rootDescriptor && b.gpuVirtualAddress) {
+				if (clearBufferByGpuVa(b.gpuVirtualAddress, 0, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER))
+					return true;
+				continue;
+			}
+			if (b.hasDescriptor && b.descriptor.gpuVirtualAddress && b.descriptor.cbvSize) {
+				if (clearBufferByGpuVa(b.descriptor.gpuVirtualAddress, b.descriptor.cbvSize,
+						D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER))
+					return true;
+			}
 		}
 		return false;
 	}

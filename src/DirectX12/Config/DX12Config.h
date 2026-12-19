@@ -2090,7 +2090,11 @@ inline bool ParseNamedUavClear(const std::wstring &value, const std::wstring &in
 				 parsedTarget.kind == CommandListTargetKind::DepthStencil ||
 				 parsedTarget.kind == CommandListTargetKind::BackBuffer ||
 				 parsedTarget.kind == CommandListTargetKind::UnorderedAccessView ||
-				 parsedTarget.kind == CommandListTargetKind::ShaderResource)) {
+				 parsedTarget.kind == CommandListTargetKind::ShaderResource ||
+				 parsedTarget.kind == CommandListTargetKind::VertexBuffer ||
+				 parsedTarget.kind == CommandListTargetKind::IndexBuffer ||
+				 parsedTarget.kind == CommandListTargetKind::StreamOutput ||
+				 parsedTarget.kind == CommandListTargetKind::ConstantBuffer)) {
 				action.target = std::move(parsedTarget);
 				spec.hasRegion = hasRegion;
 				spec.regionOffsetExpr = std::move(regionOff);

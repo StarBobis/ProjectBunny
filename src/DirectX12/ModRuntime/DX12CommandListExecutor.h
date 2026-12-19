@@ -49,7 +49,9 @@ bool DX12ClearCommandTarget(ID3D12Device *device, ID3D12GraphicsCommandList *com
 	DX12CustomComputeSession &session, UINT64 generation,
 	const DX12ModIaReplacement::OutputOverrideState *activeOutputOverride = nullptr,
 	const DX12DispatchSlotMap *activeComputeResources = nullptr,
-	const DX12ThisTargetInfo *thisInfo = nullptr);
+	const DX12ThisTargetInfo *thisInfo = nullptr,
+	const DX12ModIaReplacement *activeReplacement = nullptr,
+	const DX12ModIaReplacement::StreamOutputOverrideState *activeSoOverride = nullptr);
 
 void DX12ApplyFilterReferenceAction(
 	const std::wstring &destName, const std::wstring &srcName, const std::wstring &iniNamespace);
@@ -4982,7 +4984,7 @@ public:
 				thisPtr = &localThis;
 		}
 		if (DX12ClearCommandTarget(mDevice, mCommandList, action, mVm, *mComputeSession, generation,
-				&mOutputOverride, &mComputeResources, thisPtr)) {
+				&mOutputOverride, &mComputeResources, thisPtr, mReplacement, &mStreamOutputOverride)) {
 			mChanged = true;
 			return;
 		}

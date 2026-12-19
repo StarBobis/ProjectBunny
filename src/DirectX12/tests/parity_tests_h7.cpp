@@ -6678,6 +6678,231 @@ float4 main(float4 pos : SV_Position) : SV_Target { return c0; }
 	std::printf("PASS parity-h7-09-namespaced-store\n");
 }
 
+void TestH710ClearBufferSlotsParity(ID3D12Device *device)
+{
+	H7GpuContext ctx(device);
+	std::error_code ec;
+	const auto dir = std::filesystem::temp_directory_path() / "pb_dx12_h7_10_clear_slots";
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	// 1. Parse-level checks for vbN, ib, soN, *-cbN (with and without ->region).
+	{
+		Bunny::CommandListAction a{};
+		H7Require(Bunny::MigotoCommandListParser::ParseActionFromEntry(L"clear", L"vb0 77 int", &a) &&
+			a.kind == Bunny::CommandListActionKind::ClearUav &&
+			a.target.kind == Bunny::CommandListTargetKind::VertexBuffer && a.target.slot == 0,
+			"H7-10 parse clear = vb0");
+		H7Require(Bunny::MigotoCommandListParser::ParseActionFromEntry(L"clear", L"ib 55 int", &a) &&
+			a.target.kind == Bunny::CommandListTargetKind::IndexBuffer,
+			"H7-10 parse clear = ib");
+		H7Require(Bunny::MigotoCommandListParser::ParseActionFromEntry(L"clear", L"so0 66 int", &a) &&
+			a.target.kind == Bunny::CommandListTargetKind::StreamOutput && a.target.slot == 0,
+			"H7-10 parse clear = so0");
+		H7Require(Bunny::MigotoCommandListParser::ParseActionFromEntry(L"clear", L"ps-cb0 88 int", &a) &&
+			a.target.kind == Bunny::CommandListTargetKind::ConstantBuffer &&
+			a.target.stage == Bunny::CommandListShaderStage::Pixel && a.target.slot == 0,
+			"H7-10 parse clear = ps-cb0");
+		H7Require(Bunny::MigotoCommandListParser::ParseActionFromEntry(L"clear", L"vb0->region(4, 8) 99 int", &a) &&
+			a.clearSpec && a.clearSpec->hasRegion,
+			"H7-10 parse clear = vb0->region(4, 8)");
+	}
+
+	// 2. WARP GPU pipeline setup.
+	const char *vsSrc = R"(
+struct VSOut { float4 pos : SV_Position; };
+VSOut main(uint vid : SV_VertexID) {
+	float2 p[3] = { float2(-1,-1), float2(-1,3), float2(3,-1) };
+	VSOut o; o.pos = float4(p[vid], 0, 1); return o;
+}
+)";
+	const char *psSrc = R"(
+cbuffer CB0 : register(b0) { uint4 c0; };
+float4 main(float4 pos : SV_Position) : SV_Target { return float4(c0) / 255.0f; }
+)";
+	auto vsBlob = CompileH7Shader(vsSrc, "main", "vs_5_0");
+	auto psBlob = CompileH7Shader(psSrc, "main", "ps_5_0");
+	D3D12_ROOT_PARAMETER cbParam{};
+	cbParam.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+	cbParam.Descriptor = { 0, 0 };
+	cbParam.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+	D3D12_ROOT_SIGNATURE_DESC rsDesc{ 1, &cbParam, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+	ComPtr<ID3DBlob> rsBlob, rsErr;
+	H7CheckHr(D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, &rsErr), "H7-10 ser rs");
+	ComPtr<ID3D12RootSignature> rs;
+	H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(),
+		IID_PPV_ARGS(&rs)), "H7-10 create rs");
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+	pd.pRootSignature = rs.Get();
+	pd.VS = { vsBlob->GetBufferPointer(), vsBlob->GetBufferSize() };
+	pd.PS = { psBlob->GetBufferPointer(), psBlob->GetBufferSize() };
+	pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+	pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+	pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+	pd.SampleMask = UINT_MAX;
+	pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+	pd.NumRenderTargets = 1;
+	pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+	pd.SampleDesc.Count = 1;
+	ComPtr<ID3D12PipelineState> pso;
+	H7CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso)), "H7-10 create pso");
+	DX12PsoShaderInfo psoInfo{};
+	H7Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(pso.Get()), &psoInfo) && psoInfo.ps,
+		"H7-10 ps hash");
+
+	const auto iniPath = dir / L"d3dx.ini";
+	{
+		std::ostringstream ini;
+		ini << "[Constants]\n"
+			<< "global $mode = 0\n"
+			<< "[ShaderOverrideH710]\n"
+			<< "hash = " << HexHash64(psoInfo.ps) << "\n"
+			<< "if $mode == 1\n"
+			<< "  clear = vb0 77 int\n"
+			<< "  clear = ib 55 int\n"
+			<< "  clear = so0 66 int\n"
+			<< "  clear = ps-cb0 88 int\n"
+			<< "  clear = vb1 44 int\n"
+			<< "elif $mode == 2\n"
+			<< "  clear = vb0->region(4, 8) 99 int\n"
+			<< "endif\n";
+		WriteH7TextFile(iniPath, ini.str());
+	}
+	LoadH7Ini(iniPath, "H7-10 load ini");
+
+	auto makeDefaultUavBuf = [&](UINT byteSize, uint32_t initWord, D3D12_RESOURCE_STATES finalState) {
+		D3D12_HEAP_PROPERTIES defHeap{ D3D12_HEAP_TYPE_DEFAULT };
+		defHeap.CreationNodeMask = defHeap.VisibleNodeMask = 1;
+		D3D12_RESOURCE_DESC bd{};
+		bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+		bd.Width = byteSize;
+		bd.Height = 1;
+		bd.DepthOrArraySize = 1;
+		bd.MipLevels = 1;
+		bd.SampleDesc.Count = 1;
+		bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+		bd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+		ComPtr<ID3D12Resource> buf;
+		H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&defHeap, D3D12_HEAP_FLAG_NONE, &bd,
+			D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&buf)), "H7-10 create uav buf");
+		std::vector<uint32_t> init(byteSize / 4u, initWord);
+		auto up = CreateH7UploadBuffer(ctx.wrappedDevice.Get(), byteSize, init.data());
+		ctx.Reset();
+		ctx.list->CopyBufferRegion(buf.Get(), 0, up.Get(), 0, byteSize);
+		D3D12_RESOURCE_BARRIER tr{};
+		tr.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		tr.Transition = { buf.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_COPY_DEST, finalState };
+		ctx.list->ResourceBarrier(1, &tr);
+		ctx.ExecuteAndWait();
+		return buf;
+	};
+	auto readbackDwords = [&](ID3D12Resource *buf, UINT count, D3D12_RESOURCE_STATES state) {
+		auto rb = CreateH7ReadbackBuffer(ctx.wrappedDevice.Get(), count * 4u);
+		ctx.Reset();
+		D3D12_RESOURCE_BARRIER b1{};
+		b1.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		b1.Transition = { buf, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, state, D3D12_RESOURCE_STATE_COPY_SOURCE };
+		ctx.list->ResourceBarrier(1, &b1);
+		ctx.list->CopyBufferRegion(rb.Get(), 0, buf, 0, count * 4u);
+		D3D12_RESOURCE_BARRIER b2{};
+		b2.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		b2.Transition = { buf, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_SOURCE, state };
+		ctx.list->ResourceBarrier(1, &b2);
+		ctx.ExecuteAndWait();
+		std::vector<uint32_t> out(count, 0);
+		void *p = nullptr;
+		D3D12_RANGE rng{ 0, count * 4u };
+		H7CheckHr(rb->Map(0, &rng, &p), "H7-10 map rb");
+		std::memcpy(out.data(), p, count * 4u);
+		D3D12_RANGE empty{ 0, 0 };
+		rb->Unmap(0, &empty);
+		return out;
+	};
+
+	auto vb0Buf = makeDefaultUavBuf(16, 11u, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+	auto ibBuf = makeDefaultUavBuf(16, 22u, D3D12_RESOURCE_STATE_INDEX_BUFFER);
+	auto soBuf = makeDefaultUavBuf(16, 33u, D3D12_RESOURCE_STATE_STREAM_OUT);
+	auto cbBuf = makeDefaultUavBuf(256, 44u, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+	const uint64_t zeroCounter = 0;
+	auto soCounterBuf = makeDefaultUavBuf(8, 0u, D3D12_RESOURCE_STATE_STREAM_OUT);
+	(void)zeroCounter;
+	const std::array<uint32_t, 4> nonUavInit{ 101u, 102u, 103u, 104u };
+	auto vb1NonUav = CreateH7UploadBuffer(ctx.wrappedDevice.Get(), sizeof(nonUavInit), nonUavInit.data());
+
+	auto rtvTex = CreateH7Texture2D(ctx.wrappedDevice.Get(), 4, 4, DXGI_FORMAT_R8G8B8A8_UNORM,
+		D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+	D3D12_DESCRIPTOR_HEAP_DESC rtvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	ComPtr<ID3D12DescriptorHeap> rtvHeap;
+	H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHd, IID_PPV_ARGS(&rtvHeap)), "H7-10 rtv heap");
+	const auto rtvHandle = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+	ctx.wrappedDevice->CreateRenderTargetView(rtvTex.Get(), nullptr, rtvHandle);
+
+	auto runDraw = [&](int mode) {
+		MigotoCommandVmUtils::SetGlobal(L"$mode", static_cast<double>(mode));
+		D3D12_VIEWPORT vp{ 0.0f, 0.0f, 4.0f, 4.0f, 0.0f, 1.0f };
+		D3D12_RECT sc{ 0, 0, 4, 4 };
+		D3D12_VERTEX_BUFFER_VIEW vbViews[2]{
+			{ vb0Buf->GetGPUVirtualAddress(), 16, 4 },
+			{ vb1NonUav->GetGPUVirtualAddress(), 16, 4 }
+		};
+		D3D12_INDEX_BUFFER_VIEW ibView{ ibBuf->GetGPUVirtualAddress(), 16, DXGI_FORMAT_R32_UINT };
+		D3D12_STREAM_OUTPUT_BUFFER_VIEW soView{ soBuf->GetGPUVirtualAddress(), 16, soCounterBuf->GetGPUVirtualAddress() };
+		ctx.Reset();
+		ctx.list->OMSetRenderTargets(1, &rtvHandle, FALSE, nullptr);
+		ctx.list->RSSetViewports(1, &vp);
+		ctx.list->RSSetScissorRects(1, &sc);
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->IASetVertexBuffers(0, 2, vbViews);
+		ctx.list->IASetIndexBuffer(&ibView);
+		ctx.list->SOSetTargets(0, 1, &soView);
+		ctx.list->SetGraphicsRootSignature(rs.Get());
+		ctx.list->SetGraphicsRootConstantBufferView(0, cbBuf->GetGPUVirtualAddress());
+		ctx.list->SetPipelineState(pso.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.ExecuteAndWait();
+	};
+
+	// Mode 1: full clear of vb0 (77), ib (55), so0 (66), ps-cb0 (88); non-UAV vb1 stays unchanged.
+	runDraw(1);
+	const auto vb0Vals = readbackDwords(vb0Buf.Get(), 4, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+	const auto ibVals = readbackDwords(ibBuf.Get(), 4, D3D12_RESOURCE_STATE_INDEX_BUFFER);
+	const auto soVals = readbackDwords(soBuf.Get(), 4, D3D12_RESOURCE_STATE_STREAM_OUT);
+	const auto cbVals = readbackDwords(cbBuf.Get(), 4, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+	H7Require(vb0Vals[0] == 77u && vb0Vals[1] == 77u && vb0Vals[2] == 77u && vb0Vals[3] == 77u,
+		"H7-10 clear = vb0 cleared all dwords to 77");
+	H7Require(ibVals[0] == 55u && ibVals[1] == 55u && ibVals[2] == 55u && ibVals[3] == 55u,
+		"H7-10 clear = ib cleared all dwords to 55");
+	H7Require(soVals[0] == 66u && soVals[1] == 66u && soVals[2] == 66u && soVals[3] == 66u,
+		"H7-10 clear = so0 cleared all dwords to 66");
+	H7Require(cbVals[0] == 88u && cbVals[1] == 88u && cbVals[2] == 88u && cbVals[3] == 88u,
+		"H7-10 clear = ps-cb0 cleared all dwords to 88");
+	{
+		void *p = nullptr;
+		D3D12_RANGE rng{ 0, sizeof(nonUavInit) };
+		H7CheckHr(vb1NonUav->Map(0, &rng, &p), "H7-10 map vb1NonUav");
+		const auto *words = static_cast<const uint32_t *>(p);
+		H7Require(words[0] == 101u && words[3] == 104u, "H7-10 non-UAV vb1 skipped cleanly");
+		D3D12_RANGE empty{ 0, 0 };
+		vb1NonUav->Unmap(0, &empty);
+	}
+
+	// Mode 2: sub-region clear `clear = vb0->region(4, 8), 99, int` modifies only dwords [1..2].
+	runDraw(2);
+	const auto vb0RegVals = readbackDwords(vb0Buf.Get(), 4, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+	H7Require(vb0RegVals[0] == 77u && vb0RegVals[1] == 99u && vb0RegVals[2] == 99u && vb0RegVals[3] == 77u,
+		"H7-10 clear = vb0->region(4, 8) cleared only middle 2 dwords");
+
+	ctx.DumpDebugMessages();
+	H7Require(ctx.debugErrorCount == 0, "H7-10 WARP clear buffer slots had 0 debug errors");
+
+	ReloadEmptyH7Ini(dir);
+	DX12HotPathState::Update();
+	std::filesystem::remove_all(dir, ec);
+
+	std::printf("PASS parity-h7-10-clear-buffer-slots\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -6789,6 +7014,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-09-namespaced-store") == 0) {
 		TestH709NamespacedStoreParity(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-10-clear-buffer-slots") == 0) {
+		TestH710ClearBufferSlotsParity(device);
 		return true;
 	}
 	return false;

@@ -2039,12 +2039,19 @@ static RecordingRequirements FindRecordingRequirements(const Bunny::CommandListM
 						result.bindingProperties |= MigotoCommandVmUtils::ComputeSrvProperties;
 				}
 			}
-			if (action.kind == Bunny::CommandListActionKind::ClearUav &&
-				action.target.kind == Bunny::CommandListTargetKind::UnorderedAccessView) {
-				if (Bunny::IsGraphicsShaderStage(action.target.stage))
-					result.bindingProperties |= DX12GraphicsSrvTableAccess | MigotoCommandVmUtils::GraphicsSrvProperties;
-				else if (action.target.stage == Bunny::CommandListShaderStage::Compute)
-					result.bindingProperties |= MigotoCommandVmUtils::ComputeSrvProperties;
+			if (action.kind == Bunny::CommandListActionKind::ClearUav) {
+				if (action.target.kind == Bunny::CommandListTargetKind::VertexBuffer ||
+					action.target.kind == Bunny::CommandListTargetKind::IndexBuffer) {
+					result.drawNeedsIa = true;
+					result.bindingProperties |= MigotoCommandVmUtils::IaProperties;
+				} else if (action.target.kind == Bunny::CommandListTargetKind::UnorderedAccessView ||
+					action.target.kind == Bunny::CommandListTargetKind::ShaderResource ||
+					action.target.kind == Bunny::CommandListTargetKind::ConstantBuffer) {
+					if (Bunny::IsGraphicsShaderStage(action.target.stage))
+						result.bindingProperties |= DX12GraphicsSrvTableAccess | MigotoCommandVmUtils::GraphicsSrvProperties;
+					else if (action.target.stage == Bunny::CommandListShaderStage::Compute)
+						result.bindingProperties |= MigotoCommandVmUtils::ComputeSrvProperties;
+				}
 			}
 			if (action.kind == Bunny::CommandListActionKind::ResourceAssignment &&
 				!(result.bindingProperties & DX12GraphicsSrvTableAccess)) {
