@@ -176,8 +176,11 @@ public:
 
 inline std::wstring IniDocumentText::ToLower(std::wstring value)
 {
-	std::transform(value.begin(), value.end(), value.begin(),
-		[](wchar_t ch) { return static_cast<wchar_t>(std::towlower(ch)); });
+	for (wchar_t &ch : value) {
+		ch = (ch >= L'A' && ch <= L'Z')
+			? static_cast<wchar_t>(ch + (L'a' - L'A'))
+			: ((ch < 128) ? ch : static_cast<wchar_t>(std::towlower(ch)));
+	}
 	return value;
 }
 
@@ -4112,6 +4115,14 @@ public:
 	bool hasMatchFirstVertex = false;
 	bool hasMatchFirstIndex = false;
 	bool matchIndexedDraw = false;
+	bool hasMatchVb1Hash = false;
+	uint32_t matchVb1Hash = 0;
+	bool hasMatchPreSkinOutput = false;
+	uint64_t matchPreSkinOutputTag = 0;
+	std::wstring matchPreSkinOutputResource;
+	int32_t matchNamespacePreSkinIndex = -1;
+	int32_t preSkinNamespaceIndex = -1;
+	uint64_t preSkinOutputProducerTag = 0;
 	bool hasMatchFirstInstance = false;
 	bool hasMatchUavBytes = false;
 	bool hasCsHash = false;
@@ -4667,6 +4678,20 @@ inline void MigotoTextureOverrideParser::ParseSections(
 			if (key == L"match_indexed_draw") {
 				uint32_t value = 0;
 				config.matchIndexedDraw = MigotoTextureOverrideParserText::ParseUInt(entry.value, &value) && value == 1;
+				continue;
+			}
+			if (key == L"match_vb1_hash") {
+				uint32_t value = 0;
+				if (MigotoTextureOverrideParser::ParseHash(entry.value, &value)) {
+					config.matchVb1Hash = value;
+					config.hasMatchVb1Hash = true;
+				}
+				continue;
+			}
+			if (key == L"match_preskin_output") {
+				config.matchPreSkinOutputResource = MigotoTextureOverrideParserText::ResolveResourceReference(
+					IniDocumentText::Trim(entry.value), entry.iniNamespace);
+				config.hasMatchPreSkinOutput = !config.matchPreSkinOutputResource.empty();
 				continue;
 			}
 

@@ -47,12 +47,15 @@ namespace DX12WrapperDetail
 				mRecord.gpuVirtualAddressOobEnd =
 					mRecord.gpuVirtualAddressRealEnd;
 				if (mRecord.gpuVirtualAddress && mRecord.size) {
+					DX12LinkWrapperRecordIdentity(mResource, &mRecord);
 					RegisterGpuVaWrapper(
 						mRecord.gpuVirtualAddress,
 						static_cast<void*>(this),
 						&mRecord);
 					mVaRegistered = true;
 				}
+			} else if (mRecord.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+				DX12LinkWrapperRecordIdentity(mResource, &mRecord);
 			}
 		}
 
@@ -190,14 +193,21 @@ namespace DX12WrapperDetail
 
 		D3D12_RESOURCE_DESC STDMETHODCALLTYPE GetDesc() override
 		{
-			DX12_PROF_CREATE_SCOPE(ResourceQueryWrapper, Original);
 			return mRecord.desc;
 		}
 
 		D3D12_GPU_VIRTUAL_ADDRESS STDMETHODCALLTYPE GetGPUVirtualAddress() override
 		{
-			DX12_PROF_CREATE_SCOPE(ResourceQueryWrapper, Original);
-			return mRecord.gpuVirtualAddress;
+			// Buffer GPU VAs are immutable for the resource's lifetime and
+			// cached in the constructor, so the hot path is one load instead
+			// of a virtual call into the driver. A buffer whose VA was still
+			// zero (e.g. a reserved/tiled resource) falls back to the live
+			// query; non-buffer resources report zero as before.
+			if (mRecord.gpuVirtualAddress)
+				return mRecord.gpuVirtualAddress;
+			if (mRecord.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+				return 0;
+			return mResource->GetGPUVirtualAddress();
 		}
 
 		HRESULT STDMETHODCALLTYPE WriteToSubresource(
@@ -365,6 +375,17 @@ namespace DX12WrapperDetail
 				wrapper->mRecord.ObserveSubresource0(flags, stateAfter);
 			}
 			return wrapper->mResource;
+		}
+
+		static const ResourceRecord *TryGetRecord(ID3D12Resource *resource, ID3D12Resource **outRaw)
+		{
+			const void *table = interfaceTable.load(std::memory_order_acquire);
+			if (!resource || !table || GetInterfaceTable(resource) != table)
+				return nullptr;
+			auto *wrapper = static_cast<ResourceWrapper *>(resource);
+			if (outRaw)
+				*outRaw = wrapper->mResource;
+			return &wrapper->mRecord;
 		}
 
 		static ID3D12Resource *TryUnwrap(ID3D12Resource *resource)

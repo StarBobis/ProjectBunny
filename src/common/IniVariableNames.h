@@ -66,8 +66,12 @@ inline std::wstring NamespacedVariable(std::wstring_view name, std::wstring_view
 		return {};
 	std::wstring result = L"$\\";
 	result.reserve(2 + iniNamespace.size() + name.size());
-	for (wchar_t c : iniNamespace)
-		result += static_cast<wchar_t>(std::towlower(c));
+	for (wchar_t c : iniNamespace) {
+		if (c < 128)
+			result += (c >= L'A' && c <= L'Z') ? static_cast<wchar_t>(c + (L'a' - L'A')) : c;
+		else
+			result += static_cast<wchar_t>(std::towlower(c));
+	}
 	result += L'\\';
 	for (wchar_t c : name.substr(1)) {
 		if (c <= 127)

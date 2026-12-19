@@ -608,9 +608,17 @@ public:
 		// stay in game terms while the recorded stream uses mirror handles.
 		D3D12_GPU_DESCRIPTOR_HANDLE trackTable = {};
 	};
+	struct DrawSrvRecentRingPlan
+	{
+		UINT64 planFingerprint = 0;
+		ID3D12DescriptorHeap *patchHeap = nullptr;
+		UINT tableCount = 0;
+		std::array<D3D12_GPU_DESCRIPTOR_HANDLE, 16> tableGpus{};
+	};
 	class DrawSrvApplyState
 	{
 	public:
+		static constexpr UINT kMaxRecentRingPlans = 16;
 		bool applied = false;
 		// This draw borrowed the still-bound mirror of the pending deferred
 		// restore (see DX12DrawSrvReplacementUtils.h): ApplyPending emitted
@@ -627,6 +635,11 @@ public:
 		// and reload generation match.
 		UINT64 planFingerprint = 0;
 		UINT64 reloadGeneration = 0;
+		UINT recentPlanCount = 0;
+		UINT recentPlanWriteIdx = 0;
+		UINT64 originalGraphicsTableMask = 0;
+		UINT64 originalComputeTableMask = 0;
+		std::array<DrawSrvRecentRingPlan, kMaxRecentRingPlans> recentPlans{};
 		// Slim view of the game's bindings: only what the logical/physical
 		// restore halves read. See DX12DrawSrvBindingSnapshot.
 		DX12DrawSrvBindingSnapshot originalBindings;
@@ -642,6 +655,10 @@ public:
 			patchHeap = nullptr;
 			planFingerprint = 0;
 			reloadGeneration = 0;
+			recentPlanCount = 0;
+			recentPlanWriteIdx = 0;
+			originalGraphicsTableMask = 0;
+			originalComputeTableMask = 0;
 			bundleRestores.clear();
 		}
 	};
@@ -693,8 +710,19 @@ class DX12OrderedDrawBatch
 {
 public:
 	DX12DrawSrvBindingSnapshot originalBindings;
+	UINT64 originalGraphicsTableMask = 0;
+	UINT64 originalComputeTableMask = 0;
 	ID3D12DescriptorHeap *heap = nullptr;
 	std::vector<UINT> roots;
 	std::array<std::vector<D3D12_GPU_DESCRIPTOR_HANDLE>, 2> tables;
 	std::shared_ptr<const DX12DirectDrawBatch> direct;
 };
+
+bool DX12ModApplyOrderedDrawSrvReplacement(
+	ID3D12GraphicsCommandList *commandList,
+	const DX12ModIaReplacement &base,
+	const DX12ModIaReplacement::DrawCall &draw,
+	DX12ModIaReplacement::DrawSrvApplyState *applyState);
+void DX12ModRestoreDrawSrvReplacement(
+	ID3D12GraphicsCommandList *commandList,
+	DX12ModIaReplacement::DrawSrvApplyState *applyState);

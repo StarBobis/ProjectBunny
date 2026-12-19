@@ -284,7 +284,7 @@ public:
 		}
 		EndWakeTrace(wakeTrace, DX12SubmitWakeTrace::Operation::Wait, hHandle, result);
 		ReleaseLongWaitSlot(slot);
-		if (probeHandle || us >= 50000) {
+		if (probeHandle || (us >= 50000 && DX12DiagLog::DebugEnabled())) {
 			const DWORD lastError = result == WAIT_FAILED ? GetLastError() : ERROR_SUCCESS;
 			DX12DiagProf::RecordSystemWait(
 				"WaitForSingleObject",
@@ -347,7 +347,7 @@ public:
 			us = DX12DiagProf::ElapsedUs(begin);
 		}
 		ReleaseLongWaitSlot(slot);
-		if (probeHandle || us >= 50000) {
+		if (probeHandle || (us >= 50000 && DX12DiagLog::DebugEnabled())) {
 			const DWORD lastError = result == WAIT_FAILED ? GetLastError() : ERROR_SUCCESS;
 			const char *api =
 				bWaitAll ? "WaitForMultipleObjects(all)" : "WaitForMultipleObjects(any)";
@@ -406,7 +406,7 @@ public:
 			us = DX12DiagProf::ElapsedUs(begin);
 		}
 		EndWakeTrace(wakeTrace, DX12SubmitWakeTrace::Operation::WaitEx, hHandle, result);
-		if (probeHandle || us >= 50000) {
+		if (probeHandle || (us >= 50000 && DX12DiagLog::DebugEnabled())) {
 			const DWORD lastError = result == WAIT_FAILED ? GetLastError() : ERROR_SUCCESS;
 			DX12DiagProf::RecordSystemWait(
 				"WaitForSingleObjectEx", hHandle, nullptr, dwMilliseconds,
@@ -455,7 +455,7 @@ public:
 				nCount, lpHandles, bWaitAll, dwMilliseconds, bAlertable);
 			us = DX12DiagProf::ElapsedUs(begin);
 		}
-		if (probeHandle || us >= 50000) {
+		if (probeHandle || (us >= 50000 && DX12DiagLog::DebugEnabled())) {
 			const DWORD lastError = result == WAIT_FAILED ? GetLastError() : ERROR_SUCCESS;
 			const char *api = bWaitAll ?
 				"WaitForMultipleObjectsEx(all)" : "WaitForMultipleObjectsEx(any)";
@@ -505,7 +505,7 @@ public:
 				hObjectToSignal, hObjectToWaitOn, dwMilliseconds, bAlertable);
 			us = DX12DiagProf::ElapsedUs(begin);
 		}
-		if (probeHandle || us >= 50000) {
+		if (probeHandle || (us >= 50000 && DX12DiagLog::DebugEnabled())) {
 			const DWORD lastError = result == WAIT_FAILED ? GetLastError() : ERROR_SUCCESS;
 			DX12DiagProf::RecordSystemWait(
 				"SignalObjectAndWait",

@@ -15,10 +15,52 @@
 #include <atomic>
 #include <array>
 #include <cstdint>
+#include <cwctype>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
+
+struct CaseInsensitiveWStringHash
+{
+	using is_transparent = void;
+
+	static wchar_t LowerAsciiFast(wchar_t ch) noexcept
+	{
+		return (ch >= L'A' && ch <= L'Z')
+			? static_cast<wchar_t>(ch + (L'a' - L'A'))
+			: ((ch < 128) ? ch : static_cast<wchar_t>(std::towlower(ch)));
+	}
+
+	size_t operator()(std::wstring_view value) const noexcept
+	{
+		UINT64 hash = 0xcbf29ce484222325ull;
+		for (wchar_t ch : value) {
+			hash ^= static_cast<UINT64>(LowerAsciiFast(ch));
+			hash *= 0x100000001b3ull;
+		}
+		return static_cast<size_t>(hash);
+	}
+};
+
+struct CaseInsensitiveWStringEqual
+{
+	using is_transparent = void;
+
+	bool operator()(std::wstring_view lhs, std::wstring_view rhs) const noexcept
+	{
+		if (lhs.size() != rhs.size())
+			return false;
+		for (size_t i = 0; i < lhs.size(); ++i) {
+			if (CaseInsensitiveWStringHash::LowerAsciiFast(lhs[i]) !=
+				CaseInsensitiveWStringHash::LowerAsciiFast(rhs[i]))
+				return false;
+		}
+		return true;
+	}
+};
 
 // A [TextureOverride] section that the draw-time matcher selected, carrying the
 // few flags the executor needs. Every member is a scalar, so the implicit
@@ -80,6 +122,8 @@ public:
 	std::vector<Bunny::CommandListTarget> autoCheckComputeSlots;
 	std::shared_ptr<const Bunny::CommandFrameLimits> frameLimits;
 	std::unordered_map<std::wstring, DX12NamedResourcePropertyConfig> resourceProperties;
+	bool hasDrawLocalAliases = false;
+	std::unordered_set<std::wstring, CaseInsensitiveWStringHash, CaseInsensitiveWStringEqual> drawLocalAliasKeys;
 	// Resource metadata is copied at assignment. The declarations and their storage live for this reload.
 	bool tracksMatchFormat = false;
 
@@ -101,10 +145,9 @@ public:
 			std::atomic_ref(entry->second.matchFormat).store(value, std::memory_order_relaxed);
 	}
 
-	bool IsDrawLocalAlias(const std::wstring &normalizedName) const
+	bool IsDrawLocalAlias(std::wstring_view name) const
 	{
-		const auto entry = resourceProperties.find(normalizedName);
-		return entry != resourceProperties.end() && entry->second.drawLocalAlias;
+		return hasDrawLocalAliases && drawLocalAliasKeys.contains(name);
 	}
 
 	bool anyTextureOverridePreRuntimeEffect = false;
@@ -112,7 +155,7 @@ public:
 	std::unordered_map<std::wstring, bool> commandListRuntimeEffect;
 	std::unordered_map<std::wstring, bool> commandListPreRuntimeEffect;
 	std::unordered_map<std::wstring, bool> commandListPostRuntimeEffect;
-	std::unordered_set<std::wstring> commandListProxyDestinations;
+	std::unordered_set<std::wstring, CaseInsensitiveWStringHash, CaseInsensitiveWStringEqual> commandListProxyDestinations;
 	std::unordered_map<std::wstring, std::shared_ptr<const Bunny::CommandListConfig>>
 		commandLists;
 	std::unordered_map<const Bunny::CommandListConfig *, DX12InterpretedTextureActionsPlan>
@@ -131,7 +174,7 @@ public:
 	}
 	std::unordered_map<UINT64, IndexedOverridesByHash>
 		independentIndexedOverrides;
-	std::array<UINT64, 32> independentIndexedRanges{};
+	std::array<UINT64, 128> independentIndexedRanges{};
 	bool hasIndependentIndexedRanges = false;
 	std::vector<DX12TriggeredTextureOverride>
 		textureOverridesWithoutDrawContext;

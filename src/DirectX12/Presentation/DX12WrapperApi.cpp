@@ -342,11 +342,13 @@ bool WrapD3D12DeviceResult(REFIID riid, void **device)
 		return static_cast<ID3D12Resource *>(WrapperBase::UnwrapObject(resource));
 	}
 
-	void UnwrapResourceBarrierArray(
+	void UnwrapResourceBarrierArrayWithMeta(
 		const D3D12_RESOURCE_BARRIER *source,
 		UINT count,
 		std::vector<D3D12_RESOURCE_BARRIER> *storage,
-		const D3D12_RESOURCE_BARRIER **result)
+		const D3D12_RESOURCE_BARRIER **result,
+		DX12BarrierResourceMeta *metaOut,
+		UINT metaCapacity)
 	{
 		if (!result)
 			return;
@@ -354,33 +356,78 @@ bool WrapD3D12DeviceResult(REFIID riid, void **device)
 		if (!source || !storage || !count)
 			return;
 		const void *resourceVtable = ResourceWrapper::InterfaceTable();
-		const auto translate = [resourceVtable](const D3D12_RESOURCE_BARRIER &barrier, D3D12_RESOURCE_BARRIER &out) {
+		auto unwrapTransition = [resourceVtable, metaOut, metaCapacity](
+			ID3D12Resource *resource, const D3D12_RESOURCE_BARRIER &barrier, UINT idx) -> ID3D12Resource * {
+			if (!resource)
+				return nullptr;
+			if (resourceVtable) {
+				const void *vtable = nullptr;
+				std::memcpy(&vtable, resource, sizeof(vtable));
+				if (vtable == resourceVtable) {
+					auto *wrapper = static_cast<ResourceWrapper *>(resource);
+					const UINT subresource = barrier.Transition.Subresource;
+					if ((subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES || subresource == 0) &&
+						wrapper->mRecord.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+						!(wrapper->mRecord.desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+							D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+							D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))) {
+						wrapper->mRecord.ObserveSubresource0(barrier.Flags, barrier.Transition.StateAfter);
+					}
+					if (metaOut && idx < metaCapacity) {
+						metaOut[idx].dimension = wrapper->mRecord.desc.Dimension;
+						metaOut[idx].generation = std::atomic_ref<UINT64>(
+							wrapper->mRecord.identityGeneration).load(std::memory_order_acquire);
+					}
+					return wrapper->mResource;
+				}
+			}
+			return static_cast<ID3D12Resource *>(WrapperBase::UnwrapObject(resource));
+		};
+		const auto translate = [&](UINT idx, const D3D12_RESOURCE_BARRIER &barrier, D3D12_RESOURCE_BARRIER &out) {
+			if (metaOut && idx < metaCapacity) {
+				metaOut[idx].generation = 0;
+				metaOut[idx].dimension = D3D12_RESOURCE_DIMENSION_UNKNOWN;
+			}
+			if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
+				ID3D12Resource *native = unwrapTransition(barrier.Transition.pResource, barrier, idx);
+				if (native == barrier.Transition.pResource)
+					return false;
+				out = barrier;
+				out.Transition.pResource = native;
+				return true;
+			}
 			return DX12WrapperRuntimeUtils::TranslateChangedResourceBarrier(barrier, out,
-				[&](ID3D12Resource *resource) -> ID3D12Resource * {
+				[resourceVtable](ID3D12Resource *resource) -> ID3D12Resource * {
 					if (!resource)
 						return nullptr;
-					auto *native = barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION
-						? ResourceWrapper::TryUnwrapBarrierTransitionWithTable(resource, resourceVtable,
-							barrier.Transition.Subresource, barrier.Flags, barrier.Transition.StateAfter)
-						: ResourceWrapper::TryUnwrapWithTable(resource, resourceVtable);
+					auto *native = ResourceWrapper::TryUnwrapWithTable(resource, resourceVtable);
 					return native ? native : static_cast<ID3D12Resource *>(WrapperBase::UnwrapObject(resource));
 				});
 		};
 		// Keep native-only arrays zero-copy and observe transitions throughout the batch.
 		for (UINT i = 0; i < count; ++i) {
 			D3D12_RESOURCE_BARRIER translated;
-			if (!translate(source[i], translated))
+			if (!translate(i, source[i], translated))
 				continue;
 			storage->resize(count);
 			std::copy_n(source, i, storage->begin());
 			(*storage)[i] = translated;
 			for (++i; i < count; ++i) {
-				if (!translate(source[i], (*storage)[i]))
+				if (!translate(i, source[i], (*storage)[i]))
 					(*storage)[i] = source[i];
 			}
 			*result = storage->data();
 			return;
 		}
+	}
+
+	void UnwrapResourceBarrierArray(
+		const D3D12_RESOURCE_BARRIER *source,
+		UINT count,
+		std::vector<D3D12_RESOURCE_BARRIER> *storage,
+		const D3D12_RESOURCE_BARRIER **result)
+	{
+		UnwrapResourceBarrierArrayWithMeta(source, count, storage, result, nullptr, 0);
 	}
 
 void Shutdown()
@@ -391,32 +438,38 @@ void Shutdown()
 static ResourceWrapper *FindWrapperCoveringGpuVaInShard(
 	GpuVaWrapperShard &shard, UINT64 gpuVa)
 {
-	if (!gpuVa)
+	if (!gpuVa || shard.wrappers.empty())
 		return nullptr;
-	auto it = shard.wrappers.lower_bound(gpuVa);
-	if (it != shard.wrappers.begin() &&
-		(it == shard.wrappers.end() || it->first > gpuVa))
-		--it;
-	// VA reuse: a released resource's VA can be reused by a newer resource
-	// while the released wrapper is still registered.  IA hashes cached on
-	// the stale wrapper would then be served for the live resource, which
-	// breaks [TextureOverride] hash matching (wrong mesh / flickering).
-	// Pick the newest registration so cache lookups always hit the wrapper
-	// that owns the current resource at this VA.
+	const size_t ub = shard.wrappers.upper_bound_index(gpuVa);
+	if (ub == 0)
+		return nullptr;
+	const GpuVaWrapperEntry *data = shard.wrappers.data();
+	auto checkEntry = [&](size_t idx, ResourceWrapper *&best, UINT64 &bestSerial) {
+		const GpuVaWrapperEntry &e = data[idx];
+		if (gpuVa >= e.endVa || e.serial < bestSerial)
+			return;
+		const ResourceRecord *rec = e.record;
+		if (!rec || !rec->resource || rec->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+			return;
+		const UINT64 end = rec->gpuVirtualAddressRealEnd;
+		if (end > rec->gpuVirtualAddress && gpuVa < end) {
+			best = static_cast<ResourceWrapper *>(shard.wrappers.wrapper_at(idx));
+			bestSerial = e.serial;
+		}
+	};
 	ResourceWrapper *best = nullptr;
 	UINT64 bestSerial = 0;
-	for (; it != shard.wrappers.end() && it->first <= gpuVa; ++it) {
-		const ResourceRecord *rec = it->second.record;
-		if (!rec || !rec->resource)
-			continue;
-		if (rec->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
-			continue;
-		const UINT64 end = rec->gpuVirtualAddressRealEnd;
-		if (end > rec->gpuVirtualAddress && gpuVa < end &&
-		    it->second.serial >= bestSerial) {
-			best = static_cast<ResourceWrapper*>(it->second.wrapper);
-			bestSerial = it->second.serial;
-		}
+	if (shard.wrappers.is_disjoint()) {
+		checkEntry(ub - 1, best, bestSerial);
+		return best;
+	}
+	const UINT64 maxSpan = shard.wrappers.max_span();
+	const UINT64 minCandidateStart = (maxSpan && gpuVa > maxSpan) ? (gpuVa - maxSpan) : 0;
+	for (size_t i = ub; i > 0; --i) {
+		const size_t idx = i - 1;
+		if (data[idx].startVa < minCandidateStart)
+			break;
+		checkEntry(idx, best, bestSerial);
 	}
 	return best;
 }

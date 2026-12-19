@@ -37,6 +37,11 @@ public:
 	bool indexBufferResolved = false;
 	DX12BufferResourceSummary indexBufferResource = {};
 	bool hasVertexBuffer[32] = {};
+	// Bit (1u << slot) is set whenever vertexBufferHashValid[slot] or
+	// vertexBufferResolved[slot] is populated (all true-writers live in
+	// DX12CommandListRuntime.cpp). Lets IASetVertexBuffers skip touching the
+	// 4 auxiliary cache lines when a slot has never been hashed or resolved.
+	uint32_t vbAuxDirtyMask = 0;
 	D3D12_VERTEX_BUFFER_VIEW vertexBuffers[32] = {};
 	bool vertexBufferHashValid[32] = {};
 	uint32_t vertexBufferHashes[32] = {};
@@ -107,6 +112,10 @@ public:
 	UINT64 preSkinReplayGeneration = 0;
 	UINT64 preSkinReplayIaFingerprint = 0;
 	bool preSkinReplayApplied = false;
+	// Non-zero when slot 0 (vb0) was redirected by a native PreSkin dispatch
+	// (DX12HashPreSkinResourceTag of that PreSkin's cs_preskin_output_resource).
+	// Cleared to 0 whenever the game binds a non-redirected vb0 or resets the list.
+	uint64_t vb0PreSkinProducerTag = 0;
 	D3D12_PRIMITIVE_TOPOLOGY primitiveTopology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
 	UINT64 topologyGeneration = 0;
 };

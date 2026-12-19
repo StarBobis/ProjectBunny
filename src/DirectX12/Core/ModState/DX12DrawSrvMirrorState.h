@@ -70,9 +70,26 @@ bool EnsurePreSkinDescriptorRingLocked(
 // reuses the still-bound mirror and emits nothing at all.
 // ---------------------------------------------------------------------------
 
+class DX12DrawSrvRingSiblingTable
+{
+public:
+	ID3D12DescriptorHeap *sourceHeap = nullptr;
+	UINT64 gameGpuStart = 0;
+	UINT64 sourceHeapVersion = 0;
+	UINT rootParameterIndex = 0;
+	UINT count = 0;
+	bool compute = false;
+	D3D12_GPU_DESCRIPTOR_HANDLE mirroredGpuStart = {};
+};
+
 class DX12DrawSrvPendingRestore
 {
 public:
+	static constexpr UINT kMaxRingSiblingTables = 16;
+	// True while this entry is active inline on its owning DX12SimulateContext
+	// (read by DX12DrawSrvPendingRestoreDeleter if the context is torn down
+	// without an explicit DropPendingRestore).
+	bool inlineActive = false;
 	// Set while a consecutive ApplyPending has borrowed the still-bound
 	// mirror for the in-flight draw; flush probes must leave it untouched.
 	bool borrowedByApply = false;
@@ -87,6 +104,19 @@ public:
 	ID3D12DescriptorHeap *patchHeap = nullptr;
 	UINT64 planFingerprint = 0;
 	UINT64 reloadGeneration = 0;
+	UINT recentPlanCount = 0;
+	UINT recentPlanWriteIdx = 0;
+	UINT64 originalGraphicsTableMask = 0;
+	UINT64 originalComputeTableMask = 0;
+	std::array<DX12ModIaReplacement::DrawSrvRecentRingPlan,
+		DX12ModIaReplacement::DrawSrvApplyState::kMaxRecentRingPlans> recentPlans{};
+	// Intra-ring cache of unpatched sibling root tables already mirrored into
+	// the same live ring heap on this command list.
+	ID3D12DescriptorHeap *ringSiblingHeap = nullptr;
+	UINT64 ringSiblingLastGpuBase = 0;
+	UINT ringSiblingCount = 0;
+	UINT ringSiblingWriteIdx = 0;
+	std::array<DX12DrawSrvRingSiblingTable, kMaxRingSiblingTables> ringSiblingTables{};
 	// Slim view of the game's bindings; see DX12DrawSrvBindingSnapshot.
 	DX12DrawSrvBindingSnapshot originalBindings;
 };

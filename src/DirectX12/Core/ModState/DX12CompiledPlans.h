@@ -111,19 +111,51 @@ struct DX12PreparedComputeParameter
 	std::wstring variable;
 	std::wstring qualifiedVariable;
 	std::optional<float> literal;
+	MigotoCommandVmUtils::CachedGlobalSlot variableSlotCache;
 
 	void Assign(MigotoCommandVmUtils::State &vm, const Bunny::CommandListAction &action) const;
+};
+
+struct DX12PreparedVariableAssign
+{
+	std::wstring name;
+	std::wstring qualifiedName;
+	std::wstring rhsName;
+	std::wstring rhsQualifiedName;
+	std::optional<float> literal;
+	MigotoCommandVmUtils::CachedGlobalSlot lhsSlotCache;
+	MigotoCommandVmUtils::CachedGlobalSlot rhsSlotCache;
+
+	void Apply(MigotoCommandVmUtils::State &vm, std::wstring_view iniNamespace) const;
 };
 
 class DX12InterpretedTextureActionsPlan
 {
 public:
+	struct PureVarRef
+	{
+		std::wstring name;
+		std::wstring qualifiedName;
+	};
+	struct PureVarSegment
+	{
+		size_t startIndex = 0;
+		size_t endIndex = 0;
+		std::vector<PureVarRef> readVars;
+		std::vector<PureVarRef> writeVars;
+	};
+
 	std::vector<size_t> inactiveBranchTargets;
+	std::vector<size_t> postSkipTargets;
+	std::vector<PureVarSegment> pureSegments;
 	std::vector<std::optional<DX12RecordingCondition>> conditions;
+	std::vector<std::wstring> conditionExpressions;
+	std::vector<std::optional<DX12PreparedVariableAssign>> assignments;
 	std::vector<std::optional<DX12PreparedComputeParameter>> parameters;
 	std::vector<std::optional<DX12PreparedIndexSample>> indexSamples;
 	std::vector<std::shared_ptr<const Bunny::CommandListConfig>> runTargets;
 	bool hasDescriptorChecks = false;
+	bool hasPostEligibleActions = true;
 	bool ApplyComputeAction(MigotoCommandVmUtils::State &vm, size_t &index, const Bunny::CommandListAction &action) const;
 };
 

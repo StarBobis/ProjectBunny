@@ -7,9 +7,11 @@
 
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <cwchar>
 #include <functional>
 #include <initializer_list>
@@ -40,6 +42,70 @@ class MigotoCommandVmUtils
 {
 public:
 	using ShortcutPermission = bool (*)();
+	static constexpr size_t kFastIniParamSlots = 512;
+	static constexpr size_t kFastIniParamComponents = kFastIniParamSlots * 4;
+	static constexpr size_t kFastIniParamWords = kFastIniParamComponents / 64;
+
+	static wchar_t LowerAsciiFast(wchar_t ch) noexcept
+	{
+		return (ch >= L'A' && ch <= L'Z')
+			? static_cast<wchar_t>(ch + (L'a' - L'A'))
+			: ((ch < 128) ? ch : static_cast<wchar_t>(std::towlower(ch)));
+	}
+
+	static std::wstring ToLowerFast(std::wstring_view text)
+	{
+		std::wstring out;
+		out.resize(text.size());
+		for (size_t i = 0; i < text.size(); ++i)
+			out[i] = LowerAsciiFast(text[i]);
+		return out;
+	}
+
+	static bool EqualsAsciiI(std::wstring_view lhs, std::wstring_view rhs) noexcept
+	{
+		if (lhs.size() != rhs.size())
+			return false;
+		for (size_t i = 0; i < lhs.size(); ++i) {
+			if (LowerAsciiFast(lhs[i]) != LowerAsciiFast(rhs[i]))
+				return false;
+		}
+		return true;
+	}
+
+	static bool StartsWithAsciiI(std::wstring_view text, std::wstring_view prefix) noexcept
+	{
+		return text.size() >= prefix.size() &&
+			EqualsAsciiI(text.substr(0, prefix.size()), prefix);
+	}
+
+	static bool TryParseCanonicalFastIniParamOffset(std::wstring_view name, unsigned *outOffset) noexcept
+	{
+		const size_t n = name.size();
+		if (n < 2 || n > 4 || (n > 2 && name[1] == L'0'))
+			return false;
+		unsigned comp = 0;
+		switch (name[0]) {
+		case L'x': comp = 0; break;
+		case L'y': comp = 1; break;
+		case L'z': comp = 2; break;
+		case L'w': comp = 3; break;
+		default: return false;
+		}
+		unsigned slot = 0;
+		for (size_t i = 1; i < n; ++i) {
+			const unsigned d = static_cast<unsigned>(name[i] - L'0');
+			if (d > 9u)
+				return false;
+			slot = slot * 10u + d;
+		}
+		if (slot >= kFastIniParamSlots)
+			return false;
+		if (outOffset)
+			*outOffset = slot * 4u + comp;
+		return true;
+	}
+
 	enum class PoolProperty { Index, MatchFormat, Variable, LastFrame };
 	struct PoolDeclaration {
 		std::uint32_t size = 0;
@@ -112,6 +178,7 @@ public:
 			std::lock_guard lock(VariableStore::globalsMutex);
 			VariableStore::current.poolRegistry = pools;
 			VariableStore::current.poolGeneration = generation;
+			VariableStore::poolGenerationAtomic.store(generation, std::memory_order_release);
 		}
 		std::lock_guard lock(poolRegistryMutex);
 		runtimePoolRegistry.swap(pools);
@@ -141,8 +208,124 @@ public:
 		std::wstring savePath;
 		std::wstring saveOwner;
 		bool referencedFrameVariable = false;
+		int referencedFrameVariableMask = 0;
 		bool initializationPersistDirty = false;
 		ShortcutPermission shortcuts = AllowShortcuts;
+	};
+
+	// Bitmask categories for VariableStore::frameVariableReferenced. Any non-zero
+	// value keeps boolean checks true for compatibility while letting Present skip
+	// cursor queries when only window/resolution dimensions are referenced.
+	static constexpr int kFrameVarWindow = 1;
+	static constexpr int kFrameVarCursor = 2;
+	static constexpr int kFrameVarOther  = 4;
+	static constexpr int kFrameVarAll    = kFrameVarWindow | kFrameVarCursor | kFrameVarOther;
+
+	struct FastGlobalTable
+	{
+		static constexpr std::uint8_t kLocked = 1;
+		static constexpr std::uint8_t kPersistent = 2;
+		std::uint64_t revision = 0;
+		size_t count = 0;
+		std::unique_ptr<std::atomic<double>[]> values;
+		std::vector<std::uint8_t> flags;
+		std::unordered_map<std::wstring, size_t> indexByName;
+	};
+
+	struct CachedGlobalSlot
+	{
+		static constexpr size_t kUnresolved = static_cast<size_t>(-1);
+		mutable std::atomic<std::uint64_t> revision{0};
+		mutable std::atomic<size_t> index{kUnresolved};
+		CachedGlobalSlot() = default;
+		CachedGlobalSlot(const CachedGlobalSlot &) {}
+		CachedGlobalSlot &operator=(const CachedGlobalSlot &)
+		{
+			revision.store(0, std::memory_order_relaxed);
+			index.store(kUnresolved, std::memory_order_relaxed);
+			return *this;
+		}
+		CachedGlobalSlot(CachedGlobalSlot &&) noexcept {}
+		CachedGlobalSlot &operator=(CachedGlobalSlot &&) noexcept
+		{
+			revision.store(0, std::memory_order_relaxed);
+			index.store(kUnresolved, std::memory_order_relaxed);
+			return *this;
+		}
+	};
+
+	struct FastIniParamsTable
+	{
+		std::array<std::atomic<float>, kFastIniParamComponents> values{};
+		std::array<std::atomic<std::uint64_t>, kFastIniParamWords> present{};
+		std::array<std::atomic<std::uint64_t>, kFastIniParamWords> locked{};
+		std::array<std::atomic<std::uint64_t>, kFastIniParamWords> persistent{};
+		std::atomic<std::uint64_t> hasAnyPresent{0};
+
+		void ResetFromGlobalsLocked(const GlobalVariables &globals)
+		{
+			for (auto &w : present)
+				w.store(0, std::memory_order_relaxed);
+			for (auto &w : locked)
+				w.store(0, std::memory_order_relaxed);
+			for (auto &w : persistent)
+				w.store(0, std::memory_order_relaxed);
+			for (auto &v : values)
+				v.store(0.0f, std::memory_order_relaxed);
+			std::uint64_t any = 0;
+			for (const auto &[k, v] : globals.values) {
+				unsigned off = 0;
+				if (TryParseCanonicalFastIniParamOffset(k, &off)) {
+					values[off].store(static_cast<float>(v), std::memory_order_relaxed);
+					const size_t wIdx = off >> 6;
+					const std::uint64_t bit = std::uint64_t{1} << (off & 63u);
+					present[wIdx].store(present[wIdx].load(std::memory_order_relaxed) | bit, std::memory_order_relaxed);
+					any = 1;
+				}
+			}
+			for (const auto &k : globals.locked) {
+				unsigned off = 0;
+				if (TryParseCanonicalFastIniParamOffset(k, &off)) {
+					const size_t wIdx = off >> 6;
+					const std::uint64_t bit = std::uint64_t{1} << (off & 63u);
+					locked[wIdx].store(locked[wIdx].load(std::memory_order_relaxed) | bit, std::memory_order_relaxed);
+				}
+			}
+			for (const auto &k : globals.persistentKeys) {
+				unsigned off = 0;
+				if (TryParseCanonicalFastIniParamOffset(k, &off)) {
+					const size_t wIdx = off >> 6;
+					const std::uint64_t bit = std::uint64_t{1} << (off & 63u);
+					persistent[wIdx].store(persistent[wIdx].load(std::memory_order_relaxed) | bit, std::memory_order_relaxed);
+				}
+			}
+			hasAnyPresent.store(any, std::memory_order_release);
+		}
+
+		void MergeIntoMap(std::unordered_map<std::wstring, double> &out) const
+		{
+			if (!hasAnyPresent.load(std::memory_order_acquire))
+				return;
+			static constexpr wchar_t kComponents[4] = { L'x', L'y', L'z', L'w' };
+			for (size_t w = 0; w < kFastIniParamWords; ++w) {
+				std::uint64_t mask = present[w].load(std::memory_order_acquire);
+				if (!mask)
+					continue;
+				const size_t base = w << 6;
+				while (mask) {
+					const unsigned bit = static_cast<unsigned>(std::countr_zero(mask));
+					const size_t idx = base + bit;
+					const unsigned slot = static_cast<unsigned>(idx >> 2);
+					const unsigned comp = static_cast<unsigned>(idx & 3u);
+					std::wstring key;
+					key.reserve(4);
+					key.push_back(kComponents[comp]);
+					key += std::to_wstring(slot);
+					out[std::move(key)] = static_cast<double>(values[idx].load(std::memory_order_relaxed));
+					mask &= mask - 1;
+				}
+			}
+		}
 	};
 
 	class VariableStore
@@ -150,8 +333,12 @@ public:
 	public:
 		inline static std::mutex globalsMutex;
 		inline static GlobalVariables current;
+		inline static std::shared_ptr<FastGlobalTable> fastTable;
+		inline static std::atomic<std::uint64_t> fastRevision{0};
+		inline static std::atomic<std::uint64_t> poolGenerationAtomic{0};
 		inline static std::atomic<int> persistDirty = 0;
 		inline static uint64_t settingsRevision = 0; // guarded by globalsMutex
+		inline static FastIniParamsTable fastIniParams;
 		// Set once a command-list expression references any per-frame variable
 		// (window size, cursor or DPI, for example). DX11 evaluates
 		// these lazily at match time; DX12 pre-collects them at Present, so
@@ -252,6 +439,7 @@ public:
 		ExpressionContext context;
 		bool ok = true;
 		bool usesWindowSnapshot = false;
+		int frameVarMask = 0;
 		BindingScope bindingScope = BindingScope::All;
 		unsigned bindingProperties = 0;
 		std::uint64_t iaSlots = 0;
@@ -687,6 +875,7 @@ public:
 			return ParsePrimaryValue();
 		}
 
+	public:
 		static std::optional<migoto::ResourceProperty> ParseResourceProperty(std::wstring_view member)
 		{
 			using Property = migoto::ResourceProperty;
@@ -967,7 +1156,7 @@ public:
 					(ch == L'-' && text->compare(pos, 2, L"->") == 0))
 					break;
 			}
-			const auto name = MigotoIniCommandListUtils::ToLower(text->substr(start, pos - start));
+			const auto name = ToLowerFast(std::wstring_view(*text).substr(start, pos - start));
 			if (context.iniEvaluation != IniEvaluation::Runtime || name.size() <= 4 || name.compare(0, 4, L"pool")) {
 				ok = false;
 				return 0.f;
@@ -1012,7 +1201,7 @@ public:
 						const size_t member = pos;
 						while (pos < text->size() && IsIdentifierChar((*text)[pos]))
 							++pos;
-						auto key = MigotoIniCommandListUtils::ToLower(text->substr(member, pos - member));
+						auto key = ToLowerFast(std::wstring_view(*text).substr(member, pos - member));
 						bool hasRegionPrefix = false;
 						double regOff = 0.0, regLen = 0.0;
 						if (key == L"region") {
@@ -1033,7 +1222,7 @@ public:
 							const size_t nextStart = pos;
 							while (pos < text->size() && IsIdentifierChar((*text)[pos]))
 								++pos;
-							key = MigotoIniCommandListUtils::ToLower(text->substr(nextStart, pos - nextStart));
+							key = ToLowerFast(std::wstring_view(*text).substr(nextStart, pos - nextStart));
 							if (key != L"hashregion" && key != L"spatialhash") {
 								ok = false;
 								return 0.f;
@@ -1233,7 +1422,7 @@ public:
 
 		float EvaluateTargetPoolIndex(const std::wstring &target, bool dynOutOfRange)
 		{
-			const std::wstring key = MigotoIniCommandListUtils::ToLower(target);
+			const std::wstring key = ToLowerFast(target);
 			if (key == L"null") {
 				if (analysis)
 					analysis->Literal(-3.0f);
@@ -1271,7 +1460,7 @@ public:
 				ok = false;
 				return 0;
 			}
-			const std::wstring key = MigotoIniCommandListUtils::ToLower(name);
+			const std::wstring key = ToLowerFast(name);
 			if (key == L"null") {
 				if (analysis)
 					analysis->Identifier(key, !candidateOnly);
@@ -1378,7 +1567,7 @@ public:
 				TryConsumeDynamicSlot(target, dynSlot, dynOutOfRange);
 				if (!ok)
 					return 0.0f;
-				const std::wstring key = MigotoIniCommandListUtils::ToLower(target);
+				const std::wstring key = ToLowerFast(target);
 				if (key == L"null") {
 					if (analysis)
 						analysis->Literal(0.0f);
@@ -1488,7 +1677,7 @@ public:
 						const size_t memberStart = pos;
 						while (pos < text->size() && IsIdentifierChar((*text)[pos]))
 							++pos;
-						auto member = MigotoIniCommandListUtils::ToLower(text->substr(memberStart, pos - memberStart));
+						auto member = ToLowerFast(std::wstring_view(*text).substr(memberStart, pos - memberStart));
 						bool hasRegionPrefix = false;
 						double regOff = 0.0, regLen = 0.0;
 						if (member == L"region") {
@@ -1509,7 +1698,7 @@ public:
 							const size_t nextStart = pos;
 							while (pos < text->size() && IsIdentifierChar((*text)[pos]))
 								++pos;
-							member = MigotoIniCommandListUtils::ToLower(text->substr(nextStart, pos - nextStart));
+							member = ToLowerFast(std::wstring_view(*text).substr(nextStart, pos - nextStart));
 							if (member != L"hashregion" && member != L"spatialhash") {
 								ok = false;
 								return 0.f;
@@ -1521,7 +1710,7 @@ public:
 						if (member == L"index")
 							return EvaluateTargetPoolIndex(name, dynOutOfRange);
 						if (member == L"lastframe") {
-							const std::wstring key = MigotoIniCommandListUtils::ToLower(name);
+							const std::wstring key = ToLowerFast(name);
 							bool isIb = false, isVb = false, isStageSlot = false, isResource = false,
 								isOutputOrSpecial = false, isCbv = false, isUav = false, isSrv = false;
 							uint32_t slot = 0;
@@ -1562,7 +1751,7 @@ public:
 								ok = false;
 								return 0.0f;
 							}
-							const std::wstring fKey = MigotoIniCommandListUtils::ToLower(name);
+							const std::wstring fKey = ToLowerFast(name);
 							if (mode == Mode::Validate) {
 								if (analysis) {
 									analysis->Operator(member);
@@ -1599,7 +1788,7 @@ public:
 								ok = false;
 								return 0.0f;
 							}
-							const std::wstring key = MigotoIniCommandListUtils::ToLower(name);
+							const std::wstring key = ToLowerFast(name);
 							const bool isNull = key == L"null";
 							const bool isStageSlot = key.size() > 4 && key[2] == L'-';
 							const bool isResource = MigotoIniCommandListUtils::StartsWithI(key, L"resource");
@@ -1674,8 +1863,8 @@ public:
 						}
 						bool shaderRefNeedsSlot = false;
 						if (const auto shaderProp = ParseShaderReflectionProperty(member, shaderRefNeedsSlot)) {
-							const auto stage = (name.size() == 2 && towlower(name[1]) == L's') ?
-								Bunny::ShaderStageFromInitial(towlower(name[0])) : SrvStage::Unknown;
+							const auto stage = (name.size() == 2 && MigotoIniCommandListUtils::ToLowerChar(name[1]) == L's') ?
+								Bunny::ShaderStageFromInitial(MigotoIniCommandListUtils::ToLowerChar(name[0])) : SrvStage::Unknown;
 							if (stage == SrvStage::Unknown) {
 								ok = false;
 								return 0.0f;
@@ -1736,7 +1925,7 @@ public:
 							query.hasRegion = hasRegionPrefix;
 							query.regionOffset = regOff;
 							query.regionLength = regLen;
-							const std::wstring key = MigotoIniCommandListUtils::ToLower(name);
+							const std::wstring key = ToLowerFast(name);
 							const bool isNull = key == L"null";
 							const bool isThis = key == L"this";
 							const bool isIb = key == L"ib";
@@ -1840,8 +2029,8 @@ public:
 						}
 						if (name.size() > 4 && name[2] == L'-') {
 							const bool cbv = !_wcsnicmp(name.c_str() + 3, L"cb", 2);
-							const bool uav = towlower(name[3]) == L'u';
-							const auto stage = Bunny::ShaderStageFromInitial(towlower(name[0]));
+							const bool uav = MigotoIniCommandListUtils::ToLowerChar(name[3]) == L'u';
+							const auto stage = Bunny::ShaderStageFromInitial(MigotoIniCommandListUtils::ToLowerChar(name[0]));
 							uint32_t slot;
 							if (!property || !MigotoIniCommandListUtils::ParseUnsignedSuffix(name, cbv ? 5 : 4, &slot) ||
 								(uav && stage != SrvStage::Compute && stage != SrvStage::Pixel) ||
@@ -2102,9 +2291,11 @@ public:
 				++pos;
 			// A contiguous stage/register spelling is a target. A spaced minus remains subtraction.
 			if (pos == start + 2 && pos + 2 < text->size() && (*text)[pos] == L'-' &&
-				towlower((*text)[start + 1]) == L's' && Bunny::ShaderStageFromInitial(towlower((*text)[start])) != SrvStage::Unknown) {
+				MigotoIniCommandListUtils::ToLowerChar((*text)[start + 1]) == L's' &&
+				Bunny::ShaderStageFromInitial(MigotoIniCommandListUtils::ToLowerChar((*text)[start])) != SrvStage::Unknown) {
 				size_t digits = pos + 1;
-				if (towlower((*text)[digits]) == L't' || towlower((*text)[digits]) == L'u')
+				const wchar_t regChar = MigotoIniCommandListUtils::ToLowerChar((*text)[digits]);
+				if (regChar == L't' || regChar == L'u')
 					++digits;
 				else if (!_wcsnicmp(text->c_str() + digits, L"cb", 2))
 					digits += 2;
@@ -2123,7 +2314,7 @@ public:
 
 		bool ValidUnscopedIdentifier(const std::wstring &raw)
 		{
-			const auto name = MigotoIniCommandListUtils::ToLower(raw);
+			const auto name = ToLowerFast(raw);
 			if (context.iniEvaluation == IniEvaluation::IndirectDispatch || context.iniEvaluation == IniEvaluation::IndirectDraw) {
 				if (migoto::ValidScalarVariableName(name) || name == L"draw_type" || name == L"draw_number" ||
 					name == L"dispatch_number" || name == L"indirect_offset")
@@ -2161,8 +2352,15 @@ public:
 					(name.size() == 8 && name.compare(0, 7, L"ps_hash") == 0 && name.back() >= L'0' && name.back() <= L'3');
 			}
 			if (type == ParamOverrideType::RES_WIDTH || type == ParamOverrideType::RES_HEIGHT ||
-				type == ParamOverrideType::EFFECTIVE_DPI || type == ParamOverrideType::CURSOR_VISIBLE)
+				type == ParamOverrideType::EFFECTIVE_DPI || type == ParamOverrideType::CURSOR_VISIBLE) {
 				usesWindowSnapshot = true;
+				if (type == ParamOverrideType::RES_WIDTH || type == ParamOverrideType::RES_HEIGHT)
+					frameVarMask |= kFrameVarWindow;
+				else if (type == ParamOverrideType::CURSOR_VISIBLE)
+					frameVarMask |= kFrameVarCursor;
+				else
+					frameVarMask |= kFrameVarOther;
+			}
 			if (context.iniEvaluation == IniEvaluation::KeyCondition && type == ParamOverrideType::CURSOR_VISIBLE)
 				return true;
 			return migoto::AllowedOutsideCommandList(type);
@@ -2195,7 +2393,7 @@ public:
 	};
 
 	static bool ValidKeyCondition(const std::wstring &text, std::wstring_view iniNamespace, bool &usesWindowSnapshot,
-		GlobalVariables *declarations = nullptr)
+		GlobalVariables *declarations = nullptr, int *frameVarMaskOut = nullptr)
 	{
 		ExpressionContext context;
 		context.initializing = declarations;
@@ -2203,8 +2401,13 @@ public:
 		context.iniEvaluation = IniEvaluation::KeyCondition;
 		ExpressionParser syntax(text, context, ExpressionParser::Mode::Validate);
 		syntax.Parse();
-		if (syntax.ok && syntax.usesWindowSnapshot)
+		if (syntax.ok && syntax.usesWindowSnapshot) {
 			usesWindowSnapshot = true;
+			if (declarations)
+				declarations->referencedFrameVariableMask |= syntax.frameVarMask;
+			if (frameVarMaskOut)
+				*frameVarMaskOut |= syntax.frameVarMask;
+		}
 		return syntax.ok;
 	}
 
@@ -2582,9 +2785,10 @@ public:
 		void QueuePostAssign(const std::wstring &key, const std::wstring &value, std::wstring_view iniNamespace = {},
 			std::optional<std::uint64_t> generation = {})
 		{
-			const auto text = MigotoIniCommandListUtils::ToLower(MigotoIniCommandListUtils::Trim(key));
-			const auto name = text.rfind(L"post ", 0) == 0 ?
-				MigotoIniCommandListUtils::Trim(text.substr(5)) : text;
+			std::wstring_view trimmed = MigotoIniCommandListUtils::TrimView(key);
+			if (StartsWithAsciiI(trimmed, L"post "))
+				trimmed = MigotoIniCommandListUtils::TrimView(trimmed.substr(5));
+			const std::wstring name = ToLowerFast(trimmed);
 			if ((!name.empty() && name.front() == L'$') || MigotoIniCommandListUtils::IsShaderConstantKey(name)) {
 				PoolBinding pools;
 				if (!initializing) {
@@ -2631,32 +2835,32 @@ public:
 
 		void ApplyControlFlow(const std::wstring &rawLine, std::wstring_view iniNamespace = {})
 		{
-			std::wstring line = MigotoIniCommandListUtils::ToLower(MigotoIniCommandListUtils::Trim(rawLine));
-			if (line.rfind(L"if ", 0) == 0) {
+			const std::wstring_view line = MigotoIniCommandListUtils::TrimView(rawLine);
+			if (StartsWithAsciiI(line, L"if ")) {
 				bool parent = Active();
-				bool condition = parent && EvaluateBool(line.substr(3), iniNamespace);
+				bool condition = parent && EvaluateBool(std::wstring(line.substr(3)), iniNamespace);
 				branches.push_back({parent, condition, condition, localScopes.size()});
 				return;
 			}
 			if (!HasControlBranch())
 				return;
-			if (line.rfind(L"elif ", 0) == 0 || line.rfind(L"else if ", 0) == 0) {
+			if (StartsWithAsciiI(line, L"elif ") || StartsWithAsciiI(line, L"else if ")) {
 				LeaveBranchScope();
 				BranchFrame &frame = branches.back();
-				size_t prefix = line.rfind(L"elif ", 0) == 0 ? 5 : 8;
-				bool condition = frame.parentActive && !frame.branchTaken && EvaluateBool(line.substr(prefix), iniNamespace);
+				size_t prefix = StartsWithAsciiI(line, L"elif ") ? 5 : 8;
+				bool condition = frame.parentActive && !frame.branchTaken && EvaluateBool(std::wstring(line.substr(prefix)), iniNamespace);
 				frame.active = condition;
 				frame.branchTaken = frame.branchTaken || condition;
 				return;
 			}
-			if (line == L"else") {
+			if (EqualsAsciiI(line, L"else")) {
 				LeaveBranchScope();
 				BranchFrame &frame = branches.back();
 				frame.active = frame.parentActive && !frame.branchTaken;
 				frame.branchTaken = true;
 				return;
 			}
-			if (line == L"endif")
+			if (EqualsAsciiI(line, L"endif"))
 				UnwindBranches(branches.size() - 1);
 		}
 	};
@@ -2674,7 +2878,8 @@ public:
 
 	static std::wstring NormalizeVariableName(const std::wstring &value)
 	{
-		auto name = MigotoIniCommandListUtils::ToLower(MigotoIniCommandListUtils::Trim(value));
+		const std::wstring_view trimmed = MigotoIniCommandListUtils::TrimView(value);
+		auto name = ToLowerFast(trimmed);
 		if (name.empty() || (name[0] != L'x' && name[0] != L'y' && name[0] != L'z' && name[0] != L'w'))
 			return name;
 		if (name.size() == 1) {
@@ -2690,34 +2895,40 @@ public:
 		return name;
 	}
 
-	// Cold path: runs once per referenced variable per command-list execution,
-	// so a linear scan over the ~22 per-frame variable names is fine. The flag
-	// gate first makes the common case (already referenced) a single relaxed
-	// load.
+	static int FrameVariableBit(const std::wstring &normalized)
+	{
+		if (normalized == L"window_width" || normalized == L"window_height" ||
+			normalized == L"res_width" || normalized == L"res_height" ||
+			normalized == L"rt_width" || normalized == L"rt_height")
+			return kFrameVarWindow;
+		if (normalized == L"cursor_screen_x" || normalized == L"cursor_screen_y" ||
+			normalized == L"cursor_window_x" || normalized == L"cursor_window_y" ||
+			normalized == L"cursor_x" || normalized == L"cursor_y" ||
+			normalized == L"cursor_showing" || normalized == L"cursor_visible" ||
+			normalized == L"cursor_hotspot_x" || normalized == L"cursor_hotspot_y")
+			return kFrameVarCursor;
+		if (normalized == L"effective_dpi" || normalized == L"sli" ||
+			normalized == L"stereo_active" || normalized == L"stereo_available")
+			return kFrameVarOther;
+		return 0;
+	}
+
+	// Cold path: classifies per-frame variable references into window/cursor/other
+	// bits so Present only polls the categories actually read by active expressions.
 	static void MarkFrameVariableReferenced(const std::wstring &normalized, GlobalVariables *initializing)
 	{
-		if (initializing ? initializing->referencedFrameVariable : VariableStore::frameVariableReferenced.load(std::memory_order_relaxed))
+		const int current = initializing ? initializing->referencedFrameVariableMask :
+			VariableStore::frameVariableReferenced.load(std::memory_order_relaxed);
+		if ((current & kFrameVarAll) == kFrameVarAll)
 			return;
-		static const wchar_t *const kFrameVariables[] = {
-			L"window_width", L"window_height",
-			L"res_width", L"res_height",
-			L"rt_width", L"rt_height",
-			L"cursor_screen_x", L"cursor_screen_y",
-			L"cursor_window_x", L"cursor_window_y",
-			L"cursor_x", L"cursor_y",
-			L"cursor_showing", L"cursor_visible",
-			L"cursor_hotspot_x", L"cursor_hotspot_y",
-			L"effective_dpi", L"sli",
-			L"stereo_active", L"stereo_available",
-		};
-		for (const wchar_t *candidate : kFrameVariables) {
-			if (normalized == candidate) {
-				if (initializing)
-					initializing->referencedFrameVariable = true;
-				else
-					VariableStore::frameVariableReferenced.store(1, std::memory_order_release);
-				return;
-			}
+		const int bit = FrameVariableBit(normalized);
+		if (!bit || (current & bit) == bit)
+			return;
+		if (initializing) {
+			initializing->referencedFrameVariable = true;
+			initializing->referencedFrameVariableMask |= bit;
+		} else {
+			VariableStore::frameVariableReferenced.fetch_or(bit, std::memory_order_release);
 		}
 	}
 
@@ -2766,16 +2977,15 @@ public:
 
 	static std::wstring ExtractVariableName(const std::wstring &key)
 	{
-		std::wstring text = MigotoIniCommandListUtils::ToLower(MigotoIniCommandListUtils::Trim(key));
-		const wchar_t *prefixes[] = { L"post ", L"local ", L"global persist ", L"global ", L"persist " };
-		for (const wchar_t *prefix : prefixes) {
-			std::wstring p(prefix);
-			if (text.rfind(p, 0) == 0) {
-				text = MigotoIniCommandListUtils::Trim(text.substr(p.size()));
+		std::wstring_view text = MigotoIniCommandListUtils::TrimView(key);
+		static constexpr std::wstring_view kPrefixes[] = { L"post ", L"local ", L"global persist ", L"global ", L"persist " };
+		for (const std::wstring_view prefix : kPrefixes) {
+			if (StartsWithAsciiI(text, prefix)) {
+				text = MigotoIniCommandListUtils::TrimView(text.substr(prefix.size()));
 				break;
 			}
 		}
-		return text.empty() || text[0] != L'$' ? L"" : text;
+		return (text.empty() || text[0] != L'$') ? std::wstring() : ToLowerFast(text);
 	}
 
 	static double *FindLocal(ExpressionContext context, const std::wstring &name,
@@ -2799,6 +3009,57 @@ public:
 		return nullptr;
 	}
 
+	static void SetIniParamFastUnchecked(unsigned offset, float value) noexcept
+	{
+		auto &tbl = VariableStore::fastIniParams;
+		tbl.values[offset].store(value, std::memory_order_relaxed);
+		const size_t wIdx = offset >> 6;
+		const std::uint64_t bit = std::uint64_t{1} << (offset & 63u);
+		if ((tbl.present[wIdx].load(std::memory_order_relaxed) & bit) == 0) {
+			tbl.present[wIdx].fetch_or(bit, std::memory_order_release);
+			if (tbl.hasAnyPresent.load(std::memory_order_relaxed) == 0)
+				tbl.hasAnyPresent.store(1, std::memory_order_release);
+		}
+	}
+
+	static bool SetIniParamFast(unsigned offset, float value) noexcept
+	{
+		if (offset >= kFastIniParamComponents)
+			return false;
+		const size_t wIdx = offset >> 6;
+		const std::uint64_t bit = std::uint64_t{1} << (offset & 63u);
+		auto &tbl = VariableStore::fastIniParams;
+		if (tbl.locked[wIdx].load(std::memory_order_relaxed) & bit)
+			return true;
+		if (tbl.persistent[wIdx].load(std::memory_order_relaxed) & bit)
+			return false;
+		SetIniParamFastUnchecked(offset, value);
+		return true;
+	}
+
+	static void CopyFastIniParams(std::span<float> out) noexcept
+	{
+		const auto &tbl = VariableStore::fastIniParams;
+		if (!tbl.hasAnyPresent.load(std::memory_order_acquire))
+			return;
+		const size_t limit = (std::min)(out.size(), kFastIniParamComponents);
+		for (size_t w = 0; w < kFastIniParamWords; ++w) {
+			std::uint64_t mask = tbl.present[w].load(std::memory_order_acquire);
+			if (!mask)
+				continue;
+			const size_t base = w << 6;
+			if (base >= limit)
+				break;
+			while (mask) {
+				const unsigned bit = static_cast<unsigned>(std::countr_zero(mask));
+				const size_t idx = base + bit;
+				if (idx < limit)
+					out[idx] = tbl.values[idx].load(std::memory_order_relaxed);
+				mask &= mask - 1;
+			}
+		}
+	}
+
 	static unsigned IniParamComponentOffset(const migoto::IniParameterName &name)
 	{
 		return static_cast<unsigned>(name.index) * 4 +
@@ -2811,100 +3072,140 @@ public:
 		std::wstring normalized = NormalizeVariableName(name);
 		if (auto *local = FindLocal(context, normalized))
 			return *local;
-		migoto::IniParameterName parameter{};
-		if (context.localIniParams && migoto::ParseIniParameterName(normalized.c_str(), parameter))
-			return static_cast<unsigned>(parameter.index) < context.localIniParamSlots ?
-				context.localIniParams[IniParamComponentOffset(parameter)] : 0.0;
 
-		if (normalized == L"hunting") {
-			if (context.huntingMode)
-				return *context.huntingMode;
-			const auto *read = runtimeDiagnostics.load(std::memory_order_acquire);
-			return read ? read->huntingMode() : 0;
-		}
-		if (normalized == L"effective_dpi") {
-			MarkFrameVariableReferenced(normalized, context.initializing);
-			const auto *read = runtimeDiagnostics.load(std::memory_order_acquire);
-			return read ? read->effectiveDpi() : 96;
-		}
-		if ((normalized == L"cursor_showing" || normalized == L"cursor_visible") && !context.initializing) {
-			MarkFrameVariableReferenced(normalized, context.initializing);
-			const auto *read = runtimeDiagnostics.load(std::memory_order_acquire);
-			if (read && read->cursorShowing)
-				return read->cursorShowing() ? 1.0 : 0.0;
-		}
-		if ((normalized == L"rt_width" || normalized == L"rt_height") && context.rtDimension) {
-			return context.rtDimension(context.resourceContext, normalized == L"rt_height");
-		}
-		if (normalized == L"frame_analysis") {
-			const auto *read = runtimeDiagnostics.load(std::memory_order_acquire);
-			return read && read->frameAnalysis();
-		}
-		if (!normalized.empty() && (normalized.front() == L't' || normalized.front() == L'f')) {
-			if (const auto field = FrameTiming::Find(normalized)) {
-				if (!timingSample)
-					return frameTiming.load(std::memory_order_acquire).*field;
-				if (!*timingSample)
-					timingSample->emplace(frameTiming.load(std::memory_order_acquire));
-				return (**timingSample).*field;
+		const bool isUserVar = !normalized.empty() && normalized.front() == L'$';
+		if (isUserVar) {
+			if (!context.initializing && !missing) {
+				if (const auto *ft = GetThreadFastTable()) {
+					size_t idx = CachedGlobalSlot::kUnresolved;
+					if (!context.iniNamespace.empty() && normalized.size() > 1 && normalized[1] != L'\\') {
+						const auto it = ft->indexByName.find(migoto::NamespacedVariable(normalized, context.iniNamespace));
+						if (it != ft->indexByName.end())
+							idx = it->second;
+					}
+					if (idx == CachedGlobalSlot::kUnresolved) {
+						const auto it = ft->indexByName.find(normalized);
+						if (it != ft->indexByName.end())
+							idx = it->second;
+					}
+					if (idx < ft->count)
+						return ft->values[idx].load(std::memory_order_relaxed);
+				}
 			}
-		}
-		if (!normalized.empty() && normalized.front() != L'$') {
-			if (normalized.compare(0, 7, L"scissor") == 0) {
-				unsigned slot = 0;
-				const auto edge = normalized.compare(0, 8, L"scissor_") == 0 ? migoto::ScissorEdge(normalized.c_str() + 8) :
-					migoto::ParseIndexedScissor(normalized, slot);
-				if (edge != ParamOverrideType::INVALID)
-					return context.scissor ? context.scissor(context.resourceContext, slot, edge) : 0.0f;
+		} else {
+			migoto::IniParameterName parameter{};
+			if (context.localIniParams && migoto::ParseIniParameterName(normalized.c_str(), parameter))
+				return static_cast<unsigned>(parameter.index) < context.localIniParamSlots ?
+					context.localIniParams[IniParamComponentOffset(parameter)] : 0.0;
+
+			unsigned fastIniOff = 0;
+			if (!context.initializing && TryParseCanonicalFastIniParamOffset(normalized, &fastIniOff)) {
+				const auto &tbl = VariableStore::fastIniParams;
+				const size_t wIdx = fastIniOff >> 6;
+				const std::uint64_t bit = std::uint64_t{1} << (fastIniOff & 63u);
+				if (tbl.present[wIdx].load(std::memory_order_acquire) & bit)
+					return static_cast<double>(tbl.values[fastIniOff].load(std::memory_order_relaxed));
+				if (missing)
+					*missing = true;
+				return 0.0;
 			}
-			if (const auto stage = migoto::ShaderFilterStage(normalized); stage != std::wstring_view::npos)
-				return context.shaderFilter ? context.shaderFilter(context.resourceContext, stage) : 0.0f;
-			static constexpr DrawCallParameters noCall{};
-			const auto &call = context.call ? *context.call : noCall;
-			if (normalized == L"draw_has_override")
-				return !context.drawHasOverride || call.type == DrawCall::Invalid ||
-					call.type == DrawCall::Dispatch || call.type == DrawCall::DispatchIndirect ||
-					context.drawHasOverride(context.drawContext);
-			if (normalized == L"draw_type") return static_cast<float>(call.type);
-			if (normalized == L"draw_number") return context.callNumbers ?
-				static_cast<float>(context.callNumbers->draw) : std::numeric_limits<float>::quiet_NaN();
-			if (normalized == L"dispatch_number") return context.callNumbers ?
-				static_cast<float>(context.callNumbers->dispatch) : std::numeric_limits<float>::quiet_NaN();
-			if (normalized == L"compute_dispatch_succeeded") return context.computeDispatchSucceeded;
-			if (normalized == L"vertex_count") return static_cast<float>(call.VertexCount);
-			if (normalized == L"index_count") return static_cast<float>(call.IndexCount);
-			if (normalized == L"instance_count") return static_cast<float>(call.InstanceCount);
-			if (normalized == L"first_vertex") return static_cast<float>(call.FirstVertex);
-			if (normalized == L"first_index") return static_cast<float>(call.FirstIndex);
-			if (normalized == L"first_instance") return static_cast<float>(call.FirstInstance);
-			if (normalized == L"thread_group_count_x") return static_cast<float>(call.ThreadGroupCountX);
-			if (normalized == L"thread_group_count_y") return static_cast<float>(call.ThreadGroupCountY);
-			if (normalized == L"thread_group_count_z") return static_cast<float>(call.ThreadGroupCountZ);
-			if (normalized == L"indirect_offset") return static_cast<float>(call.IndirectOffset);
-			if (normalized.size() == 8 && normalized.compare(0, 7, L"ps_hash") == 0 &&
-				normalized.back() >= L'0' && normalized.back() <= L'3')
-				return static_cast<std::uint16_t>(call.PixelShaderHash >> (16 * (normalized.back() - L'0')));
+
+			if (normalized == L"hunting") {
+				if (context.huntingMode)
+					return *context.huntingMode;
+				const auto *read = runtimeDiagnostics.load(std::memory_order_acquire);
+				return read ? read->huntingMode() : 0;
+			}
+			if (normalized == L"effective_dpi") {
+				MarkFrameVariableReferenced(normalized, context.initializing);
+				const auto *read = runtimeDiagnostics.load(std::memory_order_acquire);
+				return read ? read->effectiveDpi() : 96;
+			}
+			if ((normalized == L"cursor_showing" || normalized == L"cursor_visible") && !context.initializing) {
+				MarkFrameVariableReferenced(normalized, context.initializing);
+				const auto *read = runtimeDiagnostics.load(std::memory_order_acquire);
+				if (read && read->cursorShowing)
+					return read->cursorShowing() ? 1.0 : 0.0;
+			}
+			if ((normalized == L"rt_width" || normalized == L"rt_height") && context.rtDimension) {
+				return context.rtDimension(context.resourceContext, normalized == L"rt_height");
+			}
+			if (normalized == L"frame_analysis") {
+				const auto *read = runtimeDiagnostics.load(std::memory_order_acquire);
+				return read && read->frameAnalysis();
+			}
+			if (!normalized.empty() && (normalized.front() == L't' || normalized.front() == L'f')) {
+				if (const auto field = FrameTiming::Find(normalized)) {
+					if (!timingSample)
+						return frameTiming.load(std::memory_order_acquire).*field;
+					if (!*timingSample)
+						timingSample->emplace(frameTiming.load(std::memory_order_acquire));
+					return (**timingSample).*field;
+				}
+			}
+			if (!normalized.empty()) {
+				if (normalized.compare(0, 7, L"scissor") == 0) {
+					unsigned slot = 0;
+					const auto edge = normalized.compare(0, 8, L"scissor_") == 0 ? migoto::ScissorEdge(normalized.c_str() + 8) :
+						migoto::ParseIndexedScissor(normalized, slot);
+					if (edge != ParamOverrideType::INVALID)
+						return context.scissor ? context.scissor(context.resourceContext, slot, edge) : 0.0f;
+				}
+				if (const auto stage = migoto::ShaderFilterStage(normalized); stage != std::wstring_view::npos)
+					return context.shaderFilter ? context.shaderFilter(context.resourceContext, stage) : 0.0f;
+				static constexpr DrawCallParameters noCall{};
+				const auto &call = context.call ? *context.call : noCall;
+				if (normalized == L"draw_has_override")
+					return !context.drawHasOverride || call.type == DrawCall::Invalid ||
+						call.type == DrawCall::Dispatch || call.type == DrawCall::DispatchIndirect ||
+						context.drawHasOverride(context.drawContext);
+				if (normalized == L"draw_type") return static_cast<float>(call.type);
+				if (normalized == L"draw_number") return context.callNumbers ?
+					static_cast<float>(context.callNumbers->draw) : std::numeric_limits<float>::quiet_NaN();
+				if (normalized == L"dispatch_number") return context.callNumbers ?
+					static_cast<float>(context.callNumbers->dispatch) : std::numeric_limits<float>::quiet_NaN();
+				if (normalized == L"compute_dispatch_succeeded") return context.computeDispatchSucceeded;
+				if (normalized == L"vertex_count") return static_cast<float>(call.VertexCount);
+				if (normalized == L"index_count") return static_cast<float>(call.IndexCount);
+				if (normalized == L"instance_count") return static_cast<float>(call.InstanceCount);
+				if (normalized == L"first_vertex") return static_cast<float>(call.FirstVertex);
+				if (normalized == L"first_index") return static_cast<float>(call.FirstIndex);
+				if (normalized == L"first_instance") return static_cast<float>(call.FirstInstance);
+				if (normalized == L"thread_group_count_x") return static_cast<float>(call.ThreadGroupCountX);
+				if (normalized == L"thread_group_count_y") return static_cast<float>(call.ThreadGroupCountY);
+				if (normalized == L"thread_group_count_z") return static_cast<float>(call.ThreadGroupCountZ);
+				if (normalized == L"indirect_offset") return static_cast<float>(call.IndirectOffset);
+				if (normalized.size() == 8 && normalized.compare(0, 7, L"ps_hash") == 0 &&
+					normalized.back() >= L'0' && normalized.back() <= L'3')
+					return static_cast<std::uint16_t>(call.PixelShaderHash >> (16 * (normalized.back() - L'0')));
+			}
+			if (normalized == L"inf" || normalized == L"infinity")
+				return std::numeric_limits<double>::infinity();
+			if (normalized == L"nan")
+				return std::numeric_limits<double>::quiet_NaN();
+
+			if (!normalized.empty())
+				MarkFrameVariableReferenced(normalized, context.initializing);
 		}
-		if (normalized == L"inf" || normalized == L"infinity")
-			return std::numeric_limits<double>::infinity();
-		if (normalized == L"nan")
-			return std::numeric_limits<double>::quiet_NaN();
 
-		if (!normalized.empty() && normalized.front() != L'$')
-			MarkFrameVariableReferenced(normalized, context.initializing);
-
-		auto read = [&](const GlobalVariables &globals) {
+		auto read = [&](const GlobalVariables &globals, bool useFastTable) {
 			const auto found = FindGlobal(globals, normalized, context.iniNamespace);
-			if (found != globals.values.end())
+			if (found != globals.values.end()) {
+				if (useFastTable && VariableStore::fastTable) {
+					const auto it = VariableStore::fastTable->indexByName.find(found->first);
+					if (it != VariableStore::fastTable->indexByName.end())
+						return VariableStore::fastTable->values[it->second].load(std::memory_order_relaxed);
+				}
 				return found->second;
+			}
 			if (missing)
 				*missing = true;
 			return 0.0;
 		};
 		if (context.initializing)
-			return read(*context.initializing);
+			return read(*context.initializing, false);
 		std::lock_guard<std::mutex> lock(VariableStore::globalsMutex);
-		return read(VariableStore::current);
+		return read(VariableStore::current, true);
 	}
 
 	static auto FindGlobal(const GlobalVariables &globals, const std::wstring &name, std::wstring_view iniNamespace,
@@ -2920,19 +3221,111 @@ public:
 		return globals.values.find(name);
 	}
 
+	static FastGlobalTable *GetThreadFastTable()
+	{
+		const auto rev = VariableStore::fastRevision.load(std::memory_order_acquire);
+		if (rev == 0)
+			return nullptr;
+		thread_local std::uint64_t tlRev = 0;
+		thread_local std::shared_ptr<FastGlobalTable> tlTable;
+		if (tlRev != rev) {
+			std::lock_guard<std::mutex> lock(VariableStore::globalsMutex);
+			tlTable = VariableStore::fastTable;
+			tlRev = VariableStore::fastRevision.load(std::memory_order_relaxed);
+		}
+		return tlTable.get();
+	}
+
+	static size_t ResolveFastSlot(const FastGlobalTable &ft, const std::wstring &name,
+		std::wstring_view iniNamespace, const std::wstring *preparedQualified, const CachedGlobalSlot &cache)
+	{
+		if (cache.revision.load(std::memory_order_acquire) == ft.revision)
+			return cache.index.load(std::memory_order_relaxed);
+		size_t idx = CachedGlobalSlot::kUnresolved;
+		if (!iniNamespace.empty() && name.size() > 1 && name[0] == L'$' && name[1] != L'\\') {
+			const auto it = preparedQualified ? ft.indexByName.find(*preparedQualified) :
+				ft.indexByName.find(migoto::NamespacedVariable(name, iniNamespace));
+			if (it != ft.indexByName.end())
+				idx = it->second;
+		}
+		if (idx == CachedGlobalSlot::kUnresolved) {
+			const auto it = ft.indexByName.find(name);
+			if (it != ft.indexByName.end())
+				idx = it->second;
+		}
+		if (idx < ft.count) {
+			cache.index.store(idx, std::memory_order_relaxed);
+			cache.revision.store(ft.revision, std::memory_order_release);
+		}
+		return idx;
+	}
+
+	static void SyncFastSlotLocked(const std::wstring &key, double value)
+	{
+		if (const auto &ft = VariableStore::fastTable) {
+			const auto it = ft->indexByName.find(key);
+			if (it != ft->indexByName.end())
+				ft->values[it->second].store(value, std::memory_order_relaxed);
+		}
+	}
+
 	static double ReadPreparedUserVariable(ExpressionContext context, const std::wstring &name,
 		const std::wstring *qualified)
 	{
-		if (const auto *local = FindLocal(context, name, qualified))
-			return *local;
-		const auto read = [&](const GlobalVariables &globals) {
+		if (context.localScopes && !context.localScopes->empty()) {
+			if (const auto *local = FindLocal(context, name, qualified))
+				return *local;
+		}
+		if (!context.initializing) {
+			if (const auto *ft = GetThreadFastTable()) {
+				size_t idx = CachedGlobalSlot::kUnresolved;
+				if (!context.iniNamespace.empty() && name.size() > 1 && name[0] == L'$' && name[1] != L'\\') {
+					const auto it = qualified ? ft->indexByName.find(*qualified) :
+						ft->indexByName.find(migoto::NamespacedVariable(name, context.iniNamespace));
+					if (it != ft->indexByName.end())
+						idx = it->second;
+				}
+				if (idx == CachedGlobalSlot::kUnresolved) {
+					const auto it = ft->indexByName.find(name);
+					if (it != ft->indexByName.end())
+						idx = it->second;
+				}
+				if (idx < ft->count)
+					return ft->values[idx].load(std::memory_order_relaxed);
+			}
+		}
+		const auto read = [&](const GlobalVariables &globals, bool useFastTable) {
 			const auto it = FindGlobal(globals, name, context.iniNamespace, qualified);
-			return it == globals.values.end() ? 0.0 : it->second;
+			if (it == globals.values.end())
+				return 0.0;
+			if (useFastTable && VariableStore::fastTable) {
+				const auto fit = VariableStore::fastTable->indexByName.find(it->first);
+				if (fit != VariableStore::fastTable->indexByName.end())
+					return VariableStore::fastTable->values[fit->second].load(std::memory_order_relaxed);
+			}
+			return it->second;
 		};
 		if (context.initializing)
-			return read(*context.initializing);
+			return read(*context.initializing, false);
 		std::lock_guard lock(VariableStore::globalsMutex);
-		return read(VariableStore::current);
+		return read(VariableStore::current, true);
+	}
+
+	static double ReadCachedUserVariable(ExpressionContext context, const std::wstring &name,
+		const std::wstring *qualified, const CachedGlobalSlot &cache)
+	{
+		if (context.localScopes && !context.localScopes->empty()) {
+			if (const auto *local = FindLocal(context, name, qualified))
+				return *local;
+		}
+		if (!context.initializing) {
+			if (const auto *ft = GetThreadFastTable()) {
+				const size_t idx = ResolveFastSlot(*ft, name, context.iniNamespace, qualified, cache);
+				if (idx < ft->count)
+					return ft->values[idx].load(std::memory_order_relaxed);
+			}
+		}
+		return ReadPreparedUserVariable(context, name, qualified);
 	}
 
 	static std::wstring ResolveGlobalName(const std::wstring &name, std::wstring_view iniNamespace)
@@ -2955,6 +3348,12 @@ public:
 			return test(*context.initializing);
 		if (!hasLockedGlobals.load(std::memory_order_acquire))
 			return false;
+		unsigned fastIniOff = 0;
+		if (TryParseCanonicalFastIniParamOffset(name, &fastIniOff)) {
+			const size_t wIdx = fastIniOff >> 6;
+			const std::uint64_t bit = std::uint64_t{1} << (fastIniOff & 63u);
+			return (VariableStore::fastIniParams.locked[wIdx].load(std::memory_order_acquire) & bit) != 0;
+		}
 		std::lock_guard<std::mutex> lock(VariableStore::globalsMutex);
 		return test(VariableStore::current);
 	}
@@ -2970,11 +3369,30 @@ public:
 		return test(VariableStore::current);
 	}
 
+	static auto FindGlobalMutable(GlobalVariables &globals, const std::wstring &name, std::wstring_view iniNamespace,
+		const std::wstring *preparedQualified = nullptr)
+		-> std::unordered_map<std::wstring, double>::iterator
+	{
+		if (!iniNamespace.empty() && name.size() > 1 && name[0] == L'$' && name[1] != L'\\') {
+			const auto found = preparedQualified ? globals.values.find(*preparedQualified) :
+				globals.values.find(migoto::NamespacedVariable(name, iniNamespace));
+			if (found != globals.values.end())
+				return found;
+		}
+		return globals.values.find(name);
+	}
+
 	static void SetScopedGlobal(ExpressionContext context, const std::wstring &name, double value,
 		bool requireDeclared = false, const PoolBinding *expectedPools = nullptr)
 	{
+		unsigned fastIniOff = 0;
+		if (!context.initializing && !requireDeclared && !expectedPools &&
+			TryParseCanonicalFastIniParamOffset(name, &fastIniOff)) {
+			if (SetIniParamFast(fastIniOff, static_cast<float>(value)))
+				return;
+		}
 		auto write = [&](GlobalVariables &globals) {
-			const auto found = FindGlobal(globals, name, context.iniNamespace);
+			const auto found = FindGlobalMutable(globals, name, context.iniNamespace);
 			if (requireDeclared && found == globals.values.end())
 				return;
 			const auto &key = found == globals.values.end() ? name : found->first;
@@ -2986,7 +3404,18 @@ public:
 				else
 					MarkPersistChangedLocked();
 			}
-			globals.values[key] = value;
+			if (found != globals.values.end()) {
+				found->second = value;
+				if (!context.initializing)
+					SyncFastSlotLocked(found->first, value);
+			} else {
+				globals.values.emplace(name, value);
+			}
+			if (!context.initializing) {
+				unsigned off = 0;
+				if (TryParseCanonicalFastIniParamOffset(key, &off))
+					SetIniParamFastUnchecked(off, static_cast<float>(value));
+			}
 		};
 		if (context.initializing) {
 			write(*context.initializing);
@@ -2997,6 +3426,130 @@ public:
 		// have completed when a later operand, or another thread, reloads the INI.
 		if (!expectedPools || *expectedPools == VariableStore::current.poolRegistry)
 			write(VariableStore::current);
+	}
+
+	template <typename Range>
+	static void SetScopedGlobalsBatch(const Range &entries)
+	{
+		if (entries.empty())
+			return;
+		auto &tbl = VariableStore::fastIniParams;
+		bool needSlowPath = false;
+		for (const auto &entry : entries) {
+			unsigned off = static_cast<unsigned>(-1);
+			if constexpr (requires { entry.iniParamOffset; }) {
+				if (entry.iniParamOffset < kFastIniParamComponents)
+					off = entry.iniParamOffset;
+			}
+			if (off >= kFastIniParamComponents) {
+				if (!TryParseCanonicalFastIniParamOffset(entry.name, &off)) {
+					needSlowPath = true;
+					continue;
+				}
+			}
+			const size_t wIdx = off >> 6;
+			const std::uint64_t bit = std::uint64_t{1} << (off & 63u);
+			if (tbl.locked[wIdx].load(std::memory_order_relaxed) & bit)
+				continue;
+			if (tbl.persistent[wIdx].load(std::memory_order_relaxed) & bit) {
+				needSlowPath = true;
+				continue;
+			}
+			SetIniParamFastUnchecked(off, static_cast<float>(entry.value));
+		}
+		if (!needSlowPath)
+			return;
+		std::lock_guard<std::mutex> lock(VariableStore::globalsMutex);
+		auto &globals = VariableStore::current;
+		for (const auto &entry : entries) {
+			unsigned off = static_cast<unsigned>(-1);
+			if constexpr (requires { entry.iniParamOffset; }) {
+				if (entry.iniParamOffset < kFastIniParamComponents)
+					off = entry.iniParamOffset;
+			}
+			if (off >= kFastIniParamComponents)
+				TryParseCanonicalFastIniParamOffset(entry.name, &off);
+			if (off < kFastIniParamComponents) {
+				const size_t wIdx = off >> 6;
+				const std::uint64_t bit = std::uint64_t{1} << (off & 63u);
+				if ((tbl.locked[wIdx].load(std::memory_order_relaxed) & bit) ||
+					(tbl.persistent[wIdx].load(std::memory_order_relaxed) & bit) == 0)
+					continue;
+			}
+			if (!globals.locked.empty() && globals.locked.count(entry.name))
+				continue;
+			const auto found = globals.values.find(entry.name);
+			if ((found == globals.values.end() || found->second != entry.value) &&
+				globals.persistentKeys.count(entry.name)) {
+				MarkPersistChangedLocked();
+			}
+			if (found != globals.values.end()) {
+				found->second = entry.value;
+				SyncFastSlotLocked(found->first, entry.value);
+			} else {
+				globals.values.emplace(entry.name, entry.value);
+				SyncFastSlotLocked(entry.name, entry.value);
+			}
+			if (off < kFastIniParamComponents)
+				SetIniParamFastUnchecked(off, static_cast<float>(entry.value));
+		}
+	}
+
+	static void SetPreparedGlobal(ExpressionContext context, const std::wstring &name,
+		const std::wstring *qualified, double value)
+	{
+		auto write = [&](GlobalVariables &globals) {
+			const auto found = FindGlobalMutable(globals, name, context.iniNamespace, qualified);
+			const auto &key = found == globals.values.end() ? name : found->first;
+			if (!globals.locked.empty() && globals.locked.count(key))
+				return;
+			if ((found == globals.values.end() || found->second != value) && globals.persistentKeys.count(key)) {
+				if (context.initializing)
+					globals.initializationPersistDirty = true;
+				else
+					MarkPersistChangedLocked();
+			}
+			if (found != globals.values.end()) {
+				found->second = value;
+				if (!context.initializing)
+					SyncFastSlotLocked(found->first, value);
+			} else {
+				globals.values.emplace(name, value);
+			}
+			if (!context.initializing) {
+				unsigned off = 0;
+				if (TryParseCanonicalFastIniParamOffset(key, &off))
+					SetIniParamFastUnchecked(off, static_cast<float>(value));
+			}
+		};
+		if (context.initializing) {
+			write(*context.initializing);
+			return;
+		}
+		std::lock_guard<std::mutex> lock(VariableStore::globalsMutex);
+		write(VariableStore::current);
+	}
+
+	static void SetCachedGlobal(ExpressionContext context, const std::wstring &name,
+		const std::wstring *qualified, const CachedGlobalSlot &cache, double value)
+	{
+		if (!context.initializing) {
+			if (auto *ft = GetThreadFastTable()) {
+				const size_t idx = ResolveFastSlot(*ft, name, context.iniNamespace, qualified, cache);
+				if (idx < ft->count) {
+					const auto fl = ft->flags[idx];
+					if (fl & FastGlobalTable::kLocked)
+						return;
+					if (!(fl & FastGlobalTable::kPersistent)) {
+						ft->values[idx].store(value, std::memory_order_relaxed);
+						return;
+					}
+					if (ft->values[idx].load(std::memory_order_relaxed) == value)
+						return;
+				}
+			}
+		}
+		SetPreparedGlobal(context, name, qualified, value);
 	}
 
 	static bool WritePoolVariable(const ExpressionContext &context, const std::wstring &poolName,
@@ -3099,6 +3652,7 @@ public:
 		if (it == globals.values.end() || it->second != value)
 			MarkPersistChangedLocked();
 		globals.values[fullKey] = value;
+		SyncFastSlotLocked(fullKey, value);
 	}
 
 	static void SetGlobal(const std::wstring &name, double value)
@@ -3111,6 +3665,11 @@ public:
 		if (out) {
 			std::lock_guard<std::mutex> lock(VariableStore::globalsMutex);
 			*out = VariableStore::current.values;
+			if (const auto &ft = VariableStore::fastTable) {
+				for (const auto &[k, idx] : ft->indexByName)
+					(*out)[k] = ft->values[idx].load(std::memory_order_relaxed);
+			}
+			VariableStore::fastIniParams.MergeIntoMap(*out);
 		}
 	}
 
@@ -3189,8 +3748,35 @@ public:
 			}
 		}
 		std::swap(live, globals);
+		VariableStore::fastIniParams.ResetFromGlobalsLocked(live);
+		VariableStore::poolGenerationAtomic.store(live.poolGeneration, std::memory_order_release);
 		++VariableStore::settingsRevision;
-		VariableStore::frameVariableReferenced.store(live.referencedFrameVariable, std::memory_order_release);
+		auto nextFast = std::make_shared<FastGlobalTable>();
+		nextFast->revision = VariableStore::fastRevision.load(std::memory_order_relaxed) + 1;
+		nextFast->count = live.values.size();
+		if (nextFast->count > 0) {
+			nextFast->values = std::make_unique<std::atomic<double>[]>(nextFast->count);
+			nextFast->flags.resize(nextFast->count, 0);
+			nextFast->indexByName.reserve(nextFast->count);
+			size_t idx = 0;
+			for (const auto &[k, v] : live.values) {
+				nextFast->values[idx].store(v, std::memory_order_relaxed);
+				std::uint8_t fl = 0;
+				if (!live.locked.empty() && live.locked.count(k))
+					fl |= FastGlobalTable::kLocked;
+				if (!live.persistentKeys.empty() && live.persistentKeys.count(k))
+					fl |= FastGlobalTable::kPersistent;
+				nextFast->flags[idx] = fl;
+				nextFast->indexByName.emplace(k, idx);
+				++idx;
+			}
+		}
+		VariableStore::fastTable = std::move(nextFast);
+		VariableStore::fastRevision.store(VariableStore::fastTable->revision, std::memory_order_release);
+		int frameVarMask = live.referencedFrameVariableMask;
+		if (live.referencedFrameVariable && frameVarMask == 0)
+			frameVarMask = kFrameVarAll;
+		VariableStore::frameVariableReferenced.store(frameVarMask, std::memory_order_release);
 		runtimeShortcuts.store(live.shortcuts, std::memory_order_release);
 		hasLockedGlobals.store(!live.locked.empty(), std::memory_order_release);
 		VariableStore::persistDirty.store(live.initializationPersistDirty, std::memory_order_release);
@@ -3412,6 +3998,22 @@ public:
 		WriteGlobalLocked(normalizedName, value);
 	}
 
+	static void SetGlobalsBatchIfChanged(const std::pair<const std::wstring *, double> *entries, size_t count)
+	{
+		if (!entries || !count)
+			return;
+		std::lock_guard<std::mutex> lock(VariableStore::globalsMutex);
+		auto &values = VariableStore::current.values;
+		for (size_t i = 0; i < count; ++i) {
+			const auto &key = *entries[i].first;
+			const double value = entries[i].second;
+			auto found = values.find(key);
+			if (found != values.end() && found->second == value)
+				continue;
+			WriteGlobalLocked(key, value);
+		}
+	}
+
 	static void ClearGlobals()
 	{
 		PublishGlobals({});
@@ -3427,6 +4029,9 @@ public:
 		auto [it, inserted] = globals.values.try_emplace(name, value);
 		const bool changed = inserted || it->second != value;
 		it->second = value;
+		SyncFastSlotLocked(name, value);
+		if (unsigned off = 0; TryParseCanonicalFastIniParamOffset(name, &off))
+			SetIniParamFastUnchecked(off, static_cast<float>(value));
 		if (changed && globals.persistentKeys.count(name))
 			MarkPersistChangedLocked();
 	}

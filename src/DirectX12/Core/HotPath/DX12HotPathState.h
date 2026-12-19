@@ -29,6 +29,16 @@ enum DX12ModHotPathFlagBits : UINT32
 };
 UINT32 DX12ModGetHotPathFlags();
 inline volatile LONG gHasActivePreSkinReplacement = 0;
+inline std::atomic<size_t> gDX12CachedTextureHashCount{0};
+
+inline bool DX12HasAnyCachedTextureHashes()
+{
+	return gDX12CachedTextureHashCount.load(std::memory_order_acquire) != 0;
+}
+bool DX12HasEagerTextureHashOverrides();
+bool DX12HasActiveTextureHashConsumer();
+uint32_t DX12GetDataCacheBindFlags();
+bool DX12HasActiveStaticIaReplacements();
 
 inline bool DX12HasActivePreSkinReplacement()
 {
@@ -104,6 +114,7 @@ public:
 	static constexpr UINT64 FLAG_AUGMENTED_ROOT = 1ull << 24;
 	static constexpr UINT64 FLAG_AUTO_CHECK_GRAPHICS = 1ull << 25;
 	static constexpr UINT64 FLAG_AUTO_CHECK_COMPUTE = 1ull << 26;
+	static constexpr UINT64 FLAG_BUFFER_CONTENT_CONSUMER = 1ull << 27;
 	// Odd epochs mean that the stage has been observed continuously since its last activation.
 	inline static std::atomic<UINT64> iaPropertyEpoch{};
 	inline static std::atomic<UINT64> srvPropertyEpoch[2]{};
@@ -114,7 +125,10 @@ public:
 		FLAG_FRAME_ANALYSIS_ACTIVE | FLAG_SHADER_DUMP_ACTIVE | FLAG_AUGMENTED_ROOT |
 		FLAG_AUTO_CHECK_GRAPHICS;
 	static constexpr UINT64 MASK_DISPATCH_WORK =
-		MASK_DRAW_WORK | FLAG_PRE_SKIN_PROBE | FLAG_AUTO_CHECK_COMPUTE;
+		FLAG_SHADER_OVERRIDES | FLAG_PRE_SKIN_PROBE |
+		FLAG_HUNT_ENABLED | FLAG_FRAME_ANALYSIS_ACTIVE |
+		FLAG_SHADER_DUMP_ACTIVE | FLAG_AUGMENTED_ROOT |
+		FLAG_AUTO_CHECK_COMPUTE;
 
 	class SourceState
 	{
@@ -143,6 +157,7 @@ public:
 		bool autoCheckGraphics = false;
 		bool autoCheckCompute = false;
 		bool trackImplicitIb = false;
+		bool bufferContentConsumer = false;
 
 		static SourceState Capture()
 		{
@@ -184,6 +199,9 @@ public:
 			state.trackImplicitIb = DX12HotPathState::trackImplicitIndexBuffers.load(std::memory_order_relaxed);
 			if (state.trackImplicitIb)
 				state.iaResidentState = true;
+			state.bufferContentConsumer =
+				DX12GetDataCacheBindFlags() != 0 ||
+				DX12HasActiveStaticIaReplacements();
 			return state;
 		}
 
@@ -240,6 +258,8 @@ public:
 				flags |= FLAG_AUTO_CHECK_GRAPHICS;
 			if (autoCheckCompute)
 				flags |= FLAG_AUTO_CHECK_COMPUTE;
+			if (bufferContentConsumer)
+				flags |= FLAG_BUFFER_CONTENT_CONSUMER;
 			// Nested writes and refs may use a table already tracked for another
 			// feature. They must not enable new hooks or native descriptor getters.
 			if (graphicsSrvProperty || drawSrvSlotReplacement || textureCapture ||
@@ -305,6 +325,7 @@ public:
 			FLAG_CUSTOM_COMPUTE | FLAG_DISPATCH_BINDINGS | FLAG_TEXTURE_CAPTURE |
 			FLAG_STORE_CBV | FLAG_LIVE_READBACK | FLAG_SKIN_PROBE |
 			FLAG_AUGMENTED_ROOT |
+			FLAG_AUTO_CHECK_GRAPHICS |
 			FLAG_FRAME_ANALYSIS_ACTIVE |
 			FLAG_SHADER_DUMP_ACTIVE);
 	}
@@ -354,6 +375,7 @@ public:
 			FLAG_PRE_SKIN_PROBE |
 			FLAG_PRE_SKIN_BINDING_TRACK |
 			FLAG_AUGMENTED_ROOT |
+			FLAG_AUTO_CHECK_COMPUTE |
 			FLAG_FRAME_ANALYSIS_ACTIVE |
 			FLAG_SHADER_DUMP_ACTIVE);
 	}
@@ -377,8 +399,20 @@ public:
 
 	static bool NeedsIaBufferContentTracking(UINT64 flags)
 	{
-		return HasAnyFlag(flags, FLAG_IA_RESIDENT_STATE) ||
-			trackRegionHashes.load(std::memory_order_relaxed);
+		// DX12HashIaBufferContentView is metadata-only and does not read
+		// gBufferContentByResource, so FLAG_IA_RESIDENT_STATE alone must not
+		// queue duplicate GPU->CPU readback copies on every CopyBufferRegion /
+		// CopyResource. Gate strictly on real buffer-content consumers.
+		if (HasAnyFlag(
+			flags,
+			FLAG_BUFFER_CONTENT_CONSUMER |
+			FLAG_HUNT_ENABLED |
+			FLAG_FRAME_ANALYSIS_ACTIVE |
+			FLAG_SHADER_DUMP_ACTIVE |
+			FLAG_LIVE_READBACK))
+			return true;
+		return trackRegionHashes.load(std::memory_order_relaxed) ||
+			DX12Mcp::Tracing.load(std::memory_order_relaxed);
 	}
 
 	static bool NeedsTextureHashTracking(UINT64 flags)
@@ -388,16 +422,25 @@ public:
 		// probing do not consume this cache. IA resident tracking only consumes
 		// buffer hashes through its separate gate. Including any of them here
 		// queues a top-mip GPU readback for every streamed texture upload.
-		return HasAnyFlag(
+		if (HasAnyFlag(
 			flags,
 			FLAG_HUNT_ENABLED |
 			FLAG_FRAME_ANALYSIS_ACTIVE |
 			FLAG_SHADER_DUMP_ACTIVE |
-			FLAG_SHADER_DESCRIPTOR_TRACK | FLAG_TEXTURE_FILTER_HASH |
-			FLAG_AUTO_CHECK_COMPUTE) ||
-			// With logical descriptors off, fixed slots use root layout and
-			// Mod resources. No rule can consume a native texture content hash.
-			(HasAnyFlag(flags, FLAG_DRAW_SRV_SLOT_REPLACEMENT) && DX12StageGates::CompleteLogicalViews());
+			FLAG_SHADER_DESCRIPTOR_TRACK |
+			FLAG_TEXTURE_FILTER_HASH |
+			FLAG_SKIN_PROBE |
+			FLAG_AUTO_CHECK_COMPUTE))
+			return true;
+		if (DX12HasEagerTextureHashOverrides())
+			return true;
+		// With logical descriptors off, fixed slots use root layout and
+		// Mod resources. Even with logical descriptors on, fixed-slot
+		// replacements only need copy tracking when a texture hash is wanted
+		// on demand or an existing cached hash must be invalidated.
+		return HasAnyFlag(flags, FLAG_DRAW_SRV_SLOT_REPLACEMENT) &&
+			DX12StageGates::CompleteLogicalViews() &&
+			DX12HasActiveTextureHashConsumer();
 	}
 
 	static bool NeedsBindingEventRecording(UINT64 flags)

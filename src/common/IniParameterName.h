@@ -16,7 +16,10 @@ inline bool ParseIniParameterName(const wchar_t *name, IniParameterName &result)
 {
 	if (!name || !*name)
 		return false;
-	const auto component = static_cast<wchar_t>(std::towlower(name[0]));
+	const wchar_t raw0 = name[0];
+	const wchar_t component = (raw0 >= L'A' && raw0 <= L'Z')
+		? static_cast<wchar_t>(raw0 + (L'a' - L'A'))
+		: ((raw0 < 128) ? raw0 : static_cast<wchar_t>(std::towlower(raw0)));
 	if (component != L'x' && component != L'y' && component != L'z' && component != L'w')
 		return false;
 	int parsed_index = 0;

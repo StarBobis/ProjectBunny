@@ -6,10 +6,28 @@
 #include <stdint.h>
 #include <cwctype>
 #include <string>
+#include <string_view>
 
 class MigotoIniCommandListUtils
 {
 public:
+	static wchar_t ToLowerChar(wchar_t ch)
+	{
+		return (ch >= L'A' && ch <= L'Z')
+			? static_cast<wchar_t>(ch + (L'a' - L'A'))
+			: ((ch < 128) ? ch : static_cast<wchar_t>(std::towlower(ch)));
+	}
+
+	static std::wstring_view TrimView(std::wstring_view value)
+	{
+		const wchar_t *spaces = L" \t\r\n";
+		size_t first = value.find_first_not_of(spaces);
+		if (first == std::wstring_view::npos)
+			return {};
+		size_t last = value.find_last_not_of(spaces);
+		return value.substr(first, last - first + 1);
+	}
+
 	static std::wstring Trim(const std::wstring &value)
 	{
 		const wchar_t *spaces = L" \t\r\n";
@@ -23,27 +41,39 @@ public:
 	static std::wstring ToLower(std::wstring value)
 	{
 		for (wchar_t &ch : value)
-			ch = static_cast<wchar_t>(std::towlower(ch));
+			ch = ToLowerChar(ch);
 		return value;
 	}
 
-	static bool StartsWithI(const std::wstring &value, const wchar_t *prefix)
+	static bool StartsWithI(std::wstring_view value, const wchar_t *prefix)
 	{
-		std::wstring lower = ToLower(value);
-		std::wstring lowerPrefix = ToLower(prefix ? std::wstring(prefix) : std::wstring());
-		return lower.rfind(lowerPrefix, 0) == 0;
+		if (!prefix)
+			return true;
+		std::wstring_view pref(prefix);
+		if (value.size() < pref.size())
+			return false;
+		for (size_t i = 0; i < pref.size(); ++i) {
+			if (ToLowerChar(value[i]) != ToLowerChar(pref[i]))
+				return false;
+		}
+		return true;
 	}
 
-	static bool StartsWithTokenI(const std::wstring &value, const wchar_t *prefix)
+	static bool StartsWithTokenI(std::wstring_view value, const wchar_t *prefix)
 	{
-		std::wstring lower = ToLower(Trim(value));
-		std::wstring lowerPrefix = ToLower(prefix ? std::wstring(prefix) : std::wstring());
-		return lower.rfind(lowerPrefix, 0) == 0;
+		return StartsWithI(TrimView(value), prefix);
 	}
 
-	static bool EqualsI(const std::wstring &value, const wchar_t *text)
+	static bool EqualsI(std::wstring_view value, const wchar_t *text)
 	{
-		return ToLower(value) == ToLower(text ? std::wstring(text) : std::wstring());
+		std::wstring_view rhs = text ? std::wstring_view(text) : std::wstring_view{};
+		if (value.size() != rhs.size())
+			return false;
+		for (size_t i = 0; i < value.size(); ++i) {
+			if (ToLowerChar(value[i]) != ToLowerChar(rhs[i]))
+				return false;
+		}
+		return true;
 	}
 
 	static bool IsExplicitCommandListSection(const std::wstring &section)
@@ -104,17 +134,17 @@ public:
 
 	static bool IsControlFlowRawLine(const std::wstring &rawLine)
 	{
-		std::wstring lower = ToLower(Trim(rawLine));
-		return lower == L"else" || lower == L"endif" ||
-			lower.rfind(L"if ", 0) == 0 ||
-			lower.rfind(L"elif ", 0) == 0 ||
-			lower.rfind(L"else if ", 0) == 0;
+		const std::wstring_view trimmed = TrimView(rawLine);
+		return EqualsI(trimmed, L"else") || EqualsI(trimmed, L"endif") ||
+			StartsWithI(trimmed, L"if ") ||
+			StartsWithI(trimmed, L"elif ") ||
+			StartsWithI(trimmed, L"else if ");
 	}
 
 	static bool IsVariableAssignmentKey(const std::wstring &value)
 	{
-		std::wstring lower = ToLower(Trim(value));
-		return !lower.empty() && lower[0] == L'$';
+		const std::wstring_view trimmed = TrimView(value);
+		return !trimmed.empty() && trimmed[0] == L'$';
 	}
 
 	static bool IsVariableDeclarationKey(const std::wstring &value)
@@ -146,7 +176,7 @@ public:
 
 	static bool IsResourceAssignmentKey(const std::wstring &value)
 	{
-		return StartsWithI(Trim(value), L"Resource");
+		return StartsWithI(TrimView(value), L"Resource");
 	}
 
 	static bool IsShaderConstantKey(const std::wstring &value)
@@ -157,9 +187,9 @@ public:
 
 	static bool IsRenderStateKey(const std::wstring &value)
 	{
-		std::wstring lower = ToLower(Trim(value));
-		return lower == L"blend" || lower == L"cull" || lower == L"topology" ||
-			lower == L"depth" || lower == L"stencil" ||
-			(lower.size() >= 2 && lower[0] == L'o' && lower[1] >= L'0' && lower[1] <= L'9');
+		const std::wstring_view trimmed = TrimView(value);
+		return EqualsI(trimmed, L"blend") || EqualsI(trimmed, L"cull") || EqualsI(trimmed, L"topology") ||
+			EqualsI(trimmed, L"depth") || EqualsI(trimmed, L"stencil") ||
+			(trimmed.size() >= 2 && ToLowerChar(trimmed[0]) == L'o' && trimmed[1] >= L'0' && trimmed[1] <= L'9');
 	}
 };

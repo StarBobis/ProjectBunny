@@ -2,6 +2,8 @@
 
 #include <Windows.h>
 
+#include <algorithm>
+#include <cstdint>
 #include <cwctype>
 #include <sstream>
 #include <string>
@@ -66,6 +68,7 @@ public:
 		bool wasDown = false;
 		bool physicalDown = false;
 		bool injectedDown = false;
+		bool deliveredDown = false;
 		migoto::InputDelayState delayState;
 	};
 
@@ -79,8 +82,30 @@ public:
 
 	struct FrameState
 	{
+		struct IdleIndex
+		{
+			struct CondGuardVk
+			{
+				int vk = -1;
+				std::wstring varName;
+				std::wstring qualifiedName;
+				size_t fastSlot = MigotoCommandVmUtils::CachedGlobalSlot::kUnresolved;
+			};
+			const void *bindingsData = nullptr;
+			size_t bindingsCount = 0;
+			uintptr_t frontTriggers = 0;
+			uintptr_t backTriggers = 0;
+			std::uint64_t resolvedFastRevision = 0;
+			bool built = false;
+			bool hasUnguardedTrigger = false;
+			bool anyTriggerActive = true;
+			std::vector<int> guardVks;
+			std::vector<CondGuardVk> condGuardVks;
+		};
+
 		std::map<std::wstring, migoto::OverrideTransitionValue> pending;
 		std::map<std::wstring, migoto::OverrideSavedValue> saves;
+		IdleIndex idleIndex;
 
 		ULONGLONG lastTick = 0;
 
@@ -261,6 +286,7 @@ public:
 			bool haveCondition = false;
 			bool usesWindowSnapshot = false;
 			std::unordered_set<std::wstring> seenVariables;
+			int frameVarMask = 0;
 			for (const IniEntry &entry : section.entries) {
 				if (!entry.hasEquals)
 					continue;
@@ -273,7 +299,7 @@ public:
 					binding.conditionNamespace = entry.iniNamespace;
 					binding.condition = IniDocumentText::ToLower(value);
 					auto validate = [&](std::wstring &condition) {
-						if (!condition.empty() && !MigotoCommandVmUtils::ValidKeyCondition(condition, entry.iniNamespace, usesWindowSnapshot, declaredGlobals)) {
+						if (!condition.empty() && !MigotoCommandVmUtils::ValidKeyCondition(condition, entry.iniNamespace, usesWindowSnapshot, declaredGlobals, &frameVarMask)) {
 							if (warnings)
 								warnings->push_back(section.name + L": invalid condition: " + condition);
 							condition.clear();
@@ -353,7 +379,8 @@ public:
 			auto &triggers = binding.triggers;
 			if (!triggers.empty()) {
 				if (usesWindowSnapshot)
-					MigotoCommandVmUtils::VariableStore::frameVariableReferenced.store(1, std::memory_order_release);
+					MigotoCommandVmUtils::VariableStore::frameVariableReferenced.fetch_or(
+						frameVarMask ? frameVarMask : MigotoCommandVmUtils::kFrameVarAll, std::memory_order_release);
 				// DX11 registers all cycle-back callbacks before forward callbacks.
 				if (binding.type == BindingType::Cycle)
 					std::stable_partition(triggers.begin(), triggers.end(), [](const Trigger &t) { return t.reverse; });
@@ -375,34 +402,301 @@ public:
 		}
 	}
 
+	static bool IsModifierVk(int vk)
+	{
+		return vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL ||
+			vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT ||
+			vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU ||
+			vk == VK_LWIN || vk == VK_RWIN;
+	}
+
+	static std::wstring NormalizeChordSeparators(const std::wstring &text)
+	{
+		std::wstring result;
+		bool space = false;
+		for (const auto c : text) {
+			if (std::iswspace(c)) {
+				space = true;
+				continue;
+			}
+			if (space && !result.empty() && result.back() != L'>' && c != L'>')
+				result += L' ';
+			result += c;
+			space = false;
+		}
+		return result;
+	}
+
+	// Returns a positive keyboard VK that MUST be down for this chord to be active,
+	// preferring a non-modifier VK so held game modifiers do not wake the slow scan.
+	// Returns -1 for pure-gamepad, inverted-only, or empty chords.
+	static int FindGuardVk(const std::wstring &text)
+	{
+		if (text.empty())
+			return -1;
+		int preferred = -1;
+		int fallback = -1;
+		auto accept = [&](const wchar_t *token) -> bool {
+			bool inverted = false;
+			int vk = migoto::ParseKeyboardButton(token, inverted);
+			const wchar_t *name = inverted ? token + 3 : token;
+			if (vk < 0 && !_wcsnicmp(name, L"VK_", 3)) {
+				name += 3;
+				vk = ParseVKey(name);
+			}
+			if (vk < 0 && !_wcsicmp(name, L"esc"))
+				vk = VK_ESCAPE;
+			if (vk >= 0) {
+				if (!inverted) {
+					if (!IsModifierVk(vk) && preferred < 0)
+						preferred = vk;
+					if (fallback < 0)
+						fallback = vk;
+				}
+				return true;
+			}
+			migoto::XInputButtonBinding pad;
+			return pad.Parse(token);
+		};
+		if (!accept(text.c_str())) {
+			preferred = -1;
+			fallback = -1;
+			if (!migoto::VisitInputChord(NormalizeChordSeparators(text).c_str(), accept))
+				return -1;
+		}
+		return preferred >= 0 ? preferred : fallback;
+	}
+
+	// Extracts a required non-zero global variable from a top-level conjunction condition
+	// (e.g. "$active == 1", "$active > 0", "$active == 1 && $menu == 1"). Returns false if
+	// the condition has top-level `||` or no simple positive `$var` conjunct.
+	static bool ExtractRequiredNonZeroGlobal(const std::wstring &condition, const std::wstring &iniNamespace,
+		std::wstring &outName, std::wstring &outQualified)
+	{
+		if (condition.empty())
+			return false;
+		// Reject any top-level `||` or `!` wrapping the expression.
+		int parenDepth = 0;
+		std::vector<std::wstring_view> terms;
+		size_t termStart = 0;
+		for (size_t i = 0; i < condition.size(); ++i) {
+			const wchar_t ch = condition[i];
+			if (ch == L'(')
+				++parenDepth;
+			else if (ch == L')') {
+				if (parenDepth == 0)
+					return false;
+				--parenDepth;
+			} else if (parenDepth == 0 && i + 1 < condition.size()) {
+				if (ch == L'|' && condition[i + 1] == L'|')
+					return false;
+				if (ch == L'&' && condition[i + 1] == L'&') {
+					terms.push_back(std::wstring_view(condition).substr(termStart, i - termStart));
+					++i;
+					termStart = i + 1;
+				}
+			}
+		}
+		if (parenDepth != 0)
+			return false;
+		terms.push_back(std::wstring_view(condition).substr(termStart));
+
+		auto trimView = [](std::wstring_view sv) {
+			while (!sv.empty() && iswspace(sv.front()))
+				sv.remove_prefix(1);
+			while (!sv.empty() && iswspace(sv.back()))
+				sv.remove_suffix(1);
+			return sv;
+		};
+		for (auto term : terms) {
+			term = trimView(term);
+			while (term.size() >= 2 && term.front() == L'(' && term.back() == L')') {
+				int d = 0;
+				bool wrapsAll = true;
+				for (size_t k = 0; k + 1 < term.size(); ++k) {
+					if (term[k] == L'(') ++d;
+					else if (term[k] == L')') --d;
+					if (d == 0) { wrapsAll = false; break; }
+				}
+				if (!wrapsAll)
+					break;
+				term = trimView(term.substr(1, term.size() - 2));
+			}
+			if (term.size() < 2 || term.front() != L'$')
+				continue;
+			const size_t varEnd = migoto::VariableTokenEnd(term, 1, true);
+			if (varEnd <= 1)
+				continue;
+			const std::wstring_view rest = trimView(term.substr(varEnd));
+			bool requiresNonZero = false;
+			if (rest.empty()) {
+				requiresNonZero = true;
+			} else if (rest.starts_with(L"==") || rest.starts_with(L"!=") || rest.starts_with(L">=") || rest.starts_with(L">")) {
+				const size_t opLen = (rest.size() >= 2 && rest[1] == L'=') ? 2 : 1;
+				const std::wstring_view rhs = trimView(rest.substr(opLen));
+				float val = 0.0f;
+				size_t numLen = 0;
+				if (!rhs.empty() && (iswdigit(rhs.front()) || rhs.front() == L'.') &&
+					migoto::ReadExpressionNumber(rhs, val, numLen, true) && numLen == rhs.size()) {
+					if (rest.starts_with(L"=="))
+						requiresNonZero = (val != 0.0f);
+					else if (rest.starts_with(L"!="))
+						requiresNonZero = (val == 0.0f);
+					else if (rest.starts_with(L">="))
+						requiresNonZero = (val > 0.0f);
+					else if (rest.starts_with(L">"))
+						requiresNonZero = (val >= 0.0f);
+				}
+			}
+			if (requiresNonZero) {
+				std::wstring lower = IniDocumentText::ToLower(std::wstring(term.substr(0, varEnd)));
+				if (lower.find(L'[') != std::wstring::npos)
+					continue;
+				outName = lower;
+				outQualified = (lower.size() > 1 && lower[1] != L'\\' && !iniNamespace.empty())
+					? migoto::NamespacedVariable(lower, iniNamespace)
+					: std::wstring{};
+				return true;
+			}
+		}
+		return false;
+	}
+
+	static void EnsureIdleIndex(const std::vector<Binding> &bindings, FrameState &state)
+	{
+		auto &idx = state.idleIndex;
+		const uintptr_t frontTriggers = bindings.empty() ? 0 : reinterpret_cast<uintptr_t>(bindings.front().triggers.data());
+		const uintptr_t backTriggers = bindings.empty() ? 0 : reinterpret_cast<uintptr_t>(bindings.back().triggers.data());
+		if (idx.built && idx.bindingsData == bindings.data() && idx.bindingsCount == bindings.size() &&
+			idx.frontTriggers == frontTriggers && idx.backTriggers == backTriggers)
+			return;
+		idx.bindingsData = bindings.data();
+		idx.bindingsCount = bindings.size();
+		idx.frontTriggers = frontTriggers;
+		idx.backTriggers = backTriggers;
+		idx.resolvedFastRevision = 0;
+		idx.built = true;
+		idx.hasUnguardedTrigger = false;
+		idx.anyTriggerActive = false;
+		idx.guardVks.clear();
+		idx.condGuardVks.clear();
+		for (const Binding &binding : bindings) {
+			std::wstring condVar, condQual;
+			// Delay-armed keys must start their press/release timer even while condition is false.
+			const bool hasCondGuard =
+				binding.delays.press == 0 && binding.delays.release == 0 &&
+				ExtractRequiredNonZeroGlobal(binding.condition, binding.conditionNamespace, condVar, condQual);
+			for (const Trigger &trigger : binding.triggers) {
+				if (trigger.wasDown || trigger.physicalDown || trigger.injectedDown || trigger.deliveredDown)
+					idx.anyTriggerActive = true;
+				const int guard = FindGuardVk(trigger.text);
+				if (guard < 0)
+					idx.hasUnguardedTrigger = true;
+				else if (!hasCondGuard)
+					idx.guardVks.push_back(guard);
+				else
+					idx.condGuardVks.push_back({guard, condVar, condQual, MigotoCommandVmUtils::CachedGlobalSlot::kUnresolved});
+			}
+		}
+		std::sort(idx.guardVks.begin(), idx.guardVks.end());
+		idx.guardVks.erase(std::unique(idx.guardVks.begin(), idx.guardVks.end()), idx.guardVks.end());
+		// Remove conditional entries whose VK is already unconditionally polled.
+		std::erase_if(idx.condGuardVks, [&](const auto &e) {
+			return std::binary_search(idx.guardVks.begin(), idx.guardVks.end(), e.vk);
+		});
+		std::sort(idx.condGuardVks.begin(), idx.condGuardVks.end(), [](const auto &a, const auto &b) {
+			return std::tie(a.vk, a.qualifiedName, a.varName) < std::tie(b.vk, b.qualifiedName, b.varName);
+		});
+		idx.condGuardVks.erase(std::unique(idx.condGuardVks.begin(), idx.condGuardVks.end(),
+			[](const auto &a, const auto &b) {
+				return a.vk == b.vk && a.varName == b.varName && a.qualifiedName == b.qualifiedName;
+			}), idx.condGuardVks.end());
+	}
+
 	template <class ReadKey, class Run, class Clock = decltype(&GetTickCount64), class BeforeTransitions = std::nullptr_t>
 	static void ProcessBindings(std::vector<Binding> &bindings, FrameState &state,
 		ReadKey read, const migoto::XInputSnapshot &controllers, Run run, Clock clock = GetTickCount64,
 		migoto::InputDisableScope blocked = migoto::InputDisableScope::NONE, BeforeTransitions beforeTransitions = nullptr,
-		bool optimizeDispatch = true)
+		bool optimizeDispatch = true,
+		const migoto::VirtualKeySnapshot *initialKeyboard = nullptr)
 	{
 		std::vector<const std::wstring *> post;
-		migoto::VirtualKeySnapshot keyboard;
-		auto downKey = [&](int vk) {
-			if (optimizeDispatch)
-				return ReadCombinedKey(keyboard, read, vk);
-			if (read(vk))
-				return true;
-			switch (vk) {
-			case VK_CONTROL: return read(VK_LCONTROL) || read(VK_RCONTROL);
-			case VK_SHIFT: return read(VK_LSHIFT) || read(VK_RSHIFT);
-			case VK_MENU: return read(VK_LMENU) || read(VK_RMENU);
-			default: return false;
+		if (!bindings.empty()) {
+			EnsureIdleIndex(bindings, state);
+			auto &idx = state.idleIndex;
+			migoto::VirtualKeySnapshot keyboard = (optimizeDispatch && initialKeyboard) ? *initialKeyboard : migoto::VirtualKeySnapshot{};
+			auto downKey = [&](int vk) {
+				if (optimizeDispatch)
+					return ReadCombinedKey(keyboard, read, vk);
+				if (read(vk))
+					return true;
+				switch (vk) {
+				case VK_CONTROL: return read(VK_LCONTROL) || read(VK_RCONTROL);
+				case VK_SHIFT: return read(VK_LSHIFT) || read(VK_RSHIFT);
+				case VK_MENU: return read(VK_LMENU) || read(VK_RMENU);
+				default: return false;
+				}
+			};
+			bool skipScan = optimizeDispatch && blocked == migoto::InputDisableScope::NONE &&
+				!idx.hasUnguardedTrigger && !idx.anyTriggerActive;
+			if (skipScan) {
+				for (const int vk : idx.guardVks) {
+					if (downKey(vk)) {
+						skipScan = false;
+						break;
+					}
+				}
+				if (skipScan && !idx.condGuardVks.empty()) {
+					const auto *ft = MigotoCommandVmUtils::GetThreadFastTable();
+					if (ft && idx.resolvedFastRevision != ft->revision) {
+						idx.resolvedFastRevision = ft->revision;
+						for (auto &e : idx.condGuardVks) {
+							e.fastSlot = MigotoCommandVmUtils::CachedGlobalSlot::kUnresolved;
+							if (!e.qualifiedName.empty()) {
+								if (const auto it = ft->indexByName.find(e.qualifiedName); it != ft->indexByName.end())
+									e.fastSlot = it->second;
+							}
+							if (e.fastSlot == MigotoCommandVmUtils::CachedGlobalSlot::kUnresolved) {
+								if (const auto it = ft->indexByName.find(e.varName); it != ft->indexByName.end())
+									e.fastSlot = it->second;
+							}
+						}
+					}
+					for (const auto &e : idx.condGuardVks) {
+						if (ft && e.fastSlot < ft->count &&
+							ft->values[e.fastSlot].load(std::memory_order_relaxed) == 0.0)
+							continue;
+						if (downKey(e.vk)) {
+							skipScan = false;
+							break;
+						}
+					}
+				}
 			}
-		};
-		for (Binding &binding : bindings) {
-			if (migoto::InputBindingSuppressed(blocked, binding.inputScope))
-				continue;
-			for (Trigger &trigger : binding.triggers) {
-				trigger.physicalDown = trigger.combination.Active(downKey, controllers);
-				const bool down = trigger.physicalDown || trigger.injectedDown;
-				if (trigger.delayState.EventDue(down, trigger.wasDown, binding.delays, clock))
-					ApplyTrigger(binding, trigger, state, down, run, clock, post);
+			if (!skipScan) {
+				bool stillActive = false;
+				for (Binding &binding : bindings) {
+					if (migoto::InputBindingSuppressed(blocked, binding.inputScope)) {
+						for (const Trigger &trigger : binding.triggers) {
+							if (trigger.wasDown || trigger.physicalDown || trigger.injectedDown || trigger.deliveredDown) {
+								stillActive = true;
+								break;
+							}
+						}
+						continue;
+					}
+					for (Trigger &trigger : binding.triggers) {
+						trigger.physicalDown = trigger.combination.Active(downKey, controllers);
+						const bool down = trigger.physicalDown || trigger.injectedDown;
+						if (trigger.delayState.EventDue(down, trigger.wasDown, binding.delays, clock)) {
+							trigger.deliveredDown = down;
+							ApplyTrigger(binding, trigger, state, down, run, clock, post);
+						}
+						if (down || trigger.wasDown || trigger.deliveredDown)
+							stillActive = true;
+					}
+				}
+				idx.anyTriggerActive = stillActive;
 			}
 		}
 		if constexpr (!std::is_same_v<BeforeTransitions, std::nullptr_t>)
@@ -418,10 +712,12 @@ public:
 	{
 		const bool down = pressed || trigger.physicalDown;
 		trigger.injectedDown = pressed;
+		state.idleIndex.anyTriggerActive = true;
 		// Injection delivers an immediate edge. The next physical poll must
 		// observe that delivery, including when both input sources are held.
 		if (down == trigger.wasDown || !trigger.delayState.EventDue(down, trigger.wasDown, {}, GetTickCount64))
 			return;
+		trigger.deliveredDown = down;
 		std::vector<const std::wstring *> post;
 		ApplyTrigger(binding, trigger, state, down, run, GetTickCount64, post);
 		if (!state.pending.empty())

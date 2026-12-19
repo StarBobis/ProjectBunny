@@ -541,17 +541,25 @@ bool RunResolvedPhasedCommandList(Lists &lists, Body &commands, bool post, const
 			body.branchLocals.SaveOpen(body.vm);
 		return false;
 	};
+	auto bindPrepare = [&]() {
+		if constexpr (requires { prepare.Bind(commands, post); })
+			return prepare.Bind(commands, post);
+		else
+			return [&](MigotoCommandVmUtils::State &vm, size_t &index, const CommandListAction &action) {
+				return prepare(commands, post, vm, index, action);
+			};
+	};
+	auto runPrepared = bindPrepare();
 	for (size_t index = 0; index < actions.size(); ++index) {
 		const auto &action = actions[index];
 		if (body.branchLocals.HandleAction(body.vm, action, post))
 			continue;
-		if (prepare(commands, post, body.vm, index, action))
-			continue;
 		LARGE_INTEGER cmdStart{};
-		if (profileCommands)
-			QueryPerformanceCounter(&cmdStart);
 		if (action.kind == CommandListActionKind::ControlFlow) {
-			body.vm.ApplyControlFlow(action.rawLine.empty() ? action.key : action.rawLine, action.iniNamespace);
+			if (profileCommands)
+				QueryPerformanceCounter(&cmdStart);
+			if (!runPrepared(body.vm, index, action))
+				body.vm.ApplyControlFlow(action.rawLine.empty() ? action.key : action.rawLine, action.iniNamespace);
 			if (profileCommands) {
 				DX12ProfilingHud::RecordCommandSample(commands.sectionName,
 					action.rawLine.empty() ? action.key : action.rawLine,
@@ -561,6 +569,16 @@ bool RunResolvedPhasedCommandList(Lists &lists, Body &commands, bool post, const
 		}
 		if (!body.vm.Active())
 			continue;
+		if (profileCommands)
+			QueryPerformanceCounter(&cmdStart);
+		if (runPrepared(body.vm, index, action)) {
+			if (profileCommands) {
+				DX12ProfilingHud::RecordCommandSample(commands.sectionName,
+					action.rawLine.empty() ? action.key : action.rawLine,
+					DX12ProfilingHud::ElapsedUs(cmdStart), post);
+			}
+			continue;
+		}
 		if (action.kind == CommandListActionKind::HandlingAbort) {
 			if (profileCommands) {
 				DX12ProfilingHud::RecordCommandSample(commands.sectionName,

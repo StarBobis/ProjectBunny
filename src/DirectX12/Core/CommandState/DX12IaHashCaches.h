@@ -58,6 +58,7 @@ public:
 	bool hasIndexBuffer = false;
 	uint32_t indexHash = 0;
 	D3D12_INDEX_BUFFER_VIEW indexView = {};
+	uint64_t vb0PreSkinProducerTag = 0;
 	std::vector<DX12IaBufferHash> vertexBuffers;
 };
 
@@ -177,6 +178,7 @@ public:
 	UINT firstVertex = 0;
 	UINT firstIndex = 0;
 	INT baseVertex = 0;
+	uint64_t vb0PreSkinProducerTag = 0;
 
 	__forceinline bool operator==(const DX12IaHashStateCacheKey &other) const
 	{
@@ -191,7 +193,8 @@ public:
 			indexCount == other.indexCount &&
 			firstVertex == other.firstVertex &&
 			firstIndex == other.firstIndex &&
-			baseVertex == other.baseVertex;
+			baseVertex == other.baseVertex &&
+			vb0PreSkinProducerTag == other.vb0PreSkinProducerTag;
 	}
 };
 
@@ -220,6 +223,7 @@ public:
 		hash = Combine(hash, key.firstVertex);
 		hash = Combine(hash, key.firstIndex);
 		hash = Combine(hash, static_cast<UINT64>(static_cast<INT64>(key.baseVertex)));
+		hash = Combine(hash, key.vb0PreSkinProducerTag);
 		return hash;
 	}
 };
@@ -968,11 +972,11 @@ public:
 			return reject(MissReason::PipelineState);
 		if (reloadGeneration != currentReloadGeneration)
 			return reject(MissReason::ReloadGeneration);
+		if (preSkinGeneration != currentPreSkinGeneration)
+			return reject(MissReason::PreSkinGeneration);
 		if (compareDescriptorState) {
 			if (graphicsDescriptorQuerySerial != currentGraphicsDescriptorQuerySerial)
 				return reject(MissReason::DescriptorQuerySerial);
-			if (preSkinGeneration != currentPreSkinGeneration)
-				return reject(MissReason::PreSkinGeneration);
 			if (cbvSrvUavHeap != currentHeap)
 				return reject(MissReason::Heap);
 			if (cbvSrvUavHeapVersion != currentHeapVersion)

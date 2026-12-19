@@ -12,6 +12,7 @@
 
 #include <d3dcompiler.h>
 
+#include <algorithm>
 #include <climits>
 #include <condition_variable>
 #include <limits>
@@ -19,22 +20,29 @@
 #include <mutex>
 #include <thread>
 
+bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
+	const DX12SimulateContext &runtime, const DrawCallParameters &call,
+	DX12ModIaReplacement *&replacementOut, bool *matchedIndependentNoEffectOut);
+
 class DX12DrawHookFlow
 {
 public:
 	static bool CanForwardBoundIndexedDraw(
 		const DX12SimulateContext *state, UINT64 flags, UINT count, UINT first)
 	{
-		if (!state || first || !count || !state->ia.indexCandidateAbsent ||
+		if (!state || !count || !state->ia.indexCandidateAbsent ||
 			(state->boundReplacement && state->boundReplacement->augmentedRootSignature) ||
 			DX12ModMayHaveIndependentIndexedDraw(first, count))
 			return false;
 		constexpr UINT64 blocked = DX12HotPathState::FLAG_HUNT_ENABLED |
 			DX12HotPathState::FLAG_FRAME_ANALYSIS_ACTIVE | DX12HotPathState::FLAG_SHADER_DUMP_ACTIVE |
-			DX12HotPathState::FLAG_LIVE_READBACK | DX12HotPathState::FLAG_PRESENT_REPLACEMENT |
+			DX12HotPathState::FLAG_LIVE_READBACK |
 			DX12HotPathState::FLAG_DRAWSRV_PENDING_RESTORE | DX12HotPathState::FLAG_AUTO_CHECK_GRAPHICS;
 		if ((flags & blocked) || !(flags & DX12HotPathState::FLAG_SHADER_OVERRIDES) ||
 			DX12FrameAnalysisState::IsCaptureRequested() || DX12IaReplacementDrawScope::IsExecuting())
+			return false;
+		if ((flags & DX12HotPathState::FLAG_PRESENT_REPLACEMENT) &&
+			DX12ModPresentReplacementPendingForCurrentPresent())
 			return false;
 		if (DX12HotPathState::trackImplicitIndexBuffers.load(std::memory_order_relaxed) &&
 			state->ia.hasIndexBuffer && !state->ia.indexBufferExplicit)
@@ -51,8 +59,8 @@ public:
 			ia.indexBufferHashResolveGeneration != DX12GetIaHashResolveGeneration())
 			return false;
 
-		// A subrange can have its own override even when the whole-view hash
-		// misses. Let the existing draw matcher resolve those draws.
+		if (first)
+			return false;
 		const auto format = ia.indexBuffer.Format;
 		if (format != DXGI_FORMAT_R16_UINT && format != DXGI_FORMAT_R32_UINT)
 			return false;
@@ -338,11 +346,13 @@ public:
 		if (runtimeState &&
 		    (flagsWord & DX12HotPathState::FLAG_PRESENT_REPLACEMENT))
 			DX12IaReplacementExecutor::ExecutePresent(commandList, *runtimeState, callbacks);
+		bool matchedIndependentNoEffect = false;
 		if (runtimeState && draw.indexed && DX12ModMayHaveIndependentIndexedDraw(draw.firstIndex, draw.indexCount)) {
-			std::optional<DX12ModIaReplacement> replacement;
-			if (DX12ModPrepareIndependentIndexedDraw(commandList, *runtimeState, draw.Parameters(), replacement)) {
+			DX12ModIaReplacement *replacement = nullptr;
+			if (DX12ModPrepareIndependentIndexedDraw(
+					commandList, *runtimeState, draw.Parameters(), replacement, &matchedIndependentNoEffect)) {
 				if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawApply) ||
-					!DX12IaReplacementExecutor::ApplyAndExecute(commandList, draw, {}, &*replacement, *runtimeState, callbacks)) {
+					!DX12IaReplacementExecutor::ApplyAndExecute(commandList, draw, {}, replacement, *runtimeState, callbacks)) {
 					if ((flagsWord & DX12HotPathState::FLAG_FRAME_ANALYSIS_ACTIVE) &&
 						DX12FrameAnalysisState::IsCapturing() &&
 						(DX12AnalysisOptions::CurrentCallOptionsFast() & DX12AnalysisOptions::ClearRt)) {
@@ -354,11 +364,55 @@ public:
 				return;
 			}
 		}
-		if (runtimeState &&
-		    DX12IaReplacementExecutor::HandleDrawOverrides(
-				commandList, draw, *runtimeState, callbacks,
-				residentDrawDecision, flagsWord))
-			return;
+		if (runtimeState) {
+			const bool activeShaderOverrides =
+				(flagsWord & DX12HotPathState::FLAG_SHADER_OVERRIDES) != 0;
+			const DX12CompiledDrawDecision *decision = residentDrawDecision;
+			if (!decision) {
+				if (runtimeState->drawDecision.resolved &&
+					runtimeState->drawDecision.pipelineState == runtimeState->pipelineState &&
+					runtimeState->drawDecision.reloadGeneration == DX12ModGetReloadGenerationFast() &&
+					runtimeState->drawDecision.hasActiveShaderOverrides == activeShaderOverrides) {
+					decision = &runtimeState->drawDecision;
+				} else {
+					decision = DX12CommandListRuntime::EnsureDrawDecision(
+						const_cast<DX12SimulateContext *>(runtimeState), activeShaderOverrides);
+				}
+			}
+			bool noNonIndependentIbMatch = false;
+			if (matchedIndependentNoEffect && decision &&
+				decision->kind == DX12CompiledDrawDecisionKind::NeedsIaHash &&
+				decision->indexedDrawCandidates && !decision->staticReplacementReady &&
+				!decision->hasShaderOverrideSkip && !decision->indirectDraw &&
+				runtimeState->ia.indexBufferHashValid) {
+				const auto &snap = CommandExecutionRuntimeSnapshotTlsRef();
+				if (snap && !snap->hasBufferDimensionRules) {
+					const auto &cands = *decision->indexedDrawCandidates;
+					noNonIndependentIbMatch = !std::binary_search(
+						cands.begin(), cands.end(), runtimeState->ia.indexBufferHash);
+				}
+			}
+			const bool skipOverrides = decision &&
+				!(flagsWord & (DX12HotPathState::FLAG_DRAWSRV_PENDING_RESTORE |
+					DX12HotPathState::FLAG_HUNT_ENABLED |
+					DX12HotPathState::FLAG_FRAME_ANALYSIS_ACTIVE |
+					DX12HotPathState::FLAG_SHADER_DUMP_ACTIVE |
+					DX12HotPathState::FLAG_SHADER_DESCRIPTOR_TRACK |
+					DX12HotPathState::FLAG_LIVE_READBACK |
+					DX12HotPathState::FLAG_AUTO_CHECK_GRAPHICS)) &&
+				!runtimeState->ia.indexBufferStaticReplaced &&
+				!runtimeState->ia.vertexBufferStaticReplacedMask &&
+				!runtimeState->staticTemplateIaApplied &&
+				(decision->kind == DX12CompiledDrawDecisionKind::NoopNeverMatches ||
+					(decision->kind == DX12CompiledDrawDecisionKind::NeedsIaHash &&
+						decision->indexedDrawCandidates && !decision->staticReplacementReady &&
+						(!draw.indexed || decision->indexedDrawCandidates->empty() || noNonIndependentIbMatch)));
+			if (!skipOverrides &&
+				DX12IaReplacementExecutor::HandleDrawOverrides(
+					commandList, draw, *runtimeState, callbacks,
+					decision, flagsWord))
+				return;
+		}
 		if ((flagsWord & DX12HotPathState::FLAG_FRAME_ANALYSIS_ACTIVE) &&
 			DX12FrameAnalysisState::IsCapturing() &&
 			(DX12AnalysisOptions::CurrentCallOptionsFast() & DX12AnalysisOptions::ClearRt)) {
