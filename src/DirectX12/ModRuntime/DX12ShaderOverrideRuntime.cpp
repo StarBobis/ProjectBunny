@@ -2958,7 +2958,10 @@ void DX12CommandListExecutor::RunDynamicDrawPhase(const Bunny::DynamicShaderDraw
 					std::swap(mVm, caller);
 					return completed;
 				}
-				if (spec->second.inlineGraphics && spec->second.hasStage[0] && spec->second.hasStage[4]) {
+				const bool inlineHasOutputStages = spec->second.hasStage[0] &&
+					((spec->second.hasStage[4] && _wcsicmp(spec->second.stageFiles[4].c_str(), L"null") != 0) ||
+					 spec->second.depthEnable.value_or(false) || spec->second.stencilEnable.value_or(false));
+				if (spec->second.inlineGraphics && inlineHasOutputStages) {
 					std::swap(mVm, caller);
 					const bool recorded = RecordInlineGraphicsElement(*config, spec->second);
 					std::swap(mVm, caller);

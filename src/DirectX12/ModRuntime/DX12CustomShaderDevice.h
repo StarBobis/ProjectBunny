@@ -432,7 +432,7 @@ public:
 		if (!set)
 			return {};
 
-		const bool needsRootConstants = spec.inlineGraphics || spec.rootConstMask != 0;
+		const bool needsRootConstants = spec.rootConstMask != 0;
 		PipelineKey key{};
 		key.section = spec.section;
 		key.rtvFormat = numRenderTargets > 0 ? rtvFormats[0] : DXGI_FORMAT_UNKNOWN;

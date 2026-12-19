@@ -11136,6 +11136,327 @@ void TestH735GeneralizedCustomShaderAndMixedComputeParity(IDXGIFactory4 *factory
 	std::printf("PASS parity-h7-35-generalized-customshader-and-mixed-compute\n");
 }
 
+void TestH736InlineCustomDrawParity(ID3D12Device *device)
+{
+	H7GpuContext ctx(device);
+	const auto dir = std::filesystem::temp_directory_path() / "pb_dx12_h7_36_inline_draw";
+	std::error_code ec;
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+	const auto iniPath = dir / "d3dx.ini";
+
+	WriteH7TextFile(dir / L"fs_vs.hlsl",
+		"float4 main(uint id : SV_VertexID) : SV_Position {\n"
+		"  float2 p[3] = { float2(-1,-1), float2(-1,3), float2(3,-1) };\n"
+		"  return float4(p[id], 0.5, 1.0);\n"
+		"}\n");
+	WriteH7TextFile(dir / L"rich_ps.hlsl",
+		"Texture1D<float4> IniParams : register(t120);\n"
+		"cbuffer Cb0 : register(b0) { float4 cval; };\n"
+		"RWStructuredBuffer<uint> outUav : register(u0);\n"
+		"float4 main(float4 pos : SV_Position) : SV_Target0 {\n"
+		"  if (pos.x < 1.0 && pos.y < 1.0) outUav[0] = 0x12345678u;\n"
+		"  float x = IniParams.Load(int2(0, 0)).x;\n"
+		"  return float4(x, cval.g, cval.b, 1.0);\n"
+		"}\n");
+	WriteH7TextFile(dir / L"mrt_ps.hlsl",
+		"struct Out { float4 c0 : SV_Target0; float4 c1 : SV_Target1; };\n"
+		"Out main() {\n"
+		"  Out o;\n"
+		"  o.c0 = float4(1.0, 0.0, 0.0, 1.0);\n"
+		"  o.c1 = float4(0.0, 0.0, 1.0, 1.0);\n"
+		"  return o;\n"
+		"}\n");
+	WriteH7TextFile(dir / L"idx_vs.hlsl",
+		"float4 main(float2 pos : POSITION) : SV_Position {\n"
+		"  return float4(pos, 0.5, 1.0);\n"
+		"}\n");
+	WriteH7TextFile(dir / L"green_ps.hlsl",
+		"float4 main() : SV_Target0 { return float4(0.0, 1.0, 0.0, 1.0); }\n");
+
+	const auto gameVs = CompileH7Shader(
+		"float4 main(uint id : SV_VertexID) : SV_Position {\n"
+		"  float2 p[3] = { float2(-1,-1), float2(-1,3), float2(3,-1) };\n"
+		"  return float4(p[id], 0.5, 1.0);\n"
+		"}\n", "main", "vs_5_0");
+	const auto gamePs = CompileH7Shader(
+		"float4 main() : SV_Target0 { return float4(1.0, 1.0, 0.0, 1.0); }\n", "main", "ps_5_0");
+	const uint64_t gamePsHash = DX12ModHashShaderBytecode(gamePs->GetBufferPointer(), gamePs->GetBufferSize());
+	const auto gameMrtPs = CompileH7Shader(
+		"struct Out { float4 c0 : SV_Target0; float4 c1 : SV_Target1; };\n"
+		"Out main() { Out o; o.c0 = float4(0,0,0,1); o.c1 = float4(0,0,0,1); return o; }\n", "main", "ps_5_0");
+	const uint64_t gameMrtPsHash = DX12ModHashShaderBytecode(gameMrtPs->GetBufferPointer(), gameMrtPs->GetBufferSize());
+
+	D3D12_ROOT_SIGNATURE_DESC rsDesc{};
+	ComPtr<ID3DBlob> rsBlob, rsErr;
+	H7CheckHr(D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, &rsErr), "H7-36 ser RS");
+	ComPtr<ID3D12RootSignature> rs;
+	H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(), IID_PPV_ARGS(&rs)), "H7-36 RS");
+
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+	pd.pRootSignature = rs.Get();
+	pd.VS = { gameVs->GetBufferPointer(), gameVs->GetBufferSize() };
+	pd.PS = { gamePs->GetBufferPointer(), gamePs->GetBufferSize() };
+	pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+	pd.SampleMask = UINT_MAX;
+	pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+	pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+	pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+	pd.NumRenderTargets = 1;
+	pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+	pd.SampleDesc.Count = 1;
+	ComPtr<ID3D12PipelineState> psoSingle;
+	H7CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&psoSingle)), "H7-36 psoSingle");
+
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC pdMrt = pd;
+	pdMrt.PS = { gameMrtPs->GetBufferPointer(), gameMrtPs->GetBufferSize() };
+	pdMrt.NumRenderTargets = 2;
+	pdMrt.RTVFormats[1] = DXGI_FORMAT_R8G8B8A8_UNORM;
+	pdMrt.BlendState.RenderTarget[1].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+	pdMrt.DSVFormat = DXGI_FORMAT_D24_UNORM_S8_UINT;
+	ComPtr<ID3D12PipelineState> psoMrt;
+	H7CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&pdMrt, IID_PPV_ARGS(&psoMrt)), "H7-36 psoMrt");
+
+	auto rt0 = CreateH7Texture2D(ctx.wrappedDevice.Get(), 4, 4, DXGI_FORMAT_R8G8B8A8_UNORM,
+		D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+	auto rt1 = CreateH7Texture2D(ctx.wrappedDevice.Get(), 4, 4, DXGI_FORMAT_R8G8B8A8_UNORM,
+		D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+	auto dsvTex = CreateH7Texture2D(ctx.wrappedDevice.Get(), 4, 4, DXGI_FORMAT_D24_UNORM_S8_UINT,
+		D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+	D3D12_DESCRIPTOR_HEAP_DESC rtvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	D3D12_DESCRIPTOR_HEAP_DESC dsvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	ComPtr<ID3D12DescriptorHeap> rtvHeap, dsvHeap;
+	H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHd, IID_PPV_ARGS(&rtvHeap)), "H7-36 rtvHeap");
+	H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&dsvHd, IID_PPV_ARGS(&dsvHeap)), "H7-36 dsvHeap");
+	const UINT rtvInc = ctx.wrappedDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+	const D3D12_CPU_DESCRIPTOR_HANDLE rtvH[2] = {
+		rtvHeap->GetCPUDescriptorHandleForHeapStart(),
+		{ rtvHeap->GetCPUDescriptorHandleForHeapStart().ptr + rtvInc }
+	};
+	const D3D12_CPU_DESCRIPTOR_HANDLE dsvH = dsvHeap->GetCPUDescriptorHandleForHeapStart();
+	ctx.wrappedDevice->CreateRenderTargetView(rt0.Get(), nullptr, rtvH[0]);
+	ctx.wrappedDevice->CreateRenderTargetView(rt1.Get(), nullptr, rtvH[1]);
+	ctx.wrappedDevice->CreateDepthStencilView(dsvTex.Get(), nullptr, dsvH);
+
+	auto readPxAt = [&](ID3D12Resource *tex, UINT x, UINT y) {
+		auto rb = CreateH7ReadbackBuffer(ctx.wrappedDevice.Get(), 1024);
+		ctx.Reset();
+		D3D12_RESOURCE_BARRIER b1{};
+		b1.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		b1.Transition = { tex, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE };
+		ctx.list->ResourceBarrier(1, &b1);
+		D3D12_TEXTURE_COPY_LOCATION src{ tex, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, { 0 } };
+		D3D12_TEXTURE_COPY_LOCATION dst{ rb.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {} };
+		dst.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, 4, 4, 1, 256 };
+		ctx.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+		std::swap(b1.Transition.StateBefore, b1.Transition.StateAfter);
+		ctx.list->ResourceBarrier(1, &b1);
+		ctx.ExecuteAndWait();
+		std::array<uint8_t, 4> px{};
+		void *p = nullptr;
+		D3D12_RANGE rng{ 0, 1024 };
+		H7CheckHr(rb->Map(0, &rng, &p), "H7-36 map rb");
+		std::memcpy(px.data(), static_cast<const uint8_t *>(p) + y * 256u + x * 4u, 4);
+		D3D12_RANGE empty{ 0, 0 };
+		rb->Unmap(0, &empty);
+		return px;
+	};
+
+	// 1. Control flow (if/endif) + IniParams (x0) + non-256B ps-cb0 + ps-u0 UAV write in scope=inline.
+	{
+		const float cbData[4] = { 0.0f, 1.0f, 0.25f, 1.0f };
+		{
+			std::ofstream f(dir / L"inline_cb.bin", std::ios::binary | std::ios::trunc);
+			f.write(reinterpret_cast<const char *>(cbData), sizeof(cbData));
+		}
+		std::ostringstream ini;
+		ini << "[Constants]\nglobal $enable = 0\nglobal $uavRead = 0\n"
+			<< "[ResourceInlineCb]\ntype = Buffer\nstride = 16\nfilename = inline_cb.bin\n"
+			<< "[ResourceInlineUav]\ntype = RWStructuredBuffer\nstride = 4\narray = 1\n"
+			<< "[CustomShaderInlineRich]\nscope = inline\n"
+			<< "vs = fs_vs.hlsl\nps = rich_ps.hlsl\ncull = none\n"
+			<< "if $enable == 1\n"
+			<< "  x0 = 0.5\n"
+			<< "  ps-cb0 = ResourceInlineCb\n"
+			<< "  ps-u0 = ResourceInlineUav\n"
+			<< "  draw = 3, 0\n"
+			<< "endif\n"
+			<< "[ShaderOverrideInlineRich]\nhash = " << std::hex << gamePsHash << std::dec << "\n"
+			<< "handling = skip\nrun = CustomShaderInlineRich\n";
+		WriteH7TextFile(iniPath, ini.str());
+		LoadH7Ini(iniPath, "H7-36 load rich inline ini");
+		DX12HotPathState::Update();
+
+		auto runSingle = [&](double en) {
+			MigotoCommandVmUtils::SetGlobal(L"$enable", en);
+			const float zero[4] = { 0, 0, 0, 0 };
+			const D3D12_VIEWPORT vp{ 0, 0, 4, 4, 0, 1 };
+			const D3D12_RECT sc{ 0, 0, 4, 4 };
+			ctx.Reset();
+			ctx.list->ClearRenderTargetView(rtvH[0], zero, 0, nullptr);
+			ctx.list->OMSetRenderTargets(1, &rtvH[0], FALSE, nullptr);
+			ctx.list->RSSetViewports(1, &vp);
+			ctx.list->RSSetScissorRects(1, &sc);
+			ctx.list->SetGraphicsRootSignature(rs.Get());
+			ctx.list->SetPipelineState(psoSingle.Get());
+			ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+			ctx.list->DrawInstanced(3, 1, 0, 0);
+			ctx.ExecuteAndWait();
+			return readPxAt(rt0.Get(), 0, 0);
+		};
+
+		const auto offPx = runSingle(0.0);
+		H7Require(offPx[0] == 0 && offPx[1] == 0 && offPx[2] == 0 && offPx[3] == 0,
+			"H7-36 scope=inline respects if-branch and skips draw when false");
+
+		const auto onPx = runSingle(1.0);
+		if (onPx[0] < 126 || onPx[0] > 130 || onPx[1] != 255 || onPx[2] < 62 || onPx[2] > 66)
+			std::fprintf(stderr, "H7-36 rich inline got (%u,%u,%u,%u)\n", onPx[0], onPx[1], onPx[2], onPx[3]);
+		H7Require(onPx[0] >= 126 && onPx[0] <= 130 && onPx[1] == 255 && onPx[2] >= 62 && onPx[2] <= 66 && onPx[3] == 255,
+			"H7-36 scope=inline bound IniParams x0 + non-256B ps-cb0");
+
+		// Verify ps-u0 UAV actually received 0x12345678 on GPU!
+		const auto loadedUav = EnsureLoadedResourceForPreSkin(ctx.nativeDevice.Get(), L"ResourceInlineUav");
+		H7Require(loadedUav && loadedUav->uavResource, "H7-36 ResourceInlineUav created");
+		auto rbUav = CreateH7ReadbackBuffer(ctx.wrappedDevice.Get(), 256);
+		ctx.Reset();
+		D3D12_RESOURCE_BARRIER ub1{};
+		ub1.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		ub1.Transition = { loadedUav->uavResource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE };
+		ctx.list->ResourceBarrier(1, &ub1);
+		ctx.list->CopyBufferRegion(rbUav.Get(), 0, loadedUav->uavResource, 0, 4);
+		std::swap(ub1.Transition.StateBefore, ub1.Transition.StateAfter);
+		ctx.list->ResourceBarrier(1, &ub1);
+		ctx.ExecuteAndWait();
+		void *up = nullptr;
+		uint32_t uavVal = 0;
+		D3D12_RANGE ur{ 0, 4 };
+		H7CheckHr(rbUav->Map(0, &ur, &up), "H7-36 map uav rb");
+		std::memcpy(&uavVal, up, 4);
+		D3D12_RANGE empty{ 0, 0 };
+		rbUav->Unmap(0, &empty);
+		H7Require(uavVal == 0x12345678u, "H7-36 scope=inline ps-u0 wrote 0x12345678 to UAV buffer");
+	}
+
+	// 2. Multi-RTV (o0 + o1) + DSV stencil test (stencil_ref = 5 vs 9) outside RenderPass.
+	{
+		std::ostringstream ini;
+		ini << "[Constants]\nglobal $passRef = 0\n"
+			<< "[CustomShaderInlineMrtFail]\nscope = inline\n"
+			<< "vs = fs_vs.hlsl\nps = mrt_ps.hlsl\ncull = none\n"
+			<< "depth_enable = false\nstencil_enable = true\n"
+			<< "stencil_front = equal keep keep keep\nstencil_back = equal keep keep keep\n"
+			<< "stencil_ref = 9\ndraw = 3, 0\n"
+			<< "[CustomShaderInlineMrtPass]\nscope = inline\n"
+			<< "vs = fs_vs.hlsl\nps = mrt_ps.hlsl\ncull = none\n"
+			<< "depth_enable = false\nstencil_enable = true\n"
+			<< "stencil_front = equal keep keep keep\nstencil_back = equal keep keep keep\n"
+			<< "stencil_ref = 5\ndraw = 3, 0\n"
+			<< "[ShaderOverrideInlineMrt]\nhash = " << std::hex << gameMrtPsHash << std::dec << "\n"
+			<< "handling = skip\n"
+			<< "if $passRef == 1\n  run = CustomShaderInlineMrtPass\nelse\n  run = CustomShaderInlineMrtFail\nendif\n";
+		WriteH7TextFile(iniPath, ini.str());
+		LoadH7Ini(iniPath, "H7-36 load MRT+stencil inline ini");
+		DX12HotPathState::Update();
+
+		auto runMrt = [&](double passFlag) {
+			MigotoCommandVmUtils::SetGlobal(L"$passRef", passFlag);
+			const float zero[4] = { 0, 0, 0, 0 };
+			const D3D12_VIEWPORT vp{ 0, 0, 4, 4, 0, 1 };
+			const D3D12_RECT sc{ 0, 0, 4, 4 };
+			ctx.Reset();
+			ctx.list->ClearRenderTargetView(rtvH[0], zero, 0, nullptr);
+			ctx.list->ClearRenderTargetView(rtvH[1], zero, 0, nullptr);
+			ctx.list->ClearDepthStencilView(dsvH, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 1.0f, 5, 0, nullptr);
+			ctx.list->OMSetRenderTargets(2, rtvH, FALSE, &dsvH);
+			ctx.list->RSSetViewports(1, &vp);
+			ctx.list->RSSetScissorRects(1, &sc);
+			ctx.list->SetGraphicsRootSignature(rs.Get());
+			ctx.list->SetPipelineState(psoMrt.Get());
+			ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+			ctx.list->DrawInstanced(3, 1, 0, 0);
+			ctx.ExecuteAndWait();
+		};
+
+		runMrt(0.0);
+		H7Require(readPxAt(rt0.Get(), 1, 1)[0] == 0 && readPxAt(rt1.Get(), 1, 1)[2] == 0,
+			"H7-36 scope=inline stencil_ref=9 rejected against caller DSV stencil=5");
+
+		runMrt(1.0);
+		const auto p0 = readPxAt(rt0.Get(), 1, 1);
+		const auto p1 = readPxAt(rt1.Get(), 1, 1);
+		H7Require(p0[0] == 255 && p0[1] == 0 && p0[2] == 0 && p1[0] == 0 && p1[1] == 0 && p1[2] == 255,
+			"H7-36 scope=inline stencil_ref=5 passed DSV test and wrote both MRT o0 (red) and o1 (blue)");
+	}
+
+	// 3. DrawIndexedInstanced (ib + vb0 + ReflectInputLayout) + scissor_enable = false bypassing tight caller scissor.
+	{
+		const std::array<float, 6> verts{ -1.0f, -1.0f, -1.0f, 3.0f, 3.0f, -1.0f };
+		const std::array<uint16_t, 3> inds{ 0, 1, 2 };
+		{
+			std::ofstream f(dir / L"inline_vb.bin", std::ios::binary | std::ios::trunc);
+			f.write(reinterpret_cast<const char *>(verts.data()), sizeof(verts));
+		}
+		{
+			std::ofstream f(dir / L"inline_ib.bin", std::ios::binary | std::ios::trunc);
+			f.write(reinterpret_cast<const char *>(inds.data()), sizeof(inds));
+		}
+		std::ostringstream ini;
+		ini << "[Constants]\nglobal $runInline = 1\n"
+			<< "[ResourceInlineVb]\ntype = Buffer\nstride = 8\nfilename = inline_vb.bin\n"
+			<< "[ResourceInlineIb]\ntype = Buffer\nformat = R16_UINT\nfilename = inline_ib.bin\n"
+			<< "[CustomShaderInlineIdxScissor]\nscope = inline\n"
+			<< "vs = idx_vs.hlsl\nps = green_ps.hlsl\ncull = none\n"
+			<< "scissor_enable = false\n"
+			<< "vb0 = ResourceInlineVb\nib = ResourceInlineIb\n"
+			<< "drawindexed = 3, 0, 0\n"
+			<< "[ShaderOverrideInlineIdx]\nhash = " << std::hex << gamePsHash << std::dec << "\n"
+			<< "if $runInline == 1\n"
+			<< "  $runInline = 0\n"
+			<< "  handling = skip\n"
+			<< "  run = CustomShaderInlineIdxScissor\n"
+			<< "endif\n";
+		WriteH7TextFile(iniPath, ini.str());
+		LoadH7Ini(iniPath, "H7-36 load indexed+scissor inline ini");
+		DX12HotPathState::Update();
+
+		const float zero[4] = { 0, 0, 0, 0 };
+		const D3D12_VIEWPORT vp{ 0, 0, 4, 4, 0, 1 };
+		const D3D12_RECT tightSc{ 0, 0, 1, 1 }; // Only pixel (0,0) unclipped for caller draw!
+		ctx.Reset();
+		ctx.list->ClearRenderTargetView(rtvH[0], zero, 0, nullptr);
+		ctx.list->OMSetRenderTargets(1, &rtvH[0], FALSE, nullptr);
+		ctx.list->RSSetViewports(1, &vp);
+		ctx.list->RSSetScissorRects(1, &tightSc);
+		ctx.list->SetGraphicsRootSignature(rs.Get());
+		ctx.list->SetPipelineState(psoSingle.Get());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		// Draw 1: inline DrawIndexedInstanced + scissor_enable=false paints full 4x4 green.
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		// Draw 2 (no RSSetScissorRects in between): normal game draw paints yellow ONLY at (0,0),
+		// proving inline restored caller's tight scissor {0,0,1,1}.
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.ExecuteAndWait();
+
+		const auto corner = readPxAt(rt0.Get(), 0, 0);
+		const auto outside = readPxAt(rt0.Get(), 3, 3);
+		H7Require(outside[0] == 0 && outside[1] == 255 && outside[2] == 0,
+			"H7-36 scope=inline DrawIndexedInstanced + scissor_enable=false painted (3,3) green");
+		H7Require(corner[0] == 255 && corner[1] == 255 && corner[2] == 0,
+			"H7-36 caller draw after inline restored tight scissor (yellow at (0,0), clipped at (3,3))");
+	}
+
+	ctx.DumpDebugMessages();
+	H7Require(ctx.debugErrorCount == 0, "H7-36 WARP scope=inline parity test had 0 debug errors");
+
+	ReloadEmptyH7Ini(dir);
+	DX12HotPathState::Update();
+	std::filesystem::remove_all(dir, ec);
+	std::printf("PASS parity-h7-36-inline-custom-draw-parity\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -11319,6 +11640,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-35-generalized-customshader-and-mixed-compute") == 0) {
 		TestH735GeneralizedCustomShaderAndMixedComputeParity(factory, device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-36-inline-custom-draw-parity") == 0) {
+		TestH736InlineCustomDrawParity(device);
 		return true;
 	}
 	return false;

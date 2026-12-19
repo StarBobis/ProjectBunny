@@ -501,11 +501,20 @@ public:
 		{
 			Bunny::DX12CustomShaderElementSpec spec;
 			std::vector<std::pair<UINT, std::shared_ptr<const DX12TextureView>>> textureSlots;
+			std::vector<std::pair<UINT, std::wstring>> cbvSlots;
+			std::vector<std::pair<UINT, std::wstring>> uavSlots;
+			std::vector<std::pair<UINT, std::wstring>> vertexBuffers;
+			std::wstring indexResource;
+			std::vector<float> iniParams;
 			float rootConstants[4] = {};
+			bool indexed = false;
 			UINT drawCount = 3;
 			UINT drawStart = 0;
+			INT baseVertex = 0;
 			UINT instanceCount = 1;
 			UINT firstInstance = 0;
+			bool disableScissor = false;
+			std::optional<UINT> stencilRef;
 			bool hasRecordedViewport = false;
 			D3D12_VIEWPORT recordedViewport{};
 			bool hasRecordedScissor = false;
