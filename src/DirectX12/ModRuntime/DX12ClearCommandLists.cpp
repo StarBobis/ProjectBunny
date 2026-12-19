@@ -388,7 +388,8 @@ void RunClearEventPhase(DX12ClearEventInvocation &inv, bool post, bool &skip)
 				DX12ThisTargetInfo thisInfo{};
 				const bool hasThis = FillClearThisTarget(*invocation, retained, thisInfo);
 				return DX12EvaluateBufferRegionOrSpatialHash(invocation->EnsureDevice(), invocation->commandList,
-					invocation->executor ? invocation->executor->mComputeSession.get() : nullptr, nullptr,
+					invocation->executor ? invocation->executor->mComputeSession.get() : nullptr,
+					invocation->executor ? &invocation->executor->mComputeResources : nullptr,
 					targetName, iniNamespace, query, call, hasThis ? &thisInfo : nullptr);
 			};
 			vm.outputProperty = [](const void *ctx, std::wstring_view targetName, migoto::ResourceProperty property) {

@@ -7240,7 +7240,6 @@ float DX12EvaluateBufferRegionOrSpatialHash(ID3D12Device *device, ID3D12Graphics
 	std::wstring_view targetName, std::wstring_view iniNamespace,
 	const migoto::BufferHashQuery &query, const DrawCallParameters *call, const DX12ThisTargetInfo *thisTarget)
 {
-	(void)computeResources;
 	if (targetName.empty())
 		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
 	const std::wstring key = Bunny::IniDocumentText::ToLower(std::wstring(targetName));
@@ -7395,7 +7394,7 @@ float DX12EvaluateBufferRegionOrSpatialHash(ID3D12Device *device, ID3D12Graphics
 			(isIb ? D3D12_RESOURCE_STATE_INDEX_BUFFER : D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
 		isUpload = (summary.hasResourceHeapType && IsUploadHeap(static_cast<D3D12_HEAP_TYPE>(summary.resourceHeapType))) ||
 			inspectHeap(buffer.Get());
-	} else if (list && key.size() > 4 && key[2] == L'-') {
+	} else if (key.size() > 4 && key[2] == L'-') {
 		const bool cbv = key.compare(3, 2, L"cb") == 0;
 		const bool uav = key[3] == L'u';
 		const auto stage = Bunny::ShaderStageFromInitial(key[0]);
@@ -7403,62 +7402,90 @@ float DX12EvaluateBufferRegionOrSpatialHash(ID3D12Device *device, ID3D12Graphics
 		if (stage == Bunny::CommandListShaderStage::Unknown ||
 			!MigotoIniCommandListUtils::ParseUnsignedSuffix(key, cbv ? 5 : 4, &slot))
 			return ResourcePropertyResult::RESOURCE_NOT_FOUND;
-		requiredCacheFlag = cbv ? DX12DataCacheBindFlags::ConstantBuffer :
-			(uav ? DX12DataCacheBindFlags::UnorderedAccess : DX12DataCacheBindFlags::ShaderResource);
 		const auto rangeType = cbv ? D3D12_DESCRIPTOR_RANGE_TYPE_CBV :
 			(uav ? D3D12_DESCRIPTOR_RANGE_TYPE_UAV : D3D12_DESCRIPTOR_RANGE_TYPE_SRV);
-		std::vector<DX12CurrentShaderResourceBinding> bindings;
-		const auto *state = DX12CommandListRuntime::GetStatePtrFast(list);
-		const auto *binding = DX12FindObservedBinding(list, stage, slot, rangeType, state, bindings);
-		if (!binding)
-			return ResourcePropertyResult::RESOURCE_NOT_FOUND;
-		if (cbv) {
-			D3D12_GPU_VIRTUAL_ADDRESS addr = binding->gpuVirtualAddress;
-			UINT cbvBytes = 0;
-			if (!binding->rootDescriptor) {
-				if (!binding->hasDescriptor || !binding->descriptor.gpuVirtualAddress)
+		bool resolvedFromModCompute = false;
+		if (stage == Bunny::CommandListShaderStage::Compute && computeResources) {
+			const auto modIt = computeResources->find({ rangeType, slot });
+			if (modIt != computeResources->end()) {
+				const auto &ref = modIt->second;
+				if (ref.directRegion && ref.directRegion->resource) {
+					buffer = ref.directRegion->resource;
+					cpuBytes = ref.directRegion->immutableCpuBytes;
+					baseOffset = ref.directRegion->resourceOffset;
+					availableBytes = ref.directRegion->byteWidth;
+					restingState = ref.directRegion->immutableUpload ?
+						D3D12_RESOURCE_STATE_GENERIC_READ : ref.directRegion->readState;
+					isUpload = !cpuBytes && inspectHeap(buffer.Get());
+					resolvedFromModCompute = true;
+				} else if (ref.texture) {
+					return ResourcePropertyResult::NOT_A_BUFFER;
+				} else if (ref.name.empty() || !_wcsicmp(ref.name.c_str(), L"null")) {
 					return ResourcePropertyResult::RESOURCE_NOT_FOUND;
-				addr = binding->descriptor.gpuVirtualAddress;
-				cbvBytes = binding->descriptor.cbvSize;
+				} else {
+					return DX12EvaluateBufferRegionOrSpatialHash(device, list, session, nullptr,
+						ref.name, iniNamespace, query, call, thisTarget);
+				}
 			}
-			DX12BufferResourceSummary alloc{};
-			buffer = DX12AcquireObservedBuffer(device, list, addr, alloc);
-			if (!buffer)
+		}
+		if (!resolvedFromModCompute) {
+			if (!list)
 				return ResourcePropertyResult::RESOURCE_NOT_FOUND;
-			baseOffset = alloc.resourceOffset;
-			const UINT64 rem = RootBufferRemainingBytes(alloc);
-			availableBytes = cbvBytes ? (std::min)(rem, UINT64{cbvBytes}) : rem;
-			restingState = alloc.hasCurrentState ? static_cast<D3D12_RESOURCE_STATES>(alloc.currentState) :
-				D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
-			isUpload = inspectHeap(buffer.Get());
-		} else if (binding->rootDescriptor && binding->gpuVirtualAddress) {
-			DX12BufferResourceSummary alloc{};
-			buffer = DX12AcquireObservedBuffer(device, list, binding->gpuVirtualAddress, alloc);
-			if (!buffer)
+			requiredCacheFlag = cbv ? DX12DataCacheBindFlags::ConstantBuffer :
+				(uav ? DX12DataCacheBindFlags::UnorderedAccess : DX12DataCacheBindFlags::ShaderResource);
+			std::vector<DX12CurrentShaderResourceBinding> bindings;
+			const auto *state = DX12CommandListRuntime::GetStatePtrFast(list);
+			const auto *binding = DX12FindObservedBinding(list, stage, slot, rangeType, state, bindings);
+			if (!binding)
 				return ResourcePropertyResult::RESOURCE_NOT_FOUND;
-			baseOffset = alloc.resourceOffset;
-			availableBytes = RootBufferRemainingBytes(alloc);
-			restingState = alloc.hasCurrentState ? static_cast<D3D12_RESOURCE_STATES>(alloc.currentState) :
-				(uav ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-			isUpload = inspectHeap(buffer.Get());
-		} else if (binding->hasDescriptor && binding->descriptor.resource) {
-			buffer.Attach(DX12AcquireTrackedViewResource(binding->descriptor.resource, binding->descriptor.viewResourceGeneration));
-			if (!buffer)
-				return ResourcePropertyResult::RESOURCE_NOT_FOUND;
-			const auto d = buffer->GetDesc();
-			if (d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
-				return ResourcePropertyResult::NOT_A_BUFFER;
-			UINT stride = binding->descriptor.structureByteStride;
-			if (!stride && binding->descriptor.viewFormat)
-				stride = DX12PsoInputLayoutUtils::FormatSize(static_cast<DXGI_FORMAT>(binding->descriptor.viewFormat));
-			if (!stride) stride = 4u;
-			baseOffset = binding->descriptor.firstElement * UINT64(stride);
-			const UINT64 avail = baseOffset < d.Width ? d.Width - baseOffset : 0;
-			availableBytes = binding->descriptor.numElements ?
-				(std::min)(avail, UINT64(binding->descriptor.numElements) * UINT64(stride)) : avail;
-			restingState = binding->descriptor.hasCurrentState ? static_cast<D3D12_RESOURCE_STATES>(binding->descriptor.currentState) :
-				(uav ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-			isUpload = inspectHeap(buffer.Get());
+			if (cbv) {
+				D3D12_GPU_VIRTUAL_ADDRESS addr = binding->gpuVirtualAddress;
+				UINT cbvBytes = 0;
+				if (!binding->rootDescriptor) {
+					if (!binding->hasDescriptor || !binding->descriptor.gpuVirtualAddress)
+						return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+					addr = binding->descriptor.gpuVirtualAddress;
+					cbvBytes = binding->descriptor.cbvSize;
+				}
+				DX12BufferResourceSummary alloc{};
+				buffer = DX12AcquireObservedBuffer(device, list, addr, alloc);
+				if (!buffer)
+					return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+				baseOffset = alloc.resourceOffset;
+				const UINT64 rem = RootBufferRemainingBytes(alloc);
+				availableBytes = cbvBytes ? (std::min)(rem, UINT64{cbvBytes}) : rem;
+				restingState = alloc.hasCurrentState ? static_cast<D3D12_RESOURCE_STATES>(alloc.currentState) :
+					D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+				isUpload = inspectHeap(buffer.Get());
+			} else if (binding->rootDescriptor && binding->gpuVirtualAddress) {
+				DX12BufferResourceSummary alloc{};
+				buffer = DX12AcquireObservedBuffer(device, list, binding->gpuVirtualAddress, alloc);
+				if (!buffer)
+					return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+				baseOffset = alloc.resourceOffset;
+				availableBytes = RootBufferRemainingBytes(alloc);
+				restingState = alloc.hasCurrentState ? static_cast<D3D12_RESOURCE_STATES>(alloc.currentState) :
+					(uav ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+				isUpload = inspectHeap(buffer.Get());
+			} else if (binding->hasDescriptor && binding->descriptor.resource) {
+				buffer.Attach(DX12AcquireTrackedViewResource(binding->descriptor.resource, binding->descriptor.viewResourceGeneration));
+				if (!buffer)
+					return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+				const auto d = buffer->GetDesc();
+				if (d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+					return ResourcePropertyResult::NOT_A_BUFFER;
+				UINT stride = binding->descriptor.structureByteStride;
+				if (!stride && binding->descriptor.viewFormat)
+					stride = DX12PsoInputLayoutUtils::FormatSize(static_cast<DXGI_FORMAT>(binding->descriptor.viewFormat));
+				if (!stride) stride = 4u;
+				baseOffset = binding->descriptor.firstElement * UINT64(stride);
+				const UINT64 avail = baseOffset < d.Width ? d.Width - baseOffset : 0;
+				availableBytes = binding->descriptor.numElements ?
+					(std::min)(avail, UINT64(binding->descriptor.numElements) * UINT64(stride)) : avail;
+				restingState = binding->descriptor.hasCurrentState ? static_cast<D3D12_RESOURCE_STATES>(binding->descriptor.currentState) :
+					(uav ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+				isUpload = inspectHeap(buffer.Get());
+			}
 		}
 	} else if (list && key.size() >= 3 && key.starts_with(L"so")) {
 		requiredCacheFlag = DX12DataCacheBindFlags::StreamOutput;

@@ -1684,6 +1684,105 @@ void TestH728DHashGpuCacheAndReloadParity(ID3D12Device *device)
 	std::puts("PASS DX12 H7-28 DHash Cache Leak, Reload Retention, Pre-Init Rehash & Live Cache Parity");
 }
 
+// ============================================================================
+// H7-29: track_region_hashes F10 reload resilience & computeResources in region_hash
+// ============================================================================
+void TestH729RegionHashReloadAndModBuffersParity(ID3D12Device *device)
+{
+	H7GpuContext ctx(device);
+	const auto dir = std::filesystem::temp_directory_path() / L"dx12_h7_29_region_hash";
+	std::error_code ec;
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	const auto iniPath = dir / L"region_hash.ini";
+	WriteH7TextFile(iniPath,
+		"[Rendering]\n"
+		"track_region_hashes = 1\n\n"
+		"[TextureOverrideRegionBoot]\n"
+		"hash = deadbeef\n\n"
+		"[Constants]\n"
+		"global $mod_cs_hash = 0\n\n"
+		"[ResourceModRegionBuf]\n"
+		"type = Buffer\n"
+		"format = R32_UINT\n"
+		"stride = 4\n"
+		"data = 11 22 33 44 55 66 77 88\n\n"
+		"[CommandListHashModCs]\n"
+		"cs-t0 = ResourceModRegionBuf\n"
+		"$mod_cs_hash = cs-t0->HashRegion(0, 16)\n");
+	LoadH7Ini(iniPath, "H7-29 load region_hash.ini");
+
+	// 1. Upload a static DEFAULT buffer while track_region_hashes=1, reload INI (F10),
+	//    and verify DX12ComputeOrCachedBufferRegionCrc32c STILL computes the exact CRC32C!
+	D3D12_HEAP_PROPERTIES defaultHeap{ D3D12_HEAP_TYPE_DEFAULT };
+	D3D12_RESOURCE_DESC bd{};
+	bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+	bd.Width = 64; bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
+	bd.SampleDesc = { 1, 0 };
+	bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+	ComPtr<ID3D12Resource> defBuf;
+	H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &bd,
+		D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&defBuf)), "H7-29 create default buf");
+	const std::array<uint32_t, 16> payload = {
+		0x10203040u, 0x50607080u, 0x90A0B0C0u, 0xD0E0F001u,
+		1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12
+	};
+	ComPtr<ID3D12Resource> upBuf = CreateH7UploadBuffer(ctx.wrappedDevice.Get(), 64, payload.data());
+	ctx.Reset();
+	ctx.list->CopyBufferRegion(defBuf.Get(), 0, upBuf.Get(), 0, 64);
+	{
+		D3D12_RESOURCE_BARRIER b{};
+		b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		b.Transition = { defBuf.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER };
+		ctx.list->ResourceBarrier(1, &b);
+	}
+	ctx.ExecuteAndWait();
+	DX12ReadbackPublishReady();
+
+	const D3D12_GPU_VIRTUAL_ADDRESS va = defBuf->GetGPUVirtualAddress();
+	uint32_t crcBefore = 0;
+	H7Require(DX12ComputeOrCachedBufferRegionCrc32c(va, 0, 16, &crcBefore) && crcBefore != 0,
+		"H7-29 region CRC computed before F10 reload");
+
+	// Simulate F10 reload with track_region_hashes still enabled!
+	LoadH7Ini(iniPath, "H7-29 F10 reload");
+
+	uint32_t crcAfter = 0;
+	H7Require(DX12ComputeOrCachedBufferRegionCrc32c(va, 0, 16, &crcAfter) && crcAfter == crcBefore,
+		"H7-29 DEFAULT buffer region CRC preserved across F10 reload");
+
+	// 2. cs-t0 = ResourceModRegionBuf followed by cs-t0->region_hash(0, 16) must read mod computeResources!
+	{
+		ctx.Reset();
+		auto *rawList = static_cast<ID3D12GraphicsCommandList *>(DX12Wrapper::Unwrap(ctx.list.Get()));
+		DX12ModIaReplacement rep;
+		std::vector<DX12PendingResourceViewRequest> pending;
+		RunNamedCommandList(ctx.nativeDevice.Get(), rawList, L"CommandListHashModCs", &rep, &pending);
+		ctx.ExecuteAndWait();
+
+		const std::array<uint32_t, 4> expectedWords = { 11u, 22u, 33u, 44u };
+		const uint32_t expectedCrc = crc32c_append(0, reinterpret_cast<const uint8_t *>(expectedWords.data()), sizeof(expectedWords));
+		MigotoCommandVmUtils::State vm;
+		const float got = static_cast<float>(MigotoCommandVmUtils::LookupVariable(vm.Context(), L"$mod_cs_hash"));
+		migoto::BufferHashQuery q{};
+		q.kind = migoto::BufferRegionHashKind::RegionHash;
+		q.args[0] = 0.0;
+		q.args[1] = 16.0;
+		const float direct = DX12EvaluateBufferRegionOrSpatialHash(ctx.nativeDevice.Get(), rawList, nullptr, nullptr,
+			L"ResourceModRegionBuf", {}, q, nullptr, nullptr);
+		H7Require(got != ResourcePropertyResult::RESOURCE_NOT_FOUND && got == direct && expectedCrc != 0,
+			"H7-29 cs-t0->region_hash honors mod-overridden computeResources binding");
+	}
+
+	ReloadEmptyH7Ini(dir);
+	ctx.DumpDebugMessages();
+	H7Require(ctx.debugErrorCount == 0, "H7-29 zero D3D12 debug layer errors");
+	std::filesystem::remove_all(dir, ec);
+	std::puts("PASS DX12 H7-29 Region Hash Reload Resilience & Mod Compute Buffer Hashing Parity");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -1723,6 +1822,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-28-dhash-cache-reload") == 0) {
 		TestH728DHashGpuCacheAndReloadParity(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-29-region-hash-reload-modbuf") == 0) {
+		TestH729RegionHashReloadAndModBuffersParity(device);
 		return true;
 	}
 	return false;

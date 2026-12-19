@@ -4698,7 +4698,8 @@ bool DX12ModRuntimeLoad(
 	DX12TextureTransitions::enabled.store(usesCapturedTextures, std::memory_order_release);
 	DX12StoreCbv::enabled.store(storeCbv, std::memory_order_relaxed);
 	DX12SetDataCacheBindFlags(dataCacheBindFlags);
-	DX12ClearBufferContentCache();
+	if (dataCacheBindFlags == DX12DataCacheBindFlags::None && !trackRegionHashes)
+		DX12ClearBufferContentCache();
 	DX12DHashSetSettings(dhashSettings.mipSize, dhashSettings.allowRehash);
 	DX12DHashSetActive(usesDHash);
 	DX12DHashInvalidateCachedHashes();
