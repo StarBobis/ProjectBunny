@@ -5220,22 +5220,49 @@ static bool ParseResourceHexBytes(std::wstring text, std::vector<unsigned char> 
 	return true;
 }
 
-static bool IsLegacyTypedHexBlob(std::wstring_view data)
+static bool IsLegacyTypedHexBlob(std::wstring_view data, std::wstring_view declaredFormat)
 {
 	if (data.rfind(L"0x", 0) == 0 || data.rfind(L"0X", 0) == 0)
 		return true;
-	if (data.find_first_of(L" \t") != std::wstring_view::npos)
-		return false;
-	if (data.size() < 8 || (data.size() % 2) != 0)
-		return false;
-	bool hasHexAlpha = false;
-	for (const wchar_t ch : data) {
-		if ((ch >= L'a' && ch <= L'f') || (ch >= L'A' && ch <= L'F'))
-			hasHexAlpha = true;
-		else if (ch < L'0' || ch > L'9')
+	auto isHex = [](wchar_t ch) {
+		return (ch >= L'0' && ch <= L'9') || (ch >= L'a' && ch <= L'f') || (ch >= L'A' && ch <= L'F');
+	};
+	if (data.find_first_of(L" \t") == std::wstring_view::npos) {
+		if (data.size() < 8 || (data.size() % 2) != 0)
 			return false;
+		bool hasHexAlpha = false;
+		for (const wchar_t ch : data) {
+			if ((ch >= L'a' && ch <= L'f') || (ch >= L'A' && ch <= L'F'))
+				hasHexAlpha = true;
+			else if (ch < L'0' || ch > L'9')
+				return false;
+		}
+		return hasHexAlpha || data[0] == L'0';
 	}
-	return hasHexAlpha || data[0] == L'0';
+	// Preserve legacy space-separated 2-hex-digit byte pairs (e.g. "11 22 33 44")
+	// for integer formats while keeping float/norm formats (e.g. R32_FLOAT "10 20 30 40")
+	// and single scalars ("42") on the DX11 numeric parser.
+	const auto fmtLower = Bunny::IniDocumentText::ToLower(std::wstring(declaredFormat));
+	if (fmtLower.find(L"float") != std::wstring::npos || fmtLower.find(L"norm") != std::wstring::npos)
+		return false;
+	size_t pairCount = 0;
+	size_t i = 0;
+	while (i < data.size()) {
+		while (i < data.size() && (data[i] == L' ' || data[i] == L'\t'))
+			++i;
+		if (i >= data.size())
+			break;
+		const size_t start = i;
+		while (i < data.size() && data[i] != L' ' && data[i] != L'\t') {
+			if (!isHex(data[i]))
+				return false;
+			++i;
+		}
+		if (i - start != 2)
+			return false;
+		++pairCount;
+	}
+	return pairCount >= 4;
 }
 
 bool LoadResourceBytes(
@@ -5298,7 +5325,7 @@ bool LoadResourceBytes(
 	// wcstoul also accepts a sign inside a byte pair. In a typed declaration
 	// a leading sign belongs to the scalar, e.g. R32_FLOAT with data=-1.
 	const bool signedValue = !config.format.empty() && data.find_first_of(L"+-") != std::wstring::npos;
-	const bool allowHexBytes = config.format.empty() || IsLegacyTypedHexBlob(data);
+	const bool allowHexBytes = config.format.empty() || IsLegacyTypedHexBlob(data, config.format);
 	if (!inlineFormat && !signedValue && allowHexBytes && ParseResourceHexBytes(data, *bytes))
 		return true;
 
