@@ -12836,6 +12836,325 @@ float4 main(float4 pos : SV_Position) : SV_Target0 { return float4(1.0, 1.0, 0.0
 	std::printf("PASS parity-h7-40-rasterizer-disable-scissor-restore-guard\n");
 }
 
+void TestH741ExecuteIndirectThisAndReflectionFidelityParity(ID3D12Device *device)
+{
+	std::error_code ec;
+	const std::filesystem::path dir =
+		std::filesystem::temp_directory_path() / L"projectbunny_h7_41_indirect_and_reflection";
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	H7GpuContext ctx(device);
+
+	// Part 1 & Part 2: ExecuteIndirect (DrawInstancedIndirect + DispatchIndirect) exposes argumentBuffer as `this`
+	{
+		const char *vsSrc = R"(
+float4 main(uint vid : SV_VertexID) : SV_Position {
+	float2 p[3] = { float2(-1, -1), float2(-1, 3), float2(3, -1) };
+	return float4(p[vid % 3], 0.5, 1.0);
+}
+)";
+		const char *psSrc = R"(
+float4 main(float4 pos : SV_Position) : SV_Target0 { return float4(0.25, 0.5, 0.75, 1.0); }
+)";
+		const char *csSrc = R"(
+RWBuffer<uint> gOut : register(u0);
+[numthreads(1,1,1)]
+void main(uint3 id : SV_DispatchThreadID) { gOut[0] = 0x41u; }
+)";
+		ComPtr<ID3DBlob> vsBlob, psBlob, csBlob, errBlob;
+		H7CheckHr(D3DCompile(vsSrc, std::strlen(vsSrc), "h741_vs.hlsl", nullptr, nullptr, "main", "vs_5_0", 0, 0, &vsBlob, &errBlob), "H7-41 VS");
+		H7CheckHr(D3DCompile(psSrc, std::strlen(psSrc), "h741_ps.hlsl", nullptr, nullptr, "main", "ps_5_0", 0, 0, &psBlob, &errBlob), "H7-41 PS");
+		H7CheckHr(D3DCompile(csSrc, std::strlen(csSrc), "h741_cs.hlsl", nullptr, nullptr, "main", "cs_5_0", 0, 0, &csBlob, &errBlob), "H7-41 CS");
+		const uint64_t psHash = DX12ModHashShaderBytecode(psBlob->GetBufferPointer(), psBlob->GetBufferSize());
+		const uint64_t csHash = DX12ModHashShaderBytecode(csBlob->GetBufferPointer(), csBlob->GetBufferSize());
+
+		D3D12_ROOT_SIGNATURE_DESC gfxRsDesc{ 0, nullptr, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+		ComPtr<ID3DBlob> gfxRsBlob, csRsBlob;
+		H7CheckHr(D3D12SerializeRootSignature(&gfxRsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &gfxRsBlob, &errBlob), "H7-41 gfx RS blob");
+		ComPtr<ID3D12RootSignature> gfxRootSig;
+		H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, gfxRsBlob->GetBufferPointer(), gfxRsBlob->GetBufferSize(), IID_PPV_ARGS(&gfxRootSig)), "H7-41 gfx RS");
+
+		D3D12_GRAPHICS_PIPELINE_STATE_DESC gpsoDesc{};
+		gpsoDesc.pRootSignature = gfxRootSig.Get();
+		gpsoDesc.VS = { vsBlob->GetBufferPointer(), vsBlob->GetBufferSize() };
+		gpsoDesc.PS = { psBlob->GetBufferPointer(), psBlob->GetBufferSize() };
+		gpsoDesc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+		gpsoDesc.SampleMask = UINT_MAX;
+		gpsoDesc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+		gpsoDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+		gpsoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+		gpsoDesc.NumRenderTargets = 1;
+		gpsoDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+		gpsoDesc.SampleDesc.Count = 1;
+		ComPtr<ID3D12PipelineState> gfxPso;
+		H7CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&gpsoDesc, IID_PPV_ARGS(&gfxPso)), "H7-41 gfx PSO");
+
+		D3D12_DESCRIPTOR_RANGE uavRange{ D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND };
+		D3D12_ROOT_PARAMETER csParam{};
+		csParam.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+		csParam.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+		csParam.DescriptorTable = { 1, &uavRange };
+		D3D12_ROOT_SIGNATURE_DESC csRsDesc{ 1, &csParam, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+		H7CheckHr(D3D12SerializeRootSignature(&csRsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &csRsBlob, &errBlob), "H7-41 cs RS blob");
+		ComPtr<ID3D12RootSignature> csRootSig;
+		H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, csRsBlob->GetBufferPointer(), csRsBlob->GetBufferSize(), IID_PPV_ARGS(&csRootSig)), "H7-41 cs RS");
+
+		D3D12_COMPUTE_PIPELINE_STATE_DESC cpsoDesc{};
+		cpsoDesc.pRootSignature = csRootSig.Get();
+		cpsoDesc.CS = { csBlob->GetBufferPointer(), csBlob->GetBufferSize() };
+		ComPtr<ID3D12PipelineState> csPso;
+		H7CheckHr(ctx.wrappedDevice->CreateComputePipelineState(&cpsoDesc, IID_PPV_ARGS(&csPso)), "H7-41 cs PSO");
+
+		D3D12_INDIRECT_ARGUMENT_DESC drawArgDesc{};
+		drawArgDesc.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
+		D3D12_COMMAND_SIGNATURE_DESC drawSigDesc{ sizeof(D3D12_DRAW_ARGUMENTS), 1, &drawArgDesc, 0 };
+		ComPtr<ID3D12CommandSignature> drawCmdSig;
+		H7CheckHr(ctx.wrappedDevice->CreateCommandSignature(&drawSigDesc, nullptr, IID_PPV_ARGS(&drawCmdSig)), "H7-41 draw cmd sig");
+
+		D3D12_INDIRECT_ARGUMENT_DESC dispArgDesc{};
+		dispArgDesc.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+		D3D12_COMMAND_SIGNATURE_DESC dispSigDesc{ sizeof(D3D12_DISPATCH_ARGUMENTS), 1, &dispArgDesc, 0 };
+		ComPtr<ID3D12CommandSignature> dispCmdSig;
+		H7CheckHr(ctx.wrappedDevice->CreateCommandSignature(&dispSigDesc, nullptr, IID_PPV_ARGS(&dispCmdSig)), "H7-41 disp cmd sig");
+
+		// Upload-backed indirect argument buffers (GENERIC_READ includes INDIRECT_ARGUMENT + COPY_SOURCE!)
+		auto makeArgBuf = [&](UINT64 byteWidth, const void *initData, size_t initBytes) {
+			D3D12_HEAP_PROPERTIES upl{ D3D12_HEAP_TYPE_UPLOAD };
+			D3D12_RESOURCE_DESC bd{};
+			bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+			bd.Width = byteWidth;
+			bd.Height = bd.DepthOrArraySize = bd.MipLevels = bd.SampleDesc.Count = 1;
+			bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+			ComPtr<ID3D12Resource> res;
+			H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&upl, D3D12_HEAP_FLAG_NONE, &bd,
+				D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&res)), "H7-41 argBuf");
+			void *p = nullptr;
+			H7CheckHr(res->Map(0, nullptr, &p), "H7-41 map argBuf");
+			std::memset(p, 0, static_cast<size_t>(byteWidth));
+			std::memcpy(p, initData, initBytes);
+			res->Unmap(0, nullptr);
+			return res;
+		};
+		std::array<uint32_t, 8> drawArgsData{};
+		drawArgsData[0] = 3; drawArgsData[1] = 1; drawArgsData[2] = 0; drawArgsData[3] = 0;
+		const float drawProbeVal = 42.5f;
+		std::memcpy(&drawArgsData[4], &drawProbeVal, sizeof(float));
+		ComPtr<ID3D12Resource> drawArgBuf = makeArgBuf(256, drawArgsData.data(), sizeof(drawArgsData));
+
+		std::array<uint32_t, 8> dispArgsData{};
+		dispArgsData[0] = 1; dispArgsData[1] = 1; dispArgsData[2] = 1;
+		const float dispProbeVal = 77.25f;
+		std::memcpy(&dispArgsData[4], &dispProbeVal, sizeof(float));
+		ComPtr<ID3D12Resource> dispArgBuf = makeArgBuf(320, dispArgsData.data(), sizeof(dispArgsData));
+
+		D3D12_HEAP_PROPERTIES defHeap{ D3D12_HEAP_TYPE_DEFAULT };
+		D3D12_RESOURCE_DESC rtDesc{};
+		rtDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+		rtDesc.Width = 4; rtDesc.Height = 4; rtDesc.DepthOrArraySize = 1; rtDesc.MipLevels = 1;
+		rtDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM; rtDesc.SampleDesc.Count = 1;
+		rtDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+		ComPtr<ID3D12Resource> rtTex;
+		H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&defHeap, D3D12_HEAP_FLAG_NONE, &rtDesc,
+			D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&rtTex)), "H7-41 rtTex");
+		D3D12_DESCRIPTOR_HEAP_DESC rtvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+		ComPtr<ID3D12DescriptorHeap> rtvHeap;
+		H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHd, IID_PPV_ARGS(&rtvHeap)), "H7-41 rtvHeap");
+		const D3D12_CPU_DESCRIPTOR_HANDLE rtvCpu = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+		ctx.wrappedDevice->CreateRenderTargetView(rtTex.Get(), nullptr, rtvCpu);
+
+		D3D12_RESOURCE_DESC uavBd{};
+		uavBd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+		uavBd.Width = 64; uavBd.Height = uavBd.DepthOrArraySize = uavBd.MipLevels = uavBd.SampleDesc.Count = 1;
+		uavBd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+		uavBd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+		ComPtr<ID3D12Resource> uavBuf;
+		H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&defHeap, D3D12_HEAP_FLAG_NONE, &uavBd,
+			D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&uavBuf)), "H7-41 uavBuf");
+		D3D12_DESCRIPTOR_HEAP_DESC uavHd{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+		ComPtr<ID3D12DescriptorHeap> uavHeap;
+		H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&uavHd, IID_PPV_ARGS(&uavHeap)), "H7-41 uavHeap");
+		D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
+		uavDesc.Format = DXGI_FORMAT_R32_UINT;
+		uavDesc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+		uavDesc.Buffer.NumElements = 16;
+		ctx.wrappedDevice->CreateUnorderedAccessView(uavBuf.Get(), nullptr, &uavDesc, uavHeap->GetCPUDescriptorHandleForHeapStart());
+
+		const std::filesystem::path iniPath = dir / L"d3dx.ini";
+		std::ostringstream ini;
+		ini << "[Constants]\n"
+			<< "global $draw_this_w = 0\n"
+			<< "global $draw_saved_w = 0\n"
+			<< "global $draw_texov_hit = 0\n"
+			<< "global $draw_arg_val = 0\n"
+			<< "global $cs_this_w = 0\n"
+			<< "global $cs_saved_w = 0\n"
+			<< "global $cs_texov_hit = 0\n"
+			<< "global $cs_arg_val = 0\n"
+			<< "[ResourceSavedDrawArg]\n"
+			<< "[ResourceSavedCsArg]\n"
+			<< "[TextureOverrideH741DrawArg]\n"
+			<< "match_type = Buffer\n"
+			<< "match_usage = Dynamic\n"
+			<< "match_byte_width = 256\n"
+			<< "$draw_texov_hit = 1\n"
+			<< "[TextureOverrideH741CsArg]\n"
+			<< "match_type = Buffer\n"
+			<< "match_usage = Dynamic\n"
+			<< "match_byte_width = 320\n"
+			<< "$cs_texov_hit = 1\n"
+			<< "[ShaderOverrideH741IndirectDraw]\n"
+			<< "hash = " << std::hex << std::setw(16) << std::setfill('0') << psHash << "\n"
+			<< "$draw_this_w = this->size\n"
+			<< "ResourceSavedDrawArg = copy this\n"
+			<< "$draw_saved_w = ResourceSavedDrawArg->size\n"
+			<< "store = $draw_arg_val, this, 4\n"
+			<< "checktextureoverride = this\n"
+			<< "[ShaderOverrideH741IndirectCs]\n"
+			<< "hash = " << std::hex << std::setw(16) << std::setfill('0') << csHash << "\n"
+			<< "$cs_this_w = this->size\n"
+			<< "ResourceSavedCsArg = copy this\n"
+			<< "$cs_saved_w = ResourceSavedCsArg->size\n"
+			<< "store = $cs_arg_val, this, 4\n"
+			<< "checktextureoverride = this\n";
+		WriteH7TextFile(iniPath, ini.str());
+		LoadH7Ini(iniPath, "H7-41 load ExecuteIndirect this INI");
+		DX12HotPathState::Update();
+
+		ctx.Reset();
+		D3D12_VIEWPORT vp{ 0.f, 0.f, 4.f, 4.f, 0.f, 1.f };
+		D3D12_RECT sc{ 0, 0, 4, 4 };
+		ctx.list->RSSetViewports(1, &vp);
+		ctx.list->RSSetScissorRects(1, &sc);
+		ctx.list->OMSetRenderTargets(1, &rtvCpu, FALSE, nullptr);
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->SetGraphicsRootSignature(gfxRootSig.Get());
+		ctx.list->SetPipelineState(gfxPso.Get());
+		ctx.list->ExecuteIndirect(drawCmdSig.Get(), 1, drawArgBuf.Get(), 0, nullptr, 0);
+
+		ID3D12DescriptorHeap *heaps[] = { uavHeap.Get() };
+		ctx.list->SetDescriptorHeaps(1, heaps);
+		ctx.list->SetComputeRootSignature(csRootSig.Get());
+		ctx.list->SetComputeRootDescriptorTable(0, uavHeap->GetGPUDescriptorHandleForHeapStart());
+		ctx.list->SetPipelineState(csPso.Get());
+		ctx.list->ExecuteIndirect(dispCmdSig.Get(), 1, dispArgBuf.Get(), 0, nullptr, 0);
+		ctx.ExecuteAndWait();
+
+		MigotoCommandVmUtils::State evalState;
+		H7Require(evalState.Evaluate(L"$draw_this_w") == 256.0, "H7-41 DrawIndirect this->byte_width == 256");
+		H7Require(evalState.Evaluate(L"$draw_saved_w") == 256.0, "H7-41 DrawIndirect copy this preserved 256B width");
+		H7Require(evalState.Evaluate(L"$draw_texov_hit") == 1.0, "H7-41 DrawIndirect checktextureoverride = this matched argumentBuffer");
+		H7Require(std::fabs(evalState.Evaluate(L"$draw_arg_val") - 42.5) < 1e-3, "H7-41 DrawIndirect store = $val, this, 16 read 42.5");
+		H7Require(evalState.Evaluate(L"$cs_this_w") == 320.0, "H7-41 DispatchIndirect this->byte_width == 320");
+		H7Require(evalState.Evaluate(L"$cs_saved_w") == 320.0, "H7-41 DispatchIndirect copy this preserved 320B width");
+		H7Require(evalState.Evaluate(L"$cs_texov_hit") == 1.0, "H7-41 DispatchIndirect checktextureoverride = this matched argumentBuffer");
+		H7Require(std::fabs(evalState.Evaluate(L"$cs_arg_val") - 77.25) < 1e-3, "H7-41 DispatchIndirect store = $val, this, 16 read 77.25");
+	}
+
+	// Part 3: SM 5.1 stripped-RDEF SHEX reflection fidelity (CB immediate vs dynamic, CB float4 size, structured stride, raw dim)
+	{
+		const char *sm51Src = R"(
+cbuffer CbImm : register(b0) { float4 gImm[3]; };
+cbuffer CbDyn : register(b2) { float4 gDyn[8]; };
+struct Item48 { float4 a; float4 b; float4 c; };
+StructuredBuffer<Item48> gStruct : register(t3);
+ByteAddressBuffer gRaw : register(t5);
+RWBuffer<float4> gOut : register(u0);
+[numthreads(1,1,1)]
+void main(uint3 id : SV_DispatchThreadID) {
+	uint idx = gRaw.Load(0) & 7u;
+	gOut[0] = gImm[2] + gDyn[idx] + gStruct[0].c;
+}
+)";
+		ComPtr<ID3DBlob> rawBlob, strippedBlob, errBlob;
+		H7CheckHr(D3DCompile(sm51Src, std::strlen(sm51Src), "h741_sm51.hlsl", nullptr, nullptr, "main", "cs_5_1",
+			D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &rawBlob, &errBlob), "H7-41 compile cs_5_1");
+		H7CheckHr(D3DStripShader(rawBlob->GetBufferPointer(), rawBlob->GetBufferSize(),
+			D3DCOMPILER_STRIP_REFLECTION_DATA | D3DCOMPILER_STRIP_DEBUG_INFO, &strippedBlob), "H7-41 strip cs_5_1 RDEF");
+
+		const uint8_t *rdefCheck = nullptr;
+		size_t rdefSize = 0;
+		H7Require(!dx12_shader_reflection::detail::FindDxbcChunk(
+			static_cast<const uint8_t *>(strippedBlob->GetBufferPointer()), strippedBlob->GetBufferSize(),
+			dx12_shader_parse::MakeFourCC('R', 'D', 'E', 'F'), &rdefCheck, &rdefSize),
+			"H7-41 Part 3 confirmed RDEF chunk stripped from cs_5_1");
+
+		dx12_shader_reflection::ShaderResourceLayout layout{};
+		H7Require(dx12_shader_reflection::ParseShaderResourceLayout(
+			strippedBlob->GetBufferPointer(), strippedBlob->GetBufferSize(), &layout),
+			"H7-41 Part 3 ParseShaderResourceLayout succeeded on stripped cs_5_1");
+		H7Require(layout.cbSlots[0].type == dx12_shader_reflection::CbAccessType::ImmediateIndexed,
+			"H7-41 Part 3 cs_5_1 b0 ImmediateIndexed");
+		H7Require(layout.cbSlots[0].sizeInFloat4s == 3u, "H7-41 Part 3 cs_5_1 b0 sizeInFloat4s == 3");
+		H7Require(layout.cbSlots[2].type == dx12_shader_reflection::CbAccessType::DynamicIndexed,
+			"H7-41 Part 3 cs_5_1 b2 DynamicIndexed");
+		H7Require(layout.cbSlots[2].sizeInFloat4s == 8u, "H7-41 Part 3 cs_5_1 b2 sizeInFloat4s == 8");
+		H7Require(layout.srvSlots[3].type == dx12_shader_reflection::SrvBindingType::Structured &&
+			layout.srvSlots[3].stride == 48u, "H7-41 Part 3 cs_5_1 t3 Structured stride == 48");
+		H7Require(layout.srvSlots[5].type == dx12_shader_reflection::SrvBindingType::Raw &&
+			layout.srvSlots[5].dimension == 11u, "H7-41 Part 3 cs_5_1 t5 Raw dimension == 11");
+		H7Require(!layout.bindings.empty() && layout.FindBinding(dx12_shader_reflection::BindingClass::UAV, 0) != nullptr,
+			"H7-41 Part 3 stripped cs_5_1 populated fallback bindings including UAV u0");
+	}
+
+	// Part 4: SM 6.0+ DXIL stripped-RDEF reflection fidelity (CB size, Immediate vs Dynamic, StructuredBuffer stride)
+	{
+		DxcCreateInstanceProc dxcCreate = DX12DxilToolFactory(false);
+		H7Require(dxcCreate != nullptr, "H7-41 Part 4 dxcompiler available");
+		ComPtr<IDxcCompiler3> compiler;
+		H7CheckHr(dxcCreate(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler)), "H7-41 Part 4 create IDxcCompiler3");
+		const char *dxilSrc = R"(
+cbuffer CbImm : register(b0) { float4 gImm[4]; };
+cbuffer CbDyn : register(b1) { float4 gDyn[12]; };
+struct Item36 { float vals[9]; };
+StructuredBuffer<Item36> gStruct : register(t2);
+RWBuffer<float4> gOut : register(u0);
+[numthreads(1,1,1)]
+void main(uint3 id : SV_DispatchThreadID) {
+	uint idx = id.x & 11u;
+	float s = gStruct[0].vals[8];
+	gOut[0] = gImm[3] + gDyn[idx] + float4(s, 0, 0, 0);
+}
+)";
+		const DxcBuffer srcBuf{ dxilSrc, std::strlen(dxilSrc), DXC_CP_UTF8 };
+		const wchar_t *args[] = { L"-E", L"main", L"-T", L"cs_6_0", L"-Qstrip_reflect", L"-Qstrip_debug" };
+		ComPtr<IDxcResult> result;
+		H7CheckHr(compiler->Compile(&srcBuf, args, _countof(args), nullptr, IID_PPV_ARGS(&result)), "H7-41 Part 4 compile cs_6_0");
+		HRESULT status = E_FAIL;
+		H7CheckHr(result->GetStatus(&status), "H7-41 Part 4 get status");
+		H7CheckHr(status, "H7-41 Part 4 cs_6_0 compile status");
+		ComPtr<IDxcBlob> dxilObj;
+		H7CheckHr(result->GetOutput(DXC_OUT_OBJECT, IID_PPV_ARGS(&dxilObj), nullptr), "H7-41 Part 4 get object");
+
+		const uint8_t *rdefCheck = nullptr;
+		size_t rdefSize = 0;
+		H7Require(!dx12_shader_reflection::detail::FindDxbcChunk(
+			static_cast<const uint8_t *>(dxilObj->GetBufferPointer()), dxilObj->GetBufferSize(),
+			dx12_shader_parse::MakeFourCC('R', 'D', 'E', 'F'), &rdefCheck, &rdefSize),
+			"H7-41 Part 4 confirmed RDEF chunk stripped from cs_6_0 DXIL");
+
+		const uint64_t dxilHash = DX12ModHashShaderBytecode(dxilObj->GetBufferPointer(), dxilObj->GetBufferSize());
+		DX12RegisterShaderResourceLayout(dxilHash, dxilObj->GetBufferPointer(), dxilObj->GetBufferSize());
+		const auto layout = DX12GetShaderResourceLayout(dxilHash);
+		H7Require(layout != nullptr, "H7-41 Part 4 DX12GetShaderResourceLayout returned layout for stripped DXIL");
+		H7Require(layout->cbSlots[0].type == dx12_shader_reflection::CbAccessType::ImmediateIndexed,
+			"H7-41 Part 4 DXIL b0 ImmediateIndexed");
+		H7Require(layout->cbSlots[0].sizeInFloat4s == 4u, "H7-41 Part 4 DXIL b0 sizeInFloat4s == 4");
+		H7Require(layout->cbSlots[1].type == dx12_shader_reflection::CbAccessType::DynamicIndexed,
+			"H7-41 Part 4 DXIL b1 DynamicIndexed");
+		H7Require(layout->cbSlots[1].sizeInFloat4s == 12u, "H7-41 Part 4 DXIL b1 sizeInFloat4s == 12");
+		H7Require(layout->srvSlots[2].type == dx12_shader_reflection::SrvBindingType::Structured &&
+			layout->srvSlots[2].stride == 36u, "H7-41 Part 4 DXIL t2 Structured stride == 36");
+	}
+
+	ctx.DumpDebugMessages();
+	H7Require(ctx.debugErrorCount == 0, "H7-41 WARP parity test had 0 debug errors");
+	ReloadEmptyH7Ini(dir);
+	DX12HotPathState::Update();
+	std::filesystem::remove_all(dir, ec);
+	std::printf("PASS parity-h7-41-execute-indirect-this-and-reflection\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -13039,6 +13358,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-40-rasterizer-disable-scissor-restore-guard") == 0) {
 		TestH740RasterizerDisableScissorRestoreGuardParity(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-41-execute-indirect-this-and-reflection") == 0) {
+		TestH741ExecuteIndirectThisAndReflectionFidelityParity(device);
 		return true;
 	}
 	return false;

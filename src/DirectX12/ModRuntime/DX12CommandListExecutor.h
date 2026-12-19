@@ -2678,6 +2678,25 @@ public:
 				std::vector<DX12TextureOverrideMatch>());
 			return false;
 		}
+		if (target.kind == Bunny::CommandListTargetKind::This) {
+			Microsoft::WRL::ComPtr<ID3D12Resource> retained;
+			DX12ThisTargetInfo thisInfo{};
+			std::wstring targetAlias;
+			if (!ResolveCurrentThisInfo(retained, thisInfo, targetAlias) || !retained)
+				return false;
+			DX12DescriptorSummary d{};
+			d.resource = retained.Get();
+			d.hasResourceDesc = true;
+			d.resourceDesc = retained->GetDesc();
+			d.viewFormat = static_cast<UINT>(thisInfo.viewFormat);
+			if (d.resourceDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+				d.bufferViewOffset = thisInfo.bufferOffset;
+				d.bufferViewBytes = thisInfo.bufferBytes ? thisInfo.bufferBytes : d.resourceDesc.Width;
+				d.viewSize = d.bufferViewBytes;
+			}
+			return MatchTextureOverridesForResource(
+				retained.Get(), &d, thisInfo.huntHash, matches, thisInfo.extraBindFlags);
+		}
 		if (target.kind == Bunny::CommandListTargetKind::BackBuffer) {
 			const auto bbSelect = static_cast<DX12BackBufferSelect>(target.slot);
 			Microsoft::WRL::ComPtr<ID3D12Resource> bb;
@@ -4344,8 +4363,35 @@ public:
 	{
 		outInfo = {};
 		outTargetAlias.clear();
-		if (!mCurrentThisMatch)
-			return false;
+		if (!mCurrentThisMatch) {
+			ID3D12Resource *indirectArg = DX12IndirectArgumentBufferScope::CurrentResource();
+			if (!indirectArg)
+				return false;
+			retained = indirectArg;
+			outInfo.resource = indirectArg;
+			outInfo.fallbackState = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+			outInfo.hasFallbackState = true;
+			outInfo.bufferOffset = 0;
+			outInfo.hasBufferOffset = true;
+			D3D12_RESOURCE_DESC desc{};
+			UINT64 gpuVa = 0;
+			UINT heapType = static_cast<UINT>(D3D12_HEAP_TYPE_DEFAULT);
+			bool hasHeap = false;
+			if (!DX12LookupTrackedResourceFast(indirectArg, &desc, &gpuVa, &heapType, &hasHeap, nullptr)) {
+				desc = indirectArg->GetDesc();
+				if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+					gpuVa = indirectArg->GetGPUVirtualAddress();
+			}
+			outInfo.bufferBytes = desc.Width;
+			if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+				DX12BufferResourceSummary bufSummary{};
+				if (gpuVa && DX12ResolveBufferResourceByGpuVa(gpuVa, desc.Width ? desc.Width : 1u, &bufSummary))
+					outInfo.huntHash = DX12HashBufferResourceView(&bufSummary, gpuVa, desc.Width);
+				if (!outInfo.huntHash)
+					outInfo.huntHash = DX12TextureHashUtils::Dx11StyleBufferDescHash(desc, heapType, 0);
+			}
+			return true;
+		}
 		if (mCurrentThisMatch->thisTarget)
 			outTargetAlias = FormatCommandListTargetName(*mCurrentThisMatch->thisTarget);
 		if (mCurrentThisMatch->thisResource) {

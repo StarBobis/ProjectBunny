@@ -23,6 +23,33 @@ public:
 	uint32_t thisExtraBindFlags = 0;
 };
 
+class DX12IndirectArgumentBufferScope
+{
+public:
+	DX12IndirectArgumentBufferScope(ID3D12Resource *resource, UINT64 offset)
+		: prevResource(sResource), prevOffset(sOffset)
+	{
+		sResource = resource;
+		sOffset = offset;
+	}
+	~DX12IndirectArgumentBufferScope()
+	{
+		sResource = prevResource;
+		sOffset = prevOffset;
+	}
+	DX12IndirectArgumentBufferScope(const DX12IndirectArgumentBufferScope &) = delete;
+	DX12IndirectArgumentBufferScope &operator=(const DX12IndirectArgumentBufferScope &) = delete;
+
+	static ID3D12Resource *CurrentResource() { return sResource; }
+	static UINT64 CurrentOffset() { return sOffset; }
+
+private:
+	inline static thread_local ID3D12Resource *sResource = nullptr;
+	inline static thread_local UINT64 sOffset = 0;
+	ID3D12Resource *prevResource = nullptr;
+	UINT64 prevOffset = 0;
+};
+
 
 class DX12ExecuteIndirectRuntime
 {

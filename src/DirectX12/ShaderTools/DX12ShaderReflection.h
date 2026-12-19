@@ -546,6 +546,25 @@ inline uint32_t DxbcDimensionToSrvDimension(uint32_t dxbcDim)
 	}
 }
 
+inline ResourceKind DxbcDimensionToResourceKind(uint32_t dxbcDim)
+{
+	switch (dxbcDim) {
+	case 1:  return ResourceKind::TypedBuffer;
+	case 2:  return ResourceKind::Texture1D;
+	case 3:  return ResourceKind::Texture2D;
+	case 4:  return ResourceKind::Texture2DMS;
+	case 5:  return ResourceKind::Texture3D;
+	case 6:  return ResourceKind::TextureCube;
+	case 7:  return ResourceKind::Texture1DArray;
+	case 8:  return ResourceKind::Texture2DArray;
+	case 9:  return ResourceKind::Texture2DMSArray;
+	case 10: return ResourceKind::TextureCubeArray;
+	case 11: return ResourceKind::RawBuffer;
+	case 12: return ResourceKind::StructuredBuffer;
+	default: return ResourceKind::Unknown;
+	}
+}
+
 inline bool ParseDxbcProgramSlotBindings(const uint8_t *payload, size_t size, ShaderResourceLayout *out)
 {
 	if (!payload || size < 8 || (size % 4) != 0 || !out)
@@ -556,8 +575,9 @@ inline bool ParseDxbcProgramSlotBindings(const uint8_t *payload, size_t size, Sh
 		return false;
 	const uint32_t major = (version >> 4) & 0xFu;
 	const uint32_t minor = version & 0xFu;
-	if (!((major == 4 && minor <= 1) || (major == 5 && minor == 0)))
+	if (!((major == 4 && minor <= 1) || (major == 5 && minor <= 1)))
 		return false;
+	const bool isSm51 = (major == 5 && minor == 1);
 	if (wordCount < 2 || wordCount > size / 4)
 		return false;
 
@@ -570,6 +590,8 @@ inline bool ParseDxbcProgramSlotBindings(const uint8_t *payload, size_t size, Sh
 
 	std::array<CbSlotInfo, 14> cbSlots{};
 	std::array<SrvSlotInfo, 128> srvSlots{};
+	std::vector<ResourceBinding> fallbackBindings;
+	const bool collectBindings = out->bindings.empty();
 	size_t cursor = 2;
 	while (cursor < wordCount) {
 		uint32_t token = 0;
@@ -589,7 +611,11 @@ inline bool ParseDxbcProgramSlotBindings(const uint8_t *payload, size_t size, Sh
 		const bool isTyped = (opcode == 88u);       // D3D10_SB_OPCODE_DCL_RESOURCE
 		const bool isRaw = (opcode == 161u);        // D3D11_SB_OPCODE_DCL_RESOURCE_RAW
 		const bool isStructured = (opcode == 162u); // D3D11_SB_OPCODE_DCL_RESOURCE_STRUCTURED
-		if (isCb || isTyped || isRaw || isStructured) {
+		const bool isUavTyped = (opcode == 156u);   // D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_TYPED
+		const bool isUavRaw = (opcode == 157u);     // D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_RAW
+		const bool isUavStruct = (opcode == 158u);  // D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_STRUCTURED
+		const bool isUav = isUavTyped || isUavRaw || isUavStruct;
+		if (isCb || isTyped || isRaw || isStructured || (collectBindings && isUav)) {
 			size_t opPos = cursor + 1;
 			const size_t instEnd = cursor + length;
 			uint32_t ext = token;
@@ -607,47 +633,441 @@ inline bool ParseDxbcProgramSlotBindings(const uint8_t *payload, size_t size, Sh
 			}
 			const uint32_t opType = (operand >> 12) & 0xFFu;
 			const uint32_t dims = (operand >> 20) & 0x3u;
-			const uint32_t rep0 = (operand >> 22) & 0x3u;
-			const uint32_t rep1 = (operand >> 25) & 0x3u;
-			if (opType != (isCb ? 8u : 7u) ||
-				dims != (isCb ? 2u : 1u) ||
-				rep0 != 0u || (isCb && rep1 != 0u))
-				return false;
-			uint32_t slot = 0, extra = 0;
-			if (opPos >= instEnd || !readWord(opPos++, slot))
-				return false;
-			if (isCb || isStructured || isTyped) {
-				if (opPos >= instEnd || !readWord(opPos++, extra))
+			const uint32_t rep0 = (operand >> 22) & 0x7u;
+			const uint32_t rep1 = (operand >> 25) & 0x7u;
+			const uint32_t rep2 = (operand >> 28) & 0x7u;
+			const uint32_t expectedOpType = isCb ? 8u : (isUav ? 30u : 7u);
+			uint32_t lowerBound = 0;
+			uint32_t upperBound = 0;
+			uint32_t extra = 0;
+			uint32_t space = 0;
+			if (isSm51) {
+				if (opType != expectedOpType || dims != 3u || rep0 != 0u || rep1 != 0u || rep2 != 0u)
 					return false;
-			}
-			if (isCb) {
-				if (slot >= cbSlots.size())
+				uint32_t rangeId = 0;
+				if (opPos >= instEnd || !readWord(opPos++, rangeId) ||
+					opPos >= instEnd || !readWord(opPos++, lowerBound) ||
+					opPos >= instEnd || !readWord(opPos++, upperBound))
 					return false;
-				cbSlots[slot].sizeInFloat4s = extra;
-				cbSlots[slot].type = ((token >> 11) & 1u) ?
-					CbAccessType::DynamicIndexed : CbAccessType::ImmediateIndexed;
+				if (isCb || isStructured || isTyped || isUavTyped || isUavStruct) {
+					if (opPos >= instEnd || !readWord(opPos++, extra))
+						return false;
+				}
+				if (opPos >= instEnd || !readWord(opPos++, space))
+					return false;
 			} else {
-				if (slot >= srvSlots.size())
+				const uint32_t expectedDims = isCb ? 2u : 1u;
+				if (opType != expectedOpType || dims != expectedDims || rep0 != 0u || (isCb && rep1 != 0u))
 					return false;
-				srvSlots[slot].type = isTyped ? SrvBindingType::Typed :
+				if (opPos >= instEnd || !readWord(opPos++, lowerBound))
+					return false;
+				upperBound = lowerBound;
+				if (isCb || isStructured || isTyped || isUavTyped || isUavStruct) {
+					if (opPos >= instEnd || !readWord(opPos++, extra))
+						return false;
+				}
+			}
+
+			const uint32_t bindCount = (upperBound == 0xFFFFFFFFu) ? 0u :
+				(upperBound >= lowerBound ? (upperBound - lowerBound + 1u) : 1u);
+			const uint32_t slotSpan = (upperBound == 0xFFFFFFFFu) ? 1u : bindCount;
+
+			if (collectBindings) {
+				ResourceBinding b{};
+				b.space = space;
+				b.reg = lowerBound;
+				b.count = bindCount;
+				if (isCb) {
+					b.bindingClass = BindingClass::CBV;
+					b.kind = ResourceKind::CBuffer;
+				} else if (isUav) {
+					b.bindingClass = BindingClass::UAV;
+					b.kind = isUavRaw ? ResourceKind::RawBuffer :
+						(isUavStruct ? ResourceKind::StructuredBuffer :
+							DxbcDimensionToResourceKind((token >> 11) & 0x1Fu));
+				} else {
+					b.bindingClass = BindingClass::SRV;
+					b.kind = isRaw ? ResourceKind::RawBuffer :
+						(isStructured ? ResourceKind::StructuredBuffer :
+							DxbcDimensionToResourceKind((token >> 11) & 0x1Fu));
+				}
+				fallbackBindings.push_back(b);
+			}
+
+			if (space == 0 && isCb) {
+				const CbAccessType accessType = ((token >> 11) & 1u) ?
+					CbAccessType::DynamicIndexed : CbAccessType::ImmediateIndexed;
+				if (!isSm51 && lowerBound >= cbSlots.size())
+					return false;
+				for (uint32_t k = 0; k < slotSpan && lowerBound + k < cbSlots.size(); ++k) {
+					cbSlots[lowerBound + k].sizeInFloat4s = extra;
+					cbSlots[lowerBound + k].type = accessType;
+				}
+			} else if (space == 0 && !isUav) {
+				const SrvBindingType srvType = isTyped ? SrvBindingType::Typed :
 					(isRaw ? SrvBindingType::Raw : SrvBindingType::Structured);
-				srvSlots[slot].dimension = isTyped ?
+				const uint32_t srvDim = isTyped ?
 					DxbcDimensionToSrvDimension((token >> 11) & 0x1Fu) :
 					(isRaw ? 11u : 1u);
-				if (srvSlots[slot].dimension == 0)
+				if (srvDim == 0)
 					return false;
-				srvSlots[slot].stride = isStructured ? extra : 0u;
+				if (!isSm51 && lowerBound >= srvSlots.size())
+					return false;
+				for (uint32_t k = 0; k < slotSpan && lowerBound + k < srvSlots.size(); ++k) {
+					srvSlots[lowerBound + k].type = srvType;
+					srvSlots[lowerBound + k].dimension = srvDim;
+					srvSlots[lowerBound + k].stride = isStructured ? extra : 0u;
+				}
 			}
 		}
 		cursor += length;
 	}
 	if (cursor != wordCount)
 		return false;
+	if (collectBindings && !fallbackBindings.empty()) {
+		out->bindings = std::move(fallbackBindings);
+		PopulateLayoutMasks(*out);
+	}
 	out->cbSlots = cbSlots;
 	out->srvSlots = srvSlots;
 	out->hasDetailedSlotBindings = true;
 	FinalizeSlotSummaries(*out);
 	return true;
+}
+
+struct DxilCbRangeInfo
+{
+	uint32_t space = 0;
+	uint32_t lowerBound = 0;
+	uint32_t span = 1;
+};
+
+inline std::string_view TakeDxilMetadataToken(std::string_view &args)
+{
+	while (!args.empty() && (args.front() == ' ' || args.front() == '\t'))
+		args.remove_prefix(1);
+	size_t depth = 0;
+	bool quoted = false;
+	bool escaped = false;
+	for (size_t i = 0; i < args.size(); ++i) {
+		const char ch = args[i];
+		if (escaped) {
+			escaped = false;
+		} else if (quoted && ch == '\\') {
+			escaped = true;
+		} else if (ch == '"') {
+			quoted = !quoted;
+		} else if (!quoted) {
+			if (ch == '{' || ch == '<' || ch == '(' || ch == '[') {
+				++depth;
+			} else if (ch == '}' || ch == '>' || ch == ')' || ch == ']') {
+				if (depth > 0)
+					--depth;
+			} else if (ch == ',' && depth == 0) {
+				const auto tok = args.substr(0, i);
+				args.remove_prefix(i + 1);
+				while (!args.empty() && (args.front() == ' ' || args.front() == '\t'))
+					args.remove_prefix(1);
+				return tok;
+			}
+		}
+	}
+	const auto tok = args;
+	args = {};
+	return tok;
+}
+
+inline bool ParseDxilIntOperand(std::string_view tok, uint32_t *out)
+{
+	if (!out)
+		return false;
+	while (!tok.empty() && (tok.front() == ' ' || tok.front() == '\t'))
+		tok.remove_prefix(1);
+	if (tok.starts_with("i32 "))
+		tok.remove_prefix(4);
+	else if (tok.starts_with("i8 "))
+		tok.remove_prefix(3);
+	while (!tok.empty() && (tok.front() == ' ' || tok.front() == '\t'))
+		tok.remove_prefix(1);
+	if (tok.empty())
+		return false;
+	bool negative = false;
+	if (tok.front() == '-') {
+		negative = true;
+		tok.remove_prefix(1);
+	}
+	if (tok.empty() || tok.front() < '0' || tok.front() > '9')
+		return false;
+	uint64_t val = 0;
+	for (char c : tok) {
+		if (c < '0' || c > '9')
+			break;
+		val = val * 10u + static_cast<uint64_t>(c - '0');
+	}
+	*out = negative ? static_cast<uint32_t>(0u - static_cast<uint32_t>(val)) : static_cast<uint32_t>(val);
+	return true;
+}
+
+inline bool SupplementDxilSlotDetailsFromListing(std::string_view listing, ShaderResourceLayout *out)
+{
+	if (listing.empty() || !out)
+		return false;
+
+	std::vector<std::pair<std::string_view, std::string_view>> mdList;
+	mdList.reserve(64);
+	std::string_view scan = listing;
+	while (!scan.empty()) {
+		const size_t eol = scan.find_first_of("\r\n");
+		std::string_view line = scan.substr(0, eol);
+		scan.remove_prefix(eol == std::string_view::npos ? scan.size() : eol + 1);
+		while (!line.empty() && (line.back() == ' ' || line.back() == '\t'))
+			line.remove_suffix(1);
+		if (line.starts_with('!') && line.ends_with('}')) {
+			const size_t eq = line.find(" = !{");
+			if (eq != std::string_view::npos)
+				mdList.emplace_back(line.substr(0, eq), line.substr(eq + 5, line.size() - eq - 6));
+		}
+	}
+	auto findMd = [&](std::string_view key) -> std::string_view {
+		for (const auto &[k, v] : mdList) {
+			if (k == key)
+				return v;
+		}
+		return {};
+	};
+
+	const std::string_view resRoot = findMd("!dx.resources");
+	if (resRoot.empty())
+		return false;
+	std::string_view resTuple = findMd(resRoot);
+	if (resTuple.empty())
+		return false;
+
+	const std::string_view srvGroupKey = TakeDxilMetadataToken(resTuple);
+	const std::string_view uavGroupKey = TakeDxilMetadataToken(resTuple);
+	(void)uavGroupKey;
+	const std::string_view cbvGroupKey = TakeDxilMetadataToken(resTuple);
+
+	bool changed = false;
+
+	// Parse SRVs (group 0): populate missing structured strides, types, and dimensions for space 0.
+	if (!srvGroupKey.empty() && srvGroupKey != "null") {
+		std::string_view entries = findMd(srvGroupKey);
+		while (!entries.empty()) {
+			const std::string_view entryKey = TakeDxilMetadataToken(entries);
+			std::string_view rec = findMd(entryKey);
+			if (rec.empty())
+				continue;
+			const auto rangeIdTok = TakeDxilMetadataToken(rec);
+			const auto typeTok = TakeDxilMetadataToken(rec);
+			const auto nameTok = TakeDxilMetadataToken(rec);
+			const auto spaceTok = TakeDxilMetadataToken(rec);
+			const auto lbTok = TakeDxilMetadataToken(rec);
+			const auto sizeTok = TakeDxilMetadataToken(rec);
+			const auto kindTok = TakeDxilMetadataToken(rec);
+			(void)rangeIdTok; (void)typeTok; (void)nameTok;
+			uint32_t space = 0, lb = 0, rangeSize = 1, resKindVal = 0;
+			if (!ParseDxilIntOperand(spaceTok, &space) ||
+				!ParseDxilIntOperand(lbTok, &lb) ||
+				!ParseDxilIntOperand(sizeTok, &rangeSize) ||
+				!ParseDxilIntOperand(kindTok, &resKindVal))
+				continue;
+			std::string_view lastOp;
+			while (!rec.empty())
+				lastOp = TakeDxilMetadataToken(rec);
+			uint32_t stride = 0;
+			if (!lastOp.empty() && lastOp != "null") {
+				std::string_view props = findMd(lastOp);
+				while (!props.empty()) {
+					const auto tag = TakeDxilMetadataToken(props);
+					const auto val = TakeDxilMetadataToken(props);
+					uint32_t tagNum = 0, valNum = 0;
+					if (ParseDxilIntOperand(tag, &tagNum) && tagNum == 1u &&
+						ParseDxilIntOperand(val, &valNum)) {
+						stride = valNum;
+					}
+				}
+			}
+			if (space != 0)
+				continue;
+			const ResourceKind kind = MapPsvResourceKind(resKindVal);
+			const uint32_t span = (rangeSize == 0 || rangeSize == 0xFFFFFFFFu) ? 1u : rangeSize;
+			const SrvBindingType srvType = kind == ResourceKind::StructuredBuffer ? SrvBindingType::Structured :
+				(kind == ResourceKind::RawBuffer ? SrvBindingType::Raw : SrvBindingType::Typed);
+			const uint32_t srvDim = ResourceKindToSrvDimension(kind);
+			for (uint32_t k = 0; k < span && lb + k < out->srvSlots.size(); ++k) {
+				auto &slot = out->srvSlots[lb + k];
+				if (slot.type == SrvBindingType::None)
+					slot.type = srvType;
+				if (slot.dimension == 0 && srvDim != 0)
+					slot.dimension = srvDim;
+				if (slot.stride == 0 && stride != 0)
+					slot.stride = stride;
+				changed = true;
+			}
+		}
+	}
+
+	// Parse CBVs (group 2): populate missing sizeInFloat4s and map rangeId -> slot span.
+	std::vector<std::pair<uint32_t, DxilCbRangeInfo>> cbByRangeId;
+	if (!cbvGroupKey.empty() && cbvGroupKey != "null") {
+		std::string_view entries = findMd(cbvGroupKey);
+		while (!entries.empty()) {
+			const std::string_view entryKey = TakeDxilMetadataToken(entries);
+			std::string_view rec = findMd(entryKey);
+			if (rec.empty())
+				continue;
+			const auto rangeIdTok = TakeDxilMetadataToken(rec);
+			const auto typeTok = TakeDxilMetadataToken(rec);
+			const auto nameTok = TakeDxilMetadataToken(rec);
+			const auto spaceTok = TakeDxilMetadataToken(rec);
+			const auto lbTok = TakeDxilMetadataToken(rec);
+			const auto rangeSizeTok = TakeDxilMetadataToken(rec);
+			const auto byteSizeTok = TakeDxilMetadataToken(rec);
+			(void)typeTok; (void)nameTok;
+			uint32_t rangeId = 0, space = 0, lb = 0, rangeSize = 1, byteSize = 0;
+			if (!ParseDxilIntOperand(rangeIdTok, &rangeId) ||
+				!ParseDxilIntOperand(spaceTok, &space) ||
+				!ParseDxilIntOperand(lbTok, &lb) ||
+				!ParseDxilIntOperand(rangeSizeTok, &rangeSize) ||
+				!ParseDxilIntOperand(byteSizeTok, &byteSize))
+				continue;
+			const uint32_t span = (rangeSize == 0 || rangeSize == 0xFFFFFFFFu) ? 1u : rangeSize;
+			cbByRangeId.push_back({ rangeId, DxilCbRangeInfo{ space, lb, span } });
+			if (space != 0)
+				continue;
+			const uint32_t float4s = (byteSize + 15u) / 16u;
+			for (uint32_t k = 0; k < span && lb + k < out->cbSlots.size(); ++k) {
+				auto &slot = out->cbSlots[lb + k];
+				if (slot.type == CbAccessType::None)
+					slot.type = CbAccessType::ImmediateIndexed;
+				if (slot.sizeInFloat4s == 0 && float4s > 0)
+					slot.sizeInFloat4s = float4s;
+				changed = true;
+			}
+		}
+	}
+
+	// Scan IR instructions to distinguish DynamicIndexed vs ImmediateIndexed CBVs.
+	if (!cbByRangeId.empty()) {
+		std::vector<std::pair<std::string_view, DxilCbRangeInfo>> handleToCb;
+		auto findHandleCb = [&](std::string_view ssaName) -> const DxilCbRangeInfo * {
+			for (const auto &[k, v] : handleToCb) {
+				if (k == ssaName)
+					return &v;
+			}
+			return nullptr;
+		};
+		auto markDynamic = [&](const DxilCbRangeInfo &info) {
+			if (info.space != 0)
+				return;
+			for (uint32_t k = 0; k < info.span && info.lowerBound + k < out->cbSlots.size(); ++k) {
+				out->cbSlots[info.lowerBound + k].type = CbAccessType::DynamicIndexed;
+				changed = true;
+			}
+		};
+
+		std::string_view ir = listing;
+		while (!ir.empty()) {
+			const size_t eol = ir.find_first_of("\r\n");
+			std::string_view line = ir.substr(0, eol);
+			ir.remove_prefix(eol == std::string_view::npos ? ir.size() : eol + 1);
+			while (!line.empty() && (line.front() == ' ' || line.front() == '\t'))
+				line.remove_prefix(1);
+			if (line.empty() || line.front() == ';' || line.front() == '!')
+				continue;
+
+			const size_t eq = line.find(" = ");
+			const std::string_view lhs = (eq != std::string_view::npos) ? line.substr(0, eq) : std::string_view{};
+			if (!lhs.empty() && line.find("@dx.op.createHandle(") != std::string_view::npos) {
+				const size_t lp = line.find("@dx.op.createHandle(");
+				const size_t rp = line.rfind(')');
+				if (rp > lp + 20) {
+					std::string_view args = line.substr(lp + 20, rp - lp - 20);
+					const auto opTok = TakeDxilMetadataToken(args);
+					const auto clsTok = TakeDxilMetadataToken(args);
+					const auto idTok = TakeDxilMetadataToken(args);
+					(void)opTok;
+					uint32_t cls = 0, rangeId = 0;
+					if (ParseDxilIntOperand(clsTok, &cls) && cls == 2u &&
+						ParseDxilIntOperand(idTok, &rangeId)) {
+						for (const auto &[rid, info] : cbByRangeId) {
+							if (rid == rangeId) {
+								handleToCb.push_back({ lhs, info });
+								break;
+							}
+						}
+					}
+				}
+			} else if (!lhs.empty() && line.find("@dx.op.createHandleFromBinding(") != std::string_view::npos) {
+				const size_t lbBrace = line.find("%dx.types.ResBind {");
+				const size_t rbBrace = (lbBrace != std::string_view::npos) ? line.find('}', lbBrace) : std::string_view::npos;
+				if (lbBrace != std::string_view::npos && rbBrace != std::string_view::npos && rbBrace > lbBrace + 19) {
+					std::string_view bindArgs = line.substr(lbBrace + 19, rbBrace - lbBrace - 19);
+					const auto lbTok = TakeDxilMetadataToken(bindArgs);
+					const auto ubTok = TakeDxilMetadataToken(bindArgs);
+					const auto spaceTok = TakeDxilMetadataToken(bindArgs);
+					const auto clsTok = TakeDxilMetadataToken(bindArgs);
+					uint32_t lb = 0, ub = 0, space = 0, cls = 0;
+					if (ParseDxilIntOperand(lbTok, &lb) &&
+						ParseDxilIntOperand(ubTok, &ub) &&
+						ParseDxilIntOperand(spaceTok, &space) &&
+						ParseDxilIntOperand(clsTok, &cls) && cls == 2u) {
+						const uint32_t span = (ub == 0xFFFFFFFFu || ub < lb) ? 1u : (ub - lb + 1u);
+						handleToCb.push_back({ lhs, DxilCbRangeInfo{ space, lb, span } });
+					}
+				}
+			} else if (!lhs.empty() && line.find("@dx.op.annotateHandle(") != std::string_view::npos) {
+				const size_t lp = line.find("@dx.op.annotateHandle(");
+				const size_t rp = line.rfind(')');
+				if (rp > lp + 22) {
+					std::string_view args = line.substr(lp + 22, rp - lp - 22);
+					const auto opTok = TakeDxilMetadataToken(args);
+					std::string_view handleTok = TakeDxilMetadataToken(args);
+					(void)opTok;
+					const size_t pct = handleTok.find('%');
+					if (pct != std::string_view::npos) {
+						// Skip "%dx.types.Handle " prefix to get the SSA handle name
+						const size_t sp = handleTok.find(' ', pct);
+						if (sp != std::string_view::npos) {
+							handleTok.remove_prefix(sp + 1);
+							while (!handleTok.empty() && handleTok.front() == ' ')
+								handleTok.remove_prefix(1);
+							if (const auto *found = findHandleCb(handleTok))
+								handleToCb.push_back({ lhs, *found });
+						}
+					}
+				}
+			} else if (line.find("@dx.op.cbufferLoad") != std::string_view::npos) {
+				const size_t lp = line.find('(', line.find("@dx.op.cbufferLoad"));
+				const size_t rp = line.rfind(')');
+				if (lp != std::string_view::npos && rp != std::string_view::npos && rp > lp + 1) {
+					std::string_view args = line.substr(lp + 1, rp - lp - 1);
+					const auto opTok = TakeDxilMetadataToken(args);
+					std::string_view handleTok = TakeDxilMetadataToken(args);
+					std::string_view idxTok = TakeDxilMetadataToken(args);
+					(void)opTok;
+					if (idxTok.starts_with("i32 "))
+						idxTok.remove_prefix(4);
+					while (!idxTok.empty() && idxTok.front() == ' ')
+						idxTok.remove_prefix(1);
+					if (!idxTok.empty() && idxTok.front() == '%') {
+						const size_t sp = handleTok.rfind(' ');
+						if (sp != std::string_view::npos)
+							handleTok.remove_prefix(sp + 1);
+						if (const auto *found = findHandleCb(handleTok))
+							markDynamic(*found);
+					}
+				}
+			}
+		}
+	}
+
+	if (changed) {
+		out->hasDetailedSlotBindings = true;
+		FinalizeSlotSummaries(*out);
+	}
+	return changed;
 }
 
 inline std::string_view ReadRdefCString(const uint8_t *payload, size_t size, uint32_t offset)

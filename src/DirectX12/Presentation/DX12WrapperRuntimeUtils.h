@@ -1060,6 +1060,7 @@ public:
 		ID3D12Resource *unwrappedArgumentBuffer = UnwrapResource(argumentBuffer);
 		ID3D12Resource *unwrappedCountBuffer = UnwrapResource(countBuffer);
 		ID3D12CommandSignature *unwrappedCommandSignature = UnwrapCommandSignature(commandSignature);
+		DX12IndirectArgumentBufferScope indirectThisScope(unwrappedArgumentBuffer, argumentBufferOffset);
 		const auto issueGame = [&] {
 			if (!DX12InternalReplayState::IsActive() && unwrappedArgumentBuffer &&
 				DX12FrameAnalysisState::IsCapturing() && commandList &&

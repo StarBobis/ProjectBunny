@@ -67,6 +67,25 @@ namespace {
 // generation alive through both phases, even if another thread reloads.
 std::shared_ptr<const DX12DispatchPrograms> activePrograms;
 
+bool ExpressionMentionsThis(const std::wstring &expr)
+{
+	if (expr.size() < 4)
+		return false;
+	const std::wstring lower = Bunny::IniDocumentText::ToLower(expr);
+	const auto isIdent = [](wchar_t ch) {
+		return iswalnum(ch) || ch == L'_' || ch == L'$' || ch == L'\\';
+	};
+	size_t pos = lower.find(L"this");
+	while (pos != std::wstring::npos) {
+		const bool leftOk = (pos == 0) || !isIdent(lower[pos - 1]);
+		const bool rightOk = (pos + 4 == lower.size()) || !isIdent(lower[pos + 4]);
+		if (leftOk && rightOk)
+			return true;
+		pos = lower.find(L"this", pos + 4);
+	}
+	return false;
+}
+
 // Inspect before the ordinary Dispatch compiler drops unsupported actions.
 // Even an inactive branch or a post-only child can disqualify an entire root.
 bool IsIndirectScalar(const std::wstring &key, const Bunny::CommandListAction *action,
@@ -82,14 +101,18 @@ bool IsIndirectScalar(const std::wstring &key, const Bunny::CommandListAction *a
 	switch (action->kind) {
 	case Kind::VariableAssignment:
 		return migoto::ValidScalarVariableName(action->key) && !action->value.empty() &&
+			!ExpressionMentionsThis(action->value) &&
 			Vm::ExpressionParser::ValidSyntax(action->value, context);
 	case Kind::LocalVariableAssignment:
 		return migoto::ValidVariableName(Vm::ExtractVariableName(action->key)) &&
+			!ExpressionMentionsThis(action->value) &&
 			(action->value.empty() || Vm::ExpressionParser::ValidSyntax(action->value, context));
 	case Kind::ControlFlow:
 		for (const std::wstring_view prefix : {L"if ", L"elif ", L"else if "})
-			if (action->key.starts_with(prefix))
-				return Vm::ExpressionParser::ValidSyntax(action->key.substr(prefix.size()), context);
+			if (action->key.starts_with(prefix)) {
+				const std::wstring cond = action->key.substr(prefix.size());
+				return !ExpressionMentionsThis(cond) && Vm::ExpressionParser::ValidSyntax(cond, context);
+			}
 		return action->key == L"else" || action->key == L"endif";
 	case Kind::Run:
 		return !action->batchDraws && MigotoIniCommandListUtils::StartsWithI(action->commandList, L"CommandList");
@@ -435,6 +458,17 @@ public:
 			DX12ComputeBufferSnapshot snap;
 			const bool cbvAlign = type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
 			const auto *activeSlots = shader && executor ? &executor->mComputeResources : &callerResources;
+		if (srcTarget.kind == Bunny::CommandListTargetKind::This) {
+			DX12ComputeBufferSnapshot snap;
+			if (Executor(vm.call).CaptureComputeSourceBufferSnapshot(srcTarget, snap) &&
+				snap.resource && snap.byteWidth) {
+				DX12ComputeResourceRef ref;
+				ref.directRegion = std::move(snap);
+				ref.rawView = rawView || ref.directRegion->rawView;
+				return ref;
+			}
+			return {};
+		}
 			if (!DX12ResolveBufferRegionRef(Device(), list, regionSrc, srcTarget, *region,
 					cbvAlign, rawView || copy.IsRaw(), Session(), snap, nullptr, nullptr, nullptr,
 					D3D12_RESOURCE_STATE_GENERIC_READ, activeSlots))
@@ -477,6 +511,17 @@ public:
 		const Bunny::CommandListTarget &srcTarget, bool rawView, MigotoCommandVmUtils::State &vm)
 	{
 		const auto *activeSlots = shader && executor ? &executor->mComputeResources : &callerResources;
+		if (srcTarget.kind == Bunny::CommandListTargetKind::This) {
+			DX12ComputeBufferSnapshot snap;
+			if (Executor(vm.call).CaptureComputeSourceBufferSnapshot(srcTarget, snap) &&
+				snap.resource && snap.byteWidth) {
+				DX12ComputeResourceRef ref;
+				ref.directRegion = std::move(snap);
+				ref.rawView = rawView || ref.directRegion->rawView;
+				return ref;
+			}
+			return {};
+		}
 		if (srcTarget.stage == Bunny::CommandListShaderStage::Compute) {
 			const auto srcRangeType = srcTarget.kind == Bunny::CommandListTargetKind::ConstantBuffer ? D3D12_DESCRIPTOR_RANGE_TYPE_CBV :
 				(srcTarget.kind == Bunny::CommandListTargetKind::UnorderedAccessView ? D3D12_DESCRIPTOR_RANGE_TYPE_UAV : D3D12_DESCRIPTOR_RANGE_TYPE_SRV);
@@ -971,21 +1016,42 @@ static void RunDispatchCommandsInternal(const DX12DispatchCommandPlan &plan, ID3
 					vbSlot, semantic, semanticIndex, isOffset);
 			};
 			vm.targetIdentity = [](const void *ctx, std::wstring_view targetName, std::wstring_view iniNamespace) {
-				const auto &rec = *static_cast<const DispatchRecording *>(ctx);
+				auto &rec = *const_cast<DispatchRecording *>(static_cast<const DispatchRecording *>(ctx));
+				if (targetName.size() == 4 && MigotoIniCommandListUtils::EqualsI(std::wstring(targetName), L"this") &&
+					DX12IndirectArgumentBufferScope::CurrentResource()) {
+					const DrawCallParameters call{ DrawCall::DispatchIndirect };
+					return rec.Executor(call).ReadTargetIdentity(targetName, iniNamespace);
+				}
 				return DX12EvaluateTargetIdentity(rec.Device(), rec.list, rec.CurrentSession(), &rec.callerResources, targetName, iniNamespace);
 			};
 			vm.regionHash = [](const void *ctx, std::wstring_view targetName, std::wstring_view iniNamespace,
 				const migoto::BufferHashQuery &query, const DrawCallParameters *call) {
-				const auto &rec = *static_cast<const DispatchRecording *>(ctx);
+				auto &rec = *const_cast<DispatchRecording *>(static_cast<const DispatchRecording *>(ctx));
+				if (targetName.size() == 4 && MigotoIniCommandListUtils::EqualsI(std::wstring(targetName), L"this") &&
+					DX12IndirectArgumentBufferScope::CurrentResource()) {
+					const DrawCallParameters fallbackCall{ DrawCall::DispatchIndirect };
+					return rec.Executor(call ? *call : fallbackCall).ReadRegionHash(targetName, iniNamespace, query, call);
+				}
 				return DX12EvaluateBufferRegionOrSpatialHash(rec.Device(), rec.list, rec.CurrentSession(), &rec.callerResources,
 					targetName, iniNamespace, query, call);
 			};
 			vm.outputProperty = [](const void *ctx, std::wstring_view targetName, migoto::ResourceProperty property) {
-				return DX12EvaluateOutputProperty(static_cast<const DispatchRecording *>(ctx)->list, targetName, property);
+				auto &rec = *const_cast<DispatchRecording *>(static_cast<const DispatchRecording *>(ctx));
+				if (targetName.size() == 4 && MigotoIniCommandListUtils::EqualsI(std::wstring(targetName), L"this") &&
+					DX12IndirectArgumentBufferScope::CurrentResource()) {
+					const DrawCallParameters call{ DrawCall::DispatchIndirect };
+					return rec.Executor(call).ReadOutputProperty(targetName, property);
+				}
+				return DX12EvaluateOutputProperty(rec.list, targetName, property);
 			};
 			vm.hammingDistance = [](const void *ctx, std::wstring_view targetName, std::wstring_view iniNamespace,
 				std::wstring_view argName, const DrawCallParameters *) {
-				const auto &rec = *static_cast<const DispatchRecording *>(ctx);
+				auto &rec = *const_cast<DispatchRecording *>(static_cast<const DispatchRecording *>(ctx));
+				if (targetName.size() == 4 && MigotoIniCommandListUtils::EqualsI(std::wstring(targetName), L"this") &&
+					DX12IndirectArgumentBufferScope::CurrentResource()) {
+					const DrawCallParameters call{ DrawCall::DispatchIndirect };
+					return rec.Executor(call).ReadHammingDistance(targetName, iniNamespace, argName);
+				}
 				return DX12EvaluateHammingDistance(rec.Device(), rec.list, rec.CurrentSession(), &rec.callerResources,
 					targetName, iniNamespace, argName);
 			};
@@ -1099,13 +1165,24 @@ static void RunDispatchCommandsInternal(const DX12DispatchCommandPlan &plan, ID3
 		case Kind::DumpResource:
 			if (DX12FrameAnalysisState::IsCapturing()) {
 				auto &executor = recording.Executor(vm.call);
-				DX12DumpNamedResource(executor.mDevice, list, executor.mComputeSession.get(), plan.generation, action, &vm);
+				Microsoft::WRL::ComPtr<ID3D12Resource> retainedThis;
+				DX12ThisTargetInfo thisInfo{};
+				std::wstring alias;
+				const bool hasThis = action.dump && action.dump->slotTarget.kind == Bunny::CommandListTargetKind::This &&
+					executor.ResolveCurrentThisInfo(retainedThis, thisInfo, alias);
+				DX12DumpNamedResource(executor.mDevice, list, executor.mComputeSession.get(), plan.generation, action, &vm,
+					hasThis ? &thisInfo : nullptr);
 			}
 			break;
 		case Kind::StoreBufferFloat: {
 			auto &executor = recording.Executor(vm.call);
+			Microsoft::WRL::ComPtr<ID3D12Resource> retainedThis;
+			DX12ThisTargetInfo thisInfo{};
+			std::wstring alias;
+			const bool hasThis = action.target.kind == Bunny::CommandListTargetKind::This &&
+				executor.ResolveCurrentThisInfo(retainedThis, thisInfo, alias);
 			DX12StoreBufferFloat(executor.mDevice, list, executor.mComputeSession.get(), plan.generation, vm, action,
-				nullptr, shader ? &executor.mComputeResources : &callerResources);
+				hasThis ? &thisInfo : nullptr, shader ? &executor.mComputeResources : &callerResources);
 			break;
 		}
 		case Kind::ClearUav:
