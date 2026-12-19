@@ -13,6 +13,7 @@
 struct DX12CommandBufferReadback
 {
 	enum class Phase { Recorded, Submitted, Ready, Skipped };
+	enum class IndirectKind : uint8_t { None, Draw, DrawIndexed, Dispatch, Count };
 	std::mutex lock;
 	std::condition_variable changed;
 	Phase phase = Phase::Recorded;
@@ -24,6 +25,8 @@ struct DX12CommandBufferReadback
 	std::wstring filePrefix;
 	unsigned formats = 0;
 	UINT stride = 0;
+	IndirectKind indirectKind = IndirectKind::None;
+	UINT indirectArgsOffset = 0;
 	bool isTexture = false;
 	bool ignoreReloadGeneration = false;
 	D3D12_RESOURCE_DESC textureDesc = {};

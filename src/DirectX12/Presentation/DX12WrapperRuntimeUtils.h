@@ -1062,15 +1062,28 @@ public:
 		const auto issueGame = [&] {
 			if (!DX12InternalReplayState::IsActive() && unwrappedArgumentBuffer &&
 				DX12FrameAnalysisState::IsCapturing() && commandList &&
-				commandList->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+				(commandList->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT ||
+				 commandList->GetType() == D3D12_COMMAND_LIST_TYPE_COMPUTE)) {
 				const unsigned opts = DX12AnalysisOptions::CurrentCallOptionsFast();
-				if (opts & DX12AnalysisOptions::Indirect) {
+				const bool dumpIndirect =
+					(opts & DX12AnalysisOptions::Indirect) != 0 ||
+					(type == DrawCall::DrawIndexedInstancedIndirect &&
+					 (opts & DX12AnalysisOptions::Ib) != 0);
+				if (dumpIndirect) {
 					UINT stride = DX12ExecuteIndirectRuntime::ByteStride(unwrappedCommandSignature);
 					if (!stride) {
 						if (type == DrawCall::DrawIndexedInstancedIndirect) stride = 20;
 						else if (type == DrawCall::DrawInstancedIndirect) stride = 16;
 						else stride = 12;
 					}
+					const UINT argsOffset = DX12ExecuteIndirectRuntime::TerminalArgumentOffset(unwrappedCommandSignature);
+					auto indirectKind = DX12CommandBufferReadback::IndirectKind::None;
+					if (type == DrawCall::DrawIndexedInstancedIndirect)
+						indirectKind = DX12CommandBufferReadback::IndirectKind::DrawIndexed;
+					else if (type == DrawCall::DrawInstancedIndirect)
+						indirectKind = DX12CommandBufferReadback::IndirectKind::Draw;
+					else if (type == DrawCall::DispatchIndirect)
+						indirectKind = DX12CommandBufferReadback::IndirectKind::Dispatch;
 					const D3D12_RESOURCE_DESC argDesc = unwrappedArgumentBuffer->GetDesc();
 					const UINT64 requestedBytes = static_cast<UINT64>(stride) * (maxCommandCount ? maxCommandCount : 1u);
 					if (argDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && argumentBufferOffset < argDesc.Width) {
@@ -1083,6 +1096,8 @@ public:
 							job->filePrefix = L"indirect";
 							job->occurrence = num;
 							job->stride = stride;
+							job->indirectKind = indirectKind;
+							job->indirectArgsOffset = argsOffset;
 							job->ignoreReloadGeneration = true;
 							job->formats = (opts & DX12AnalysisOptions::BothFormats) ?
 								(opts & DX12AnalysisOptions::BothFormats) : DX12AnalysisOptions::BothFormats;
@@ -1111,6 +1126,7 @@ public:
 							job->filePrefix = L"indirect";
 							job->occurrence = num;
 							job->stride = 4;
+							job->indirectKind = DX12CommandBufferReadback::IndirectKind::Count;
 							job->ignoreReloadGeneration = true;
 							job->formats = (opts & DX12AnalysisOptions::BothFormats) ?
 								(opts & DX12AnalysisOptions::BothFormats) : DX12AnalysisOptions::BothFormats;
@@ -1128,6 +1144,10 @@ public:
 							}
 						}
 					}
+				}
+				if (opts & DX12AnalysisOptions::ClearRt) {
+					DX12FrameAnalysisClearBoundTargets(
+						commandList, &state, type == DrawCall::DispatchIndirect);
 				}
 			}
 			std::optional<DX12AugmentedRootBindScope> shaderFixRoot;
@@ -1164,7 +1184,8 @@ public:
 					DX12ExecuteIndirectRuntime::ObserveRootChanges(unwrappedCommandSignature, state, trackCompute);
 			}
 		};
-		if ((DX12HuntIsShowingOriginal() || !DX12RuntimeState::IsModsMasterEnabled()) &&
+		if ((DX12HuntIsShowingOriginal() ||
+			 (!DX12RuntimeState::IsModsMasterEnabled() && !DX12FrameAnalysisState::IsCapturing())) &&
 			!DX12InternalReplayState::IsActive()) {
 			ID3D12PipelineState *restorePso = nullptr;
 			if (state.boundReplacement && state.boundGamePipeline) {

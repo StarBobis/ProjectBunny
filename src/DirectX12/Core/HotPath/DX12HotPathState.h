@@ -250,7 +250,7 @@ public:
 
 		bool NeedsHeavyTracking() const
 		{
-			return huntEnabled || shaderDumpActive;
+			return huntEnabled || frameAnalysisActive || shaderDumpActive;
 		}
 
 		bool NeedsRecordWork() const

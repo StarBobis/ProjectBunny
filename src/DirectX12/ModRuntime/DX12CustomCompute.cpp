@@ -1776,18 +1776,18 @@ static bool ExecuteUavClearOnResource(ID3D12Device *device, ID3D12GraphicsComman
 	D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
 	ID3D12DescriptorHeap *heap = nullptr;
 	UINT increment = 0;
+	ComPtr<ID3D12DescriptorHeap> cpuHeap;
 	{
 		std::lock_guard lock(gDX12ComputeBindingMutex);
-		if (!session.clearCpuHeap) {
-			const D3D12_DESCRIPTOR_HEAP_DESC hd{heapType, 1};
-			if (FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&session.clearCpuHeap))))
-				return false;
-		}
+		const D3D12_DESCRIPTOR_HEAP_DESC hd{heapType, 1};
+		if (FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&cpuHeap))))
+			return false;
 		if (!DX12AllocateInheritedComputeTable(device, heapType, 1, visible, gpu, increment, heap))
 			return false;
-		cpu = session.clearCpuHeap->GetCPUDescriptorHandleForHeapStart();
+		cpu = cpuHeap->GetCPUDescriptorHandleForHeapStart();
 		device->CreateUnorderedAccessView(resource, nullptr, &uavDesc, cpu);
 		device->CopyDescriptorsSimple(1, visible, cpu, heapType);
+		Retain(list, session, cpuHeap.Get());
 		Retain(list, session, heap);
 		Retain(list, session, resource);
 	}
@@ -2509,6 +2509,173 @@ bool DX12ClearCommandTarget(ID3D12Device *device, ID3D12GraphicsCommandList *com
 		return false;
 	}
 	return false;
+}
+
+static bool IsCompatibleClearUavState(D3D12_RESOURCE_STATES state)
+{
+	return state == D3D12_RESOURCE_STATE_COMMON ||
+		(state & D3D12_RESOURCE_STATE_UNORDERED_ACCESS) != 0;
+}
+
+void DX12FrameAnalysisClearBoundTargets(
+	ID3D12GraphicsCommandList *commandList, DX12SimulateContext *runtimeState, bool isCompute)
+{
+	if (!commandList || DX12InternalReplayState::IsActive() || !DX12FrameAnalysisState::IsCapturing())
+		return;
+	if (!(DX12AnalysisOptions::CurrentCallOptionsFast() & DX12AnalysisOptions::ClearRt))
+		return;
+	auto *list = static_cast<ID3D12GraphicsCommandList *>(
+		DX12WrapperRuntimeUtils::UnwrapCommandList(commandList));
+	if (!list)
+		return;
+	const D3D12_COMMAND_LIST_TYPE listType = list->GetType();
+	if (listType != D3D12_COMMAND_LIST_TYPE_DIRECT && listType != D3D12_COMMAND_LIST_TYPE_COMPUTE)
+		return;
+	DX12SimulateContext *state = runtimeState ? runtimeState :
+		DX12CommandListRuntime::GetStatePtrFast(list);
+	if (!state || state->inRenderPass)
+		return;
+
+	if (!isCompute && listType == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+		const float zeroColor[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+		if (const auto &meta = state->callerOutputs.Metadata()) {
+			for (UINT i = 0; i < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
+				const auto &entry = (*meta)[i];
+				if (!entry.tracked || !entry.source.ptr || !entry.descriptor.resource)
+					continue;
+				ID3D12Resource *rawRes = DX12WrapperRuntimeUtils::UnwrapResource(entry.descriptor.resource);
+				if (rawRes && DX12FrameAnalysisState::TryMarkClearRtSeen(rawRes)) {
+					DX12InternalReplayScope replay;
+					list->ClearRenderTargetView(entry.source, zeroColor, 0, nullptr);
+				}
+			}
+		} else if (state->omColorTargetCount > 0) {
+			const UINT rtCount = (std::min<UINT>)(state->omColorTargetCount, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT);
+			for (UINT i = 0; i < rtCount; ++i) {
+				const D3D12_CPU_DESCRIPTOR_HANDLE rtv = state->omRtvs[i];
+				if (!rtv.ptr)
+					continue;
+				DX12DescriptorSummary summary;
+				if (!DX12FindDescriptorSummaryByCpuHandle(rtv.ptr, &summary) || !summary.resource)
+					continue;
+				ID3D12Resource *rawRes = DX12WrapperRuntimeUtils::UnwrapResource(summary.resource);
+				if (rawRes && DX12FrameAnalysisState::TryMarkClearRtSeen(rawRes)) {
+					DX12InternalReplayScope replay;
+					list->ClearRenderTargetView(rtv, zeroColor, 0, nullptr);
+				}
+			}
+		}
+	}
+
+	std::vector<DX12CurrentShaderResourceBinding> uavBindings;
+	if (!DX12BindingTracker::GetCurrentShaderResourceBindings(
+			list, isCompute, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, &uavBindings) || uavBindings.empty()) {
+		return;
+	}
+
+	ComPtr<ID3D12Device> device;
+	if (FAILED(list->GetDevice(IID_PPV_ARGS(&device))) || !device)
+		return;
+	IUnknown *rawDevice = DX12Wrapper::Unwrap(device.Get());
+	DX12CustomComputeSession session;
+	migoto::UavClearValues zeroValues{};
+	constexpr D3D12_RESOURCE_STATES uavState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+
+	for (const auto &b : uavBindings) {
+		if (!b.rootDescriptor && b.tableCopyCount > 64)
+			continue;
+		ID3D12Resource *rawRes = nullptr;
+		DXGI_FORMAT viewFormat = DXGI_FORMAT_UNKNOWN;
+		UINT structureStride = 0;
+		UINT64 byteOffset = 0;
+		UINT64 byteLen = 0;
+		bool hasKnownState = false;
+		D3D12_RESOURCE_STATES knownState = uavState;
+
+		if (b.rootDescriptor && b.gpuVirtualAddress) {
+			DX12BufferResourceSummary summary;
+			if (!DX12ResolveTrackedBufferResourceByGpuVa(b.gpuVirtualAddress, 1, &summary) || !summary.resource)
+				continue;
+			rawRes = DX12WrapperRuntimeUtils::UnwrapResource(summary.resource);
+			byteOffset = summary.resourceOffset;
+		} else if (b.hasDescriptor && b.descriptor.resource) {
+			rawRes = DX12WrapperRuntimeUtils::UnwrapResource(b.descriptor.resource);
+			viewFormat = static_cast<DXGI_FORMAT>(b.descriptor.viewFormat);
+			structureStride = b.descriptor.structureByteStride;
+		}
+		if (!rawRes)
+			continue;
+		ComPtr<ID3D12Device> owner;
+		if (FAILED(rawRes->GetDevice(IID_PPV_ARGS(&owner))) || DX12Wrapper::Unwrap(owner.Get()) != rawDevice)
+			continue;
+		const D3D12_RESOURCE_DESC desc = rawRes->GetDesc();
+		if (!(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+			continue;
+
+		// Only skip when this command list itself observed a live non-UAV state
+		// transition for a texture (stale creation-time state tracked before F8
+		// must not prevent clearing UAVs that are already in UNORDERED_ACCESS).
+		if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+			D3D12_RESOURCE_DIMENSION dim = D3D12_RESOURCE_DIMENSION_UNKNOWN;
+			const UINT64 alloc = DX12TrackedResourceGeneration(rawRes, dim);
+			D3D12_RESOURCE_STATES texState = uavState;
+			if (alloc && state->capturedTextureStates.Find(alloc, 0, texState)) {
+				hasKnownState = true;
+				knownState = texState;
+			}
+		}
+		if (hasKnownState && !IsCompatibleClearUavState(knownState))
+			continue;
+
+		D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
+		bool asFloat = false;
+		if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+			if (!b.rootDescriptor && b.hasDescriptor && b.descriptor.numElements > 0) {
+				const UINT viewStride = structureStride ? structureStride :
+					(viewFormat != DXGI_FORMAT_UNKNOWN ? DX12PsoInputLayoutUtils::FormatSize(viewFormat) : 4u);
+				if (viewStride) {
+					byteOffset = b.descriptor.firstElement * UINT64(viewStride);
+					byteLen = UINT64(b.descriptor.numElements) * UINT64(viewStride);
+				}
+			}
+			const DXGI_FORMAT baseFmt = (structureStride > 0 || viewFormat == DXGI_FORMAT_R32_TYPELESS) ?
+				DXGI_FORMAT_UNKNOWN : viewFormat;
+			DXGI_FORMAT clearFmt = DXGI_FORMAT_UNKNOWN;
+			if (IsFloatClearableUavFormat(baseFmt)) {
+				clearFmt = baseFmt;
+				asFloat = true;
+			} else {
+				clearFmt = UintClearFormat(baseFmt);
+				if (clearFmt == DXGI_FORMAT_UNKNOWN)
+					clearFmt = DXGI_FORMAT_R32_UINT;
+				asFloat = false;
+			}
+			const UINT elemBytes = DX12PsoInputLayoutUtils::FormatSize(clearFmt);
+			if (!elemBytes || byteOffset >= desc.Width)
+				continue;
+			const UINT64 remaining = desc.Width - byteOffset;
+			const UINT64 len = byteLen ? (std::min)(remaining, byteLen) : remaining;
+			if (byteOffset % elemBytes != 0 || len < elemBytes || len % elemBytes != 0 ||
+				len / elemBytes > UINT_MAX)
+				continue;
+			uavDesc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+			uavDesc.Format = clearFmt;
+			uavDesc.Buffer.FirstElement = byteOffset / elemBytes;
+			uavDesc.Buffer.NumElements = static_cast<UINT>(len / elemBytes);
+		} else {
+			const DXGI_FORMAT rawFmt = viewFormat != DXGI_FORMAT_UNKNOWN ? viewFormat : desc.Format;
+			const DXGI_FORMAT uavFmt = UavClearFormatForTexture(rawFmt, false);
+			asFloat = IsFloatClearableUavFormat(uavFmt);
+			if (!BuildTextureUavDesc(desc, uavFmt, uavDesc))
+				continue;
+		}
+
+		if (!DX12FrameAnalysisState::TryMarkClearRtSeen(rawRes))
+			continue;
+		zeroValues.useInteger = !asFloat;
+		ExecuteUavClearOnResource(device.Get(), list, state, session, rawRes, uavDesc,
+			uavState, uavState, zeroValues, asFloat);
+	}
 }
 
 static bool RecordBufferSnapshot(ID3D12Device *device, ID3D12GraphicsCommandList *list,

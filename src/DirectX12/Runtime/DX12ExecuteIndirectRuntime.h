@@ -57,6 +57,49 @@ public:
 		return stride;
 	}
 
+	static UINT TerminalArgumentOffset(ID3D12CommandSignature *signature)
+	{
+		if (!signature)
+			return 0;
+		std::array<D3D12_INDIRECT_ARGUMENT_DESC, 8> local{};
+		auto *args = local.data();
+		UINT bytes = sizeof(local);
+		HRESULT hr = signature->GetPrivateData(rootChangesKey, &bytes, args);
+		std::vector<D3D12_INDIRECT_ARGUMENT_DESC> large;
+		if (hr == DXGI_ERROR_MORE_DATA && bytes % sizeof(*args) == 0) {
+			large.resize(bytes / sizeof(*args));
+			args = large.data();
+			hr = signature->GetPrivateData(rootChangesKey, &bytes, args);
+		}
+		if (FAILED(hr))
+			return 0;
+		const UINT count = bytes / sizeof(*args);
+		if (count <= 1)
+			return 0;
+		UINT offset = 0;
+		for (UINT i = 0; i + 1 < count; ++i) {
+			switch (args[i].Type) {
+			case D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW:
+				offset += sizeof(D3D12_VERTEX_BUFFER_VIEW);
+				break;
+			case D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW:
+				offset += sizeof(D3D12_INDEX_BUFFER_VIEW);
+				break;
+			case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT:
+				offset += args[i].Constant.Num32BitValuesToSet * sizeof(UINT);
+				break;
+			case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW:
+			case D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW:
+			case D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW:
+				offset += sizeof(D3D12_GPU_VIRTUAL_ADDRESS);
+				break;
+			default:
+				return 0;
+			}
+		}
+		return offset;
+	}
+
 	static std::optional<D3D12_INDIRECT_ARGUMENT_TYPE> TerminalArgument(ID3D12CommandSignature *signature)
 	{
 		D3D12_INDIRECT_ARGUMENT_TYPE terminal{};

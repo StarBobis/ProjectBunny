@@ -6,6 +6,9 @@
 #include <unordered_set>
 
 struct DX12CommandBufferReadback;
+class DX12SimulateContext;
+void DX12FrameAnalysisClearBoundTargets(
+	ID3D12GraphicsCommandList *commandList, DX12SimulateContext *runtimeState, bool isCompute);
 
 class DX12FrameAnalysisState
 {

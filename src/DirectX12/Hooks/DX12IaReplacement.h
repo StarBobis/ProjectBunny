@@ -2440,6 +2440,11 @@ public:
 				std::any_of(replacement->draws.begin(), replacement->draws.end(),
 					[](const auto &prepared) { return static_cast<bool>(prepared.orderedSrvPatches); })))
 			return false;
+		if (DX12FrameAnalysisState::IsCapturing() &&
+			(DX12AnalysisOptions::CurrentCallOptionsFast() & DX12AnalysisOptions::ClearRt)) {
+			DX12FrameAnalysisClearBoundTargets(
+				commandList, const_cast<DX12SimulateContext *>(&runtimeState), false);
+		}
 		if (replacement->skip && replacement->draws.empty() && replacement->gameShaders.empty() && !replacement->HasPostDrawCommands() &&
 		    replacement->dispatches.empty() && replacement->drawSrvPatches.empty()) {
 			return true;
@@ -2596,6 +2601,22 @@ public:
 				}
 			}
 			const DX12CallerPipelineScope layoutScope(commandList, original);
+			if (original.outputOverride && original.outputOverride->rtMask && !runtimeState.inRenderPass &&
+				DX12FrameAnalysisState::IsCapturing() &&
+				(DX12AnalysisOptions::CurrentCallOptionsFast() & DX12AnalysisOptions::ClearRt)) {
+				const float zeroColor[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+				for (UINT slot = 0; slot < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; ++slot) {
+					if (!(original.outputOverride->rtMask & (1u << slot)))
+						continue;
+					ID3D12Resource *rtRes = original.outputOverride->rtResources[slot].Get();
+					if (!rtRes || !original.outputOverride->rts[slot].ptr)
+						continue;
+					if (DX12FrameAnalysisState::TryMarkClearRtSeen(rtRes)) {
+						DX12InternalReplayScope replay;
+						commandList->ClearRenderTargetView(original.outputOverride->rts[slot], zeroColor, 0, nullptr);
+					}
+				}
+			}
 			if (replacement->useOriginalPipeline && !original.callerPipeline &&
 				runtimeState.boundReplacement && runtimeState.boundGamePipeline) {
 				{
@@ -2780,6 +2801,11 @@ public:
 			}
 		}
 
+		if (DX12FrameAnalysisState::IsCapturing() &&
+			(DX12AnalysisOptions::CurrentCallOptionsFast() & DX12AnalysisOptions::ClearRt)) {
+			DX12FrameAnalysisClearBoundTargets(
+				list, const_cast<DX12SimulateContext *>(&runtime), false);
+		}
 		DX12ActiveIaState originalIa;
 		DX12IaReplacementBindingExecutor::SaveViews(runtime.ia, originalIa);
 		DX12InternalReplayScope replay;
@@ -2827,6 +2853,11 @@ public:
 			return false;
 		// Static templates are compiled only when they contain no descriptor
 		// patches or post actions, so execution cannot mutate the snapshot.
+		if (DX12FrameAnalysisState::IsCapturing() &&
+			(DX12AnalysisOptions::CurrentCallOptionsFast() & DX12AnalysisOptions::ClearRt)) {
+			DX12FrameAnalysisClearBoundTargets(
+				commandList, const_cast<DX12SimulateContext *>(&runtimeState), false);
+		}
 		if (replacement.skip && replacement.draws.empty() &&
 			replacement.dispatches.empty()) {
 			return true;
@@ -2889,6 +2920,10 @@ public:
 		if (!commandList || !runtimeState || !replacementSnapshot)
 			return false;
 		const DX12ModIaReplacement &replacement = *replacementSnapshot;
+		if (DX12FrameAnalysisState::IsCapturing() &&
+			(DX12AnalysisOptions::CurrentCallOptionsFast() & DX12AnalysisOptions::ClearRt)) {
+			DX12FrameAnalysisClearBoundTargets(commandList, runtimeState, false);
+		}
 		if (replacement.skip && replacement.draws.empty() &&
 			replacement.dispatches.empty()) {
 			return true;

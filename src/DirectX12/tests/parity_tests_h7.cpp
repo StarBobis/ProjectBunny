@@ -3948,6 +3948,570 @@ void TestH753AnalyseOptionsOutsideDrawAndPostParity(ID3D12Device *device)
 	std::printf("PASS parity-h7-53-analyse-options-outside-draw-and-post\n");
 }
 
+void TestH754FaClearRtAndDumpIndirectParity(ID3D12Device *device)
+{
+	H7GpuContext ctx(device);
+	const auto dir = std::filesystem::temp_directory_path() / L"projectbunny_h7_54_fa_clear_rt_indirect";
+	std::error_code ec;
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	// 1. Shaders:
+	//    - Graphics VS/PS: draws a 1x1 pixel at (0,0) into 4x4 RTV (green) and writes u0[0] = 0xCAFEBABEu.
+	//    - Graphics PS2 (second draw): draws pixel (1,1) into same RTV (blue) and writes u0[2] = 0x55667788u.
+	//    - Compute CS1 (override): writes u0[0] = 0xABCD1234u and u1[(0,0)] = float4(0,1,0,1).
+	//    - Compute CS2 (plain, no override): writes u0[0] = 0x00000042u.
+	const char *vsSrc = R"(
+		float4 main(uint id : SV_VertexID) : SV_Position {
+			float2 p[3] = { float2(-1, -1), float2(-1, 3), float2(3, -1) };
+			return float4(p[id % 3], 0.0f, 1.0f);
+		}
+	)";
+	const char *psDraw1Src = R"(
+		RWStructuredBuffer<uint> gOut : register(u1);
+		float4 main(float4 pos : SV_Position) : SV_Target {
+			gOut[0] = 0xCAFEBABEu;
+			return float4(0.0f, 1.0f, 0.0f, 1.0f);
+		}
+	)";
+	const char *psDraw2Src = R"(
+		RWStructuredBuffer<uint> gOut : register(u1);
+		float4 main(float4 pos : SV_Position) : SV_Target {
+			gOut[2] = 0x55667788u;
+			return float4(0.0f, 0.0f, 1.0f, 1.0f);
+		}
+	)";
+	const char *csClearSrc = R"(
+		RWStructuredBuffer<uint> gBuf : register(u0);
+		RWTexture2D<unorm float4> gTex : register(u1);
+		[numthreads(1, 1, 1)]
+		void main(uint3 tid : SV_DispatchThreadID) {
+			gBuf[0] = 0xABCD1234u;
+			gTex[uint2(0, 0)] = float4(0.0f, 1.0f, 0.0f, 1.0f);
+		}
+	)";
+	const char *csPlainSrc = R"(
+		RWStructuredBuffer<uint> gBuf : register(u0);
+		[numthreads(1, 1, 1)]
+		void main(uint3 tid : SV_DispatchThreadID) {
+			gBuf[0] = 0x00000042u;
+		}
+	)";
+
+	auto vsBlob = CompileH7Shader(vsSrc, "main", "vs_5_0");
+	auto ps1Blob = CompileH7Shader(psDraw1Src, "main", "ps_5_0");
+	auto ps2Blob = CompileH7Shader(psDraw2Src, "main", "ps_5_0");
+	auto cs1Blob = CompileH7Shader(csClearSrc, "main", "cs_5_0");
+	auto cs2Blob = CompileH7Shader(csPlainSrc, "main", "cs_5_0");
+
+	// Graphics root signature: param 0 = 1 root constant (b0) for padded DrawIndexed indirect test,
+	// param 1 = UAV descriptor table (u0).
+	D3D12_DESCRIPTOR_RANGE gfxUavRange{};
+	gfxUavRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+	gfxUavRange.NumDescriptors = 1;
+	gfxUavRange.BaseShaderRegister = 1;
+	D3D12_ROOT_PARAMETER gfxParams[2]{};
+	gfxParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+	gfxParams[0].Constants.ShaderRegister = 0;
+	gfxParams[0].Constants.RegisterSpace = 0;
+	gfxParams[0].Constants.Num32BitValues = 1;
+	gfxParams[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+	gfxParams[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	gfxParams[1].DescriptorTable.NumDescriptorRanges = 1;
+	gfxParams[1].DescriptorTable.pDescriptorRanges = &gfxUavRange;
+	gfxParams[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+	D3D12_ROOT_SIGNATURE_DESC gfxRsDesc{};
+	gfxRsDesc.NumParameters = 2;
+	gfxRsDesc.pParameters = gfxParams;
+	ComPtr<ID3DBlob> gfxRsBlob, rsErr;
+	H7CheckHr(D3D12SerializeRootSignature(&gfxRsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &gfxRsBlob, &rsErr),
+		"serialize gfx root sig");
+	ComPtr<ID3D12RootSignature> gfxRs;
+	H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, gfxRsBlob->GetBufferPointer(), gfxRsBlob->GetBufferSize(),
+		IID_PPV_ARGS(&gfxRs)), "create gfx root sig");
+
+	// Compute root signature: param 0 = UAV descriptor table (u0..u1).
+	D3D12_DESCRIPTOR_RANGE csUavRange{};
+	csUavRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+	csUavRange.NumDescriptors = 2;
+	csUavRange.BaseShaderRegister = 0;
+	D3D12_ROOT_PARAMETER csParam{};
+	csParam.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	csParam.DescriptorTable.NumDescriptorRanges = 1;
+	csParam.DescriptorTable.pDescriptorRanges = &csUavRange;
+	csParam.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+	D3D12_ROOT_SIGNATURE_DESC csRsDesc{};
+	csRsDesc.NumParameters = 1;
+	csRsDesc.pParameters = &csParam;
+	ComPtr<ID3DBlob> csRsBlob;
+	H7CheckHr(D3D12SerializeRootSignature(&csRsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &csRsBlob, &rsErr),
+		"serialize cs root sig");
+	ComPtr<ID3D12RootSignature> csRs;
+	H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, csRsBlob->GetBufferPointer(), csRsBlob->GetBufferSize(),
+		IID_PPV_ARGS(&csRs)), "create cs root sig");
+
+	auto makeGfxPso = [&](ID3DBlob *ps) {
+		D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+		pd.pRootSignature = gfxRs.Get();
+		pd.VS = { vsBlob->GetBufferPointer(), vsBlob->GetBufferSize() };
+		pd.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
+		pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+		pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+		pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+		pd.SampleMask = UINT_MAX;
+		pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+		pd.NumRenderTargets = 1;
+		pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+		pd.SampleDesc.Count = 1;
+		ComPtr<ID3D12PipelineState> pso;
+		H7CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso)), "create gfx pso");
+		return pso;
+	};
+	auto makeCsPso = [&](ID3DBlob *cs) {
+		D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+		pd.pRootSignature = csRs.Get();
+		pd.CS = { cs->GetBufferPointer(), cs->GetBufferSize() };
+		ComPtr<ID3D12PipelineState> pso;
+		H7CheckHr(ctx.wrappedDevice->CreateComputePipelineState(&pd, IID_PPV_ARGS(&pso)), "create cs pso");
+		return pso;
+	};
+
+	auto psoDraw1 = makeGfxPso(ps1Blob.Get());
+	auto psoDraw2 = makeGfxPso(ps2Blob.Get());
+	auto psoCs1 = makeCsPso(cs1Blob.Get());
+	auto psoCs2 = makeCsPso(cs2Blob.Get());
+
+	DX12PsoShaderInfo ps1Info{}, cs1Info{};
+	H7Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(psoDraw1.Get()), &ps1Info) && ps1Info.ps,
+		"H7-54 ps1 hash");
+	H7Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(psoCs1.Get()), &cs1Info) && cs1Info.cs,
+		"H7-54 cs1 hash");
+
+	// Write INI: [ShaderOverrideDrawClearRt] triggers one-shot clear_rt in pre-phase,
+	//            [ShaderOverrideCsClearRt] triggers one-shot clear_rt in pre-phase.
+	std::ostringstream ini;
+	ini << "[Constants]\n"
+		<< "[ShaderOverrideDrawClearRt]\n"
+		<< "hash = " << HexHash64(ps1Info.ps) << "\n"
+		<< "analyse_options = clear_rt\n"
+		<< "[ShaderOverrideCsClearRt]\n"
+		<< "hash = " << HexHash64(cs1Info.cs) << "\n"
+		<< "analyse_options = clear_rt\n";
+	const auto iniPath = dir / L"d3dx.ini";
+	WriteH7TextFile(iniPath, ini.str());
+	LoadH7Ini(iniPath, "H7-54 load ini");
+
+	// Create RTV (4x4), graphics UAV buffer (4 uints), compute UAV buffer1 (4 uints),
+	// compute UAV texture (4x4), compute UAV buffer2 (4 uints for non-overridden persistent clear_rt).
+	auto rtvTex = CreateH7Texture2D(ctx.wrappedDevice.Get(), 4, 4, DXGI_FORMAT_R8G8B8A8_UNORM,
+		D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST);
+	auto csUavTex = CreateH7Texture2D(ctx.wrappedDevice.Get(), 4, 4, DXGI_FORMAT_R8G8B8A8_UNORM,
+		D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+
+	auto createUavBuf = [&](uint32_t fillVal) {
+		D3D12_HEAP_PROPERTIES hp{ D3D12_HEAP_TYPE_DEFAULT };
+		D3D12_RESOURCE_DESC rd{};
+		rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+		rd.Width = 16;
+		rd.Height = 1;
+		rd.DepthOrArraySize = 1;
+		rd.MipLevels = 1;
+		rd.SampleDesc.Count = 1;
+		rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+		rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+		ComPtr<ID3D12Resource> buf;
+		H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+			D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&buf)), "create uav buf");
+		const std::array<uint32_t, 4> init{ fillVal, fillVal, fillVal, fillVal };
+		auto up = CreateH7UploadBuffer(ctx.wrappedDevice.Get(), sizeof(init), init.data());
+		ctx.Reset();
+		ctx.list->CopyBufferRegion(buf.Get(), 0, up.Get(), 0, sizeof(init));
+		D3D12_RESOURCE_BARRIER b{};
+		b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		b.Transition = { buf.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS };
+		ctx.list->ResourceBarrier(1, &b);
+		ctx.ExecuteAndWait();
+		return buf;
+	};
+	auto readbackBuf4 = [&](ID3D12Resource *buf, D3D12_RESOURCE_STATES state) {
+		auto rb = CreateH7ReadbackBuffer(ctx.wrappedDevice.Get(), 16);
+		ctx.Reset();
+		D3D12_RESOURCE_BARRIER b1{};
+		b1.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		b1.Transition = { buf, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, state, D3D12_RESOURCE_STATE_COPY_SOURCE };
+		ctx.list->ResourceBarrier(1, &b1);
+		ctx.list->CopyBufferRegion(rb.Get(), 0, buf, 0, 16);
+		D3D12_RESOURCE_BARRIER b2{};
+		b2.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		b2.Transition = { buf, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_SOURCE, state };
+		ctx.list->ResourceBarrier(1, &b2);
+		ctx.ExecuteAndWait();
+		std::array<uint32_t, 4> out{};
+		void *p = nullptr;
+		D3D12_RANGE rng{ 0, 16 };
+		H7CheckHr(rb->Map(0, &rng, &p), "map uav readback");
+		std::memcpy(out.data(), p, 16);
+		D3D12_RANGE empty{ 0, 0 };
+		rb->Unmap(0, &empty);
+		return out;
+	};
+	auto readbackTexPixelAt = [&](ID3D12Resource *tex, D3D12_RESOURCE_STATES state, UINT x, UINT y) {
+		auto rb = CreateH7ReadbackBuffer(ctx.wrappedDevice.Get(), 1024);
+		ctx.Reset();
+		D3D12_RESOURCE_BARRIER b1{};
+		b1.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		b1.Transition = { tex, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, state, D3D12_RESOURCE_STATE_COPY_SOURCE };
+		ctx.list->ResourceBarrier(1, &b1);
+		D3D12_TEXTURE_COPY_LOCATION src{};
+		src.pResource = tex;
+		src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+		src.SubresourceIndex = 0;
+		D3D12_TEXTURE_COPY_LOCATION dst{};
+		dst.pResource = rb.Get();
+		dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+		dst.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, 4, 4, 1, 256 };
+		ctx.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+		D3D12_RESOURCE_BARRIER b2{};
+		b2.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		b2.Transition = { tex, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_SOURCE, state };
+		ctx.list->ResourceBarrier(1, &b2);
+		ctx.ExecuteAndWait();
+		std::array<uint8_t, 4> px{};
+		void *p = nullptr;
+		D3D12_RANGE rng{ 0, 1024 };
+		H7CheckHr(rb->Map(0, &rng, &p), "map tex readback");
+		std::memcpy(px.data(), static_cast<const uint8_t *>(p) + y * 256u + x * 4u, 4);
+		D3D12_RANGE empty{ 0, 0 };
+		rb->Unmap(0, &empty);
+		return px;
+	};
+
+	UploadH7Texture2DRgba8(ctx, rtvTex.Get(), 4, 4, { 255, 0, 255, 255 }, D3D12_RESOURCE_STATE_RENDER_TARGET);
+	UploadH7Texture2DRgba8(ctx, csUavTex.Get(), 4, 4, { 255, 0, 255, 255 }, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+	auto gfxUavBuf = createUavBuf(0x11223344u);
+	auto csUavBuf1 = createUavBuf(0x22334455u);
+	auto csUavBuf2 = createUavBuf(0x33445566u);
+
+	// Descriptor heaps: RTV heap (1 slot), shader-visible CBV/SRV/UAV heap (5 slots):
+	// slot 0: gfxUavBuf, slot 1: csUavBuf1, slot 2: csUavTex, slot 3: csUavBuf2, slot 4: csUavTex (for cs2).
+	D3D12_DESCRIPTOR_HEAP_DESC rtvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	ComPtr<ID3D12DescriptorHeap> rtvHeap;
+	H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHd, IID_PPV_ARGS(&rtvHeap)), "create rtv heap");
+	const auto rtvHandle = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+	ctx.wrappedDevice->CreateRenderTargetView(rtvTex.Get(), nullptr, rtvHandle);
+
+	D3D12_DESCRIPTOR_HEAP_DESC uavHd{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 5, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+	ComPtr<ID3D12DescriptorHeap> uavHeap;
+	H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&uavHd, IID_PPV_ARGS(&uavHeap)), "create uav heap");
+	const UINT inc = ctx.wrappedDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+	auto uavCpu = [&](UINT slot) {
+		auto h = uavHeap->GetCPUDescriptorHandleForHeapStart();
+		h.ptr += static_cast<SIZE_T>(slot) * inc;
+		return h;
+	};
+	auto uavGpu = [&](UINT slot) {
+		auto h = uavHeap->GetGPUDescriptorHandleForHeapStart();
+		h.ptr += static_cast<UINT64>(slot) * inc;
+		return h;
+	};
+	D3D12_UNORDERED_ACCESS_VIEW_DESC bufUavDesc{};
+	bufUavDesc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+	bufUavDesc.Format = DXGI_FORMAT_UNKNOWN;
+	bufUavDesc.Buffer.FirstElement = 0;
+	bufUavDesc.Buffer.NumElements = 4;
+	bufUavDesc.Buffer.StructureByteStride = 4;
+	ctx.wrappedDevice->CreateUnorderedAccessView(gfxUavBuf.Get(), nullptr, &bufUavDesc, uavCpu(0));
+	ctx.wrappedDevice->CreateUnorderedAccessView(csUavBuf1.Get(), nullptr, &bufUavDesc, uavCpu(1));
+	D3D12_UNORDERED_ACCESS_VIEW_DESC texUavDesc{};
+	texUavDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+	texUavDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	ctx.wrappedDevice->CreateUnorderedAccessView(csUavTex.Get(), nullptr, &texUavDesc, uavCpu(2));
+	ctx.wrappedDevice->CreateUnorderedAccessView(csUavBuf2.Get(), nullptr, &bufUavDesc, uavCpu(3));
+	ctx.wrappedDevice->CreateUnorderedAccessView(csUavTex.Get(), nullptr, &texUavDesc, uavCpu(4));
+
+	// Start Frame Analysis session #1 (clear_rt tests) with baseline dump_ib (NO clear_rt yet!).
+	const auto faDir1 = dir / L"fa_clear_rt";
+	wchar_t faDirBuf[MAX_PATH]{};
+	UINT64 faSession1 = 0;
+	H7Require(DX12FrameAnalysisState::BeginAtDirectoryForAudit(faDir1.c_str()), "H7-54 begin FA dir 1");
+	DX12FrameAnalysis::RequestCapture();
+	DX12FrameAnalysis::BeginCapture();
+	H7Require(DX12FrameAnalysisState::GetPath(faDirBuf, ARRAYSIZE(faDirBuf), &faSession1), "H7-54 FA dir 1 active");
+	DX12CaptureLedger::BeginCapture(faSession1);
+	const UINT64 ledgerId1 = DX12CaptureLedger::CurrentCaptureSessionId();
+	DX12AnalysisOptions::CaptureSettings baseIbSettings{};
+	baseIbSettings.options = DX12AnalysisOptions::Ib;
+	DX12AnalysisOptions::Reset(ledgerId1, baseIbSettings);
+	DX12HotPathState::Update();
+
+	ctx.Reset();
+	ID3D12DescriptorHeap *heaps[] = { uavHeap.Get() };
+	ctx.list->SetDescriptorHeaps(1, heaps);
+
+	// 1a. Pre-command ShaderOverride triggers one-shot clear_rt on Draw #1 -> clears rtvTex AND gfxUavBuf,
+	//     then Draw #1 writes pixel (0,0) = green and gfxUavBuf[0] = 0xCAFEBABEu.
+	D3D12_VIEWPORT vp{ 0.0f, 0.0f, 4.0f, 4.0f, 0.0f, 1.0f };
+	D3D12_RECT sc00{ 0, 0, 1, 1 };
+	D3D12_RECT sc11{ 1, 1, 2, 2 };
+	ctx.list->SetGraphicsRootSignature(gfxRs.Get());
+	ctx.list->SetGraphicsRootDescriptorTable(1, uavGpu(0));
+	ctx.list->SetPipelineState(psoDraw1.Get());
+	ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	ctx.list->RSSetViewports(1, &vp);
+	ctx.list->RSSetScissorRects(1, &sc00);
+	ctx.list->OMSetRenderTargets(1, &rtvHandle, FALSE, nullptr);
+	ctx.list->DrawInstanced(3, 1, 0, 0);
+
+	// 1b. Second Draw on SAME rtvTex & gfxUavBuf with persistent clear_rt -> MUST NOT re-clear pixel (0,0) or u0[0]!
+	DX12AnalysisOptions::Call::Trigger(DX12AnalysisOptions::Persist | DX12AnalysisOptions::ClearRt);
+	ctx.list->SetPipelineState(psoDraw2.Get());
+	ctx.list->RSSetScissorRects(1, &sc11);
+	ctx.list->DrawInstanced(3, 1, 0, 0);
+
+	// 1c. Reset active options back to Ib (no clear_rt), then Dispatch CS1 whose pre-command triggers clear_rt:
+	//     clears csUavBuf1 AND csUavTex before CS1 writes csUavBuf1[0] and csUavTex(0,0).
+	DX12AnalysisOptions::Call::Trigger(DX12AnalysisOptions::Persist | DX12AnalysisOptions::Ib);
+	ctx.list->SetComputeRootSignature(csRs.Get());
+	ctx.list->SetComputeRootDescriptorTable(0, uavGpu(1));
+	ctx.list->SetPipelineState(psoCs1.Get());
+	ctx.list->Dispatch(1, 1, 1);
+
+	// 1d. Enable persistent clear_rt and Dispatch non-overridden CS2 -> clears csUavBuf2 before CS2 writes [0].
+	DX12AnalysisOptions::Call::Trigger(DX12AnalysisOptions::Persist | DX12AnalysisOptions::ClearRt);
+	ctx.list->SetComputeRootDescriptorTable(0, uavGpu(3));
+	ctx.list->SetPipelineState(psoCs2.Get());
+	ctx.list->Dispatch(1, 1, 1);
+
+	ctx.ExecuteAndWait();
+	DX12FrameAnalysis::EndCapture(faSession1);
+	DX12AnalysisOptions::EndCapture();
+	DX12CaptureLedger::EndCapture(ledgerId1, faSession1);
+	DX12CaptureLedger::Clear(ledgerId1);
+	DX12FrameAnalysis::End(faSession1);
+
+	// Verify GPU readbacks for clear_rt!
+	const auto rtvPx00 = readbackTexPixelAt(rtvTex.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 0, 0);
+	const auto rtvPx11 = readbackTexPixelAt(rtvTex.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 1, 1);
+	const auto rtvPx22 = readbackTexPixelAt(rtvTex.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 2, 2);
+	H7Require(rtvPx22[0] == 0 && rtvPx22[1] == 0 && rtvPx22[2] == 0 && rtvPx22[3] == 0,
+		"H7-54 pre-command clear_rt cleared RTV untouched pixel (2,2) to zero");
+	H7Require(rtvPx00[1] == 255 && rtvPx00[0] == 0,
+		"H7-54 clear_rt ran before draw 1 and did not re-clear on draw 2 (pixel 0,0 stays green)");
+	H7Require(rtvPx11[2] == 255 && rtvPx11[0] == 0,
+		"H7-54 draw 2 wrote pixel (1,1) blue cleanly");
+
+	const auto gfxUavData = readbackBuf4(gfxUavBuf.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+	H7Require(gfxUavData[0] == 0xCAFEBABEu,
+		"H7-54 graphics UAV cleared before draw 1 and preserved across draw 2");
+	H7Require(gfxUavData[1] == 0u && gfxUavData[3] == 0u,
+		"H7-54 graphics UAV untouched elements cleared to 0 by clear_rt");
+	H7Require(gfxUavData[2] == 0x55667788u,
+		"H7-54 graphics UAV element 2 written by draw 2");
+
+	const auto csBuf1Data = readbackBuf4(csUavBuf1.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+	H7Require(csBuf1Data[0] == 0xABCD1234u && csBuf1Data[1] == 0u && csBuf1Data[2] == 0u && csBuf1Data[3] == 0u,
+		"H7-54 pre-command clear_rt cleared compute UAV buffer before CS1 wrote element 0");
+	const auto csTexPx00 = readbackTexPixelAt(csUavTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, 0, 0);
+	const auto csTexPx22 = readbackTexPixelAt(csUavTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, 2, 2);
+	H7Require(csTexPx22[0] == 0 && csTexPx22[1] == 0 && csTexPx22[2] == 0 && csTexPx22[3] == 0,
+		"H7-54 pre-command clear_rt cleared compute UAV texture pixel (2,2) to zero");
+	H7Require(csTexPx00[1] == 255 && csTexPx00[0] == 0,
+		"H7-54 pre-command clear_rt ran before CS1 wrote pixel (0,0) green");
+
+	const auto csBuf2Data = readbackBuf4(csUavBuf2.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+	H7Require(csBuf2Data[0] == 0x00000042u && csBuf2Data[1] == 0u && csBuf2Data[2] == 0u && csBuf2Data[3] == 0u,
+		"H7-54 persistent clear_rt cleared non-overridden compute UAV buffer before CS2");
+
+	// 2. dump_indirect tests:
+	//    2a. dump_ib (WITHOUT dump_indirect) triggers DrawIndexedInstancedIndirect arg readback
+	//        with padded multi-arg command signature ([CONSTANT(1), DRAW_INDEXED], stride=32, args offset=4).
+	//    2b. dump_indirect triggers DrawInstancedIndirect + countBuffer AND DispatchIndirect,
+	//        writing human-readable .txt files matching DX11 indirect format.
+	D3D12_INDIRECT_ARGUMENT_DESC drawIndexedArgsDesc[2]{};
+	drawIndexedArgsDesc[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
+	drawIndexedArgsDesc[0].Constant.RootParameterIndex = 0;
+	drawIndexedArgsDesc[0].Constant.DestOffsetIn32BitValues = 0;
+	drawIndexedArgsDesc[0].Constant.Num32BitValuesToSet = 1;
+	drawIndexedArgsDesc[1].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED;
+	D3D12_COMMAND_SIGNATURE_DESC sigIndexedDesc{};
+	sigIndexedDesc.ByteStride = 32; // 4B constant + 20B draw_indexed + 8B trailing padding
+	sigIndexedDesc.NumArgumentDescs = 2;
+	sigIndexedDesc.pArgumentDescs = drawIndexedArgsDesc;
+	ComPtr<ID3D12CommandSignature> sigDrawIndexed;
+	H7CheckHr(ctx.wrappedDevice->CreateCommandSignature(&sigIndexedDesc, gfxRs.Get(), IID_PPV_ARGS(&sigDrawIndexed)),
+		"create padded draw indexed command signature");
+
+	D3D12_INDIRECT_ARGUMENT_DESC drawArgDesc{};
+	drawArgDesc.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
+	D3D12_COMMAND_SIGNATURE_DESC sigDrawDesc{ sizeof(D3D12_DRAW_ARGUMENTS), 1, &drawArgDesc, 0 };
+	ComPtr<ID3D12CommandSignature> sigDraw;
+	H7CheckHr(ctx.wrappedDevice->CreateCommandSignature(&sigDrawDesc, nullptr, IID_PPV_ARGS(&sigDraw)),
+		"create draw command signature");
+
+	D3D12_INDIRECT_ARGUMENT_DESC dispArgDesc{};
+	dispArgDesc.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+	D3D12_COMMAND_SIGNATURE_DESC sigDispDesc{ sizeof(D3D12_DISPATCH_ARGUMENTS), 1, &dispArgDesc, 0 };
+	ComPtr<ID3D12CommandSignature> sigDisp;
+	H7CheckHr(ctx.wrappedDevice->CreateCommandSignature(&sigDispDesc, nullptr, IID_PPV_ARGS(&sigDisp)),
+		"create dispatch command signature");
+
+	// Index buffer with 12 uint16 indices so StartIndexLocation=3, IndexCountPerInstance=6 is valid.
+	const std::array<uint16_t, 12> ibData{ 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2 };
+	auto ibBuf = CreateH7UploadBuffer(ctx.wrappedDevice.Get(), sizeof(ibData), ibData.data());
+	D3D12_INDEX_BUFFER_VIEW ibv{ ibBuf->GetGPUVirtualAddress(), sizeof(ibData), DXGI_FORMAT_R16_UINT };
+
+	// Padded DrawIndexed indirect buffer: [uint32 constant=77, D3D12_DRAW_INDEXED_ARGUMENTS, 8B pad]
+	std::array<uint8_t, 32> drawIndexedBytes{};
+	const uint32_t rootConstVal = 77u;
+	D3D12_DRAW_INDEXED_ARGUMENTS drawIdxArgs{ 6u, 2u, 3u, -1, 4u };
+	std::memcpy(drawIndexedBytes.data(), &rootConstVal, sizeof(rootConstVal));
+	std::memcpy(drawIndexedBytes.data() + 4, &drawIdxArgs, sizeof(drawIdxArgs));
+	auto drawIndexedArgBuf = CreateH7UploadBuffer(ctx.wrappedDevice.Get(), drawIndexedBytes.size(), drawIndexedBytes.data());
+
+	const D3D12_DRAW_ARGUMENTS drawArgs{ 3u, 1u, 0u, 2u };
+	auto drawArgBuf = CreateH7UploadBuffer(ctx.wrappedDevice.Get(), sizeof(drawArgs), &drawArgs);
+	const uint32_t cmdCount = 1u;
+	auto countBuf = CreateH7UploadBuffer(ctx.wrappedDevice.Get(), sizeof(cmdCount), &cmdCount);
+	const D3D12_DISPATCH_ARGUMENTS dispArgs{ 2u, 3u, 4u };
+	auto dispArgBuf = CreateH7UploadBuffer(ctx.wrappedDevice.Get(), sizeof(dispArgs), &dispArgs);
+
+	auto readAllIndirectTxt = [](const std::filesystem::path &faDirectory) {
+		std::vector<std::pair<std::wstring, std::string>> files;
+		for (const auto &entry : std::filesystem::directory_iterator(faDirectory)) {
+			if (!entry.is_regular_file())
+				continue;
+			const auto name = entry.path().filename().wstring();
+			if (name.find(L"indirect-") != std::wstring::npos && entry.path().extension() == L".txt") {
+				std::ifstream in(entry.path());
+				std::ostringstream ss;
+				ss << in.rdbuf();
+				files.emplace_back(name, ss.str());
+			}
+		}
+		return files;
+	};
+
+	// 2a. Capture with ONLY dump_ib (no dump_indirect) -> DrawIndexedInstancedIndirect still dumps!
+	const auto faDir2 = dir / L"fa_dump_ib_indirect";
+	UINT64 faSession2 = 0;
+	H7Require(DX12FrameAnalysisState::BeginAtDirectoryForAudit(faDir2.c_str()), "H7-54 begin FA dir 2");
+	DX12FrameAnalysis::RequestCapture();
+	DX12FrameAnalysis::BeginCapture();
+	H7Require(DX12FrameAnalysisState::GetPath(faDirBuf, ARRAYSIZE(faDirBuf), &faSession2), "H7-54 FA dir 2 active");
+	DX12CaptureLedger::BeginCapture(faSession2);
+	const UINT64 ledgerId2 = DX12CaptureLedger::CurrentCaptureSessionId();
+	DX12AnalysisOptions::Reset(ledgerId2, baseIbSettings);
+	DX12HotPathState::Update();
+
+	ctx.Reset();
+	ctx.list->SetDescriptorHeaps(1, heaps);
+	ctx.list->SetGraphicsRootSignature(gfxRs.Get());
+	ctx.list->SetGraphicsRootDescriptorTable(1, uavGpu(0));
+	ctx.list->SetPipelineState(psoDraw2.Get());
+	ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	ctx.list->IASetIndexBuffer(&ibv);
+	ctx.list->RSSetViewports(1, &vp);
+	ctx.list->RSSetScissorRects(1, &sc00);
+	ctx.list->OMSetRenderTargets(1, &rtvHandle, FALSE, nullptr);
+	ctx.list->ExecuteIndirect(sigDrawIndexed.Get(), 1, drawIndexedArgBuf.Get(), 0, nullptr, 0);
+	ctx.ExecuteAndWait();
+	DX12ReadbackPublishReady();
+	DX12FrameAnalysis::EndCapture(faSession2);
+	DX12FrameAnalysis::FinishCommandReadbacks(faDir2.c_str(), faSession2);
+	DX12AnalysisOptions::EndCapture();
+	DX12CaptureLedger::EndCapture(ledgerId2, faSession2);
+	DX12CaptureLedger::Clear(ledgerId2);
+	DX12FrameAnalysis::End(faSession2);
+
+	{
+		const auto txts = readAllIndirectTxt(faDir2);
+		H7Require(txts.size() == 1, "H7-54 dump_ib captured DrawIndexedInstancedIndirect args .txt");
+		const std::string &text = txts[0].second;
+		H7Require(text.find("index count per instance: 6\n") != std::string::npos, "H7-54 DrawIndexed index count");
+		H7Require(text.find("instance count: 2\n") != std::string::npos, "H7-54 DrawIndexed instance count");
+		H7Require(text.find("first index: 3\n") != std::string::npos, "H7-54 DrawIndexed first index");
+		H7Require(text.find("base vertex: -1\n") != std::string::npos, "H7-54 DrawIndexed base vertex");
+		H7Require(text.find("first instance: 4\n") != std::string::npos, "H7-54 DrawIndexed first instance");
+	}
+
+	// 2b. Capture with dump_indirect -> DrawInstancedIndirect (+ countBuffer) and DispatchIndirect!
+	const auto faDir3 = dir / L"fa_dump_indirect_all";
+	UINT64 faSession3 = 0;
+	H7Require(DX12FrameAnalysisState::BeginAtDirectoryForAudit(faDir3.c_str()), "H7-54 begin FA dir 3");
+	DX12FrameAnalysis::RequestCapture();
+	DX12FrameAnalysis::BeginCapture();
+	H7Require(DX12FrameAnalysisState::GetPath(faDirBuf, ARRAYSIZE(faDirBuf), &faSession3), "H7-54 FA dir 3 active");
+	DX12CaptureLedger::BeginCapture(faSession3);
+	const UINT64 ledgerId3 = DX12CaptureLedger::CurrentCaptureSessionId();
+	DX12AnalysisOptions::CaptureSettings indirectSettings{};
+	indirectSettings.options = DX12AnalysisOptions::Indirect;
+	DX12AnalysisOptions::Reset(ledgerId3, indirectSettings);
+	DX12HotPathState::Update();
+
+	ctx.Reset();
+	ctx.list->SetDescriptorHeaps(1, heaps);
+	ctx.list->SetGraphicsRootSignature(gfxRs.Get());
+	ctx.list->SetGraphicsRootDescriptorTable(1, uavGpu(0));
+	ctx.list->SetPipelineState(psoDraw2.Get());
+	ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	ctx.list->RSSetViewports(1, &vp);
+	ctx.list->RSSetScissorRects(1, &sc00);
+	ctx.list->OMSetRenderTargets(1, &rtvHandle, FALSE, nullptr);
+	ctx.list->ExecuteIndirect(sigDraw.Get(), 1, drawArgBuf.Get(), 0, countBuf.Get(), 0);
+
+	ctx.list->SetComputeRootSignature(csRs.Get());
+	ctx.list->SetComputeRootDescriptorTable(0, uavGpu(3));
+	ctx.list->SetPipelineState(psoCs2.Get());
+	ctx.list->ExecuteIndirect(sigDisp.Get(), 1, dispArgBuf.Get(), 0, nullptr, 0);
+
+	ctx.ExecuteAndWait();
+	DX12ReadbackPublishReady();
+	DX12FrameAnalysis::EndCapture(faSession3);
+	DX12FrameAnalysis::FinishCommandReadbacks(faDir3.c_str(), faSession3);
+	DX12AnalysisOptions::EndCapture();
+	DX12CaptureLedger::EndCapture(ledgerId3, faSession3);
+	DX12CaptureLedger::Clear(ledgerId3);
+	DX12FrameAnalysis::End(faSession3);
+
+	{
+		const auto txts = readAllIndirectTxt(faDir3);
+		bool sawDraw = false;
+		bool sawCount = false;
+		bool sawDispatch = false;
+		for (const auto &[name, text] : txts) {
+			if (name.find(L"-count.txt") != std::wstring::npos &&
+				text.find("command count: 1\n") != std::string::npos) {
+				sawCount = true;
+			}
+			if (text.find("vertex count per instance: 3\n") != std::string::npos &&
+				text.find("instance count: 1\n") != std::string::npos &&
+				text.find("first vertex: 0\n") != std::string::npos &&
+				text.find("first instance: 2\n") != std::string::npos) {
+				sawDraw = true;
+			}
+			if (text.find("thread group count X: 2\n") != std::string::npos &&
+				text.find("thread group count Y: 3\n") != std::string::npos &&
+				text.find("thread group count Z: 4\n") != std::string::npos) {
+				sawDispatch = true;
+			}
+		}
+		H7Require(sawDraw, "H7-54 dump_indirect formatted DrawInstancedIndirect .txt");
+		H7Require(sawCount, "H7-54 dump_indirect formatted indirect count .txt");
+		H7Require(sawDispatch, "H7-54 dump_indirect formatted DispatchIndirect .txt");
+	}
+
+	ctx.DumpDebugMessages();
+	H7Require(ctx.debugErrorCount == 0, "H7-54 WARP clear_rt + dump_indirect had 0 debug errors");
+
+	DX12AnalysisOptions::Reset(0);
+	ReloadEmptyH7Ini(dir);
+	DX12HotPathState::Update();
+	std::filesystem::remove_all(dir, ec);
+
+	std::printf("PASS parity-h7-54-fa-clear-rt-and-dump-indirect\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -4027,6 +4591,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-53-analyse-options-outside-draw-and-post") == 0) {
 		TestH753AnalyseOptionsOutsideDrawAndPostParity(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-54-fa-clear-rt-and-dump-indirect") == 0) {
+		TestH754FaClearRtAndDumpIndirectParity(device);
 		return true;
 	}
 	return false;

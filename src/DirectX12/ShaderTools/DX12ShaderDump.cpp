@@ -3,6 +3,7 @@
 #include "DX12Core.h"
 #include "DX12Hooks.h"
 #include "DX12Tracking.h"
+#include "Tracking/DX12CommandBufferReadback.h"
 #include "DX12Runtime.h"
 #include "Config/DX12ShaderDirectory.h"
 #include "Config/DX12HuntingHotkeys.h"
@@ -518,21 +519,96 @@ void DX12FrameAnalysis::LogCommandDumpSkip(const wchar_t *directory, UINT64 numb
 	DX12FrameAnalysisState::LogJsonFields(fields, directory, captureId);
 }
 
+static bool WriteIndirectBufferTextFile(FILE *file, const void *data, UINT64 bytes, UINT stride,
+	DX12CommandBufferReadback::IndirectKind kind, UINT argsOffset)
+{
+	if (!file || !data)
+		return false;
+	const auto *base = static_cast<const uint8_t *>(data);
+	if (kind == DX12CommandBufferReadback::IndirectKind::Count) {
+		if (bytes < sizeof(UINT))
+			return false;
+		UINT count = 0;
+		memcpy(&count, base, sizeof(count));
+		return fprintf(file, "command count: %u\n", count) > 0;
+	}
+	UINT terminalSize = 0;
+	switch (kind) {
+	case DX12CommandBufferReadback::IndirectKind::DrawIndexed:
+		terminalSize = sizeof(D3D12_DRAW_INDEXED_ARGUMENTS);
+		break;
+	case DX12CommandBufferReadback::IndirectKind::Draw:
+		terminalSize = sizeof(D3D12_DRAW_ARGUMENTS);
+		break;
+	case DX12CommandBufferReadback::IndirectKind::Dispatch:
+		terminalSize = sizeof(D3D12_DISPATCH_ARGUMENTS);
+		break;
+	default:
+		return false;
+	}
+	const UINT recordStride = stride >= argsOffset + terminalSize ? stride : (argsOffset + terminalSize);
+	if (bytes < static_cast<UINT64>(argsOffset) + terminalSize)
+		return false;
+	const UINT64 recordCount = bytes >= recordStride ? (bytes / recordStride) : 1u;
+	for (UINT64 i = 0; i < recordCount; ++i) {
+		const UINT64 offset = i * recordStride + argsOffset;
+		if (offset + terminalSize > bytes)
+			break;
+		if (recordCount > 1 && fprintf(file, "[command %llu]\n", static_cast<unsigned long long>(i)) <= 0)
+			return false;
+		if (kind == DX12CommandBufferReadback::IndirectKind::DrawIndexed) {
+			D3D12_DRAW_INDEXED_ARGUMENTS args{};
+			memcpy(&args, base + offset, sizeof(args));
+			if (fprintf(file,
+					"index count per instance: %u\ninstance count: %u\n"
+					"first index: %u\nbase vertex: %d\nfirst instance: %u\n",
+					args.IndexCountPerInstance, args.InstanceCount,
+					args.StartIndexLocation, args.BaseVertexLocation,
+					args.StartInstanceLocation) <= 0)
+				return false;
+		} else if (kind == DX12CommandBufferReadback::IndirectKind::Draw) {
+			D3D12_DRAW_ARGUMENTS args{};
+			memcpy(&args, base + offset, sizeof(args));
+			if (fprintf(file,
+					"vertex count per instance: %u\ninstance count: %u\n"
+					"first vertex: %u\nfirst instance: %u\n",
+					args.VertexCountPerInstance, args.InstanceCount,
+					args.StartVertexLocation, args.StartInstanceLocation) <= 0)
+				return false;
+		} else if (kind == DX12CommandBufferReadback::IndirectKind::Dispatch) {
+			D3D12_DISPATCH_ARGUMENTS args{};
+			memcpy(&args, base + offset, sizeof(args));
+			if (fprintf(file,
+					"thread group count X: %u\nthread group count Y: %u\n"
+					"thread group count Z: %u\n",
+					args.ThreadGroupCountX, args.ThreadGroupCountY,
+					args.ThreadGroupCountZ) <= 0)
+				return false;
+		}
+	}
+	return true;
+}
+
 bool DX12FrameAnalysis::WriteCommandBuffer(const wchar_t *directory, UINT64 number, const std::wstring &label,
 	unsigned formats, const void *data, UINT64 bytes, UINT stride, UINT64 captureId, UINT64 generation,
-	const wchar_t *prefix)
+	const wchar_t *prefix, uint8_t indirectKind, UINT indirectArgsOffset)
 {
 	const auto base = CommandDumpBase(directory, number, label, prefix);
 	DumpTask task;
 	task.sourceKind = DumpTaskSource::Resource;
 	task.copyBytes = bytes;
 	task.binding.descriptor.structureByteStride = stride;
+	const auto parsedIndirectKind = static_cast<DX12CommandBufferReadback::IndirectKind>(indirectKind);
 	const auto write = [&](bool asText) {
 		const auto name = base + (asText ? L".txt" : L".buf");
 		bool skipped = false;
 		return PublishNewDumpFile(name, asText ? L"wx" : L"wbx", [&](FILE *file) {
-			return asText ? DX12ResourceDumpBufferTextUtils::WriteBufferTextFile(file, task, data) :
-				DX12ResourceDumpFileWriter::WriteBufferFileData(file, task, data);
+			if (!asText)
+				return DX12ResourceDumpFileWriter::WriteBufferFileData(file, task, data);
+			if (parsedIndirectKind != DX12CommandBufferReadback::IndirectKind::None &&
+				WriteIndirectBufferTextFile(file, data, bytes, stride, parsedIndirectKind, indirectArgsOffset))
+				return true;
+			return DX12ResourceDumpBufferTextUtils::WriteBufferTextFile(file, task, data);
 		}, skipped, captureId, generation) && !skipped;
 	};
 	const bool binaryOk = !(formats & DX12AnalysisOptions::Binary) || write(false);

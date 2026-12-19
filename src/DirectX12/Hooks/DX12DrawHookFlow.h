@@ -272,31 +272,24 @@ public:
 			analysisCall.emplace();
 		if (shouldRecordBindingEvents)
 			RecordBindingDraw(commandList, draw);
-		if (analysisCall && runtimeState && !runtimeState->inRenderPass &&
-			(DX12AnalysisOptions::CurrentCallOptionsFast() & DX12AnalysisOptions::ClearRt)) {
-			if (const auto &meta = runtimeState->callerOutputs.Metadata()) {
-				const float zeroColor[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-				for (UINT i = 0; i < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
-					const auto &entry = (*meta)[i];
-					if (!entry.tracked || !entry.source.ptr || !entry.descriptor.resource)
-						continue;
-					if (DX12FrameAnalysisState::TryMarkClearRtSeen(entry.descriptor.resource)) {
-						DX12InternalReplayScope replay;
-						commandList->ClearRenderTargetView(entry.source, zeroColor, 0, nullptr);
-					}
-				}
-			}
-		}
 		if (huntEnabled) {
 			// Keep bindings active while Hunting suppresses or marks their draws.
 			RecordHuntDraw(commandList, draw);
 			const auto huntAction = GetHuntDrawAction(commandList, draw);
 			if (huntAction != DX12HuntDrawAction::Normal) {
+				if (huntAction != DX12HuntDrawAction::Skip && analysisCall &&
+					(DX12AnalysisOptions::CurrentCallOptionsFast() & DX12AnalysisOptions::ClearRt)) {
+					DX12FrameAnalysisClearBoundTargets(commandList, runtimeState, false);
+				}
 				ExecuteHuntDrawAction(commandList, runtimeState, draw, callbacks, huntAction);
 				return;
 			}
 		}
 		if (!needsModWork) {
+			if (analysisCall &&
+				(DX12AnalysisOptions::CurrentCallOptionsFast() & DX12AnalysisOptions::ClearRt)) {
+				DX12FrameAnalysisClearBoundTargets(commandList, runtimeState, false);
+			}
 			DX12_PROF_COUNT("FastForward");
 			DX12IaReplacementDrawExecutor(commandList, callbacks).ExecuteOriginalDraw(draw);
 			return;
@@ -321,8 +314,15 @@ public:
 			std::optional<DX12ModIaReplacement> replacement;
 			if (DX12ModPrepareIndependentIndexedDraw(commandList, *runtimeState, draw.Parameters(), replacement)) {
 				if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawApply) ||
-					!DX12IaReplacementExecutor::ApplyAndExecute(commandList, draw, {}, &*replacement, *runtimeState, callbacks))
+					!DX12IaReplacementExecutor::ApplyAndExecute(commandList, draw, {}, &*replacement, *runtimeState, callbacks)) {
+					if ((flagsWord & DX12HotPathState::FLAG_FRAME_ANALYSIS_ACTIVE) &&
+						DX12FrameAnalysisState::IsCapturing() &&
+						(DX12AnalysisOptions::CurrentCallOptionsFast() & DX12AnalysisOptions::ClearRt)) {
+						DX12FrameAnalysisClearBoundTargets(
+							commandList, const_cast<DX12SimulateContext *>(runtimeState), false);
+					}
 					DX12IaReplacementDrawExecutor(commandList, callbacks).ExecuteOriginalDraw(draw);
+				}
 				return;
 			}
 		}
@@ -331,6 +331,12 @@ public:
 				commandList, draw, *runtimeState, callbacks,
 				residentDrawDecision, flagsWord))
 			return;
+		if ((flagsWord & DX12HotPathState::FLAG_FRAME_ANALYSIS_ACTIVE) &&
+			DX12FrameAnalysisState::IsCapturing() &&
+			(DX12AnalysisOptions::CurrentCallOptionsFast() & DX12AnalysisOptions::ClearRt)) {
+			DX12FrameAnalysisClearBoundTargets(
+				commandList, const_cast<DX12SimulateContext *>(runtimeState), false);
+		}
 		DX12IaReplacementDrawExecutor(commandList, callbacks).ExecuteOriginalDraw(draw);
 	}
 

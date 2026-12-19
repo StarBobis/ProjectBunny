@@ -369,6 +369,10 @@ public:
 					return;
 				}
 			}
+			if (analysisCall &&
+				(DX12AnalysisOptions::CurrentCallOptionsFast() & DX12AnalysisOptions::ClearRt)) {
+				DX12FrameAnalysisClearBoundTargets(commandList, runtimeState, true);
+			}
 			DX12_PROF_COUNT("FastForward");
 			originalDispatch(commandList, threadGroupCountX, threadGroupCountY, threadGroupCountZ);
 			return;
@@ -435,6 +439,10 @@ public:
 			DX12_PROF_COUNT("FastForward");
 			DX12ModRestorePreSkinningUavReplacement(commandList);
 			DX12ModFlushDrawSrvReplacement(commandList);
+			if (analysisCall &&
+				(DX12AnalysisOptions::CurrentCallOptionsFast() & DX12AnalysisOptions::ClearRt)) {
+				DX12FrameAnalysisClearBoundTargets(commandList, runtimeState, true);
+			}
 			originalDispatch(commandList, threadGroupCountX, threadGroupCountY, threadGroupCountZ);
 			return;
 		}
@@ -504,6 +512,10 @@ public:
 				DX12_PROF_COUNT("Rm.DispatchDecisionFastRejects");
 			DX12ModRestorePreSkinningUavReplacement(commandList);
 			DX12ModFlushDrawSrvReplacement(commandList);
+			if (!bound && DX12FrameAnalysisState::IsCapturing() &&
+				(DX12AnalysisOptions::CurrentCallOptionsFast() & DX12AnalysisOptions::ClearRt)) {
+				DX12FrameAnalysisClearBoundTargets(commandList, runtimeState, true);
+			}
 			issue(threadGroupCountX, threadGroupCountY, threadGroupCountZ);
 			return;
 		}

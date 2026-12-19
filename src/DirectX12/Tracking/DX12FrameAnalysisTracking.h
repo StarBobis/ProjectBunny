@@ -56,7 +56,7 @@ public:
 	static void FinishCommandReadbacks(const wchar_t *directory, UINT64 captureId);
 	static bool WriteCommandBuffer(const wchar_t *directory, UINT64 number, const std::wstring &label,
 		unsigned formats, const void *data, UINT64 bytes, UINT stride, UINT64 captureId, UINT64 generation,
-		const wchar_t *prefix = nullptr);
+		const wchar_t *prefix = nullptr, uint8_t indirectKind = 0, UINT indirectArgsOffset = 0);
 	static bool WriteCommandTexture(const wchar_t *directory, UINT64 number, const std::wstring &label,
 		unsigned formats, const DX12TextureView &texture, UINT64 captureId, UINT64 generation);
 	static bool WriteCommandTextureReadback(const wchar_t *directory, UINT64 number, const std::wstring &label,

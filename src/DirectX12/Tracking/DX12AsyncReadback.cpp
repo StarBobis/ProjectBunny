@@ -1029,7 +1029,8 @@ void DX12FrameAnalysis::FinishCommandReadbacks(const wchar_t *directory, UINT64 
 					texDesc, texFootprint, texRows, texRowBytes, bytes.data(), bytes.size(),
 					captureId, publishGen, prefixPtr) :
 				WriteCommandBuffer(directory, job->occurrence, job->label, job->formats,
-					bytes.data(), bytes.size(), job->stride, captureId, publishGen, prefixPtr);
+					bytes.data(), bytes.size(), job->stride, captureId, publishGen, prefixPtr,
+					static_cast<uint8_t>(job->indirectKind), job->indirectArgsOffset);
 			if (!ok) {
 				reason = (!job->ignoreReloadGeneration && job->generation != DX12ModGetReloadGenerationFast()) ?
 					"configuration_reloaded" : (isTexture ? "texture_write_failed" : "buffer_write_failed");

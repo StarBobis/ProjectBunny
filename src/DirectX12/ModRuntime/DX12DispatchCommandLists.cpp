@@ -1254,6 +1254,10 @@ static void RunDispatchCommandsInternal(const DX12DispatchCommandPlan &plan, ID3
 				callerResources.insert_or_assign(slotKey, ref);
 		}
 	}
+	if (DX12FrameAnalysisState::IsCapturing() &&
+		(DX12AnalysisOptions::CurrentCallOptionsFast() & DX12AnalysisOptions::ClearRt)) {
+		DX12FrameAnalysisClearBoundTargets(list, DX12CommandListRuntime::GetStatePtrFast(list), true);
+	}
 	if (!skip) {
 		if (pendingUavWrites) {
 			OrderCallerUavs(list);
