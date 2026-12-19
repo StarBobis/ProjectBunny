@@ -1004,7 +1004,7 @@ static void RunDispatchCommandsInternal(const DX12DispatchCommandPlan &plan, ID3
 			};
 		}
 		vm.localIniParams = shader && !shader->parameters.empty() ? shader->parameters.data() : nullptr;
-		vm.localIniParamSlots = vm.localIniParams ? Bunny::DX12CustomShaderRegisters::kIniParamsFloat4Count : 0;
+		vm.localIniParamSlots = vm.localIniParams ? static_cast<unsigned>(shader->parameters.size() / 4u) : 0;
 		vm.computeDispatchSucceeded = computeSucceeded;
 		return it->second;
 	};
@@ -1235,7 +1235,7 @@ static void RunDispatchCommandsInternal(const DX12DispatchCommandPlan &plan, ID3
 				auto savedComputeResources = recording.SaveComputeResources();
 				DispatchShaderCall child{spec->second};
 				if (child.spec.localComputeIniParams)
-					child.parameters.resize(Bunny::DX12CustomShaderRegisters::kIniParamsFloat4Count * 4);
+					child.parameters.resize(size_t(Bunny::DX12CustomShaderRegisters::ActiveIniParamsFloat4Count()) * 4u);
 				const auto parent = std::exchange(shader, &child);
 				completed = run(false) && run(true);
 				shader = parent;

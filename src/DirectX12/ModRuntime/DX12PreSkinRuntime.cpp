@@ -2359,6 +2359,7 @@ void SetBasePaths(const wchar_t *configPath)
 	}
 	if (gBaseDir.empty())
 		gBaseDir = L".";
+	Bunny::DX12CustomShaderCompile::SetFallbackRootDir(gBaseDir);
 }
 
 

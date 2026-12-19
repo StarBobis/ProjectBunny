@@ -662,6 +662,7 @@ void DX12SetShaderDumpDirectory(const Bunny::IniDocument &ini, const wchar_t *co
 		exportCfg.exportFixed = ShaderListingOption(ini, L"export_fixed", nullptr);
 		exportCfg.dumpUsage = ShaderListingOption(ini, L"dump_usage", nullptr);
 		exportCfg.patchCbOffsets = patchCbOffsets;
+		exportCfg.disassembleUndecipherableCustomData = ShaderListingOption(ini, L"disassemble_undecipherable_custom_data", nullptr);
 		bool cacheConfigured = false;
 		const bool needsCache = exportCfg.exportHlsl >= 1 || exportCfg.exportShaders || exportCfg.exportBinary || exportCfg.exportFixed;
 		exportCfg.cacheDirectory = ShaderCacheDirectory(ini, configPath, needsCache, cacheConfigured).wstring();
@@ -4342,6 +4343,7 @@ bool DX12ModRuntimeLoad(
 	exportConfig.exportFixed = exportFixed;
 	exportConfig.dumpUsage = dumpUsage;
 	exportConfig.patchCbOffsets = shaderFixes.dxbc.patchCbOffsets;
+	exportConfig.disassembleUndecipherableCustomData = shaderFixes.dxbc.showCustomData;
 	exportConfig.includeMode = shaderFixes.includeMode;
 	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
 	const auto previousDirectory = gShaderFixIndex.directory;
@@ -4713,6 +4715,30 @@ bool DX12ModRuntimeLoad(
 	SetBasePaths(configPath);
 	DX12SetShaderHashType(shaderHashType);
 	DX12SetTextureHashVersion(textureHashVersion);
+	{
+		unsigned maxIniSlotCount = Bunny::DX12CustomShaderRegisters::kIniParamsFloat4Count;
+		const auto scanKey = [&](const std::wstring &k) {
+			migoto::IniParameterName parsed{};
+			if (migoto::ParseIniParameterName(k.c_str(), parsed) && parsed.index >= 0) {
+				const unsigned needed = static_cast<unsigned>(parsed.index) + 1u;
+				if (needed > maxIniSlotCount && needed <= Bunny::DX12CustomShaderRegisters::kMaxIniParamsFloat4Count)
+					maxIniSlotCount = needed;
+			}
+		};
+		for (const auto &sec : iniLoad.document.Sections()) {
+			for (const auto &e : sec.entries) {
+				if (!e.hasEquals)
+					continue;
+				std::wstring k = Bunny::IniDocumentText::ToLower(Bunny::IniDocumentText::Trim(e.key));
+				if (k.starts_with(L"pre "))
+					k = Bunny::IniDocumentText::Trim(k.substr(4));
+				else if (k.starts_with(L"post "))
+					k = Bunny::IniDocumentText::Trim(k.substr(5));
+				scanKey(k);
+			}
+		}
+		Bunny::DX12CustomShaderRegisters::SetActiveIniParamsFloat4Count(maxIniSlotCount);
+	}
 	gShaderExportConfig = std::move(exportConfig);
 	gShaderFixesDir = shaderFixes.directory.native();
 	Bunny::DX12CustomShaderCompile::SetDiskCacheEnabled(shaderFixes.cacheShaders);

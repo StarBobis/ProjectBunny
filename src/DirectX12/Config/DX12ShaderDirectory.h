@@ -21,6 +21,7 @@ struct DX12ShaderExportConfig {
 	bool exportFixed = false;
 	bool dumpUsage = false;
 	bool patchCbOffsets = false;
+	bool disassembleUndecipherableCustomData = false;
 	int includeMode = 0;
 };
 

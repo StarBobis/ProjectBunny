@@ -40,12 +40,12 @@ bool DisassembleWithD3DCompiler(const void *data, size_t size, std::string &outT
 	return !outText.empty();
 }
 
-bool DisassembleForRecompiledComment(std::span<const uint8_t> bytes, bool patchCbOffsets, std::string &outText)
+bool DisassembleForRecompiledComment(std::span<const uint8_t> bytes, bool patchCbOffsets, bool showCustomData, std::string &outText)
 {
-	if (patchCbOffsets) {
+	if (patchCbOffsets || showCustomData) {
 		std::vector<uint8_t> copy(bytes.begin(), bytes.end());
 		std::vector<uint8_t> listing;
-		if (DX12DisassembleDxbc(copy, listing, {true, true})) {
+		if (DX12DisassembleDxbc(copy, listing, {patchCbOffsets, showCustomData})) {
 			outText.assign(reinterpret_cast<const char *>(listing.data()), listing.size());
 			return !outText.empty();
 		}
@@ -121,9 +121,17 @@ bool DX12DecompileDxbcToHlsl(
 
 	outSource = decompiledCode;
 	if (options.exportLevel >= 2) {
-		outSource.append("\n\n/*~~~~~~~~~~~~~~~~~~~~~~~~~~~~~ Original ASM ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n");
-		outSource.append(originalAsm);
-		outSource.append("\n//~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~*/\n");
+		std::string originalCommentAsm;
+		if ((options.patchCbOffsets || options.showCustomData) &&
+			DisassembleForRecompiledComment(bytecode, options.patchCbOffsets, options.showCustomData, originalCommentAsm)) {
+			outSource.append("\n\n/*~~~~~~~~~~~~~~~~~~~~~~~~~~~~~ Original ASM ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n");
+			outSource.append(originalCommentAsm);
+			outSource.append("\n//~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~*/\n");
+		} else {
+			outSource.append("\n\n/*~~~~~~~~~~~~~~~~~~~~~~~~~~~~~ Original ASM ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n");
+			outSource.append(originalAsm);
+			outSource.append("\n//~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~*/\n");
+		}
 	}
 	if (options.exportLevel >= 3) {
 		const std::string &compileModel = !options.overrideShaderModel.empty() ?
@@ -174,7 +182,8 @@ bool DX12DecompileDxbcToHlsl(
 		if (SUCCEEDED(hr) && compiled && compiled->GetBufferSize()) {
 			const auto *recompiledBytes = static_cast<const uint8_t *>(compiled->GetBufferPointer());
 			std::string recompiledAsm;
-			if (DisassembleForRecompiledComment({recompiledBytes, compiled->GetBufferSize()}, options.patchCbOffsets, recompiledAsm)) {
+			if (DisassembleForRecompiledComment({recompiledBytes, compiled->GetBufferSize()},
+					options.patchCbOffsets, options.showCustomData, recompiledAsm)) {
 				outSource.append("\n\n/*~~~~~~~~~~~~~~~~~~~~~~~~~~~~ Recompiled ASM ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n");
 				outSource.append(recompiledAsm);
 				outSource.append("\n//~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~*/\n");

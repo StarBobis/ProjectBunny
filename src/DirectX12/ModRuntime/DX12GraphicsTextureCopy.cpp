@@ -679,7 +679,7 @@ std::shared_ptr<const DX12TextureView> DX12DrawTextureCaptureUtils::CaptureIniPa
 	if (!device)
 		return {};
 	const auto params = SnapshotDx12ElementIniParams();
-	const UINT texelCount = Bunny::DX12CustomShaderRegisters::kIniParamsFloat4Count;
+	const UINT texelCount = static_cast<UINT>(params.size() / 4u);
 	const size_t byteSize = size_t(texelCount) * 4u * sizeof(float);
 
 	D3D12_RESOURCE_DESC desc{};

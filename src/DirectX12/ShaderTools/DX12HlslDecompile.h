@@ -9,6 +9,7 @@ struct DX12HlslDecompileOptions
 	int exportLevel = 1; // 1 = HLSL, 2 = HLSL + Original ASM, 3 = HLSL + Original ASM + Recompiled ASM
 	int iniParamsRegister = 120;
 	bool patchCbOffsets = false;
+	bool showCustomData = false;
 	std::string overrideShaderModel;
 	std::wstring sourcePath;
 	int includeMode = 0;

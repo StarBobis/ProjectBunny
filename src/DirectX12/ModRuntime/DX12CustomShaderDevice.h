@@ -67,12 +67,15 @@ public:
 		Instances().clear();
 	}
 
-	// Creates the texture, the SRV descriptor and the upload ring once.
+	// Creates the texture, the SRV descriptor and the upload ring (growing if ActiveIniParamsFloat4Count increased).
 	bool EnsureResources()
 	{
-		if (mTexture)
+		const UINT needed = DX12CustomShaderRegisters::ActiveIniParamsFloat4Count();
+		if (mTexture && mAllocatedCount >= needed)
 			return true;
-		return CreateTextureAndViews();
+		if (mTexture)
+			RetireCurrentResources();
+		return CreateTextureAndViews(needed);
 	}
 
 	// Uploads `float4` (kIniParamsFloat4Count * 4 floats) to the texture on
@@ -104,16 +107,19 @@ public:
 
 		ID3D12Resource *upload = nullptr;
 		UINT64 offset = 0;
+		const size_t copyBytes = static_cast<size_t>(mAllocatedCount) * 16u;
 		if (elementIndex < DX12CustomShaderRegisters::kMaxCustomElementsPerFrame) {
-			offset = static_cast<UINT64>(elementIndex) * kUploadBytes;
-			memcpy(static_cast<unsigned char*>(mUploadMap[slot]) + offset,
-				float4, kUploadBytes);
+			offset = static_cast<UINT64>(elementIndex) * mUploadElementStride;
+			unsigned char *dst = static_cast<unsigned char*>(mUploadMap[slot]) + offset;
+			if (mUploadFootprintBytes > copyBytes)
+				memset(dst + copyBytes, 0, static_cast<size_t>(mUploadFootprintBytes - copyBytes));
+			memcpy(dst, float4, copyBytes);
 			upload = mUploads[slot];
 		} else {
 			const D3D12_HEAP_PROPERTIES uploadHeap = UploadHeap();
 			D3D12_RESOURCE_DESC overflowDesc = {};
 			overflowDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-			overflowDesc.Width = kUploadBytes;
+			overflowDesc.Width = mUploadFootprintBytes;
 			overflowDesc.Height = 1;
 			overflowDesc.DepthOrArraySize = 1;
 			overflowDesc.MipLevels = 1;
@@ -128,7 +134,10 @@ public:
 			void *mapped = nullptr;
 			if (FAILED(overflowBuf->Map(0, nullptr, &mapped)) || !mapped)
 				return false;
-			memcpy(mapped, float4, kUploadBytes);
+			if (mUploadFootprintBytes > copyBytes)
+				memset(static_cast<unsigned char*>(mapped) + copyBytes, 0,
+					static_cast<size_t>(mUploadFootprintBytes - copyBytes));
+			memcpy(mapped, float4, copyBytes);
 			overflowBuf->Unmap(0, nullptr);
 			upload = overflowBuf.Get();
 			mOverflowUploads[slot].push_back(std::move(overflowBuf));
@@ -182,11 +191,11 @@ private:
 		ReleaseResources();
 	}
 
-	static D3D12_RESOURCE_DESC MakeTextureDesc()
+	static D3D12_RESOURCE_DESC MakeTextureDesc(UINT width)
 	{
 		D3D12_RESOURCE_DESC desc = {};
 		desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE1D;
-		desc.Width = DX12CustomShaderRegisters::kIniParamsFloat4Count;
+		desc.Width = width;
 		desc.Height = 1;
 		desc.DepthOrArraySize = 1;
 		desc.MipLevels = 1;
@@ -211,12 +220,12 @@ private:
 		return heap;
 	}
 
-	static D3D12_RESOURCE_DESC UploadBufferDesc()
+	static D3D12_RESOURCE_DESC UploadBufferDesc(UINT64 elementStride)
 	{
 		D3D12_RESOURCE_DESC desc = {};
 		desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
 		// One region per replayed element (see UpdateAndUpload).
-		desc.Width = static_cast<UINT64>(kUploadBytes) *
+		desc.Width = elementStride *
 			DX12CustomShaderRegisters::kMaxCustomElementsPerFrame;
 		desc.Height = 1;
 		desc.DepthOrArraySize = 1;
@@ -226,14 +235,48 @@ private:
 		return desc;
 	}
 
-	bool CreateTextureAndViews()
+	void RetireCurrentResources()
+	{
+		for (UINT i = 0; i < kUploadSlots; ++i) {
+			for (auto &ov : mOverflowUploads[i])
+				mRetiredObjects.push_back(std::move(ov));
+			mOverflowUploads[i].clear();
+			if (mUploadMap[i] && mUploads[i]) {
+				mUploads[i]->Unmap(0, nullptr);
+				mUploadMap[i] = nullptr;
+			}
+			if (mUploads[i]) {
+				Microsoft::WRL::ComPtr<IUnknown> ref;
+				ref.Attach(mUploads[i]);
+				mRetiredObjects.push_back(std::move(ref));
+				mUploads[i] = nullptr;
+			}
+		}
+		if (mHeap) {
+			Microsoft::WRL::ComPtr<IUnknown> ref;
+			ref.Attach(mHeap);
+			mRetiredObjects.push_back(std::move(ref));
+			mHeap = nullptr;
+		}
+		if (mTexture) {
+			Microsoft::WRL::ComPtr<IUnknown> ref;
+			ref.Attach(mTexture);
+			mRetiredObjects.push_back(std::move(ref));
+			mTexture = nullptr;
+		}
+		mAllocatedCount = 0;
+		mUploadFootprintBytes = 0;
+		mUploadElementStride = 0;
+	}
+
+	bool CreateTextureAndViews(UINT width)
 	{
 		ID3D12Device *device = mDevice;
 		if (!device || mTexture)
 			return false;
 
 		const D3D12_HEAP_PROPERTIES defaultHeap = DefaultHeap();
-		const D3D12_RESOURCE_DESC textureDesc = MakeTextureDesc();
+		const D3D12_RESOURCE_DESC textureDesc = MakeTextureDesc(width);
 		HRESULT hr = device->CreateCommittedResource(
 			&defaultHeap, D3D12_HEAP_FLAG_NONE, &textureDesc,
 			kIniParamsReadState, nullptr,
@@ -261,9 +304,13 @@ private:
 		UINT64 totalBytes = 0;
 		device->GetCopyableFootprints(
 			&textureDesc, 0, 1, 0, &mUploadFootprint, nullptr, nullptr, &totalBytes);
+		mAllocatedCount = width;
+		mUploadFootprintBytes = (std::max)(totalBytes, UINT64(width) * 16u);
+		mUploadElementStride = (mUploadFootprintBytes + D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1u) &
+			~UINT64(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1u);
 
 		const D3D12_HEAP_PROPERTIES uploadHeap = UploadHeap();
-		const D3D12_RESOURCE_DESC bufferDesc = UploadBufferDesc();
+		const D3D12_RESOURCE_DESC bufferDesc = UploadBufferDesc(mUploadElementStride);
 		for (UINT i = 0; i < kUploadSlots; ++i) {
 			hr = device->CreateCommittedResource(
 				&uploadHeap, D3D12_HEAP_FLAG_NONE, &bufferDesc,
@@ -303,6 +350,10 @@ private:
 			mTexture->Release();
 			mTexture = nullptr;
 		}
+		mAllocatedCount = 0;
+		mUploadFootprintBytes = 0;
+		mUploadElementStride = 0;
+		mRetiredObjects.clear();
 	}
 
 	void Transition(
@@ -339,6 +390,10 @@ private:
 	ID3D12Resource *mUploads[kUploadSlots] = {};
 	void *mUploadMap[kUploadSlots] = {};
 	std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> mOverflowUploads[kUploadSlots];
+	std::vector<Microsoft::WRL::ComPtr<IUnknown>> mRetiredObjects;
+	UINT mAllocatedCount = 0;
+	UINT64 mUploadFootprintBytes = 0;
+	UINT64 mUploadElementStride = 0;
 };
 
 // Root signature + pipeline state cache for custom elements.

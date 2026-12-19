@@ -35,6 +35,21 @@ void ReleaseStoredPso(DX12StoredPso *record)
 }
 
 
+static std::map<std::pair<ID3D12PipelineState*, unsigned>, DX12ShaderOverridePsoMatchCache> gExplicitStagePsoMatchCache;
+static UINT64 gExplicitStagePsoMatchCacheGeneration = 0;
+
+static void EraseExplicitStagePsoMatchCacheLocked(ID3D12PipelineState *pipeline)
+{
+	if (!pipeline)
+		return;
+	for (auto it = gExplicitStagePsoMatchCache.begin(); it != gExplicitStagePsoMatchCache.end(); ) {
+		if (it->first.first == pipeline)
+			it = gExplicitStagePsoMatchCache.erase(it);
+		else
+			++it;
+	}
+}
+
 // gModLock protects the live record and match cache. Release the detached
 // creation inputs and variants after unlocking, including on repeated library loads.
 void DX12DetachPipelineRecordLocked(ID3D12PipelineState *pipeline, DX12StoredPso &previous)
@@ -44,6 +59,7 @@ void DX12DetachPipelineRecordLocked(ID3D12PipelineState *pipeline, DX12StoredPso
 		gPsoRecords.erase(it);
 	}
 	gShaderOverridePsoMatchCache.erase(pipeline);
+	EraseExplicitStagePsoMatchCacheLocked(pipeline);
 	AcquireSRWLockExclusive(&gPsoOverridePlansLock);
 	gPsoOverridePlans.erase(pipeline);
 	ReleaseSRWLockExclusive(&gPsoOverridePlansLock);
@@ -1582,10 +1598,25 @@ static void BuildGraphicsOverrideMatchLocked(const DX12PsoShaderInfo &info, unsi
 
 void FindShaderOverridesForPsoLocked(
 	ID3D12PipelineState *pipelineState, bool dispatch,
-	std::vector<const Bunny::ShaderOverrideConfig*> *configs)
+	std::vector<const Bunny::ShaderOverrideConfig*> *configs,
+	unsigned explicitStages)
 {
-	if (TryFindCachedShaderOverridesForPsoLocked(pipelineState, dispatch, configs))
+	if (explicitStages == 0 && TryFindCachedShaderOverridesForPsoLocked(pipelineState, dispatch, configs))
 		return;
+
+	if (explicitStages != 0) {
+		if (gExplicitStagePsoMatchCacheGeneration != gReloadGeneration) {
+			gExplicitStagePsoMatchCache.clear();
+			gExplicitStagePsoMatchCacheGeneration = gReloadGeneration;
+		}
+		auto cached = gExplicitStagePsoMatchCache.find({ pipelineState, explicitStages });
+		if (cached != gExplicitStagePsoMatchCache.end() &&
+			cached->second.generation == gReloadGeneration &&
+			(!dispatch || !cached->second.dispatchConfigs.empty() || !cached->second.regexDispatchConfigs.empty())) {
+			BuildShaderOverrideConfigPointers(&cached->second, dispatch, configs);
+			return;
+		}
+	}
 
 	DX12PsoShaderInfo info = {};
 	if (!DX12GetPipelineStateShaderInfo(pipelineState, &info))
@@ -1597,21 +1628,38 @@ void FindShaderOverridesForPsoLocked(
 		if (info.hasCS) {
 			std::unordered_set<std::wstring> seen, regexSeen;
 			AppendShaderOverrideForHashLocked(info.cs, &matchCache.dispatchConfigs, &seen);
-			AppendShaderRegexForShaderLocked(
-				info.cs, info.csModel,
-				&matchCache.regexDispatchConfigs, &regexSeen);
+			if (!(explicitStages & (1u << DX12ShaderFixIndex::compute))) {
+				const bool boundPatch = (explicitStages & DX12BoundDxilRegexBit(DX12ShaderFixIndex::compute)) != 0;
+				AppendShaderRegexForShaderLocked(
+					info.cs, info.csModel,
+					&matchCache.regexDispatchConfigs, &regexSeen, boundPatch);
+			}
 		}
-		DX12ShaderOverridePsoMatchCache &stored =
-			gShaderOverridePsoMatchCache[pipelineState];
-		stored = std::move(matchCache);
-		BuildShaderOverrideConfigPointers(&stored, dispatch, configs);
+		if (explicitStages == 0) {
+			DX12ShaderOverridePsoMatchCache &stored =
+				gShaderOverridePsoMatchCache[pipelineState];
+			stored = std::move(matchCache);
+			BuildShaderOverrideConfigPointers(&stored, dispatch, configs);
+		} else {
+			DX12ShaderOverridePsoMatchCache &stored =
+				gExplicitStagePsoMatchCache[{ pipelineState, explicitStages }];
+			stored = std::move(matchCache);
+			BuildShaderOverrideConfigPointers(&stored, dispatch, configs);
+		}
 		return;
 	}
 
-	BuildGraphicsOverrideMatchLocked(info, 0, matchCache);
-	gShaderOverridePsoMatchCache[pipelineState] = std::move(matchCache);
-	BuildShaderOverrideConfigPointers(
-		&gShaderOverridePsoMatchCache[pipelineState], dispatch, configs);
+	BuildGraphicsOverrideMatchLocked(info, explicitStages, matchCache);
+	if (explicitStages == 0) {
+		gShaderOverridePsoMatchCache[pipelineState] = std::move(matchCache);
+		BuildShaderOverrideConfigPointers(
+			&gShaderOverridePsoMatchCache[pipelineState], dispatch, configs);
+	} else {
+		DX12ShaderOverridePsoMatchCache &stored =
+			gExplicitStagePsoMatchCache[{ pipelineState, explicitStages }];
+		stored = std::move(matchCache);
+		BuildShaderOverrideConfigPointers(&stored, dispatch, configs);
+	}
 }
 
 

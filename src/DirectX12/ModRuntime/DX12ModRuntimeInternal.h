@@ -3863,7 +3863,8 @@ bool TryFindCachedShaderOverrideDrawMatchUsageForPsoLocked(
 
 void FindShaderOverridesForPsoLocked(
 	ID3D12PipelineState *pipelineState, bool dispatch,
-	std::vector<const Bunny::ShaderOverrideConfig*> *configs);
+	std::vector<const Bunny::ShaderOverrideConfig*> *configs,
+	unsigned explicitStages = 0);
 
 
 bool DX12ModCompileDrawDecision(

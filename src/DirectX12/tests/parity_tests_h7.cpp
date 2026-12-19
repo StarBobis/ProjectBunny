@@ -11,6 +11,8 @@
 #include "ModRuntime/DX12ShaderFixIndex.h"
 #include "Runtime/DX12Mcp.h"
 #include "Runtime/DX12McpReadback.h"
+#include "D3D_Shaders/stdafx.h"
+#include "ShaderTools/DX12DxbcDisassembly.h"
 #include "ShaderTools/DX12DxilDisassembly.h"
 #include "ShaderTools/DX12HlslDecompile.h"
 
@@ -11970,6 +11972,315 @@ void TestH737DxilInsertDeclarationsBindingParity(ID3D12Device *device)
 	std::printf("PASS parity-h7-37-dxil-insert-declarations-binding\n");
 }
 
+void TestH738ShaderOverrideRegexExportsIniParamsPathsParity(ID3D12Device *device)
+{
+	std::printf("RUN parity-h7-38-shaderoverride-regex-exports-iniparams-paths\n");
+	H7Require(device != nullptr, "H7-38 requires valid D3D12 device");
+
+	const auto dir = std::filesystem::temp_directory_path() / "pb_dx12_h7_38_parity";
+	std::error_code ec;
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+	const auto iniPath = dir / L"d3dx.ini";
+
+	H7GpuContext ctx(device);
+
+	// =========================================================================
+	// Part 1: Compute explicitStages filter in FindShaderOverridesForPsoLocked
+	// =========================================================================
+	{
+		const char *csSrc =
+			"RWByteAddressBuffer outBuf : register(u0);\n"
+			"[numthreads(1,1,1)] void main() { outBuf.Store(0, 11u); }\n";
+		ComPtr<ID3DBlob> csBlob, errs;
+		H7CheckHr(D3DCompile(csSrc, std::strlen(csSrc), nullptr, nullptr, nullptr,
+			"main", "cs_5_0", 0, 0, &csBlob, &errs), "H7-38 Part 1 compile cs_5_0");
+		const uint64_t csHash = DX12ModHashShaderBytecode(csBlob->GetBufferPointer(), csBlob->GetBufferSize());
+
+		D3D12_ROOT_PARAMETER rp{};
+		rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+		rp.Descriptor = { 0, 0 };
+		D3D12_ROOT_SIGNATURE_DESC rsd{ 1, &rp };
+		ComPtr<ID3DBlob> rsBlob;
+		H7CheckHr(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, nullptr), "H7-38 Part 1 RS");
+		ComPtr<ID3D12RootSignature> csRoot;
+		H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(),
+			IID_PPV_ARGS(&csRoot)), "H7-38 Part 1 create RS");
+		D3D12_COMPUTE_PIPELINE_STATE_DESC cpd{};
+		cpd.pRootSignature = csRoot.Get();
+		cpd.CS = { csBlob->GetBufferPointer(), csBlob->GetBufferSize() };
+		ComPtr<ID3D12PipelineState> csPso;
+		H7CheckHr(ctx.wrappedDevice->CreateComputePipelineState(&cpd, IID_PPV_ARGS(&csPso)), "H7-38 Part 1 create PSO");
+		auto *nativeCsPso = DX12WrapperRuntimeUtils::UnwrapPipelineState(csPso.Get());
+
+		std::ostringstream ini;
+		ini << "[ShaderOverrideH738Cs]\nhash = " << std::hex << std::setw(16) << std::setfill('0') << csHash << "\n"
+			<< "$cs_hit = 1\n"
+			<< "[ShaderRegexH738Cs]\nshader_model = cs_5_0\n$cs_regex = 1\n";
+		WriteH7TextFile(iniPath, ini.str());
+		LoadH7Ini(iniPath, "H7-38 Part 1 load cs override + regex");
+
+		DX12AcquireShaderOverrideMatchLock(nativeCsPso);
+		std::vector<const Bunny::ShaderOverrideConfig *> allConfigs, explicitConfigs;
+		FindShaderOverridesForPsoLocked(nativeCsPso, true, &allConfigs, 0);
+		FindShaderOverridesForPsoLocked(nativeCsPso, true, &explicitConfigs, 1u << DX12ShaderFixIndex::compute);
+		const size_t allCount = allConfigs.size();
+		const size_t explicitCount = explicitConfigs.size();
+		const std::wstring firstExplicit = explicitCount ? explicitConfigs.front()->section : L"";
+		ReleaseSRWLockExclusive(&gModLock);
+
+		H7Require(allCount == 2, "H7-38 Part 1 default explicitStages=0 returns both ShaderOverride and ShaderRegex");
+		H7Require(explicitCount == 1 && !_wcsicmp(firstExplicit.c_str(), L"ShaderOverrideH738Cs"),
+			"H7-38 Part 1 explicitStages compute bit suppresses ShaderRegex while keeping ShaderOverride");
+	}
+
+	// =========================================================================
+	// Part 2: disassemble_undecipherable_custom_data in export_shaders & export_hlsl
+	// =========================================================================
+	{
+		const auto makeOpaqueDxbc = [](const char *src) {
+			ComPtr<ID3DBlob> compiled;
+			H7CheckHr(D3DCompile(src, std::strlen(src), nullptr, nullptr, nullptr,
+				"main", "cs_5_0", 0, 0, &compiled, nullptr), "H7-38 Part 2 compile base CS");
+			std::vector<uint8_t> orig(static_cast<const uint8_t *>(compiled->GetBufferPointer()),
+				static_cast<const uint8_t *>(compiled->GetBufferPointer()) + compiled->GetBufferSize());
+			std::vector<uint8_t> asmListing;
+			H7Require(DX12DisassembleDxbc(orig, asmListing, {}), "H7-38 Part 2 disassemble base CS");
+			std::string asmText(asmListing.begin(), asmListing.end());
+			const auto retPos = asmText.find("\nret");
+			H7Require(retPos != std::string::npos, "H7-38 Part 2 find ret");
+			asmText.insert(retPos, "\nundecipherable custom data 00001035 00000004 11223344 55667788");
+			std::vector<char> asmChars(asmText.begin(), asmText.end());
+			std::vector<AssemblerParseError> asmErrs;
+			std::vector<uint8_t> opaqueBytes = AssembleFluganWithOptionalSignatureParsing(
+				&asmChars, false, orig.data(), orig.size(), &asmErrs);
+			H7Require(!opaqueBytes.empty() && asmErrs.empty(), "H7-38 Part 2 assemble opaque DXBC");
+			return opaqueBytes;
+		};
+		const auto opaqueOffBytes = makeOpaqueDxbc(
+			"cbuffer P : register(b0) { uint a; uint b; };\n"
+			"RWByteAddressBuffer dst : register(u0);\n"
+			"[numthreads(1,1,1)] void main() { dst.Store(0, b + 1u); }\n");
+		const auto opaqueOnBytes = makeOpaqueDxbc(
+			"cbuffer P : register(b0) { uint a; uint b; };\n"
+			"RWByteAddressBuffer dst : register(u0);\n"
+			"[numthreads(1,1,1)] void main() { dst.Store(0, b + 2u); }\n");
+		const uint64_t opaqueOffHash = DX12ModHashShaderBytecode(opaqueOffBytes.data(), opaqueOffBytes.size());
+		const uint64_t opaqueOnHash = DX12ModHashShaderBytecode(opaqueOnBytes.data(), opaqueOnBytes.size());
+
+		D3D12_ROOT_PARAMETER rp[2]{};
+		rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+		rp[0].Constants = { 0, 0, 2 };
+		rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+		rp[1].Descriptor = { 0, 0 };
+		D3D12_ROOT_SIGNATURE_DESC rsd{ 2, rp };
+		ComPtr<ID3DBlob> rsBlob;
+		H7CheckHr(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, nullptr), "H7-38 Part 2 RS");
+		ComPtr<ID3D12RootSignature> opRoot;
+		H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(),
+			IID_PPV_ARGS(&opRoot)), "H7-38 Part 2 create RS");
+
+		const auto cacheOff = dir / L"export_off";
+		const auto cacheOn = dir / L"export_on";
+		wchar_t stemOff[32], stemOn[32];
+		swprintf_s(stemOff, L"%016llx-cs.txt", static_cast<unsigned long long>(opaqueOffHash));
+		swprintf_s(stemOn, L"%016llx-cs.txt", static_cast<unsigned long long>(opaqueOnHash));
+
+		const auto readText = [](const std::filesystem::path &p) {
+			std::ifstream f(p, std::ios::binary);
+			return std::string(std::istreambuf_iterator<char>(f), {});
+		};
+
+		// Off: export_shaders=1 + disassemble_undecipherable_custom_data=0
+		WriteH7TextFile(iniPath,
+			"[Rendering]\n"
+			"cache_directory = " + cacheOff.string() + "\n"
+			"export_shaders = 1\n"
+			"disassemble_undecipherable_custom_data = 0\n");
+		LoadH7Ini(iniPath, "H7-38 Part 2 load export_shaders custom_data=0");
+		H7Require(!DX12GetShaderExportConfig().disassembleUndecipherableCustomData,
+			"H7-38 Part 2 export config reflects disassemble_undecipherable_custom_data=0");
+		{
+			D3D12_COMPUTE_PIPELINE_STATE_DESC cpd{};
+			cpd.pRootSignature = opRoot.Get();
+			cpd.CS = { opaqueOffBytes.data(), opaqueOffBytes.size() };
+			ComPtr<ID3D12PipelineState> psoOff;
+			H7CheckHr(ctx.wrappedDevice->CreateComputePipelineState(&cpd, IID_PPV_ARGS(&psoOff)), "H7-38 Part 2 create PSO off");
+		}
+		const std::string textOff = readText(cacheOff / stemOff);
+		H7Require(!textOff.empty() && textOff.find("00001035 00000004 11223344 55667788") == std::string::npos,
+			"H7-38 Part 2 export_shaders with disassemble_undecipherable_custom_data=0 omits raw opaque hex words");
+
+		// On: export_shaders=1 + disassemble_undecipherable_custom_data=1
+		WriteH7TextFile(iniPath,
+			"[Rendering]\n"
+			"cache_directory = " + cacheOn.string() + "\n"
+			"export_shaders = 1\n"
+			"disassemble_undecipherable_custom_data = 1\n");
+		LoadH7Ini(iniPath, "H7-38 Part 2 load export_shaders custom_data=1");
+		H7Require(DX12GetShaderExportConfig().disassembleUndecipherableCustomData,
+			"H7-38 Part 2 export config reflects disassemble_undecipherable_custom_data=1");
+		{
+			D3D12_COMPUTE_PIPELINE_STATE_DESC cpd{};
+			cpd.pRootSignature = opRoot.Get();
+			cpd.CS = { opaqueOnBytes.data(), opaqueOnBytes.size() };
+			ComPtr<ID3D12PipelineState> psoOn;
+			H7CheckHr(ctx.wrappedDevice->CreateComputePipelineState(&cpd, IID_PPV_ARGS(&psoOn)), "H7-38 Part 2 create PSO on");
+		}
+		const std::string textOn = readText(cacheOn / stemOn);
+		H7Require(textOn.find("undecipherable custom data 00001035 00000004 11223344 55667788") != std::string::npos,
+			"H7-38 Part 2 export_shaders with disassemble_undecipherable_custom_data=1 emits raw opaque hex words");
+	}
+
+	// =========================================================================
+	// Part 3: Dynamic IniParams >512 float4s (x600, y1024, z1200) on WARP GPU
+	// + Part 4: Relative shader path fallback from included sub/mod.ini to root dir
+	// =========================================================================
+	{
+		const auto subDir = dir / L"sub";
+		std::filesystem::create_directories(subDir, ec);
+
+		// Place shader in ROOT dir (`dir`), NOT in `sub/`!
+		const auto sharedCsPath = dir / L"h7_38_high_iniparams_cs.hlsl";
+		WriteH7TextFile(sharedCsPath,
+			"Texture1D<float4> IniParams : register(t120);\n"
+			"RWByteAddressBuffer outBuf : register(u0);\n"
+			"[numthreads(1,1,1)]\n"
+			"void main() {\n"
+			"  uint a = (uint)IniParams.Load(int2(600, 0)).x;\n"
+			"  uint b = (uint)IniParams.Load(int2(1024, 0)).y;\n"
+			"  uint c = (uint)IniParams.Load(int2(1200, 0)).z;\n"
+			"  outBuf.Store(0, a + b + c);\n"
+			"}\n");
+
+		// Trigger compute shader from a dummy game dispatch
+		const char *trigCs =
+			"RWByteAddressBuffer dummy : register(u0);\n"
+			"[numthreads(1,1,1)] void main() { dummy.Store(0, 1u); }\n";
+		ComPtr<ID3DBlob> trigBlob;
+		H7CheckHr(D3DCompile(trigCs, std::strlen(trigCs), nullptr, nullptr, nullptr,
+			"main", "cs_5_0", 0, 0, &trigBlob, nullptr), "H7-38 Part 3 trigger CS");
+		const uint64_t trigHash = DX12ModHashShaderBytecode(trigBlob->GetBufferPointer(), trigBlob->GetBufferSize());
+
+		D3D12_ROOT_PARAMETER rp{};
+		rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+		rp.Descriptor = { 0, 0 };
+		D3D12_ROOT_SIGNATURE_DESC rsd{ 1, &rp };
+		ComPtr<ID3DBlob> rsBlob;
+		H7CheckHr(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, nullptr), "H7-38 Part 3 RS");
+		ComPtr<ID3D12RootSignature> trigRoot;
+		H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(),
+			IID_PPV_ARGS(&trigRoot)), "H7-38 Part 3 create RS");
+		D3D12_COMPUTE_PIPELINE_STATE_DESC cpd{};
+		cpd.pRootSignature = trigRoot.Get();
+		cpd.CS = { trigBlob->GetBufferPointer(), trigBlob->GetBufferSize() };
+		ComPtr<ID3D12PipelineState> trigPso;
+		H7CheckHr(ctx.wrappedDevice->CreateComputePipelineState(&cpd, IID_PPV_ARGS(&trigPso)), "H7-38 Part 3 create PSO");
+
+		D3D12_HEAP_PROPERTIES hp{ D3D12_HEAP_TYPE_DEFAULT };
+		D3D12_RESOURCE_DESC bd{};
+		bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+		bd.Width = 256;
+		bd.Height = bd.DepthOrArraySize = bd.MipLevels = bd.SampleDesc.Count = 1;
+		bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+		bd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+		ComPtr<ID3D12Resource> dummyBuf;
+		H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd,
+			D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&dummyBuf)), "H7-38 Part 3 dummyBuf");
+
+		// Included sub-INI references `cs = h7_38_high_iniparams_cs.hlsl` (relative -> falls back to root dir!)
+		{
+			std::ostringstream subIni;
+			subIni << "[CustomShaderH738HighIni]\n"
+				<< "cs = h7_38_high_iniparams_cs.hlsl\n"
+				<< "cs-u0 = cs-u0\n"
+				<< "dispatch = 1, 1, 1\n"
+				<< "[ShaderOverrideH738Trigger]\n"
+				<< "hash = " << std::hex << std::setw(16) << std::setfill('0') << trigHash << "\n"
+				<< "handling = skip\n"
+				<< "run = CustomShaderH738HighIni\n";
+			WriteH7TextFile(subDir / L"mod.ini", subIni.str());
+		}
+
+		std::ostringstream ini;
+		ini << "[Include]\ninclude = sub\\mod.ini\n"
+			<< "[Constants]\n"
+			<< "global $ini_w = 0\n"
+			<< "x600 = 42\n"
+			<< "y1024 = 99\n"
+			<< "z1200 = 7\n"
+			<< "[ShaderOverrideH738Width]\n"
+			<< "hash = " << std::hex << std::setw(16) << std::setfill('0') << trigHash << "\n"
+			<< "allow_duplicate_hash = overrule\n"
+			<< "$ini_w = iniparams->width\n"
+			<< "handling = skip\n"
+			<< "run = CustomShader\\sub\\mod.ini\\H738HighIni\n";
+		WriteH7TextFile(iniPath, ini.str());
+		LoadH7Ini(iniPath, "H7-38 Part 3/4 load high IniParams + included fallback shader");
+
+		// Verify ResolveStageFilePath falls back from subDir to root config dir (`dir`)
+		const std::wstring resolved = Bunny::DX12CustomShaderCompile::ResolveStageFilePath(
+			L"h7_38_high_iniparams_cs.hlsl", subDir.wstring(), L"");
+		H7Require(!resolved.empty() && std::filesystem::equivalent(resolved, sharedCsPath, ec),
+			"H7-38 Part 4 ResolveStageFilePath falls back to root config directory");
+
+		H7Require(Bunny::DX12CustomShaderRegisters::ActiveIniParamsFloat4Count() == 1201u,
+			"H7-38 Part 3 ActiveIniParamsFloat4Count dynamically grew to 1201 for z1200");
+
+		// Verify padded names remain rejected while unpadded high slots pack properly
+		{
+			std::unordered_map<std::wstring, double> g{
+				{ L"x600", 42.0 }, { L"y1024", 99.0 }, { L"z1200", 7.0 }, { L"x0600", 999.0 }
+			};
+			std::vector<float> buf(1201u * 4u, 0.0f);
+			Bunny::DX12CustomShaderRegisters::WriteGlobals(g, buf);
+			H7Require(buf[600u * 4u + 0u] == 42.0f && buf[1024u * 4u + 1u] == 99.0f && buf[1200u * 4u + 2u] == 7.0f,
+				"H7-38 Part 3 WriteGlobals packs >512 slots accurately and ignores padded x0600");
+		}
+
+		ctx.Reset();
+		ctx.list->SetComputeRootSignature(trigRoot.Get());
+		ctx.list->SetComputeRootUnorderedAccessView(0, dummyBuf->GetGPUVirtualAddress());
+		ctx.list->SetPipelineState(trigPso.Get());
+		ctx.list->Dispatch(1, 1, 1);
+		ctx.ExecuteAndWait();
+
+		H7Require(MigotoCommandVmUtils::State{}.Evaluate(L"$ini_w") == 1201.0,
+			"H7-38 Part 3 iniparams.width reports dynamic 1201 float4 count");
+
+		// Read back dummyBuf UAV written directly by CustomShaderH738HighIni (cs-u0 = cs-u0) on WARP GPU
+		ComPtr<ID3D12Resource> rb = CreateH7ReadbackBuffer(device, 256);
+		ctx.Reset();
+		D3D12_RESOURCE_BARRIER b{};
+		b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		b.Transition = { dummyBuf.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE };
+		ctx.list->ResourceBarrier(1, &b);
+		ctx.list->CopyBufferRegion(rb.Get(), 0, dummyBuf.Get(), 0, sizeof(uint32_t));
+		std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+		ctx.list->ResourceBarrier(1, &b);
+		ctx.ExecuteAndWait();
+		void *p = nullptr;
+		const D3D12_RANGE rng{ 0, sizeof(uint32_t) };
+		H7CheckHr(rb->Map(0, &rng, &p), "H7-38 Part 3 map rb");
+		const uint32_t gpuSum = *static_cast<const uint32_t *>(p);
+		rb->Unmap(0, nullptr);
+		if (gpuSum != 148u)
+			std::fprintf(stderr, "H7-38 Part 3 gpuSum=%u expected=148\n", gpuSum);
+		H7Require(gpuSum == 148u, "H7-38 Part 3+4 WARP GPU read IniParams[600].x + [1024].y + [1200].z = 148 via fallback-resolved CS");
+	}
+
+	ctx.DumpDebugMessages();
+	H7Require(ctx.debugErrorCount == 0, "H7-38 WARP parity test had 0 debug errors");
+
+	ReloadEmptyH7Ini(dir);
+	H7Require(Bunny::DX12CustomShaderRegisters::ActiveIniParamsFloat4Count() == Bunny::DX12CustomShaderRegisters::kIniParamsFloat4Count,
+		"H7-38 reloading empty INI resets ActiveIniParamsFloat4Count back to default 512");
+	DX12HotPathState::Update();
+	std::filesystem::remove_all(dir, ec);
+	std::printf("PASS parity-h7-38-shaderoverride-regex-exports-iniparams-paths\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -12161,6 +12472,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-37-dxil-insert-declarations-binding") == 0) {
 		TestH737DxilInsertDeclarationsBindingParity(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-38-shaderoverride-regex-exports-iniparams-paths") == 0) {
+		TestH738ShaderOverrideRegexExportsIniParamsPathsParity(device);
 		return true;
 	}
 	return false;

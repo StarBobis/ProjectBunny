@@ -3889,11 +3889,13 @@ bool DX12ModExecuteInlineCustomDraw(
 	D3D12_CPU_DESCRIPTOR_HANDLE iniParamsCpu{};
 	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> iniSrvHeap;
 	if (hasParams) {
-		constexpr UINT kIniWidth = Bunny::DX12CustomShaderRegisters::kIniParamsFloat4Count;
-		constexpr UINT kIniBytes = kIniWidth * 16u;
+		const UINT iniWidth = (std::max)(
+			Bunny::DX12CustomShaderRegisters::ActiveIniParamsFloat4Count(),
+			static_cast<UINT>((std::min)(op.iniParams.size() / 4u, size_t{Bunny::DX12CustomShaderRegisters::kMaxIniParamsFloat4Count})));
+		const UINT iniBytes = iniWidth * 16u;
 		D3D12_RESOURCE_DESC texDesc{};
 		texDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE1D;
-		texDesc.Width = kIniWidth;
+		texDesc.Width = iniWidth;
 		texDesc.Height = 1;
 		texDesc.DepthOrArraySize = 1;
 		texDesc.MipLevels = 1;
@@ -3929,7 +3931,7 @@ bool DX12ModExecuteInlineCustomDraw(
 					if (SUCCEEDED(upBuf->Map(0, nullptr, &mapped)) && mapped) {
 						std::memset(mapped, 0, static_cast<size_t>(totalBytes));
 						std::memcpy(mapped, op.iniParams.data(),
-							(std::min)(static_cast<size_t>(kIniBytes), op.iniParams.size() * sizeof(float)));
+							(std::min)(static_cast<size_t>(iniBytes), op.iniParams.size() * sizeof(float)));
 						upBuf->Unmap(0, nullptr);
 						D3D12_TEXTURE_COPY_LOCATION srcLoc{ upBuf.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {} };
 						srcLoc.PlacedFootprint = fp;
@@ -3955,10 +3957,10 @@ bool DX12ModExecuteInlineCustomDraw(
 			if (SUCCEEDED(device->CreateCommittedResource(&custHeap, D3D12_HEAP_FLAG_NONE, &texDesc,
 					D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
 					nullptr, IID_PPV_ARGS(&iniTex))) && iniTex) {
-				std::array<float, kIniWidth * 4> padded{};
+				std::vector<float> padded(size_t(iniWidth) * 4u, 0.0f);
 				std::memcpy(padded.data(), op.iniParams.data(),
 					(std::min)(padded.size(), op.iniParams.size()) * sizeof(float));
-				if (SUCCEEDED(iniTex->WriteToSubresource(0, nullptr, padded.data(), kIniBytes, kIniBytes))) {
+				if (SUCCEEDED(iniTex->WriteToSubresource(0, nullptr, padded.data(), iniBytes, iniBytes))) {
 					DX12RetainRecordedPipelineObject(commandList, state, iniTex.Get());
 					iniReady = true;
 				}

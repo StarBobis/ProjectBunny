@@ -512,6 +512,33 @@ public:
 	// stay put, relative paths are tried against the ini directory first and
 	// then the loader root (config dir / working directory). Empty result
 	// means no candidate existed.
+	static void SetFallbackRootDir(const std::wstring &dir)
+	{
+		std::lock_guard<std::mutex> lock(FallbackRootMutex());
+		FallbackRootStorage() = dir;
+	}
+
+	static std::wstring GetFallbackRootDir()
+	{
+		std::lock_guard<std::mutex> lock(FallbackRootMutex());
+		return FallbackRootStorage();
+	}
+
+	static std::wstring ModuleDirectory()
+	{
+		HMODULE mod = nullptr;
+		if (!GetModuleHandleExW(
+				GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+				reinterpret_cast<LPCWSTR>(&ResolveStageFilePath), &mod) || !mod)
+			return L"";
+		wchar_t buf[MAX_PATH * 4]{};
+		const DWORD len = GetModuleFileNameW(mod, buf, static_cast<DWORD>(std::size(buf)));
+		if (len == 0 || len >= std::size(buf))
+			return L"";
+		std::filesystem::path p(buf);
+		return p.has_parent_path() ? p.parent_path().wstring() : L"";
+	}
+
 	static std::wstring ResolveStageFilePath(
 		const std::wstring &rawValue,
 		const std::wstring &iniDir,
@@ -525,10 +552,20 @@ public:
 		if (IsAbsolutePath(value))
 			candidates.push_back(value);
 		else {
-			if (!iniDir.empty())
-				candidates.push_back(JoinPath(iniDir, value));
-			if (!fallbackRoot.empty())
-				candidates.push_back(JoinPath(fallbackRoot, value));
+			const auto pushUnique = [&](const std::wstring &base) {
+				if (base.empty())
+					return;
+				std::wstring joined = JoinPath(base, value);
+				for (const auto &c : candidates) {
+					if (!_wcsicmp(c.c_str(), joined.c_str()))
+						return;
+				}
+				candidates.push_back(std::move(joined));
+			};
+			pushUnique(iniDir);
+			pushUnique(fallbackRoot);
+			pushUnique(GetFallbackRootDir());
+			pushUnique(ModuleDirectory());
 			candidates.push_back(value);
 		}
 		for (const std::wstring &candidate : candidates) {
@@ -537,6 +574,21 @@ public:
 		}
 		return L"";
 	}
+
+private:
+	static std::mutex &FallbackRootMutex()
+	{
+		static std::mutex m;
+		return m;
+	}
+
+	static std::wstring &FallbackRootStorage()
+	{
+		static std::wstring root;
+		return root;
+	}
+
+public:
 
 	// Compiles one stage file with an explicit shader model (5 = FXC SM5, 6 = DXC SM6).
 	static DX12CustomShaderBytecode CompileStageWithModel(

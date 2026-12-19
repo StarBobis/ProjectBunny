@@ -280,8 +280,9 @@ inline std::vector<float> SnapshotDx12ElementIniParams()
 {
 	using Registers = Bunny::DX12CustomShaderRegisters;
 	using Store = MigotoCommandVmUtils::VariableStore;
-	std::vector<float> values(Registers::kIniParamsFloat4Count * 4, 0.0f);
 	std::lock_guard lock(Store::globalsMutex);
+	const unsigned slots = Registers::RequiredSlotCountForGlobals(Store::current.values);
+	std::vector<float> values(size_t(slots) * 4u, 0.0f);
 	Registers::WriteGlobals(Store::current.values, values);
 	return values;
 }
@@ -3663,7 +3664,7 @@ public:
 		std::vector<float> uncachedIniParams;
 		CommandVmRunScope vmScope(&mVm, true, mReloadGeneration);
 		if (found->second.localComputeIniParams) {
-			constexpr unsigned slots = Bunny::DX12CustomShaderRegisters::kIniParamsFloat4Count;
+			const unsigned slots = Bunny::DX12CustomShaderRegisters::ActiveIniParamsFloat4Count();
 			const auto depth = mCommandListStack.size();
 			auto &storage = mScratch->computeIniParamsByDepth;
 			// A nested invocation retains its parent's pointer and zeros only its own storage.

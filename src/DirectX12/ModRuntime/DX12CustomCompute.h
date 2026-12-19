@@ -107,7 +107,8 @@ public:
 	std::map<std::wstring, DX12ComputeBufferSnapshot> snapshots;
 	std::map<std::wstring, std::shared_ptr<DX12RecordingComputeBuffer>> writtenBuffers;
 	std::map<std::wstring, std::shared_ptr<DX12RecordingComputeTexture>> writtenTextures;
-	std::array<float, 2048> parameterValues{};
+	std::vector<float> parameterValues;
+	UINT parametersWidth = 0;
 	bool parametersWritten = false;
 };
 

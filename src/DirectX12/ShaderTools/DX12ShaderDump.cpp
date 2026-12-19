@@ -927,17 +927,16 @@ static IDxcCompiler3 *DxilDisassembler()
 }
 
 static bool WriteDXBCDisassemblyFile(const std::filesystem::path &path, const ShaderRecord &record,
-	bool patchCbOffsets, bool &skipped)
+	bool patchCbOffsets, bool &skipped, bool showCustomData = true)
 {
-	const auto writeAnnotated = [&] {
-		// DX11 manual dumps always retain undecipherable data for reassembly.
+	const auto writeAnnotated = [&](bool expandCustomData) {
 		auto bytecode = record.bytecode;
 		std::vector<uint8_t> listing;
-		return DX12DisassembleDxbc(bytecode, listing, {patchCbOffsets, true}) &&
+		return DX12DisassembleDxbc(bytecode, listing, {patchCbOffsets, expandCustomData}) &&
 			WriteNewDumpFile(path, listing.data(), listing.size(), skipped);
 	};
 	if (patchCbOffsets)
-		return writeAnnotated();
+		return writeAnnotated(showCustomData);
 	if (!EnsureD3DDisassemble())
 		return false;
 
@@ -952,8 +951,8 @@ static bool WriteDXBCDisassemblyFile(const std::filesystem::path &path, const Sh
 	}
 
 	const std::string_view text(static_cast<const char *>(disassembly->GetBufferPointer()), disassembly->GetBufferSize());
-	const bool written = text.find("undecipherable custom data") != text.npos ?
-		writeAnnotated() : WriteNewDumpFile(path, text.data(), text.size(), skipped);
+	const bool written = (showCustomData && text.find("undecipherable custom data") != text.npos) ?
+		writeAnnotated(true) : WriteNewDumpFile(path, text.data(), text.size(), skipped);
 	return written;
 }
 
@@ -1003,7 +1002,7 @@ std::string_view DX12DxilDisassemblerVersion()
 }
 
 static bool WriteShaderDisassemblyFileWithSuffix(const wchar_t *dir, const ShaderRecord &record,
-	const wchar_t *suffix, bool patchCbOffsets, bool &skipped)
+	const wchar_t *suffix, bool patchCbOffsets, bool &skipped, bool showCustomData = true)
 {
 	const auto path = ShaderDumpPath(dir, record, suffix);
 	skipped = HaveDumpFile(path);
@@ -1018,7 +1017,7 @@ static bool WriteShaderDisassemblyFileWithSuffix(const wchar_t *dir, const Shade
 		}
 		return WriteNewDumpFile(path, text->GetStringPointer(), text->GetStringLength(), skipped);
 	}
-	return WriteDXBCDisassemblyFile(path, record, patchCbOffsets, skipped);
+	return WriteDXBCDisassemblyFile(path, record, patchCbOffsets, skipped, showCustomData);
 }
 
 static bool WriteShaderDisassemblyFile(const wchar_t *dir, const ShaderRecord &record, bool patchCbOffsets, bool &skipped)
@@ -1044,6 +1043,7 @@ static bool WriteShaderHlslFile(const wchar_t *dir, const ShaderRecord &record,
 	opts.exportLevel = config.exportHlsl;
 	opts.iniParamsRegister = config.iniParamsRegister;
 	opts.patchCbOffsets = config.patchCbOffsets;
+	opts.showCustomData = config.disassembleUndecipherableCustomData;
 	opts.overrideShaderModel = DX12ModGetShaderOverrideModel(record.hash);
 	opts.sourcePath = path.native();
 	opts.includeMode = config.includeMode;
@@ -1074,7 +1074,8 @@ static void AutoExportNewShaders(const std::vector<ShaderRecord> &shaders, const
 		if (config.exportBinary)
 			WriteShaderFile(config.cacheDirectory.c_str(), shader, skipped);
 		if (config.exportShaders)
-			WriteShaderDisassemblyFileWithSuffix(config.cacheDirectory.c_str(), shader, L".txt", config.patchCbOffsets, skipped);
+			WriteShaderDisassemblyFileWithSuffix(config.cacheDirectory.c_str(), shader, L".txt",
+				config.patchCbOffsets, skipped, config.disassembleUndecipherableCustomData);
 		if (config.exportHlsl >= 1)
 			WriteShaderHlslFile(config.cacheDirectory.c_str(), shader, config, overrideDir, skipped);
 	}
@@ -2891,6 +2892,7 @@ bool DX12HuntDumpMarkedShader(const char *stage, UINT64 hash, uint32_t markingAc
 		opts.exportLevel = (std::max)(cfg.exportHlsl, 2);
 		opts.iniParamsRegister = cfg.iniParamsRegister;
 		opts.patchCbOffsets = patchCbOffsets;
+		opts.showCustomData = cfg.disassembleUndecipherableCustomData;
 		opts.overrideShaderModel = DX12ModGetShaderOverrideModel(record.hash);
 		const auto replacePath = ShaderDumpPath(dir.c_str(), record, L"_replace.txt");
 		opts.sourcePath = replacePath.native();

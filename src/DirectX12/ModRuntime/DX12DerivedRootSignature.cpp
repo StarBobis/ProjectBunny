@@ -37,6 +37,8 @@ struct AugmentedRootCacheKey {
 struct DeviceIniParamsSurface {
 	ComPtr<ID3D12Resource> texture;
 	D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+	UINT width = 0;
+	UINT64 totalBytes = 0;
 };
 
 std::mutex gDerivedRootMutex;
@@ -172,16 +174,16 @@ void ApplyOverrideToStaticSampler(D3D12_STATIC_SAMPLER_DESC &sampler, uint8_t mo
 	sampler.MaxLOD = desc.MaxLOD;
 }
 
-bool EnsureIniParamsSurface(ID3D12Device *device, DeviceIniParamsSurface &out)
+bool EnsureIniParamsSurface(ID3D12Device *device, UINT requiredWidth, DeviceIniParamsSurface &out)
 {
 	auto it = gDeviceIniParamsSurfaces.find(device);
-	if (it != gDeviceIniParamsSurfaces.end() && it->second.texture) {
+	if (it != gDeviceIniParamsSurfaces.end() && it->second.texture && it->second.width >= requiredWidth) {
 		out = it->second;
 		return true;
 	}
 	D3D12_RESOURCE_DESC desc{};
 	desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE1D;
-	desc.Width = Bunny::DX12CustomShaderRegisters::kIniParamsFloat4Count;
+	desc.Width = requiredWidth;
 	desc.Height = 1;
 	desc.DepthOrArraySize = 1;
 	desc.MipLevels = 1;
@@ -199,6 +201,8 @@ bool EnsureIniParamsSurface(ID3D12Device *device, DeviceIniParamsSurface &out)
 		return false;
 	UINT64 totalBytes = 0;
 	device->GetCopyableFootprints(&desc, 0, 1, 0, &surface.footprint, nullptr, nullptr, &totalBytes);
+	surface.width = requiredWidth;
+	surface.totalBytes = (std::max)(totalBytes, UINT64(requiredWidth) * 16u);
 	gDeviceIniParamsSurfaces[device] = surface;
 	out = surface;
 	return true;
@@ -644,14 +648,16 @@ bool DX12AugmentedRootBindScope::Bind(ID3D12GraphicsCommandList *list, DX12Simul
 	if (needIniParamsBind || hasTableSrvPatches) {
 		std::vector<float> fallbackParams;
 		const float *paramData = nullptr;
+		UINT paramSlotCount = Bunny::DX12CustomShaderRegisters::ActiveIniParamsFloat4Count();
 		if (needIniParamsBind) {
 			paramData = iniParams;
 			if (!paramData) {
 				fallbackParams = SnapshotDx12ElementIniParams();
 				paramData = fallbackParams.data();
+				paramSlotCount = static_cast<UINT>(fallbackParams.size() / 4u);
 			}
 		}
-		constexpr UINT kParamBytes = Bunny::DX12CustomShaderRegisters::kIniParamsFloat4Count * 16u;
+		const UINT paramBytes = paramSlotCount * 16u;
 
 		std::vector<CopiedTableEntry> copiedTables;
 		UINT totalStaging = iniParamsRootParam != UINT_MAX ? 1u : 0u;
@@ -771,7 +777,7 @@ bool DX12AugmentedRootBindScope::Bind(ID3D12GraphicsCommandList *list, DX12Simul
 				ComPtr<ID3D12Resource> uploadBuf;
 				D3D12_GPU_VIRTUAL_ADDRESS uploadGpuVa = 0;
 				if (needIniParamsBind && iniParamsIsBuffer) {
-					if (!gIniParamsUploads.Allocate(device.Get(), paramData, kParamBytes, &uploadBuf, &uploadGpuVa, 16))
+					if (!gIniParamsUploads.Allocate(device.Get(), paramData, paramBytes, &uploadBuf, &uploadGpuVa, 16))
 						return false;
 					DX12RetainRecordedPipelineObject(list, &state, uploadBuf.Get());
 					const UINT64 byteOffset = uploadGpuVa - uploadBuf->GetGPUVirtualAddress();
@@ -779,7 +785,7 @@ bool DX12AugmentedRootBindScope::Bind(ID3D12GraphicsCommandList *list, DX12Simul
 					iniSrvDesc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
 					iniSrvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
 					iniSrvDesc.Buffer.FirstElement = byteOffset / 16u;
-					iniSrvDesc.Buffer.NumElements = Bunny::DX12CustomShaderRegisters::kIniParamsFloat4Count;
+					iniSrvDesc.Buffer.NumElements = paramSlotCount;
 					iniResource = uploadBuf.Get();
 				} else if (needIniParamsBind) {
 					const D3D12_COMMAND_LIST_TYPE listType = list->GetType();
@@ -787,7 +793,7 @@ bool DX12AugmentedRootBindScope::Bind(ID3D12GraphicsCommandList *list, DX12Simul
 						D3D12_HEAP_PROPERTIES custHeap = device->GetCustomHeapProperties(0, D3D12_HEAP_TYPE_UPLOAD);
 						D3D12_RESOURCE_DESC texDesc{};
 						texDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE1D;
-						texDesc.Width = Bunny::DX12CustomShaderRegisters::kIniParamsFloat4Count;
+						texDesc.Width = paramSlotCount;
 						texDesc.Height = 1;
 						texDesc.DepthOrArraySize = 1;
 						texDesc.MipLevels = 1;
@@ -805,7 +811,7 @@ bool DX12AugmentedRootBindScope::Bind(ID3D12GraphicsCommandList *list, DX12Simul
 						const D3D12_RANGE emptyRead{ 0, 0 };
 						if (FAILED(transientTex->Map(0, &emptyRead, nullptr)))
 							return false;
-						const HRESULT writeHr = transientTex->WriteToSubresource(0, nullptr, paramData, kParamBytes, kParamBytes);
+						const HRESULT writeHr = transientTex->WriteToSubresource(0, nullptr, paramData, paramBytes, paramBytes);
 						transientTex->Unmap(0, nullptr);
 						if (FAILED(writeHr))
 							return false;
@@ -813,9 +819,17 @@ bool DX12AugmentedRootBindScope::Bind(ID3D12GraphicsCommandList *list, DX12Simul
 						iniResource = transientTex.Get();
 					} else {
 						DeviceIniParamsSurface surface;
-						if (!EnsureIniParamsSurface(device.Get(), surface))
+						if (!EnsureIniParamsSurface(device.Get(), paramSlotCount, surface))
 							return false;
-						if (!gIniParamsUploads.Allocate(device.Get(), paramData, kParamBytes, &uploadBuf, &uploadGpuVa,
+						std::vector<uint8_t> paddedUpload;
+						const void *uploadSrc = paramData;
+						const size_t uploadSize = static_cast<size_t>(surface.totalBytes);
+						if (uploadSize > paramBytes) {
+							paddedUpload.assign(uploadSize, 0);
+							std::memcpy(paddedUpload.data(), paramData, paramBytes);
+							uploadSrc = paddedUpload.data();
+						}
+						if (!gIniParamsUploads.Allocate(device.Get(), uploadSrc, static_cast<UINT>(uploadSize), &uploadBuf, &uploadGpuVa,
 								D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT))
 							return false;
 						DX12RetainRecordedPipelineObject(list, &state, uploadBuf.Get());

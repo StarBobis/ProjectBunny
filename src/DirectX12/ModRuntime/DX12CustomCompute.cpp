@@ -1472,65 +1472,69 @@ bool PrepareParameters(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	DX12CustomComputeSession &session, const float *localIniParams, ComputeParameterBuffer *buffer)
 {
 	static_assert(Bunny::DX12CustomShaderRegisters::kIniParamsFloat4Count == 512);
-	std::array<float, 2048> globalValues;
+	std::vector<float> globalValues;
 	const float *values = localIniParams;
+	UINT slotCount = Bunny::DX12CustomShaderRegisters::ActiveIniParamsFloat4Count();
 	if (!values) {
 		std::unordered_map<std::wstring, double> globals;
 		MigotoCommandVmUtils::CopyGlobals(&globals);
-		globalValues.fill(0.f);
-		const std::wstring_view components = L"xyzw";
-		for (const auto &[name, value] : globals) {
-			if (name.size() < 2 || name.size() > 4)
-				continue;
-			const size_t component = components.find(name.front());
-			if (component == std::wstring_view::npos)
-				continue;
-			unsigned slot = 0;
-			bool numeric = true;
-			for (size_t i = 1; i < name.size(); ++i) {
-				if (name[i] < L'0' || name[i] > L'9') {
-					numeric = false;
-					break;
-				}
-				slot = slot * 10 + static_cast<unsigned>(name[i] - L'0');
-			}
-			if (numeric && slot < 512)
-				globalValues[slot * 4 + component] = static_cast<float>(value);
-		}
+		slotCount = Bunny::DX12CustomShaderRegisters::RequiredSlotCountForGlobals(globals);
+		globalValues.assign(size_t(slotCount) * 4u, 0.f);
+		Bunny::DX12CustomShaderRegisters::WriteGlobals(globals, globalValues);
 		values = globalValues.data();
 	}
+	const size_t valueBytes = size_t(slotCount) * 4u * sizeof(float);
 	if (buffer) {
 		// Each table points to an immutable upload slice for the lifetime of its recording.
 		static thread_local DX12UploadPageAllocator parameterUploads;
 		D3D12_GPU_VIRTUAL_ADDRESS address = 0;
 		constexpr size_t elementBytes = 4 * sizeof(float);
-		if (!parameterUploads.Allocate(device, values, sizeof(session.parameterValues), &buffer->resource,
-				&address, elementBytes, 2 * 1024 * 1024))
+		if (!parameterUploads.Allocate(device, values, static_cast<UINT>(valueBytes), &buffer->resource,
+				&address, static_cast<UINT>(elementBytes), 2 * 1024 * 1024))
 			return false;
 		buffer->firstElement = (address - buffer->resource->GetGPUVirtualAddress()) / elementBytes;
 		Retain(list, session, buffer->resource.Get());
 		return true;
 	}
-	if (session.parametersWritten &&
-		memcmp(values, session.parameterValues.data(), sizeof(session.parameterValues)) == 0)
+	if (session.parametersWritten && session.parametersWidth >= slotCount &&
+		session.parameterValues.size() >= size_t(slotCount) * 4u &&
+		memcmp(values, session.parameterValues.data(), valueBytes) == 0)
 		return true;
-	if (!session.parameters) {
+	if (!session.parameters || session.parametersWidth < slotCount) {
+		if (session.parameters)
+			Retain(list, session, session.parameters.Get());
+		session.parameters.Reset();
+		session.parametersWritten = false;
+		session.parametersWidth = 0;
 		D3D12_HEAP_PROPERTIES heap{};
 		heap.Type = D3D12_HEAP_TYPE_DEFAULT;
 		D3D12_RESOURCE_DESC desc{};
 		desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE1D;
-		desc.Width = 512;
+		desc.Width = slotCount;
 		desc.Height = desc.DepthOrArraySize = desc.MipLevels = desc.SampleDesc.Count = 1;
 		desc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
 		if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
 			D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&session.parameters))))
 			return false;
+		session.parametersWidth = slotCount;
+	}
+	const D3D12_RESOURCE_DESC texDesc = session.parameters->GetDesc();
+	D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+	UINT64 totalBytes = 0;
+	device->GetCopyableFootprints(&texDesc, 0, 1, 0, &fp, nullptr, nullptr, &totalBytes);
+	const size_t uploadSize = static_cast<size_t>((std::max)(totalBytes, UINT64(valueBytes)));
+	std::vector<uint8_t> padded;
+	const void *uploadSrc = values;
+	if (uploadSize > valueBytes) {
+		padded.assign(uploadSize, 0);
+		memcpy(padded.data(), values, valueBytes);
+		uploadSrc = padded.data();
 	}
 	ComPtr<ID3D12Resource> upload;
 	D3D12_GPU_VIRTUAL_ADDRESS address = 0;
 	{
 		std::lock_guard lock(uploadLock);
-		if (!uploads.Allocate(device, values, sizeof(session.parameterValues), &upload, &address,
+		if (!uploads.Allocate(device, uploadSrc, static_cast<UINT>(uploadSize), &upload, &address,
 			D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, 2 * 1024 * 1024))
 			return false;
 	}
@@ -1541,16 +1545,15 @@ bool PrepareParameters(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 		list->ResourceBarrier(1, &barrier);
 	}
 	D3D12_TEXTURE_COPY_LOCATION source{upload.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+	source.PlacedFootprint = fp;
 	source.PlacedFootprint.Offset = address - upload->GetGPUVirtualAddress();
-	source.PlacedFootprint.Footprint = {DXGI_FORMAT_R32G32B32A32_FLOAT, 512, 1, 1,
-		sizeof(session.parameterValues)};
 	D3D12_TEXTURE_COPY_LOCATION dest{session.parameters.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
 	list->CopyTextureRegion(&dest, 0, 0, 0, &source, nullptr);
 	const auto barrier = Transition(session.parameters.Get(), copy, read);
 	list->ResourceBarrier(1, &barrier);
 	Retain(list, session, upload.Get());
 	Retain(list, session, session.parameters.Get());
-	memcpy(session.parameterValues.data(), values, sizeof(session.parameterValues));
+	session.parameterValues.assign(values, values + size_t(slotCount) * 4u);
 	session.parametersWritten = true;
 	return true;
 }
@@ -7469,7 +7472,7 @@ float DX12EvaluateOutputProperty(ID3D12GraphicsCommandList *list, std::wstring_v
 			return static_cast<float>(static_cast<uint32_t>(CustomResourceBindFlags::SHADER_RESOURCE));
 		D3D12_RESOURCE_DESC desc{};
 		desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE1D;
-		desc.Width = Bunny::DX12CustomShaderRegisters::kIniParamsFloat4Count;
+		desc.Width = Bunny::DX12CustomShaderRegisters::ActiveIniParamsFloat4Count();
 		desc.Height = 1;
 		desc.DepthOrArraySize = 1;
 		desc.MipLevels = 1;
@@ -9460,7 +9463,7 @@ bool DX12RunCustomCompute(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 				view.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
 				view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
 				view.Buffer.FirstElement = parameterBuffer.firstElement;
-				view.Buffer.NumElements = Bunny::DX12CustomShaderRegisters::kIniParamsFloat4Count;
+				view.Buffer.NumElements = Bunny::DX12CustomShaderRegisters::ActiveIniParamsFloat4Count();
 				device->CreateShaderResourceView(parameterBuffer.resource.Get(), &view, cpu);
 			} else {
 				device->CreateShaderResourceView(session.parameters.Get(), nullptr, cpu);
