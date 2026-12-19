@@ -367,6 +367,12 @@ inline bool IniDocument::LoadFromFile(const wchar_t *path)
 	std::string bytes(
 		(std::istreambuf_iterator<char>(file)),
 		std::istreambuf_iterator<char>());
+	if (bytes.size() >= 2 &&
+		((static_cast<unsigned char>(bytes[0]) == 0xff && static_cast<unsigned char>(bytes[1]) == 0xfe) ||
+		 (static_cast<unsigned char>(bytes[0]) == 0xfe && static_cast<unsigned char>(bytes[1]) == 0xff))) {
+		mError = L"UTF-16 encoded ini files are not supported (re-save as UTF-8): " + mPath;
+		return false;
+	}
 	if (bytes.size() >= 3 &&
 	    static_cast<unsigned char>(bytes[0]) == 0xef &&
 	    static_cast<unsigned char>(bytes[1]) == 0xbb &&
@@ -374,14 +380,16 @@ inline bool IniDocument::LoadFromFile(const wchar_t *path)
 		bytes.erase(0, 3);
 	}
 
-	UINT codePage = CP_UTF8;
+	DWORD decodeFlags = MB_ERR_INVALID_CHARS;
 	int length = MultiByteToWideChar(
-		codePage, MB_ERR_INVALID_CHARS, bytes.data(),
+		CP_UTF8, decodeFlags, bytes.data(),
 		static_cast<int>(bytes.size()), nullptr, 0);
-	if (length <= 0) {
-		codePage = CP_ACP;
+	if (length <= 0 && !bytes.empty()) {
+		// DX11 parity (IniHandler.cpp:823): replace invalid UTF-8 sequences with
+		// U+FFFD rather than falling back to CP_ACP and garbling valid UTF-8 text.
+		decodeFlags = 0;
 		length = MultiByteToWideChar(
-			codePage, 0, bytes.data(), static_cast<int>(bytes.size()),
+			CP_UTF8, decodeFlags, bytes.data(), static_cast<int>(bytes.size()),
 			nullptr, 0);
 	}
 	if (length == 0 && !bytes.empty()) {
@@ -391,9 +399,8 @@ inline bool IniDocument::LoadFromFile(const wchar_t *path)
 
 	std::wstring text(static_cast<size_t>(length), L'\0');
 	if (length > 0) {
-		const DWORD flags = codePage == CP_UTF8 ? MB_ERR_INVALID_CHARS : 0;
 		if (!MultiByteToWideChar(
-			    codePage, flags, bytes.data(), static_cast<int>(bytes.size()),
+			    CP_UTF8, decodeFlags, bytes.data(), static_cast<int>(bytes.size()),
 			    &text[0], length)) {
 			mError = L"Unable to decode ini file";
 			return false;
@@ -451,15 +458,17 @@ inline bool IniDocument::AppendParse(
 			line.pop_back();
 
 		std::wstring trimmed = IniDocumentText::Trim(line);
-		if (trimmed.empty() || trimmed.front() == L';' || (!patternSection && trimmed.front() == L'#'))
+		// DX11 parity (IniHandler.cpp:671): only ';' begins a comment line; '#'
+		// is not a comment prefix (and is valid syntax in expressions/patterns).
+		if (trimmed.empty() || trimmed.front() == L';')
 			continue;
 
-		const bool regexHeader = trimmed.front() == L'[' && (patternSection ||
-			!_wcsnicmp(trimmed.c_str(), L"[ShaderRegex", std::size(L"[ShaderRegex") - 1));
-		if (regexHeader || (trimmed.front() == L'[' && trimmed.back() == L']')) {
+		// DX11 parity (IniHandler.cpp:434-446): any line starting with '[' opens
+		// a section using text up to the first ']' (or end-of-line if unclosed),
+		// allowing trailing comments/text after ']'.
+		if (trimmed.front() == L'[') {
 			preamble = false;
-			// In a DX11 Pattern, a line starting with '[' opens another INI section.
-			const size_t end = regexHeader ? trimmed.find(L']') : trimmed.size() - 1;
+			const size_t end = trimmed.find(L']');
 			std::wstring originalName = IniDocumentText::Trim(trimmed.substr(1, end == trimmed.npos ? end : end - 1));
 			if (originalName.empty()) {
 				emitWarning(sourcePath + L":" + std::to_wstring(lineNumber) + L": Empty section header: " + trimmed);

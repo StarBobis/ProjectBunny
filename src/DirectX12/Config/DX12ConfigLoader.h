@@ -211,9 +211,9 @@ static bool ReadFileText(
 			return true;
 	}
 
-	UINT codePage = CP_UTF8;
+	DWORD decodeFlags = MB_ERR_INVALID_CHARS;
 	int length = MultiByteToWideChar(
-		codePage, MB_ERR_INVALID_CHARS, bytes.data(),
+		CP_UTF8, decodeFlags, bytes.data(),
 		static_cast<int>(bytes.size()), nullptr, 0);
 	if (length <= 0) {
 		if (outWarnings) {
@@ -233,11 +233,13 @@ static bool ReadFileText(
 			}
 			outWarnings->push_back(
 				path + L":" + std::to_wstring(invalidLine) +
-				L" invalid UTF-8 byte sequence; falling back to system ANSI code page");
+				L" invalid UTF-8 byte sequence; replacing invalid bytes with U+FFFD");
 		}
-		codePage = CP_ACP;
+		// DX11 parity (IniHandler.cpp:823): decode again with U+FFFD replacement
+		// so valid UTF-8 characters elsewhere in the file are preserved.
+		decodeFlags = 0;
 		length = MultiByteToWideChar(
-			codePage, 0, bytes.data(), static_cast<int>(bytes.size()),
+			CP_UTF8, decodeFlags, bytes.data(), static_cast<int>(bytes.size()),
 			nullptr, 0);
 	}
 	if (length <= 0)
@@ -245,9 +247,8 @@ static bool ReadFileText(
 
 	text->assign(static_cast<size_t>(length), L'\0');
 	if (length > 0) {
-		const DWORD flags = codePage == CP_UTF8 ? MB_ERR_INVALID_CHARS : 0;
 		if (!MultiByteToWideChar(
-			    codePage, flags, bytes.data(), static_cast<int>(bytes.size()),
+			    CP_UTF8, decodeFlags, bytes.data(), static_cast<int>(bytes.size()),
 			    &(*text)[0], length))
 			return false;
 	}
@@ -445,9 +446,19 @@ static void LoadQueuedIncludes(LoaderState &state)
 			CompiledGlobList compiledExcludes;
 			bool excludesCompiled = false;
 			for (const auto &entry : batch.section.entries) {
-				const bool recursive = !_wcsicmp(entry.key.c_str(), L"include_recursive");
-				if (!entry.hasEquals || (!recursive && _wcsicmp(entry.key.c_str(), L"include")))
+				if (!entry.hasEquals)
 					continue;
+				const bool recursive = !_wcsicmp(entry.key.c_str(), L"include_recursive");
+				const bool singleInclude = !recursive && !_wcsicmp(entry.key.c_str(), L"include");
+				if (!recursive && !singleInclude) {
+					if (!_wcsicmp(entry.key.c_str(), L"exclude_recursive") ||
+						!_wcsicmp(entry.key.c_str(), L"user_config"))
+						continue;
+					state.warnings.push_back(
+						L"Unrecognised entry: " + entry.key + L"=" + entry.value +
+						L" in [" + batch.section.name + L"]");
+					continue;
+				}
 				const auto path = JoinPath(entry.sourceDir, entry.value);
 				if (path.empty() || entry.value.empty()) {
 					state.includesComplete = false;
@@ -505,25 +516,15 @@ namespace MigotoUserConfigPath
 {
 	inline static const wchar_t *kDefaultFileName = L"d3dx_user.ini";
 
-	// Returns the user_config value of the first [Include] section that
-	// declares one, or an empty string. Within a section the last duplicate
-	// key wins, matching IniDocument::GetString.
+	// DX11 parity (IniHandler.cpp:1720): only the exact root [Include] section
+	// configures user_config; [Include*] subsections and namespaced includes are ignored.
 	static std::wstring FindConfiguredName(const IniDocument &ini)
 	{
-		for (const IniSection &section : ini.Sections()) {
-			if (!MigotoIniLoaderPath::StartsWithI(section.name, L"Include"))
-				continue;
-			std::wstring configured;
-			for (const IniEntry &entry : section.entries) {
-				if (!entry.hasEquals)
-					continue;
-				if (IniDocumentText::ToLower(IniDocumentText::Trim(entry.key)) == L"user_config")
-					configured = IniDocumentText::Trim(entry.value);
-			}
-			if (!configured.empty())
-				return configured;
-		}
-		return L"";
+		const IniSection *section = ini.FindSection(L"Include");
+		if (!section)
+			return L"";
+		const IniEntry *entry = section->FindFirstSetting(L"user_config");
+		return entry ? IniDocumentText::Trim(entry->value) : L"";
 	}
 
 	// Root-relative unless the configured value is already absolute
@@ -671,6 +672,7 @@ class MigotoConfigLocator
 {
 public:
 	static std::wstring FindDefaultConfigPath(HINSTANCE module);
+	static std::wstring FindDefaultConfigPathForDirs(const wchar_t *moduleDir, const wchar_t *cwdDir);
 	static std::wstring DetectConflictingConfigPath(const wchar_t *activeConfigPath, HINSTANCE module);
 	static std::wstring DetectConflictingConfigPaths(
 		const wchar_t *activeConfigPath, const wchar_t *exeDir, const wchar_t *moduleDir);
@@ -723,25 +725,35 @@ inline bool MigotoConfig::Load(const wchar_t *path)
 	return true;
 }
 
-inline std::wstring MigotoConfigLocator::FindDefaultConfigPath(HINSTANCE module)
+inline std::wstring MigotoConfigLocator::FindDefaultConfigPathForDirs(
+	const wchar_t *moduleDir, const wchar_t *cwdDir)
 {
-	wchar_t path[MAX_PATH] = {};
-	wchar_t cwdPath[MAX_PATH] = {};
-
-	if (GetCurrentDirectoryW(MAX_PATH, cwdPath)) {
-		PathAppendW(cwdPath, L"d3dx.ini");
-		if (PathFileExistsW(cwdPath))
-			return cwdPath;
+	// DX11 parity: prefer d3dx.ini beside our DLL before falling back to CWD.
+	if (moduleDir && moduleDir[0]) {
+		const std::wstring modCandidate = MigotoIniLoaderPath::JoinPath(moduleDir, L"d3dx.ini");
+		if (!modCandidate.empty() && PathFileExistsW(modCandidate.c_str()))
+			return modCandidate;
 	}
 
-	if (module && GetModuleFileNameW(module, path, MAX_PATH)) {
-		PathRemoveFileSpecW(path);
-		PathAppendW(path, L"d3dx.ini");
-		if (PathFileExistsW(path))
-			return path;
+	if (cwdDir && cwdDir[0]) {
+		const std::wstring cwdCandidate = MigotoIniLoaderPath::JoinPath(cwdDir, L"d3dx.ini");
+		if (!cwdCandidate.empty() && PathFileExistsW(cwdCandidate.c_str()))
+			return cwdCandidate;
 	}
 
 	return L"d3dx.ini";
+}
+
+inline std::wstring MigotoConfigLocator::FindDefaultConfigPath(HINSTANCE module)
+{
+	wchar_t modDir[MAX_PATH] = {};
+	if (module && GetModuleFileNameW(module, modDir, MAX_PATH))
+		PathRemoveFileSpecW(modDir);
+
+	wchar_t cwdDir[MAX_PATH] = {};
+	GetCurrentDirectoryW(MAX_PATH, cwdDir);
+
+	return FindDefaultConfigPathForDirs(modDir, cwdDir);
 }
 
 inline std::wstring MigotoConfigLocator::DetectConflictingConfigPaths(

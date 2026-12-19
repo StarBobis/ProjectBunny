@@ -13836,6 +13836,190 @@ void TestH745LoadLibraryRedirectParity()
 	std::printf("PASS parity-h7-45-load-library-redirect-parity\n");
 }
 
+void TestH746IniParserAndIncludeParity()
+{
+	std::error_code ec;
+	const std::filesystem::path dir =
+		std::filesystem::temp_directory_path() / L"projectbunny_h7_46_ini_parser_include";
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	// 1. DLL directory takes priority over CWD in FindDefaultConfigPathForDirs
+	{
+		const auto modDir = dir / L"dll_dir";
+		const auto cwdDir = dir / L"cwd_dir";
+		const auto emptyDir = dir / L"empty_dir";
+		std::filesystem::create_directories(modDir, ec);
+		std::filesystem::create_directories(cwdDir, ec);
+		std::filesystem::create_directories(emptyDir, ec);
+		WriteH7TextFile(modDir / L"d3dx.ini", "[Constants]\n");
+		WriteH7TextFile(cwdDir / L"d3dx.ini", "[Constants]\n");
+
+		const std::wstring both = Bunny::MigotoConfigLocator::FindDefaultConfigPathForDirs(
+			modDir.c_str(), cwdDir.c_str());
+		H7Require(_wcsicmp(both.c_str(), (modDir / L"d3dx.ini").c_str()) == 0,
+			"H7-46 DLL directory d3dx.ini takes precedence over CWD d3dx.ini");
+
+		const std::wstring fallbackCwd = Bunny::MigotoConfigLocator::FindDefaultConfigPathForDirs(
+			emptyDir.c_str(), cwdDir.c_str());
+		H7Require(_wcsicmp(fallbackCwd.c_str(), (cwdDir / L"d3dx.ini").c_str()) == 0,
+			"H7-46 falls back to CWD d3dx.ini when DLL directory lacks one");
+
+		const std::wstring fallbackDefault = Bunny::MigotoConfigLocator::FindDefaultConfigPathForDirs(
+			emptyDir.c_str(), emptyDir.c_str());
+		H7Require(fallbackDefault == L"d3dx.ini",
+			"H7-46 returns bare d3dx.ini when neither directory contains one");
+	}
+
+	// 2. Startup IniDocument::LoadFromFile & MigotoConfig::Load reject UTF-16 LE and BE BOM
+	{
+		const auto utf16LePath = dir / L"startup_utf16le.ini";
+		const auto utf16BePath = dir / L"startup_utf16be.ini";
+		const unsigned char leBytes[] = { 0xFF, 0xFE, '[', 0, 'S', 0, ']', 0 };
+		const unsigned char beBytes[] = { 0xFE, 0xFF, 0, '[', 0, 'S', 0, ']' };
+		{
+			std::ofstream f(utf16LePath, std::ios::binary | std::ios::trunc);
+			f.write(reinterpret_cast<const char *>(leBytes), sizeof(leBytes));
+		}
+		{
+			std::ofstream f(utf16BePath, std::ios::binary | std::ios::trunc);
+			f.write(reinterpret_cast<const char *>(beBytes), sizeof(beBytes));
+		}
+		Bunny::MigotoConfig cfgLe, cfgBe;
+		H7Require(!cfgLe.Load(utf16LePath.c_str()) && cfgLe.Error().find(L"UTF-16") != std::wstring::npos,
+			"H7-46 startup MigotoConfig::Load rejects UTF-16 LE BOM");
+		H7Require(!cfgBe.Load(utf16BePath.c_str()) && cfgBe.Error().find(L"UTF-16") != std::wstring::npos,
+			"H7-46 startup MigotoConfig::Load rejects UTF-16 BE BOM");
+	}
+
+	// 3. Invalid UTF-8 uses U+FFFD replacement (preserving valid UTF-8 CJK elsewhere in file!)
+	{
+		const auto mixedUtf8Path = dir / L"mixed_utf8.ini";
+		// Valid UTF-8 "中文" is \xE4\xB8\xAD\xE6\x96\x87; invalid UTF-8 byte \xFF on line 3
+		const std::string bytes =
+			"[ResourceCjk]\n"
+			"filename = \xE4\xB8\xAD\xE6\x96\x87.dds\n"
+			"bad_val = A\xFF" "B\n";
+		{
+			std::ofstream f(mixedUtf8Path, std::ios::binary | std::ios::trunc);
+			f.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+		}
+
+		Bunny::IniDocument startupDoc;
+		H7Require(startupDoc.LoadFromFile(mixedUtf8Path.c_str()),
+			"H7-46 startup IniDocument::LoadFromFile recovers invalid UTF-8 with U+FFFD");
+		std::wstring cjkName, badVal;
+		H7Require(startupDoc.GetString(L"ResourceCjk", L"filename", &cjkName) &&
+			cjkName == L"\u4E2D\u6587.dds",
+			"H7-46 startup LoadFromFile preserves valid UTF-8 CJK characters");
+		H7Require(startupDoc.GetString(L"ResourceCjk", L"bad_val", &badVal) &&
+			badVal == L"A\uFFFDB",
+			"H7-46 startup LoadFromFile replaces invalid UTF-8 byte with U+FFFD");
+
+		Bunny::MigotoIniLoadResult loadRes;
+		H7Require(Bunny::MigotoIniLoader::LoadWithIncludes(mixedUtf8Path.c_str(), &loadRes),
+			"H7-46 LoadWithIncludes recovers invalid UTF-8 with U+FFFD");
+		std::wstring incCjk, incBad;
+		H7Require(loadRes.document.GetString(L"ResourceCjk", L"filename", &incCjk) &&
+			incCjk == L"\u4E2D\u6587.dds",
+			"H7-46 LoadWithIncludes preserves valid UTF-8 CJK characters");
+		H7Require(loadRes.document.GetString(L"ResourceCjk", L"bad_val", &incBad) &&
+			incBad == L"A\uFFFDB",
+			"H7-46 LoadWithIncludes replaces invalid UTF-8 byte with U+FFFD");
+		bool sawLine3 = false;
+		for (const auto &w : loadRes.warnings) {
+			if (w.find(L":3") != std::wstring::npos && w.find(L"U+FFFD") != std::wstring::npos)
+				sawLine3 = true;
+		}
+		H7Require(sawLine3, "H7-46 LoadWithIncludes warns with line :3 and U+FFFD replacement");
+	}
+
+	// 4. '#' is NOT a comment line, and [Section] allows trailing text/comments after ']' or unclosed '['
+	{
+		Bunny::IniDocument doc;
+		H7Require(doc.Parse(
+			L"[Device] ; trailing comment on section header\n"
+			L"width = 1280\n"
+			L"#hash_is_not_a_comment\n"
+			L"[ResourceUnclosed\n"
+			L"width = 64\n"),
+			"H7-46 Parse trailing-comment and unclosed section headers");
+		int w = 0;
+		H7Require(doc.GetInt(L"Device", L"width", &w) && w == 1280,
+			"H7-46 [Device] ; trailing comment parsed as [Device]");
+		int rw = 0;
+		H7Require(doc.GetInt(L"ResourceUnclosed", L"width", &rw) && rw == 64,
+			"H7-46 unclosed [ResourceUnclosed opened section like DX11 GetPrivateProfileString");
+		bool sawHashMalformed = false;
+		for (const auto &warn : doc.Warnings()) {
+			if (warn.find(L"Malformed line") != std::wstring::npos &&
+				warn.find(L"#hash_is_not_a_comment") != std::wstring::npos)
+				sawHashMalformed = true;
+		}
+		H7Require(sawHashMalformed,
+			"H7-46 '#' line inside [Device] is not swallowed as a comment and triggers Malformed line warning");
+	}
+
+	// 5 & 6. Unknown [Include*] key warning + [Include]-only user_config
+	{
+		const auto modIni = dir / L"mod_sub.ini";
+		WriteH7TextFile(modIni,
+			"[Include]\n"
+			"user_config = hijacked_by_mod.ini\n"
+			"bad_mod_include_key = foo.ini\n"
+			"[Constants]\n"
+			"global $mod_ok = 1\n");
+
+		const auto rootIni = dir / L"root_inc.ini";
+		WriteH7TextFile(rootIni,
+			"[Include]\n"
+			"include = mod_sub.ini\n"
+			"incude_typo = oops.ini\n"
+			"[IncludeExtra]\n"
+			"user_config = hijacked_by_extra.ini\n"
+			"unknown_extra_key = bar.ini\n"
+			"[Constants]\n"
+			"global $root_ok = 1\n");
+
+		Bunny::MigotoIniLoadResult res;
+		H7Require(Bunny::MigotoIniLoader::LoadWithIncludes(rootIni.c_str(), &res),
+			"H7-46 LoadWithIncludes with [Include*] tests");
+		// user_config must default to d3dx_user.ini (ignoring both [IncludeExtra] and mod_sub.ini [Include])!
+		const std::wstring expectedUserCfg = (dir / L"d3dx_user.ini").wstring();
+		H7Require(_wcsicmp(res.userConfigPath.c_str(), expectedUserCfg.c_str()) == 0,
+			"H7-46 user_config ignores [IncludeExtra] and namespaced mod [Include] sections");
+
+		bool sawRootUnknown = false;
+		bool sawExtraUnknown = false;
+		bool sawModUnknown = false;
+		for (const auto &warn : res.warnings) {
+			if (warn.find(L"Unrecognised entry") != std::wstring::npos) {
+				if (warn.find(L"incude_typo") != std::wstring::npos) sawRootUnknown = true;
+				if (warn.find(L"unknown_extra_key") != std::wstring::npos) sawExtraUnknown = true;
+				if (warn.find(L"bad_mod_include_key") != std::wstring::npos) sawModUnknown = true;
+			}
+		}
+		H7Require(sawRootUnknown && sawExtraUnknown && sawModUnknown,
+			"H7-46 unknown keys in [Include], [IncludeExtra], and mod [Include] all emit Unrecognised entry warnings");
+
+		// Explicit user_config in exact root [Include] IS respected!
+		const auto rootCustomIni = dir / L"root_custom_user.ini";
+		WriteH7TextFile(rootCustomIni,
+			"[Include]\n"
+			"user_config = custom_user.ini\n"
+			"[IncludeExtra]\n"
+			"user_config = ignored_extra.ini\n");
+		Bunny::MigotoIniLoadResult res2;
+		H7Require(Bunny::MigotoIniLoader::LoadWithIncludes(rootCustomIni.c_str(), &res2),
+			"H7-46 LoadWithIncludes with root [Include] user_config");
+		H7Require(_wcsicmp(res2.userConfigPath.c_str(), (dir / L"custom_user.ini").c_str()) == 0,
+			"H7-46 exact root [Include] user_config is honored");
+	}
+
+	std::filesystem::remove_all(dir, ec);
+	std::printf("PASS parity-h7-46-ini-parser-and-include-parity\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -14059,6 +14243,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-45-load-library-redirect-parity") == 0) {
 		TestH745LoadLibraryRedirectParity();
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-46-ini-parser-and-include-parity") == 0) {
+		TestH746IniParserAndIncludeParity();
 		return true;
 	}
 	return false;
