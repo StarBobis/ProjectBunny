@@ -135,11 +135,71 @@ public:
 		if (reloadConfig) {
 			for (const auto &[name, value] : globals.savedUnknowns) {
 				const auto bracket = name.find(L'[');
-				// DX12 has no pool registry yet. A declared pool might own this
-				// slot even when its variable has not been instantiated.
-				if (bracket != std::wstring::npos && reloadConfig->FindSection(name.substr(1, bracket - 1).c_str()))
+				bool knownPoolSlot = false;
+				if (bracket != std::wstring::npos && name.size() > 2 && name.front() == L'$') {
+					const std::wstring poolKey = IniDocumentText::ToLower(name.substr(1, bracket - 1));
+					if (stagedPools) {
+						const auto closeBracket = name.find(L']', bracket + 1);
+						uint32_t slotIdx = 0;
+						if (closeBracket != std::wstring::npos && closeBracket + 1 == name.size() &&
+							MigotoIniCommandListUtils::ParseUnsignedSuffix(name.substr(bracket + 1, closeBracket - bracket - 1), 0, &slotIdx)) {
+							auto it = stagedPools->find(poolKey);
+							if (it != stagedPools->end() && it->second &&
+								it->second->persistVariables && slotIdx < it->second->size)
+								knownPoolSlot = true;
+						}
+					} else if (reloadConfig->FindSection(name.substr(1, bracket - 1).c_str())) {
+						knownPoolSlot = true;
+					}
+				}
+				if (knownPoolSlot)
 					continue;
 				migoto::RecordUnknownSetting(globals.confirmedUnknowns, name, value);
+			}
+		}
+		if (!globals.referencedFrameVariable) {
+			for (const auto &section : ini.Sections()) {
+				const std::wstring lowerSec = IniDocumentText::ToLower(section.name);
+				const bool isShaderRegexBase =
+					MigotoIniCommandListUtils::StartsWithI(lowerSec, L"shaderregex") &&
+					lowerSec.find(L'.') == std::wstring::npos;
+				const bool scanSection =
+					lowerSec == L"present" ||
+					lowerSec == L"clearrendertargetview" ||
+					lowerSec == L"cleardepthstencilview" ||
+					lowerSec == L"clearunorderedaccessviewuint" ||
+					lowerSec == L"clearunorderedaccessviewfloat" ||
+					MigotoIniCommandListUtils::StartsWithI(lowerSec, L"commandlist") ||
+					MigotoIniCommandListUtils::StartsWithI(lowerSec, L"shaderoverride") ||
+					MigotoIniCommandListUtils::StartsWithI(lowerSec, L"textureoverride") ||
+					MigotoIniCommandListUtils::StartsWithI(lowerSec, L"customshader") ||
+					isShaderRegexBase;
+				if (!scanSection)
+					continue;
+				for (const auto &entry : section.entries) {
+					const std::wstring lowerKey = IniDocumentText::ToLower(entry.key);
+					if (entry.value.empty()) {
+						if (lowerKey.starts_with(L"if ") || lowerKey.starts_with(L"elif ") || lowerKey.starts_with(L"else if "))
+							Vm::ScanExpressionForFrameVariables(entry.key, &globals);
+					} else {
+						const bool metadataKey =
+							lowerKey == L"filename" || lowerKey == L"hash" || lowerKey == L"model" ||
+							lowerKey == L"vs" || lowerKey == L"hs" || lowerKey == L"ds" ||
+							lowerKey == L"gs" || lowerKey == L"ps" || lowerKey == L"cs" ||
+							lowerKey == L"format" || lowerKey == L"match_type" || lowerKey == L"match_format" ||
+							lowerKey == L"handling" || lowerKey == L"run" || lowerKey == L"checktextureoverride" ||
+							lowerKey == L"namespace";
+						if (!metadataKey) {
+							if (entry.key.find(L'[') != std::wstring::npos)
+								Vm::ScanExpressionForFrameVariables(entry.key, &globals);
+							Vm::ScanExpressionForFrameVariables(entry.value, &globals);
+						}
+					}
+					if (globals.referencedFrameVariable)
+						break;
+				}
+				if (globals.referencedFrameVariable)
+					break;
 			}
 		}
 		const auto result = Vm::PublishGlobals(std::move(globals), policy, reload);
@@ -320,7 +380,7 @@ private:
 				auto dst = findPool(ref.destination);
 				if (dst) {
 					if (ref.directive == PoolDirectiveKind::ResetPool) {
-						dst->ResetPool(true);
+						dst->ResetPool(false);
 					} else if (ref.directive == PoolDirectiveKind::SetProxy) {
 						if (auto src = findPool(ref.source))
 							dst->SetSourcePool(src);

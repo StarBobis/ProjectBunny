@@ -397,7 +397,7 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
     # the executable away from the proxy DLL so it loads the system runtime.
     get_target_property(dx12_sources DirectX12 SOURCES)
     list(FILTER dx12_sources EXCLUDE REGEX "(Proxy/D3D12Proxy\\.cpp|d3d12Wrapper\\.def|DirectX12\\.rc)$")
-    add_executable(dx12_runtime_audit tests/runtime_audit.cpp tests/parity_tests.cpp tests/parity_tests_g.cpp tests/parity_tests_h.cpp ${dx12_sources})
+    add_executable(dx12_runtime_audit tests/runtime_audit.cpp tests/parity_tests.cpp tests/parity_tests_g.cpp tests/parity_tests_h.cpp tests/parity_tests_h6.cpp ${dx12_sources})
     add_dependencies(dx12_runtime_audit dx12_version_header)
     target_include_directories(dx12_runtime_audit PRIVATE
         $<TARGET_PROPERTY:DirectX12,INCLUDE_DIRECTORIES>)
@@ -487,12 +487,13 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
 	add_test(NAME dx12_h4_rendering_tracking_parity COMMAND dx12_runtime_audit --h4-rendering-tracking-parity)
 	add_test(NAME dx12_h5a_shaders_analysis_hunting_parity COMMAND dx12_runtime_audit --h5a-shaders-analysis-hunting-parity)
 	add_test(NAME dx12_h5b_runtime_overlay_mcp_parity COMMAND dx12_runtime_audit --h5b-runtime-overlay-mcp-parity)
+	add_test(NAME dx12_h6a_core_vm_lock_parity COMMAND dx12_runtime_audit --h6a-core-vm-lock-parity)
     set_tests_properties(dx12_runtime_audit dx12_game_graphics_shaders dx12_static_draw_abort dx12_graphics_preset_signals dx12_gpu_timeline_reload dx12_present_command_lists dx12_gpu_draw_arguments dx12_gpu_indexed_draw_arguments dx12_early_configuration dx12_declared_mod_buffer_arrays
         dx12_gpu_index_gate dx12_gpu_index_gate_typed dx12_legacy_barrier_resources dx12_direct_srv_slot_lifetime
         dx12_named_compute_buffer_views dx12_custom_compute_commands dx12_bound_srv_formats dx12_physical_descriptor_shadow
         dx12_logical_views_without_cbv
         dx12_hunting_descriptor_current dx12_hunting_focus dx12_shader_regex_runtime
         dx12_native_palette_uploads dx12_gpu_native_palette_uploads dx12_cached_compute_pipeline dx12_async_barrier_collect
-        dx12_skin_probe dx12_persistent_rw_texture dx12_clear_builtin_overlay dx12_post_restore_and_abort dx12_stages_dynamic_slots_ranges dx12_copy_options_region_resource dx12_clear_and_gpu_store dx12_general_pools dx12_identity_getters_reflection_hashes dx12_dhash_filters_snapshots dx12_texture_override_creation_fuzzy dx12_shaderfixes_dxil_decompile_decls dx12_customshader_indirect_parity dx12_hunting_full_parity dx12_frame_analysis_full_parity dx12_d3d11on12_interop dx12_device_controls_parity dx12_shader_override_rendering_parity dx12_customshader_remaining_parity dx12_h1_expressions_parity dx12_h2_commandlist_drawauto_parity dx12_h3_pools_resources_parity dx12_h4_rendering_tracking_parity dx12_h5a_shaders_analysis_hunting_parity dx12_h5b_runtime_overlay_mcp_parity
+        dx12_skin_probe dx12_persistent_rw_texture dx12_clear_builtin_overlay dx12_post_restore_and_abort dx12_stages_dynamic_slots_ranges dx12_copy_options_region_resource dx12_clear_and_gpu_store dx12_general_pools dx12_identity_getters_reflection_hashes dx12_dhash_filters_snapshots dx12_texture_override_creation_fuzzy dx12_shaderfixes_dxil_decompile_decls dx12_customshader_indirect_parity dx12_hunting_full_parity dx12_frame_analysis_full_parity dx12_d3d11on12_interop dx12_device_controls_parity dx12_shader_override_rendering_parity dx12_customshader_remaining_parity dx12_h1_expressions_parity dx12_h2_commandlist_drawauto_parity dx12_h3_pools_resources_parity dx12_h4_rendering_tracking_parity dx12_h5a_shaders_analysis_hunting_parity dx12_h5b_runtime_overlay_mcp_parity dx12_h6a_core_vm_lock_parity
         dx12_sparse_draw_scene dx12_graphics_stream dx12_library_graphics_stream dx12_pipeline_lifetime PROPERTIES TIMEOUT 60)
 endif()

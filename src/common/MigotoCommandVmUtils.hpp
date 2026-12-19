@@ -2052,9 +2052,34 @@ public:
 
 		std::wstring ParseIdentifier(bool allowIdentityTarget = false)
 		{
+			(void)allowIdentityTarget;
 			size_t start = pos;
 			if ((*text)[pos] == L'$') {
 				pos = migoto::VariableTokenEnd(*text, pos + 1, true);
+				return text->substr(start, pos - start);
+			}
+			// DX11 permits UTF, hyphens, dots, and spaced namespaces in Resource*
+			// and Filter* target names across bare, @, #, and -> member expressions.
+			auto startsExtendedTarget = [&](const wchar_t *prefix, size_t prefixLen) {
+				if (start + prefixLen >= text->size() || _wcsnicmp(text->data() + start, prefix, prefixLen) != 0)
+					return false;
+				const wchar_t next = (*text)[start + prefixLen];
+				if (iswspace(next) || wcschr(L"[]()+*/%=<>!&|^~$@#,", next))
+					return false;
+				if (next == L'-' && text->compare(start + prefixLen, 2, L"->") == 0)
+					return false;
+				return true;
+			};
+			if (startsExtendedTarget(L"resource", 8) || startsExtendedTarget(L"filter", 6)) {
+				migoto::NamespaceScanner scope;
+				for (; pos < text->size(); ++pos) {
+					const wchar_t ch = (*text)[pos];
+					if (scope.Consume(ch, *text, pos))
+						continue;
+					if (iswspace(ch) || wcschr(L"[]()+*/%=<>!&|^~$@#,", ch) ||
+						(ch == L'-' && text->compare(pos, 2, L"->") == 0))
+						break;
+				}
 				return text->substr(start, pos - start);
 			}
 			while (pos < text->size() && IsIdentifierChar((*text)[pos]))
@@ -2075,19 +2100,6 @@ public:
 				} else if (digits > pos + 1 && end > digits && (text->compare(end, 2, L"->") == 0 ||
 					end == text->size() || !IsIdentifierChar((*text)[end]))) {
 					pos = end;
-				}
-			}
-			// DX11 permits UTF and hyphens in resource section names. Consume
-			// an extended spelling only when it is followed by member access.
-			if (pos < text->size() && pos - start >= 8 && _wcsnicmp(text->data() + start, L"resource", 8) == 0) {
-				for (size_t end = pos; end < text->size(); ++end) {
-					const wchar_t c = (*text)[end];
-					if (c == L'-' && end + 1 < text->size() && (*text)[end + 1] == L'>') {
-						pos = end;
-						break;
-					}
-					if (iswspace(c) || wcschr(L"[]()+*/%=<>!&|^~$@#", c))
-						break;
 				}
 			}
 			return text->substr(start, pos - start);
@@ -2690,6 +2702,49 @@ public:
 					VariableStore::frameVariableReferenced.store(1, std::memory_order_release);
 				return;
 			}
+		}
+	}
+
+	// Parse-time scan over INI expressions so mods reading window/resolution/cursor
+	// globals outside [Constants] or native [Present] do not observe 0.0 on frame 0.
+	static void ScanExpressionForFrameVariables(std::wstring_view expr, GlobalVariables *initializing)
+	{
+		if (expr.empty())
+			return;
+		if (initializing ? initializing->referencedFrameVariable :
+			VariableStore::frameVariableReferenced.load(std::memory_order_relaxed))
+			return;
+		auto isIdent = [](wchar_t ch) {
+			return ch == L'_' || (ch >= L'a' && ch <= L'z') ||
+				(ch >= L'A' && ch <= L'Z') || (ch >= L'0' && ch <= L'9');
+		};
+		size_t i = 0;
+		while (i < expr.size()) {
+			const wchar_t ch = expr[i];
+			if (ch == L'$') {
+				++i;
+				while (i < expr.size() && (isIdent(expr[i]) || expr[i] == L'\\'))
+					++i;
+				continue;
+			}
+			if ((ch >= L'a' && ch <= L'z') || (ch >= L'A' && ch <= L'Z') || ch == L'_') {
+				const size_t start = i;
+				while (i < expr.size() && isIdent(expr[i]))
+					++i;
+				const size_t len = i - start;
+				if (len >= 3 && len <= 16) {
+					std::wstring lower;
+					lower.reserve(len);
+					for (size_t k = start; k < i; ++k)
+						lower.push_back(static_cast<wchar_t>(towlower(expr[k])));
+					MarkFrameVariableReferenced(lower, initializing);
+					if (initializing ? initializing->referencedFrameVariable :
+						VariableStore::frameVariableReferenced.load(std::memory_order_relaxed))
+						return;
+				}
+				continue;
+			}
+			++i;
 		}
 	}
 

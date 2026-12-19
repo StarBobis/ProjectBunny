@@ -147,7 +147,7 @@ bool IsIndirectComputeValid(const std::wstring &key, const Bunny::CommandListAct
 	case Kind::HandlingSkip:
 		return !key.starts_with(L"post ") && action->phase != Bunny::CommandListActionPhase::PostOnly;
 	case Kind::DrawFromCaller:
-		return false;
+		return true;
 	case Kind::VariableAssignment: {
 		std::wstring poolName, poolIdx;
 		const bool validPoolVar = MigotoCommandVmUtils::ParsePoolVariableSyntax(action->key, poolName, poolIdx) &&
@@ -1148,6 +1148,25 @@ static void RunDispatchCommandsInternal(const DX12DispatchCommandPlan &plan, ID3
 					if (DX12HotPathState::NeedsPreSkinProbe(DX12HotPathState::HookWorkFlags))
 						DX12CommandListRuntime::BumpIaContentEpoch(list);
 				}
+				break;
+			}
+			if (action.kind == Kind::DrawFromCaller && issueIndirectGame && *issueIndirectGame) {
+				{
+					DX12InternalReplayScope replay;
+					DX12ModRestorePreSkinningUavReplacement(list);
+					DX12ModFlushDrawSrvReplacement(list);
+					OrderCallerUavs(list);
+				}
+				if (callerResources.empty()) {
+					(*issueIndirectGame)();
+				} else {
+					DX12InternalReplayScope replay;
+					if (!recording.DispatchIndirect(callerResources, plan.generation, *issueIndirectGame))
+						(*issueIndirectGame)();
+				}
+				pendingUavWrites = true;
+				if (DX12HotPathState::NeedsPreSkinProbe(DX12HotPathState::HookWorkFlags))
+					DX12CommandListRuntime::BumpIaContentEpoch(list);
 				break;
 			}
 			DX12InternalReplayScope replay;

@@ -5654,8 +5654,11 @@ std::shared_ptr<const DX12IndirectCommand::Draw> DX12CaptureDrawAuto(ID3D12Devic
 			if (DX12ResolveTrackedBufferResourceByGpuVa(it->second, sizeof(UINT64), &summary) && summary.resource) {
 				counterRes = summary.resource;
 				counterOffset = summary.resourceOffset;
-				if (summary.hasCurrentState)
-					counterState = static_cast<D3D12_RESOURCE_STATES>(summary.currentState);
+				D3D12_RESOURCE_STATES trackedState = D3D12_RESOURCE_STATE_STREAM_OUT;
+				bool stateKnown = false, barrierTracked = false;
+				if (DX12GetResourceCurrentState(counterRes.Get(), &trackedState, &stateKnown, &barrierTracked) &&
+					stateKnown && barrierTracked)
+					counterState = trackedState;
 			}
 		}
 	}

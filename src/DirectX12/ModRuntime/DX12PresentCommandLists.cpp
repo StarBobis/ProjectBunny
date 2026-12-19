@@ -192,12 +192,21 @@ bool CanRunAtPresent(const Bunny::CommandListAction &action, bool element, int i
 			action.target.slot < D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT && DX12IsNamedGraphicsBinding(action);
 	case Kind::SetIndexBuffer:
 		return !action.sourceTarget && !action.poolReference && DX12IsNamedGraphicsBinding(action);
-	case Kind::SetShaderResource:
-		return !action.target.HasDynamicTarget() && !action.sourceTarget && !action.poolReference &&
-			action.target.stage != Bunny::CommandListShaderStage::Compute &&
-			action.target.slot < Bunny::DX12CustomShaderPipelineAssembler::kTableRegisterCount &&
-			action.target.slot != static_cast<UINT>(iniParamsRegister) &&
-			DX12IsNamedGraphicsBinding(action);
+	case Kind::SetShaderResource: {
+		if (action.target.HasDynamicTarget() || action.poolReference || action.bufferRegion ||
+			action.target.stage == Bunny::CommandListShaderStage::Compute ||
+			action.target.slot >= Bunny::DX12CustomShaderPipelineAssembler::kTableRegisterCount ||
+			action.target.slot == static_cast<UINT>(iniParamsRegister))
+			return false;
+		if (action.sourceTarget) {
+			if (action.sourceTarget->kind != Bunny::CommandListTargetKind::BackBuffer || action.sourceCopy)
+				return false;
+			const auto src = Bunny::IniDocumentText::ToLower(
+				Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(action.resource));
+			return src == L"bb" || src == L"r_bb" || src == L"f_bb";
+		}
+		return DX12IsNamedGraphicsBinding(action);
+	}
 	case Kind::SetConstantBuffer:
 		return !action.target.HasDynamicTarget() && !action.sourceTarget && !action.poolReference &&
 			action.target.stage != Bunny::CommandListShaderStage::Compute &&
@@ -216,7 +225,9 @@ bool CanRunAtPresent(const Bunny::CommandListAction &action, bool element, int i
 	case Kind::SetRenderState:
 		if (action.key == L"od" || (action.key.size() == 2 && action.key.front() == L'o' && iswdigit(action.key[1]))) {
 			const auto value = Bunny::IniDocumentText::ToLower(action.value);
-			if (value == L"bb" || value == L"set_viewport bb")
+			if (value == L"bb" || value == L"set_viewport bb" ||
+				value == L"r_bb" || value == L"set_viewport r_bb" ||
+				value == L"f_bb" || value == L"set_viewport f_bb")
 				return element && action.key == L"o0";
 			return element && (value == L"null" || DX12IsNamedGraphicsBinding(action));
 		}

@@ -62,6 +62,7 @@ public:
 			SetShaderResource,
 			SetUnorderedAccessView,
 			Draw,
+			DrawAutoStreamOut,
 			Dispatch,
 			CheckTextureOverride
 		};
@@ -77,6 +78,7 @@ public:
 	bool unsupported = false;
 	bool handlingSkip = false;
 	bool hasDescriptorCheckTargets = false;
+	bool hasDrawAutoStreamOut = false;
 	std::wstring indexResource;
 	std::vector<DX12CompiledVertexResourceBinding> vertexResources;
 	std::vector<DX12ModIaReplacement::DrawCall> draws;
@@ -86,7 +88,7 @@ public:
 
 	bool NeedsResidentIaState() const
 	{
-		return !indexResource.empty() || !vertexResources.empty();
+		return !indexResource.empty() || !vertexResources.empty() || hasDrawAutoStreamOut;
 	}
 };
 

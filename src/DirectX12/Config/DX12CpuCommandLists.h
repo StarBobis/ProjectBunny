@@ -433,12 +433,46 @@ bool RunResolvedPhasedCommandList(Lists &lists, Body &commands, bool post, const
 	const Allow &allow, const Apply &apply, unsigned depth, const Invoke &invoke, const Prepare &prepare = {},
 	const DX12CommandListProxyStore *proxies = nullptr);
 
+inline CommandListExecution CloneExecutionForReentry(const CommandListExecution &outer)
+{
+	CommandListExecution copy;
+	copy.vm.call = outer.vm.call;
+	copy.vm.callNumbers = outer.vm.callNumbers;
+	copy.vm.huntingMode = outer.vm.huntingMode;
+	copy.vm.initializing = outer.vm.initializing;
+	copy.vm.resourceContext = outer.vm.resourceContext;
+	copy.vm.resourceProperty = outer.vm.resourceProperty;
+	copy.vm.boundProperty = outer.vm.boundProperty;
+	copy.vm.textureFilter = outer.vm.textureFilter;
+	copy.vm.targetTextureFilter = outer.vm.targetTextureFilter;
+	copy.vm.targetPoolIndex = outer.vm.targetPoolIndex;
+	copy.vm.rtDimension = outer.vm.rtDimension;
+	copy.vm.iaProperty = outer.vm.iaProperty;
+	copy.vm.scissor = outer.vm.scissor;
+	copy.vm.shaderReflection = outer.vm.shaderReflection;
+	copy.vm.layoutElement = outer.vm.layoutElement;
+	copy.vm.targetIdentity = outer.vm.targetIdentity;
+	copy.vm.regionHash = outer.vm.regionHash;
+	copy.vm.outputProperty = outer.vm.outputProperty;
+	copy.vm.hammingDistance = outer.vm.hammingDistance;
+	copy.vm.resourceDeclared = outer.vm.resourceDeclared;
+	copy.vm.shaderFilter = outer.vm.shaderFilter;
+	copy.vm.drawHasOverride = outer.vm.drawHasOverride;
+	copy.vm.pixelSrvProperty = outer.vm.pixelSrvProperty;
+	copy.vm.drawContext = outer.vm.drawContext;
+	copy.vm.localIniParams = outer.vm.localIniParams;
+	copy.vm.localIniParamSlots = outer.vm.localIniParamSlots;
+	copy.vm.computeDispatchSucceeded = outer.vm.computeDispatchSucceeded;
+	copy.vm.PushLocalScope();
+	return copy;
+}
+
 template<class Lists, class ExecutionFor, class Allow, class Apply, class Invoke, class Prepare = NoPreparedCpuAction>
 bool RunPhasedCommandList(Lists &lists, const std::wstring &name, bool post, const ExecutionFor &executionFor,
 	const Allow &allow, const Apply &apply, unsigned depth, const Invoke &invoke, const Prepare &prepare = {},
 	const DX12CommandListProxyStore *proxies = nullptr)
 {
-	if (depth > MaxCommandListDepth)
+	if (depth >= MaxCommandListDepth)
 		return true;
 	const auto &store = proxies ? *proxies : DX12CommandListProxyStore::Instance();
 	const auto resolved = store.ResolveLower(name);
@@ -456,12 +490,16 @@ bool RunResolvedPhasedCommandList(Lists &lists, Body &commands, bool post, const
 	const Allow &allow, const Apply &apply, unsigned depth, const Invoke &invoke, const Prepare &prepare,
 	const DX12CommandListProxyStore *proxies)
 {
+	if (depth >= MaxCommandListDepth)
+		return true;
 	const auto &actions = post ? commands.post : commands.pre;
 	if (actions.empty())
 		return true;
-	auto &body = executionFor(commands);
-	if (body.running)
-		return true;
+	auto &outerBody = executionFor(commands);
+	std::unique_ptr<CommandListExecution> reentrantStorage;
+	if (outerBody.running)
+		reentrantStorage = std::make_unique<CommandListExecution>(CloneExecutionForReentry(outerBody));
+	auto &body = reentrantStorage ? *reentrantStorage : outerBody;
 	CpuListCallScope executing(body);
 	body.vm.UnwindBranches();
 	if (post)

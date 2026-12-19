@@ -2572,7 +2572,7 @@ static void ApplyPoolDirective(const Bunny::TexturePoolReference &ref, UINT64 ge
 	auto dst = findDirect(ref.destination);
 	if (dst) {
 		if (ref.directive == Bunny::PoolDirectiveKind::ResetPool) {
-			dst->ResetPool(true);
+			dst->ResetPool(false);
 		} else if (ref.directive == Bunny::PoolDirectiveKind::SetProxy) {
 			if (auto src = findDirect(ref.source))
 				dst->SetSourcePool(src);

@@ -1910,6 +1910,7 @@ static RecordingRequirements FindRecordingRequirements(const Bunny::CommandListM
 			result.nativeIaRegions |= action.bufferRegion && (regionSrc.kind == Bunny::CommandListTargetKind::VertexBuffer ||
 				regionSrc.kind == Bunny::CommandListTargetKind::IndexBuffer);
 			result.drawNeedsIa |= Bunny::IsAutomaticDraw(action.kind) ||
+				action.kind == Bunny::CommandListActionKind::DrawAutoStreamOut ||
 				action.kind == Bunny::CommandListActionKind::DrawIndexedInstancedIndirect || SamplesIaBuffer(action);
 			result.bindingProperties |= Dx12CommandBindingProperties(action, nullptr, scope);
 			// Dispatch cannot write graphics slots, but a resource assignment can read them via ref.
@@ -1919,7 +1920,10 @@ static RecordingRequirements FindRecordingRequirements(const Bunny::CommandListM
 				Bunny::IsGraphicsShaderStage(action.target.stage)) {
 				result.bindingProperties |= DX12GraphicsSrvTableAccess;
 				if (action.kind == Bunny::CommandListActionKind::SetConstantBuffer ||
-					action.poolReference || action.sourceTarget || action.target.IsRange())
+					action.poolReference || action.sourceTarget || action.target.IsRange() ||
+					action.bufferRegion ||
+					Bunny::HasCopyOption(action.copyOptions, Bunny::ResourceCopyOptionFlags::RawView) ||
+					Bunny::HasCopyOption(action.copyOptions, Bunny::ResourceCopyOptionFlags::SetViewport))
 					result.bindingProperties |= MigotoCommandVmUtils::GraphicsSrvProperties;
 			}
 			if (action.kind == Bunny::CommandListActionKind::MatchTextures ||
@@ -2717,7 +2721,7 @@ public:
 			return std::nullopt;
 		}
 		if (action.target.HasDynamicTarget() || action.target.IsRange() || action.poolReference ||
-			action.preserveSrvOnNull || action.sourceTarget || action.bufferRegion) {
+			action.preserveSrvOnNull || action.preserveIaOnNull || action.sourceTarget || action.bufferRegion) {
 			Reset();
 			return std::nullopt;
 		}
@@ -2733,8 +2737,18 @@ public:
 			MigotoIniCommandListUtils::StartsWithI(raw, L"ref ");
 		const std::wstring resName = Bunny::IniDocumentText::ToLower(
 			Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(raw));
+		const auto isNamedResourceRef = [](const std::wstring &name) {
+			if (name.starts_with(L"resource"))
+				return true;
+			if (!name.empty() && name.front() == L'\\') {
+				const size_t slash = name.rfind(L'\\');
+				if (slash != std::wstring::npos && name.compare(slash + 1, 8, L"resource") == 0)
+					return true;
+			}
+			return false;
+		};
 		if (isCopy || resName.empty() || resName == L"null" || resName == L"this" ||
-			!resName.starts_with(L"resource")) {
+			!isNamedResourceRef(resName)) {
 			return std::nullopt;
 		}
 		// Plain `ps-t0 = ResourceX` / `o0 = ResourceX` binds by reference unless copy_* is specified.
@@ -2819,6 +2833,10 @@ static void AuditActionListBindHazards(
 	for (const bool checkPost : { false, true }) {
 		DX12BindHazardTracker tracker;
 		for (const auto &action : actions) {
+			if (action.kind == Bunny::CommandListActionKind::ControlFlow) {
+				tracker.Reset();
+				continue;
+			}
 			const bool isPost = action.phase == Bunny::CommandListActionPhase::PostOnly;
 			if (isPost != checkPost)
 				continue;
@@ -4523,6 +4541,11 @@ bool DX12ModRuntimeLoad(
 		if (!settingsNotice.empty())
 			*statusMessage += L". " + settingsNotice;
 	}
+	if (MigotoCommandVmUtils::VariableStore::frameVariableReferenced.load(std::memory_order_acquire)) {
+		Microsoft::WRL::ComPtr<IDXGISwapChain> activeSwap;
+		if (DX12RuntimeState::AcquireActiveSwapChain(&activeSwap) && activeSwap)
+			DX12VmFrameVariablesUtils::UpdateForSwapChain(activeSwap.Get());
+	}
 	if (hasWarnings)
 		*hasWarnings = hasIniErrors || !iniLoad.warnings.empty() || !settingsNotice.empty();
 	if (hasErrors)
@@ -4892,10 +4915,17 @@ bool AppendActionToCompiledPlan(
 		plan->ops.push_back(std::move(op));
 		return true;
 	}
+	case Bunny::CommandListActionKind::DrawAutoStreamOut:
+	{
+		DX12CompiledCommandListPlan::Op op;
+		op.kind = DX12CompiledCommandListPlan::Op::Kind::DrawAutoStreamOut;
+		plan->hasDrawAutoStreamOut = true;
+		plan->ops.push_back(std::move(op));
+		return true;
+	}
 	case Bunny::CommandListActionKind::Draw:
 	case Bunny::CommandListActionKind::DrawIndexed:
 	case Bunny::CommandListActionKind::DrawAuto:
-	case Bunny::CommandListActionKind::DrawAutoStreamOut:
 	case Bunny::CommandListActionKind::DrawIndexedAuto:
 	case Bunny::CommandListActionKind::DrawIndexedInstancedAuto:
 	case Bunny::CommandListActionKind::DrawFromCaller:
@@ -4956,6 +4986,8 @@ void AppendCompiledCommandListPlan(
 	dst->handlingSkip = dst->handlingSkip || src.handlingSkip;
 	dst->hasDescriptorCheckTargets =
 		dst->hasDescriptorCheckTargets || src.hasDescriptorCheckTargets;
+	dst->hasDrawAutoStreamOut =
+		dst->hasDrawAutoStreamOut || src.hasDrawAutoStreamOut;
 	if (!src.indexResource.empty())
 		dst->indexResource = src.indexResource;
 	for (const auto &item : src.vertexResources)

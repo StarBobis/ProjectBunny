@@ -2437,10 +2437,12 @@ inline UINT DX12DiagProf::BuildRankedRows(
 // complete bucket name - call sites already carry their domain prefix, and
 // prepending one here used to turn "Lock.modShared" into "Lock.Lock.modShared".
 #define DX12_LOCK_ACQUIRE_SHARED(lock, name) \
-	do { if (DX12DiagProf::Enabled()) DX12DiagProf::AcquireLockShared(lock, name); \
+	do { if (DX12LockOrderChecker::IsEnabled()) DX12LockOrderChecker::HintNextLockName(lock, name); \
+		if (DX12DiagProf::Enabled()) DX12DiagProf::AcquireLockShared(lock, name); \
 		else AcquireSRWLockShared(lock); } while (0)
 #define DX12_LOCK_ACQUIRE_EXCLUSIVE(lock, name) \
-	do { if (DX12DiagProf::Enabled()) DX12DiagProf::AcquireLockExclusive(lock, name); \
+	do { if (DX12LockOrderChecker::IsEnabled()) DX12LockOrderChecker::HintNextLockName(lock, name); \
+		if (DX12DiagProf::Enabled()) DX12DiagProf::AcquireLockExclusive(lock, name); \
 		else AcquireSRWLockExclusive(lock); } while (0)
 
 // Fence/wait probes. DX12_DIAG_FENCE_VALUE_VAR declares a sampled fence value

@@ -18,6 +18,7 @@ struct DX12LockHeldEntry
 {
 	const void *lock = nullptr;
 	const char *name = nullptr;
+	uint32_t count = 1;
 };
 
 struct DX12LockThreadStack
@@ -25,6 +26,35 @@ struct DX12LockThreadStack
 	static constexpr size_t kMaxDepth = 32;
 	DX12LockHeldEntry entries[kMaxDepth] = {};
 	size_t depth = 0;
+	const void *hintLock = nullptr;
+	const char *hintName = nullptr;
+	bool inChecker = false;
+};
+
+class DX12LockCheckerReentryGuard
+{
+public:
+	explicit DX12LockCheckerReentryGuard(DX12LockThreadStack &stack) noexcept
+		: mStack(stack), mEntered(!stack.inChecker)
+	{
+		if (mEntered)
+			mStack.inChecker = true;
+	}
+
+	~DX12LockCheckerReentryGuard() noexcept
+	{
+		if (mEntered)
+			mStack.inChecker = false;
+	}
+
+	bool Entered() const noexcept { return mEntered; }
+
+	DX12LockCheckerReentryGuard(const DX12LockCheckerReentryGuard &) = delete;
+	DX12LockCheckerReentryGuard &operator=(const DX12LockCheckerReentryGuard &) = delete;
+
+private:
+	DX12LockThreadStack &mStack;
+	bool mEntered = false;
 };
 
 struct DX12LockGraphEdge
@@ -37,10 +67,15 @@ class DX12LockOrderChecker
 {
 public:
 	using WarningCallback = void (*)(const char *message);
+	using AcquireSrwFn = VOID (WINAPI *)(PSRWLOCK);
+	using TryAcquireSrwFn = BOOLEAN (WINAPI *)(PSRWLOCK);
+	using ReleaseSrwFn = VOID (WINAPI *)(PSRWLOCK);
 
 	static void SetEnabled(bool enabled) noexcept
 	{
-		sEnabled.store(enabled, std::memory_order_relaxed);
+		if (enabled)
+			InstallSelfModuleHooksOnce();
+		sEnabled.store(enabled, std::memory_order_release);
 	}
 
 	static bool IsEnabled() noexcept
@@ -48,21 +83,71 @@ public:
 		return sEnabled.load(std::memory_order_relaxed);
 	}
 
+	static bool SelfModuleHooksInstalled() noexcept
+	{
+		return sHooksInstalled.load(std::memory_order_acquire);
+	}
+
+	static void HintNextLockName(const void *lock, const char *name) noexcept
+	{
+		if (!lock || !name || !name[0] || !sEnabled.load(std::memory_order_relaxed))
+			return;
+		DX12LockThreadStack &stack = ThreadStack();
+		stack.hintLock = lock;
+		stack.hintName = name;
+	}
+
 	static void SetWarningCallback(WarningCallback callback) noexcept
 	{
 		sWarningCallback.store(callback, std::memory_order_release);
 	}
 
+	static void RawAcquireShared(SRWLOCK *lock) noexcept
+	{
+		(sOrigAcquireShared ? sOrigAcquireShared : &::AcquireSRWLockShared)(lock);
+	}
+
+	static void RawAcquireExclusive(SRWLOCK *lock) noexcept
+	{
+		(sOrigAcquireExclusive ? sOrigAcquireExclusive : &::AcquireSRWLockExclusive)(lock);
+	}
+
+	static BOOLEAN RawTryAcquireShared(SRWLOCK *lock) noexcept
+	{
+		return (sOrigTryAcquireShared ? sOrigTryAcquireShared : &::TryAcquireSRWLockShared)(lock);
+	}
+
+	static BOOLEAN RawTryAcquireExclusive(SRWLOCK *lock) noexcept
+	{
+		return (sOrigTryAcquireExclusive ? sOrigTryAcquireExclusive : &::TryAcquireSRWLockExclusive)(lock);
+	}
+
+	static void RawReleaseShared(SRWLOCK *lock) noexcept
+	{
+		(sOrigReleaseShared ? sOrigReleaseShared : &::ReleaseSRWLockShared)(lock);
+	}
+
+	static void RawReleaseExclusive(SRWLOCK *lock) noexcept
+	{
+		(sOrigReleaseExclusive ? sOrigReleaseExclusive : &::ReleaseSRWLockExclusive)(lock);
+	}
+
 	static void Reset()
 	{
-		AcquireSRWLockExclusive(&sGraphLock);
+		DX12LockThreadStack &stack = ThreadStack();
+		DX12LockCheckerReentryGuard guard(stack);
+		if (!guard.Entered())
+			return;
+		RawAcquireExclusive(&sGraphLock);
 		sGraph.clear();
 		sNames.clear();
 		sReportedPairs.clear();
 		sLastCycle.clear();
 		sCycleCount.store(0, std::memory_order_relaxed);
-		ReleaseSRWLockExclusive(&sGraphLock);
-		ThreadStack().depth = 0;
+		RawReleaseExclusive(&sGraphLock);
+		stack.depth = 0;
+		stack.hintLock = nullptr;
+		stack.hintName = nullptr;
 	}
 
 	static uint64_t CycleCount() noexcept
@@ -72,28 +157,47 @@ public:
 
 	static std::string LastCycle()
 	{
-		AcquireSRWLockShared(&sGraphLock);
+		DX12LockThreadStack &stack = ThreadStack();
+		DX12LockCheckerReentryGuard guard(stack);
+		if (!guard.Entered())
+			return {};
+		RawAcquireShared(&sGraphLock);
 		std::string copy = sLastCycle;
-		ReleaseSRWLockShared(&sGraphLock);
+		RawReleaseShared(&sGraphLock);
 		return copy;
 	}
 
 	static bool OnAcquire(const void *lock, const char *name = nullptr)
 	{
-		if (!lock || !sEnabled.load(std::memory_order_relaxed))
+		if (!lock || lock == &sGraphLock || !sEnabled.load(std::memory_order_relaxed))
 			return true;
 
 		DX12LockThreadStack &stack = ThreadStack();
+		if (stack.inChecker)
+			return true;
+		DX12LockCheckerReentryGuard guard(stack);
+
+		if ((!name || !name[0]) && stack.hintLock == lock)
+			name = stack.hintName;
+		if (stack.hintLock == lock) {
+			stack.hintLock = nullptr;
+			stack.hintName = nullptr;
+		}
+
 		for (size_t i = 0; i < stack.depth; ++i) {
-			if (stack.entries[i].lock == lock)
+			if (stack.entries[i].lock == lock) {
+				++stack.entries[i].count;
+				if ((!stack.entries[i].name || !stack.entries[i].name[0]) && name && name[0])
+					stack.entries[i].name = name;
 				return true;
+			}
 		}
 
 		bool cycleFound = false;
 		std::string cycleMessage;
 
 		if (stack.depth > 0) {
-			AcquireSRWLockExclusive(&sGraphLock);
+			RawAcquireExclusive(&sGraphLock);
 			if (name && name[0])
 				sNames[lock] = name;
 
@@ -118,16 +222,13 @@ public:
 						edges.push_back(lock);
 				}
 			}
-			ReleaseSRWLockExclusive(&sGraphLock);
-		} else if (name && name[0]) {
-			AcquireSRWLockExclusive(&sGraphLock);
-			sNames.try_emplace(lock, name);
-			ReleaseSRWLockExclusive(&sGraphLock);
+			RawReleaseExclusive(&sGraphLock);
 		}
 
 		if (stack.depth < DX12LockThreadStack::kMaxDepth) {
 			stack.entries[stack.depth].lock = lock;
 			stack.entries[stack.depth].name = name;
+			stack.entries[stack.depth].count = 1;
 			++stack.depth;
 		}
 
@@ -140,13 +241,17 @@ public:
 
 	static void OnRelease(const void *lock) noexcept
 	{
-		if (!lock)
+		if (!lock || lock == &sGraphLock)
 			return;
 		DX12LockThreadStack &stack = ThreadStack();
-		if (stack.depth == 0)
+		if (stack.inChecker || stack.depth == 0)
 			return;
 		for (size_t i = stack.depth; i-- > 0;) {
 			if (stack.entries[i].lock == lock) {
+				if (stack.entries[i].count > 1) {
+					--stack.entries[i].count;
+					return;
+				}
 				for (size_t j = i + 1; j < stack.depth; ++j)
 					stack.entries[j - 1] = stack.entries[j];
 				--stack.depth;
@@ -156,6 +261,162 @@ public:
 	}
 
 private:
+	static VOID WINAPI HookAcquireShared(PSRWLOCK lock)
+	{
+		OnAcquire(lock);
+		RawAcquireShared(lock);
+	}
+
+	static VOID WINAPI HookAcquireExclusive(PSRWLOCK lock)
+	{
+		OnAcquire(lock);
+		RawAcquireExclusive(lock);
+	}
+
+	static BOOLEAN WINAPI HookTryAcquireShared(PSRWLOCK lock)
+	{
+		const BOOLEAN acquired = RawTryAcquireShared(lock);
+		if (acquired)
+			OnAcquire(lock);
+		return acquired;
+	}
+
+	static BOOLEAN WINAPI HookTryAcquireExclusive(PSRWLOCK lock)
+	{
+		const BOOLEAN acquired = RawTryAcquireExclusive(lock);
+		if (acquired)
+			OnAcquire(lock);
+		return acquired;
+	}
+
+	static VOID WINAPI HookReleaseShared(PSRWLOCK lock)
+	{
+		RawReleaseShared(lock);
+		OnRelease(lock);
+	}
+
+	static VOID WINAPI HookReleaseExclusive(PSRWLOCK lock)
+	{
+		RawReleaseExclusive(lock);
+		OnRelease(lock);
+	}
+
+	static bool IsSrwImportDll(const char *name) noexcept
+	{
+		if (!name)
+			return false;
+		return _stricmp(name, "kernel32.dll") == 0 ||
+			_strnicmp(name, "api-ms-win-core-synch-", 22) == 0;
+	}
+
+	static void InstallSelfModuleHooksOnce() noexcept
+	{
+		if (sHooksInstalled.load(std::memory_order_acquire))
+			return;
+		DX12LockThreadStack &stack = ThreadStack();
+		DX12LockCheckerReentryGuard guard(stack);
+		if (!guard.Entered())
+			return;
+		RawAcquireExclusive(&sHookInitLock);
+		if (sHooksInstalled.load(std::memory_order_relaxed)) {
+			RawReleaseExclusive(&sHookInitLock);
+			return;
+		}
+		HMODULE self = nullptr;
+		if (!GetModuleHandleExW(
+				GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+				reinterpret_cast<LPCWSTR>(&DX12LockOrderChecker::SetEnabled), &self) || !self) {
+			RawReleaseExclusive(&sHookInitLock);
+			return;
+		}
+		BYTE *base = reinterpret_cast<BYTE *>(self);
+		const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(base);
+		if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0) {
+			RawReleaseExclusive(&sHookInitLock);
+			return;
+		}
+		const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS64 *>(base + dos->e_lfanew);
+		if (nt->Signature != IMAGE_NT_SIGNATURE ||
+			nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
+			nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_IMPORT) {
+			RawReleaseExclusive(&sHookInitLock);
+			return;
+		}
+		const DWORD imageSize = nt->OptionalHeader.SizeOfImage;
+		const auto dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+		if (!dir.VirtualAddress || dir.VirtualAddress >= imageSize || dir.Size > imageSize - dir.VirtualAddress) {
+			RawReleaseExclusive(&sHookInitLock);
+			return;
+		}
+
+		bool patchedAny = false;
+		const auto *imports = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR *>(base + dir.VirtualAddress);
+		const size_t maxDescriptors = dir.Size / sizeof(IMAGE_IMPORT_DESCRIPTOR);
+		for (size_t i = 0; i < maxDescriptors && imports[i].Name; ++i) {
+			const auto &entry = imports[i];
+			if (entry.Name >= imageSize || !entry.OriginalFirstThunk || !entry.FirstThunk)
+				continue;
+			const char *dllName = reinterpret_cast<const char *>(base + entry.Name);
+			if (!IsSrwImportDll(dllName))
+				continue;
+			for (size_t idx = 0; ; ++idx) {
+				const size_t off = idx * sizeof(IMAGE_THUNK_DATA64);
+				if (entry.OriginalFirstThunk >= imageSize || off + sizeof(IMAGE_THUNK_DATA64) > imageSize - entry.OriginalFirstThunk ||
+					entry.FirstThunk >= imageSize || off + sizeof(IMAGE_THUNK_DATA64) > imageSize - entry.FirstThunk)
+					break;
+				const auto *lookup = reinterpret_cast<const IMAGE_THUNK_DATA64 *>(base + entry.OriginalFirstThunk + off);
+				const ULONGLONG data = lookup->u1.AddressOfData;
+				if (!data)
+					break;
+				if (IMAGE_SNAP_BY_ORDINAL64(data))
+					continue;
+				const DWORD nameRva = static_cast<DWORD>(data) + sizeof(WORD);
+				if (nameRva >= imageSize)
+					continue;
+				const char *fnName = reinterpret_cast<const char *>(base + nameRva);
+				void **slot = reinterpret_cast<void **>(base + entry.FirstThunk + off);
+				void *replacement = nullptr;
+				if (strcmp(fnName, "AcquireSRWLockShared") == 0) {
+					if (!sOrigAcquireShared)
+						sOrigAcquireShared = reinterpret_cast<AcquireSrwFn>(*slot);
+					replacement = reinterpret_cast<void *>(&HookAcquireShared);
+				} else if (strcmp(fnName, "AcquireSRWLockExclusive") == 0) {
+					if (!sOrigAcquireExclusive)
+						sOrigAcquireExclusive = reinterpret_cast<AcquireSrwFn>(*slot);
+					replacement = reinterpret_cast<void *>(&HookAcquireExclusive);
+				} else if (strcmp(fnName, "TryAcquireSRWLockShared") == 0) {
+					if (!sOrigTryAcquireShared)
+						sOrigTryAcquireShared = reinterpret_cast<TryAcquireSrwFn>(*slot);
+					replacement = reinterpret_cast<void *>(&HookTryAcquireShared);
+				} else if (strcmp(fnName, "TryAcquireSRWLockExclusive") == 0) {
+					if (!sOrigTryAcquireExclusive)
+						sOrigTryAcquireExclusive = reinterpret_cast<TryAcquireSrwFn>(*slot);
+					replacement = reinterpret_cast<void *>(&HookTryAcquireExclusive);
+				} else if (strcmp(fnName, "ReleaseSRWLockShared") == 0) {
+					if (!sOrigReleaseShared)
+						sOrigReleaseShared = reinterpret_cast<ReleaseSrwFn>(*slot);
+					replacement = reinterpret_cast<void *>(&HookReleaseShared);
+				} else if (strcmp(fnName, "ReleaseSRWLockExclusive") == 0) {
+					if (!sOrigReleaseExclusive)
+						sOrigReleaseExclusive = reinterpret_cast<ReleaseSrwFn>(*slot);
+					replacement = reinterpret_cast<void *>(&HookReleaseExclusive);
+				}
+				if (!replacement || *slot == replacement)
+					continue;
+				DWORD oldProtect = 0;
+				if (VirtualProtect(slot, sizeof(void *), PAGE_READWRITE, &oldProtect)) {
+					*slot = replacement;
+					DWORD ignored = 0;
+					VirtualProtect(slot, sizeof(void *), oldProtect, &ignored);
+					patchedAny = true;
+				}
+			}
+		}
+		if (patchedAny)
+			sHooksInstalled.store(true, std::memory_order_release);
+		RawReleaseExclusive(&sHookInitLock);
+	}
+
 	static DX12LockThreadStack &ThreadStack() noexcept
 	{
 		static thread_local DX12LockThreadStack stack;
@@ -206,9 +467,17 @@ private:
 	}
 
 	inline static std::atomic<bool> sEnabled{ false };
+	inline static std::atomic<bool> sHooksInstalled{ false };
 	inline static std::atomic<uint64_t> sCycleCount{ 0 };
 	inline static std::atomic<WarningCallback> sWarningCallback{ nullptr };
 	inline static SRWLOCK sGraphLock = SRWLOCK_INIT;
+	inline static SRWLOCK sHookInitLock = SRWLOCK_INIT;
+	inline static AcquireSrwFn sOrigAcquireShared = nullptr;
+	inline static AcquireSrwFn sOrigAcquireExclusive = nullptr;
+	inline static TryAcquireSrwFn sOrigTryAcquireShared = nullptr;
+	inline static TryAcquireSrwFn sOrigTryAcquireExclusive = nullptr;
+	inline static ReleaseSrwFn sOrigReleaseShared = nullptr;
+	inline static ReleaseSrwFn sOrigReleaseExclusive = nullptr;
 	inline static std::unordered_map<const void *, std::vector<const void *>> sGraph;
 	inline static std::unordered_map<const void *, std::string> sNames;
 	inline static std::unordered_set<uint64_t> sReportedPairs;
@@ -223,14 +492,14 @@ public:
 	{
 		if (mLock) {
 			DX12LockOrderChecker::OnAcquire(mLock, name);
-			AcquireSRWLockShared(mLock);
+			DX12LockOrderChecker::RawAcquireShared(mLock);
 		}
 	}
 
 	~DX12ScopedSrwSharedLock() noexcept
 	{
 		if (mLock) {
-			ReleaseSRWLockShared(mLock);
+			DX12LockOrderChecker::RawReleaseShared(mLock);
 			DX12LockOrderChecker::OnRelease(mLock);
 		}
 	}
@@ -250,14 +519,14 @@ public:
 	{
 		if (mLock) {
 			DX12LockOrderChecker::OnAcquire(mLock, name);
-			AcquireSRWLockExclusive(mLock);
+			DX12LockOrderChecker::RawAcquireExclusive(mLock);
 		}
 	}
 
 	~DX12ScopedSrwExclusiveLock() noexcept
 	{
 		if (mLock) {
-			ReleaseSRWLockExclusive(mLock);
+			DX12LockOrderChecker::RawReleaseExclusive(mLock);
 			DX12LockOrderChecker::OnRelease(mLock);
 		}
 	}

@@ -2230,7 +2230,7 @@ void TestUnknownSettingsCleanup()
 	auto configure = [&](const char *owner, int generation, const char *option = "", const char *include = "") {
 		std::ofstream file(root);
 		file << "[Include]\nuser_config=" << owner << "\n" << include << "[System]\n" << option <<
-			"[Constants]\nglobal $generation=" << generation << "\n[PoolKeep]\n";
+			"[Constants]\nglobal $generation=" << generation << "\n[PoolKeep]\npool_size=4\npool_persist_variables=1\n";
 	};
 	auto settings = [](const std::filesystem::path &path, const char *zero) {
 		std::ofstream file(path);
@@ -13506,7 +13506,7 @@ void TestPreSkinDispatchParameters(ID3D12Device *device)
 	}
 	UINT writeIndex = 41;
 	std::vector<UINT> expectedResults;
-	for (const char *unsafe : {"post handling=skip", "post draw=from_caller",
+	for (const char *unsafe : {"post handling=skip",
 		"pre $undeclared=3", "pre $saved=$unknown+4", "local $\\bad\\name=2", "pre $saved=",
 		"$undeclared=3", "post $undeclared=3", "local $saved=cs-t3",
 		"post $unsafe=vs", "if ps\n$unsafe=1\nendif",
@@ -13523,7 +13523,7 @@ void TestPreSkinDispatchParameters(ID3D12Device *device)
 	}
 	for (const char *supported : {"if 0\ncs-t0=null\nendif",
 		"if 0\npre $saved=cs-t0->width\nendif", "checktextureoverride=cs-t0",
-		"post $unsafe=Random(1)", "dispatch=1,1,1"}) {
+		"post $unsafe=Random(1)", "dispatch=1,1,1", "post draw=from_caller"}) {
 		loadIndirect(supported);
 		recording.list->SetComputeRoot32BitConstant(2, writeIndex, 0);
 		recording.list->ExecuteIndirect(known.Get(), 1, arguments.Get(), 8, nullptr, 0);
@@ -15284,6 +15284,9 @@ int main(int argc, char **argv)
 				return FinishGpuAudit(device.Get(), debug != nullptr);
 			extern bool RunDx12ParityHAuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device);
 			if (RunDx12ParityHAuditFlag(argc, argv, factory.Get(), device.Get()))
+				return FinishGpuAudit(device.Get(), debug != nullptr);
+			extern bool RunDx12ParityH6AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device);
+			if (RunDx12ParityH6AuditFlag(argc, argv, factory.Get(), device.Get()))
 				return FinishGpuAudit(device.Get(), debug != nullptr);
 		}
 		if (argc == 2 && !strcmp(argv[1], "--dxil-shader-regex")) {

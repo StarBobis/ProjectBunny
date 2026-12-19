@@ -1704,7 +1704,7 @@ public:
 				unbind();
 			return true;
 		}
-		if (graphicsSrv && useLayoutDirectSrv && mReplacement) {
+		if (graphicsSrv && !rawView && !setViewport && useLayoutDirectSrv && mReplacement) {
 			bool slotAbsentInRoot = false;
 			const bool queued = DX12QueueDirectDrawTexture(mDevice, mCommandList, target, source,
 				mReloadGeneration, mOrderedGraphicsSrvPatches, &slotAbsentInRoot);
@@ -2564,6 +2564,10 @@ public:
 					if (executeActions)
 						AppendOrderedDraw(plan.draws[op.actionIndex]);
 					break;
+				case DX12CompiledCommandListPlan::Op::Kind::DrawAutoStreamOut:
+					if (executeActions)
+						AppendDrawAuto();
+					break;
 				case DX12CompiledCommandListPlan::Op::Kind::Dispatch:
 					if (executeActions) {
 						mReplacement->dispatches.push_back(plan.dispatches[op.actionIndex]);
@@ -2902,7 +2906,7 @@ public:
 		return ResolveDx12Dispatch(vm, action, groups) && DispatchCustomShader(spec, groups, vm.localIniParams, generation);
 	}
 
-	bool RunCustomCompute(const Bunny::CommandListConfig &list, bool includePost, bool *outCompleted = nullptr)
+	__declspec(noinline) bool RunCustomCompute(const Bunny::CommandListConfig &list, bool includePost, bool *outCompleted = nullptr)
 	{
 		if (outCompleted)
 			*outCompleted = true;
@@ -5031,9 +5035,118 @@ public:
 			}
 			if (!mVm.Active())
 				continue;
-			if (!ApplyDrawAction(action, depth, includePost, thisMatch, postOnly ? nullptr : actionPlan, index, postOnly))
+			bool ok = true;
+			if (action.kind == Bunny::CommandListActionKind::Run) {
+				if (mExecuteCommands) {
+					if (const auto *config = ResolveRunTarget(action, postOnly ? nullptr : actionPlan, index)) {
+						const bool explicitChild = action.phase != Bunny::CommandListActionPhase::Default;
+						const bool childIncludePost = explicitChild ? true : includePost;
+						const bool childPostOnly = explicitChild ? false : postOnly;
+						ok = RunLinkedDrawList(action, *config, depth + 1, childIncludePost, thisMatch, childPostOnly);
+					}
+				}
+			} else {
+				ok = ApplyDrawAction(action, depth, includePost, thisMatch, postOnly ? nullptr : actionPlan, index, postOnly);
+			}
+			if (!ok)
 				return false;
 		}
+		return true;
+	}
+
+	__declspec(noinline) bool RunRegisteredCustomShaderElement(
+		const Bunny::CommandListConfig &commandList, int depth,
+		const DX12TextureOverrideMatch *thisMatch, bool &outFallthroughInline)
+	{
+		outFallthroughInline = false;
+		DX12MarkStage("element_record");
+		const auto snapshot = gCustomShaderElementSnapshot.load(
+			std::memory_order_acquire);
+		const Bunny::DX12CustomShaderElementSpec *spec = nullptr;
+		if (snapshot) {
+			auto found = snapshot->find(commandList.section);
+			if (found != snapshot->end())
+				spec = &found->second;
+		}
+		bool recorded = false;
+		if (mReplacement && spec) {
+			if (mGameShaderOverrides && !thisMatch) {
+				observedDynamicCommandState = true;
+				if (spec->gameDrawBody) {
+					if (mExecuteCommands && mExecuteDrawActions)
+						return PrepareGameShader(*spec);
+					return true;
+				}
+				if (!spec->HasStreamOutputConfig() && !spec->hasOutputAssignment)
+					return true;
+				outFallthroughInline = true;
+				return true;
+			}
+			if (std::any_of(commandList.actions.begin(), commandList.actions.end(),
+				[](const auto &action) { return Bunny::IsIndirectGraphicsDraw(action.kind); }))
+				return true;
+			if (spec->deferredPresetBody) {
+				observedDynamicCommandState = true;
+				if (!mExecuteCommands || !mExecuteDrawActions)
+					return true;
+			}
+			DX12ModIaReplacement::CustomElementRecord record;
+			record.generation = DX12ModGetReloadGenerationFast();
+			record.spec = *spec;
+			auto addSlot = [&](UINT slot, const std::wstring &resource, bool caller) {
+				if (resource.empty())
+					return;
+				for (const auto &existing : record.textureSlots) {
+					if (existing.first == slot)
+						return;
+				}
+				std::shared_ptr<const DX12TextureView> view;
+				Bunny::CommandListTarget target;
+				target.kind = Bunny::CommandListTargetKind::ShaderResource;
+				target.stage = Bunny::CommandListShaderStage::Pixel;
+				target.slot = slot;
+				if (!caller || !ReadGraphicsTexture(target, view))
+					view = DX12DdsTextureLoadUtils::LoadDrawTextureView(mDevice, mCommandList, resource);
+				record.textureSlots.emplace_back(slot, std::move(view));
+			};
+			for (const auto &entry : mPixelShaderResourceNames)
+				addSlot(entry.first, entry.second, true);
+			for (const Bunny::CommandListAction &action : commandList.actions) {
+				if (action.kind != Bunny::CommandListActionKind::SetShaderResource ||
+				    action.target.stage != Bunny::CommandListShaderStage::Pixel)
+					continue;
+				addSlot(action.target.slot, action.resource, false);
+			}
+			if (spec->deferredPresetBody) {
+				if (!PrepareDeferredPresetDraw(*spec->deferredPresetBody, record))
+					return true;
+			} else {
+				for (const Bunny::CommandListAction &action : commandList.actions) {
+					if (Bunny::IsAutomaticDraw(action.kind))
+						return true;
+					if (action.kind == Bunny::CommandListActionKind::DrawIndexed)
+						return true;
+					if (action.kind == Bunny::CommandListActionKind::Draw &&
+					    action.argCount >= 2) {
+						DX12ModIaReplacement::DrawCall draw;
+						if (!ResolveDraw(action, draw))
+							return true;
+						record.drawCount = draw.count;
+						record.drawStart = draw.start;
+						record.drawInstanceCount = draw.explicitInstances ? draw.instanceCount : 1;
+						record.drawFirstInstance = draw.firstInstance;
+						break;
+					}
+				}
+			}
+			if (spec->iniParamsRegister >= 0)
+				record.iniParams = SnapshotDx12ElementIniParams();
+			mReplacement->AddCustomElementRecord(record);
+			recorded = true;
+		}
+		DX12_LOG_FLUSH("DX12CustomShaderDiag",
+			"event=element_deferred section=%S depth=%d recorded=%d spec=%d",
+			commandList.section.c_str(), depth, recorded ? 1 : 0, spec ? 1 : 0);
 		return true;
 	}
 
@@ -5041,7 +5154,7 @@ public:
 		const Bunny::CommandListConfig &commandList, int depth, bool includePost,
 		const DX12TextureOverrideMatch *thisMatch, bool postOnly = false)
 	{
-		if (depth > static_cast<int>(Bunny::MaxCommandListDepth))
+		if (depth >= static_cast<int>(Bunny::MaxCommandListDepth))
 			return true;
 		DX12_PROF_STAGE_SCOPE(DrawModRunCommandList);
 		DX12CommandListProfileScope commandListProfile(commandList.section);
@@ -5082,115 +5195,13 @@ public:
 				static_cast<unsigned>(mVm.call.type), mVm.call.FirstIndex, mVm.call.IndexCount);
 		}
 #endif
-		// Custom shader elements ([CustomShaderX] with stage files) execute
-		// as a unit with their own pipeline (phase 2.4). Running the body as
-		// a plain command list would append its Draw= calls to the
-		// replacement stream and replay them against whatever PSO is bound
-		// at the Present point - at best wrong, at worst a draw with no PSO
-		// at all. Record the element for Present replay. Preset statements
-		// retain their draw-time branch decisions until that replay submits.
 		if (IsRegisteredCustomShaderElement(commandList.section)) {
-			DX12MarkStage("element_record");
-			const auto snapshot = gCustomShaderElementSnapshot.load(
-				std::memory_order_acquire);
-			const Bunny::DX12CustomShaderElementSpec *spec = nullptr;
-			if (snapshot) {
-				auto found = snapshot->find(commandList.section);
-				if (found != snapshot->end())
-					spec = &found->second;
-			}
-			bool recorded = false;
-			if (mReplacement && spec) {
-				if (mGameShaderOverrides && !thisMatch) {
-					observedDynamicCommandState = true;
-					if (spec->gameDrawBody) {
-						if (mExecuteCommands && mExecuteDrawActions)
-							return PrepareGameShader(*spec);
-						return true;
-					}
-					if (!spec->HasStreamOutputConfig() && !spec->hasOutputAssignment)
-						return true;
-					// Fall through to inline CallerGraphics execution for stream-output / custom-RT game custom shaders.
-					goto run_inline_custom_shader;
-				}
-				// Indirect graphics commands use a private Present list and cannot run on this fallback.
-				if (std::any_of(commandList.actions.begin(), commandList.actions.end(),
-					[](const auto &action) { return Bunny::IsIndirectGraphicsDraw(action.kind); }))
-					return true;
-				if (spec->deferredPresetBody) {
-					observedDynamicCommandState = true;
-					if (!mExecuteCommands || !mExecuteDrawActions)
-						return true;
-				}
-				DX12ModIaReplacement::CustomElementRecord record;
-				record.generation = DX12ModGetReloadGenerationFast();
-				record.spec = *spec; // full copy: survives reloads
-				// Texture slots at the moment of the element run: the body's
-				// own ps-tN assignments plus whatever the caller bound right
-				// before the element ("ps-t100 = X; run = CustomShaderFoo" is
-				// how this mod's UI feeds each element). Deduplicated by
-				// slot. Pin the chosen view before a later assignment can replace it.
-				auto addSlot = [&](UINT slot, const std::wstring &resource, bool caller) {
-					if (resource.empty())
-						return;
-					for (const auto &existing : record.textureSlots) {
-						if (existing.first == slot) {
-							return;
-						}
-					}
-					std::shared_ptr<const DX12TextureView> view;
-					Bunny::CommandListTarget target;
-					target.kind = Bunny::CommandListTargetKind::ShaderResource;
-					target.stage = Bunny::CommandListShaderStage::Pixel;
-					target.slot = slot;
-					if (!caller || !ReadGraphicsTexture(target, view))
-						view = DX12DdsTextureLoadUtils::LoadDrawTextureView(mDevice, mCommandList, resource);
-					record.textureSlots.emplace_back(slot, std::move(view));
-				};
-				for (const auto &entry : mPixelShaderResourceNames)
-					addSlot(entry.first, entry.second, true);
-				for (const Bunny::CommandListAction &action : commandList.actions) {
-					if (action.kind != Bunny::CommandListActionKind::SetShaderResource ||
-					    action.target.stage != Bunny::CommandListShaderStage::Pixel)
-						continue;
-					addSlot(action.target.slot, action.resource, false);
-				}
-				// The deferred path has no captured IA bindings. Only an element
-				// with no draw command gets the implicit quad.
-				if (spec->deferredPresetBody) {
-					if (!PrepareDeferredPresetDraw(*spec->deferredPresetBody, record))
-						return true;
-				} else {
-					for (const Bunny::CommandListAction &action : commandList.actions) {
-						if (Bunny::IsAutomaticDraw(action.kind))
-							return true;
-						if (action.kind == Bunny::CommandListActionKind::DrawIndexed)
-							return true;
-						if (action.kind == Bunny::CommandListActionKind::Draw &&
-						    action.argCount >= 2) {
-							DX12ModIaReplacement::DrawCall draw;
-							if (!ResolveDraw(action, draw))
-								return true;
-							record.drawCount = draw.count;
-							record.drawStart = draw.start;
-							record.drawInstanceCount = draw.explicitInstances ? draw.instanceCount : 1;
-							record.drawFirstInstance = draw.firstInstance;
-							break;
-						}
-					}
-				}
-				// Each deferred draw owns the register values at the time it ran.
-				if (spec->iniParamsRegister >= 0)
-					record.iniParams = SnapshotDx12ElementIniParams();
-				mReplacement->AddCustomElementRecord(record);
-				recorded = true;
-			}
-			DX12_LOG_FLUSH("DX12CustomShaderDiag",
-				"event=element_deferred section=%S depth=%d recorded=%d spec=%d",
-				commandList.section.c_str(), depth, recorded ? 1 : 0, spec ? 1 : 0);
-			return true;
+			bool fallthroughInline = false;
+			const bool elemCompleted = RunRegisteredCustomShaderElement(
+				commandList, depth, thisMatch, fallthroughInline);
+			if (!fallthroughInline)
+				return elemCompleted;
 		}
-		run_inline_custom_shader:
 		if (!postOnly && RunCompiledCommandListPlan(commandList.section, depth, includePost))
 			return true;
 		if (!EnterCommandList(commandList.section))
@@ -5285,7 +5296,19 @@ public:
 			}
 			if (!mVm.Active())
 				continue;
-			const bool ok = ApplyDrawAction(action, depth, includePost, thisMatch, postOnly ? nullptr : plan, index, postOnly);
+			bool ok = true;
+			if (action.kind == Bunny::CommandListActionKind::Run) {
+				if (mExecuteCommands) {
+					if (const auto *config = ResolveRunTarget(action, postOnly ? nullptr : plan, index)) {
+						const bool explicitChild = action.phase != Bunny::CommandListActionPhase::Default;
+						const bool childIncludePost = explicitChild ? true : includePost;
+						const bool childPostOnly = explicitChild ? false : postOnly;
+						ok = RunLinkedDrawList(action, *config, depth + 1, childIncludePost, thisMatch, childPostOnly);
+					}
+				}
+			} else {
+				ok = ApplyDrawAction(action, depth, includePost, thisMatch, postOnly ? nullptr : plan, index, postOnly);
+			}
 			if (profileCommands)
 				DX12ProfilingHud::RecordCommandSample(action.iniNamespace, action.rawLine, DX12DiagProf::ElapsedUs(cmdStart));
 			if (!ok) {
@@ -5303,7 +5326,7 @@ public:
 		return completed;
 	}
 
-	bool ApplyDrawAction(const Bunny::CommandListAction &action, int depth, bool includePost,
+	__declspec(noinline) bool ApplyDrawAction(const Bunny::CommandListAction &action, int depth, bool includePost,
 		const DX12TextureOverrideMatch *thisMatch, const DX12InterpretedTextureActionsPlan *plan = nullptr, size_t index = 0,
 		bool postOnly = false)
 	{
@@ -6035,8 +6058,11 @@ public:
 			}
 			std::shared_ptr<const DX12TextureView> single;
 			std::wstring label;
-			if (ReadPoolSingleTextureView(action.poolReference->source, action.iniNamespace, single, &label))
+			if (ReadPoolSingleTextureView(action.poolReference->source, action.iniNamespace, single, &label)) {
 				ApplySetGraphicsSrvView(target, single, label, action.preserveSrvOnNull);
+				if (Bunny::HasCopyOption(action.copyOptions, Bunny::ResourceCopyOptionFlags::SetViewport) && single && single->resource)
+					ApplySetViewportFromResource(single->resource.Get());
+			}
 			return;
 		}
 		if (action.sourceTarget) {
@@ -6430,21 +6456,19 @@ public:
 	{
 		if (name.empty())
 			return true;
-		std::pair<std::unordered_set<std::wstring>::iterator, bool> inserted =
-			mCommandListStackSet.insert(name);
-		if (inserted.second) {
-			mCommandListStack.push_back(name);
-			return true;
+		if (mCommandListStack.size() >= Bunny::MaxCommandListDepth) {
+			DX12OverlayStatusState::SetWarning(
+				(L"Command list recursion limit exceeded! Circular reference?\n - [" + name + L"]").c_str());
+			return false;
 		}
-		return false;
+		mCommandListStack.push_back(name);
+		return true;
 	}
 
 	void LeaveCommandList()
 	{
-		if (!mCommandListStack.empty()) {
-			mCommandListStackSet.erase(mCommandListStack.back());
+		if (!mCommandListStack.empty())
 			mCommandListStack.pop_back();
-		}
 	}
 
 	bool IsDrawLocalAliasResource(const std::wstring &normalizedName) const
