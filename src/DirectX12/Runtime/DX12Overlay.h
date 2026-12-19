@@ -140,11 +140,61 @@ public:
 		sNoticeCount.store(TotalQueuedLocked(state), std::memory_order_release);
 	}
 
+	static const char *SeverityLogName(DX12OverlayNoticeSeverity severity) noexcept
+	{
+		switch (severity) {
+		case DX12OverlayNoticeSeverity::Dire:             return "dire";
+		case DX12OverlayNoticeSeverity::Warning:          return "warning";
+		case DX12OverlayNoticeSeverity::WarningMonospace: return "warning_monospace";
+		case DX12OverlayNoticeSeverity::Notice:           return "notice";
+		case DX12OverlayNoticeSeverity::Info:
+		default:                                          return "info";
+		}
+	}
+
+	static void MirrorNoticeToLog(DX12OverlayNoticeSeverity severity, const wchar_t *status)
+	{
+		if (!status || !status[0])
+			return;
+		const migoto::LogVerbosity level = IsWarningSeverity(severity)
+			? migoto::LogVerbosity::WARNING
+			: migoto::LogVerbosity::INFO;
+		if (!DX12DiagLog::CanEmit(level))
+			return;
+		const int srcLen = static_cast<int>(wcslen(status));
+		const int utf8Bytes = WideCharToMultiByte(CP_UTF8, 0, status, srcLen, nullptr, 0, nullptr, nullptr);
+		if (utf8Bytes <= 0)
+			return;
+		std::string utf8(static_cast<size_t>(utf8Bytes), '\0');
+		const int written = WideCharToMultiByte(CP_UTF8, 0, status, srcLen, utf8.data(), utf8Bytes, nullptr, nullptr);
+		if (written <= 0)
+			return;
+		utf8.resize(static_cast<size_t>(written));
+		std::string escaped;
+		escaped.reserve(utf8.size() + 8);
+		for (char ch : utf8) {
+			const unsigned char uc = static_cast<unsigned char>(ch);
+			if (ch == '"' || ch == '\\') {
+				escaped.push_back('\\');
+				escaped.push_back(ch);
+			} else if (ch == '\r' || ch == '\n' || ch == '\t') {
+				escaped.push_back(' ');
+			} else if (uc >= 32) {
+				escaped.push_back(ch);
+			}
+		}
+		DX12DiagLog::Fields("DX12OverlayNotice",
+			"\"severity\":\"%s\",\"message\":\"%s\"",
+			SeverityLogName(severity), escaped.c_str());
+	}
+
 	static void PostNotice(
 		DX12OverlayNoticeSeverity severity, const wchar_t *status, DWORD durationOverrideMs = 0)
 	{
 		if (!status || !status[0])
 			return;
+		// Mirror to d3d12_log.txt even when show_warnings = 0 (DX11 LogOverlayW parity).
+		MirrorNoticeToLog(severity, status);
 		if (IsWarningSeverity(severity) && !sShowWarnings.load(std::memory_order_relaxed))
 			return;
 		DX12OverlayStatusState &state = Get();
@@ -158,6 +208,9 @@ public:
 
 	static void SetStatus(const wchar_t *status)
 	{
+		if (!status || !status[0])
+			return;
+		MirrorNoticeToLog(DX12OverlayNoticeSeverity::Info, status);
 		DX12OverlayStatusState &state = Get();
 		AcquireSRWLockExclusive(&state.lock);
 		PostNoticeLocked(DX12OverlayNoticeSeverity::Info, status, RGB(0, 255, 0), 4000);
@@ -166,13 +219,19 @@ public:
 
 	static void SetStatusOnce(const wchar_t *status)
 	{
+		if (!status || !status[0])
+			return;
+		bool posted = false;
 		DX12OverlayStatusState &state = Get();
 		AcquireSRWLockExclusive(&state.lock);
 		if (!state.announced) {
 			state.announced = true;
+			posted = true;
 			PostNoticeLocked(DX12OverlayNoticeSeverity::Info, status, RGB(0, 255, 0), 4000);
 		}
 		ReleaseSRWLockExclusive(&state.lock);
+		if (posted)
+			MirrorNoticeToLog(DX12OverlayNoticeSeverity::Info, status);
 	}
 
 	static void SetWarning(const wchar_t *status)
@@ -187,6 +246,9 @@ public:
 
 	static void SetTemporary(const wchar_t *status, DWORD durationMs)
 	{
+		if (!status || !status[0])
+			return;
+		MirrorNoticeToLog(DX12OverlayNoticeSeverity::Info, status);
 		DX12OverlayStatusState &state = Get();
 		AcquireSRWLockExclusive(&state.lock);
 		PostNoticeLocked(DX12OverlayNoticeSeverity::Info, status, RGB(0, 255, 0), durationMs);

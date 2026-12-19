@@ -1802,6 +1802,8 @@ void DX12HuntCopySelectedHash(HuntCopyTarget target)
 	gLastMarkLog = markLog;
 	ReleaseSRWLockExclusive(&gHuntLock);
 	DX12_LOG("DX12HuntMark", "%s", markLog.c_str());
+	// DX11 MarkShaderEnd parity: clear stale overlay notices from previous marks/dumps.
+	DX12OverlayStatusState::ClearNotices();
 	DX12DumpShaderUsageIfEnabled();
 
 	const uint32_t actions = gMarkingActions.load(std::memory_order_acquire);

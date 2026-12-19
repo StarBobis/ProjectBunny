@@ -5980,6 +5980,9 @@ struct DX12ReloadShaderFixCandidate
 
 bool DX12ModReloadShaderFixesOnly(bool quietStatus)
 {
+	if (!quietStatus)
+		DX12OverlayStatusState::ClearNotices();
+
 	std::vector<DX12ReloadShaderFixCandidate> candidates;
 	std::vector<std::wstring> conflicts;
 	std::error_code scanErr;

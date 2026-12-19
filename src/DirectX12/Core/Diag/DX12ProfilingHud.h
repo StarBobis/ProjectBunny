@@ -627,7 +627,7 @@ public:
 			key.reserve(name.size() + 5);
 			key = "post ";
 		}
-		key += NarrowAscii(name);
+		key += EncodeUtf8Safe(name);
 		RecordCommandBucket(sCmdListLock, sCmdLists, key, inclusiveUs, exclusiveUs, post);
 	}
 
@@ -642,10 +642,10 @@ public:
 			return;
 		std::string key;
 		if (!section.empty()) {
-			key = NarrowAscii(section);
+			key = EncodeUtf8Safe(section);
 			key += ": ";
 		}
-		key += NarrowAscii(rawLine);
+		key += EncodeUtf8Safe(rawLine);
 		RecordCommandBucket(sCmdLock, sCommands, key, us, us, post);
 	}
 
@@ -670,17 +670,28 @@ public:
 	}
 
 private:
-	static std::string NarrowAscii(std::wstring_view text)
+	// Encodes UTF-16 INI section/command text to UTF-8 while neutralizing ASCII
+	// control bytes (< 32, including 0x01..0x03 column markers) and DEL (127).
+	static std::string EncodeUtf8Safe(std::wstring_view text)
 	{
-		std::string out;
-		out.reserve(text.size());
-		for (wchar_t ch : text) {
-			if (ch >= 32 && ch <= 126)
-				out.push_back(static_cast<char>(ch));
-			else if (ch == L'\t' || ch == L'\r' || ch == L'\n')
-				out.push_back(' ');
-			else
-				out.push_back('?');
+		if (text.empty())
+			return {};
+		const int needed = WideCharToMultiByte(
+			CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
+			nullptr, 0, nullptr, nullptr);
+		if (needed <= 0)
+			return {};
+		std::string out(static_cast<size_t>(needed), '\0');
+		const int written = WideCharToMultiByte(
+			CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
+			out.data(), needed, nullptr, nullptr);
+		if (written <= 0)
+			return {};
+		out.resize(static_cast<size_t>(written));
+		for (char &ch : out) {
+			const unsigned char uc = static_cast<unsigned char>(ch);
+			if (uc < 32 || uc == 127)
+				ch = ' ';
 		}
 		return out;
 	}

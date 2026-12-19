@@ -30,6 +30,20 @@
 
 using Microsoft::WRL::ComPtr;
 
+extern bool DX12NativeOverlayProbeH752ForAudit(
+	ID3D12Device *device,
+	ID3D12CommandQueue *queue,
+	ID3D12GraphicsCommandList *commandList,
+	D3D12_CPU_DESCRIPTOR_HANDLE rtv,
+	DXGI_FORMAT format,
+	const wchar_t *monoCjkNotice,
+	float *outCellW,
+	float *outMonoCjkWidth,
+	UINT *outDynamicQuads,
+	UINT *outQuestionQuads,
+	UINT *outOverlappingNoticeQuads,
+	UINT *outDrawnIndices);
+
 namespace {
 
 void H7Require(bool ok, const char *message)
@@ -3308,6 +3322,275 @@ void TestH749ModOpsLiveCountersParity(ID3D12Device *device)
 	std::puts("PASS DX12 H7-49 Profiling HUD Live Mod-Op Counters Parity");
 }
 
+void TestH752OverlayCjkAndNoticesParity(ID3D12Device *device)
+{
+	// 1. UTF-8 preservation & control-byte sanitization in DX12ProfilingHud + DX12ProfilingText
+	const DX12ProfilingHud::Mode prevHudMode = DX12ProfilingHud::GetMode();
+	const bool prevFrozen = DX12ProfilingHud::IsFrozen();
+	if (prevFrozen)
+		DX12ProfilingHud::ToggleFreeze();
+	DX12ProfilingHud::SetMode(DX12ProfilingHud::Mode::TopCommandLists);
+	DX12ProfilingHud::ClearCommandSamples();
+
+	// Wide strings with CJK characters and injected column-marker control bytes (0x01/0x02/tab).
+	const std::wstring cjkSection = L"CommandList\x89D2\x8272\x6362\x88C5"; // CommandList角色换装
+	const std::wstring ctrlSection = L"Sec\x0001\x0002Name\tTab";
+	const std::wstring cjkCmd = L"ps-t0 = Resource\x8D34\x56FE\x4E2D\x6587"; // ps-t0 = Resource贴图中文
+	DX12ProfilingHud::RecordCommandListSample(cjkSection, 1500, 900, false);
+	DX12ProfilingHud::RecordCommandListSample(ctrlSection, 500, 500, false);
+	DX12ProfilingHud::RecordCommandSample(cjkSection, cjkCmd, 400, false);
+
+	std::vector<DX12ProfilingCommandEntry> lists;
+	std::vector<DX12ProfilingCommandEntry> cmds;
+	DX12ProfilingHud::DrainCommandLists(lists);
+	DX12ProfilingHud::DrainCommands(cmds);
+	H7Require(lists.size() == 2, "H7-52 drained 2 command list samples");
+	const std::string utf8Role = "\xE8\xA7\x92\xE8\x89\xB2\xE6\x8D\xA2\xE8\xA3\x85"; // UTF-8 角色换装
+	const std::string utf8Tex = "\xE8\xB4\xB4\xE5\x9B\xBE\xE4\xB8\xAD\xE6\x96\x87";  // UTF-8 贴图中文
+	H7Require(lists[0].label.find(utf8Role) != std::string::npos,
+		"H7-52 TopCommandLists preserves UTF-8 CJK section name without '?'");
+	H7Require(lists[0].label.find('?') == std::string::npos,
+		"H7-52 TopCommandLists CJK section has no '?' replacement");
+	H7Require(lists[1].label.find('\x01') == std::string::npos && lists[1].label.find('\x02') == std::string::npos &&
+		lists[1].label.find('\t') == std::string::npos,
+		"H7-52 EncodeUtf8Safe neutralizes control bytes and column markers");
+	H7Require(cmds.size() == 1 && cmds[0].label.find(utf8Tex) != std::string::npos && cmds[0].label.find('?') == std::string::npos,
+		"H7-52 TopCommands preserves UTF-8 CJK command line");
+
+	// Verify DX12ProfilingText::Format outputs separate lines with intact UTF-8 CJK labels.
+	DX12ProfilingWindow win{};
+	win.frames = 60;
+	win.frameIntervalUs = 1000000;
+	char reportBuf[DX12ProfilingHud::kTextBytes] = {};
+	const size_t reportLen = DX12ProfilingText::Format(
+		reportBuf, sizeof(reportBuf), DX12ProfilingHud::Mode::TopCommandLists,
+		win, nullptr, 0, lists.data(), static_cast<UINT>(lists.size()),
+		cmds.data(), static_cast<UINT>(cmds.size()));
+	const std::string reportStr(reportBuf, reportLen);
+	H7Require(reportStr.find(utf8Role) != std::string::npos,
+		"H7-52 formatted TopCommandLists report preserves UTF-8 CJK label");
+	H7Require(reportStr.find("Top CommandLists (ranked by total time)\n") != std::string::npos,
+		"H7-52 formatted TopCommandLists separates lines with newlines");
+	// Verify narrow-budget truncation never splits multi-byte UTF-8 sequences.
+	{
+		const DX12ProfilingBudget prevBudget = DX12ProfilingHud::GetBudget();
+		DX12ProfilingBudget narrowBudget = prevBudget;
+		narrowBudget.lineChars = 46; // nameW = 46 - 33 = 13 (odd cell width on 2-cell CJK)
+		DX12ProfilingHud::PublishBudget(narrowBudget);
+		DX12ProfilingCommandEntry longCjk{};
+		longCjk.label = "CommandList\xE8\xA7\x92\xE8\x89\xB2\xE6\x8D\xA2\xE8\xA3\x85\xE6\xB5\x8B\xE8\xAF\x95";
+		longCjk.calls = 5;
+		longCjk.totalUs = 1000;
+		longCjk.exclusiveUs = 800;
+		longCjk.maxUs = 300;
+		char narrowBuf[DX12ProfilingHud::kTextBytes] = {};
+		const size_t narrowLen = DX12ProfilingText::Format(
+			narrowBuf, sizeof(narrowBuf), DX12ProfilingHud::Mode::TopCommandLists,
+			win, nullptr, 0, &longCjk, 1, nullptr, 0);
+		DX12ProfilingHud::PublishBudget(prevBudget);
+		H7Require(narrowLen > 0, "H7-52 narrow TopCommandLists formatted non-empty report");
+		const int wideCheck = MultiByteToWideChar(
+			CP_UTF8, MB_ERR_INVALID_CHARS, narrowBuf, static_cast<int>(narrowLen), nullptr, 0);
+		H7Require(wideCheck > 0,
+			"H7-52 narrow TopCommandLists truncation never splits multi-byte UTF-8 sequences");
+	}
+
+	// 2. Real GPU WARP overlay render: CJK Profiling HUD + WarningMonospace double-wide CJK advance.
+	DX12ProfilingHud::Publish(reportBuf, reportLen);
+	{
+		H7GpuContext ctx(device);
+		ComPtr<ID3D12Resource> rt = CreateH7Texture2D(
+			ctx.wrappedDevice.Get(), 1920, 1080, DXGI_FORMAT_R8G8B8A8_UNORM,
+			D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+		D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc{};
+		rtvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+		rtvHeapDesc.NumDescriptors = 1;
+		ComPtr<ID3D12DescriptorHeap> rtvHeap;
+		H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHeapDesc, IID_PPV_ARGS(&rtvHeap)),
+			"H7-52 create RTV heap");
+		const D3D12_CPU_DESCRIPTOR_HANDLE rtvHandle = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+		ctx.wrappedDevice->CreateRenderTargetView(rt.Get(), nullptr, rtvHandle);
+
+		ctx.Reset();
+		// 6 CJK chars (12 cells) + 4 ASCII chars (4 cells) = 16 monospace cells; zero '?' characters.
+		const wchar_t *monoCjk = L"\x8B66\x544A: \x4E2D\x6587\x6D4B\x8BD5" L"AB";
+		float cellW = 0.0f;
+		float monoWidth = 0.0f;
+		UINT dynamicQuads = 0;
+		UINT questionQuads = 0;
+		UINT overlappingNoticeQuads = 0;
+		UINT drawnIndices = 0;
+		const bool probed = DX12NativeOverlayProbeH752ForAudit(
+			ctx.wrappedDevice.Get(), ctx.queue.Get(), ctx.list.Get(),
+			rtvHandle, DXGI_FORMAT_R8G8B8A8_UNORM, monoCjk,
+			&cellW, &monoWidth, &dynamicQuads, &questionQuads,
+			&overlappingNoticeQuads, &drawnIndices);
+		H7Require(probed && drawnIndices > 0, "H7-52 overlay recorded draw indices on WARP GPU");
+		ctx.ExecuteAndWait();
+		ctx.DumpDebugMessages();
+		H7Require(ctx.debugErrorCount == 0, "H7-52 WARP overlay render + dynamic CJK upload had 0 debug errors");
+		H7Require(cellW > 0.0f, "H7-52 measured positive font cell width");
+		// 6 CJK (2 cells each) + 4 ASCII (1 cell each) = 16 * cellW.
+		const float expectedMonoW = 16.0f * cellW;
+		H7Require(std::fabs(monoWidth - expectedMonoW) < 0.01f,
+			"H7-52 WarningMonospace measures CJK characters as double-wide (2 * mCellW)");
+		// 4 CJK chars in Profiling HUD + 6 CJK chars in WarningMonospace = at least 10 dynamic quads.
+		H7Require(dynamicQuads >= 10,
+			"H7-52 both Profiling HUD and WarningMonospace emit dynamic CJK glyph quads");
+		H7Require(questionQuads == 0,
+			"H7-52 zero '?' fallback quads emitted for CJK text in Profiling HUD or notices");
+		H7Require(overlappingNoticeQuads == 0,
+			"H7-52 zero overlapping glyph quads in WarningMonospace with CJK characters");
+	}
+	DX12ProfilingHud::ClearCommandSamples();
+	DX12ProfilingHud::SetMode(prevHudMode);
+	if (prevFrozen)
+		DX12ProfilingHud::ToggleFreeze();
+
+	// 3. PostNotice UTF-8 log mirroring even when show_warnings = 0.
+	const std::filesystem::path logDir = std::filesystem::temp_directory_path() / "pb_h7_52_overlay_log";
+	std::error_code ec;
+	std::filesystem::remove_all(logDir, ec);
+	std::filesystem::create_directories(logDir, ec);
+	const auto prevVerbosity = DX12DiagLog::GetVerbosity();
+	const bool prevShowWarnings = DX12OverlayStatusState::ShowWarningsEnabled();
+	DX12OverlayStatusState::ClearNotices();
+	DX12DiagLog::Close();
+	DX12DiagLog::SetVerbosity(migoto::LogVerbosity::INFO);
+	H7Require(DX12DiagLog::Open(logDir.c_str()), "H7-52 open temp diagnostic log");
+	DX12OverlayStatusState::SetShowWarnings(false);
+	DX12OverlayStatusState::PostNotice(
+		DX12OverlayNoticeSeverity::WarningMonospace,
+		L"\x544A\x8B66\x4E2D\x6587\x6D4B\x8BD5: ps-t0"); // 告警中文测试: ps-t0
+	H7Require(!DX12OverlayStatusState::HasActiveNotices(),
+		"H7-52 show_warnings=0 suppresses on-screen warning queue");
+	DX12DiagLog::Close();
+	DX12OverlayStatusState::SetShowWarnings(prevShowWarnings);
+	DX12DiagLog::SetVerbosity(prevVerbosity);
+	{
+		std::ifstream ifs(logDir / "d3d12_log.txt", std::ios::binary);
+		std::string logText((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+		const std::string expectedUtf8 = "\xE5\x91\x8A\xE8\xAD\xA6\xE4\xB8\xAD\xE6\x96\x87\xE6\xB5\x8B\xE8\xAF\x95: ps-t0";
+		H7Require(logText.find("DX12OverlayNotice") != std::string::npos &&
+			logText.find("warning_monospace") != std::string::npos &&
+			logText.find(expectedUtf8) != std::string::npos,
+			"H7-52 PostNotice mirrors UTF-8 CJK notice to d3d12_log.txt even when show_warnings=0");
+	}
+	std::filesystem::remove_all(logDir, ec);
+
+	// 4. ClearNotices() on ReloadFixes and MarkShaderEnd (DX12HuntCopySelectedHash).
+	DX12OverlayStatusState::ClearNotices();
+	DX12OverlayStatusState::SetWarning(L"H752_STALE_BEFORE_RELOAD_FIXES");
+	H7Require(DX12OverlayStatusState::HasActiveNotices(), "H7-52 stale notice active before ReloadFixes");
+	(void)DX12ModReloadShaderFixesOnly(false);
+	{
+		std::vector<DX12OverlayNotice> notices;
+		DX12OverlayStatusState::CollectActiveNotices(notices);
+		for (const auto &n : notices) {
+			H7Require(n.text.find(L"H752_STALE_BEFORE_RELOAD_FIXES") == std::wstring::npos,
+				"H7-52 ReloadFixes cleared stale notices before posting new status");
+		}
+	}
+
+	const unsigned prevHuntMode = DX12HuntGetMode();
+	DX12HuntApplyConfiguration(HUNTING_MODE_ENABLED);
+	H7Require(DX12HuntIsEnabled(), "H7-52 hunting mode enabled for MarkShaderEnd test");
+	DX12HuntResetSelection();
+	{
+		H7GpuContext huntCtx(device);
+		const ComPtr<ID3DBlob> vsBlob = CompileH7Shader(
+			"float4 main(uint vid : SV_VertexID) : SV_Position { return float4(0,0,0,1); }",
+			"main", "vs_5_0");
+		const ComPtr<ID3DBlob> psBlob = CompileH7Shader(
+			"float4 main() : SV_Target { return float4(0.25, 0.5, 0.75, 1.0); }",
+			"main", "ps_5_0");
+
+		D3D12_ROOT_SIGNATURE_DESC rsDesc{};
+		rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+		ComPtr<ID3DBlob> rsBlob, rsErr;
+		H7CheckHr(D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, &rsErr),
+			"H7-52 serialize empty RS");
+		ComPtr<ID3D12RootSignature> rs;
+		H7CheckHr(huntCtx.wrappedDevice->CreateRootSignature(
+			0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(), IID_PPV_ARGS(&rs)),
+			"H7-52 create empty RS");
+
+		D3D12_GRAPHICS_PIPELINE_STATE_DESC psoDesc{};
+		psoDesc.pRootSignature = rs.Get();
+		psoDesc.VS = { vsBlob->GetBufferPointer(), vsBlob->GetBufferSize() };
+		psoDesc.PS = { psBlob->GetBufferPointer(), psBlob->GetBufferSize() };
+		psoDesc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+		psoDesc.SampleMask = UINT_MAX;
+		psoDesc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+		psoDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+		psoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+		psoDesc.NumRenderTargets = 1;
+		psoDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+		psoDesc.SampleDesc.Count = 1;
+		ComPtr<ID3D12PipelineState> pso;
+		H7CheckHr(huntCtx.wrappedDevice->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&pso)),
+			"H7-52 create hunt PSO");
+		DX12PsoShaderInfo shaderInfo{};
+		H7Require(DX12GetPipelineStateShaderInfo(
+			DX12WrapperRuntimeUtils::UnwrapPipelineState(pso.Get()), &shaderInfo) && shaderInfo.hasPS,
+			"H7-52 hunt PSO PS hash available");
+		const std::string psHashHex = HexHash64(shaderInfo.ps);
+		const std::wstring psHashW(psHashHex.begin(), psHashHex.end());
+
+		ComPtr<ID3D12Resource> rt = CreateH7Texture2D(
+			huntCtx.wrappedDevice.Get(), 16, 16, DXGI_FORMAT_R8G8B8A8_UNORM,
+			D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+		D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc{};
+		rtvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+		rtvHeapDesc.NumDescriptors = 1;
+		ComPtr<ID3D12DescriptorHeap> rtvHeap;
+		H7CheckHr(huntCtx.wrappedDevice->CreateDescriptorHeap(&rtvHeapDesc, IID_PPV_ARGS(&rtvHeap)),
+			"H7-52 create hunt RTV heap");
+		const D3D12_CPU_DESCRIPTOR_HANDLE rtvH = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+		huntCtx.wrappedDevice->CreateRenderTargetView(rt.Get(), nullptr, rtvH);
+
+		DX12HuntNextPS(); // Arm kCatPS category before drawing (DX12 hunting lazy-arms categories)
+		huntCtx.Reset();
+		huntCtx.list->SetGraphicsRootSignature(rs.Get());
+		huntCtx.list->SetPipelineState(pso.Get());
+		huntCtx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		D3D12_VIEWPORT vp{ 0, 0, 16, 16, 0, 1 };
+		D3D12_RECT sc{ 0, 0, 16, 16 };
+		huntCtx.list->RSSetViewports(1, &vp);
+		huntCtx.list->RSSetScissorRects(1, &sc);
+		huntCtx.list->OMSetRenderTargets(1, &rtvH, FALSE, nullptr);
+		huntCtx.list->DrawInstanced(3, 1, 0, 0);
+		huntCtx.ExecuteAndWait();
+		huntCtx.DumpDebugMessages();
+		H7Require(huntCtx.debugErrorCount == 0, "H7-52 hunt draw had 0 debug errors");
+		DX12HuntOnPresent();
+
+		DX12OverlayStatusState::ClearNotices();
+		DX12OverlayStatusState::SetWarning(L"H752_STALE_BEFORE_MARK");
+		const uint32_t prevActions = DX12HuntGetMarkingActions();
+		DX12HuntSetMarkingActions(0); // avoid clipboard/file side effects during test
+		DX12HuntCopySelectedHash(HuntCopyTarget::PS);
+		DX12HuntSetMarkingActions(prevActions);
+		{
+			std::vector<DX12OverlayNotice> notices;
+			DX12OverlayStatusState::CollectActiveNotices(notices);
+			bool sawMarked = false;
+			for (const auto &n : notices) {
+				H7Require(n.text.find(L"H752_STALE_BEFORE_MARK") == std::wstring::npos,
+					"H7-52 MarkShaderEnd cleared stale notices before posting mark result");
+				if (n.text.find(psHashW) != std::wstring::npos)
+					sawMarked = true;
+			}
+			H7Require(sawMarked, "H7-52 MarkShaderEnd posted fresh marked PS hash notice");
+		}
+	}
+	DX12HuntResetSelection();
+	DX12HuntApplyConfiguration(prevHuntMode);
+	DX12OverlayStatusState::ClearNotices();
+
+	std::printf("PASS parity-h7-52-overlay-cjk-and-notices\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -3379,6 +3662,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-49-mod-ops-live-counters") == 0) {
 		TestH749ModOpsLiveCountersParity(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-52-overlay-cjk-and-notices") == 0) {
+		TestH752OverlayCjkAndNoticesParity(device);
 		return true;
 	}
 	return false;

@@ -715,7 +715,92 @@ private:
 	static void EmitColumns(
 		Emitter &e, const Column *left, const Column *middle, const Column *right);
 	static const char *DomainOf(const char *name);
+	static size_t Utf8Step(const char *s, size_t len, int *outCells);
+	static void FormatUtf8Field(char *out, size_t outCap, const char *src, int widthCells);
 };
+
+inline size_t DX12ProfilingText::Utf8Step(const char *s, size_t len, int *outCells)
+{
+	if (!s || len == 0) {
+		if (outCells)
+			*outCells = 0;
+		return 0;
+	}
+	const unsigned char b0 = static_cast<unsigned char>(s[0]);
+	if (b0 < 0x80) {
+		if (outCells)
+			*outCells = (b0 == '\n' || b0 == '\r') ? 0 : 1;
+		return 1;
+	}
+	uint32_t cp = 0;
+	size_t step = 1;
+	if ((b0 & 0xE0) == 0xC0 && len >= 2 &&
+		(static_cast<unsigned char>(s[1]) & 0xC0) == 0x80) {
+		cp = ((b0 & 0x1Fu) << 6) | (static_cast<unsigned char>(s[1]) & 0x3Fu);
+		step = 2;
+	} else if ((b0 & 0xF0) == 0xE0 && len >= 3 &&
+		(static_cast<unsigned char>(s[1]) & 0xC0) == 0x80 &&
+		(static_cast<unsigned char>(s[2]) & 0xC0) == 0x80) {
+		cp = ((b0 & 0x0Fu) << 12) |
+			((static_cast<unsigned char>(s[1]) & 0x3Fu) << 6) |
+			(static_cast<unsigned char>(s[2]) & 0x3Fu);
+		step = 3;
+	} else if ((b0 & 0xF8) == 0xF0 && len >= 4 &&
+		(static_cast<unsigned char>(s[1]) & 0xC0) == 0x80 &&
+		(static_cast<unsigned char>(s[2]) & 0xC0) == 0x80 &&
+		(static_cast<unsigned char>(s[3]) & 0xC0) == 0x80) {
+		cp = ((b0 & 0x07u) << 18) |
+			((static_cast<unsigned char>(s[1]) & 0x3Fu) << 12) |
+			((static_cast<unsigned char>(s[2]) & 0x3Fu) << 6) |
+			(static_cast<unsigned char>(s[3]) & 0x3Fu);
+		step = 4;
+	}
+	const bool wide =
+		(cp >= 0x1100u && cp <= 0x115Fu) ||
+		(cp >= 0x2E80u && cp <= 0x9FFFu) ||
+		(cp >= 0xAC00u && cp <= 0xD7A3u) ||
+		(cp >= 0xF900u && cp <= 0xFAFFu) ||
+		(cp >= 0xFE10u && cp <= 0xFE6Fu) ||
+		(cp >= 0xFF00u && cp <= 0xFF60u) ||
+		(cp >= 0xFFE0u && cp <= 0xFFE6u) ||
+		(cp >= 0x1F300u && cp <= 0x1FAFFu) ||
+		(cp >= 0x20000u && cp <= 0x3FFFDu);
+	if (outCells)
+		*outCells = wide ? 2 : 1;
+	return step;
+}
+
+inline void DX12ProfilingText::FormatUtf8Field(
+	char *out, size_t outCap, const char *src, int widthCells)
+{
+	if (!out || outCap == 0)
+		return;
+	if (!src || !src[0])
+		src = "?";
+	const size_t srcLen = strlen(src);
+	size_t inPos = 0;
+	size_t outPos = 0;
+	int cells = 0;
+	while (inPos < srcLen) {
+		int stepCells = 0;
+		const size_t step = Utf8Step(src + inPos, srcLen - inPos, &stepCells);
+		if (step == 0)
+			break;
+		if (widthCells > 0 && cells + stepCells > widthCells)
+			break;
+		if (outPos + step >= outCap)
+			break;
+		memcpy(out + outPos, src + inPos, step);
+		outPos += step;
+		inPos += step;
+		cells += stepCells;
+	}
+	while (cells < widthCells && outPos + 1 < outCap) {
+		out[outPos++] = ' ';
+		++cells;
+	}
+	out[outPos] = '\0';
+}
 
 // ----------------------------------------------------------------------------
 // Emitter / Column plumbing.
@@ -747,12 +832,31 @@ inline void DX12ProfilingText::Emitter::Line(const char *fmt, ...)
 	size_t length = static_cast<size_t>(written);
 	// Cut, not wrapped: a full-width line longer than the screen would run off
 	// its right edge with no sign that anything was lost, so it is cut at the
-	// measured width and the cut is marked.
-	if (lineChars > 0 && length > static_cast<size_t>(lineChars) + 1) {
-		buffer[lineChars] = '>';
-		buffer[lineChars + 1] = '\n';
-		buffer[lineChars + 2] = '\0';
-		length = static_cast<size_t>(lineChars) + 2;
+	// measured display-cell width on a UTF-8 codepoint boundary.
+	if (lineChars > 0) {
+		size_t pos = 0;
+		int cells = 0;
+		size_t cutPos = 0;
+		bool exceeded = false;
+		while (pos < length) {
+			int stepCells = 0;
+			const size_t step = Utf8Step(buffer + pos, length - pos, &stepCells);
+			if (step == 0)
+				break;
+			if (cells + stepCells > lineChars) {
+				exceeded = true;
+				break;
+			}
+			cells += stepCells;
+			pos += step;
+			cutPos = pos;
+		}
+		if (exceeded && cutPos + 3 <= sizeof(buffer)) {
+			buffer[cutPos] = '>';
+			buffer[cutPos + 1] = '\n';
+			buffer[cutPos + 2] = '\0';
+			length = cutPos + 2;
+		}
 	}
 	Append(buffer, length);
 }
@@ -1987,9 +2091,9 @@ inline void DX12ProfilingText::FormatTopCommandEntries(
 	PageTitle(e, window);
 	UnitsLegend(e);
 
-	e.Line("%s (ranked by total time)", heading ? heading : "Top commands");
+	e.Line("%s (ranked by total time)\n", heading ? heading : "Top commands");
 	if (!entries || entryCount == 0) {
-		e.Line("  (no command samples recorded in this window)");
+		e.Line("  (no command samples recorded in this window)\n");
 		return;
 	}
 
@@ -2001,12 +2105,15 @@ inline void DX12ProfilingText::FormatTopCommandEntries(
 		? (e.lineChars - kMetricsChars < 110 ? e.lineChars - kMetricsChars : 110)
 		: 12;
 	if (isCommandList) {
-		e.Line("%-*.*s %8s %8s %7s %6s", nameW, nameW, "section", "incl/s", "excl/s", "calls/s", "max");
+		e.Line("%-*.*s %8s %8s %7s %6s\n", nameW, nameW, "section", "incl/s", "excl/s", "calls/s", "max");
 	} else {
-		e.Line("%-*.*s %8s %8s %7s %6s", nameW, nameW, "command", "pre/s", "post/s", "calls/s", "max");
+		e.Line("%-*.*s %8s %8s %7s %6s\n", nameW, nameW, "command", "pre/s", "post/s", "calls/s", "max");
 	}
 	for (UINT i = 0; i < total && !e.Full(); ++i) {
 		const DX12ProfilingCommandEntry &entry = entries[i];
+		char nameBuf[384] = {};
+		FormatUtf8Field(nameBuf, sizeof(nameBuf),
+			entry.label.empty() ? "?" : entry.label.c_str(), nameW);
 		char colA[16] = {};
 		char colB[16] = {};
 		char rateCalls[16] = {};
@@ -2020,10 +2127,8 @@ inline void DX12ProfilingText::FormatTopCommandEntries(
 		}
 		FormatRate(rateCalls, sizeof(rateCalls), entry.calls, window.WindowMs());
 		FormatUsCompact(maxUs, sizeof(maxUs), entry.maxUs);
-		e.Line("%-*.*s %8s %8s %7s %6s",
-			nameW, nameW,
-			entry.label.empty() ? "?" : entry.label.c_str(),
-			colA, colB, rateCalls, maxUs);
+		e.Line("%s %8s %8s %7s %6s\n",
+			nameBuf, colA, colB, rateCalls, maxUs);
 	}
 }
 
@@ -2035,9 +2140,9 @@ inline void DX12ProfilingText::FormatCtoWarning(
 	UnitsLegend(e);
 
 	const DX12ProfilingModSummary mod = DX12ProfilingHud::SnapshotModSummary();
-	e.Line("CTO Warning (post [TextureOverride] commands) | implicit_post_cto=%lld",
+	e.Line("CTO Warning (post [TextureOverride] commands) | implicit_post_cto=%lld\n",
 		static_cast<long long>(mod.implicitPostCtoCount));
-	e.Line("Mod op summary: shader_overrides=%lld texture_overrides=%lld custom_shaders=%lld command_lists=%lld copies=%lld",
+	e.Line("Mod op summary: shader_overrides=%lld texture_overrides=%lld custom_shaders=%lld command_lists=%lld copies=%lld\n",
 		static_cast<long long>(mod.shaderOverrideRuns),
 		static_cast<long long>(mod.textureOverrideRuns),
 		static_cast<long long>(mod.customShaderRuns),
@@ -2047,13 +2152,13 @@ inline void DX12ProfilingText::FormatCtoWarning(
 	std::vector<std::string> warnings;
 	DX12ProfilingHud::CopyCtoWarnings(warnings);
 	if (warnings.empty()) {
-		e.Line("  (no commands prevented optimising out implicit post checktextureoverrides)");
+		e.Line("  (no commands prevented optimising out implicit post checktextureoverrides)\n");
 		return;
 	}
-	e.Line("The following commands prevented optimising out all implicit post checktextureoverrides:");
+	e.Line("The following commands prevented optimising out all implicit post checktextureoverrides:\n");
 	const UINT maxRows = static_cast<UINT>(page.rows > 3 ? page.rows - 3 : 1);
 	for (UINT i = 0; i < warnings.size() && i < maxRows && !e.Full(); ++i)
-		e.Line("  %s", warnings[i].c_str());
+		e.Line("  %s\n", warnings[i].c_str());
 }
 
 // Domain of a bucket name: the prefix up to the first dot, which is what the

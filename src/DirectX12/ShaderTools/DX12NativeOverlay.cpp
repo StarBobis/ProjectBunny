@@ -250,6 +250,97 @@ public:
 			mVertexBuffer && mIndexBuffer && mSrvHeap;
 	}
 
+#if defined(PROJECTBUNNY_DX12_AUDIT)
+	bool ProbeH752ForAudit(
+		ID3D12CommandQueue *queue,
+		ID3D12GraphicsCommandList *commandList,
+		D3D12_CPU_DESCRIPTOR_HANDLE rtv,
+		DXGI_FORMAT format,
+		const wchar_t *monoCjkNotice,
+		float *outCellW,
+		float *outMonoCjkWidth,
+		UINT *outDynamicQuads,
+		UINT *outQuestionQuads,
+		UINT *outOverlappingNoticeQuads,
+		UINT *outDrawnIndices)
+	{
+		if (!queue || !commandList || !mDevice || !monoCjkNotice)
+			return false;
+		if (!EnsurePipeline(format))
+			return false;
+		if (!EnsureFontTexture(nullptr, queue))
+			return false;
+
+		DX12OverlayNotice notice;
+		notice.severity = DX12OverlayNoticeSeverity::WarningMonospace;
+		notice.text = monoCjkNotice;
+		notice.color = DX12OverlayStatusState::DefaultColorForSeverity(notice.severity);
+		notice.durationMs = 10000;
+		notice.monospace = true;
+		std::vector<DX12OverlayNotice> notices;
+		notices.push_back(notice);
+
+		{
+			std::lock_guard<std::mutex> renderLock(mRenderLock);
+			mRenderedContentKey = 0;
+			mHudTextVersion = 0;
+		}
+		const UINT drawn = Record(
+			commandList, nullptr, queue, rtv, format, 1920, 1080,
+			L"", false, notices);
+
+		std::lock_guard<std::mutex> renderLock(mRenderLock);
+		if (outCellW)
+			*outCellW = mCellW;
+		if (outMonoCjkWidth)
+			*outMonoCjkWidth = MeasureLineWidth(monoCjkNotice, wcslen(monoCjkNotice), true);
+		if (outDrawnIndices)
+			*outDrawnIndices = drawn;
+
+		const float asciiVMax = (static_cast<float>(kAsciiAtlasRows) * mCellH) / static_cast<float>(mAtlasH);
+		float qU0 = 0.0f, qV0 = 0.0f, qU1 = 0.0f, qV1 = 0.0f;
+		GlyphUv(static_cast<UINT>(L'?' - kFirstGlyph), &qU0, &qV0, &qU1, &qV1);
+
+		UINT dynamicQuads = 0;
+		UINT questionQuads = 0;
+		UINT overlappingNoticeQuads = 0;
+		const size_t quadCount = mVertices.size() / 4;
+		bool havePrevGlyph = false;
+		float prevY = 0.0f;
+		float prevX1 = 0.0f;
+		for (size_t q = 0; q < quadCount; ++q) {
+			const TextVertex &v0 = mVertices[q * 4 + 0];
+			const TextVertex &v2 = mVertices[q * 4 + 2];
+			const bool isSolid = (v0.u == v2.u && v0.v == v2.v);
+			if (isSolid) {
+				havePrevGlyph = false;
+				continue;
+			}
+			if (v0.v >= asciiVMax - 1e-4f)
+				++dynamicQuads;
+			if (v0.u >= qU0 - 1e-4f && v2.u <= qU1 + 1e-4f &&
+				v0.v >= qV0 - 1e-4f && v2.v <= qV1 + 1e-4f) {
+				++questionQuads;
+			}
+			const float dy = v0.y >= prevY ? (v0.y - prevY) : (prevY - v0.y);
+			if (havePrevGlyph && dy < 0.5f) {
+				if (v0.x < prevX1 - 0.5f)
+					++overlappingNoticeQuads;
+			}
+			havePrevGlyph = true;
+			prevY = v0.y;
+			prevX1 = v2.x;
+		}
+		if (outDynamicQuads)
+			*outDynamicQuads = dynamicQuads;
+		if (outQuestionQuads)
+			*outQuestionQuads = questionQuads;
+		if (outOverlappingNoticeQuads)
+			*outOverlappingNoticeQuads = overlappingNoticeQuads;
+		return drawn > 0;
+	}
+#endif
+
 private:
 	struct TextVertex
 	{
@@ -355,6 +446,7 @@ private:
 		const char *text = nullptr;
 		size_t length = 0;
 		int column = 0;
+		bool fullWidth = false;
 	};
 
 	struct HudRow
@@ -1138,24 +1230,24 @@ float4 PSMain(PSIn input) : SV_TARGET
 
 	float MeasureCharWidth(wchar_t ch, bool monospace)
 	{
-		if (monospace)
-			return mCellW;
 		if (ch >= kFirstGlyph && ch < kFirstGlyph + kGlyphCount)
 			return mCellW;
 		if (ch >= 127) {
 			const DynamicGlyphEntry *dyn = ResolveDynamicGlyph(ch);
-			return dyn ? dyn->advanceW : mCellW;
+			if (!dyn)
+				return mCellW;
+			if (monospace)
+				return dyn->advanceW > mCellW * 1.1f ? (mCellW * 2.0f) : mCellW;
+			return dyn->advanceW;
 		}
 		return mCellW;
 	}
 
 	float MeasureLineWidth(const wchar_t *line, size_t length, bool monospace = false)
 	{
-		if (monospace)
-			return static_cast<float>(length) * mCellW;
 		float total = 0.0f;
 		for (size_t i = 0; i < length; ++i)
-			total += MeasureCharWidth(line[i], false);
+			total += MeasureCharWidth(line[i], monospace);
 		return total;
 	}
 
@@ -1166,15 +1258,55 @@ float4 PSMain(PSIn input) : SV_TARGET
 	// The half-texel UV inset matters: a quad smaller than its cell would
 	// otherwise let the bilinear tap at the cell edge reach the next glyph in
 	// the atlas row and print a sliver of it.
-	void EmitCharScaled(wchar_t ch, float px, float py, float scale, const float color[4])
+	float EmitCharScaled(wchar_t ch, float px, float py, float scale, const float color[4])
 	{
-		if (ch < kFirstGlyph || ch >= kFirstGlyph + kGlyphCount)
-			ch = L'?';
+		if (ch >= kFirstGlyph && ch < kFirstGlyph + kGlyphCount) {
+			float u0 = 0.0f;
+			float v0 = 0.0f;
+			float u1 = 0.0f;
+			float v1 = 0.0f;
+			GlyphUv(static_cast<UINT>(ch - kFirstGlyph), &u0, &v0, &u1, &v1);
+			if (scale < 1.0f) {
+				const float du = 0.5f / static_cast<float>(mAtlasW);
+				const float dv = 0.5f / static_cast<float>(mAtlasH);
+				u0 += du;
+				u1 -= du;
+				v0 += dv;
+				v1 -= dv;
+			}
+			EmitQuadUv(px, py, mCellW * scale, mCellH * scale,
+				u0, v0, u1, v1, color);
+			return mCellW * scale;
+		}
+		if (ch >= 127) {
+			if (const DynamicGlyphEntry *dyn = ResolveDynamicGlyph(ch)) {
+				const float atlasW = static_cast<float>(mAtlasW);
+				const float atlasH = static_cast<float>(mAtlasH);
+				float u0 = static_cast<float>(dyn->pxX) / atlasW;
+				float v0 = static_cast<float>(dyn->pxY) / atlasH;
+				float u1 = static_cast<float>(dyn->pxX + mDynCellW) / atlasW;
+				float v1 = static_cast<float>(dyn->pxY + mDynCellH) / atlasH;
+				if (scale < 1.0f) {
+					const float du = 0.5f / atlasW;
+					const float dv = 0.5f / atlasH;
+					u0 += du;
+					u1 -= du;
+					v0 += dv;
+					v1 -= dv;
+				}
+				EmitQuadUv(px, py,
+					static_cast<float>(mDynCellW) * scale,
+					static_cast<float>(mDynCellH) * scale,
+					u0, v0, u1, v1, color);
+				const float monoAdv = dyn->advanceW > mCellW * 1.1f ? (mCellW * 2.0f) : mCellW;
+				return monoAdv * scale;
+			}
+		}
 		float u0 = 0.0f;
 		float v0 = 0.0f;
 		float u1 = 0.0f;
 		float v1 = 0.0f;
-		GlyphUv(static_cast<UINT>(ch - kFirstGlyph), &u0, &v0, &u1, &v1);
+		GlyphUv(static_cast<UINT>(L'?' - kFirstGlyph), &u0, &v0, &u1, &v1);
 		if (scale < 1.0f) {
 			const float du = 0.5f / static_cast<float>(mAtlasW);
 			const float dv = 0.5f / static_cast<float>(mAtlasH);
@@ -1185,6 +1317,7 @@ float4 PSMain(PSIn input) : SV_TARGET
 		}
 		EmitQuadUv(px, py, mCellW * scale, mCellH * scale,
 			u0, v0, u1, v1, color);
+		return mCellW * scale;
 	}
 
 	// A filled rectangle. All four corners sample the *centre* of the reserved
@@ -1211,7 +1344,10 @@ float4 PSMain(PSIn input) : SV_TARGET
 		float cursorX = px;
 		for (size_t i = 0; i < length; ++i) {
 			const float adv = EmitChar(line[i], cursorX, py, color);
-			cursorX += monospace ? mCellW : adv;
+			if (monospace)
+				cursorX += (line[i] >= 127 && adv > mCellW * 1.1f) ? (mCellW * 2.0f) : mCellW;
+			else
+				cursorX += adv;
 		}
 	}
 
@@ -1221,16 +1357,63 @@ float4 PSMain(PSIn input) : SV_TARGET
 		EmitLine(line, length, px, py, color);
 	}
 
-	// The report is ASCII, so a byte maps straight onto a glyph.
-	void EmitAsciiLine(
+	// Emits a UTF-8 profiling HUD segment, taking the fast ASCII path when all
+	// bytes are < 0x80 and routing multi-byte Unicode/CJK through the dynamic
+	// glyph atlas while clipping cleanly by visual width.
+	void EmitUtf8Line(
 		const char *text, size_t length, float px, float py,
-		float scale, const float color[4])
+		float maxWidth, float scale, const float color[4])
 	{
-		const float cellW = mCellW * scale;
-		for (size_t i = 0; i < length; ++i)
-			EmitCharScaled(
-				static_cast<wchar_t>(static_cast<unsigned char>(text[i])),
-				px + i * cellW, py, scale, color);
+		if (!text || length == 0)
+			return;
+		const float maxX = maxWidth > 0.0f ? (px + maxWidth + 0.01f) : 0.0f;
+		bool hasNonAscii = false;
+		for (size_t i = 0; i < length; ++i) {
+			if (static_cast<unsigned char>(text[i]) >= 0x80) {
+				hasNonAscii = true;
+				break;
+			}
+		}
+		float cursorX = px;
+		if (!hasNonAscii) {
+			const float cellW = mCellW * scale;
+			for (size_t i = 0; i < length; ++i) {
+				if (maxWidth > 0.0f && cursorX + cellW > maxX)
+					break;
+				cursorX += EmitCharScaled(
+					static_cast<wchar_t>(static_cast<unsigned char>(text[i])),
+					cursorX, py, scale, color);
+			}
+			return;
+		}
+		wchar_t stackBuf[256];
+		std::wstring heapBuf;
+		const wchar_t *wptr = nullptr;
+		int wlen = MultiByteToWideChar(
+			CP_UTF8, 0, text, static_cast<int>(length),
+			stackBuf, static_cast<int>(ARRAYSIZE(stackBuf)));
+		if (wlen > 0) {
+			wptr = stackBuf;
+		} else if (GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
+			const int needed = MultiByteToWideChar(
+				CP_UTF8, 0, text, static_cast<int>(length), nullptr, 0);
+			if (needed > 0) {
+				heapBuf.resize(static_cast<size_t>(needed));
+				wlen = MultiByteToWideChar(
+					CP_UTF8, 0, text, static_cast<int>(length),
+					heapBuf.data(), needed);
+				if (wlen > 0)
+					wptr = heapBuf.data();
+			}
+		}
+		if (!wptr || wlen <= 0)
+			return;
+		for (int i = 0; i < wlen; ++i) {
+			const float adv = MeasureCharWidth(wptr[i], true) * scale;
+			if (maxWidth > 0.0f && cursorX + adv > maxX)
+				break;
+			cursorX += EmitCharScaled(wptr[i], cursorX, py, scale, color);
+		}
 	}
 
 	float EmitLineCentered(const wchar_t *line, float py, const float color[4], bool outlined = false)
@@ -1439,18 +1622,16 @@ float4 PSMain(PSIn input) : SV_TARGET
 			const float y = textTop + row * lineH;
 			for (int segment = 0; segment < content.segments; ++segment) {
 				const HudSegment &piece = content.segment[segment];
-				// Clipped to the column's own width. The writer already formats
-				// to that width; this is what keeps a row that outgrew it - a
-				// format string that grew, a wider font, a narrower screen -
-				// inside its column instead of on top of the next one.
-				size_t length = piece.length;
-				const size_t limit =
-					static_cast<size_t>(mHudColumnChars[piece.column]);
-				if (length > limit)
-					length = limit;
-				EmitAsciiLine(piece.text, length,
-					textX + usable * DX12ProfilingLayout::kColumnX[piece.column],
-					y, kHudFontScale, kHudColor);
+				// Clipped to the column's visual width (or full panel width for
+				// unmarked title / TopCommandLists / TopCommands lines).
+				const float maxW = piece.fullWidth
+					? (usable - 2.0f * kHudPadding)
+					: (static_cast<float>(mHudColumnChars[piece.column]) * cellW);
+				const float startX = piece.fullWidth
+					? textX
+					: (textX + usable * DX12ProfilingLayout::kColumnX[piece.column]);
+				EmitUtf8Line(piece.text, piece.length,
+					startX, y, maxW, kHudFontScale, kHudColor);
 			}
 		}
 		return topY + panelH;
@@ -1513,6 +1694,7 @@ float4 PSMain(PSIn input) : SV_TARGET
 			row.segments = 0;
 			while (cursor < lineEnd && row.segments < kHudRowSegments) {
 				int column = 0;
+				bool hasMarker = false;
 				if (static_cast<unsigned char>(*cursor) >=
 						DX12ProfilingLayout::kColumnMark &&
 					static_cast<unsigned char>(*cursor) <
@@ -1521,6 +1703,7 @@ float4 PSMain(PSIn input) : SV_TARGET
 					column = static_cast<int>(
 						static_cast<unsigned char>(*cursor) -
 						DX12ProfilingLayout::kColumnMark);
+					hasMarker = true;
 					++cursor;
 				}
 				const char *next = cursor;
@@ -1535,6 +1718,7 @@ float4 PSMain(PSIn input) : SV_TARGET
 				segment.text = cursor;
 				segment.length = static_cast<size_t>(next - cursor);
 				segment.column = column;
+				segment.fullWidth = !hasMarker;
 				cursor = next;
 			}
 			if (!end)
@@ -1830,6 +2014,31 @@ bool DX12NativeOverlayRasterizeGlyphForAudit(
 	DeleteObject(font);
 	DeleteDC(dc);
 	return true;
+}
+
+bool DX12NativeOverlayProbeH752ForAudit(
+	ID3D12Device *device,
+	ID3D12CommandQueue *queue,
+	ID3D12GraphicsCommandList *commandList,
+	D3D12_CPU_DESCRIPTOR_HANDLE rtv,
+	DXGI_FORMAT format,
+	const wchar_t *monoCjkNotice,
+	float *outCellW,
+	float *outMonoCjkWidth,
+	UINT *outDynamicQuads,
+	UINT *outQuestionQuads,
+	UINT *outOverlappingNoticeQuads,
+	UINT *outDrawnIndices)
+{
+	if (!device || !queue || !commandList)
+		return false;
+	DX12InGameTextOverlay *overlay = DX12InGameTextOverlay::ForDevice(device);
+	if (!overlay)
+		return false;
+	return overlay->ProbeH752ForAudit(
+		queue, commandList, rtv, format, monoCjkNotice,
+		outCellW, outMonoCjkWidth, outDynamicQuads, outQuestionQuads,
+		outOverlappingNoticeQuads, outDrawnIndices);
 }
 #endif
 
