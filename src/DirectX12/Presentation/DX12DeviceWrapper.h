@@ -814,8 +814,8 @@ class DeviceWrapper
 			DX12RecordLightOutputView(resource, pDesc ? pDesc->Format : DXGI_FORMAT_UNKNOWN, true, DestDescriptor);
 			if (resource && DX12DeviceConfig::GetResolutionFrom() == DX12GetResolutionFrom::DepthStencil) {
 				const D3D12_RESOURCE_DESC rd = resource->GetDesc();
-				if (rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && rd.Width > 0 && rd.Height > 0) {
-					DX12DeviceConfig::RecordDepthStencilResolution(static_cast<UINT>(rd.Width), rd.Height);
+				if (rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && rd.Width <= UINT_MAX &&
+					DX12DeviceConfig::RecordDepthStencilResolution(static_cast<UINT>(rd.Width), rd.Height)) {
 					DX12SetTextureMatchResolution(static_cast<UINT>(rd.Width), rd.Height);
 				}
 			}

@@ -53,7 +53,12 @@ public:
 		sRefreshRate.store(settings.refreshRate, std::memory_order_release);
 		sFullScreen.store(settings.fullScreen, std::memory_order_release);
 		sAllowWindowCommands.store(settings.allowWindowCommands, std::memory_order_release);
-		sGetResolutionFrom.store(static_cast<int>(settings.getResolutionFrom), std::memory_order_release);
+		const int prevResFrom = sGetResolutionFrom.exchange(
+			static_cast<int>(settings.getResolutionFrom), std::memory_order_acq_rel);
+		if (prevResFrom != static_cast<int>(settings.getResolutionFrom)) {
+			sOverrideResWidth.store(0, std::memory_order_release);
+			sOverrideResHeight.store(0, std::memory_order_release);
+		}
 		sHideCursor.store(settings.hideCursor, std::memory_order_release);
 		sUpscaling.store(settings.upscaling, std::memory_order_release);
 		sUpscaleMode.store(settings.upscaleMode, std::memory_order_release);
@@ -171,12 +176,28 @@ public:
 		}
 	}
 
-	static void RecordDepthStencilResolution(UINT width, UINT height)
+	static bool CouldBePossibleResolution(UINT width, UINT height)
 	{
-		if (GetResolutionFrom() == DX12GetResolutionFrom::DepthStencil && width > 0 && height > 0) {
+		// DX11 parity (HackerDevice.cpp::heuristic_could_be_possible_resolution):
+		// exclude tiny targets, square shadow/cube maps, and 4:1 ultra shadow maps.
+		if (width < 640 || height < 480)
+			return false;
+		if (width == height)
+			return false;
+		if (static_cast<UINT64>(width) == static_cast<UINT64>(height) * 4ull)
+			return false;
+		return true;
+	}
+
+	static bool RecordDepthStencilResolution(UINT width, UINT height)
+	{
+		if (GetResolutionFrom() == DX12GetResolutionFrom::DepthStencil &&
+			CouldBePossibleResolution(width, height)) {
 			sOverrideResWidth.store(width, std::memory_order_release);
 			sOverrideResHeight.store(height, std::memory_order_release);
+			return true;
 		}
+		return false;
 	}
 
 	static bool TryGetOverrideResolution(UINT *width, UINT *height)

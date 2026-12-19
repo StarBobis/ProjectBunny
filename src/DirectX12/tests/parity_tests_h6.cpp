@@ -1618,6 +1618,9 @@ void TestH6cResourcesHashingTrackingParity(IDXGIFactory4 *factory, ID3D12Device 
 
 	// --- 1. Resolution-relative texture desc hashing ('SRES', 'SR*2', 'SR*4', 'SR*8', 'SR/2') & texture_hash=0 3D truncation ---
 	{
+		DX12DeviceSettings sresCfg{};
+		sresCfg.getResolutionFrom = DX12GetResolutionFrom::SwapChain;
+		DX12DeviceConfig::Apply(sresCfg);
 		D3D12_RESOURCE_DESC d2a{};
 		d2a.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
 		d2a.Width = 1280;
@@ -1702,6 +1705,7 @@ void TestH6cResourcesHashingTrackingParity(IDXGIFactory4 *factory, ID3D12Device 
 		H6Require(DX12TextureHashUtils::Texture3DTopMipHashFromSlices(d3Small, volB.data(), 16, 64, 16, 4, &h3v1b), "3D v1 B");
 		H6Require(h3v1a != h3v1b, "H6c texture_hash=1 3D accurate hash covers full volume");
 		DX12SetTextureHashVersion(savedHashVersion);
+		DX12DeviceConfig::Reset();
 	}
 
 	// --- 2. Creation-time exact-hash [TextureOverride*] (Format, Width, Height, multiply, Iteration, override_byte_width, deny_cpu_read) ---

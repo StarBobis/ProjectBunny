@@ -1475,7 +1475,8 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 				const UINT targetCount = BufferCount > 0 ? BufferCount : static_cast<UINT>(mFakeBackBuffers.size());
 				const DXGI_FORMAT targetFmt = NewFormat != DXGI_FORMAT_UNKNOWN ? NewFormat : mFakeFormat;
 				const HRESULT hr = RecreateFakeBackBuffers(targetCount, effectiveW, effectiveH, targetFmt);
-				if (SUCCEEDED(hr) && effectiveW > 0 && effectiveH > 0)
+				if (SUCCEEDED(hr) && effectiveW > 0 && effectiveH > 0 &&
+					DX12DeviceConfig::GetResolutionFrom() != DX12GetResolutionFrom::DepthStencil)
 					DX12SetTextureMatchResolution(effectiveW, effectiveH);
 				return hr;
 			}
@@ -1810,7 +1811,8 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 				const UINT targetCount = BufferCount > 0 ? BufferCount : static_cast<UINT>(mFakeBackBuffers.size());
 				const DXGI_FORMAT targetFmt = Format != DXGI_FORMAT_UNKNOWN ? Format : mFakeFormat;
 				hr = RecreateFakeBackBuffers(targetCount, effectiveW, effectiveH, targetFmt);
-				if (SUCCEEDED(hr) && effectiveW > 0 && effectiveH > 0)
+				if (SUCCEEDED(hr) && effectiveW > 0 && effectiveH > 0 &&
+					DX12DeviceConfig::GetResolutionFrom() != DX12GetResolutionFrom::DepthStencil)
 					DX12SetTextureMatchResolution(effectiveW, effectiveH);
 				swapChain3->Release();
 				return hr;

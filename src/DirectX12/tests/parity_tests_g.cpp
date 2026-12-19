@@ -554,12 +554,12 @@ void TestG2DeviceControlsParity(IDXGIFactory4 *factory, ID3D12Device *device)
 			"G2 toggle_full_screen hotkey flipped full_screen -1 -> 1");
 		DX12UiActions::PollKeyboard([](int) { return false; }, 10300);
 
-		// get_resolution_from = depth_stencil updates resolution on CreateDepthStencilView.
+		// get_resolution_from = depth_stencil updates resolution on valid rectangular depth-stencil creation/DSV (>= 640x480).
 		D3D12_HEAP_PROPERTIES hp{ D3D12_HEAP_TYPE_DEFAULT };
 		D3D12_RESOURCE_DESC dsDesc{};
 		dsDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-		dsDesc.Width = 80;
-		dsDesc.Height = 60;
+		dsDesc.Width = 800;
+		dsDesc.Height = 600;
 		dsDesc.DepthOrArraySize = 1;
 		dsDesc.MipLevels = 1;
 		dsDesc.Format = DXGI_FORMAT_D32_FLOAT;
@@ -574,8 +574,8 @@ void TestG2DeviceControlsParity(IDXGIFactory4 *factory, ID3D12Device *device)
 		GapCheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&dsvHeapDesc, IID_PPV_ARGS(&dsvHeap)), "G2 create DSV heap");
 		ctx.wrappedDevice->CreateDepthStencilView(dsTex.Get(), nullptr, dsvHeap->GetCPUDescriptorHandleForHeapStart());
 		UINT ovW = 0, ovH = 0;
-		GapRequire(DX12DeviceConfig::TryGetOverrideResolution(&ovW, &ovH) && ovW == 80 && ovH == 60,
-			"G2 CreateDepthStencilView published 80x60 override resolution");
+		GapRequire(DX12DeviceConfig::TryGetOverrideResolution(&ovW, &ovH) && ovW == 800 && ovH == 600,
+			"G2 CreateDepthStencilView published 800x600 override resolution");
 	}
 
 	// 2. Forced width/height + allow_windowcommands + get_resolution_from = swap_chain on CreateSwapChainForHwnd.

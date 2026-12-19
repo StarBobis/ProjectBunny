@@ -34,7 +34,8 @@ public:
 			// identity under the lock before publishing its new dimensions.
 			IUnknown *identity = GetSwapChainIdentity(swapChain);
 			AcquireSRWLockShared(&PrimarySwapChainLock);
-			if (PrimarySwapChainIdentity == identity)
+			if (PrimarySwapChainIdentity == identity &&
+				DX12DeviceConfig::GetResolutionFrom() != DX12GetResolutionFrom::DepthStencil)
 				DX12SetTextureMatchResolution(desc.BufferDesc.Width, desc.BufferDesc.Height);
 			ReleaseSRWLockShared(&PrimarySwapChainLock);
 		}

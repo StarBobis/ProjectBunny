@@ -13315,6 +13315,226 @@ void TestH742PresentPreKeyPresetOrderParity(IDXGIFactory4 *factory, ID3D12Device
 	std::printf("PASS parity-h7-42-present-pre-key-preset-order\n");
 }
 
+void TestH743GetResolutionFromParity(IDXGIFactory4 *factory, ID3D12Device *device)
+{
+	std::error_code ec;
+	const std::filesystem::path dir =
+		std::filesystem::temp_directory_path() / L"projectbunny_h7_43_get_resolution_from";
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	const UINT64 savedRes = DX12GetTextureMatchResolution();
+	DX12DeviceConfig::Reset();
+	DX12SetTextureMatchResolution(0, 0);
+
+	H7GpuContext ctx(device);
+	ComPtr<IDXGIFactory4> wrappedFactory;
+	{
+		ComPtr<IDXGIFactory4> raw = factory;
+		void *ptr = raw.Detach();
+		H7Require(DX12Wrapper::WrapDXGIFactoryResult(__uuidof(IDXGIFactory4), &ptr), "H7-43 wrap DXGI factory");
+		wrappedFactory.Attach(static_cast<IDXGIFactory4 *>(ptr));
+	}
+
+	// Part 1: AdjustForConstResolution ('SRES' / 'SR*2' / 'SR/2') is GATED on get_resolution_from != Invalid
+	{
+		D3D12_RESOURCE_DESC d720{};
+		d720.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+		d720.Width = 1280;
+		d720.Height = 720;
+		d720.DepthOrArraySize = 1;
+		d720.MipLevels = 1;
+		d720.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		d720.SampleDesc.Count = 1;
+		d720.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+
+		D3D12_RESOURCE_DESC d1080 = d720;
+		d1080.Width = 1920;
+		d1080.Height = 1080;
+
+		D3D12_RESOURCE_DESC d3_720 = d720;
+		d3_720.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+		d3_720.DepthOrArraySize = 4;
+		d3_720.Flags = D3D12_RESOURCE_FLAG_NONE;
+		D3D12_RESOURCE_DESC d3_1080 = d3_720;
+		d3_1080.Width = 1920;
+		d3_1080.Height = 1080;
+
+		// With get_resolution_from unset (Invalid), even when texture match resolution is set, SRES MUST NOT trigger.
+		DX12SetTextureMatchResolution(1280, 720);
+		const uint32_t noOptIn2D_720 = DX12TextureHashUtils::Dx11StyleTexture2DDescHash(d720, 0);
+		const uint32_t noOptIn3D_720 = DX12TextureHashUtils::Dx11StyleTexture3DDescHash(d3_720, 0);
+		DX12SetTextureMatchResolution(1920, 1080);
+		const uint32_t noOptIn2D_1080 = DX12TextureHashUtils::Dx11StyleTexture2DDescHash(d1080, 0);
+		const uint32_t noOptIn3D_1080 = DX12TextureHashUtils::Dx11StyleTexture3DDescHash(d3_1080, 0);
+		H7Require(noOptIn2D_720 != noOptIn2D_1080,
+			"H7-43 Part 1 2D desc hash does NOT apply SRES when get_resolution_from is unset");
+		H7Require(noOptIn3D_720 != noOptIn3D_1080,
+			"H7-43 Part 1 3D desc hash does NOT apply SRES when get_resolution_from is unset");
+
+		// With get_resolution_from = swap_chain, SRES DOES trigger and normalizes 720p == 1080p!
+		DX12DeviceSettings scCfg{};
+		scCfg.getResolutionFrom = DX12GetResolutionFrom::SwapChain;
+		DX12DeviceConfig::Apply(scCfg);
+		DX12SetTextureMatchResolution(1280, 720);
+		const uint32_t optIn2D_720 = DX12TextureHashUtils::Dx11StyleTexture2DDescHash(d720, 0);
+		DX12SetTextureMatchResolution(1920, 1080);
+		const uint32_t optIn2D_1080 = DX12TextureHashUtils::Dx11StyleTexture2DDescHash(d1080, 0);
+		H7Require(optIn2D_720 == optIn2D_1080 && optIn2D_720 != noOptIn2D_720,
+			"H7-43 Part 1 get_resolution_from = swap_chain enables SRES normalization");
+		DX12DeviceConfig::Reset();
+	}
+
+	// Part 2: heuristic_could_be_possible_resolution + CreateCommittedResource & DSV + SwapChain non-clobber
+	{
+		const std::filesystem::path iniPath = dir / L"d3dx_depth_res.ini";
+		WriteH7TextFile(iniPath,
+			"[Device]\n"
+			"get_resolution_from = depth_stencil\n");
+		LoadH7Ini(iniPath, "H7-43 Part 2 load depth_stencil INI");
+
+		// Unit checks on heuristic predicate
+		H7Require(!DX12DeviceConfig::CouldBePossibleResolution(80, 60), "H7-43 rejects < 640x480");
+		H7Require(!DX12DeviceConfig::CouldBePossibleResolution(639, 480), "H7-43 rejects width < 640");
+		H7Require(!DX12DeviceConfig::CouldBePossibleResolution(640, 479), "H7-43 rejects height < 480");
+		H7Require(!DX12DeviceConfig::CouldBePossibleResolution(1024, 1024), "H7-43 rejects square shadow map");
+		H7Require(!DX12DeviceConfig::CouldBePossibleResolution(16384, 4096), "H7-43 rejects 4:1 ultra shadow map");
+		H7Require(!DX12DeviceConfig::CouldBePossibleResolution(2560, 640), "H7-43 rejects any width == height * 4");
+		H7Require(DX12DeviceConfig::CouldBePossibleResolution(640, 480), "H7-43 accepts 640x480");
+		H7Require(DX12DeviceConfig::CouldBePossibleResolution(1280, 720), "H7-43 accepts 1280x720");
+		H7Require(DX12DeviceConfig::CouldBePossibleResolution(1920, 1080), "H7-43 accepts 1920x1080");
+
+		D3D12_DESCRIPTOR_HEAP_DESC dsvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+		ComPtr<ID3D12DescriptorHeap> dsvHeap;
+		H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&dsvHd, IID_PPV_ARGS(&dsvHeap)), "H7-43 create DSV heap");
+		const auto dsvCpu = dsvHeap->GetCPUDescriptorHandleForHeapStart();
+
+		auto createDepthTex = [&](UINT w, UINT h, bool createView) {
+			D3D12_HEAP_PROPERTIES hp{ D3D12_HEAP_TYPE_DEFAULT };
+			D3D12_RESOURCE_DESC rd{};
+			rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+			rd.Width = w;
+			rd.Height = h;
+			rd.DepthOrArraySize = 1;
+			rd.MipLevels = 1;
+			rd.Format = DXGI_FORMAT_D32_FLOAT;
+			rd.SampleDesc.Count = 1;
+			rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+			ComPtr<ID3D12Resource> tex;
+			H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+				D3D12_RESOURCE_STATE_DEPTH_WRITE, nullptr, IID_PPV_ARGS(&tex)), "H7-43 create depth tex");
+			if (createView)
+				ctx.wrappedDevice->CreateDepthStencilView(tex.Get(), nullptr, dsvCpu);
+			return tex;
+		};
+
+		// Before any valid depth stencil exists, tiny/square/4:1 depth buffers MUST NOT set resolution!
+		DX12SetTextureMatchResolution(0, 0);
+		auto tinyDs = createDepthTex(80, 60, true);
+		auto sqDs = createDepthTex(1024, 1024, true);
+		auto wide4x1Ds = createDepthTex(2560, 640, true);
+		UINT ovW = 0, ovH = 0;
+		H7Require(!DX12DeviceConfig::TryGetOverrideResolution(&ovW, &ovH),
+			"H7-43 Part 2 rejected tiny (80x60), square (1024x1024), and 4:1 (2560x640) depth buffers");
+		H7Require(DX12GetTextureMatchResolution() == 0,
+			"H7-43 Part 2 invalid depth buffers did not pollute DX12GetTextureMatchResolution");
+
+		// Creating a 1280x720 depth texture WITHOUT even creating a DSV yet sets resolution immediately (matching DX11 CreateTexture2D)!
+		auto ds720 = createDepthTex(1280, 720, false);
+		H7Require(DX12DeviceConfig::TryGetOverrideResolution(&ovW, &ovH) && ovW == 1280 && ovH == 720,
+			"H7-43 Part 2 CreateCommittedResource(ALLOW_DEPTH_STENCIL) recorded valid 1280x720 resolution");
+		H7Require(DX12GetTextureMatchResolution() == ((UINT64(1280) << 32) | 720u),
+			"H7-43 Part 2 CreateCommittedResource published 1280x720 to DX12GetTextureMatchResolution");
+
+		// Subsequent square shadow map DSV MUST NOT clobber 1280x720!
+		auto sqDs2 = createDepthTex(2048, 2048, true);
+		H7Require(DX12DeviceConfig::TryGetOverrideResolution(&ovW, &ovH) && ovW == 1280 && ovH == 720,
+			"H7-43 Part 2 subsequent 2048x2048 square shadow map did not clobber 1280x720");
+		H7Require(DX12GetTextureMatchResolution() == ((UINT64(1280) << 32) | 720u),
+			"H7-43 Part 2 subsequent square shadow map did not clobber texture match resolution");
+
+		// SwapChain creation, Present, ResizeBuffers, and ResizeBuffers1 MUST NOT clobber depth_stencil resolution!
+		WNDCLASSW wc{};
+		wc.lpfnWndProc = DefWindowProcW;
+		wc.hInstance = GetModuleHandleW(nullptr);
+		wc.lpszClassName = L"ProjectBunnyH743DepthResWnd";
+		RegisterClassW(&wc);
+		HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"H743", WS_POPUP, 0, 0, 64, 64,
+			nullptr, nullptr, wc.hInstance, nullptr);
+		H7Require(hwnd != nullptr, "H7-43 create HWND");
+
+		DXGI_SWAP_CHAIN_DESC1 scDesc{};
+		scDesc.Width = 64;
+		scDesc.Height = 64;
+		scDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		scDesc.SampleDesc.Count = 1;
+		scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+		scDesc.BufferCount = 2;
+		scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+
+		ComPtr<IDXGISwapChain1> sc1;
+		H7CheckHr(wrappedFactory->CreateSwapChainForHwnd(ctx.queue.Get(), hwnd, &scDesc, nullptr, nullptr, &sc1),
+			"H7-43 CreateSwapChainForHwnd");
+		ComPtr<IDXGISwapChain3> sc3;
+		H7CheckHr(sc1.As(&sc3), "H7-43 QI IDXGISwapChain3");
+		IDXGISwapChain *nativeSc = reinterpret_cast<IDXGISwapChain *>(DX12Wrapper::Unwrap(sc3.Get()));
+
+		H7CheckHr(sc3->Present(0, 0), "H7-43 Present");
+		ctx.WaitIdle();
+		H7Require(DX12GetTextureMatchResolution() == ((UINT64(1280) << 32) | 720u),
+			"H7-43 Part 2 SwapChain creation & Present did not clobber depth_stencil 1280x720");
+		H7CheckHr(sc3->ResizeBuffers(2, 96, 48, DXGI_FORMAT_R8G8B8A8_UNORM, 0), "H7-43 ResizeBuffers");
+		H7Require(DX12GetTextureMatchResolution() == ((UINT64(1280) << 32) | 720u),
+			"H7-43 Part 2 ResizeBuffers did not clobber depth_stencil 1280x720");
+		UINT masks[2] = { 1, 1 };
+		IUnknown *queues[2] = { ctx.queue.Get(), ctx.queue.Get() };
+		H7CheckHr(sc3->ResizeBuffers1(2, 128, 64, DXGI_FORMAT_R8G8B8A8_UNORM, 0, masks, queues), "H7-43 ResizeBuffers1");
+		H7Require(DX12GetTextureMatchResolution() == ((UINT64(1280) << 32) | 720u),
+			"H7-43 Part 2 ResizeBuffers1 did not clobber depth_stencil 1280x720");
+		H7Require(DX12DeviceConfig::TryGetOverrideResolution(&ovW, &ovH) && ovW == 1280 && ovH == 720,
+			"H7-43 Part 2 TryGetOverrideResolution still 1280x720 after SwapChain resize");
+
+		// Verify depth_stencil resolution drives SRES desc hashing!
+		D3D12_RESOURCE_DESC rt720{};
+		rt720.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+		rt720.Width = 1280;
+		rt720.Height = 720;
+		rt720.DepthOrArraySize = 1;
+		rt720.MipLevels = 1;
+		rt720.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		rt720.SampleDesc.Count = 1;
+		rt720.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+		const uint32_t sresFromDs720 = DX12TextureHashUtils::Dx11StyleTexture2DDescHash(rt720, 0);
+
+		auto ds1080 = createDepthTex(1920, 1080, true);
+		H7Require(DX12DeviceConfig::TryGetOverrideResolution(&ovW, &ovH) && ovW == 1920 && ovH == 1080,
+			"H7-43 Part 2 valid 1920x1080 depth buffer updated resolution");
+		D3D12_RESOURCE_DESC rt1080 = rt720;
+		rt1080.Width = 1920;
+		rt1080.Height = 1080;
+		const uint32_t sresFromDs1080 = DX12TextureHashUtils::Dx11StyleTexture2DDescHash(rt1080, 0);
+		H7Require(sresFromDs720 == sresFromDs1080,
+			"H7-43 Part 2 depth_stencil resolution drives consistent SRES desc hashes across 720p & 1080p");
+
+		ctx.WaitIdle();
+		DXGIHookRuntime::ForgetSwapChain(nativeSc);
+		sc3.Reset();
+		sc1.Reset();
+		DestroyWindow(hwnd);
+		UnregisterClassW(wc.lpszClassName, wc.hInstance);
+	}
+
+	ctx.WaitIdle();
+	ctx.DumpDebugMessages();
+	H7Require(ctx.debugErrorCount == 0, "H7-43 WARP parity test had 0 debug errors");
+	DX12DeviceConfig::Reset();
+	DX12SetTextureMatchResolution(static_cast<UINT>(savedRes >> 32), static_cast<UINT>(savedRes & 0xFFFFFFFFu));
+	ReloadEmptyH7Ini(dir);
+	DX12HotPathState::Update();
+	std::filesystem::remove_all(dir, ec);
+	std::printf("PASS parity-h7-43-get-resolution-from-parity\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -13526,6 +13746,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-42-present-pre-key-preset-order") == 0) {
 		TestH742PresentPreKeyPresetOrderParity(factory, device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-43-get-resolution-from-parity") == 0) {
+		TestH743GetResolutionFromParity(factory, device);
 		return true;
 	}
 	return false;

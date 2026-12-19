@@ -80,6 +80,12 @@ const D3D12_RESOURCE_DESC *DX12ResourceTrackerHookRuntime::PrepareResourceDescFo
 		*clearValueOut = inClearValue;
 	if (preparedOut)
 		*preparedOut = {};
+	if (desc && desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+		(desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0 &&
+		desc->Width <= UINT_MAX &&
+		DX12DeviceConfig::RecordDepthStencilResolution(static_cast<UINT>(desc->Width), desc->Height)) {
+		DX12SetTextureMatchResolution(static_cast<UINT>(desc->Width), desc->Height);
+	}
 	if (!desc || !storage || !DX12HasCreationResourceOverrides())
 		return desc;
 	*storage = *desc;
@@ -113,6 +119,12 @@ const D3D12_RESOURCE_DESC1 *DX12ResourceTrackerHookRuntime::PrepareResourceDesc1
 		*clearValueOut = inClearValue;
 	if (preparedOut)
 		*preparedOut = {};
+	if (desc && desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+		(desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0 &&
+		desc->Width <= UINT_MAX &&
+		DX12DeviceConfig::RecordDepthStencilResolution(static_cast<UINT>(desc->Width), desc->Height)) {
+		DX12SetTextureMatchResolution(static_cast<UINT>(desc->Width), desc->Height);
+	}
 	if (!desc || !storage || !DX12HasCreationResourceOverrides())
 		return desc;
 	*storage = *desc;

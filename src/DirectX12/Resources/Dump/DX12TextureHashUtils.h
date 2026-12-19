@@ -487,9 +487,20 @@ public:
 	{
 		if (!hashWidth || !hashHeight)
 			return;
-		const UINT64 resolution = DX12GetTextureMatchResolution();
-		const UINT64 resWidth = static_cast<UINT>(resolution >> 32);
-		const UINT64 resHeight = static_cast<UINT>(resolution & 0xFFFFFFFFu);
+		const DX12GetResolutionFrom source = DX12DeviceConfig::GetResolutionFrom();
+		if (source == DX12GetResolutionFrom::Invalid)
+			return;
+		UINT resWidthU = 0;
+		UINT resHeightU = 0;
+		if (!DX12DeviceConfig::TryGetOverrideResolution(&resWidthU, &resHeightU)) {
+			if (source != DX12GetResolutionFrom::SwapChain)
+				return;
+			const UINT64 resolution = DX12GetTextureMatchResolution();
+			resWidthU = static_cast<UINT>(resolution >> 32);
+			resHeightU = static_cast<UINT>(resolution & 0xFFFFFFFFu);
+		}
+		const UINT64 resWidth = resWidthU;
+		const UINT64 resHeight = resHeightU;
 		if (!resWidth || !resHeight)
 			return;
 		const UINT64 width = *hashWidth;
