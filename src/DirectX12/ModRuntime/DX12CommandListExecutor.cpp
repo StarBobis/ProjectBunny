@@ -423,7 +423,8 @@ void DX12ModBeginFrame(IDXGISwapChain *swapChain, const std::optional<DX12FrameI
 	// Frame-variable collection (window/cursor snapshot + ~20 global writes
 	// per frame) only matters when command lists can actually read the
 	// variables; skip the whole snapshot when the mod has none.
-	if (!keysProcessed && (gHasCommandLists.load(std::memory_order_relaxed) || gHasKeyBindings.load(std::memory_order_relaxed)))
+	if ((!keysProcessed || (!gHasKeyBindings.load(std::memory_order_relaxed) && !DX12ModHasPresets())) &&
+		(gHasCommandLists.load(std::memory_order_relaxed) || gHasKeyBindings.load(std::memory_order_relaxed)))
 		DX12VmFrameVariablesUtils::UpdateForSwapChain(swapChain);
 	MarkFrameBoundaryStage("key_bindings");
 	if (!keysProcessed)

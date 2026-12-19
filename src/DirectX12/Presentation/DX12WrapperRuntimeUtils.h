@@ -18,25 +18,23 @@
 class DX12WrapperRuntimeUtils
 {
 public:
-	// DX11 consumes presets after input callbacks but before [Present] pre.
-	// Configurations without presets retain the existing input sampling point.
+	// DX11 runs [Present] pre before dispatching input ([Key*]) and updating [Preset*]
+	// transitions (HackerDXGI.cpp: present_command_list -> DispatchInputEvents ->
+	// UpdatePresets -> UpdateTransitions -> overlay -> Present -> post_present_command_list).
 	static bool RunPresentPre(IDXGISwapChain *swapChain, DX12PresentCall &call,
 		std::optional<DX12FrameInput> &input, bool &keysProcessed)
 	{
-		keysProcessed = DX12ModHasPresets();
+		const bool hasPresets = DX12ModHasPresets();
 		// A mixed [Present] has already run its caller on a game draw. Sample
 		// its signals together with the elements that actually reach the queue.
-		call.settlePresetsAfterOverlay = keysProcessed && DX12ModHasDrawTriggeredPresentPresets();
-		if (keysProcessed) {
-			input = DXGIHookRuntime::ConsumeUiActionsForFrame(swapChain);
-			if (call.settlePresetsAfterOverlay)
-				DX12ModCaptureFrameKeyboard(input);
-			else
-				DX12ModProcessIdleFrameKeys(swapChain, input);
-		}
+		call.settlePresetsAfterOverlay = hasPresets && DX12ModHasDrawTriggeredPresentPresets();
 		const bool composed = DX12ModRunPresentPhase(swapChain, call, false);
-		if (!keysProcessed)
-			input = DXGIHookRuntime::ConsumeUiActionsForFrame(swapChain);
+		input = DXGIHookRuntime::ConsumeUiActionsForFrame(swapChain);
+		if (call.settlePresetsAfterOverlay)
+			DX12ModCaptureFrameKeyboard(input);
+		else
+			DX12ModProcessIdleFrameKeys(swapChain, input);
+		keysProcessed = true;
 		return composed;
 	}
 

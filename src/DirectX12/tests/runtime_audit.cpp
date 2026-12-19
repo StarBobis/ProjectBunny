@@ -4152,25 +4152,28 @@ void TestKeyCyclesOnPresent(IDXGISwapChain1 *chain)
 	}
 	std::filesystem::remove(namespaced);
 	std::filesystem::remove(other);
-	std::ofstream(root) << "[Constants]\nglobal $tone=2\nglobal $seen=0\nglobal $shader_calls=0\n"
+	std::ofstream(root) << "[Constants]\nglobal $tone=2\nglobal $seen=0\nglobal $post_seen=0\nglobal $shader_calls=0\n"
 		"global $key_target=4\n$key_target=40\nx0=3\n"
 		"[KeyTone]\nkey=XB2_A\ntype=hold\n$tone=5\nX=$key_target+1\nrun=CommandListTone\n"
 		"[CommandListTone]\npreset=Tone\nrun=CustomShaderOnce\n[PresetTone]\n$tone=9\nx00=7\nrun=CommandListTwice\n"
 		"[CommandListTwice]\nrun=CustomShaderOnce\nrun=CustomShaderOnce\n"
 		"[CustomShaderOnce]\nmax_executions_per_frame=1\n$shader_calls=$shader_calls+1\n"
-		"[Present]\n$seen=$tone\nrun=CustomShaderOnce\n";
+		"[Present]\n$seen=$tone\npost $post_seen=$tone\nrun=CustomShaderOnce\n";
 	Require(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::Initial, Source::Read),
 		"load overlapping Key and Preset on the WARP swap chain");
 	port.state.Gamepad.wButtons = XINPUT_GAMEPAD_A;
 	Check(chain->Present(0, 0));
-	Require(vm.Evaluate(L"$seen") == 9 && vm.Evaluate(L"x0") == 7 && vm.Evaluate(L"$shader_calls") == 1,
-		"a key, its preset callback and Present share one shader execution before the frame advances");
+	Require(vm.Evaluate(L"$seen") == 2 && vm.Evaluate(L"$post_seen") == 9 && vm.Evaluate(L"x0") == 7 &&
+		vm.Evaluate(L"$shader_calls") == 1,
+		"Present pre, a key and its preset callback share one shader execution before the frame advances");
 	Check(chain->Present(0, 0));
-	Require(vm.Evaluate(L"$seen") == 5 && vm.Evaluate(L"x0") == 5 && vm.Evaluate(L"$key_target") == 40,
+	Require(vm.Evaluate(L"$seen") == 9 && vm.Evaluate(L"$post_seen") == 5 && vm.Evaluate(L"x0") == 5 &&
+		vm.Evaluate(L"$key_target") == 40,
 		"preset release restores both held key targets, including the component evaluated before Constants");
 	port.state.Gamepad.wButtons = 0;
 	Check(chain->Present(0, 0));
-	Require(vm.Evaluate(L"$seen") == 2 && vm.Evaluate(L"x0") == 3, "the final Key owner restores the scalar and component");
+	Require(vm.Evaluate(L"$seen") == 5 && vm.Evaluate(L"$post_seen") == 2 && vm.Evaluate(L"x0") == 3,
+		"the final Key owner restores the scalar and component");
 	std::ofstream(root) << "[Constants]\n" << migoto::tests::keyAbortIni;
 	Require(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::Initial, Source::Read),
 		"load nested Key aborts on the WARP swap chain");
@@ -4952,10 +4955,11 @@ void TestDeferredGraphicsPresetSignals(ID3D12Device *device, ID3D12CommandQueue 
 	load(standalone);
 	Require(!DX12ModPresentReplacementPendingForCurrentPresent(), "the same shader can run on a standalone Present");
 	present();
-	Require(vm.Evaluate(L"$gate") == 0, "standalone Present signals after this frame's Preset sample");
+	Require(vm.Evaluate(L"$gate") == 7 && vm.Evaluate(L"$body") == 9 && vm.Evaluate(L"$wrong") == 0,
+		"standalone Present joins caller and submitted body before this frame's Preset sample");
 	present();
 	Require(vm.Evaluate(L"$gate") == 7 && vm.Evaluate(L"$body") == 9 && vm.Evaluate(L"$wrong") == 0,
-		"standalone Present joins caller and submitted body in the next Preset sample");
+		"standalone Present sustains caller and submitted body across the next Preset sample");
 	Drain(device, queue);
 	const std::array<UINT, 15> arguments{3,1,0,0,0, 3,0,0,0,0, 0,1,0,0,0};
 	const std::array<UINT, 3> indices{0,1,2};
@@ -5046,35 +5050,39 @@ void TestPresetsOnPresent(ID3D12Device *device, IDXGISwapChain1 *chain, IDXGISwa
 	Check(secondary->Present(0, 0));
 	Require(vm.Evaluate(L"$entered") == 0, "test and secondary presents do not consume pending preset signals");
 	frame(2);
-	Require(vm.Evaluate(L"$entered") == 2 && vm.Evaluate(L"$seen") == 7 && vm.Evaluate(L"$param_seen") == 9 &&
-		vm.Evaluate(L"$fixed") == 11, "two distinct commands activate before Present pre, after callbacks see the previous values");
+	Require(vm.Evaluate(L"$entered") == 2 && vm.Evaluate(L"$seen") == 2 && vm.Evaluate(L"$value") == 7 &&
+		vm.Evaluate(L"x31") == 9 && vm.Evaluate(L"$fixed") == 11,
+		"two distinct commands activate after Present pre, after callbacks see the previous values");
 	Vm::SetGlobal(L"$allow", 0);
 	frame(3);
-	Require(vm.Evaluate(L"$seen") == 7, "preset condition gates activation only");
+	Require(vm.Evaluate(L"$seen") == 7 && vm.Evaluate(L"$param_seen") == 9 && vm.Evaluate(L"$value") == 7,
+		"preset condition gates activation only");
 	frame(0);
-	Require(vm.Evaluate(L"$left") == 7 && vm.Evaluate(L"$seen") == 2 && vm.Evaluate(L"$param_seen") == 5,
+	Require(vm.Evaluate(L"$left") == 7 && vm.Evaluate(L"$value") == 2 && vm.Evaluate(L"x31") == 5,
 		"exclusion overrides both triggers and restores named and IniParams scalars");
 	frame(2);
-	Require(vm.Evaluate(L"$seen") == 2, "a failed activation condition consumes the current signals");
+	Require(vm.Evaluate(L"$seen") == 2 && vm.Evaluate(L"$param_seen") == 5 && vm.Evaluate(L"$value") == 2,
+		"a failed activation condition consumes the current signals");
 	Vm::SetGlobal(L"$allow", 1);
+	frame(1);
+	Require(vm.Evaluate(L"$value") == 7 && vm.Evaluate(L"x31") == 9,
+		"a fresh pair of triggers retries a condition that previously failed");
 	frame(0);
-	Require(vm.Evaluate(L"$seen") == 7, "a fresh pair of triggers retries a condition that previously failed");
 	frame(0);
-	frame(0);
-	Require(vm.Evaluate(L"$seen") == 7, "a release callback can supply distinct signals for the following frame");
+	Require(vm.Evaluate(L"$value") == 7, "a release callback can supply distinct signals for the following frame");
 	frame(2);
 	const auto missingConfig = dir / L"absent-preset-config.ini";
 	Require(!DX12ModRuntimeLoad(missingConfig.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload),
 		"a missing configuration rejects the attempted reload");
 	frame(0);
-	Require(vm.Evaluate(L"$seen") == 7, "a rejected reload preserves the active generation and pending preset signals");
+	Require(vm.Evaluate(L"$value") == 7, "a rejected reload preserves the active generation and pending preset signals");
 	const auto stale = gKeyCommandLists.at(L"commandlistcallback").post;
 	load(ini);
 	for (const auto &action : stale)
 		if (action.presetCommand)
 			action.presetCommand->Run();
 	frame(0);
-	Require(vm.Evaluate(L"$seen") == 2 && vm.Evaluate(L"$entered") == 0,
+	Require(vm.Evaluate(L"$seen") == 2 && vm.Evaluate(L"$value") == 2 && vm.Evaluate(L"$entered") == 0,
 		"reloading clears the old signals and old recordings cannot affect a new preset");
 	std::filesystem::remove(dir / L"preset-mod.ini");
 	load("global $caller_signal=0\nglobal $body_signal=0\n[PresetCallerSide]\n$caller_signal=5\n"
@@ -5368,7 +5376,6 @@ void TestPresentCommandLists(ID3D12Device *device, ID3D12CommandQueue *queue, ID
 		"Present pre initializes the same local once its condition opens");
 
 	load(std::string(lateChildFixture) + "[PresetLate]\nrun=CommandListParent\n[Present]\nif !$gate\npreset=Late\nendif\n");
-	Check(chain->Present(0, 0));
 	Check(chain->Present(0, 0));
 	Require(vm.Evaluate(L"$gate") == 1 && vm.Evaluate(L"$entered") == 0 && vm.Evaluate(L"$seen") == -1,
 		"preset activation only runs the parent pre phase");

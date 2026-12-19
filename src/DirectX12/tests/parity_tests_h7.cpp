@@ -13155,6 +13155,166 @@ void main(uint3 id : SV_DispatchThreadID) {
 	std::printf("PASS parity-h7-41-execute-indirect-this-and-reflection\n");
 }
 
+void TestH742PresentPreKeyPresetOrderParity(IDXGIFactory4 *factory, ID3D12Device *device)
+{
+	std::error_code ec;
+	const std::filesystem::path dir =
+		std::filesystem::temp_directory_path() / L"projectbunny_h7_42_present_order";
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	H7GpuContext ctx(device);
+	ComPtr<IDXGIFactory4> wrappedFactory;
+	{
+		ComPtr<IDXGIFactory4> raw = factory;
+		void *ptr = raw.Detach();
+		H7Require(DX12Wrapper::WrapDXGIFactoryResult(__uuidof(IDXGIFactory4), &ptr), "H7-42 wrap DXGI factory");
+		wrappedFactory.Attach(static_cast<IDXGIFactory4 *>(ptr));
+	}
+
+	WNDCLASSW wc{};
+	wc.lpfnWndProc = DefWindowProcW;
+	wc.hInstance = GetModuleHandleW(nullptr);
+	wc.lpszClassName = L"ProjectBunnyH742PresentOrderWnd";
+	RegisterClassW(&wc);
+	HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"H742", WS_POPUP, 0, 0, 64, 64,
+		nullptr, nullptr, wc.hInstance, nullptr);
+	H7Require(hwnd != nullptr, "H7-42 create HWND");
+
+	DXGI_SWAP_CHAIN_DESC1 scDesc{};
+	scDesc.Width = 64;
+	scDesc.Height = 64;
+	scDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	scDesc.SampleDesc.Count = 1;
+	scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+	scDesc.BufferCount = 2;
+	scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+
+	ComPtr<IDXGISwapChain1> sc1;
+	H7CheckHr(wrappedFactory->CreateSwapChainForHwnd(ctx.queue.Get(), hwnd, &scDesc, nullptr, nullptr, &sc1),
+		"H7-42 CreateSwapChainForHwnd");
+	ComPtr<IDXGISwapChain3> sc3;
+	H7CheckHr(sc1.As(&sc3), "H7-42 QI IDXGISwapChain3");
+	IDXGISwapChain *nativeSc = reinterpret_cast<IDXGISwapChain *>(DX12Wrapper::Unwrap(sc3.Get()));
+	DX12RuntimeState::SetActiveSwapChain(nativeSc);
+
+	// Part 1: Real SwapChain::Present(0,0): [Present] pre signals preset -> [Preset] settles on SAME frame BEFORE Present() -> [Present] post sees it!
+	{
+		const std::filesystem::path iniPath = dir / L"d3dx_part1.ini";
+		WriteH7TextFile(iniPath,
+			"[Constants]\n"
+			"global $seq = 0\n"
+			"global $signal_preset = 1\n"
+			"global $preset_val = 0\n"
+			"global $post_saw_preset = 0\n"
+			"[CommandListPresetStep]\n"
+			"$seq = $seq * 10 + 3\n"
+			"[PresetOrderPreset]\n"
+			"$preset_val = 77\n"
+			"run = CommandListPresetStep\n"
+			"[Present]\n"
+			"$seq = $seq * 10 + 1\n"
+			"if $signal_preset == 1\n"
+			"  preset = OrderPreset\n"
+			"endif\n"
+			"post $post_saw_preset = $preset_val\n"
+			"post $seq = $seq * 10 + 4\n");
+		LoadH7Ini(iniPath, "H7-42 Part 1 load INI");
+		DX12HotPathState::Update();
+
+		// Frame 1: Present pre (1) -> PresetOrderPreset (3) -> Present -> Present post (4) => seq == 134
+		H7CheckHr(sc3->Present(0, 0), "H7-42 Part 1 Present frame 1");
+		MigotoCommandVmUtils::State vm;
+		H7Require(vm.Evaluate(L"$preset_val") == 77.0, "H7-42 Part 1 PresetOrderPreset activated on SAME frame as [Present] pre signal");
+		H7Require(vm.Evaluate(L"$post_saw_preset") == 77.0, "H7-42 Part 1 [Present] post observed preset activated before Present()");
+		H7Require(vm.Evaluate(L"$seq") == 134.0, "H7-42 Part 1 execution order was [Present] pre (1) -> [Preset] (3) -> [Present] post (4)");
+
+		// Frame 2: Stop signaling preset -> PresetOrderPreset deactivates on same frame before post!
+		MigotoCommandVmUtils::SetGlobal(L"$seq", 0.0);
+		MigotoCommandVmUtils::SetGlobal(L"$signal_preset", 0.0);
+		H7CheckHr(sc3->Present(0, 0), "H7-42 Part 1 Present frame 2");
+		H7Require(vm.Evaluate(L"$preset_val") == 0.0, "H7-42 Part 1 PresetOrderPreset deactivated on Frame 2");
+		H7Require(vm.Evaluate(L"$post_saw_preset") == 0.0, "H7-42 Part 1 [Present] post saw deactivated preset on Frame 2");
+		H7Require(vm.Evaluate(L"$seq") == 14.0, "H7-42 Part 1 Frame 2 order was [Present] pre (1) -> [Present] post (4)");
+	}
+
+	// Part 2: [Present] pre sets $key_gate -> [KeyOrder] checks condition=$key_gate & signals [PresetAfterKey] -> [Present] post!
+	{
+		const std::filesystem::path iniPath = dir / L"d3dx_part2.ini";
+		WriteH7TextFile(iniPath,
+			"[Constants]\n"
+			"global $seq = 0\n"
+			"global $key_gate = 0\n"
+			"global $key_fired = 0\n"
+			"global $preset_after_key = 0\n"
+			"[CommandListKeyStep]\n"
+			"$seq = $seq * 10 + 2\n"
+			"preset = AfterKey\n"
+			"[CommandListPresetStep2]\n"
+			"$seq = $seq * 10 + 3\n"
+			"[PresetAfterKey]\n"
+			"$preset_after_key = 99\n"
+			"run = CommandListPresetStep2\n"
+			"[KeyOrder]\n"
+			"key = F24\n"
+			"condition = $key_gate == 1\n"
+			"$key_fired = 1\n"
+			"run = CommandListKeyStep\n"
+			"[Present]\n"
+			"$key_gate = 1\n"
+			"$seq = $seq * 10 + 1\n"
+			"post $seq = $seq * 10 + 4\n");
+		LoadH7Ini(iniPath, "H7-42 Part 2 load INI");
+		DX12HotPathState::Update();
+
+		// Prime key state as released, then run exact Present sequence with F24 pressed:
+		DX12PresentCall call;
+		std::optional<DX12FrameInput> released(std::in_place);
+		released->generation = DX12ModGetReloadGenerationFast();
+		released->keyboard.emplace();
+		released->keyboard->tick = GetTickCount64();
+		DX12ModProcessIdleFrameKeys(nativeSc, released);
+
+		MigotoCommandVmUtils::SetGlobal(L"$seq", 0.0);
+		MigotoCommandVmUtils::SetGlobal(L"$key_gate", 0.0);
+		DX12ModRunPresentPhase(nativeSc, call, false); // [Present] pre -> sets $key_gate=1, $seq=1
+		std::optional<DX12FrameInput> pressed(std::in_place);
+		pressed->generation = DX12ModGetReloadGenerationFast();
+		pressed->keyboard.emplace();
+		pressed->keyboard->tick = GetTickCount64() + 50;
+		pressed->keyboard->down.set(VK_F24, true);
+		DX12ModProcessIdleFrameKeys(nativeSc, pressed); // [KeyOrder] (2) -> [PresetAfterKey] (3)
+		DX12ModRunPresentPhase(nativeSc, call, true);  // [Present] post (4)
+
+		MigotoCommandVmUtils::State vm;
+		H7Require(vm.Evaluate(L"$key_fired") == 1.0, "H7-42 Part 2 [KeyOrder] saw $key_gate=1 set by [Present] pre");
+		H7Require(vm.Evaluate(L"$preset_after_key") == 99.0, "H7-42 Part 2 [PresetAfterKey] activated after [KeyOrder]");
+		H7Require(vm.Evaluate(L"$seq") == 1234.0, "H7-42 Part 2 order was [Present] pre (1) -> [Key] (2) -> [Preset] (3) -> [Present] post (4)");
+
+		// Verify RunPresentPre itself executes [Present] pre BEFORE settling keys/presets and marks keysProcessed=true
+		MigotoCommandVmUtils::SetGlobal(L"$seq", 0.0);
+		std::optional<DX12FrameInput> runInput;
+		bool keysProcessed = false;
+		DX12PresentCall runCall;
+		DX12WrapperRuntimeUtils::RunPresentPre(nativeSc, runCall, runInput, keysProcessed);
+		H7Require(keysProcessed, "H7-42 Part 2 RunPresentPre settled keys/presets before Present()");
+		H7Require(vm.Evaluate(L"$seq") == 1.0, "H7-42 Part 2 RunPresentPre ran [Present] pre cleanly");
+	}
+
+	ctx.WaitIdle();
+	ctx.DumpDebugMessages();
+	H7Require(ctx.debugErrorCount == 0, "H7-42 WARP parity test had 0 debug errors");
+	DXGIHookRuntime::ForgetSwapChain(nativeSc);
+	sc3.Reset();
+	sc1.Reset();
+	DestroyWindow(hwnd);
+	UnregisterClassW(wc.lpszClassName, wc.hInstance);
+	ReloadEmptyH7Ini(dir);
+	DX12HotPathState::Update();
+	std::filesystem::remove_all(dir, ec);
+	std::printf("PASS parity-h7-42-present-pre-key-preset-order\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -13362,6 +13522,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-41-execute-indirect-this-and-reflection") == 0) {
 		TestH741ExecuteIndirectThisAndReflectionFidelityParity(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-42-present-pre-key-preset-order") == 0) {
+		TestH742PresentPreKeyPresetOrderParity(factory, device);
 		return true;
 	}
 	return false;
