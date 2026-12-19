@@ -132,6 +132,23 @@ void ReportShaderDiagnostic(const std::wstring &path, const std::string &details
 	DX12OverlayStatusState::SetWarning(warning.c_str());
 }
 
+void WarnIfConflictingShaderFixExists(const std::wstring &stem)
+{
+	const auto exists = [](const std::wstring &p) {
+		const DWORD attrs = GetFileAttributesW(p.c_str());
+		return attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY);
+	};
+	const bool hasHlsl = exists(stem + L"_replace.txt") || exists(stem + L"_replace.bin");
+	const bool hasAsm = exists(stem + L".txt") || exists(stem + L".bin");
+	if (hasHlsl && hasAsm) {
+		const std::wstring name = std::filesystem::path(stem).filename().wstring();
+		const std::wstring msg = L"WARNING: Conflicting ShaderFixes files for " + name +
+			L" (both _replace and assembly exist); HLSL takes precedence";
+		DX12_LOG_TEXT("%S\n", msg.c_str());
+		DX12OverlayStatusState::SetWarning(msg.c_str());
+	}
+}
+
 ReadResult CompileHlsl(const DX12ShaderFixFile &fix, const DX12ShaderFixOptions &options,
 	const D3D12_SHADER_BYTECODE &original, std::vector<unsigned char> &bytes)
 {
@@ -150,7 +167,8 @@ ReadResult CompileHlsl(const DX12ShaderFixFile &fix, const DX12ShaderFixOptions 
 	std::string diagnostics;
 	if (known && target.size() >= 5 && target.compare(0, 3, model, 0, 3) == 0) {
 		if (target[3] == '6') {
-			code = Bunny::DX12CustomShaderCompile::CompileReplacementDxil(source, path, target.c_str(), diagnostics);
+			code = Bunny::DX12CustomShaderCompile::CompileReplacementDxil(
+				source, path, target.c_str(), diagnostics, options.includeMode);
 		} else {
 			Microsoft::WRL::ComPtr<ID3DBlob> blob, messages;
 			const auto hr = migoto::CompileShaderWithUnicodePath<CompilerLog>(source.data(), source.size(), path.c_str(),
@@ -252,6 +270,7 @@ bool DX12ReadShaderFix(const DX12ShaderFixFile &fix, const DX12ShaderFixOptions 
 {
 	if (fix.stem.empty())
 		return true;
+	WarnIfConflictingShaderFixExists(fix.stem);
 	std::vector<unsigned char> bytes;
 	bool failed = false;
 	ReadResult result = ReadResult::Absent;

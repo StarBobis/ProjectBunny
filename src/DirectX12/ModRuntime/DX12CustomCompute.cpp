@@ -593,7 +593,7 @@ std::shared_ptr<const ComputeProgram> LoadProgram(ID3D12Device *device,
 		return {};
 	Bunny::DX12CustomShaderBytecode compiled;
 	std::vector<unsigned char> file;
-	if (std::filesystem::path(path).extension() == L".hlsl") {
+	if (!Bunny::DX12CustomShaderCompile::IsCompiledShaderBinaryFile(path)) {
 		std::wstring errors;
 		compiled = Bunny::DX12CustomShaderCompile::CompileStage(path, 5, &errors, spec.compileFlags);
 		if (!compiled) {

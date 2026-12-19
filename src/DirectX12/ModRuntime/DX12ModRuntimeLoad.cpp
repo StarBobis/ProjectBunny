@@ -4082,6 +4082,7 @@ bool DX12ModRuntimeLoad(
 	exportConfig.exportFixed = exportFixed;
 	exportConfig.dumpUsage = dumpUsage;
 	exportConfig.patchCbOffsets = shaderFixes.dxbc.patchCbOffsets;
+	exportConfig.includeMode = shaderFixes.includeMode;
 	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
 	const auto previousDirectory = gShaderFixIndex.directory;
 	ReleaseSRWLockShared(&gModLock);
@@ -4094,6 +4095,10 @@ bool DX12ModRuntimeLoad(
 	shaderFixes.Scan();
 	if (shaderFixes.scanError)
 		DX12_LOG("DX12ShaderFixes", "scan_error=%d directory=%S", shaderFixes.scanError.value(), shaderFixes.directory.c_str());
+	for (const auto &conflict : shaderFixes.conflictWarnings) {
+		DX12_LOG_TEXT("%S\n", conflict.c_str());
+		iniLoad.warnings.push_back(conflict);
+	}
 	Bunny::MigotoKeyBindingUtils::ReadInputBindings(iniLoad.document, keyBindings, &iniLoad.warnings,
 		runConstants ? &gameDeclarations : nullptr);
 	auto keyCommandLists = BuildKeyCommandLists(iniLoad.document, keyBindings, presets);
@@ -4106,6 +4111,7 @@ bool DX12ModRuntimeLoad(
 	auto dynamicShaderDraws = BuildPhasedShaderDraws(iniLoad.document, shaderOverrides, shaderRegexes,
 		customShaderElements, gameDeclarations, proxyGraph);
 	// Reflection and PSO creation share owned bytecode for this configuration.
+	Bunny::DX12CustomShaderCompile::SetIncludeMode(shaderFixes.includeMode);
 	Bunny::DX12CustomShaderCompile::ClearCache();
 	bool presentHasElementPresets = false, presentReadsGameIa = false;
 	auto presentProgram = BuildDx12PresentProgram(iniLoad.document, customShaderElements, frameLimits,
@@ -4431,6 +4437,7 @@ bool DX12ModRuntimeLoad(
 	gShaderExportConfig = std::move(exportConfig);
 	gShaderFixesDir = shaderFixes.directory.native();
 	Bunny::DX12CustomShaderCompile::SetDiskCacheEnabled(shaderFixes.cacheShaders);
+	Bunny::DX12CustomShaderCompile::SetIncludeMode(shaderFixes.includeMode);
 	DX12HuntClearShaderInfoCache();
 	shaderDumpPatchCbOffsets = shaderFixes.dxbc.patchCbOffsets;
 	DX12PublishDispatchProgramsLocked(std::move(dispatchPrograms));

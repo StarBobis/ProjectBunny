@@ -650,6 +650,18 @@ static void RecordShaderLocked(
 			newlyAdded->push_back(inserted.first->second);
 	} else {
 		it->second.useCount++;
+		if (newlyAdded &&
+			(it->second.bytecode.size() != bytecode.BytecodeLength ||
+			 memcmp(it->second.bytecode.data(), bytecode.pShaderBytecode, bytecode.BytecodeLength) != 0)) {
+			ShaderRecord collision;
+			collision.stage = stage;
+			collision.hash = hash;
+			collision.bytecode.resize(bytecode.BytecodeLength);
+			memcpy(collision.bytecode.data(), bytecode.pShaderBytecode, bytecode.BytecodeLength);
+			collision.firstPsoIndex = psoIndex;
+			collision.useCount = 1;
+			newlyAdded->push_back(std::move(collision));
+		}
 	}
 }
 
@@ -674,11 +686,61 @@ static bool HaveDumpFile(const std::filesystem::path &path)
 	return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
 }
 
+static bool FileMatchesBytes(const std::filesystem::path &path, const std::vector<uint8_t> &expected)
+{
+	FILE *file = _wfsopen(path.c_str(), L"rb", _SH_DENYNO);
+	if (!file)
+		return false;
+	fseek(file, 0, SEEK_END);
+	const long size = ftell(file);
+	fseek(file, 0, SEEK_SET);
+	if (size < 0 || static_cast<size_t>(size) != expected.size()) {
+		fclose(file);
+		return false;
+	}
+	if (expected.empty()) {
+		fclose(file);
+		return true;
+	}
+	std::vector<uint8_t> disk(expected.size());
+	const size_t read = fread(disk.data(), 1, disk.size(), file);
+	fclose(file);
+	return read == disk.size() && memcmp(disk.data(), expected.data(), disk.size()) == 0;
+}
+
 static bool WriteShaderFile(const wchar_t *dir, const ShaderRecord &record, bool &skipped)
 {
-	const auto path = ShaderDumpPath(dir, record, L".bin");
-	skipped = HaveDumpFile(path);
-	return skipped || WriteNewDumpFile(path, record.bytecode.data(), record.bytecode.size(), skipped);
+	// Match DX11 ExportOrigBinary: if <hash>-<stage>.bin exists with different bytes
+	// (a hash collision), disambiguate as _1.bin, _2.bin, ... instead of dropping it.
+	for (int collisionIndex = 0; collisionIndex < 1000; ++collisionIndex) {
+		std::filesystem::path path;
+		if (collisionIndex == 0) {
+			path = ShaderDumpPath(dir, record, L".bin");
+		} else {
+			wchar_t suffix[32];
+			swprintf_s(suffix, L"_%d.bin", collisionIndex);
+			path = ShaderDumpPath(dir, record, suffix);
+		}
+		if (HaveDumpFile(path)) {
+			if (FileMatchesBytes(path, record.bytecode)) {
+				skipped = true;
+				return true;
+			}
+			continue;
+		}
+		bool raceSkipped = false;
+		const bool ok = WriteNewDumpFile(path, record.bytecode.data(), record.bytecode.size(), raceSkipped);
+		if (!raceSkipped) {
+			skipped = false;
+			return ok;
+		}
+		if (FileMatchesBytes(path, record.bytecode)) {
+			skipped = true;
+			return true;
+		}
+	}
+	skipped = false;
+	return false;
 }
 
 static bool EnsureD3DDisassemble()
@@ -878,6 +940,9 @@ static bool WriteShaderHlslFile(const wchar_t *dir, const ShaderRecord &record,
 	opts.exportLevel = config.exportHlsl;
 	opts.iniParamsRegister = config.iniParamsRegister;
 	opts.patchCbOffsets = config.patchCbOffsets;
+	opts.overrideShaderModel = DX12ModGetShaderOverrideModel(record.hash);
+	opts.sourcePath = path.native();
+	opts.includeMode = config.includeMode;
 	std::string hlsl;
 	std::string diagnostics;
 	if (!DX12DecompileDxbcToHlsl(record.bytecode, opts, hlsl, nullptr, &diagnostics)) {

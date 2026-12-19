@@ -12,6 +12,7 @@ HRESULT CreatePipeline(const DX12StoredPso &source, DX12BinaryPipeline &result)
 	result.pipeline.Reset();
 	result.augmentedRootSignature.Reset();
 	result.iniParamsRootParam = UINT_MAX;
+	result.iniParamsTableSlot = -1;
 	result.iniParamsIsBuffer = false;
 	const int configuredIniParams = gConfiguredIniParamsRegister.load(std::memory_order_relaxed);
 	if (source.kind == DX12PsoKind::Compute) {
@@ -31,6 +32,7 @@ HRESULT CreatePipeline(const DX12StoredPso &source, DX12BinaryPipeline &result)
 				desc.pRootSignature = augmented.rootSignature.Get();
 				result.augmentedRootSignature = augmented.rootSignature;
 				result.iniParamsRootParam = augmented.iniParamsRootParam;
+				result.iniParamsTableSlot = augmented.iniParamsTableSlot;
 				result.iniParamsIsBuffer = augmented.iniParamsIsBuffer;
 			}
 		}
@@ -38,6 +40,7 @@ HRESULT CreatePipeline(const DX12StoredPso &source, DX12BinaryPipeline &result)
 		if (FAILED(hr) && result.augmentedRootSignature) {
 			result.augmentedRootSignature.Reset();
 			result.iniParamsRootParam = UINT_MAX;
+			result.iniParamsTableSlot = -1;
 			desc.pRootSignature = source.computeDesc.pRootSignature;
 			hr = DX12DeviceHooks::CreateComputePipelineStateOriginal(source.device, &desc, IID_PPV_ARGS(&result.pipeline));
 		}
@@ -67,6 +70,7 @@ HRESULT CreatePipeline(const DX12StoredPso &source, DX12BinaryPipeline &result)
 			desc.pRootSignature = augmented.rootSignature.Get();
 			result.augmentedRootSignature = augmented.rootSignature;
 			result.iniParamsRootParam = augmented.iniParamsRootParam;
+			result.iniParamsTableSlot = augmented.iniParamsTableSlot;
 			result.iniParamsIsBuffer = augmented.iniParamsIsBuffer;
 		}
 	}
@@ -74,6 +78,7 @@ HRESULT CreatePipeline(const DX12StoredPso &source, DX12BinaryPipeline &result)
 	if (FAILED(hr) && result.augmentedRootSignature) {
 		result.augmentedRootSignature.Reset();
 		result.iniParamsRootParam = UINT_MAX;
+		result.iniParamsTableSlot = -1;
 		desc.pRootSignature = source.graphicsDesc.pRootSignature;
 		hr = DX12CreateDerivedGraphicsPipeline(source, desc, result.pipeline.GetAddressOf());
 	}

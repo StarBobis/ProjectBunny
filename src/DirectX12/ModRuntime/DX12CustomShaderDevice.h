@@ -439,6 +439,7 @@ public:
 		// Reflect all compiled stages to decide whether the shared root signature suffices
 		// or a reflection-driven custom root signature (CBV/UAV/extra samplers/multi-space/SO) is needed.
 		DX12StandaloneRootLayout layout{};
+		layout.hasRootConstants = needsRootConstants;
 		layout.allowStreamOutput = hasStreamOutput || spec.HasStreamOutputConfig();
 		layout.samplerMode = spec.samplerMode;
 		IniTextureSlots floatTextures1D;
@@ -446,7 +447,7 @@ public:
 			if (!stages[s])
 				continue;
 			CollectFloatTextures1D(stages[s], spec.iniParamsRegister, floatTextures1D);
-			ReflectStageBindings(stages[s], layout);
+			ReflectStageBindings(stages[s], layout, needsRootConstants);
 		}
 		layout.cbvBaseOffset = DX12CustomShaderPipelineAssembler::kTableRegisterCount;
 		layout.uavBaseOffset = layout.cbvBaseOffset + (layout.hasCbv ? 14u : 0u);
@@ -462,7 +463,7 @@ public:
 
 		ID3D12RootSignature *activeRoot = sharedRoot;
 		bool ownsRoot = false;
-		if (layout.extended && !needsRootConstants) {
+		if (layout.extended) {
 			ID3DBlob *sigBlob = nullptr;
 			ID3DBlob *errBlob = nullptr;
 			if (FAILED(DX12CustomShaderPipelineAssembler::SerializeCustomRootSignature(
@@ -495,24 +496,7 @@ public:
 			desc.RTVFormats[i] = i < numRenderTargets ? rtvFormats[i] : DXGI_FORMAT_UNKNOWN;
 		DX12CustomShaderPipelineAssembler::SanitizeBlendStateForRenderTargets(desc);
 		desc.DSVFormat = dsvFormat;
-		if (dsvFormat != DXGI_FORMAT_UNKNOWN) {
-			if (!spec.inlineGraphics || spec.depthEnable.has_value() || spec.stencilEnable.has_value())
-				desc.DepthStencilState = DX12CustomShaderPipelineAssembler::DefaultCallerDepth(dsvFormat);
-			if (spec.inlineGraphics && !spec.depthEnable.has_value()) {
-				desc.DepthStencilState.DepthEnable = FALSE;
-				desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
-			}
-			if (spec.depthEnable.has_value())
-				desc.DepthStencilState.DepthEnable = *spec.depthEnable;
-			if (spec.depthWriteAll.has_value())
-				desc.DepthStencilState.DepthWriteMask = *spec.depthWriteAll ?
-					D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
-			if (spec.depthComparisonIndex)
-				desc.DepthStencilState.DepthFunc = static_cast<D3D12_COMPARISON_FUNC>(
-					D3D12_COMPARISON_FUNC_NEVER + *spec.depthComparisonIndex);
-			if (spec.stencilEnable.has_value())
-				desc.DepthStencilState.StencilEnable = *spec.stencilEnable;
-		}
+		DX12CustomShaderPipelineAssembler::ApplyStandaloneDepthStencil(spec, dsvFormat, desc.DepthStencilState);
 
 		DX12ReflectedStreamOutput reflectedSo;
 		if (layout.allowStreamOutput) {
@@ -603,7 +587,8 @@ private:
 		}
 	}
 
-	static void ReflectStageBindings(const DX12CustomShaderBytecode &shader, DX12StandaloneRootLayout &layout)
+	static void ReflectStageBindings(const DX12CustomShaderBytecode &shader, DX12StandaloneRootLayout &layout,
+		bool reserveRootConstantsB0 = false)
 	{
 		Microsoft::WRL::ComPtr<ID3D12ShaderReflection> reflection;
 		D3D12_SHADER_DESC desc{};
@@ -619,8 +604,9 @@ private:
 				if (b.BindPoint < 16) {
 					const UINT end = (std::min)(16u, b.BindPoint + count);
 					layout.samplerCount = (std::max)(layout.samplerCount, end);
-					if (b.uFlags & D3D_SIF_COMPARISON_SAMPLER) {
-						for (UINT s = b.BindPoint; s < end; ++s)
+					for (UINT s = b.BindPoint; s < end; ++s) {
+						layout.declaredSamplerMask |= (1u << s);
+						if (b.uFlags & D3D_SIF_COMPARISON_SAMPLER)
 							layout.comparisonSamplerMask |= (1u << s);
 					}
 				}
@@ -634,10 +620,12 @@ private:
 				b.Type == D3D_SIT_UAV_CONSUME_STRUCTURED || b.Type == D3D_SIT_UAV_RWSTRUCTURED_WITH_COUNTER)
 				rangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
 			if (b.Space == 0) {
-				if (rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_CBV)
-					layout.hasCbv = true;
-				else if (rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_UAV)
+				if (rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_CBV) {
+					if (!reserveRootConstantsB0 || b.BindPoint > 0 || count > 1)
+						layout.hasCbv = true;
+				} else if (rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_UAV) {
 					layout.hasUav = true;
+				}
 			} else {
 				const bool dup = std::any_of(layout.extraRanges.begin(), layout.extraRanges.end(), [&](const auto &e) {
 					return e.type == rangeType && e.space == b.Space &&

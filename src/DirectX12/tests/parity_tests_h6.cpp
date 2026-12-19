@@ -5,7 +5,11 @@
 #include "DX12Resources.h"
 #include "DX12Presentation.h"
 #include "ModRuntime/DX12DHashGpu.h"
+#include "ModRuntime/DX12CustomShaderDevice.h"
+#include "ModRuntime/DX12DerivedRootSignature.h"
 #include "ModRuntime/DX12ModRuntimeInternal.h"
+#include "ModRuntime/DX12ShaderFixIndex.h"
+#include "ShaderTools/DX12HlslDecompile.h"
 
 #include <d3dcompiler.h>
 #include <wrl/client.h>
@@ -2326,6 +2330,912 @@ void TestH6cResourcesHashingTrackingParity(IDXGIFactory4 *factory, ID3D12Device 
 	std::puts("PASS DX12 H6c Resources, Resolution-Relative Hashing, Exact Creation, Region Hashing & Upload Tracking Parity");
 }
 
+static ComPtr<ID3DBlob> H6dCompileHlsl(const char *source, const char *entry, const char *profile)
+{
+	ComPtr<ID3DBlob> blob, errors;
+	const HRESULT hr = D3DCompile(source, std::strlen(source), nullptr, nullptr, nullptr,
+		entry, profile, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &errors);
+	if (FAILED(hr) || !blob) {
+		if (errors && errors->GetBufferSize())
+			std::fprintf(stderr, "H6d HLSL compile error (%s): %.*s\n", profile,
+				static_cast<int>(errors->GetBufferSize()),
+				static_cast<const char *>(errors->GetBufferPointer()));
+		H6Require(false, "H6d D3DCompile failed");
+	}
+	return blob;
+}
+
+static std::array<uint8_t, 4> H6dReadbackRgba8Pixel(
+	H6GpuContext &ctx, ID3D12Resource *rt, UINT x, UINT y,
+	D3D12_RESOURCE_STATES currentState = D3D12_RESOURCE_STATE_RENDER_TARGET)
+{
+	const auto desc = rt->GetDesc();
+	D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+	UINT rows = 0;
+	UINT64 rowBytes = 0, totalBytes = 0;
+	ctx.wrappedDevice->GetCopyableFootprints(&desc, 0, 1, 0, &fp, &rows, &rowBytes, &totalBytes);
+
+	D3D12_HEAP_PROPERTIES rbHeap{ D3D12_HEAP_TYPE_READBACK, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1 };
+	D3D12_RESOURCE_DESC rbDesc{};
+	rbDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+	rbDesc.Width = (std::max)(UINT64{256}, totalBytes);
+	rbDesc.Height = 1;
+	rbDesc.DepthOrArraySize = 1;
+	rbDesc.MipLevels = 1;
+	rbDesc.SampleDesc.Count = 1;
+	rbDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+	ComPtr<ID3D12Resource> readback;
+	H6CheckHr(ctx.wrappedDevice->CreateCommittedResource(&rbHeap, D3D12_HEAP_FLAG_NONE, &rbDesc,
+		D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback)), "H6d create readback");
+
+	ctx.Reset();
+	if (currentState != D3D12_RESOURCE_STATE_COPY_SOURCE) {
+		D3D12_RESOURCE_BARRIER b{};
+		b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		b.Transition = { rt, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, currentState, D3D12_RESOURCE_STATE_COPY_SOURCE };
+		ctx.list->ResourceBarrier(1, &b);
+	}
+	D3D12_TEXTURE_COPY_LOCATION src{ rt, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, { 0 } };
+	D3D12_TEXTURE_COPY_LOCATION dst{ readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, { fp } };
+	ctx.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+	if (currentState != D3D12_RESOURCE_STATE_COPY_SOURCE) {
+		D3D12_RESOURCE_BARRIER b{};
+		b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		b.Transition = { rt, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_SOURCE, currentState };
+		ctx.list->ResourceBarrier(1, &b);
+	}
+	ctx.ExecuteAndWait();
+
+	void *mapped = nullptr;
+	const D3D12_RANGE rd{ 0, static_cast<SIZE_T>(totalBytes) }, noWr{};
+	H6CheckHr(readback->Map(0, &rd, &mapped), "H6d map readback");
+	const auto *base = static_cast<const uint8_t *>(mapped) + fp.Offset + static_cast<SIZE_T>(y) * fp.Footprint.RowPitch + static_cast<SIZE_T>(x) * 4u;
+	std::array<uint8_t, 4> px{ base[0], base[1], base[2], base[3] };
+	readback->Unmap(0, &noWr);
+	return px;
+}
+
+static bool H6dFileHasBytes(const std::filesystem::path &p, const void *expected, size_t size)
+{
+	std::ifstream in(p, std::ios::binary);
+	if (!in)
+		return false;
+	std::vector<uint8_t> data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+	return data.size() == size && std::memcmp(data.data(), expected, size) == 0;
+}
+
+static void TestH6dShadersCustomShaderParity(ID3D12Device *device)
+{
+	H6GpuContext ctx(device);
+	auto *rawDevice = static_cast<ID3D12Device *>(DX12Wrapper::Unwrap(ctx.wrappedDevice.Get()));
+	const std::filesystem::path dir =
+		std::filesystem::temp_directory_path() / ("dx12_h6d_parity_" + std::to_string(GetCurrentProcessId()));
+	std::error_code ec;
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	const bool savedDiskCache = Bunny::DX12CustomShaderCompile::IsDiskCacheEnabled();
+	const int savedIncludeMode = Bunny::DX12CustomShaderCompile::GetIncludeMode();
+	const auto savedExportCfg = DX12GetShaderExportConfig();
+
+	// =========================================================================
+	// Part 1: Standalone CustomShader (sampler=null + declared s0 + root constants,
+	//         stencil fields, mask-alone BlendEnable=TRUE)
+	// =========================================================================
+	{
+		const auto csDir = dir / "standalone";
+		std::filesystem::create_directories(csDir, ec);
+		WriteUtf8TextFile(csDir / "vs_rc.txt",
+			"cbuffer RC : register(b0) { float4 rc; };\n"
+			"float4 main(uint id : SV_VertexID) : SV_Position {\n"
+			"    float2 p = float2((id == 1) ? 3.0 : -1.0, (id == 2) ? -3.0 : 1.0);\n"
+			"    return float4(p, 0.0, 1.0);\n"
+			"}\n");
+		WriteUtf8TextFile(csDir / "ps_rc_s0.fx",
+			"Texture2D<float4> t0 : register(t0);\n"
+			"SamplerState s0 : register(s0);\n"
+			"cbuffer RC : register(b0) { float4 rc; };\n"
+			"float4 main(float4 pos : SV_Position) : SV_Target {\n"
+			"    return t0.Sample(s0, float2(0.5, 0.5)) + rc;\n"
+			"}\n");
+
+		Bunny::DX12CustomShaderElementSpec spec{};
+		spec.section = L"CustomShaderH6dStandalone";
+		spec.sourceDir = csDir.wstring();
+		spec.hasStage[0] = true;
+		spec.stageFiles[0] = L"vs_rc.txt";
+		spec.hasStage[4] = true;
+		spec.stageFiles[4] = L"ps_rc_s0.fx";
+		spec.inlineGraphics = true;
+		spec.rootConstMask = 0xFu;
+		spec.hasSamplerOverride = true;
+		spec.samplerMode = Bunny::DX12CustomShaderSamplerMode::Null;
+		spec.allWriteMask = 0x5u; // R | B only, without blend= -> BlendEnable must become TRUE
+		spec.stencilEnable = true;
+		spec.stencilReadMask = 0x3Cu;
+		spec.stencilWriteMask = 0x5Au;
+		spec.stencilFront = Bunny::DX12CustomShaderStencilFace{ .comparison = 2, .pass = 2, .depthFail = 0, .stencilFail = 0 }; // equal, replace, keep, keep
+		spec.stencilBack = Bunny::DX12CustomShaderStencilFace{ .comparison = 3, .pass = 4, .depthFail = 3, .stencilFail = 1 };  // less_equal, decr_sat, incr_sat, zero
+
+		// 1a. mask-alone enables BlendEnable in FillBlendDesc and MergeCallerDrawState
+		D3D12_BLEND_DESC standaloneBlend{};
+		Bunny::DX12CustomShaderPipelineAssembler::FillBlendDesc(spec, &standaloneBlend);
+		H6Require(standaloneBlend.RenderTarget[0].BlendEnable == TRUE &&
+			standaloneBlend.RenderTarget[0].RenderTargetWriteMask == 0x5u,
+			"H6d FillBlendDesc mask alone enables BlendEnable and applies write mask");
+
+		D3D12_GRAPHICS_PIPELINE_STATE_DESC mergeDesc{};
+		mergeDesc.NumRenderTargets = 1;
+		mergeDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+		mergeDesc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+		H6Require(Bunny::DX12CustomShaderPipelineAssembler::MergeCallerDrawState(spec, mergeDesc),
+			"H6d MergeCallerDrawState succeeds for mask-alone spec");
+		H6Require(mergeDesc.BlendState.RenderTarget[0].BlendEnable == TRUE &&
+			mergeDesc.BlendState.RenderTarget[0].RenderTargetWriteMask == 0x5u,
+			"H6d MergeCallerDrawState mask alone enables BlendEnable");
+
+		// Verify blend=disable + mask keeps BlendEnable=FALSE
+		Bunny::DX12CustomShaderElementSpec disabledSpec = spec;
+		disabledSpec.hasBlend = true;
+		disabledSpec.blendDisabled = true;
+		disabledSpec.blendSlots.push_back(Bunny::DX12CustomShaderBlendSlot{});
+		D3D12_BLEND_DESC disabledBlend{};
+		Bunny::DX12CustomShaderPipelineAssembler::FillBlendDesc(disabledSpec, &disabledBlend);
+		H6Require(disabledBlend.RenderTarget[0].BlendEnable == FALSE &&
+			disabledBlend.RenderTarget[0].RenderTargetWriteMask == 0x5u,
+			"H6d blend=disable + mask keeps BlendEnable=FALSE while setting write mask");
+
+		// 1b. Standalone stencil fields applied accurately
+		D3D12_DEPTH_STENCIL_DESC dsDesc{};
+		Bunny::DX12CustomShaderPipelineAssembler::ApplyStandaloneDepthStencil(spec, DXGI_FORMAT_D24_UNORM_S8_UINT, dsDesc);
+		H6Require(dsDesc.StencilEnable == TRUE &&
+			dsDesc.StencilReadMask == 0x3Cu && dsDesc.StencilWriteMask == 0x5Au &&
+			dsDesc.FrontFace.StencilPassOp == D3D12_STENCIL_OP_REPLACE &&
+			dsDesc.FrontFace.StencilFunc == D3D12_COMPARISON_FUNC_EQUAL &&
+			dsDesc.BackFace.StencilFailOp == D3D12_STENCIL_OP_ZERO &&
+			dsDesc.BackFace.StencilFunc == D3D12_COMPARISON_FUNC_LESS_EQUAL,
+			"H6d ApplyStandaloneDepthStencil wires read/write mask and front/back faces");
+
+		// 1c. Standalone EnsurePipelineEx builds extended root signature WITH root constants
+		//     AND safe s0 static sampler when shader declares s0 under sampler=null + .txt/.fx files!
+		std::array<DXGI_FORMAT, 8> rtvFmts{};
+		rtvFmts[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+		const auto pipe = Bunny::DX12CustomShaderPipelineCache::EnsurePipelineEx(
+			rawDevice, spec, 1, rtvFmts, DXGI_FORMAT_D24_UNORM_S8_UINT, false);
+		H6Require(pipe.state != nullptr && pipe.rootSignature != nullptr && pipe.ownsRootSignature &&
+			pipe.rootLayout.extended && pipe.rootLayout.hasRootConstants &&
+			(pipe.rootLayout.declaredSamplerMask & 1u) != 0,
+			"H6d EnsurePipelineEx built extended root sig with root constants, declared s0 under sampler=null, stencil, and .txt/.fx shaders");
+		Bunny::DX12CustomShaderPipelineCache::TakePipelines(rawDevice);
+	}
+
+	// =========================================================================
+	// Part 2: cache_shaders=0 still loads valid .bin, recursive_include (FXC + DXC),
+	//         binary magic vs .txt/.fx detection, DXC compile flags
+	// =========================================================================
+	{
+		const auto incDir = dir / "inc_test";
+		std::filesystem::create_directories(incDir / "sub", ec);
+		WriteUtf8TextFile(incDir / "hdr.hlsli", "#define H6D_PICK 1\n");
+		WriteUtf8TextFile(incDir / "sub" / "hdr.hlsli", "#define H6D_PICK 2\n");
+		WriteUtf8TextFile(incDir / "sub" / "nested.hlsli", "#include \"hdr.hlsli\"\n");
+		const auto mainPath = incDir / "probe.txt";
+		WriteUtf8TextFile(mainPath,
+			"#include \"sub/nested.hlsli\"\n"
+			"#if H6D_PICK == 2\n"
+			"Texture2D<float4> t2 : register(t2);\n"
+			"float4 main() : SV_Target { return t2.Load(int3(0,0,0)); }\n"
+			"#else\n"
+			"Texture2D<float4> t1 : register(t1);\n"
+			"float4 main() : SV_Target { return t1.Load(int3(0,0,0)); }\n"
+			"#endif\n");
+
+		auto findTexSlot = [](const Bunny::DX12CustomShaderBytecode &bc) -> int {
+			ComPtr<ID3D12ShaderReflection> refl;
+			D3D12_SHADER_DESC sd{};
+			if (FAILED(Bunny::DX12CustomShaderCompile::Reflect(bc.data, bc.size, &refl)) ||
+				FAILED(refl->GetDesc(&sd)))
+				return -1;
+			for (UINT i = 0; i < sd.BoundResources; ++i) {
+				D3D12_SHADER_INPUT_BIND_DESC b{};
+				if (SUCCEEDED(refl->GetResourceBindingDesc(i, &b)) && b.Type == D3D_SIT_TEXTURE)
+					return static_cast<int>(b.BindPoint);
+			}
+			return -1;
+		};
+
+		Bunny::DX12CustomShaderCompile::ClearCache();
+		Bunny::DX12CustomShaderCompile::SetDiskCacheEnabled(false);
+		std::wstring err;
+
+		// recursive_include = 0 -> resolves "hdr.hlsli" from root incDir -> H6D_PICK == 1 -> t1
+		Bunny::DX12CustomShaderCompile::SetIncludeMode(0);
+		auto sm5Root = Bunny::DX12CustomShaderCompile::CompileStageWithModel(mainPath.native(), 4, 5, &err);
+		auto sm6Root = Bunny::DX12CustomShaderCompile::CompileStage(mainPath.native(), 4, &err);
+		H6Require(bool(sm5Root) && findTexSlot(sm5Root) == 1, "H6d FXC recursive_include=0 resolved root header (t1)");
+		H6Require(bool(sm6Root) && findTexSlot(sm6Root) == 1, "H6d DXC recursive_include=0 resolved root header (t1)");
+
+		// recursive_include = 1 -> resolves "hdr.hlsli" from sub/ -> H6D_PICK == 2 -> t2
+		Bunny::DX12CustomShaderCompile::SetIncludeMode(1);
+		auto sm5Rec = Bunny::DX12CustomShaderCompile::CompileStageWithModel(mainPath.native(), 4, 5, &err);
+		auto sm6Rec = Bunny::DX12CustomShaderCompile::CompileStage(mainPath.native(), 4, &err);
+		H6Require(bool(sm5Rec) && findTexSlot(sm5Rec) == 2, "H6d FXC recursive_include=1 resolved nested sub/ header (t2)");
+		H6Require(bool(sm6Rec) && findTexSlot(sm6Rec) == 2, "H6d DXC recursive_include=1 resolved nested sub/ header (t2)");
+
+		// Binary magic detection: write compiled SM6 bytecode to .cso and load through CompileStage
+		const auto binPath = incDir / "precompiled.cso";
+		{
+			std::ofstream out(binPath, std::ios::binary);
+			out.write(static_cast<const char *>(sm6Rec.data), static_cast<std::streamsize>(sm6Rec.size));
+		}
+		H6Require(!Bunny::DX12CustomShaderCompile::IsCompiledShaderBinaryFile(mainPath.native()),
+			"H6d .txt HLSL is not detected as compiled binary");
+		H6Require(Bunny::DX12CustomShaderCompile::IsCompiledShaderBinaryFile(binPath.native()),
+			"H6d precompiled DXIL .cso is detected as compiled binary");
+		auto loadedBin = Bunny::DX12CustomShaderCompile::CompileStage(binPath.native(), 4, &err);
+		H6Require(bool(loadedBin) && loadedBin.size == sm6Rec.size &&
+			std::memcmp(loadedBin.data, sm6Rec.data, sm6Rec.size) == 0,
+			"H6d CompileStage passes precompiled binary straight through");
+
+		// cache_shaders = 0 STILL loads an existing matching-timestamp .bin cache!
+		const auto cacheSrc = incDir / "cached_probe.hlsl";
+		WriteUtf8TextFile(cacheSrc, "float4 main() : SV_Target { return float4(0.2, 0.4, 0.6, 1.0); }\n");
+		Bunny::DX12CustomShaderCompile::ClearCache();
+		Bunny::DX12CustomShaderCompile::SetDiskCacheEnabled(true);
+		auto compiledOrig = Bunny::DX12CustomShaderCompile::CompileStage(cacheSrc.native(), 4, &err);
+		H6Require(bool(compiledOrig), "H6d initial compile with cache_shaders=1");
+		const auto cacheBin = Bunny::DX12CustomShaderCompile::DiskCachePath(cacheSrc.native(), "ps_6_0");
+		H6Require(std::filesystem::exists(cacheBin), "H6d .bin cache written when cache_shaders=1");
+
+		WIN32_FILE_ATTRIBUTE_DATA origAttr{};
+		H6Require(GetFileAttributesExW(cacheSrc.c_str(), GetFileExInfoStandard, &origAttr) != 0, "H6d stat cacheSrc");
+		WriteUtf8TextFile(cacheSrc, "%%% BROKEN SYNTAX IF RECOMPILED %%%");
+		{
+			HANDLE fh = CreateFileW(cacheSrc.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+				nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+			H6Require(fh != INVALID_HANDLE_VALUE && SetFileTime(fh, nullptr, nullptr, &origAttr.ftLastWriteTime) != 0,
+				"H6d restore cacheSrc mtime");
+			CloseHandle(fh);
+		}
+		Bunny::DX12CustomShaderCompile::ClearCache();
+		Bunny::DX12CustomShaderCompile::SetDiskCacheEnabled(false); // cache_shaders = 0!
+		auto loadedWithCacheDisabled = Bunny::DX12CustomShaderCompile::CompileStage(cacheSrc.native(), 4, &err);
+		H6Require(bool(loadedWithCacheDisabled) && loadedWithCacheDisabled.size == compiledOrig.size,
+			"H6d cache_shaders=0 still loads existing matching-timestamp .bin cache");
+
+		// DXC compile flags test (debug + pack_matrix_row_major + ieee_strictness + warnings_are_errors + all_resources_bound)
+		const auto flagsSrc = incDir / "flags_probe.hlsl";
+		WriteUtf8TextFile(flagsSrc,
+			"float4 main() : SV_Target {\n"
+			"    float4x4 m = float4x4(1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1);\n"
+			"    return mul(float4(1,2,3,1), m);\n"
+			"}\n");
+		const uint32_t dxcFlags = D3DCOMPILE_DEBUG | D3DCOMPILE_PACK_MATRIX_ROW_MAJOR |
+			D3DCOMPILE_IEEE_STRICTNESS | D3DCOMPILE_WARNINGS_ARE_ERRORS |
+			D3DCOMPILE_ALL_RESOURCES_BOUND | D3DCOMPILE_OPTIMIZATION_LEVEL2;
+		auto flagsBc = Bunny::DX12CustomShaderCompile::CompileStage(flagsSrc.native(), 4, &err, dxcFlags);
+		H6Require(bool(flagsBc), "H6d DXC compile with combined flags succeeded");
+	}
+
+	// =========================================================================
+	// Part 3: Conflicting ShaderFixes warning, export_binary collision (_1.bin),
+	//         export_hlsl = 3 honoring [ShaderOverride*] model=
+	// =========================================================================
+	{
+		const auto fixDir = dir / "ShaderFixesConflict";
+		std::filesystem::create_directories(fixDir, ec);
+		WriteUtf8TextFile(fixDir / "0123456789abcdef-ps_replace.txt", "float4 main() : SV_Target { return 1; }\n");
+		WriteUtf8TextFile(fixDir / "0123456789abcdef-ps.txt", "ps_5_0\nret\n");
+
+		const auto iniPath = dir / "conflict_check.ini";
+		{
+			std::ofstream out(iniPath);
+			out << "[Rendering]\n"
+				<< "override_directory=" << fixDir.string() << "\n"
+				<< "[ShaderOverrideModelTest]\n"
+				<< "hash=1122334455667788\n"
+				<< "model=ps_5_0\n";
+		}
+		std::wstring loadStatus;
+		bool hasWarnings = false;
+		H6Require(DX12ModRuntimeLoad(iniPath.c_str(), &loadStatus, &hasWarnings, nullptr, DX12ModLoadReason::UserReload),
+			"H6d load conflict_check.ini");
+		bool sawConflictWarning = false;
+		for (const auto &w : gShaderFixIndex.conflictWarnings) {
+			if (w.find(L"Conflicting ShaderFixes") != std::wstring::npos &&
+				w.find(L"0123456789abcdef-ps") != std::wstring::npos) {
+				sawConflictWarning = true;
+				break;
+			}
+		}
+		H6Require(hasWarnings && sawConflictWarning, "H6d ShaderFixes scan warned on conflicting _replace.txt + .txt");
+		H6Require(DX12ModGetShaderOverrideModel(0x1122334455667788ULL) == "ps_5_0",
+			"H6d DX12ModGetShaderOverrideModel returns configured model");
+
+		// export_hlsl = 3 honoring overrideShaderModel (ps_4_0 -> recompiled as ps_5_0)
+		auto ps40 = H6dCompileHlsl("float4 main() : SV_Target { return float4(0.1, 0.2, 0.3, 1.0); }\n", "main", "ps_4_0");
+		DX12HlslDecompileOptions decOpts;
+		decOpts.exportLevel = 3;
+		decOpts.overrideShaderModel = "ps_5_0";
+		decOpts.sourcePath = (dir / "export_model_replace.txt").wstring();
+		decOpts.includeMode = 0;
+		std::string decompiled;
+		std::string diag;
+		H6Require(DX12DecompileDxbcToHlsl(
+			{ static_cast<const uint8_t *>(ps40->GetBufferPointer()), ps40->GetBufferSize() },
+			decOpts, decompiled, nullptr, &diag),
+			"H6d export_hlsl=3 decompile + recompile succeeded");
+		const size_t recompiledPos = decompiled.find("Recompiled ASM");
+		H6Require(recompiledPos != std::string::npos &&
+			decompiled.find("ps_5_0", recompiledPos) != std::string::npos,
+			"H6d export_hlsl=3 honored overrideShaderModel=ps_5_0 in Recompiled ASM");
+
+		// export_binary hash-collision disambiguation (_1.bin)
+		auto vsDummy = H6dCompileHlsl("float4 main(uint id : SV_VertexID) : SV_Position { return float4(0,0,0,1); }\n", "main", "vs_5_0");
+		auto psCol = H6dCompileHlsl("float4 main() : SV_Target { return float4(0.9, 0.8, 0.7, 1.0); }\n", "main", "ps_5_0");
+		const uint64_t psColHash = DX12ModHashShaderBytecode(psCol->GetBufferPointer(), psCol->GetBufferSize());
+		const auto cacheDir = dir / "ShaderCacheCollision";
+		std::filesystem::create_directories(cacheDir, ec);
+		wchar_t baseName[64], collName[64], collName2[64];
+		swprintf_s(baseName, L"%016llx-ps.bin", static_cast<unsigned long long>(psColHash));
+		swprintf_s(collName, L"%016llx-ps_1.bin", static_cast<unsigned long long>(psColHash));
+		swprintf_s(collName2, L"%016llx-ps_2.bin", static_cast<unsigned long long>(psColHash));
+		const char fakePayload[] = "DXBC_FAKE_HASH_COLLISION_PAYLOAD_BYTES_1234567890";
+		{
+			std::ofstream pre(cacheDir / baseName, std::ios::binary);
+			pre.write(fakePayload, sizeof(fakePayload));
+		}
+		DX12ShaderExportConfig expCfg{};
+		expCfg.cacheDirectory = cacheDir.wstring();
+		expCfg.exportBinary = true;
+		DX12SetShaderExportConfig(expCfg);
+
+		D3D12_ROOT_SIGNATURE_DESC emptyRs{};
+		ComPtr<ID3DBlob> rsBlob;
+		H6CheckHr(D3D12SerializeRootSignature(&emptyRs, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, nullptr), "H6d serialize empty rs");
+		ComPtr<ID3D12RootSignature> emptyRoot;
+		H6CheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(),
+			IID_PPV_ARGS(&emptyRoot)), "H6d create empty rs");
+		D3D12_GRAPHICS_PIPELINE_STATE_DESC colPsoDesc{};
+		colPsoDesc.pRootSignature = emptyRoot.Get();
+		colPsoDesc.VS = { vsDummy->GetBufferPointer(), vsDummy->GetBufferSize() };
+		colPsoDesc.PS = { psCol->GetBufferPointer(), psCol->GetBufferSize() };
+		colPsoDesc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+		colPsoDesc.SampleMask = UINT_MAX;
+		colPsoDesc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+		colPsoDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+		colPsoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+		colPsoDesc.NumRenderTargets = 1;
+		colPsoDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+		colPsoDesc.SampleDesc.Count = 1;
+		ComPtr<ID3D12PipelineState> colPso;
+		H6CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&colPsoDesc, IID_PPV_ARGS(&colPso)), "H6d create collision PSO");
+		H6Require(H6dFileHasBytes(cacheDir / baseName, fakePayload, sizeof(fakePayload)),
+			"H6d export_binary preserved existing colliding .bin");
+		H6Require(H6dFileHasBytes(cacheDir / collName, psCol->GetBufferPointer(), psCol->GetBufferSize()),
+			"H6d export_binary wrote colliding shader to _1.bin");
+		// Creating a second identical PSO must NOT create _2.bin
+		ComPtr<ID3D12PipelineState> colPso2;
+		H6CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&colPsoDesc, IID_PPV_ARGS(&colPso2)), "H6d create duplicate PSO");
+		H6Require(!std::filesystem::exists(cacheDir / collName2),
+			"H6d export_binary did not duplicate identical bytecode into _2.bin");
+		DX12SetShaderExportConfig(DX12ShaderExportConfig{});
+	}
+
+	// Shared 4x4 RGBA8_UNORM RT + D24S8 DSV + heaps for GPU tests (Parts 4, 5, 6)
+	D3D12_HEAP_PROPERTIES defaultHeap{ D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1 };
+	D3D12_HEAP_PROPERTIES uploadHeap{ D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1 };
+	D3D12_RESOURCE_DESC rtDesc{};
+	rtDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+	rtDesc.Width = 4;
+	rtDesc.Height = 4;
+	rtDesc.DepthOrArraySize = 1;
+	rtDesc.MipLevels = 1;
+	rtDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	rtDesc.SampleDesc.Count = 1;
+	rtDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+	ComPtr<ID3D12Resource> rtTex;
+	H6CheckHr(ctx.wrappedDevice->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &rtDesc,
+		D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&rtTex)), "H6d create RT");
+
+	D3D12_RESOURCE_DESC dsvTexDesc = rtDesc;
+	dsvTexDesc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+	dsvTexDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+	ComPtr<ID3D12Resource> dsvTex;
+	H6CheckHr(ctx.wrappedDevice->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &dsvTexDesc,
+		D3D12_RESOURCE_STATE_DEPTH_WRITE, nullptr, IID_PPV_ARGS(&dsvTex)), "H6d create DSV tex");
+
+	D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	ComPtr<ID3D12DescriptorHeap> rtvHeap;
+	H6CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHeapDesc, IID_PPV_ARGS(&rtvHeap)), "H6d create RTV heap");
+	ctx.wrappedDevice->CreateRenderTargetView(rtTex.Get(), nullptr, rtvHeap->GetCPUDescriptorHandleForHeapStart());
+
+	D3D12_DESCRIPTOR_HEAP_DESC dsvHeapDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	ComPtr<ID3D12DescriptorHeap> dsvHeap;
+	H6CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&dsvHeapDesc, IID_PPV_ARGS(&dsvHeap)), "H6d create DSV heap");
+	ctx.wrappedDevice->CreateDepthStencilView(dsvTex.Get(), nullptr, dsvHeap->GetCPUDescriptorHandleForHeapStart());
+
+	const D3D12_CPU_DESCRIPTOR_HANDLE rtvHandle = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+	const D3D12_CPU_DESCRIPTOR_HANDLE dsvHandle = dsvHeap->GetCPUDescriptorHandleForHeapStart();
+	const D3D12_VIEWPORT vp4{ 0.0f, 0.0f, 4.0f, 4.0f, 0.0f, 1.0f };
+	const D3D12_RECT sc4{ 0, 0, 4, 4 };
+
+	// Create 2x1 Red/Blue texture for sampler filter verification (Part 4)
+	D3D12_RESOURCE_DESC tex2x1Desc{};
+	tex2x1Desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+	tex2x1Desc.Width = 2;
+	tex2x1Desc.Height = 1;
+	tex2x1Desc.DepthOrArraySize = 1;
+	tex2x1Desc.MipLevels = 1;
+	tex2x1Desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	tex2x1Desc.SampleDesc.Count = 1;
+	ComPtr<ID3D12Resource> tex2x1;
+	H6CheckHr(ctx.wrappedDevice->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &tex2x1Desc,
+		D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&tex2x1)), "H6d create 2x1 tex");
+	D3D12_PLACED_SUBRESOURCE_FOOTPRINT texFp{};
+	UINT texRows = 0;
+	UINT64 texRowBytes = 0, texTotal = 0;
+	ctx.wrappedDevice->GetCopyableFootprints(&tex2x1Desc, 0, 1, 0, &texFp, &texRows, &texRowBytes, &texTotal);
+	D3D12_RESOURCE_DESC upDesc{};
+	upDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+	upDesc.Width = (std::max)(UINT64{256}, texTotal);
+	upDesc.Height = 1;
+	upDesc.DepthOrArraySize = 1;
+	upDesc.MipLevels = 1;
+	upDesc.SampleDesc.Count = 1;
+	upDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+	ComPtr<ID3D12Resource> texUpload;
+	H6CheckHr(ctx.wrappedDevice->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &upDesc,
+		D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&texUpload)), "H6d create 2x1 upload");
+	{
+		void *p = nullptr;
+		H6CheckHr(texUpload->Map(0, nullptr, &p), "H6d map 2x1 upload");
+		auto *dst = static_cast<uint8_t *>(p) + texFp.Offset;
+		// Pixel (0,0) = Pure Red (255,0,0,255), Pixel (1,0) = Pure Blue (0,0,255,255)
+		dst[0] = 255; dst[1] = 0; dst[2] = 0; dst[3] = 255;
+		dst[4] = 0; dst[5] = 0; dst[6] = 255; dst[7] = 255;
+		texUpload->Unmap(0, nullptr);
+
+		ctx.Reset();
+		D3D12_TEXTURE_COPY_LOCATION srcLoc{ texUpload.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, { texFp } };
+		D3D12_TEXTURE_COPY_LOCATION dstLoc{ tex2x1.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, { 0 } };
+		ctx.list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+		D3D12_RESOURCE_BARRIER b{};
+		b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		b.Transition = { tex2x1.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE };
+		ctx.list->ResourceBarrier(1, &b);
+		ctx.ExecuteAndWait();
+	}
+
+	// =========================================================================
+	// Part 4: Caller-graphics sampler override (static sampler + sampler table)
+	//         AND GameShaderDraw scissor_enable = false
+	// =========================================================================
+	{
+		auto vsFull = H6dCompileHlsl(
+			"float4 main(uint id : SV_VertexID) : SV_Position {\n"
+			"    return float4((id == 1) ? 3.0 : -1.0, (id == 2) ? -3.0 : 1.0, 0.0, 1.0);\n"
+			"}\n", "main", "vs_5_0");
+		// Sample at u = 0.45: nearest texel is (0,0)=Red(255,0,0); bilinear blends ~60% Red + 40% Blue -> B ~ 102!
+		auto psSamp = H6dCompileHlsl(
+			"Texture2D<float4> tex0 : register(t0);\n"
+			"SamplerState samp0 : register(s0);\n"
+			"float4 main(float4 pos : SV_Position) : SV_Target {\n"
+			"    return tex0.Sample(samp0, float2(0.45, 0.5));\n"
+			"}\n", "main", "ps_5_0");
+		const uint64_t psSampHash = DX12ModHashShaderBytecode(psSamp->GetBufferPointer(), psSamp->GetBufferSize());
+
+		D3D12_DESCRIPTOR_HEAP_DESC srvHeapDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+		ComPtr<ID3D12DescriptorHeap> srvHeap;
+		H6CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&srvHeapDesc, IID_PPV_ARGS(&srvHeap)), "H6d create SRV heap");
+		ctx.wrappedDevice->CreateShaderResourceView(tex2x1.Get(), nullptr, srvHeap->GetCPUDescriptorHandleForHeapStart());
+
+		// 4a. Static linear sampler root sig -> CustomShader sampler = point_filter
+		D3D12_DESCRIPTOR_RANGE srvRange{ D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0 };
+		D3D12_ROOT_PARAMETER staticParams[1]{};
+		staticParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+		staticParams[0].DescriptorTable = { 1, &srvRange };
+		staticParams[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+		D3D12_STATIC_SAMPLER_DESC linearStatic{};
+		linearStatic.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+		linearStatic.AddressU = linearStatic.AddressV = linearStatic.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+		linearStatic.MaxAnisotropy = 1;
+		linearStatic.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+		linearStatic.MaxLOD = D3D12_FLOAT32_MAX;
+		linearStatic.ShaderRegister = 0;
+		linearStatic.RegisterSpace = 0;
+		linearStatic.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+		D3D12_ROOT_SIGNATURE_DESC rsStaticDesc{ 1, staticParams, 1, &linearStatic, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+		ComPtr<ID3DBlob> rsStaticBlob;
+		H6CheckHr(D3D12SerializeRootSignature(&rsStaticDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rsStaticBlob, nullptr), "H6d ser static rs");
+		ComPtr<ID3D12RootSignature> rsStatic;
+		H6CheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsStaticBlob->GetBufferPointer(), rsStaticBlob->GetBufferSize(),
+			IID_PPV_ARGS(&rsStatic)), "H6d create static rs");
+
+		D3D12_GRAPHICS_PIPELINE_STATE_DESC psoStaticDesc{};
+		psoStaticDesc.pRootSignature = rsStatic.Get();
+		psoStaticDesc.VS = { vsFull->GetBufferPointer(), vsFull->GetBufferSize() };
+		psoStaticDesc.PS = { psSamp->GetBufferPointer(), psSamp->GetBufferSize() };
+		psoStaticDesc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+		psoStaticDesc.SampleMask = UINT_MAX;
+		psoStaticDesc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+		psoStaticDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+		psoStaticDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+		psoStaticDesc.NumRenderTargets = 1;
+		psoStaticDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+		psoStaticDesc.SampleDesc.Count = 1;
+		ComPtr<ID3D12PipelineState> psoStatic;
+		H6CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&psoStaticDesc, IID_PPV_ARGS(&psoStatic)), "H6d create static samp PSO");
+
+		// 4b. Dynamic sampler descriptor-table root sig (Linear sampler in heap) -> CustomShader sampler = point_filter
+		D3D12_DESCRIPTOR_RANGE sampRange{ D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 1, 0, 0, 0 };
+		D3D12_ROOT_PARAMETER tableParams[2]{};
+		tableParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+		tableParams[0].DescriptorTable = { 1, &srvRange };
+		tableParams[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+		tableParams[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+		tableParams[1].DescriptorTable = { 1, &sampRange };
+		tableParams[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+		D3D12_ROOT_SIGNATURE_DESC rsTableDesc{ 2, tableParams, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+		ComPtr<ID3DBlob> rsTableBlob;
+		H6CheckHr(D3D12SerializeRootSignature(&rsTableDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rsTableBlob, nullptr), "H6d ser table rs");
+		ComPtr<ID3D12RootSignature> rsTable;
+		H6CheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsTableBlob->GetBufferPointer(), rsTableBlob->GetBufferSize(),
+			IID_PPV_ARGS(&rsTable)), "H6d create table rs");
+		D3D12_GRAPHICS_PIPELINE_STATE_DESC psoTableDesc = psoStaticDesc;
+		psoTableDesc.pRootSignature = rsTable.Get();
+		ComPtr<ID3D12PipelineState> psoTable;
+		H6CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&psoTableDesc, IID_PPV_ARGS(&psoTable)), "H6d create table samp PSO");
+
+		D3D12_DESCRIPTOR_HEAP_DESC sampHeapDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 2, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+		ComPtr<ID3D12DescriptorHeap> sampHeap;
+		H6CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&sampHeapDesc, IID_PPV_ARGS(&sampHeap)), "H6d create sampler heap");
+		D3D12_SAMPLER_DESC linearDesc{};
+		linearDesc.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+		linearDesc.AddressU = linearDesc.AddressV = linearDesc.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+		linearDesc.MaxAnisotropy = 1;
+		linearDesc.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+		linearDesc.MaxLOD = D3D12_FLOAT32_MAX;
+		ctx.wrappedDevice->CreateSampler(&linearDesc, sampHeap->GetCPUDescriptorHandleForHeapStart());
+
+		const auto sampIni = dir / "h6d_sampler_scissor.ini";
+		{
+			std::ofstream out(sampIni);
+			out << "[Constants]\n"
+				<< "global $mode = 0\n"
+				<< "[CustomShaderPointCaller]\n"
+				<< "sampler = point_filter\n"
+				<< "draw = from_caller\n"
+				<< "[CustomShaderNoScissor]\n"
+				<< "scissor_enable = false\n"
+				<< "draw = 3, 0\n"
+				<< "[ShaderOverrideSamp]\n"
+				<< "hash = " << std::hex << std::setw(16) << std::setfill('0') << psSampHash << std::dec << "\n"
+				<< "if $mode == 1\n"
+				<< "    run = CustomShaderPointCaller\n"
+				<< "    handling = skip\n"
+				<< "elif $mode == 2\n"
+				<< "    run = CustomShaderNoScissor\n"
+				<< "    handling = skip\n"
+				<< "endif\n";
+		}
+		H6Require(DX12ModRuntimeLoad(sampIni.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload),
+			"H6d load h6d_sampler_scissor.ini");
+		DX12ModRefreshRuntimeStateAfterReload();
+
+		const float clearBlack[4] = { 0, 0, 0, 1 };
+		auto runStaticDraw = [&](double modeVal, D3D12_RECT scissor) -> std::array<uint8_t, 4> {
+			MigotoCommandVmUtils::SetGlobal(L"$mode", modeVal);
+			ctx.Reset();
+			ctx.list->OMSetRenderTargets(1, &rtvHandle, FALSE, nullptr);
+			ctx.list->ClearRenderTargetView(rtvHandle, clearBlack, 0, nullptr);
+			ctx.list->RSSetViewports(1, &vp4);
+			ctx.list->RSSetScissorRects(1, &scissor);
+			ID3D12DescriptorHeap *heaps[] = { srvHeap.Get() };
+			ctx.list->SetDescriptorHeaps(1, heaps);
+			ctx.list->SetGraphicsRootSignature(rsStatic.Get());
+			ctx.list->SetGraphicsRootDescriptorTable(0, srvHeap->GetGPUDescriptorHandleForHeapStart());
+			ctx.list->SetPipelineState(psoStatic.Get());
+			ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+			ctx.list->DrawInstanced(3, 1, 0, 0);
+			ctx.ExecuteAndWait();
+			return H6dReadbackRgba8Pixel(ctx, rtTex.Get(), 3, 3);
+		};
+		auto runTableDraw = [&](double modeVal) -> std::array<uint8_t, 4> {
+			MigotoCommandVmUtils::SetGlobal(L"$mode", modeVal);
+			ctx.Reset();
+			ctx.list->OMSetRenderTargets(1, &rtvHandle, FALSE, nullptr);
+			ctx.list->ClearRenderTargetView(rtvHandle, clearBlack, 0, nullptr);
+			ctx.list->RSSetViewports(1, &vp4);
+			ctx.list->RSSetScissorRects(1, &sc4);
+			ID3D12DescriptorHeap *heaps[] = { srvHeap.Get(), sampHeap.Get() };
+			ctx.list->SetDescriptorHeaps(2, heaps);
+			ctx.list->SetGraphicsRootSignature(rsTable.Get());
+			ctx.list->SetGraphicsRootDescriptorTable(0, srvHeap->GetGPUDescriptorHandleForHeapStart());
+			ctx.list->SetGraphicsRootDescriptorTable(1, sampHeap->GetGPUDescriptorHandleForHeapStart());
+			ctx.list->SetPipelineState(psoTable.Get());
+			ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+			ctx.list->DrawInstanced(3, 1, 0, 0);
+			ctx.ExecuteAndWait();
+			return H6dReadbackRgba8Pixel(ctx, rtTex.Get(), 1, 1);
+		};
+
+		// 4a check: static sampler baseline (Linear -> B > 40) vs CustomShader point_filter (Point -> B == 0, R == 255)
+		const auto staticBase = runStaticDraw(0.0, sc4);
+		const auto staticPoint = runStaticDraw(1.0, sc4);
+		const auto staticAfter = runStaticDraw(0.0, sc4);
+		H6Require(staticBase[2] >= 40, "H6d static sampler baseline is Linear (B >= 40)");
+		H6Require(staticPoint[0] == 255 && staticPoint[2] == 0, "H6d caller-graphics sampler=point_filter overrode static sampler");
+		H6Require(staticAfter[2] >= 40, "H6d static sampler cleanly restored to Linear after CustomShader");
+
+		// 4b check: dynamic sampler descriptor table baseline (Linear -> B >= 40) vs point_filter (Point -> B == 0, R == 255)
+		const auto tableBase = runTableDraw(0.0);
+		const auto tablePoint = runTableDraw(1.0);
+		const auto tableAfter = runTableDraw(0.0);
+		H6Require(tableBase[2] >= 40, "H6d sampler table baseline is Linear (B >= 40)");
+		H6Require(tablePoint[0] == 255 && tablePoint[2] == 0, "H6d caller-graphics sampler=point_filter overrode sampler descriptor table");
+		H6Require(tableAfter[2] >= 40, "H6d sampler table cleanly restored to Linear after CustomShader");
+
+		// 4c check: GameShaderDraw scissor_enable=false draws pixel (3,3) despite tight scissor {0,0,1,1}
+		const D3D12_RECT tightScissor{ 0, 0, 1, 1 };
+		const auto clipped = runStaticDraw(0.0, tightScissor);
+		const auto unclipped = runStaticDraw(2.0, tightScissor);
+		H6Require(clipped[0] == 0 && clipped[2] == 0, "H6d tight scissor clips pixel (3,3) on baseline draw");
+		H6Require(unclipped[0] >= 100 && unclipped[2] >= 40, "H6d GameShaderDraw scissor_enable=false disabled scissor clipping");
+	}
+
+	// =========================================================================
+	// Part 5: IniParams injection when RootCoversSrvSlot is true (unbounded space-0 SRV table)
+	// =========================================================================
+	{
+		auto vsIni = H6dCompileHlsl(
+			"float4 main(uint id : SV_VertexID) : SV_Position {\n"
+			"    return float4((id == 1) ? 3.0 : -1.0, (id == 2) ? -3.0 : 1.0, 0.0, 1.0);\n"
+			"}\n", "main", "vs_5_0");
+		auto psIniOrig = H6dCompileHlsl(
+			"Texture2D<float4> srvs[] : register(t0, space0);\n"
+			"float4 main(float4 pos : SV_Position) : SV_Target { return float4(0.05, 0.05, 0.05, 1.0); }\n",
+			"main", "ps_5_1");
+		const uint64_t psIniHash = DX12ModHashShaderBytecode(psIniOrig->GetBufferPointer(), psIniOrig->GetBufferSize());
+
+		const auto fixDir = dir / "ShaderFixesUnboundedIni";
+		std::filesystem::create_directories(fixDir, ec);
+		wchar_t psFixName[64];
+		swprintf_s(psFixName, L"%016llx-ps_replace.txt", static_cast<unsigned long long>(psIniHash));
+		WriteUtf8TextFile(fixDir / psFixName,
+			"Texture1D<float4> IniParams : register(t120);\n"
+			"float4 main(float4 pos : SV_Position) : SV_Target {\n"
+			"    return IniParams.Load(int2(0, 0));\n"
+			"}\n");
+
+		const auto iniPath = dir / "h6d_unbounded_iniparams.ini";
+		{
+			std::ofstream out(iniPath);
+			out << "[Rendering]\n"
+				<< "override_directory=" << fixDir.string() << "\n"
+				<< "[ShaderOverrideUnboundedIni]\n"
+				<< "hash=" << std::hex << std::setw(16) << std::setfill('0') << psIniHash << std::dec << "\n"
+				<< "x = 0.25\n"
+				<< "y = 0.5\n"
+				<< "z = 0.75\n"
+				<< "w = 1.0\n";
+		}
+		H6Require(DX12ModRuntimeLoad(iniPath.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload),
+			"H6d load h6d_unbounded_iniparams.ini");
+		DX12ModRefreshRuntimeStateAfterReload();
+
+		// Unbounded SRV table covering t0..UINT_MAX in space 0 (RootCoversSrvSlot(t120) == true!)
+		D3D12_DESCRIPTOR_RANGE1 unboundedRange{};
+		unboundedRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+		unboundedRange.NumDescriptors = UINT_MAX;
+		unboundedRange.BaseShaderRegister = 0;
+		unboundedRange.RegisterSpace = 0;
+		unboundedRange.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE;
+		unboundedRange.OffsetInDescriptorsFromTableStart = 0;
+		D3D12_ROOT_PARAMETER1 rootParam{};
+		rootParam.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+		rootParam.DescriptorTable = { 1, &unboundedRange };
+		rootParam.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+		D3D12_VERSIONED_ROOT_SIGNATURE_DESC rsDesc{};
+		rsDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+		rsDesc.Desc_1_1 = { 1, &rootParam, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+		ComPtr<ID3DBlob> rsBlob;
+		H6CheckHr(D3D12SerializeVersionedRootSignature(&rsDesc, &rsBlob, nullptr), "H6d ser unbounded rs");
+		ComPtr<ID3D12RootSignature> rsUnbounded;
+		H6CheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(),
+			IID_PPV_ARGS(&rsUnbounded)), "H6d create unbounded rs");
+
+		D3D12_GRAPHICS_PIPELINE_STATE_DESC psoDesc{};
+		psoDesc.pRootSignature = rsUnbounded.Get();
+		psoDesc.VS = { vsIni->GetBufferPointer(), vsIni->GetBufferSize() };
+		psoDesc.PS = { psIniOrig->GetBufferPointer(), psIniOrig->GetBufferSize() };
+		psoDesc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+		psoDesc.SampleMask = UINT_MAX;
+		psoDesc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+		psoDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+		psoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+		psoDesc.NumRenderTargets = 1;
+		psoDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+		psoDesc.SampleDesc.Count = 1;
+		ComPtr<ID3D12PipelineState> psoUnbounded;
+		H6CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&psoUnbounded)), "H6d create unbounded PSO");
+
+		// Small 4-descriptor game heap (smaller than slot 120!)
+		D3D12_DESCRIPTOR_HEAP_DESC smallHeapDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+		ComPtr<ID3D12DescriptorHeap> smallHeap;
+		H6CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&smallHeapDesc, IID_PPV_ARGS(&smallHeap)), "H6d create small SRV heap");
+		ctx.wrappedDevice->CreateShaderResourceView(tex2x1.Get(), nullptr, smallHeap->GetCPUDescriptorHandleForHeapStart());
+
+		const float clearBlack[4] = { 0, 0, 0, 1 };
+		ctx.Reset();
+		ctx.list->OMSetRenderTargets(1, &rtvHandle, FALSE, nullptr);
+		ctx.list->ClearRenderTargetView(rtvHandle, clearBlack, 0, nullptr);
+		ctx.list->RSSetViewports(1, &vp4);
+		ctx.list->RSSetScissorRects(1, &sc4);
+		ID3D12DescriptorHeap *heaps[] = { smallHeap.Get() };
+		ctx.list->SetDescriptorHeaps(1, heaps);
+		ctx.list->SetGraphicsRootSignature(rsUnbounded.Get());
+		ctx.list->SetGraphicsRootDescriptorTable(0, smallHeap->GetGPUDescriptorHandleForHeapStart());
+		ctx.list->SetPipelineState(psoUnbounded.Get());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.ExecuteAndWait();
+
+		const auto px = H6dReadbackRgba8Pixel(ctx, rtTex.Get(), 1, 1);
+		H6Require(px[0] >= 60 && px[0] <= 68 &&
+			px[1] >= 124 && px[1] <= 132 &&
+			px[2] >= 187 && px[2] <= 195 && px[3] == 255,
+			"H6d IniParams injected cleanly into unbounded space-0 SRV table at t120");
+	}
+
+	// =========================================================================
+	// Part 6: [ShaderOverride*] depth_filter per-stage revert & callerPipeline
+	// =========================================================================
+	{
+		// Original VS: COLOR0 = Green (0, 1, 0, 1); Fixed VS: COLOR0 = Red (1, 0, 0, 1)
+		auto vsOrig = H6dCompileHlsl(
+			"struct VOut { float4 pos : SV_Position; float4 col : COLOR0; };\n"
+			"VOut main(uint id : SV_VertexID) {\n"
+			"    VOut o;\n"
+			"    o.pos = float4((id == 1) ? 3.0 : -1.0, (id == 2) ? -3.0 : 1.0, 0.5, 1.0);\n"
+			"    o.col = float4(0.0, 1.0, 0.0, 1.0);\n"
+			"    return o;\n"
+			"}\n", "main", "vs_5_0");
+		// Original PS: preserves VS RG, B=0; Fixed PS: preserves VS RG, B=1
+		auto psOrig = H6dCompileHlsl(
+			"float4 main(float4 pos : SV_Position, float4 col : COLOR0) : SV_Target {\n"
+			"    return float4(col.r, col.g, 0.0, 1.0);\n"
+			"}\n", "main", "ps_5_0");
+		const uint64_t vsHash = DX12ModHashShaderBytecode(vsOrig->GetBufferPointer(), vsOrig->GetBufferSize());
+		const uint64_t psHash = DX12ModHashShaderBytecode(psOrig->GetBufferPointer(), psOrig->GetBufferSize());
+
+		const auto fixDir = dir / "ShaderFixesDepthFilter";
+		std::filesystem::create_directories(fixDir, ec);
+		wchar_t vsFixName[64], psFixName[64];
+		swprintf_s(vsFixName, L"%016llx-vs_replace.txt", static_cast<unsigned long long>(vsHash));
+		swprintf_s(psFixName, L"%016llx-ps_replace.txt", static_cast<unsigned long long>(psHash));
+		WriteUtf8TextFile(fixDir / vsFixName,
+			"struct VOut { float4 pos : SV_Position; float4 col : COLOR0; };\n"
+			"VOut main(uint id : SV_VertexID) {\n"
+			"    VOut o;\n"
+			"    o.pos = float4((id == 1) ? 3.0 : -1.0, (id == 2) ? -3.0 : 1.0, 0.5, 1.0);\n"
+			"    o.col = float4(1.0, 0.0, 0.0, 1.0);\n"
+			"    return o;\n"
+			"}\n");
+		WriteUtf8TextFile(fixDir / psFixName,
+			"float4 main(float4 pos : SV_Position, float4 col : COLOR0) : SV_Target {\n"
+			"    return float4(col.r, col.g, 1.0, 1.0);\n"
+			"}\n");
+
+		const auto dfIni = dir / "h6d_depth_filter.ini";
+		{
+			std::ofstream out(dfIni);
+			out << "[Rendering]\n"
+				<< "override_directory=" << fixDir.string() << "\n"
+				<< "[Constants]\n"
+				<< "global $use_alt_rt = 0\n"
+				<< "[ResourceAltRt]\n"
+				<< "type = Texture2D\n"
+				<< "width = 4\n"
+				<< "height = 4\n"
+				<< "format = R8G8B8A8_UNORM\n"
+				<< "bind_flags = render_target shader_resource\n"
+				<< "[ShaderOverrideDepthPs]\n"
+				<< "hash=" << std::hex << std::setw(16) << std::setfill('0') << psHash << std::dec << "\n"
+				<< "depth_filter = depth_active\n"
+				<< "if $use_alt_rt == 1\n"
+				<< "    o0 = ResourceAltRt\n"
+				<< "endif\n";
+		}
+		H6Require(DX12ModRuntimeLoad(dfIni.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload),
+			"H6d load h6d_depth_filter.ini");
+		DX12ModRefreshRuntimeStateAfterReload();
+
+		D3D12_ROOT_SIGNATURE_DESC emptyRs{};
+		ComPtr<ID3DBlob> rsBlob;
+		H6CheckHr(D3D12SerializeRootSignature(&emptyRs, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, nullptr), "H6d ser df rs");
+		ComPtr<ID3D12RootSignature> dfRoot;
+		H6CheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(),
+			IID_PPV_ARGS(&dfRoot)), "H6d create df rs");
+
+		D3D12_GRAPHICS_PIPELINE_STATE_DESC dfPsoDesc{};
+		dfPsoDesc.pRootSignature = dfRoot.Get();
+		dfPsoDesc.VS = { vsOrig->GetBufferPointer(), vsOrig->GetBufferSize() };
+		dfPsoDesc.PS = { psOrig->GetBufferPointer(), psOrig->GetBufferSize() };
+		dfPsoDesc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+		dfPsoDesc.SampleMask = UINT_MAX;
+		dfPsoDesc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+		dfPsoDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+		dfPsoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+		dfPsoDesc.NumRenderTargets = 1;
+		dfPsoDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+		dfPsoDesc.DSVFormat = DXGI_FORMAT_D24_UNORM_S8_UINT;
+		dfPsoDesc.DepthStencilState.DepthEnable = FALSE;
+		dfPsoDesc.SampleDesc.Count = 1;
+		ComPtr<ID3D12PipelineState> dfPso;
+		H6CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&dfPsoDesc, IID_PPV_ARGS(&dfPso)), "H6d create df PSO");
+
+		auto runDepthDraw = [&](bool bindDsv, double useAltRt, const float clearColor[4]) -> std::array<uint8_t, 4> {
+			MigotoCommandVmUtils::SetGlobal(L"$use_alt_rt", useAltRt);
+			ctx.Reset();
+			ctx.list->OMSetRenderTargets(1, &rtvHandle, FALSE, bindDsv ? &dsvHandle : nullptr);
+			ctx.list->ClearRenderTargetView(rtvHandle, clearColor, 0, nullptr);
+			ctx.list->RSSetViewports(1, &vp4);
+			ctx.list->RSSetScissorRects(1, &sc4);
+			ctx.list->SetGraphicsRootSignature(dfRoot.Get());
+			ctx.list->SetPipelineState(dfPso.Get());
+			ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+			ctx.list->DrawInstanced(3, 1, 0, 0);
+			ctx.ExecuteAndWait();
+			return H6dReadbackRgba8Pixel(ctx, rtTex.Get(), 1, 1);
+		};
+
+		const float clearZero[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+
+		// 6a. DSV bound -> depth_active matches -> Fixed VS (R=255) + Fixed PS (B=255)
+		const auto pxActive = runDepthDraw(true, 0.0, clearZero);
+		H6Require(pxActive[0] == 255 && pxActive[1] == 0 && pxActive[2] == 255,
+			"H6d depth_filter=depth_active with DSV keeps both Fixed VS and Fixed PS");
+
+		// 6b. NO DSV -> depth_active fails ONLY for PS -> Fixed VS (R=255) + Reverted Original PS (B=0)!
+		const auto pxInactive = runDepthDraw(false, 0.0, clearZero);
+		H6Require(pxInactive[0] == 255 && pxInactive[1] == 0 && pxInactive[2] == 0,
+			"H6d depth_filter per-stage revert reverts ONLY PS while keeping Fixed VS active");
+
+		// 6c. NO DSV + o0 = ResourceAltRt (forces originalDraw.callerPipeline!) ->
+		//     ResourceAltRt receives Fixed VS (R=255) + Reverted Original PS (B=0), while original RT stays cleared!
+		const auto pxMainUntouched = runDepthDraw(false, 1.0, clearZero);
+		H6Require(pxMainUntouched[0] == 0 && pxMainUntouched[1] == 0 && pxMainUntouched[2] == 0,
+			"H6d o0=ResourceAltRt redirected draw away from main RT");
+		std::shared_ptr<const DX12TextureView> altView;
+		H6Require(DX12DrawTextureCaptureUtils::ReadNamedView(ctx.wrappedDevice.Get(), nullptr, nullptr,
+			L"ResourceAltRt", altView) == DX12NamedTextureResult::Resolved && altView && altView->resource,
+			"H6d ResourceAltRt created");
+		const auto pxAlt = H6dReadbackRgba8Pixel(ctx, altView->resource.Get(), 1, 1, DX12ModTextureReadState);
+		H6Require(pxAlt[0] == 255 && pxAlt[1] == 0 && pxAlt[2] == 0,
+			"H6d depth_filter still reverts PS when callerPipeline output override is active");
+	}
+
+	// Restore globals & clean up mod state before tearing down device
+	Bunny::DX12CustomShaderCompile::SetDiskCacheEnabled(savedDiskCache);
+	Bunny::DX12CustomShaderCompile::SetIncludeMode(savedIncludeMode);
+	Bunny::DX12CustomShaderCompile::ClearCache();
+	DX12SetShaderExportConfig(savedExportCfg);
+	{
+		const auto emptyIni = dir / "empty_h6d.ini";
+		WriteUtf8TextFile(emptyIni, "[Constants]\n");
+		DX12ModRuntimeLoad(emptyIni.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload);
+		DX12ModRefreshRuntimeStateAfterReload();
+	}
+
+	ctx.DumpDebugMessages();
+	H6Require(ctx.debugErrorCount == 0, "H6d zero D3D12 debug layer errors");
+
+	std::filesystem::remove_all(dir, ec);
+	std::puts("PASS DX12 H6d Shaders, CustomShader, Sampler, DepthFilter, Compilation & Export Parity");
+}
+
 } // namespace
 
 bool RunDx12ParityH6AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -2340,6 +3250,10 @@ bool RunDx12ParityH6AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h6c-resources-hashing-tracking-parity") == 0) {
 		TestH6cResourcesHashingTrackingParity(factory, device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h6d-shaders-customshader-parity") == 0) {
+		TestH6dShadersCustomShaderParity(device);
 		return true;
 	}
 	return false;

@@ -3556,11 +3556,12 @@ bool DX12ModExecuteInlineCustomDraw(
 		}
 	}
 
-	ID3D12RootSignature *rootSignature = Bunny::DX12CustomShaderPipelineCache::EnsureRootSignatureWithConstants(device.Get());
+	ID3D12RootSignature *sharedRootSignature = Bunny::DX12CustomShaderPipelineCache::EnsureRootSignatureWithConstants(device.Get());
 	std::array<DXGI_FORMAT, 8> rtvFormats{};
 	rtvFormats[0] = o0Format;
 	const auto pipeline = Bunny::DX12CustomShaderPipelineCache::EnsurePipelineEx(
 		device.Get(), op.spec, 1, rtvFormats, dsvFormat, op.spec.HasStreamOutputConfig());
+	ID3D12RootSignature *rootSignature = pipeline.rootSignature ? pipeline.rootSignature : sharedRootSignature;
 	auto *tableHeap = Bunny::DX12CustomShaderTableHeap::ForDevice(device.Get());
 	if (!rootSignature || !pipeline.state || !tableHeap) {
 		DX12_LOG_FLUSH("DX12InlineCustomDraw",
@@ -3573,13 +3574,15 @@ bool DX12ModExecuteInlineCustomDraw(
 		return false;
 
 	constexpr UINT kSlots = Bunny::DX12CustomShaderPipelineAssembler::kTableRegisterCount;
+	const UINT totalDescriptors = (pipeline.rootLayout.extended && pipeline.rootLayout.totalDescriptors > kSlots)
+		? pipeline.rootLayout.totalDescriptors : kSlots;
 	D3D12_CPU_DESCRIPTOR_HANDLE visibleCpu{};
 	D3D12_GPU_DESCRIPTOR_HANDLE visibleGpu{};
 	ID3D12DescriptorHeap *visibleHeap = nullptr;
 	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> retainedVisibleHeap;
 	UINT increment = 0;
 	if (!DX12AllocateInheritedComputeTable(
-			device.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kSlots,
+			device.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, totalDescriptors,
 			visibleCpu, visibleGpu, increment, visibleHeap, &retainedVisibleHeap) || !visibleHeap) {
 		return false;
 	}
@@ -3598,6 +3601,45 @@ bool DX12ModExecuteInlineCustomDraw(
 	}
 	device->CopyDescriptors(1, &visibleCpu, &kSlots, kSlots, sources, nullptr,
 		D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+	if (totalDescriptors > kSlots) {
+		if (pipeline.rootLayout.hasCbv) {
+			for (UINT s = 0; s < 14; ++s) {
+				D3D12_CPU_DESCRIPTOR_HANDLE dst{ visibleCpu.ptr + SIZE_T(pipeline.rootLayout.cbvBaseOffset + s) * increment };
+				device->CreateConstantBufferView(nullptr, dst);
+			}
+		}
+		if (pipeline.rootLayout.hasUav) {
+			D3D12_UNORDERED_ACCESS_VIEW_DESC nullUav{};
+			nullUav.Format = DXGI_FORMAT_R32_TYPELESS;
+			nullUav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+			nullUav.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+			for (UINT s = 0; s < 8; ++s) {
+				D3D12_CPU_DESCRIPTOR_HANDLE dst{ visibleCpu.ptr + SIZE_T(pipeline.rootLayout.uavBaseOffset + s) * increment };
+				device->CreateUnorderedAccessView(nullptr, nullptr, &nullUav, dst);
+			}
+		}
+		for (const auto &extra : pipeline.rootLayout.extraRanges) {
+			for (UINT i = 0; i < extra.count; ++i) {
+				D3D12_CPU_DESCRIPTOR_HANDLE dst{ visibleCpu.ptr + SIZE_T(extra.tableOffset + i) * increment };
+				if (extra.type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV) {
+					device->CreateConstantBufferView(nullptr, dst);
+				} else if (extra.type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV) {
+					D3D12_UNORDERED_ACCESS_VIEW_DESC nu{};
+					nu.Format = DXGI_FORMAT_R32_TYPELESS;
+					nu.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+					nu.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+					device->CreateUnorderedAccessView(nullptr, nullptr, &nu, dst);
+				} else {
+					D3D12_SHADER_RESOURCE_VIEW_DESC ns{};
+					ns.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+					ns.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+					ns.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+					ns.Texture2D.MipLevels = 1;
+					device->CreateShaderResourceView(nullptr, &ns, dst);
+				}
+			}
+		}
+	}
 	DX12RetainRecordedPipelineObject(commandList, state, visibleHeap);
 	DX12RetainRecordedPipelineObject(commandList, state, pipeline.state);
 	DX12RetainRecordedPipelineObject(commandList, state, rootSignature);

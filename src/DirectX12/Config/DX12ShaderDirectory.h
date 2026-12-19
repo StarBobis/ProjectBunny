@@ -21,6 +21,7 @@ struct DX12ShaderExportConfig {
 	bool exportFixed = false;
 	bool dumpUsage = false;
 	bool patchCbOffsets = false;
+	int includeMode = 0;
 };
 
 // Early startup and diagnostics-only reloads can select the F9 destination
@@ -42,3 +43,4 @@ void DX12RecordShaderRuntimeUsage(uint64_t shaderHash, const char *bindPrefix, u
 void DX12RecordShaderOutputUsage(uint64_t shaderHash, bool isDepth, uint32_t resourceHash);
 void DX12ClearShaderRuntimeUsage();
 std::vector<uint64_t> DX12GetShaderPeerHashes(const char *stage, uint64_t hash);
+std::string DX12ModGetShaderOverrideModel(uint64_t hash);

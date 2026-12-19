@@ -2390,11 +2390,41 @@ bool DX12ModPrepareShaderOverrideReplacement(
 		executor.observedDynamicCommandState = true;
 		const auto *runtimeState = DX12CommandListRuntime::GetStatePtrFast(commandList);
 		const bool depthActive = runtimeState && runtimeState->hasDepthStencilBound;
+		uint8_t revertStageMask = 0;
 		for (const Bunny::ShaderOverrideConfig &config : configSnapshot) {
 			if ((config.depthFilter == Bunny::ShaderDepthFilter::DepthActive && !depthActive) ||
 				(config.depthFilter == Bunny::ShaderDepthFilter::DepthInactive && depthActive)) {
-				replacement->useOriginalPipeline = true;
-				break;
+				uint8_t matchedMask = 0;
+				if (config.hash != 0) {
+					if (shaderInfo.hasVS && shaderInfo.vs == config.hash)
+						matchedMask |= (1u << 0);
+					if (shaderInfo.extraGraphics) {
+						if (shaderInfo.extraGraphics->hull.hash == config.hash)
+							matchedMask |= (1u << 1);
+						if (shaderInfo.extraGraphics->domain.hash == config.hash)
+							matchedMask |= (1u << 2);
+						if (shaderInfo.extraGraphics->geometry.hash == config.hash)
+							matchedMask |= (1u << 3);
+					}
+					if (shaderInfo.hasPS && shaderInfo.ps == config.hash)
+						matchedMask |= (1u << 4);
+				}
+				revertStageMask |= matchedMask ? matchedMask : uint8_t{ 0x1Fu };
+			}
+		}
+		if (revertStageMask != 0 && runtimeState && runtimeState->boundReplacement) {
+			uint8_t replacedMask = 0;
+			for (size_t s = 0; s < DX12GraphicsShaderFields.size(); ++s) {
+				if (runtimeState->boundReplacement->shaders[s] &&
+					!runtimeState->boundReplacement->shaders[s]->bytes.empty())
+					replacedMask |= static_cast<uint8_t>(1u << s);
+			}
+			const uint8_t effectiveRevert = replacedMask & revertStageMask;
+			if (effectiveRevert != 0) {
+				if ((replacedMask & ~effectiveRevert) == 0 && !executor.HasOriginalCallerPipelineWork())
+					replacement->useOriginalPipeline = true;
+				else
+					executor.SetDepthFilterRevertStageMask(effectiveRevert);
 			}
 		}
 	}
@@ -2985,12 +3015,17 @@ bool DX12CommandListExecutor::PrepareGameShader(const Bunny::DX12CustomShaderEle
 			draw.callerPipeline = resolved.pipeline;
 			draw.callerRootSignature = resolved.rootSignature;
 			draw.iniParamsRootParam = resolved.iniParamsRootParam;
+			draw.iniParamsTableSlot = resolved.iniParamsTableSlot;
 			draw.iniParamsIsBuffer = resolved.iniParamsIsBuffer;
-			if (resolved.iniParamsRootParam != UINT_MAX)
+			draw.hasSamplerTableOverride = resolved.hasSamplerTableOverride;
+			draw.samplerOverrideMode = resolved.samplerOverrideMode;
+			draw.sampler0IsComparison = resolved.sampler0IsComparison;
+			if (resolved.iniParamsRootParam != UINT_MAX || resolved.iniParamsTableSlot >= 0)
 				draw.callerIniParams = SnapshotDx12ElementIniParams();
 			draw.blendFactor = spec.blendFactor;
 			draw.blendFactorMask = spec.blendFactorMask;
 			draw.stencilRef = spec.stencilRef;
+			draw.scissorEnable = spec.scissorEnable;
 			invocation.draws.push_back(std::move(draw));
 		}
 	};
@@ -3097,7 +3132,7 @@ DX12CallerPipelineEntry DX12ResolveCallerGraphicsPipelineFull(
 	auto &desc = snapshot.graphicsDesc;
 	desc.CachedPSO = {};
 	if (binary)
-		binary->ApplyGraphicsShaders(desc);
+		binary->ApplyGraphicsShaders(desc, targetKey.revertStageMask);
 	DX12CallerPipelineEntry resolvedEntry;
 	std::array<const Bunny::DX12CustomShaderElementSpec *, 5> stageOverrides{};
 	bool layoutSupported = layout.empty() || layout.size() == snapshot.inputElements.size();
@@ -3121,6 +3156,8 @@ DX12CallerPipelineEntry DX12ResolveCallerGraphicsPipelineFull(
 	std::optional<UINT> explicitSoRasterizedStream;
 	bool hasExplicitSoOverride = false;
 	bool wantsStreamOutput = targetKey.hasStreamOutput;
+	bool hasSamplerOverride = false;
+	uint8_t samplerOverrideMode = 0;
 	int configuredIniParams = gConfiguredIniParamsRegister.load(std::memory_order_relaxed);
 	const bool merged = layoutSupported && std::all_of(states.begin(), states.end(), [&](const auto *state) {
 		for (size_t s = 0; s < 5; ++s) {
@@ -3145,6 +3182,10 @@ DX12CallerPipelineEntry DX12ResolveCallerGraphicsPipelineFull(
 		}
 		if (state->hasStreamOutputAssignment)
 			wantsStreamOutput = true;
+		if (state->hasSamplerOverride) {
+			hasSamplerOverride = true;
+			samplerOverrideMode = static_cast<uint8_t>(state->samplerMode);
+		}
 		if (state->iniParamsRegister >= 0)
 			configuredIniParams = state->iniParamsRegister;
 		return Bunny::DX12CustomShaderPipelineAssembler::MergeCallerDrawState(*state, desc, &overrides);
@@ -3178,8 +3219,8 @@ DX12CallerPipelineEntry DX12ResolveCallerGraphicsPipelineFull(
 			return true;
 		const auto path = Bunny::DX12CustomShaderCompile::ResolveStageFilePath(file, state->sourceDir, L"");
 		lastStagePath = path;
-		const bool isHlsl = path.size() >= 5 && _wcsicmp(path.c_str() + path.size() - 5, L".hlsl") == 0;
-		if (isHlsl) {
+		const bool isCompiledBinary = Bunny::DX12CustomShaderCompile::IsCompiledShaderBinaryFile(path);
+		if (!path.empty() && !isCompiledBinary) {
 			std::wstring error;
 			compiled[stage] = Bunny::DX12CustomShaderCompile::CompileStageWithModel(
 				path, stage, targetMajorModel, &error, state->compileFlags);
@@ -3266,28 +3307,40 @@ DX12CallerPipelineEntry DX12ResolveCallerGraphicsPipelineFull(
 		needSoRootFlag = true;
 	}
 
-	// Check if any stage references IniParams outside the caller's root signature or needs ALLOW_STREAM_OUTPUT.
+	// Check if any stage references IniParams, needs ALLOW_STREAM_OUTPUT, or overrides s0 sampler.
 	UINT detectedIniReg = 0;
 	bool iniIsBuffer = false;
 	bool wantsIniParams = false;
+	bool shaderDeclaresS0 = false;
+	bool sampler0IsComparison = false;
 	HRESULT createHr = S_OK;
 	if (stagesOk) {
 		for (size_t s = 0; s < 5; ++s) {
-			if (stageFields[s]->pShaderBytecode && stageFields[s]->BytecodeLength &&
+			if (!stageFields[s]->pShaderBytecode || !stageFields[s]->BytecodeLength)
+				continue;
+			if (!wantsIniParams &&
 				DX12ShaderDetectIniParams(stageFields[s]->pShaderBytecode, stageFields[s]->BytecodeLength,
 					configuredIniParams, &detectedIniReg, &iniIsBuffer)) {
 				wantsIniParams = true;
-				break;
+			}
+			if (hasSamplerOverride) {
+				DX12ShaderDetectSampler0(stageFields[s]->pShaderBytecode, stageFields[s]->BytecodeLength,
+					&shaderDeclaresS0, &sampler0IsComparison);
 			}
 		}
-		if (needSoRootFlag || wantsIniParams) {
+		if (needSoRootFlag || wantsIniParams || hasSamplerOverride) {
 			DX12AugmentedRootResult augmented;
 			if (DX12AugmentRootSignature(device.Get(), desc.NodeMask, desc.pRootSignature,
-					needSoRootFlag, static_cast<int>(detectedIniReg), wantsIniParams, iniIsBuffer, false, augmented)) {
+					needSoRootFlag, static_cast<int>(detectedIniReg), wantsIniParams, iniIsBuffer, false, augmented,
+					hasSamplerOverride, samplerOverrideMode, sampler0IsComparison, shaderDeclaresS0)) {
 				desc.pRootSignature = augmented.rootSignature.Get();
 				resolvedEntry.rootSignature = augmented.rootSignature;
 				resolvedEntry.iniParamsRootParam = augmented.iniParamsRootParam;
+				resolvedEntry.iniParamsTableSlot = augmented.iniParamsTableSlot;
 				resolvedEntry.iniParamsIsBuffer = augmented.iniParamsIsBuffer;
+				resolvedEntry.hasSamplerTableOverride = augmented.hasSamplerTableOverride;
+				resolvedEntry.samplerOverrideMode = augmented.samplerOverrideMode;
+				resolvedEntry.sampler0IsComparison = augmented.sampler0IsComparison;
 			}
 		}
 		// Adapt a custom HLSL PS to the upstream stage's output register layout
@@ -3301,7 +3354,7 @@ DX12CallerPipelineEntry DX12ResolveCallerGraphicsPipelineFull(
 				(desc.DS.BytecodeLength ? desc.DS : desc.VS);
 			const auto psPath = Bunny::DX12CustomShaderCompile::ResolveStageFilePath(
 				stageOverrides[4]->stageFiles[4], stageOverrides[4]->sourceDir, L"");
-			const bool psIsHlsl = psPath.size() >= 5 && _wcsicmp(psPath.c_str() + psPath.size() - 5, L".hlsl") == 0;
+			const bool psIsHlsl = !psPath.empty() && !Bunny::DX12CustomShaderCompile::IsCompiledShaderBinaryFile(psPath);
 			if (feedStage.pShaderBytecode && feedStage.BytecodeLength && psIsHlsl) {
 				std::wstring adaptErr;
 				bool needsAdaptation = false;
@@ -3374,6 +3427,19 @@ ID3D12RootSignature *DX12GetStoredPsoRootSignature(ID3D12PipelineState *pipeline
 		rs = isCompute ? it->second.computeRootSignature : it->second.graphicsRootSignature;
 	ReleaseSRWLockShared(&gModLock);
 	return rs;
+}
+
+std::string DX12ModGetShaderOverrideModel(uint64_t hash)
+{
+	if (!hash)
+		return {};
+	std::string model;
+	AcquireSRWLockShared(&gModLock);
+	const auto it = gShaderOverrides.find(hash);
+	if (it != gShaderOverrides.end())
+		model = it->second.model;
+	ReleaseSRWLockShared(&gModLock);
+	return model;
 }
 
 

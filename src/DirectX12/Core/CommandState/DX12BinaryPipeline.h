@@ -43,13 +43,16 @@ struct DX12BinaryPipeline {
 	Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
 	Microsoft::WRL::ComPtr<ID3D12RootSignature> augmentedRootSignature;
 	UINT iniParamsRootParam = UINT_MAX;
+	int iniParamsTableSlot = -1;
 	bool iniParamsIsBuffer = false;
 	DX12FixedShaderStages shaders;
 	UINT64 generation = 0;
 
-	void ApplyGraphicsShaders(D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc) const
+	void ApplyGraphicsShaders(D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc, uint8_t skipStageMask = 0) const
 	{
 		for (size_t i = 0; i < DX12GraphicsShaderFields.size(); ++i) {
+			if (skipStageMask & (1u << i))
+				continue;
 			if (const auto &shader = shaders[i]; shader && !shader->bytes.empty())
 				desc.*DX12GraphicsShaderFields[i].bytecode = {shader->bytes.data(), shader->bytes.size()};
 		}

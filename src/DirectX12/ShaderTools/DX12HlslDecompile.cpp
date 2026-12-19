@@ -2,6 +2,7 @@
 #include "DX12DxbcDisassembly.h"
 #include "DX12ShaderModelParse.h"
 #include "DecompileHLSL.h"
+#include "../../common/FxcShaderCompiler.h"
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 #include <mutex>
@@ -14,6 +15,13 @@ bool gLogDebug = false;
 
 namespace {
 std::mutex gDecompilerMutex;
+
+struct DecompileCompilerLog
+{
+	template<class... Args> static void Debug(const char *, Args...) {}
+	template<class... Args> static void Info(const char *, Args...) {}
+	template<class... Args> static void Warning(const char *, Args...) {}
+};
 
 bool DisassembleWithD3DCompiler(const void *data, size_t size, std::string &outText)
 {
@@ -118,20 +126,38 @@ bool DX12DecompileDxbcToHlsl(
 		outSource.append("\n//~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~*/\n");
 	}
 	if (options.exportLevel >= 3) {
+		const std::string &compileModel = !options.overrideShaderModel.empty() ?
+			options.overrideShaderModel : shaderModel;
 		Microsoft::WRL::ComPtr<ID3DBlob> compiled;
 		Microsoft::WRL::ComPtr<ID3DBlob> errors;
-		const HRESULT hr = D3DCompile(
-			decompiledCode.data(),
-			decompiledCode.size(),
-			nullptr,
-			nullptr,
-			nullptr,
-			"main",
-			shaderModel.c_str(),
-			D3DCOMPILE_OPTIMIZATION_LEVEL3,
-			0,
-			&compiled,
-			&errors);
+		HRESULT hr = E_FAIL;
+		if (!options.sourcePath.empty()) {
+			hr = migoto::CompileShaderWithUnicodePath<DecompileCompilerLog>(
+				decompiledCode.data(),
+				decompiledCode.size(),
+				options.sourcePath.c_str(),
+				nullptr,
+				"main",
+				compileModel.c_str(),
+				D3DCOMPILE_OPTIMIZATION_LEVEL3,
+				0,
+				&compiled,
+				&errors,
+				options.includeMode);
+		} else {
+			hr = D3DCompile(
+				decompiledCode.data(),
+				decompiledCode.size(),
+				nullptr,
+				nullptr,
+				nullptr,
+				"main",
+				compileModel.c_str(),
+				D3DCOMPILE_OPTIMIZATION_LEVEL3,
+				0,
+				&compiled,
+				&errors);
+		}
 		if (errors && errors->GetBufferSize() > 1) {
 			const char *errPtr = static_cast<const char *>(errors->GetBufferPointer());
 			size_t errLen = errors->GetBufferSize();

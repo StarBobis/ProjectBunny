@@ -467,7 +467,11 @@ public:
 		Microsoft::WRL::ComPtr<ID3D12PipelineState> callerPipeline;
 		Microsoft::WRL::ComPtr<ID3D12RootSignature> callerRootSignature;
 		UINT iniParamsRootParam = UINT_MAX;
+		int iniParamsTableSlot = -1;
 		bool iniParamsIsBuffer = false;
+		bool hasSamplerTableOverride = false;
+		uint8_t samplerOverrideMode = 0;
+		bool sampler0IsComparison = false;
 		std::vector<float> callerIniParams;
 		D3D12_PRIMITIVE_TOPOLOGY callerTopology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
 		bool requiresCallerPipeline = false;

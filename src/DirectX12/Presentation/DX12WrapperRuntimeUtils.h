@@ -872,7 +872,8 @@ public:
 				shaderFixRoot.emplace().Bind(commandList, *runtimeState,
 					runtimeState->boundReplacement->augmentedRootSignature.Get(),
 					runtimeState->boundReplacement->iniParamsRootParam,
-					runtimeState->boundReplacement->iniParamsIsBuffer, false);
+					runtimeState->boundReplacement->iniParamsIsBuffer, false, nullptr,
+					runtimeState->boundReplacement->iniParamsTableSlot);
 			}
 			if (original)
 				original(commandList, vertexCountPerInstance, instanceCount,
@@ -954,7 +955,8 @@ public:
 				shaderFixRoot.emplace().Bind(commandList, *runtimeState,
 					runtimeState->boundReplacement->augmentedRootSignature.Get(),
 					runtimeState->boundReplacement->iniParamsRootParam,
-					runtimeState->boundReplacement->iniParamsIsBuffer, false);
+					runtimeState->boundReplacement->iniParamsIsBuffer, false, nullptr,
+					runtimeState->boundReplacement->iniParamsTableSlot);
 			}
 			if (original)
 				original(commandList, indexCountPerInstance, instanceCount,
@@ -1022,7 +1024,8 @@ public:
 				shaderFixRoot.emplace().Bind(commandList, *runtimeState,
 					runtimeState->boundReplacement->augmentedRootSignature.Get(),
 					runtimeState->boundReplacement->iniParamsRootParam,
-					runtimeState->boundReplacement->iniParamsIsBuffer, true);
+					runtimeState->boundReplacement->iniParamsIsBuffer, true, nullptr,
+					runtimeState->boundReplacement->iniParamsTableSlot);
 			}
 			if (original)
 				original(commandList, threadGroupCountX, threadGroupCountY, threadGroupCountZ);
@@ -1135,7 +1138,8 @@ public:
 					state.boundReplacement->augmentedRootSignature.Get(),
 					state.boundReplacement->iniParamsRootParam,
 					state.boundReplacement->iniParamsIsBuffer,
-					type == DrawCall::DispatchIndirect);
+					type == DrawCall::DispatchIndirect, nullptr,
+					state.boundReplacement->iniParamsTableSlot);
 			}
 			DX12ExecuteIndirectRuntime::Execute(
 				commandList,

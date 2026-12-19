@@ -310,7 +310,8 @@ public:
 			shaderFixRoot.emplace().Bind(commandList, *runtimeState,
 				runtimeState->boundReplacement->augmentedRootSignature.Get(),
 				runtimeState->boundReplacement->iniParamsRootParam,
-				runtimeState->boundReplacement->iniParamsIsBuffer, true);
+				runtimeState->boundReplacement->iniParamsIsBuffer, true, nullptr,
+				runtimeState->boundReplacement->iniParamsTableSlot);
 		}
 		DX12_PROF_STAGE_SCOPE(DispatchHook);
 

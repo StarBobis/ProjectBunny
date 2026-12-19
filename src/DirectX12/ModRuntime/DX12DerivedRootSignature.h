@@ -11,9 +11,22 @@ class DX12SimulateContext;
 struct DX12AugmentedRootResult {
 	Microsoft::WRL::ComPtr<ID3D12RootSignature> rootSignature;
 	UINT iniParamsRootParam = UINT_MAX;
+	int iniParamsTableSlot = -1; // >= 0: inject IniParams into covering space-0 SRV table(s)
 	UINT originalParamCount = 0;
 	bool iniParamsIsBuffer = false;
 	int iniParamsRegister = -1;
+	bool hasSamplerTableOverride = false;
+	uint8_t samplerOverrideMode = 0; // Bunny::DX12CustomShaderSamplerMode
+	bool sampler0IsComparison = false;
+};
+
+struct DX12AugmentedBindOptions {
+	UINT iniParamsRootParam = UINT_MAX;
+	int iniParamsTableSlot = -1;
+	bool iniParamsIsBuffer = false;
+	bool hasSamplerTableOverride = false;
+	uint8_t samplerOverrideMode = 0;
+	bool sampler0IsComparison = false;
 };
 
 // Inspects a DXBC or DXIL shader to determine whether it declares IniParams
@@ -21,12 +34,20 @@ struct DX12AugmentedRootResult {
 bool DX12ShaderDetectIniParams(const void *bytes, SIZE_T size, int configuredRegister,
 	UINT *outRegister, bool *outIsBuffer);
 
-// Augments a game root signature with ALLOW_STREAM_OUTPUT and/or a 1-slot SRV
-// descriptor table at the end for IniParams (space 0, t[iniParamsSlot]).
-// Returns true iff an augmented root signature was needed and successfully created.
+// Inspects a DXBC or DXIL shader to determine whether it declares space-0 sampler s0
+// (and whether s0 is a comparison sampler).
+void DX12ShaderDetectSampler0(const void *bytes, SIZE_T size,
+	bool *outDeclared, bool *outComparison);
+
+// Augments a game root signature with ALLOW_STREAM_OUTPUT, a 1-slot SRV
+// descriptor table (or in-table injection for covering/unbounded space-0 SRV
+// tables) for IniParams, and/or caller-graphics s0 sampler overrides.
+// Returns true iff an augmented root signature or bind-time table override is active.
 bool DX12AugmentRootSignature(ID3D12Device *device, UINT nodeMask, ID3D12RootSignature *originalRoot,
 	bool needStreamOutput, int iniParamsSlot, bool needIniParams, bool iniParamsIsBuffer,
-	bool isCompute, DX12AugmentedRootResult &out);
+	bool isCompute, DX12AugmentedRootResult &out,
+	bool hasSamplerOverride = false, uint8_t samplerOverrideMode = 0,
+	bool sampler0IsComparison = false, bool shaderDeclaresS0 = false);
 
 // Clears cached augmented root signatures and device-owned IniParams upload state.
 void DX12ClearDerivedRootSignatures();
@@ -34,9 +55,9 @@ void DX12ClearDerivedRootSignatures();
 // Looks up the stored game root signature for a recorded PSO when command-list root tracking was idle.
 ID3D12RootSignature *DX12GetStoredPsoRootSignature(ID3D12PipelineState *pipeline, bool isCompute);
 
-// RAII scope that binds an augmented root signature (with optional injected IniParams SRV),
-// replays tracked game root arguments, and restores the game's original root signature,
-// descriptor heaps, and root arguments on destruction.
+// RAII scope that binds an augmented root signature (with optional injected IniParams SRV
+// and/or overridden s0 sampler descriptor), replays tracked game root arguments, and restores
+// the game's original root signature, descriptor heaps, and root arguments on destruction.
 class DX12AugmentedRootBindScope {
 public:
 	DX12AugmentedRootBindScope() = default;
@@ -46,7 +67,18 @@ public:
 
 	bool Bind(ID3D12GraphicsCommandList *list, DX12SimulateContext &state,
 		ID3D12RootSignature *augmentedRoot, UINT iniParamsRootParam, bool iniParamsIsBuffer,
-		bool isCompute, const float *iniParams = nullptr);
+		bool isCompute, const float *iniParams = nullptr,
+		int iniParamsTableSlot = -1, bool hasSamplerTableOverride = false,
+		uint8_t samplerOverrideMode = 0, bool sampler0IsComparison = false);
+
+	bool Bind(ID3D12GraphicsCommandList *list, DX12SimulateContext &state,
+		ID3D12RootSignature *augmentedRoot, const DX12AugmentedBindOptions &options,
+		bool isCompute, const float *iniParams = nullptr)
+	{
+		return Bind(list, state, augmentedRoot, options.iniParamsRootParam, options.iniParamsIsBuffer,
+			isCompute, iniParams, options.iniParamsTableSlot, options.hasSamplerTableOverride,
+			options.samplerOverrideMode, options.sampler0IsComparison);
+	}
 
 	explicit operator bool() const { return active; }
 

@@ -1,6 +1,7 @@
 #include "DX12ModRuntimeInternal.h"
 #include "DX12DerivedRootSignature.h"
 #include "DX12CustomShaderCompile.h"
+#include "DX12CustomShaderElement.h"
 #include "DX12CustomShaderRegisters.h"
 #include "DX12InheritedComputeViews.h"
 #include "DX12UploadPageAllocator.h"
@@ -21,7 +22,12 @@ struct AugmentedRootCacheKey {
 	bool needStreamOutput = false;
 	int iniParamsSlot = -1;
 	bool needIniParams = false;
+	bool iniParamsIsBuffer = false;
 	bool isCompute = false;
+	bool hasSamplerOverride = false;
+	uint8_t samplerOverrideMode = 0;
+	bool sampler0IsComparison = false;
+	bool shaderDeclaresS0 = false;
 
 	auto operator<=>(const AugmentedRootCacheKey &) const = default;
 };
@@ -71,6 +77,97 @@ bool RootCoversSrvSlot(const D3D12_ROOT_SIGNATURE_DESC1 &desc, UINT slot, bool i
 		}
 	}
 	return false;
+}
+
+bool RootHasStaticSampler0(const D3D12_ROOT_SIGNATURE_DESC1 &desc)
+{
+	for (UINT i = 0; i < desc.NumStaticSamplers; ++i) {
+		const auto &s = desc.pStaticSamplers[i];
+		if (s.ShaderRegister == 0 && s.RegisterSpace == 0 &&
+			(s.ShaderVisibility == D3D12_SHADER_VISIBILITY_ALL ||
+			 s.ShaderVisibility == D3D12_SHADER_VISIBILITY_PIXEL))
+			return true;
+	}
+	return false;
+}
+
+bool RootHasSamplerTable0(const D3D12_ROOT_SIGNATURE_DESC1 &desc)
+{
+	for (UINT i = 0; i < desc.NumParameters; ++i) {
+		const auto &param = desc.pParameters[i];
+		if (param.ParameterType != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE)
+			continue;
+		if (param.ShaderVisibility != D3D12_SHADER_VISIBILITY_ALL &&
+			param.ShaderVisibility != D3D12_SHADER_VISIBILITY_PIXEL)
+			continue;
+		for (UINT r = 0; r < param.DescriptorTable.NumDescriptorRanges; ++r) {
+			const auto &range = param.DescriptorTable.pDescriptorRanges[r];
+			if (range.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER &&
+				range.RegisterSpace == 0 &&
+				range.BaseShaderRegister == 0 &&
+				range.NumDescriptors >= 1)
+				return true;
+		}
+	}
+	return false;
+}
+
+D3D12_SAMPLER_DESC MakeOverrideSamplerDesc(uint8_t modeRaw, bool comparison)
+{
+	const auto mode = static_cast<Bunny::DX12CustomShaderSamplerMode>(modeRaw);
+	D3D12_SAMPLER_DESC desc{};
+	desc.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+	desc.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+	desc.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+	desc.ComparisonFunc = comparison ? D3D12_COMPARISON_FUNC_LESS_EQUAL : D3D12_COMPARISON_FUNC_ALWAYS;
+	desc.MinLOD = 0.0f;
+	desc.MaxLOD = D3D12_FLOAT32_MAX;
+	switch (mode) {
+	case Bunny::DX12CustomShaderSamplerMode::Point:
+		desc.Filter = comparison ? D3D12_FILTER_COMPARISON_MIN_MAG_MIP_POINT : D3D12_FILTER_MIN_MAG_MIP_POINT;
+		desc.MaxAnisotropy = 1;
+		break;
+	case Bunny::DX12CustomShaderSamplerMode::Anisotropic:
+		desc.Filter = comparison ? D3D12_FILTER_COMPARISON_ANISOTROPIC : D3D12_FILTER_ANISOTROPIC;
+		desc.MaxAnisotropy = 16;
+		break;
+	case Bunny::DX12CustomShaderSamplerMode::Null:
+		desc.Filter = comparison ? D3D12_FILTER_COMPARISON_MIN_MAG_MIP_POINT : D3D12_FILTER_MIN_MAG_MIP_POINT;
+		desc.MaxAnisotropy = 1;
+		desc.AddressU = D3D12_TEXTURE_ADDRESS_MODE_BORDER;
+		desc.AddressV = D3D12_TEXTURE_ADDRESS_MODE_BORDER;
+		desc.AddressW = D3D12_TEXTURE_ADDRESS_MODE_BORDER;
+		desc.MaxLOD = 0.0f;
+		break;
+	case Bunny::DX12CustomShaderSamplerMode::Linear:
+		desc.Filter = comparison ? D3D12_FILTER_COMPARISON_MIN_MAG_MIP_LINEAR : D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+		desc.MaxAnisotropy = 1;
+		break;
+	case Bunny::DX12CustomShaderSamplerMode::Default:
+	default:
+		desc.Filter = comparison ? D3D12_FILTER_COMPARISON_MIN_MAG_MIP_LINEAR : D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+		desc.MaxAnisotropy = 16;
+		break;
+	}
+	return desc;
+}
+
+void ApplyOverrideToStaticSampler(D3D12_STATIC_SAMPLER_DESC &sampler, uint8_t modeRaw, bool comparison)
+{
+	const bool isComparison = comparison ||
+		(sampler.Filter >= D3D12_FILTER_COMPARISON_MIN_MAG_MIP_POINT &&
+		 sampler.Filter <= D3D12_FILTER_COMPARISON_ANISOTROPIC);
+	const D3D12_SAMPLER_DESC desc = MakeOverrideSamplerDesc(modeRaw, isComparison);
+	sampler.Filter = desc.Filter;
+	sampler.AddressU = desc.AddressU;
+	sampler.AddressV = desc.AddressV;
+	sampler.AddressW = desc.AddressW;
+	sampler.MipLODBias = desc.MipLODBias;
+	sampler.MaxAnisotropy = desc.MaxAnisotropy;
+	sampler.ComparisonFunc = desc.ComparisonFunc;
+	sampler.BorderColor = D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK;
+	sampler.MinLOD = desc.MinLOD;
+	sampler.MaxLOD = desc.MaxLOD;
 }
 
 bool EnsureIniParamsSurface(ID3D12Device *device, DeviceIniParamsSurface &out)
@@ -193,10 +290,68 @@ struct CopiedTableEntry {
 	UINT rootParameterIndex = 0;
 	UINT offsetInStaging = 0;
 	UINT descriptorCount = 0;
+	UINT copyCount = 0;
+	bool hasSource = false;
 	DX12DescriptorHeapShadowUtils::ResolvedHeapSlot source;
+	std::vector<UINT> patchOffsets;
 };
 
+struct CopiedSamplerTableEntry {
+	UINT rootParameterIndex = 0;
+	UINT offsetInStaging = 0;
+	UINT descriptorCount = 0;
+	UINT copyCount = 0;
+	SIZE_T srcCpuStart = 0;
+	UINT srcStride = 0;
+	bool hasSource = false;
+	std::vector<UINT> s0Offsets;
+};
+
+void WriteSamplerDesc2(ID3D12Device *device, D3D12_CPU_DESCRIPTOR_HANDLE dst, const D3D12_SAMPLER_DESC2 &desc)
+{
+	if (desc.Flags == D3D12_SAMPLER_FLAG_NONE) {
+		D3D12_SAMPLER_DESC legacy{};
+		static_assert(sizeof(legacy) == offsetof(D3D12_SAMPLER_DESC2, Flags));
+		std::memcpy(&legacy, &desc, sizeof(legacy));
+		device->CreateSampler(&legacy, dst);
+		return;
+	}
+	ComPtr<ID3D12Device11> dev11;
+	if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&dev11))) && dev11) {
+		dev11->CreateSampler2(&desc, dst);
+		return;
+	}
+	D3D12_SAMPLER_DESC fallback{};
+	std::memcpy(&fallback, &desc, sizeof(fallback));
+	device->CreateSampler(&fallback, dst);
+}
+
 } // namespace
+
+void DX12ShaderDetectSampler0(const void *bytes, SIZE_T size,
+	bool *outDeclared, bool *outComparison)
+{
+	if (!bytes || !size)
+		return;
+	ComPtr<ID3D12ShaderReflection> reflection;
+	D3D12_SHADER_DESC desc{};
+	if (FAILED(Bunny::DX12CustomShaderCompile::Reflect(bytes, size, &reflection)) ||
+		FAILED(reflection->GetDesc(&desc)))
+		return;
+	for (UINT i = 0; i < desc.BoundResources; ++i) {
+		D3D12_SHADER_INPUT_BIND_DESC bind{};
+		if (FAILED(reflection->GetResourceBindingDesc(i, &bind)) || bind.Space != 0)
+			continue;
+		if (bind.Type != D3D_SIT_SAMPLER)
+			continue;
+		if (bind.BindPoint == 0) {
+			if (outDeclared)
+				*outDeclared = true;
+			if (outComparison && (bind.uFlags & D3D_SIF_COMPARISON_SAMPLER))
+				*outComparison = true;
+		}
+	}
+}
 
 bool DX12ShaderDetectIniParams(const void *bytes, SIZE_T size, int configuredRegister,
 	UINT *outRegister, bool *outIsBuffer)
@@ -235,14 +390,19 @@ bool DX12ShaderDetectIniParams(const void *bytes, SIZE_T size, int configuredReg
 
 bool DX12AugmentRootSignature(ID3D12Device *device, UINT nodeMask, ID3D12RootSignature *originalRoot,
 	bool needStreamOutput, int iniParamsSlot, bool needIniParams, bool iniParamsIsBuffer,
-	bool isCompute, DX12AugmentedRootResult &out)
+	bool isCompute, DX12AugmentedRootResult &out,
+	bool hasSamplerOverride, uint8_t samplerOverrideMode,
+	bool sampler0IsComparison, bool shaderDeclaresS0)
 {
 	out = {};
-	if (!device || !originalRoot || (!needStreamOutput && !needIniParams))
+	if (!device || !originalRoot || (!needStreamOutput && !needIniParams && !hasSamplerOverride))
 		return false;
 	auto *unwrappedRoot = DX12WrapperRuntimeUtils::UnwrapRootSignature(originalRoot);
+	const bool applySampler = hasSamplerOverride && !isCompute;
 	const AugmentedRootCacheKey key{ unwrappedRoot, needStreamOutput, needIniParams ? iniParamsSlot : -1,
-		needIniParams, isCompute };
+		needIniParams, needIniParams && iniParamsIsBuffer, isCompute,
+		applySampler, applySampler ? samplerOverrideMode : uint8_t{0},
+		applySampler && sampler0IsComparison, applySampler && shaderDeclaresS0 };
 	{
 		std::lock_guard lock(gDerivedRootMutex);
 		const auto it = gAugmentedRootCache.find(key);
@@ -267,65 +427,106 @@ bool DX12AugmentRootSignature(ID3D12Device *device, UINT nodeMask, ID3D12RootSig
 		return false;
 	const auto &source = loaded->Desc_1_1;
 	const bool addSoFlag = needStreamOutput && !(source.Flags & D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT);
-	const bool addIniParams = needIniParams && iniParamsSlot >= 0 &&
-		!RootCoversSrvSlot(source, static_cast<UINT>(iniParamsSlot), isCompute);
-	if (!addSoFlag && !addIniParams)
-		return false;
+	const bool coversIniParams = needIniParams && iniParamsSlot >= 0 &&
+		RootCoversSrvSlot(source, static_cast<UINT>(iniParamsSlot), isCompute);
+	const bool addIniParamsParam = needIniParams && iniParamsSlot >= 0 && !coversIniParams;
+	const bool injectIniParamsInTable = needIniParams && iniParamsSlot >= 0 && coversIniParams;
 
-	std::vector<D3D12_ROOT_PARAMETER1> parameters(source.pParameters, source.pParameters + source.NumParameters);
-	D3D12_DESCRIPTOR_RANGE1 iniParamsRange{};
-	UINT iniParamsParamIndex = UINT_MAX;
-	if (addIniParams) {
-		iniParamsParamIndex = static_cast<UINT>(parameters.size());
-		iniParamsRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-		iniParamsRange.NumDescriptors = 1;
-		iniParamsRange.BaseShaderRegister = static_cast<UINT>(iniParamsSlot);
-		iniParamsRange.RegisterSpace = 0;
-		iniParamsRange.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
-		iniParamsRange.OffsetInDescriptorsFromTableStart = 0;
-
-		D3D12_ROOT_PARAMETER1 added{};
-		added.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-		added.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-		added.DescriptorTable = { 1, &iniParamsRange };
-		parameters.push_back(added);
+	bool editStaticSamplers = false;
+	bool samplerTableOverride = false;
+	std::vector<D3D12_STATIC_SAMPLER_DESC> staticSamplers(
+		source.pStaticSamplers, source.pStaticSamplers + source.NumStaticSamplers);
+	if (applySampler) {
+		if (RootHasStaticSampler0(source)) {
+			for (auto &s : staticSamplers) {
+				if (s.ShaderRegister == 0 && s.RegisterSpace == 0 &&
+					(s.ShaderVisibility == D3D12_SHADER_VISIBILITY_ALL ||
+					 s.ShaderVisibility == D3D12_SHADER_VISIBILITY_PIXEL)) {
+					ApplyOverrideToStaticSampler(s, samplerOverrideMode, sampler0IsComparison);
+					editStaticSamplers = true;
+				}
+			}
+		} else if (RootHasSamplerTable0(source)) {
+			samplerTableOverride = true;
+		} else if (static_cast<Bunny::DX12CustomShaderSamplerMode>(samplerOverrideMode) !=
+				Bunny::DX12CustomShaderSamplerMode::Null || shaderDeclaresS0) {
+			D3D12_STATIC_SAMPLER_DESC addedSampler{};
+			addedSampler.ShaderRegister = 0;
+			addedSampler.RegisterSpace = 0;
+			addedSampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+			ApplyOverrideToStaticSampler(addedSampler, samplerOverrideMode, sampler0IsComparison);
+			staticSamplers.push_back(addedSampler);
+			editStaticSamplers = true;
+		}
 	}
 
-	UINT cost = 0;
-	for (const auto &p : parameters) {
-		if (p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE)
-			cost += 1;
-		else if (p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS)
-			cost += p.Constants.Num32BitValues;
-		else
-			cost += 2;
-	}
-	if (cost > D3D12_MAX_ROOT_COST)
+	const bool needsNewRootSignature = addSoFlag || addIniParamsParam || editStaticSamplers;
+	if (!needsNewRootSignature && !injectIniParamsInTable && !samplerTableOverride)
 		return false;
 
-	D3D12_VERSIONED_ROOT_SIGNATURE_DESC desc{};
-	desc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
-	desc.Desc_1_1.NumParameters = static_cast<UINT>(parameters.size());
-	desc.Desc_1_1.pParameters = parameters.empty() ? nullptr : parameters.data();
-	desc.Desc_1_1.NumStaticSamplers = source.NumStaticSamplers;
-	desc.Desc_1_1.pStaticSamplers = source.pStaticSamplers;
-	desc.Desc_1_1.Flags = source.Flags | (addSoFlag ? D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT : D3D12_ROOT_SIGNATURE_FLAG_NONE);
-
-	ComPtr<ID3DBlob> encoded;
-	if (FAILED(D3D12SerializeVersionedRootSignature(&desc, &encoded, nullptr)) || !encoded)
-		return false;
-	auto *nativeDevice = static_cast<ID3D12Device *>(DX12Wrapper::Unwrap(device));
 	ComPtr<ID3D12RootSignature> created;
-	if (FAILED(nativeDevice->CreateRootSignature(nodeMask, encoded->GetBufferPointer(),
-			encoded->GetBufferSize(), IID_PPV_ARGS(&created))) || !created)
-		return false;
+	UINT iniParamsParamIndex = UINT_MAX;
+	if (needsNewRootSignature) {
+		std::vector<D3D12_ROOT_PARAMETER1> parameters(source.pParameters, source.pParameters + source.NumParameters);
+		D3D12_DESCRIPTOR_RANGE1 iniParamsRange{};
+		if (addIniParamsParam) {
+			iniParamsParamIndex = static_cast<UINT>(parameters.size());
+			iniParamsRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+			iniParamsRange.NumDescriptors = 1;
+			iniParamsRange.BaseShaderRegister = static_cast<UINT>(iniParamsSlot);
+			iniParamsRange.RegisterSpace = 0;
+			iniParamsRange.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
+			iniParamsRange.OffsetInDescriptorsFromTableStart = 0;
+
+			D3D12_ROOT_PARAMETER1 added{};
+			added.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+			added.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+			added.DescriptorTable = { 1, &iniParamsRange };
+			parameters.push_back(added);
+		}
+
+		UINT cost = 0;
+		for (const auto &p : parameters) {
+			if (p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE)
+				cost += 1;
+			else if (p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS)
+				cost += p.Constants.Num32BitValues;
+			else
+				cost += 2;
+		}
+		if (cost > D3D12_MAX_ROOT_COST)
+			return false;
+
+		D3D12_VERSIONED_ROOT_SIGNATURE_DESC desc{};
+		desc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+		desc.Desc_1_1.NumParameters = static_cast<UINT>(parameters.size());
+		desc.Desc_1_1.pParameters = parameters.empty() ? nullptr : parameters.data();
+		desc.Desc_1_1.NumStaticSamplers = static_cast<UINT>(staticSamplers.size());
+		desc.Desc_1_1.pStaticSamplers = staticSamplers.empty() ? nullptr : staticSamplers.data();
+		desc.Desc_1_1.Flags = source.Flags | (addSoFlag ? D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT : D3D12_ROOT_SIGNATURE_FLAG_NONE);
+
+		ComPtr<ID3DBlob> encoded;
+		if (FAILED(D3D12SerializeVersionedRootSignature(&desc, &encoded, nullptr)) || !encoded)
+			return false;
+		auto *nativeDevice = static_cast<ID3D12Device *>(DX12Wrapper::Unwrap(device));
+		if (FAILED(nativeDevice->CreateRootSignature(nodeMask, encoded->GetBufferPointer(),
+				encoded->GetBufferSize(), IID_PPV_ARGS(&created))) || !created)
+			return false;
+	} else {
+		// In-table IniParams or dynamic sampler table patching reuses the original root signature.
+		created = unwrappedRoot;
+	}
 
 	DX12AugmentedRootResult result;
 	result.rootSignature = std::move(created);
 	result.iniParamsRootParam = iniParamsParamIndex;
+	result.iniParamsTableSlot = injectIniParamsInTable ? iniParamsSlot : -1;
 	result.originalParamCount = source.NumParameters;
 	result.iniParamsIsBuffer = iniParamsIsBuffer;
-	result.iniParamsRegister = addIniParams ? iniParamsSlot : -1;
+	result.iniParamsRegister = (addIniParamsParam || injectIniParamsInTable) ? iniParamsSlot : -1;
+	result.hasSamplerTableOverride = samplerTableOverride;
+	result.samplerOverrideMode = samplerTableOverride ? samplerOverrideMode : 0;
+	result.sampler0IsComparison = samplerTableOverride && sampler0IsComparison;
 
 	{
 		std::lock_guard lock(gDerivedRootMutex);
@@ -404,7 +605,9 @@ bool GetOrDeserializeRootSummary(ID3D12RootSignature *root, DX12RootSignatureSum
 
 bool DX12AugmentedRootBindScope::Bind(ID3D12GraphicsCommandList *list, DX12SimulateContext &state,
 	ID3D12RootSignature *augmentedRoot, UINT iniParamsRootParam, bool iniParamsIsBuffer,
-	bool isCompute, const float *iniParams)
+	bool isCompute, const float *iniParams,
+	int iniParamsTableSlot, bool hasSamplerTableOverride,
+	uint8_t samplerOverrideMode, bool sampler0IsComparison)
 {
 	if (!list || !augmentedRoot)
 		return false;
@@ -427,8 +630,12 @@ bool DX12AugmentedRootBindScope::Bind(ID3D12GraphicsCommandList *list, DX12Simul
 	std::vector<std::pair<UINT, D3D12_GPU_DESCRIPTOR_HANDLE>> tableOverrides;
 	D3D12_GPU_DESCRIPTOR_HANDLE iniParamsGpu{};
 	ID3D12DescriptorHeap *modHeap = nullptr;
+	ID3D12DescriptorHeap *modSamplerHeap = nullptr;
 
-	if (iniParamsRootParam != UINT_MAX) {
+	const auto &boundTables = isCompute ? state.computeRootTables : state.graphicsRootTables;
+	const bool needIniParamsBind = (iniParamsRootParam != UINT_MAX) || (iniParamsTableSlot >= 0);
+
+	if (needIniParamsBind) {
 		std::vector<float> fallbackParams;
 		const float *paramData = iniParams;
 		if (!paramData) {
@@ -437,131 +644,328 @@ bool DX12AugmentedRootBindScope::Bind(ID3D12GraphicsCommandList *list, DX12Simul
 		}
 		constexpr UINT kParamBytes = Bunny::DX12CustomShaderRegisters::kIniParamsFloat4Count * 16u;
 
-		// Check if any active non-sampler descriptor tables need to be copied alongside IniParams.
-		const auto &boundTables = isCompute ? state.computeRootTables : state.graphicsRootTables;
 		std::vector<CopiedTableEntry> copiedTables;
-		UINT totalStaging = 1; // slot 0 = IniParams SRV
-		if (state.cbvSrvUavHeap) {
-			const auto heapGpu = state.cbvSrvUavHeap->GetGPUDescriptorHandleForHeapStart().ptr;
-			const auto heapCpu = state.cbvSrvUavHeap->GetCPUDescriptorHandleForHeapStart().ptr;
-			const UINT stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-			const UINT capacity = state.cbvSrvUavHeap->GetDesc().NumDescriptors;
-			for (const auto &param : origSummary.parameters) {
-				if (param.parameterType != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE || param.ranges.empty())
-					continue;
-				if (param.ranges.front().rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER)
-					continue;
-				if (param.rootParameterIndex >= MaxRootParameters || !boundTables[param.rootParameterIndex].valid)
-					continue;
-				const auto &tb = boundTables[param.rootParameterIndex];
-				if (!stride || tb.baseDescriptor.ptr < heapGpu || (tb.baseDescriptor.ptr - heapGpu) % stride)
-					return false;
-				const UINT64 baseIndex = (tb.baseDescriptor.ptr - heapGpu) / stride;
-				if (baseIndex >= capacity)
-					return false;
-				DX12DescriptorHeapShadowUtils::ResolvedHeapSlot src;
-				const SIZE_T srcCpu = heapCpu + SIZE_T(baseIndex) * stride;
-				if (!DX12DescriptorHeapShadowUtils::ResolveHeapSlotFast(
-						srcCpu, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, &src) ||
-					src.heap->heap != state.cbvSrvUavHeap)
-					return false;
-				UINT count = 0;
+		UINT totalStaging = iniParamsRootParam != UINT_MAX ? 1u : 0u;
+		const UINT64 heapGpu = state.cbvSrvUavHeap ? state.cbvSrvUavHeap->GetGPUDescriptorHandleForHeapStart().ptr : 0;
+		const SIZE_T heapCpu = state.cbvSrvUavHeap ? state.cbvSrvUavHeap->GetCPUDescriptorHandleForHeapStart().ptr : 0;
+		const UINT stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+		const UINT capacity = state.cbvSrvUavHeap ? state.cbvSrvUavHeap->GetDesc().NumDescriptors : 0;
+
+		for (const auto &param : origSummary.parameters) {
+			if (param.parameterType != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE || param.ranges.empty())
+				continue;
+			if (param.ranges.front().rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER)
+				continue;
+			if (param.rootParameterIndex >= MaxRootParameters)
+				continue;
+
+			std::vector<UINT> patchOffsets;
+			UINT maxRequiredForPatch = 0;
+			if (iniParamsTableSlot >= 0 && (!isCompute || param.shaderVisibility == D3D12_SHADER_VISIBILITY_ALL)) {
+				const UINT targetSlot = static_cast<UINT>(iniParamsTableSlot);
 				for (const auto &range : param.ranges) {
-					UINT rangeCount = range.numDescriptors;
-					if (rangeCount == UINT_MAX) {
-						const UINT64 avail = capacity > baseIndex + range.effectiveOffset ?
-							capacity - baseIndex - range.effectiveOffset : 0;
-						rangeCount = static_cast<UINT>((std::min)(avail, UINT64{256}));
+					if (range.rangeType != D3D12_DESCRIPTOR_RANGE_TYPE_SRV || range.registerSpace != 0)
+						continue;
+					if (targetSlot >= range.baseShaderRegister &&
+						(range.numDescriptors == UINT_MAX || targetSlot - range.baseShaderRegister < range.numDescriptors)) {
+						const UINT64 offset = UINT64(range.effectiveOffset) + (targetSlot - range.baseShaderRegister);
+						if (offset < 2048) {
+							patchOffsets.push_back(static_cast<UINT>(offset));
+							maxRequiredForPatch = (std::max)(maxRequiredForPatch, static_cast<UINT>(offset) + 1u);
+						}
 					}
-					const UINT64 end = UINT64(range.effectiveOffset) + rangeCount;
-					if (end > capacity - baseIndex || end > 2048)
+				}
+			}
+
+			const bool isBound = boundTables[param.rootParameterIndex].valid && state.cbvSrvUavHeap != nullptr;
+			if (!isBound) {
+				if (!patchOffsets.empty()) {
+					CopiedTableEntry entry{};
+					entry.rootParameterIndex = param.rootParameterIndex;
+					entry.offsetInStaging = totalStaging;
+					entry.descriptorCount = maxRequiredForPatch;
+					entry.copyCount = 0;
+					entry.hasSource = false;
+					entry.patchOffsets = std::move(patchOffsets);
+					copiedTables.push_back(std::move(entry));
+					totalStaging += maxRequiredForPatch;
+				}
+				continue;
+			}
+
+			const auto &tb = boundTables[param.rootParameterIndex];
+			if (!stride || tb.baseDescriptor.ptr < heapGpu || (tb.baseDescriptor.ptr - heapGpu) % stride)
+				return false;
+			const UINT64 baseIndex = (tb.baseDescriptor.ptr - heapGpu) / stride;
+			if (baseIndex >= capacity)
+				return false;
+			DX12DescriptorHeapShadowUtils::ResolvedHeapSlot src;
+			const SIZE_T srcCpu = heapCpu + SIZE_T(baseIndex) * stride;
+			if (!DX12DescriptorHeapShadowUtils::ResolveHeapSlotFast(
+					srcCpu, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, &src) ||
+				src.heap->heap != state.cbvSrvUavHeap)
+				return false;
+			UINT copyCount = 0;
+			for (const auto &range : param.ranges) {
+				UINT rangeCount = range.numDescriptors;
+				if (rangeCount == UINT_MAX) {
+					const UINT64 avail = capacity > baseIndex + range.effectiveOffset ?
+						capacity - baseIndex - range.effectiveOffset : 0;
+					rangeCount = static_cast<UINT>((std::min)(avail, UINT64{256}));
+				}
+				const UINT64 end = UINT64(range.effectiveOffset) + rangeCount;
+				if (end > capacity - baseIndex || end > 2048)
+					return false;
+				copyCount = (std::max)(copyCount, static_cast<UINT>(end));
+			}
+			const UINT descCount = (std::max)(copyCount, maxRequiredForPatch);
+			if (descCount > 2048)
+				return false;
+			if (descCount > 0) {
+				CopiedTableEntry entry{};
+				entry.rootParameterIndex = param.rootParameterIndex;
+				entry.offsetInStaging = totalStaging;
+				entry.descriptorCount = descCount;
+				entry.copyCount = copyCount;
+				entry.hasSource = copyCount > 0;
+				entry.source = src;
+				entry.patchOffsets = std::move(patchOffsets);
+				copiedTables.push_back(std::move(entry));
+				totalStaging += descCount;
+			}
+		}
+
+		if (totalStaging > 0) {
+			D3D12_CPU_DESCRIPTOR_HANDLE cpuStart{};
+			D3D12_GPU_DESCRIPTOR_HANDLE gpuStart{};
+			UINT increment = 0;
+			ID3D12Resource *iniResource = nullptr;
+			D3D12_SHADER_RESOURCE_VIEW_DESC iniSrvDesc{};
+			{
+				std::lock_guard lock(gDerivedRootMutex);
+				if (!DX12AllocateInheritedComputeTable(device.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+						totalStaging, cpuStart, gpuStart, increment, modHeap))
+					return false;
+				DX12RetainRecordedPipelineObject(list, &state, modHeap);
+
+				ComPtr<ID3D12Resource> uploadBuf;
+				D3D12_GPU_VIRTUAL_ADDRESS uploadGpuVa = 0;
+				if (iniParamsIsBuffer) {
+					if (!gIniParamsUploads.Allocate(device.Get(), paramData, kParamBytes, &uploadBuf, &uploadGpuVa, 16))
 						return false;
-					count = (std::max)(count, static_cast<UINT>(end));
+					DX12RetainRecordedPipelineObject(list, &state, uploadBuf.Get());
+					const UINT64 byteOffset = uploadGpuVa - uploadBuf->GetGPUVirtualAddress();
+					iniSrvDesc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+					iniSrvDesc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+					iniSrvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+					iniSrvDesc.Buffer.FirstElement = byteOffset / 16u;
+					iniSrvDesc.Buffer.NumElements = Bunny::DX12CustomShaderRegisters::kIniParamsFloat4Count;
+					iniResource = uploadBuf.Get();
+				} else {
+					DeviceIniParamsSurface surface;
+					if (!EnsureIniParamsSurface(device.Get(), surface))
+						return false;
+					if (!gIniParamsUploads.Allocate(device.Get(), paramData, kParamBytes, &uploadBuf, &uploadGpuVa,
+							D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT))
+						return false;
+					DX12RetainRecordedPipelineObject(list, &state, uploadBuf.Get());
+					DX12RetainRecordedPipelineObject(list, &state, surface.texture.Get());
+
+					D3D12_RESOURCE_BARRIER toCopy{};
+					toCopy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+					toCopy.Transition = { surface.texture.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+						kIniParamsReadState, D3D12_RESOURCE_STATE_COPY_DEST };
+					list->ResourceBarrier(1, &toCopy);
+
+					D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+					srcLoc.pResource = uploadBuf.Get();
+					srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+					srcLoc.PlacedFootprint = surface.footprint;
+					srcLoc.PlacedFootprint.Offset = uploadGpuVa - uploadBuf->GetGPUVirtualAddress();
+					D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+					dstLoc.pResource = surface.texture.Get();
+					dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+					dstLoc.SubresourceIndex = 0;
+					list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+
+					std::swap(toCopy.Transition.StateBefore, toCopy.Transition.StateAfter);
+					list->ResourceBarrier(1, &toCopy);
+
+					iniSrvDesc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+					iniSrvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1D;
+					iniSrvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+					iniSrvDesc.Texture1D.MipLevels = 1;
+					iniResource = surface.texture.Get();
 				}
-				if (count > 0) {
-					copiedTables.push_back({ param.rootParameterIndex, totalStaging, count, src });
-					totalStaging += count;
+			}
+
+			if (iniParamsRootParam != UINT_MAX) {
+				device->CreateShaderResourceView(iniResource, &iniSrvDesc, cpuStart);
+				iniParamsGpu = gpuStart;
+			}
+
+			D3D12_SHADER_RESOURCE_VIEW_DESC nullSrv{};
+			nullSrv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+			nullSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+			nullSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+			nullSrv.Texture2D.MipLevels = 1;
+
+			for (const auto &entry : copiedTables) {
+				D3D12_CPU_DESCRIPTOR_HANDLE dstCpu{ cpuStart.ptr + SIZE_T(entry.offsetInStaging) * increment };
+				if (entry.hasSource && entry.copyCount > 0) {
+					if (!DX12DescriptorHeapShadowUtils::CopyReadableDescriptors(entry.source, entry.copyCount, dstCpu))
+						return false;
 				}
+				for (UINT pad = entry.copyCount; pad < entry.descriptorCount; ++pad) {
+					D3D12_CPU_DESCRIPTOR_HANDLE padDst{ dstCpu.ptr + SIZE_T(pad) * increment };
+					device->CreateShaderResourceView(nullptr, &nullSrv, padDst);
+				}
+				for (UINT patchOff : entry.patchOffsets) {
+					D3D12_CPU_DESCRIPTOR_HANDLE patchDst{ dstCpu.ptr + SIZE_T(patchOff) * increment };
+					device->CreateShaderResourceView(iniResource, &iniSrvDesc, patchDst);
+				}
+				tableOverrides.push_back({ entry.rootParameterIndex,
+					{ gpuStart.ptr + UINT64(entry.offsetInStaging) * increment } });
+			}
+		}
+	}
+
+	if (hasSamplerTableOverride && !isCompute) {
+		std::vector<CopiedSamplerTableEntry> copiedSamplerTables;
+		UINT totalSamplerStaging = 0;
+		const UINT64 sampHeapGpu = state.samplerHeap ? state.samplerHeap->GetGPUDescriptorHandleForHeapStart().ptr : 0;
+		const SIZE_T sampHeapCpu = state.samplerHeap ? state.samplerHeap->GetCPUDescriptorHandleForHeapStart().ptr : 0;
+		const UINT sampStride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+		const UINT sampCapacity = state.samplerHeap ? state.samplerHeap->GetDesc().NumDescriptors : 0;
+
+		for (const auto &param : origSummary.parameters) {
+			if (param.parameterType != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE || param.ranges.empty())
+				continue;
+			if (param.ranges.front().rangeType != D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER)
+				continue;
+			if (param.rootParameterIndex >= MaxRootParameters)
+				continue;
+
+			std::vector<UINT> s0Offsets;
+			UINT maxRequired = 0;
+			if (param.shaderVisibility == D3D12_SHADER_VISIBILITY_ALL ||
+				param.shaderVisibility == D3D12_SHADER_VISIBILITY_PIXEL) {
+				for (const auto &range : param.ranges) {
+					if (range.rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER &&
+						range.registerSpace == 0 && range.baseShaderRegister == 0 &&
+						range.numDescriptors >= 1 && range.effectiveOffset < 2048) {
+						s0Offsets.push_back(range.effectiveOffset);
+						maxRequired = (std::max)(maxRequired, range.effectiveOffset + 1u);
+					}
+				}
+			}
+
+			const bool isBound = boundTables[param.rootParameterIndex].valid && state.samplerHeap != nullptr;
+			if (!isBound) {
+				if (!s0Offsets.empty()) {
+					CopiedSamplerTableEntry entry{};
+					entry.rootParameterIndex = param.rootParameterIndex;
+					entry.offsetInStaging = totalSamplerStaging;
+					entry.descriptorCount = maxRequired;
+					entry.copyCount = 0;
+					entry.hasSource = false;
+					entry.s0Offsets = std::move(s0Offsets);
+					copiedSamplerTables.push_back(std::move(entry));
+					totalSamplerStaging += maxRequired;
+				}
+				continue;
+			}
+
+			const auto &tb = boundTables[param.rootParameterIndex];
+			if (!sampStride || tb.baseDescriptor.ptr < sampHeapGpu || (tb.baseDescriptor.ptr - sampHeapGpu) % sampStride)
+				return false;
+			const UINT64 baseIndex = (tb.baseDescriptor.ptr - sampHeapGpu) / sampStride;
+			if (baseIndex >= sampCapacity)
+				return false;
+			const SIZE_T srcCpu = sampHeapCpu + SIZE_T(baseIndex) * sampStride;
+			UINT copyCount = 0;
+			for (const auto &range : param.ranges) {
+				UINT rangeCount = range.numDescriptors;
+				if (rangeCount == UINT_MAX) {
+					const UINT64 avail = sampCapacity > baseIndex + range.effectiveOffset ?
+						sampCapacity - baseIndex - range.effectiveOffset : 0;
+					rangeCount = static_cast<UINT>((std::min)(avail, UINT64{64}));
+				}
+				const UINT64 end = UINT64(range.effectiveOffset) + rangeCount;
+				if (end > sampCapacity - baseIndex || end > 2048)
+					return false;
+				copyCount = (std::max)(copyCount, static_cast<UINT>(end));
+			}
+			const UINT descCount = (std::max)(copyCount, maxRequired);
+			if (descCount > 2048)
+				return false;
+			if (descCount > 0) {
+				CopiedSamplerTableEntry entry{};
+				entry.rootParameterIndex = param.rootParameterIndex;
+				entry.offsetInStaging = totalSamplerStaging;
+				entry.descriptorCount = descCount;
+				entry.copyCount = copyCount;
+				entry.srcCpuStart = srcCpu;
+				entry.srcStride = sampStride;
+				entry.hasSource = copyCount > 0;
+				entry.s0Offsets = std::move(s0Offsets);
+				copiedSamplerTables.push_back(std::move(entry));
+				totalSamplerStaging += descCount;
 			}
 		}
 
-		D3D12_CPU_DESCRIPTOR_HANDLE cpuStart{};
-		D3D12_GPU_DESCRIPTOR_HANDLE gpuStart{};
-		UINT increment = 0;
-		{
-			std::lock_guard lock(gDerivedRootMutex);
-			if (!DX12AllocateInheritedComputeTable(device.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-					totalStaging, cpuStart, gpuStart, increment, modHeap))
+		if (totalSamplerStaging > 0) {
+			D3D12_CPU_DESCRIPTOR_HANDLE sampCpuStart{};
+			D3D12_GPU_DESCRIPTOR_HANDLE sampGpuStart{};
+			UINT sampInc = 0;
+			if (!DX12AllocateInheritedComputeTable(device.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+					totalSamplerStaging, sampCpuStart, sampGpuStart, sampInc, modSamplerHeap))
 				return false;
-			DX12RetainRecordedPipelineObject(list, &state, modHeap);
+			DX12RetainRecordedPipelineObject(list, &state, modSamplerHeap);
 
-			// Upload IniParams data and write SRV at staging slot 0.
-			ComPtr<ID3D12Resource> uploadBuf;
-			D3D12_GPU_VIRTUAL_ADDRESS uploadGpuVa = 0;
-			if (iniParamsIsBuffer) {
-				if (!gIniParamsUploads.Allocate(device.Get(), paramData, kParamBytes, &uploadBuf, &uploadGpuVa, 16))
-					return false;
-				DX12RetainRecordedPipelineObject(list, &state, uploadBuf.Get());
-				const UINT64 byteOffset = uploadGpuVa - uploadBuf->GetGPUVirtualAddress();
-				D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
-				srv.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
-				srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-				srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-				srv.Buffer.FirstElement = byteOffset / 16u;
-				srv.Buffer.NumElements = Bunny::DX12CustomShaderRegisters::kIniParamsFloat4Count;
-				device->CreateShaderResourceView(uploadBuf.Get(), &srv, cpuStart);
-			} else {
-				DeviceIniParamsSurface surface;
-				if (!EnsureIniParamsSurface(device.Get(), surface))
-					return false;
-				if (!gIniParamsUploads.Allocate(device.Get(), paramData, kParamBytes, &uploadBuf, &uploadGpuVa,
-						D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT))
-					return false;
-				DX12RetainRecordedPipelineObject(list, &state, uploadBuf.Get());
-				DX12RetainRecordedPipelineObject(list, &state, surface.texture.Get());
+			const D3D12_SAMPLER_DESC defaultSamp = MakeOverrideSamplerDesc(
+				static_cast<uint8_t>(Bunny::DX12CustomShaderSamplerMode::Default), false);
+			const D3D12_SAMPLER_DESC overrideSamp = MakeOverrideSamplerDesc(samplerOverrideMode, sampler0IsComparison);
 
-				D3D12_RESOURCE_BARRIER toCopy{};
-				toCopy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-				toCopy.Transition = { surface.texture.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-					kIniParamsReadState, D3D12_RESOURCE_STATE_COPY_DEST };
-				list->ResourceBarrier(1, &toCopy);
-
-				D3D12_TEXTURE_COPY_LOCATION srcLoc{};
-				srcLoc.pResource = uploadBuf.Get();
-				srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-				srcLoc.PlacedFootprint = surface.footprint;
-				srcLoc.PlacedFootprint.Offset = uploadGpuVa - uploadBuf->GetGPUVirtualAddress();
-				D3D12_TEXTURE_COPY_LOCATION dstLoc{};
-				dstLoc.pResource = surface.texture.Get();
-				dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-				dstLoc.SubresourceIndex = 0;
-				list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
-
-				std::swap(toCopy.Transition.StateBefore, toCopy.Transition.StateAfter);
-				list->ResourceBarrier(1, &toCopy);
-
-				D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
-				srv.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
-				srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1D;
-				srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-				srv.Texture1D.MipLevels = 1;
-				device->CreateShaderResourceView(surface.texture.Get(), &srv, cpuStart);
+			for (const auto &entry : copiedSamplerTables) {
+				D3D12_CPU_DESCRIPTOR_HANDLE dstCpu{ sampCpuStart.ptr + SIZE_T(entry.offsetInStaging) * sampInc };
+				for (UINT i = 0; i < entry.descriptorCount; ++i) {
+					const bool isS0 = std::find(entry.s0Offsets.begin(), entry.s0Offsets.end(), i) != entry.s0Offsets.end();
+					D3D12_CPU_DESCRIPTOR_HANDLE slotDst{ dstCpu.ptr + SIZE_T(i) * sampInc };
+					if (isS0) {
+						device->CreateSampler(&overrideSamp, slotDst);
+						continue;
+					}
+					DescriptorRecord rec{};
+					if (entry.hasSource && i < entry.copyCount &&
+						DX12DescriptorHeapShadowUtils::ReadDescriptorFromSlot(
+							entry.srcCpuStart + SIZE_T(i) * entry.srcStride,
+							D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, &rec) &&
+						rec.kindId == DescriptorKind::Sampler_ID && rec.hasDesc) {
+						WriteSamplerDesc2(device.Get(), slotDst, rec.sampler);
+					} else {
+						device->CreateSampler(&defaultSamp, slotDst);
+					}
+				}
+				tableOverrides.push_back({ entry.rootParameterIndex,
+					{ sampGpuStart.ptr + UINT64(entry.offsetInStaging) * sampInc } });
 			}
 		}
+	}
 
-		for (const auto &entry : copiedTables) {
-			D3D12_CPU_DESCRIPTOR_HANDLE dstCpu{ cpuStart.ptr + SIZE_T(entry.offsetInStaging) * increment };
-			if (!DX12DescriptorHeapShadowUtils::CopyReadableDescriptors(entry.source, entry.descriptorCount, dstCpu))
-				return false;
-			tableOverrides.push_back({ entry.rootParameterIndex,
-				{ gpuStart.ptr + UINT64(entry.offsetInStaging) * increment } });
-		}
-		iniParamsGpu = gpuStart;
-
+	if (modHeap || modSamplerHeap) {
 		originalCbvHeap = state.cbvSrvUavHeap;
 		originalSamplerHeap = state.samplerHeap;
-		ID3D12DescriptorHeap *heaps[2] = { modHeap, state.samplerHeap };
-		list->SetDescriptorHeaps(state.samplerHeap ? 2 : 1, heaps);
+		ID3D12DescriptorHeap *heaps[2]{};
+		UINT heapCount = 0;
+		ID3D12DescriptorHeap *activeCbv = modHeap ? modHeap : state.cbvSrvUavHeap;
+		ID3D12DescriptorHeap *activeSamp = modSamplerHeap ? modSamplerHeap : state.samplerHeap;
+		if (activeCbv)
+			heaps[heapCount++] = activeCbv;
+		if (activeSamp)
+			heaps[heapCount++] = activeSamp;
+		if (heapCount > 0)
+			list->SetDescriptorHeaps(heapCount, heaps);
 		swappedHeaps = true;
 	}
 

@@ -158,7 +158,9 @@ public:
 			augmentedRoot.emplace();
 			if (!augmentedRoot->Bind(list, *state, draw->callerRootSignature.Get(),
 					draw->iniParamsRootParam, draw->iniParamsIsBuffer, false,
-					draw->callerIniParams.empty() ? nullptr : draw->callerIniParams.data())) {
+					draw->callerIniParams.empty() ? nullptr : draw->callerIniParams.data(),
+					draw->iniParamsTableSlot, draw->hasSamplerTableOverride,
+					draw->samplerOverrideMode, draw->sampler0IsComparison)) {
 				augmentedRoot.reset();
 				return;
 			}
@@ -438,7 +440,8 @@ public:
 				shaderFixRoot.emplace().Bind(commandList, *st,
 					st->boundReplacement->augmentedRootSignature.Get(),
 					st->boundReplacement->iniParamsRootParam,
-					st->boundReplacement->iniParamsIsBuffer, false);
+					st->boundReplacement->iniParamsIsBuffer, false, nullptr,
+					st->boundReplacement->iniParamsTableSlot);
 			}
 		}
 
@@ -894,11 +897,13 @@ public:
 			if (draw.deferToRenderPassEnd && !draw.indirect && !fromCallerIndirect) {
 				auto *st = DX12CommandListRuntime::GetStatePtrFast(commandList);
 				const bool needsCallerIniParams =
-					draw.callerRootSignature && draw.iniParamsRootParam != UINT_MAX;
+					draw.callerRootSignature &&
+					(draw.iniParamsRootParam != UINT_MAX || draw.iniParamsTableSlot >= 0 || draw.hasSamplerTableOverride);
 				const bool needsReplacementIniParams =
 					!draw.callerPipeline && st && st->boundReplacement &&
 					st->boundReplacement->augmentedRootSignature &&
-					st->boundReplacement->iniParamsRootParam != UINT_MAX;
+					(st->boundReplacement->iniParamsRootParam != UINT_MAX ||
+					 st->boundReplacement->iniParamsTableSlot >= 0);
 				const bool canDefer = st &&
 					(st->inRenderPass ? st->renderPassColorTargetCount > 0 : st->omColorTargetCount > 0) &&
 					!needsCallerIniParams && !needsReplacementIniParams;

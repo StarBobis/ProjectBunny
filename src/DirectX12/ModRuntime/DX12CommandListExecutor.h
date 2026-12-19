@@ -145,16 +145,21 @@ struct DX12CallerTargetKey {
 	bool hasDepthTarget = false;
 	DXGI_FORMAT dsvFormat = DXGI_FORMAT_UNKNOWN;
 	bool hasStreamOutput = false;
+	uint8_t revertStageMask = 0;
 
 	auto operator<=>(const DX12CallerTargetKey &) const = default;
-	bool Any() const { return hasRenderTargets || hasDepthTarget || hasStreamOutput; }
+	bool Any() const { return hasRenderTargets || hasDepthTarget || hasStreamOutput || revertStageMask != 0; }
 };
 
 struct DX12CallerPipelineEntry {
 	Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
 	Microsoft::WRL::ComPtr<ID3D12RootSignature> rootSignature;
 	UINT iniParamsRootParam = UINT_MAX;
+	int iniParamsTableSlot = -1;
 	bool iniParamsIsBuffer = false;
+	bool hasSamplerTableOverride = false;
+	uint8_t samplerOverrideMode = 0;
+	bool sampler0IsComparison = false;
 };
 
 DX12CallerPipelineEntry DX12ResolveCallerGraphicsPipelineFull(
@@ -1009,7 +1014,7 @@ public:
 		mPendingLayout.clear();
 	}
 
-	DX12CallerTargetKey BuildCallerTargetKey() const
+	DX12CallerTargetKey BuildCallerTargetKey(bool includeDepthFilterRevert = false) const
 	{
 		DX12CallerTargetKey key{};
 		if (mStreamOutputOverride.Any())
@@ -1029,13 +1034,27 @@ public:
 			key.hasDepthTarget = true;
 			key.dsvFormat = mOutputOverride.dsv.ptr ? mOutputOverride.dsvFormat : DXGI_FORMAT_UNKNOWN;
 		}
+		if (includeDepthFilterRevert)
+			key.revertStageMask = mDepthFilterRevertStageMask;
 		return key;
 	}
 
-	void ApplyCallerPipelineToDraw(DX12ModIaReplacement::DrawCall &draw,
-		const std::vector<const Bunny::DX12CustomShaderElementSpec *> &states)
+	void SetDepthFilterRevertStageMask(uint8_t mask)
 	{
-		const DX12CallerTargetKey targetKey = BuildCallerTargetKey();
+		mDepthFilterRevertStageMask = mask;
+	}
+
+	bool HasOriginalCallerPipelineWork() const
+	{
+		return !mCallerGraphicsStates.empty() || mOutputOverride.Any() || mStreamOutputOverride.Any() ||
+			!mPendingLayout.empty() || !mActiveLayout.empty();
+	}
+
+	void ApplyCallerPipelineToDraw(DX12ModIaReplacement::DrawCall &draw,
+		const std::vector<const Bunny::DX12CustomShaderElementSpec *> &states,
+		bool isOriginalDraw = false)
+	{
+		const DX12CallerTargetKey targetKey = BuildCallerTargetKey(isOriginalDraw);
 		const bool hasStates = !states.empty();
 		if (!hasStates && !targetKey.Any())
 			return;
@@ -1065,8 +1084,12 @@ public:
 				draw.callerPipeline = resolved.pipeline;
 				draw.callerRootSignature = resolved.rootSignature;
 				draw.iniParamsRootParam = resolved.iniParamsRootParam;
+				draw.iniParamsTableSlot = resolved.iniParamsTableSlot;
 				draw.iniParamsIsBuffer = resolved.iniParamsIsBuffer;
-				if (resolved.iniParamsRootParam != UINT_MAX)
+				draw.hasSamplerTableOverride = resolved.hasSamplerTableOverride;
+				draw.samplerOverrideMode = resolved.samplerOverrideMode;
+				draw.sampler0IsComparison = resolved.sampler0IsComparison;
+				if (resolved.iniParamsRootParam != UINT_MAX || resolved.iniParamsTableSlot >= 0)
 					draw.callerIniParams = SnapshotDx12ElementIniParams();
 				for (const auto *state : states) {
 					for (unsigned i = 0; i < draw.blendFactor.size(); ++i) {
@@ -1115,8 +1138,8 @@ public:
 				draw.viewportOverride = mViewportOverride;
 			if (!mGraphicsRootCbvPatches.empty())
 				draw.graphicsRootCbvPatches = mGraphicsRootCbvPatches;
-			if (!mCallerGraphicsStates.empty() || mStreamOutputOverride.Any())
-				ApplyCallerPipelineToDraw(draw, mCallerGraphicsStates);
+			if (!mCallerGraphicsStates.empty() || mOutputOverride.Any() || mStreamOutputOverride.Any() || mDepthFilterRevertStageMask != 0)
+				ApplyCallerPipelineToDraw(draw, mCallerGraphicsStates, true);
 			if (mOrderedGraphicsSrvPatches && !mOrderedGraphicsSrvPatches->empty()) {
 				// With a single game draw the normal mirror path can consume the
 				// final vector directly. Explicit draws keep their own snapshots.
@@ -7169,6 +7192,7 @@ public:
 	DX12CallerInputLayout mActiveLayout;
 	Microsoft::WRL::ComPtr<ID3D12PipelineState> mActiveLayoutPipeline;
 	std::vector<const Bunny::DX12CustomShaderElementSpec *> mCallerGraphicsStates;
+	uint8_t mDepthFilterRevertStageMask = 0;
 	std::array<float, 4> mDynamicBlendFactor{1.f, 1.f, 1.f, 1.f};
 	unsigned mDynamicBlendFactorMask = 0;
 	std::shared_ptr<std::vector<DX12ModIaReplacement::DrawSrvTablePatch>> mOrderedGraphicsSrvPatches;

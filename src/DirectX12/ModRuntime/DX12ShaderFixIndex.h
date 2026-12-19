@@ -16,6 +16,9 @@ struct DX12ShaderFixIndex {
 	std::filesystem::path directory;
 	std::filesystem::path cacheDirectory;
 	std::array<std::unordered_set<UINT64>, compute + 1> hashes;
+	std::array<std::unordered_set<UINT64>, compute + 1> hlslHashes;
+	std::array<std::unordered_set<UINT64>, compute + 1> asmHashes;
+	std::vector<std::wstring> conflictWarnings;
 	int includeMode = 0;
 	bool cacheShaders = false;
 	bool exportFixed = false;
@@ -33,7 +36,11 @@ struct DX12ShaderFixIndex {
 		if (name.size() < 23 || name[16] != L'-')
 			return;
 		const auto *suffix = name.c_str() + 19;
-		if (_wcsicmp(suffix, L".txt") && _wcsicmp(suffix, L"_replace.txt") && std::none_of(std::begin(migoto::ShaderBinarySuffixes), std::end(migoto::ShaderBinarySuffixes),
+		const bool isAsmTxt = !_wcsicmp(suffix, L".txt");
+		const bool isHlslTxt = !_wcsicmp(suffix, L"_replace.txt");
+		const bool isHlslBin = !_wcsicmp(suffix, L"_replace.bin");
+		const bool isAsmBin = !_wcsicmp(suffix, L".bin");
+		if (!isAsmTxt && !isHlslTxt && std::none_of(std::begin(migoto::ShaderBinarySuffixes), std::end(migoto::ShaderBinarySuffixes),
 			[suffix](const wchar_t *candidate) { return !_wcsicmp(suffix, candidate); }))
 			return;
 		if (std::wcsspn(name.c_str(), L"0123456789abcdefABCDEF") != 16)
@@ -42,6 +49,10 @@ struct DX12ShaderFixIndex {
 		for (size_t stage = 0; stage < hashes.size(); ++stage) {
 			if (!_wcsnicmp(name.c_str() + 17, StageName(stage), 2)) {
 				hashes[stage].insert(hash);
+				if (isHlslTxt || isHlslBin)
+					hlslHashes[stage].insert(hash);
+				else if (isAsmTxt || isAsmBin)
+					asmHashes[stage].insert(hash);
 				return;
 			}
 		}
@@ -49,6 +60,7 @@ struct DX12ShaderFixIndex {
 
 	void Scan()
 	{
+		conflictWarnings.clear();
 		if (directory.empty())
 			return;
 		std::filesystem::directory_iterator it(directory, scanError), end;
@@ -61,6 +73,16 @@ struct DX12ShaderFixIndex {
 				AddFilename(it->path().filename().native());
 			if (!scanError)
 				it.increment(scanError);
+		}
+		for (size_t stage = 0; stage < hashes.size(); ++stage) {
+			for (UINT64 hash : hlslHashes[stage]) {
+				if (!asmHashes[stage].contains(hash))
+					continue;
+				wchar_t buf[256];
+				swprintf_s(buf, L"WARNING: Conflicting ShaderFixes files for %016llx-%ls (both _replace and assembly exist); HLSL takes precedence",
+					static_cast<unsigned long long>(hash), StageName(stage));
+				conflictWarnings.emplace_back(buf);
+			}
 		}
 	}
 

@@ -32,6 +32,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -135,12 +136,13 @@ private:
 };
 
 // Unicode-safe ID3DInclude handler for FXC custom shader compilation, matching
-// DX11's CompileShaderWithUnicodePath relative #include search behavior.
+// DX11's MigotoIncludeHandler recursive_include semantics (mode > 0 resolves
+// relative to the including file; mode <= 0 resolves relative to root shader dir).
 class DX12CustomShaderFileInclude : public ID3DInclude
 {
 public:
-	explicit DX12CustomShaderFileInclude(std::filesystem::path baseDirectory)
-		: mBaseDirectory(std::move(baseDirectory))
+	explicit DX12CustomShaderFileInclude(std::filesystem::path baseDirectory, int includeMode = 0)
+		: mBaseDirectory(std::move(baseDirectory)), mIncludeMode(includeMode)
 	{
 	}
 
@@ -156,22 +158,29 @@ public:
 		*ppData = nullptr;
 		*pBytes = 0;
 
-		std::wstring wideName = Utf8ToWide(pFileName);
+		std::wstring wideName = Utf8ToWide(pFileName, mIncludeMode == -1);
 		if (wideName.empty())
 			return E_FAIL;
 
 		std::filesystem::path candidate(wideName);
 		if (candidate.is_relative()) {
-			std::filesystem::path searchDir = mBaseDirectory;
-			if (includeType == D3D_INCLUDE_LOCAL && pParentData) {
-				if (const auto it = mParentDirs.find(pParentData); it != mParentDirs.end())
-					searchDir = it->second;
+			if (mIncludeMode > 0) {
+				std::filesystem::path searchDir = mBaseDirectory;
+				if (includeType == D3D_INCLUDE_LOCAL && pParentData) {
+					if (const auto it = mParentDirs.find(pParentData); it != mParentDirs.end())
+						searchDir = it->second;
+				}
+				std::filesystem::path localPath = searchDir / candidate;
+				if (std::filesystem::exists(localPath))
+					candidate = std::move(localPath);
+				else
+					candidate = mBaseDirectory / candidate;
+			} else {
+				std::filesystem::path rootPath = mBaseDirectory / candidate;
+				if (std::filesystem::exists(rootPath))
+					candidate = std::move(rootPath);
+				// Otherwise keep relative candidate (working-directory fallback matching FXC).
 			}
-			std::filesystem::path localPath = searchDir / candidate;
-			if (std::filesystem::exists(localPath))
-				candidate = std::move(localPath);
-			else
-				candidate = mBaseDirectory / candidate;
 		}
 
 		FILE *file = _wfsopen(candidate.c_str(), L"rb", _SH_DENYNO);
@@ -215,13 +224,13 @@ public:
 	}
 
 private:
-	static std::wstring Utf8ToWide(const char *text)
+	static std::wstring Utf8ToWide(const char *text, bool allowAcpFallback)
 	{
 		if (!text || !*text)
 			return L"";
 		int len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, nullptr, 0);
 		UINT cp = CP_UTF8;
-		if (len <= 0) {
+		if (len <= 0 && allowAcpFallback) {
 			cp = CP_ACP;
 			len = MultiByteToWideChar(CP_ACP, 0, text, -1, nullptr, 0);
 		}
@@ -233,7 +242,120 @@ private:
 	}
 
 	std::filesystem::path mBaseDirectory;
+	int mIncludeMode = 0;
 	std::unordered_map<LPCVOID, std::filesystem::path> mParentDirs;
+};
+
+// IDxcIncludeHandler mirroring DX11 recursive_include semantics for SM6 DXC.
+class DX12CustomShaderDxcIncludeHandler : public IDxcIncludeHandler
+{
+public:
+	DX12CustomShaderDxcIncludeHandler(IDxcUtils *utils, std::filesystem::path baseDirectory, int includeMode)
+		: mUtils(utils),
+		  mBaseDirectory(std::move(baseDirectory).lexically_normal()),
+		  mIncludeMode(includeMode)
+	{
+		if (mUtils)
+			mUtils->AddRef();
+	}
+
+	~DX12CustomShaderDxcIncludeHandler()
+	{
+		if (mUtils)
+			mUtils->Release();
+	}
+
+	HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppvObject) override
+	{
+		if (!ppvObject)
+			return E_POINTER;
+		if (riid == __uuidof(IUnknown) || riid == __uuidof(IDxcIncludeHandler)) {
+			*ppvObject = static_cast<IDxcIncludeHandler *>(this);
+			AddRef();
+			return S_OK;
+		}
+		*ppvObject = nullptr;
+		return E_NOINTERFACE;
+	}
+
+	ULONG STDMETHODCALLTYPE AddRef() override
+	{
+		return mRefCount.fetch_add(1, std::memory_order_relaxed) + 1;
+	}
+
+	ULONG STDMETHODCALLTYPE Release() override
+	{
+		const ULONG count = mRefCount.fetch_sub(1, std::memory_order_acq_rel) - 1;
+		if (count == 0)
+			delete this;
+		return count;
+	}
+
+	HRESULT STDMETHODCALLTYPE LoadSource(LPCWSTR pFilename, IDxcBlob **ppIncludeSource) override
+	{
+		if (!pFilename || !*pFilename || !ppIncludeSource || !mUtils)
+			return E_INVALIDARG;
+		*ppIncludeSource = nullptr;
+
+		std::filesystem::path requested = std::filesystem::path(pFilename).lexically_normal();
+		std::filesystem::path resolved = requested;
+
+		if (mIncludeMode <= 0 && !mBaseDirectory.empty()) {
+			const std::filesystem::path reqDir = requested.parent_path().lexically_normal();
+			const std::wstring normDir = NormalizeKey(reqDir);
+			// When DXC resolves a bare #include from a previously included subdirectory,
+			// redirect to the root shader directory to match recursive_include=0.
+			if (!normDir.empty() && mIncludedSubdirs.contains(normDir)) {
+				std::filesystem::path rootCandidate = (mBaseDirectory / requested.filename()).lexically_normal();
+				std::error_code ec;
+				if (std::filesystem::is_regular_file(rootCandidate, ec))
+					resolved = std::move(rootCandidate);
+			}
+		}
+
+		std::error_code ec;
+		if (!std::filesystem::is_regular_file(resolved, ec) && !mBaseDirectory.empty()) {
+			std::filesystem::path fallback = (mBaseDirectory / requested.filename()).lexically_normal();
+			if (std::filesystem::is_regular_file(fallback, ec))
+				resolved = std::move(fallback);
+		}
+		if (!std::filesystem::is_regular_file(resolved, ec))
+			return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+
+		const std::filesystem::path resolvedDir = resolved.parent_path().lexically_normal();
+		const std::wstring dirKey = NormalizeKey(resolvedDir);
+		const std::wstring baseKey = NormalizeKey(mBaseDirectory);
+		if (!dirKey.empty() && dirKey != baseKey)
+			mIncludedSubdirs.insert(dirKey);
+
+		Microsoft::WRL::ComPtr<IDxcBlobEncoding> encoding;
+		const HRESULT hr = mUtils->LoadFile(resolved.c_str(), nullptr, &encoding);
+		if (FAILED(hr) || !encoding)
+			return FAILED(hr) ? hr : E_FAIL;
+		*ppIncludeSource = encoding.Detach();
+		return S_OK;
+	}
+
+private:
+	static std::wstring NormalizeKey(const std::filesystem::path &path)
+	{
+		std::wstring s = path.wstring();
+		for (wchar_t &c : s) {
+			if (c == L'/')
+				c = L'\\';
+			else if (c >= L'A' && c <= L'Z')
+				c = static_cast<wchar_t>(c - L'A' + L'a');
+		}
+		while (s.size() > 1 && s.back() == L'\\' && s[s.size() - 2] != L':')
+			s.pop_back();
+		return s;
+	}
+
+	IDxcUtils *mUtils = nullptr;
+	std::filesystem::path mBaseDirectory;
+	int mIncludeMode = 0;
+	std::unordered_set<std::wstring> mIncludedSubdirs;
+	std::atomic<ULONG> mRefCount{ 1 };
 };
 
 struct DX12ReflectedStreamOutput
@@ -286,6 +408,53 @@ public:
 			"vs_5_0", "hs_5_0", "ds_5_0", "gs_5_0", "ps_5_0", "cs_5_0"
 		};
 		return stage < 6 ? kProfiles[stage] : "";
+	}
+
+	// Returns true when the file begins with a DXBC/DXIL container header.
+	// Used to distinguish precompiled shader binaries from HLSL text files
+	// regardless of filename extension (.hlsl/.txt/.fx/.cso/.bin).
+	static bool IsCompiledShaderBinaryFile(const std::wstring &path)
+	{
+		if (path.empty())
+			return false;
+		FILE *file = _wfsopen(path.c_str(), L"rb", _SH_DENYNO);
+		if (!file)
+			return false;
+		unsigned char header[4]{};
+		const size_t read = fread(header, 1, sizeof(header), file);
+		fseek(file, 0, SEEK_END);
+		const long fileSize = ftell(file);
+		fclose(file);
+		return read == 4 && fileSize >= 32 &&
+			header[0] == 'D' && header[1] == 'X' && header[2] == 'B' && header[3] == 'C';
+	}
+
+	static DX12CustomShaderBytecode ReadBinaryShaderFile(const std::wstring &path)
+	{
+		if (path.empty())
+			return DX12CustomShaderBytecode();
+		FILE *file = _wfsopen(path.c_str(), L"rb", _SH_DENYNO);
+		if (!file)
+			return DX12CustomShaderBytecode();
+		fseek(file, 0, SEEK_END);
+		const long size = ftell(file);
+		fseek(file, 0, SEEK_SET);
+		if (size < 32) {
+			fclose(file);
+			return DX12CustomShaderBytecode();
+		}
+		ID3DBlob *blob = nullptr;
+		if (FAILED(D3DCreateBlob(static_cast<SIZE_T>(size), &blob)) || !blob) {
+			fclose(file);
+			return DX12CustomShaderBytecode();
+		}
+		const size_t read = fread(blob->GetBufferPointer(), 1, static_cast<size_t>(size), file);
+		fclose(file);
+		if (read != static_cast<size_t>(size)) {
+			blob->Release();
+			return DX12CustomShaderBytecode();
+		}
+		return DX12CustomShaderBytecode::FromD3DCompile(blob);
 	}
 
 	static bool IsDxilContainer(const void *bytes, SIZE_T size)
@@ -383,11 +552,18 @@ public:
 			SetError(errorText, L"empty shader path or invalid stage");
 			return DX12CustomShaderBytecode();
 		}
+		if (IsCompiledShaderBinaryFile(absolutePath)) {
+			DX12CustomShaderBytecode binary = ReadBinaryShaderFile(absolutePath);
+			if (!binary)
+				SetError(errorText, L"unable to read compiled shader binary: " + absolutePath);
+			return binary;
+		}
 		const char *profile = ProfileForStageModel5(stage);
 		const char *define = DefineForStage(stage);
+		const int includeMode = gIncludeMode.load(std::memory_order_acquire);
 		{
 			std::lock_guard<std::mutex> lock(gCacheMutex);
-			CacheEntry *entry = LookupCacheLocked(absolutePath, profile, compileFlags);
+			CacheEntry *entry = LookupCacheLocked(absolutePath, profile, compileFlags, includeMode);
 			if (entry) {
 				if (entry->bytecode && *entry->bytecode)
 					return entry->bytecode->Duplicate();
@@ -398,23 +574,23 @@ public:
 		const std::wstring diskCachePath = DiskCachePath(absolutePath, profile, compileFlags);
 		if (DX12CustomShaderBytecode cached = TryLoadDiskCache(absolutePath, diskCachePath)) {
 			std::lock_guard<std::mutex> lock(gCacheMutex);
-			StoreCacheLocked(absolutePath, profile, compileFlags, cached.Duplicate());
+			StoreCacheLocked(absolutePath, profile, compileFlags, includeMode, cached.Duplicate());
 			return cached;
 		}
 		std::string source;
 		if (!ReadUtf8File(absolutePath, &source)) {
 			SetError(errorText, L"unable to read shader file: " + absolutePath);
 			std::lock_guard<std::mutex> lock(gCacheMutex);
-			StoreCacheLocked(absolutePath, profile, compileFlags, DX12CustomShaderBytecode());
+			StoreCacheLocked(absolutePath, profile, compileFlags, includeMode, DX12CustomShaderBytecode());
 			return DX12CustomShaderBytecode();
 		}
 		std::string diag;
-		DX12CustomShaderBytecode bytecode = CompileWithD3DCompiler(source, define, profile, compileFlags, &absolutePath, &diag);
+		DX12CustomShaderBytecode bytecode = CompileWithD3DCompiler(source, define, profile, compileFlags, &absolutePath, &diag, includeMode);
 		if (bytecode)
 			SaveDiskCache(absolutePath, diskCachePath, bytecode);
 		{
 			std::lock_guard<std::mutex> lock(gCacheMutex);
-			StoreCacheLocked(absolutePath, profile, compileFlags, bytecode ? bytecode.Duplicate() : DX12CustomShaderBytecode());
+			StoreCacheLocked(absolutePath, profile, compileFlags, includeMode, bytecode ? bytecode.Duplicate() : DX12CustomShaderBytecode());
 		}
 		if (!bytecode) {
 			if (!diag.empty())
@@ -634,13 +810,20 @@ public:
 			SetError(errorText, L"empty shader path or invalid stage");
 			return DX12CustomShaderBytecode();
 		}
+		if (IsCompiledShaderBinaryFile(absolutePath)) {
+			DX12CustomShaderBytecode binary = ReadBinaryShaderFile(absolutePath);
+			if (!binary)
+				SetError(errorText, L"unable to read compiled shader binary: " + absolutePath);
+			return binary;
+		}
 		const char *profile = ProfileForStage(stage);
 		const char *define = DefineForStage(stage);
+		const int includeMode = gIncludeMode.load(std::memory_order_acquire);
 
 		// Cached entry: file time checked so edits hot-reload with the ini.
 		{
 			std::lock_guard<std::mutex> lock(gCacheMutex);
-			CacheEntry *entry = LookupCacheLocked(absolutePath, profile, compileFlags);
+			CacheEntry *entry = LookupCacheLocked(absolutePath, profile, compileFlags, includeMode);
 			if (entry) {
 				if (entry->bytecode && *entry->bytecode)
 					return entry->bytecode->Duplicate();
@@ -657,7 +840,7 @@ public:
 		const std::wstring diskCachePath = DiskCachePath(absolutePath, profile, compileFlags);
 		if (DX12CustomShaderBytecode cached = TryLoadDiskCache(absolutePath, diskCachePath)) {
 			std::lock_guard<std::mutex> lock(gCacheMutex);
-			StoreCacheLocked(absolutePath, profile, compileFlags, cached.Duplicate());
+			StoreCacheLocked(absolutePath, profile, compileFlags, includeMode, cached.Duplicate());
 			return cached;
 		}
 
@@ -665,7 +848,7 @@ public:
 		if (!ReadUtf8File(absolutePath, &source)) {
 			SetError(errorText, L"unable to read shader file: " + absolutePath);
 			std::lock_guard<std::mutex> lock(gCacheMutex);
-			StoreCacheLocked(absolutePath, profile, compileFlags, DX12CustomShaderBytecode());
+			StoreCacheLocked(absolutePath, profile, compileFlags, includeMode, DX12CustomShaderBytecode());
 			return DX12CustomShaderBytecode();
 		}
 
@@ -675,12 +858,12 @@ public:
 		// so relative #include directives resolve against the shader's folder.
 		std::string diag;
 		DX12CustomShaderBytecode bytecode =
-			CompileWithDxc(source, define, profile, &absolutePath, &diag, compileFlags);
+			CompileWithDxc(source, define, profile, &absolutePath, &diag, compileFlags, includeMode);
 
 		// Backend 2: d3dcompiler with an SM6 profile (works where dxil.dll
 		// is discoverable next to the game/mod binaries).
 		if (!bytecode)
-			bytecode = CompileWithD3DCompiler(source, define, profile, compileFlags, &absolutePath, diag.empty() ? &diag : nullptr);
+			bytecode = CompileWithD3DCompiler(source, define, profile, compileFlags, &absolutePath, diag.empty() ? &diag : nullptr, includeMode);
 
 		if (!bytecode) {
 			if (!diag.empty()) {
@@ -693,23 +876,23 @@ public:
 			// Cache the failure: the backend set does not change within a
 			// process, and reload clears the cache for shader edits.
 			std::lock_guard<std::mutex> lock(gCacheMutex);
-			StoreCacheLocked(absolutePath, profile, compileFlags, DX12CustomShaderBytecode());
+			StoreCacheLocked(absolutePath, profile, compileFlags, includeMode, DX12CustomShaderBytecode());
 			return DX12CustomShaderBytecode();
 		}
 
 		SaveDiskCache(absolutePath, diskCachePath, bytecode);
 		{
 			std::lock_guard<std::mutex> lock(gCacheMutex);
-			StoreCacheLocked(absolutePath, profile, compileFlags, bytecode.Duplicate());
+			StoreCacheLocked(absolutePath, profile, compileFlags, includeMode, bytecode.Duplicate());
 		}
 		return bytecode;
 	}
 
 	// ShaderFixes uses the game's profile and supplies its own cache policy.
 	static DX12CustomShaderBytecode CompileReplacementDxil(const std::string &source, const std::wstring &path,
-		const char *profile, std::string &diagnostics)
+		const char *profile, std::string &diagnostics, int includeMode = 0)
 	{
-		return CompileWithDxc(source, nullptr, profile, &path, &diagnostics);
+		return CompileWithDxc(source, nullptr, profile, &path, &diagnostics, std::nullopt, includeMode);
 	}
 
 	// Adapts a custom HLSL Pixel Shader's input signature to match an upstream
@@ -857,9 +1040,10 @@ public:
 		for (const auto &need : psNeeds)
 			cacheProfile += "|n:" + std::to_string(need.upIdx) + ":" + std::to_string(need.comps);
 
+		const int includeMode = gIncludeMode.load(std::memory_order_acquire);
 		{
 			std::lock_guard<std::mutex> lock(gCacheMutex);
-			CacheEntry *entry = LookupCacheLocked(absolutePath, cacheProfile.c_str(), compileFlags);
+			CacheEntry *entry = LookupCacheLocked(absolutePath, cacheProfile.c_str(), compileFlags, includeMode);
 			if (entry) {
 				if (entry->bytecode && *entry->bytecode)
 					return entry->bytecode->Duplicate();
@@ -925,11 +1109,11 @@ public:
 		std::string diag;
 		DX12CustomShaderBytecode bytecode;
 		if (majorModel == 5) {
-			bytecode = CompileWithD3DCompiler(wrapper, define, baseProfile, compileFlags, &absolutePath, &diag);
+			bytecode = CompileWithD3DCompiler(wrapper, define, baseProfile, compileFlags, &absolutePath, &diag, includeMode);
 		} else {
-			bytecode = CompileWithDxc(wrapper, define, baseProfile, &absolutePath, &diag, compileFlags);
+			bytecode = CompileWithDxc(wrapper, define, baseProfile, &absolutePath, &diag, compileFlags, includeMode);
 			if (!bytecode)
-				bytecode = CompileWithD3DCompiler(wrapper, define, baseProfile, compileFlags, &absolutePath, diag.empty() ? &diag : nullptr);
+				bytecode = CompileWithD3DCompiler(wrapper, define, baseProfile, compileFlags, &absolutePath, diag.empty() ? &diag : nullptr, includeMode);
 		}
 		if (bytecode) {
 			// Verify the compiled adapted PS input signature actually matches the
@@ -969,7 +1153,7 @@ public:
 
 		{
 			std::lock_guard<std::mutex> lock(gCacheMutex);
-			StoreCacheLocked(absolutePath, cacheProfile.c_str(), compileFlags,
+			StoreCacheLocked(absolutePath, cacheProfile.c_str(), compileFlags, includeMode,
 				bytecode ? bytecode.Duplicate() : DX12CustomShaderBytecode());
 		}
 		return bytecode;
@@ -993,6 +1177,17 @@ public:
 	static bool IsDiskCacheEnabled()
 	{
 		return gDiskCacheEnabled.load(std::memory_order_acquire);
+	}
+
+	// Sets [Rendering] recursive_include mode (<=0: root dir, >0: including file dir).
+	static void SetIncludeMode(int includeMode)
+	{
+		gIncludeMode.store(includeMode, std::memory_order_release);
+	}
+
+	static int GetIncludeMode()
+	{
+		return gIncludeMode.load(std::memory_order_acquire);
 	}
 
 	static std::wstring DiskCachePath(
@@ -1055,11 +1250,13 @@ private:
 		std::string profile;
 		uint32_t compileFlags = 0;
 		bool hasCompileFlags = false;
+		int includeMode = 0;
 
 		bool operator==(const CacheKey &other) const
 		{
 			return path == other.path && profile == other.profile &&
-				compileFlags == other.compileFlags && hasCompileFlags == other.hasCompileFlags;
+				compileFlags == other.compileFlags && hasCompileFlags == other.hasCompileFlags &&
+				includeMode == other.includeMode;
 		}
 	};
 
@@ -1070,6 +1267,7 @@ private:
 			size_t h = std::hash<std::wstring>()(key.path) ^
 				(std::hash<std::string>()(key.profile) << 1);
 			h ^= std::hash<uint32_t>()(key.compileFlags) * 0x9e3779b9u;
+			h ^= std::hash<int>()(key.includeMode) * 0x85ebca6bu;
 			if (key.hasCompileFlags)
 				h ^= 0x517cc1b7u;
 			return h;
@@ -1079,6 +1277,7 @@ private:
 	static inline std::mutex gCacheMutex;
 	static inline std::unordered_map<CacheKey, CacheEntry, CacheKeyHash> gCache;
 	static inline std::atomic<bool> gDiskCacheEnabled{ false };
+	static inline std::atomic<int> gIncludeMode{ 0 };
 
 	static bool GetFileLastWriteTime(const std::wstring &path, FILETIME *out)
 	{
@@ -1091,10 +1290,12 @@ private:
 		return true;
 	}
 
+	// Always load an existing matching-timestamp .bin cache (matching DX11's
+	// load_cached_shader); [Rendering] cache_shaders controls writing new caches.
 	static DX12CustomShaderBytecode TryLoadDiskCache(
 		const std::wstring &sourcePath, const std::wstring &cachePath)
 	{
-		if (!gDiskCacheEnabled.load(std::memory_order_acquire) || cachePath.empty())
+		if (cachePath.empty())
 			return DX12CustomShaderBytecode();
 		FILETIME sourceTime{}, cacheTime{};
 		if (!GetFileLastWriteTime(sourcePath, &sourceTime) ||
@@ -1178,7 +1379,8 @@ private:
 	static DX12CustomShaderBytecode CompileWithD3DCompiler(
 		const std::string &source, const char *define, const char *profile,
 		std::optional<uint32_t> compileFlags = std::nullopt,
-		const std::wstring *path = nullptr, std::string *diagnostics = nullptr)
+		const std::wstring *path = nullptr, std::string *diagnostics = nullptr,
+		int includeMode = 0)
 	{
 		D3D_SHADER_MACRO defines[2] = {};
 		defines[0].Name = define;
@@ -1192,7 +1394,7 @@ private:
 		if (path && !path->empty()) {
 			sourceNameUtf8 = Utf8FromWide(*path);
 			includeHandler = std::make_unique<DX12CustomShaderFileInclude>(
-				std::filesystem::path(*path).parent_path());
+				std::filesystem::path(*path).parent_path(), includeMode);
 		}
 		const HRESULT hr = D3DCompile(
 			source.data(), source.size(),
@@ -1226,7 +1428,8 @@ private:
 	static DX12CustomShaderBytecode CompileWithDxc(
 		const std::string &source, const char *define, const char *profile,
 		const std::wstring *path = nullptr, std::string *diagnostics = nullptr,
-		std::optional<uint32_t> compileFlags = std::nullopt)
+		std::optional<uint32_t> compileFlags = std::nullopt,
+		int includeMode = 0)
 	{
 		// dxcompiler/dxil are loaded once per process and never unloaded:
 		// IDxcBlob results outlive the compile call (they are cached and
@@ -1242,7 +1445,7 @@ private:
 		    FAILED(sCreateInstance(CLSID_DxcCompiler, __uuidof(IDxcCompiler3),
 				reinterpret_cast<void **>(&compiler.p))))
 			return DX12CustomShaderBytecode();
-		return RunDxcCompiler(utils.p, compiler.p, source, define, profile, path, diagnostics, compileFlags);
+		return RunDxcCompiler(utils.p, compiler.p, source, define, profile, path, diagnostics, compileFlags, includeMode);
 	}
 
 	static bool EnsureDxcLoaded()
@@ -1291,7 +1494,8 @@ private:
 		IDxcUtils *utils, IDxcCompiler3 *compiler,
 		const std::string &source, const char *define, const char *profile,
 		const std::wstring *path, std::string *diagnostics,
-		std::optional<uint32_t> compileFlags = std::nullopt)
+		std::optional<uint32_t> compileFlags = std::nullopt,
+		int includeMode = 0)
 	{
 		DxcBuffer sourceBuffer = {};
 		sourceBuffer.Ptr = source.data();
@@ -1310,7 +1514,9 @@ private:
 		Microsoft::WRL::ComPtr<IDxcIncludeHandler> includes;
 		if (path) {
 			args.insert(args.end(), {L"-I", directory.c_str()});
-			if (FAILED(utils->CreateDefaultIncludeHandler(&includes)))
+			includes.Attach(new (std::nothrow) DX12CustomShaderDxcIncludeHandler(
+				utils, std::filesystem::path(*path).parent_path(), includeMode));
+			if (!includes)
 				return {};
 		}
 		if (compileFlags.has_value()) {
@@ -1440,9 +1646,9 @@ private:
 	}
 
 	static CacheEntry *LookupCacheLocked(
-		const std::wstring &path, const char *profile, std::optional<uint32_t> compileFlags)
+		const std::wstring &path, const char *profile, std::optional<uint32_t> compileFlags, int includeMode)
 	{
-		auto found = gCache.find(CacheKey{ path, std::string(profile), compileFlags.value_or(0), compileFlags.has_value() });
+		auto found = gCache.find(CacheKey{ path, std::string(profile), compileFlags.value_or(0), compileFlags.has_value(), includeMode });
 		if (found == gCache.end())
 			return nullptr;
 		FILETIME lastWrite = {};
@@ -1463,7 +1669,7 @@ private:
 	}
 
 	static void StoreCacheLocked(
-		const std::wstring &path, const char *profile, std::optional<uint32_t> compileFlags,
+		const std::wstring &path, const char *profile, std::optional<uint32_t> compileFlags, int includeMode,
 		DX12CustomShaderBytecode bytecode)
 	{
 		FILETIME lastWrite = {};
@@ -1475,7 +1681,7 @@ private:
 			GetFileTime(file, nullptr, nullptr, &lastWrite);
 			CloseHandle(file);
 		}
-		auto inserted = gCache.try_emplace(CacheKey{ path, std::string(profile), compileFlags.value_or(0), compileFlags.has_value() });
+		auto inserted = gCache.try_emplace(CacheKey{ path, std::string(profile), compileFlags.value_or(0), compileFlags.has_value(), includeMode });
 		CacheEntry &entry = inserted.first->second;
 		entry.lastWrite = lastWrite;
 		delete entry.bytecode;
