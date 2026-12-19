@@ -7842,6 +7842,331 @@ void TestH713LocalSemanticsAndLastframeParity(ID3D12Device *device)
 	std::printf("PASS parity-h7-13-local-semantics-and-lastframe\n");
 }
 
+void TestH714KeyPresetFixesParity(IDXGIFactory4 *factory, ID3D12Device *device)
+{
+	// 1. Key binding parser & execution semantics:
+	//    - Unknown type= emits warning and falls back to Activate
+	//    - Non-cycle $var does not split commas (min(3, 7) evaluates to 3)
+	//    - Duplicate $var entries deduplicate (first wins) for both non-cycle (with hold save/restore) and cycle
+	//    - ConditionActive unified truthiness on cycle & non-cycle
+	{
+		Bunny::IniDocument doc;
+		const std::wstring iniText =
+			L"[Constants]\n"
+			L"global $expr_v = 0\n"
+			L"global $dup_hold = 5\n"
+			L"global $dup_cyc = 0\n"
+			L"global $bad_type_v = 0\n"
+			L"global $cond_v = 1\n"
+			L"[KeyExprActivate]\n"
+			L"key = F1\n"
+			L"type = activate\n"
+			L"$expr_v = null->HashRegion(0, 16)\n"
+			L"[KeyDupHold]\n"
+			L"key = F2\n"
+			L"type = hold\n"
+			L"$dup_hold = 11\n"
+			L"$dup_hold = 99\n"
+			L"[KeyDupCycle]\n"
+			L"key = F3\n"
+			L"type = cycle\n"
+			L"condition = $cond_v\n"
+			L"$dup_cyc = 1, 2\n"
+			L"$dup_cyc = 8, 9\n"
+			L"[KeyUnknownType]\n"
+			L"key = F4\n"
+			L"type = bogus_key_mode\n"
+			L"$bad_type_v = 42\n";
+		H7Require(doc.Parse(iniText.c_str()), "H7-14 parse key INI");
+		Bunny::DX12ConstantsVmUtils::Initialize(doc);
+
+		std::vector<std::wstring> warnings;
+		std::vector<Bunny::MigotoKeyBindingUtils::Binding> bindings;
+		Bunny::MigotoKeyBindingUtils::ParseSections(doc, &bindings, &warnings);
+
+		bool warnedUnknownType = false;
+		for (const auto &w : warnings) {
+			if (w.find(L"unknown key type") != std::wstring::npos && w.find(L"bogus_key_mode") != std::wstring::npos)
+				warnedUnknownType = true;
+		}
+		H7Require(warnedUnknownType, "H7-14 unknown key type= emits warning");
+
+		for (const auto &b : bindings) {
+			if (b.section == L"KeyUnknownType")
+				H7Require(b.type == Bunny::MigotoKeyBindingUtils::BindingType::Activate, "H7-14 unknown type falls back to Activate");
+			if (b.section == L"KeyExprActivate")
+				H7Require(b.variables.size() == 1 && b.variables[0].values.size() == 1 && b.variables[0].values[0].expression == L"null->HashRegion(0, 16)",
+					"H7-14 non-cycle $var does not comma-split null->HashRegion(0, 16)");
+			if (b.section == L"KeyDupHold")
+				H7Require(b.variables.size() == 1 && b.variables[0].values.size() == 1 && b.variables[0].values[0].expression == L"11",
+					"H7-14 non-cycle duplicate $var deduplicated (first wins)");
+			if (b.section == L"KeyDupCycle")
+				H7Require(b.variables.size() == 1 && b.variables[0].values.size() == 2 && b.variables[0].values[0].expression == L"1",
+					"H7-14 cycle duplicate $var deduplicated (first wins)");
+		}
+
+		Bunny::MigotoKeyBindingUtils::FrameState state;
+		migoto::XInputSnapshot pads;
+		ULONGLONG tick = 1000;
+		auto stepKeys = [&](std::initializer_list<int> downKeys) {
+			auto readKey = [&](int vk) -> bool {
+				for (int k : downKeys)
+					if (k == vk) return true;
+				return false;
+			};
+			tick += 16;
+			Bunny::MigotoKeyBindingUtils::ProcessBindings(bindings, state, readKey, pads,
+				[](const std::wstring &, bool) {}, [&]() { return tick; });
+		};
+
+		// Press F1: $expr_v = null->HashRegion(0, 16) -> RESOURCE_NOT_FOUND (-2)
+		stepKeys({ VK_F1 });
+		stepKeys({});
+		H7Require(MigotoCommandVmUtils::LookupVariable({}, L"$expr_v") == ResourcePropertyResult::RESOURCE_NOT_FOUND,
+			"H7-14 non-cycle $expr_v = null->HashRegion(0, 16) evaluated to RESOURCE_NOT_FOUND (-2) without comma split");
+
+		// Hold F2: $dup_hold becomes 11, release F2 restores 5 cleanly with empty save map
+		stepKeys({ VK_F2 });
+		H7Require(MigotoCommandVmUtils::LookupVariable({}, L"$dup_hold") == 11.0,
+			"H7-14 duplicate hold $dup_hold activated to first value 11");
+		stepKeys({});
+		H7Require(MigotoCommandVmUtils::LookupVariable({}, L"$dup_hold") == 5.0 && state.saves.empty(),
+			"H7-14 duplicate hold $dup_hold restored cleanly to 5 without refcount leak");
+
+		// Cycle F3: cycles 1 -> 2 -> 1
+		stepKeys({ VK_F3 });
+		stepKeys({});
+		H7Require(MigotoCommandVmUtils::LookupVariable({}, L"$dup_cyc") == 1.0, "H7-14 cycle step 0 == 1");
+		stepKeys({ VK_F3 });
+		stepKeys({});
+		H7Require(MigotoCommandVmUtils::LookupVariable({}, L"$dup_cyc") == 2.0, "H7-14 cycle step 1 == 2");
+
+		// Press F4 (unknown type -> Activate): sets $bad_type_v = 42
+		stepKeys({ VK_F4 });
+		stepKeys({});
+		H7Require(MigotoCommandVmUtils::LookupVariable({}, L"$bad_type_v") == 42.0,
+			"H7-14 unknown type= defaulted to Activate and ran variable assignment");
+	}
+
+	// 2. WARP runtime verification for DX12KeyCommandLists:
+	//    - o0 = f_bb renders custom shader output directly to the upscaling fake backbuffer
+	//    - so0 = ResourceKeySo captures stream-output vertices via CustomShader invoked from Key command list
+	const auto dir = std::filesystem::temp_directory_path() / L"dx12_h7_14_key_cmdlists";
+	std::error_code ec;
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	H7GpuContext ctx(device);
+
+	ComPtr<IDXGIFactory4> wf = factory;
+	void *rawFactory = wf.Detach();
+	H7Require(DX12Wrapper::WrapDXGIFactoryResult(__uuidof(IDXGIFactory4), &rawFactory), "H7-14 wrap factory");
+	wf.Attach(static_cast<IDXGIFactory4 *>(rawFactory));
+
+	WNDCLASSEXW wc{};
+	wc.cbSize = sizeof(wc);
+	wc.lpfnWndProc = DefWindowProcW;
+	wc.hInstance = GetModuleHandleW(nullptr);
+	wc.lpszClassName = L"DX12H714KeyCmdWnd";
+	RegisterClassExW(&wc);
+	HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"H714", WS_POPUP, 0, 0, 128, 128,
+		nullptr, nullptr, wc.hInstance, nullptr);
+	H7Require(hwnd != nullptr, "H7-14 test HWND");
+
+	DX12DeviceConfig::Reset();
+	DX12DeviceSettings upSettings{};
+	upSettings.upscaling = 1;
+	upSettings.upscaleMode = 1;
+	upSettings.width = 128;
+	upSettings.height = 128;
+	DX12DeviceConfig::Apply(upSettings);
+
+	DXGI_SWAP_CHAIN_DESC1 scDesc{};
+	scDesc.Width = 64;
+	scDesc.Height = 64;
+	scDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	scDesc.SampleDesc.Count = 1;
+	scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+	scDesc.BufferCount = 3;
+	scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+
+	ComPtr<IDXGISwapChain1> sc1;
+	H7CheckHr(wf->CreateSwapChainForHwnd(ctx.queue.Get(), hwnd, &scDesc, nullptr, nullptr, &sc1),
+		"H7-14 CreateSwapChainForHwnd");
+	ComPtr<IDXGISwapChain3> sc3;
+	H7CheckHr(sc1.As(&sc3), "H7-14 QI IDXGISwapChain3");
+	IDXGISwapChain *nativeSc = reinterpret_cast<IDXGISwapChain *>(DX12Wrapper::Unwrap(sc3.Get()));
+	H7Require(DX12DeviceConfig::IsFakeSwapChainActive(nativeSc), "H7-14 fake swapchain active");
+	DX12RuntimeState::SetActiveSwapChain(nativeSc);
+
+	// Write HLSL shaders for CustomShaderKeyFakeBb (VS+PS solid magenta) and CustomShaderKeySo (VS+GS stream out).
+	WriteH7TextFile(dir / L"key_fbb_vs.hlsl",
+		"float4 main(uint id : SV_VertexID) : SV_Position {\n"
+		"  float2 p[3] = { float2(-1,-1), float2(-1,3), float2(3,-1) };\n"
+		"  return float4(p[id], 0, 1);\n"
+		"}\n");
+	WriteH7TextFile(dir / L"key_fbb_ps.hlsl",
+		"float4 main() : SV_Target { return float4(1.0, 0.0, 1.0, 1.0); }\n");
+	WriteH7TextFile(dir / L"key_so_vs.hlsl",
+		"float4 main(uint id : SV_VertexID) : SV_Position {\n"
+		"  return float4(float(id) + 1.0, 2.0, 3.0, 4.0);\n"
+		"}\n");
+	WriteH7TextFile(dir / L"key_so_gs.hlsl",
+		"struct Out { float4 pos : SV_Position; };\n"
+		"[maxvertexcount(3)]\n"
+		"void main(triangle float4 inp[3] : SV_Position, inout PointStream<Out> stream) {\n"
+		"  Out o;\n"
+		"  o.pos = inp[0]; stream.Append(o);\n"
+		"  o.pos = inp[1]; stream.Append(o);\n"
+		"  o.pos = inp[2]; stream.Append(o);\n"
+		"}\n");
+
+	const auto iniPath = dir / L"d3dx.ini";
+	{
+		std::ostringstream ini;
+		ini << "[Device]\n"
+			<< "upscaling = 1\n"
+			<< "upscale_mode = 1\n"
+			<< "width = 128\n"
+			<< "height = 128\n"
+			<< "[ResourceKeySo]\n"
+			<< "type = Buffer\n"
+			<< "stride = 16\n"
+			<< "array = 4\n"
+			<< "[CustomShaderKeyFakeBb]\n"
+			<< "vs = key_fbb_vs.hlsl\n"
+			<< "ps = key_fbb_ps.hlsl\n"
+			<< "cull = none\n"
+			<< "o0 = f_bb\n"
+			<< "draw = 3, 0\n"
+			<< "[CustomShaderKeySo]\n"
+			<< "vs = key_so_vs.hlsl\n"
+			<< "gs = key_so_gs.hlsl\n"
+			<< "topology = triangle_list\n"
+			<< "so0 = ResourceKeySo\n"
+			<< "o0 = null\n"
+			<< "draw = 3, 0\n"
+			<< "[CommandListKeyFbb]\n"
+			<< "run = CustomShaderKeyFakeBb\n"
+			<< "[CommandListKeySo]\n"
+			<< "run = CustomShaderKeySo\n"
+			<< "[KeyTriggerFbb]\n"
+			<< "key = F6\n"
+			<< "run = CommandListKeyFbb\n"
+			<< "[KeyTriggerSo]\n"
+			<< "key = F7\n"
+			<< "run = CommandListKeySo\n";
+		WriteH7TextFile(iniPath, ini.str());
+	}
+	LoadH7Ini(iniPath, "H7-14 load key cmdlists ini");
+	DX12HotPathState::Update();
+
+	// Clear fake backbuffer to black first, then run CommandListKeyFbb and verify magenta pixel in fake BB!
+	ComPtr<ID3D12Resource> fakeBb;
+	H7Require(DX12RuntimeState::AcquireCurrentBackBuffer(&fakeBb, DX12BackBufferSelect::Fake) && fakeBb,
+		"H7-14 acquire fake backbuffer");
+	{
+		D3D12_DESCRIPTOR_HEAP_DESC hd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+		ComPtr<ID3D12DescriptorHeap> rtvHeap;
+		H7CheckHr(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtvHeap)), "H7-14 clear rtv heap");
+		device->CreateRenderTargetView(fakeBb.Get(), nullptr, rtvHeap->GetCPUDescriptorHandleForHeapStart());
+		ctx.Reset();
+		D3D12_RESOURCE_BARRIER b{};
+		b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		b.Transition = { fakeBb.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET };
+		ctx.list->ResourceBarrier(1, &b);
+		const float black[4] = { 0, 0, 0, 1 };
+		ctx.list->ClearRenderTargetView(rtvHeap->GetCPUDescriptorHandleForHeapStart(), black, 0, nullptr);
+		b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+		b.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+		ctx.list->ResourceBarrier(1, &b);
+		ctx.ExecuteAndWait();
+	}
+
+	H7Require(DX12CommandListExecutor::RunKeyCommandPhase(L"CommandListKeyFbb", false),
+		"H7-14 RunKeyCommandPhase(CommandListKeyFbb) succeeded");
+	{
+		auto rb = CreateH7ReadbackBuffer(device, 256);
+		ctx.Reset();
+		D3D12_RESOURCE_BARRIER b{};
+		b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		b.Transition = { fakeBb.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE };
+		ctx.list->ResourceBarrier(1, &b);
+		D3D12_TEXTURE_COPY_LOCATION src{ fakeBb.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, { 0 } };
+		D3D12_TEXTURE_COPY_LOCATION dst{ rb.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {} };
+		dst.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, 1, 1, 1, 256 };
+		D3D12_BOX box{ 16, 16, 0, 17, 17, 1 };
+		ctx.list->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
+		b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+		b.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+		ctx.list->ResourceBarrier(1, &b);
+		ctx.ExecuteAndWait();
+		D3D12_RANGE rng{ 0, 4 }, empty{};
+		void *mapped = nullptr;
+		H7CheckHr(rb->Map(0, &rng, &mapped), "H7-14 map fake BB readback");
+		uint8_t bytes[4] = {};
+		std::memcpy(bytes, mapped, 4);
+		rb->Unmap(0, &empty);
+		H7Require(bytes[0] == 255 && bytes[1] == 0 && bytes[2] == 255 && bytes[3] == 255,
+			"H7-14 Key CustomShader o0 = f_bb rendered MAGENTA directly to fake backbuffer");
+	}
+
+	// Run CommandListKeySo and read back ResourceKeySo to verify stream-output vertices were written!
+	H7Require(DX12CommandListExecutor::RunKeyCommandPhase(L"CommandListKeySo", false),
+		"H7-14 RunKeyCommandPhase(CommandListKeySo) succeeded");
+	{
+		ComPtr<ID3D12Resource> soBuf, soCounter;
+		UINT64 soBytes = 0;
+		D3D12_RESOURCE_STATES soRestore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+		H7Require(DX12EnsureNamedStreamOutputBuffer(device, L"ResourceKeySo", soBuf, soCounter, soBytes, soRestore) && soBuf,
+			"H7-14 acquire ResourceKeySo after key draw");
+		auto rb = CreateH7ReadbackBuffer(device, 64);
+		ctx.Reset();
+		if (soRestore != D3D12_RESOURCE_STATE_COPY_SOURCE) {
+			D3D12_RESOURCE_BARRIER b{};
+			b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+			b.Transition = { soBuf.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+				soRestore, D3D12_RESOURCE_STATE_COPY_SOURCE };
+			ctx.list->ResourceBarrier(1, &b);
+		}
+		ctx.list->CopyBufferRegion(rb.Get(), 0, soBuf.Get(), 0, 48);
+		if (soRestore != D3D12_RESOURCE_STATE_COPY_SOURCE) {
+			D3D12_RESOURCE_BARRIER b{};
+			b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+			b.Transition = { soBuf.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+				D3D12_RESOURCE_STATE_COPY_SOURCE, soRestore };
+			ctx.list->ResourceBarrier(1, &b);
+		}
+		ctx.ExecuteAndWait();
+		D3D12_RANGE rng{ 0, 48 }, empty{};
+		void *mapped = nullptr;
+		H7CheckHr(rb->Map(0, &rng, &mapped), "H7-14 map SO readback");
+		float vals[12] = {};
+		std::memcpy(vals, mapped, 48);
+		rb->Unmap(0, &empty);
+		H7Require(vals[0] == 1.0f && vals[1] == 2.0f && vals[2] == 3.0f && vals[3] == 4.0f &&
+			vals[4] == 2.0f && vals[8] == 3.0f,
+			"H7-14 Key CustomShader so0 = ResourceKeySo wrote stream-output vertices");
+	}
+
+	ctx.DumpDebugMessages();
+	H7Require(ctx.debugErrorCount == 0, "H7-14 WARP Key o0=f_bb and so0=ResourceKeySo had 0 debug errors");
+
+	DX12RuntimeState::SetActiveSwapChain(nullptr);
+	sc3.Reset();
+	sc1.Reset();
+	DestroyWindow(hwnd);
+	UnregisterClassW(wc.lpszClassName, wc.hInstance);
+	DX12DeviceConfig::Reset();
+	ReloadEmptyH7Ini(dir);
+	DX12HotPathState::Update();
+	std::filesystem::remove_all(dir, ec);
+
+	std::printf("PASS parity-h7-14-key-preset-fixes\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -7969,6 +8294,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-13-local-semantics-and-lastframe") == 0) {
 		TestH713LocalSemanticsAndLastframeParity(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-14-key-preset-fixes") == 0) {
+		TestH714KeyPresetFixesParity(factory, device);
 		return true;
 	}
 	return false;

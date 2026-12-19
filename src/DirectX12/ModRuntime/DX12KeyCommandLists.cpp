@@ -395,9 +395,29 @@ bool DX12CommandListExecutor::RunKeyCommandPhase(const std::wstring &name, bool 
 				record.textureSlots = gfxBindings.pixelTextures;
 				record.cbvSlots = gfxBindings.constantBuffers;
 				record.uavSlots = gfxBindings.uavBuffers;
+				ID3D12Device *dev = evalCtx.EnsureDevice();
+				if (gfxBindings.streamOutputMask != 0 && dev) {
+					auto soState = std::make_shared<DX12ModIaReplacement::StreamOutputOverrideState>();
+					for (UINT s = 0; s < D3D12_SO_BUFFER_SLOT_COUNT; ++s) {
+						if (!(gfxBindings.streamOutputMask & (1u << s)) || gfxBindings.streamOutputs[s].empty())
+							continue;
+						Microsoft::WRL::ComPtr<ID3D12Resource> buf, counter;
+						UINT64 bytes = 0;
+						D3D12_RESOURCE_STATES restoreState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+						if (DX12EnsureNamedStreamOutputBuffer(dev, gfxBindings.streamOutputs[s],
+								buf, counter, bytes, restoreState) && buf && counter) {
+							soState->slotMask |= (1u << s);
+							soState->views[s] = { buf->GetGPUVirtualAddress(), bytes, counter->GetGPUVirtualAddress() };
+							soState->resources[s] = std::move(buf);
+							soState->counterResources[s] = std::move(counter);
+							soState->restoreStates[s] = restoreState;
+						}
+					}
+					if (soState->Any())
+						record.streamOutputOverride = std::move(soState);
+				}
 				if (gfxBindings.renderTargetMask != 0 || gfxBindings.hasDepthTarget) {
 					auto outState = std::make_shared<DX12ModIaReplacement::OutputOverrideState>();
-					ID3D12Device *dev = evalCtx.EnsureDevice();
 					for (UINT s = 0; s < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; ++s) {
 						if (!(gfxBindings.renderTargetMask & (1u << s)))
 							continue;
@@ -408,7 +428,26 @@ bool DX12CommandListExecutor::RunKeyCommandPhase(const std::wstring &name, bool 
 						D3D12_CPU_DESCRIPTOR_HANDLE rtv{};
 						Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
 						D3D12_RESOURCE_STATES restoreState = DX12ModTextureReadState;
-						if (DX12EnsureNamedRenderTargetView(dev, gfxBindings.renderTargets[s], res, rtv, heap, restoreState) && res && rtv.ptr) {
+						bool bound = false;
+						if (gfxBindings.renderTargets[s] == L"__dx12_fake_bb__") {
+							if (DX12RuntimeState::AcquireCurrentBackBuffer(&res, DX12BackBufferSelect::Fake) && res) {
+								D3D12_DESCRIPTOR_HEAP_DESC hd{};
+								hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+								hd.NumDescriptors = 1;
+								if (SUCCEEDED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap))) && heap) {
+									rtv = heap->GetCPUDescriptorHandleForHeapStart();
+									D3D12_RENDER_TARGET_VIEW_DESC rtvDesc{};
+									rtvDesc.Format = Bunny::DX12CustomShaderSurfaceCache::MakeTypedRtvFormat(res->GetDesc().Format);
+									rtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+									dev->CreateRenderTargetView(res.Get(), &rtvDesc, rtv);
+									restoreState = D3D12_RESOURCE_STATE_PRESENT;
+									bound = true;
+								}
+							}
+						} else {
+							bound = DX12EnsureNamedRenderTargetView(dev, gfxBindings.renderTargets[s], res, rtv, heap, restoreState) && res && rtv.ptr;
+						}
+						if (bound) {
 							outState->rts[s] = rtv;
 							outState->rtFormats[s] = Bunny::DX12CustomShaderSurfaceCache::MakeTypedRtvFormat(res->GetDesc().Format);
 							outState->rtResources[s] = std::move(res);

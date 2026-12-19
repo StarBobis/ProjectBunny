@@ -15,6 +15,7 @@
 #include "IniInputDelay.h"
 #include "IniOverrideTransition.h"
 #include <map>
+#include <unordered_set>
 
 namespace Bunny {
 
@@ -181,8 +182,12 @@ public:
 			binding.section = section.name;
 			binding.inputScope = section.inputScope;
 			binding.originalSection = section.originalName.empty() ? section.name : section.originalName;
-			if (const auto *type = section.FindFirstSetting(L"type"))
-				binding.type = ParseBindingType(type->value);
+			if (const auto *type = section.FindFirstSetting(L"type")) {
+				bool recognized = true;
+				binding.type = ParseBindingType(type->value, &recognized);
+				if (!recognized && warnings)
+					warnings->push_back(section.name + L": unknown key type: " + type->value);
+			}
 			const auto delay = [&](const wchar_t *key) {
 				return ReadStaticIntegerSetting(section.FindFirstSetting(key), huntingMode, declarations, warnings).value_or(0);
 			};
@@ -255,6 +260,7 @@ public:
 			const auto &section = *ini.FindSection(binding.section.c_str());
 			bool haveCondition = false;
 			bool usesWindowSnapshot = false;
+			std::unordered_set<std::wstring> seenVariables;
 			for (const IniEntry &entry : section.entries) {
 				if (!entry.hasEquals)
 					continue;
@@ -331,10 +337,15 @@ public:
 							warnings->push_back(binding.section + L": undeclared variable " + variable.name);
 					}
 					variable.target = MigotoCommandVmUtils::ResolveGlobalName(variable.name, variable.iniNamespace);
-					for (auto &field : SplitCommaValues(value))
-						variable.values.push_back({std::move(field), {}});
-					if (!variable.name.empty())
-						binding.variables.push_back(std::move(variable));
+					if (variable.name.empty() || !seenVariables.insert(variable.target).second)
+						continue;
+					if (binding.type == BindingType::Cycle) {
+						for (auto &field : SplitCommaValues(value))
+							variable.values.push_back({std::move(field), {}});
+					} else {
+						variable.values.push_back({value, {}});
+					}
+					binding.variables.push_back(std::move(variable));
 					continue;
 				}
 			}
@@ -468,15 +479,21 @@ public:
 		return ini.FindSection(global.c_str());
 	}
 
-	static BindingType ParseBindingType(const std::wstring &value)
+	static BindingType ParseBindingType(const std::wstring &value, bool *recognized = nullptr)
 	{
 		std::wstring type = IniDocumentText::ToLower(IniDocumentText::Trim(value));
+		if (recognized)
+			*recognized = true;
+		if (type.empty() || type == L"activate")
+			return BindingType::Activate;
 		if (type == L"hold")
 			return BindingType::Hold;
 		if (type == L"toggle")
 			return BindingType::Toggle;
 		if (type == L"cycle")
 			return BindingType::Cycle;
+		if (recognized)
+			*recognized = false;
 		return BindingType::Activate;
 	}
 
@@ -499,7 +516,7 @@ public:
 		context.iniNamespace = binding.conditionNamespace;
 		context.iniEvaluation = MigotoCommandVmUtils::IniEvaluation::KeyCondition;
 		const auto value = MigotoCommandVmUtils::EvaluateExpression(context, condition);
-		return binding.type == BindingType::Cycle ? value != 0 : MigotoCommandVmUtils::Truthy(value);
+		return MigotoCommandVmUtils::Truthy(value);
 	}
 
 	static bool SelectCycleStep(Binding &binding, const FrameState &state, bool back)
