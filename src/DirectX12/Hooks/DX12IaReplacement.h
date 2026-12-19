@@ -1627,8 +1627,11 @@ public:
 		const D3D12_VERTEX_BUFFER_VIEW *views,
 		D3D12_VERTEX_BUFFER_VIEW *redirectedViews,
 		UINT redirectedCapacity,
-		DX12ActiveIaState *activeIa = nullptr)
+		DX12ActiveIaState *activeIa = nullptr,
+		uint64_t *vb0ProducerTagOut = nullptr)
 	{
+		if (vb0ProducerTagOut)
+			*vb0ProducerTagOut = 0;
 		if (!views || !redirectedViews || !count || count > redirectedCapacity)
 			return false;
 		bool anyRedirected = false;
@@ -1733,6 +1736,8 @@ public:
 			redirectedViews[i].SizeInBytes = ClampViewBytes(availableBytes);
 			if (!redirectedViews[i].StrideInBytes && binding.stride)
 				redirectedViews[i].StrideInBytes = binding.stride;
+			if (slot == 0 && vb0ProducerTagOut)
+				*vb0ProducerTagOut = binding.producerTag;
 			anyRedirected = true;
 		}
 		return anyRedirected;
@@ -1760,6 +1765,7 @@ public:
 			const UINT runCount = slot - runStart;
 			D3D12_VERTEX_BUFFER_VIEW redirected[
 				D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT] = {};
+			uint64_t replayedVb0Tag = 0;
 			if (!RedirectVertexBufferViews(
 				    commandList,
 				    runStart,
@@ -1767,8 +1773,11 @@ public:
 				    activeIa->vertexBuffers + runStart,
 				    redirected,
 				    D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT,
-				    activeIa))
+				    activeIa,
+				    runStart == 0 ? &replayedVb0Tag : nullptr))
 				continue;
+			if (runStart == 0 && replayedVb0Tag != 0)
+				activeIa->vb0PreSkinProducerTag = replayedVb0Tag;
 			for (UINT i = 0; i < runCount; ++i)
 				activeIa->vertexBuffers[runStart + i] = redirected[i];
 			DX12CommandListRuntime::RememberVertexBuffers(

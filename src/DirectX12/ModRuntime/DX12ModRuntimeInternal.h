@@ -1027,6 +1027,7 @@ public:
 	std::vector<IUnknown*> pendingCommandLists;
 	std::vector<CompletionPoint> completionPoints;
 	UINT64 useSerial = 0;
+	uint64_t producerTag = 0;
 };
 
 
@@ -3985,7 +3986,51 @@ public:
 	UINT64 resizedByteWidth = 0;
 	UINT stride = 0;
 	UINT64 resizedGpuVa = 0;
+	uint64_t producerTag = 0;
 };
+
+inline constexpr size_t kMaxPreSkinNamespaces = 1024;
+inline std::atomic<LONG> gPreSkinNamespaceLastPresent[kMaxPreSkinNamespaces];
+
+inline void DX12ModResetPreSkinNamespaceActivity() noexcept
+{
+	for (size_t i = 0; i < kMaxPreSkinNamespaces; ++i)
+		gPreSkinNamespaceLastPresent[i].store(-1000, std::memory_order_relaxed);
+}
+
+inline void DX12ModMarkNamespacePreSkinActive(int32_t nsIndex, LONG curPresent) noexcept
+{
+	if (nsIndex < 0 || static_cast<size_t>(nsIndex) >= kMaxPreSkinNamespaces)
+		return;
+	auto &slot = gPreSkinNamespaceLastPresent[static_cast<size_t>(nsIndex)];
+	if (slot.load(std::memory_order_relaxed) != curPresent)
+		slot.store(curPresent, std::memory_order_relaxed);
+}
+
+inline bool DX12ModIsNamespacePreSkinRecentlyActive(int32_t nsIndex) noexcept
+{
+	if (nsIndex < 0 || static_cast<size_t>(nsIndex) >= kMaxPreSkinNamespaces)
+		return true;
+	const LONG last = gPreSkinNamespaceLastPresent[static_cast<size_t>(nsIndex)]
+		.load(std::memory_order_relaxed);
+	if (last < 0)
+		return false;
+	const LONG cur = DX12RuntimeState::GetPresentCount();
+	return cur <= last ? ((last - cur) <= 2) : ((cur - last) <= 8);
+}
+
+inline bool DX12ModTextureOverrideMatchesPreSkinIdentity(
+	const Bunny::TextureOverrideConfig &config,
+	uint64_t vb0PreSkinProducerTag) noexcept
+{
+	if (config.hasMatchPreSkinOutput &&
+		vb0PreSkinProducerTag != config.matchPreSkinOutputTag)
+		return false;
+	if (config.matchNamespacePreSkinIndex >= 0 &&
+		!DX12ModIsNamespacePreSkinRecentlyActive(config.matchNamespacePreSkinIndex))
+		return false;
+	return true;
+}
 
 
 inline std::unordered_map<UINT64, DX12PreSkinOutputResizeEntry>
@@ -4019,7 +4064,8 @@ ID3D12Resource *StorePreSkinOutputResizeEntryLocked(
 void DX12ModRegisterPreSkinOutputResize(
 	ID3D12GraphicsCommandList *commandList,
 	ID3D12Resource *originalResource, ID3D12Resource *resizedResource,
-	UINT64 originalByteWidth, UINT64 resizedByteWidth, UINT stride);
+	UINT64 originalByteWidth, UINT64 resizedByteWidth, UINT stride,
+	uint64_t producerTag);
 
 
 DX12PreSkinOutputResizeEntry *FindPreSkinOutputResizeEntryLocked(

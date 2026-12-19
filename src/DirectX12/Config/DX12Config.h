@@ -4112,6 +4112,12 @@ public:
 	bool hasMatchFirstVertex = false;
 	bool hasMatchFirstIndex = false;
 	bool matchIndexedDraw = false;
+	bool hasMatchPreSkinOutput = false;
+	uint64_t matchPreSkinOutputTag = 0;
+	std::wstring matchPreSkinOutputResource;
+	int32_t matchNamespacePreSkinIndex = -1;
+	int32_t preSkinNamespaceIndex = -1;
+	uint64_t preSkinOutputProducerTag = 0;
 	bool hasMatchFirstInstance = false;
 	bool hasMatchUavBytes = false;
 	bool hasCsHash = false;
@@ -4667,6 +4673,12 @@ inline void MigotoTextureOverrideParser::ParseSections(
 			if (key == L"match_indexed_draw") {
 				uint32_t value = 0;
 				config.matchIndexedDraw = MigotoTextureOverrideParserText::ParseUInt(entry.value, &value) && value == 1;
+				continue;
+			}
+			if (key == L"match_preskin_output") {
+				config.matchPreSkinOutputResource = MigotoTextureOverrideParserText::ResolveResourceReference(
+					IniDocumentText::Trim(entry.value), entry.iniNamespace);
+				config.hasMatchPreSkinOutput = !config.matchPreSkinOutputResource.empty();
 				continue;
 			}
 

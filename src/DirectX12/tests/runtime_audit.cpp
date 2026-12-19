@@ -15046,6 +15046,101 @@ static void TestLightOutputViewLifetime(ID3D12Device *device)
 	puts("PASS light output view overlapping copy and lifetime eviction");
 }
 
+static void TestPreSkinVb0IdentityGuard()
+{
+	// 1. Explicit match_preskin_output tag guard prevents equal-index-count world
+	//    or other-character meshes (vb0PreSkinProducerTag == 0 or different tag)
+	//    from matching a character's draw override.
+	DX12ModResetPreSkinNamespaceActivity();
+	const uint64_t bodyTag = DX12HashPreSkinResourceTag(L"mods\\charA\\resourcebody_skinnedout");
+	const uint64_t otherTag = DX12HashPreSkinResourceTag(L"mods\\charB\\resourcebody_skinnedout");
+	Require(bodyTag != 0 && otherTag != 0 && bodyTag != otherTag,
+		"distinct PreSkin output resources produce distinct non-zero producer tags");
+
+	Bunny::TextureOverrideConfig bodyDrawCfg;
+	bodyDrawCfg.hasMatchPreSkinOutput = true;
+	bodyDrawCfg.matchPreSkinOutputTag = bodyTag;
+	Require(!DX12ModTextureOverrideMatchesPreSkinIdentity(bodyDrawCfg, 0),
+		"world/unskinned mesh (tag=0) must not match PreSkin-guarded draw override");
+	Require(!DX12ModTextureOverrideMatchesPreSkinIdentity(bodyDrawCfg, otherTag),
+		"other character PreSkin output must not match this draw override");
+	Require(DX12ModTextureOverrideMatchesPreSkinIdentity(bodyDrawCfg, bodyTag),
+		"matching PreSkin vb0 producer tag satisfies draw override guard");
+
+	// 2. Namespace activity window guards non-PreSkin sections (Face/EyeBrows/PureSkip)
+	//    within a character mod namespace so off-screen mods cannot hijack world meshes.
+	Bunny::TextureOverrideConfig faceCfg;
+	faceCfg.matchNamespacePreSkinIndex = 7;
+	Require(!DX12ModTextureOverrideMatchesPreSkinIdentity(faceCfg, 0),
+		"inactive character namespace must not match before its PreSkin runs");
+	DX12ModMarkNamespacePreSkinActive(7, DX12RuntimeState::GetPresentCount());
+	Require(DX12ModTextureOverrideMatchesPreSkinIdentity(faceCfg, 0),
+		"recently active character namespace satisfies PreSkin activity guard");
+
+	// 3. Auto-linkage on load: a namespaced v3 mod with cs_preskin_output_resource=
+	//    ResourceCharBody_SkinnedOut automatically links its draw override referencing
+	//    ResourceCharBody_IB to that producer tag and links non-PreSkin Face to namespace activity.
+	const auto tempDir = std::filesystem::temp_directory_path() / L"pb_preskin_vb0_guard_test";
+	std::filesystem::create_directories(tempDir);
+	const auto rootIniPath = tempDir / L"d3dx.ini";
+	const auto modIniPath = tempDir / L"char_mod.ini";
+	{
+		std::ofstream rootIni(rootIniPath);
+		rootIni << "[Include]\ninclude = char_mod.ini\n";
+		std::ofstream ini(modIniPath);
+		ini << "namespace = TestCharGuard\n"
+			<< "[TextureOverrideBodyPreSkin]\n"
+			<< "hash = 11223344\n"
+			<< "cs_hash = 0123456789abcdef\n"
+			<< "cs_preskin_command_list = CommandListRunPreSkin\n"
+			<< "cs_preskin_output_resource = ResourceCharBody_SkinnedOut\n"
+			<< "[TextureOverrideBodyDraw]\n"
+			<< "hash = 55667788\n"
+			<< "match_first_index = 0\n"
+			<< "ib = ResourceCharBody_IB\n"
+			<< "[TextureOverrideFaceDraw]\n"
+			<< "hash = 99aabbcc\n"
+			<< "ps-t3 = ResourceCharFace\n"
+			<< "[CommandListRunPreSkin]\n"
+			<< "[ResourceCharBody_SkinnedOut]\n"
+			<< "[ResourceCharBody_IB]\n"
+			<< "[ResourceCharFace]\n";
+	}
+	bool warned = false;
+	Require(DX12ModRuntimeLoad(rootIniPath.c_str(), nullptr, &warned), "load namespaced PreSkin guard fixture");
+	std::error_code ec;
+	std::filesystem::remove_all(tempDir, ec);
+
+	const auto preSkinIt = gTextureOverrides.find(0x11223344u);
+	const auto bodyDrawIt = gTextureOverrides.find(0x55667788u);
+	const auto faceDrawIt = gTextureOverrides.find(0x99aabbccu);
+	const Bunny::TextureOverrideConfig *bodyPreSkin =
+		(preSkinIt != gTextureOverrides.end() && !preSkinIt->second.empty()) ? &preSkinIt->second.front() : nullptr;
+	const Bunny::TextureOverrideConfig *bodyDraw =
+		(bodyDrawIt != gTextureOverrides.end() && !bodyDrawIt->second.empty()) ? &bodyDrawIt->second.front() : nullptr;
+	const Bunny::TextureOverrideConfig *faceDraw =
+		(faceDrawIt != gTextureOverrides.end() && !faceDrawIt->second.empty()) ? &faceDrawIt->second.front() : nullptr;
+	Require(bodyPreSkin != nullptr && bodyDraw != nullptr && faceDraw != nullptr,
+		"all three fixture TextureOverride sections loaded");
+	Require(bodyPreSkin->preSkinOutputProducerTag != 0 && bodyPreSkin->preSkinNamespaceIndex >= 0,
+		"PreSkin producer receives non-zero producer tag and valid namespace index");
+	Require(bodyDraw->hasMatchPreSkinOutput &&
+		bodyDraw->matchPreSkinOutputTag == bodyPreSkin->preSkinOutputProducerTag,
+		"draw override referencing ResourceCharBody_IB auto-links to ResourceCharBody_SkinnedOut producer tag");
+	Require(!faceDraw->hasMatchPreSkinOutput &&
+		faceDraw->matchNamespacePreSkinIndex == bodyPreSkin->preSkinNamespaceIndex,
+		"non-PreSkin Face section auto-links to namespace PreSkin activity window");
+	Require(!DX12ModTextureOverrideMatchesPreSkinIdentity(*bodyDraw, 0) &&
+		DX12ModTextureOverrideMatchesPreSkinIdentity(*bodyDraw, bodyPreSkin->preSkinOutputProducerTag),
+		"auto-linked draw override rejects unskinned world draws and accepts matching PreSkin vb0");
+	Require(!DX12ModTextureOverrideMatchesPreSkinIdentity(*faceDraw, 0),
+		"auto-linked Face section rejects draws while namespace PreSkin is inactive");
+	DX12ModMarkNamespacePreSkinActive(bodyPreSkin->preSkinNamespaceIndex, DX12RuntimeState::GetPresentCount());
+	Require(DX12ModTextureOverrideMatchesPreSkinIdentity(*faceDraw, 0),
+		"auto-linked Face section accepts draws once namespace PreSkin runs");
+	puts("PASS DX12 PreSkin VB0 identity and namespace activity guard");
+}
+
 int main(int argc, char **argv)
 {
 	try {
@@ -15121,6 +15216,10 @@ int main(int argc, char **argv)
 		}
 		if (argc == 2 && !strcmp(argv[1], "--shader-regex-runtime")) {
 			TestShaderRegexExclusions();
+			return 0;
+		}
+		if (argc == 2 && !strcmp(argv[1], "--preskin-vb0-identity-guard")) {
+			TestPreSkinVb0IdentityGuard();
 			return 0;
 		}
 		if (argc == 3 && !strcmp(argv[1], "--yixuan-hair-config")) {

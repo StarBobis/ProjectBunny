@@ -1761,6 +1761,11 @@ public:
 		}
 		if (!hasStaticReplacements && !mayRedirectPreSkin) {
 			DX12_PROF_COUNT("Rm.IaBindFastPath");
+			if (startSlot == 0 && count > 0 && runtimeState &&
+				runtimeState->ia.vb0PreSkinProducerTag != 0) [[unlikely]] {
+				runtimeState->ia.vb0PreSkinProducerTag = 0;
+				DX12CommandListRuntime::BumpIaEpoch(runtimeState);
+			}
 			bool changed = false;
 			{
 				DX12_PROF_STAGE_SCOPE(IaBindCapture);
@@ -1800,6 +1805,7 @@ public:
 			mayRedirectPreSkin =
 				DX12WrapperRuntimeUtils::PreSkinRedirectPossible(activeViews, count);
 		}
+		uint64_t vb0PreSkinProducerTag = 0;
 		if (activeViews == views || activeViews == staticRedirectedViews) {
 			DX12_PROF_STAGE_SCOPE(IaBindPreSkinRedirect);
 			if (mayRedirectPreSkin) {
@@ -1812,12 +1818,18 @@ public:
 					    preSkinInput,
 					    preSkinOutput,
 					    D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT,
-					    runtimeState ? &runtimeState->ia : nullptr)) {
+					    runtimeState ? &runtimeState->ia : nullptr,
+					    (startSlot == 0 && count > 0) ? &vb0PreSkinProducerTag : nullptr)) {
 					activeViews = preSkinOutput;
 				}
 			} else {
 				DX12_PROF_COUNT("Rm.IaPreSkinRedirectGated");
 			}
+		}
+		if (startSlot == 0 && count > 0 && runtimeState &&
+			runtimeState->ia.vb0PreSkinProducerTag != vb0PreSkinProducerTag) {
+			runtimeState->ia.vb0PreSkinProducerTag = vb0PreSkinProducerTag;
+			DX12CommandListRuntime::BumpIaEpoch(runtimeState);
 		}
 		bool changed = false;
 		{

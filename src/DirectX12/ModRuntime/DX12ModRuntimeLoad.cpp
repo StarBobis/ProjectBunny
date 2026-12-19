@@ -4543,6 +4543,132 @@ bool DX12ModRuntimeLoad(
 			CommandListHasRuntimeEffect(
 				L"Present", commandLists, &commandListRuntimeEffect, &visiting);
 	}
+	{
+		// Metadata-only IA hashes (DX12HashIaBufferContentView) collide across any
+		// two R16_UINT index buffers of equal byte width (e.g. a character accessory
+		// and a world pillar or another character's pendant). Auto-link every
+		// graphics IA TextureOverride inside a namespaced mod to its producing
+		// native PreSkin output (per-draw vb0 identity) or to its namespace's
+		// PreSkin activity (for Face/EyeBrows/PureSkip sections without a PreSkin).
+		DX12ModResetPreSkinNamespaceActivity();
+		std::unordered_map<std::wstring, int32_t> nsToIndex;
+		std::unordered_map<std::wstring, std::unordered_map<std::wstring, std::unordered_set<uint64_t>>> nsPrefixToTags;
+		auto normalizeResourceLower = [](const std::wstring &raw) -> std::wstring {
+			if (raw.empty())
+				return {};
+			return Bunny::IniDocumentText::ToLower(DX12ComputeResourceRef::Capture(raw).name);
+		};
+		for (auto &bucket : textureOverrides) {
+			for (auto &config : bucket.second) {
+				if (config.nativePreSkinOutputResource.empty())
+					continue;
+				const std::wstring outLower = normalizeResourceLower(config.nativePreSkinOutputResource);
+				const uint64_t tag = DX12HashPreSkinResourceTag(outLower);
+				config.preSkinOutputProducerTag = tag;
+				if (config.iniNamespace.empty())
+					continue;
+				const std::wstring nsLower = Bunny::IniDocumentText::ToLower(config.iniNamespace);
+				auto itNs = nsToIndex.find(nsLower);
+				int32_t nsIdx = -1;
+				if (itNs != nsToIndex.end()) {
+					nsIdx = itNs->second;
+				} else if (nsToIndex.size() < kMaxPreSkinNamespaces) {
+					nsIdx = static_cast<int32_t>(nsToIndex.size());
+					nsToIndex.emplace(nsLower, nsIdx);
+				}
+				config.preSkinNamespaceIndex = nsIdx;
+				static constexpr std::wstring_view kSkinnedSuffix = L"_skinnedout";
+				if (outLower.size() > kSkinnedSuffix.size() &&
+					outLower.compare(outLower.size() - kSkinnedSuffix.size(), kSkinnedSuffix.size(), kSkinnedSuffix) == 0) {
+					const std::wstring prefix = outLower.substr(0, outLower.size() - kSkinnedSuffix.size()) + L"_";
+					nsPrefixToTags[nsLower][prefix].insert(tag);
+				}
+			}
+		}
+		std::unordered_map<std::wstring, uint64_t> sectionDirectTag;
+		std::unordered_map<std::wstring, std::unordered_map<uint32_t, std::unordered_set<uint64_t>>> nsHashToTags;
+		auto collectMatchedTags = [&](const std::wstring &nsLower, const Bunny::TextureOverrideConfig &config,
+			std::unordered_set<uint64_t> *matchedTags) {
+			auto prefIt = nsPrefixToTags.find(nsLower);
+			if (prefIt == nsPrefixToTags.end())
+				return;
+			auto testRes = [&](const std::wstring &resName) {
+				const std::wstring resLower = normalizeResourceLower(resName);
+				if (resLower.empty())
+					return;
+				for (const auto &[prefix, tags] : prefIt->second) {
+					if (resLower.size() > prefix.size() &&
+						resLower.compare(0, prefix.size(), prefix) == 0) {
+						matchedTags->insert(tags.begin(), tags.end());
+					}
+				}
+			};
+			testRes(config.indexBufferResource);
+			for (const auto &[slot, resName] : config.vertexBufferResources) {
+				if (slot != 0)
+					testRes(resName);
+			}
+			for (const auto &action : config.actions) {
+				if (!action.resource.empty() &&
+					(action.target.kind == Bunny::CommandListTargetKind::IndexBuffer ||
+						(action.target.kind == Bunny::CommandListTargetKind::VertexBuffer && action.target.slot != 0))) {
+					testRes(action.resource);
+				}
+			}
+		};
+		for (const auto &bucket : textureOverrides) {
+			for (const auto &config : bucket.second) {
+				if (config.hasCsHash || config.hash == 0 || config.iniNamespace.empty())
+					continue;
+				if (config.vertexBufferResources.find(0) != config.vertexBufferResources.end())
+					continue;
+				const std::wstring nsLower = Bunny::IniDocumentText::ToLower(config.iniNamespace);
+				if (nsToIndex.find(nsLower) == nsToIndex.end())
+					continue;
+				std::unordered_set<uint64_t> matchedTags;
+				collectMatchedTags(nsLower, config, &matchedTags);
+				if (matchedTags.size() == 1) {
+					const uint64_t tag = *matchedTags.begin();
+					sectionDirectTag[config.section] = tag;
+					nsHashToTags[nsLower][config.hash].insert(tag);
+				}
+			}
+		}
+		for (auto &bucket : textureOverrides) {
+			for (auto &config : bucket.second) {
+				if (config.hasCsHash)
+					continue;
+				if (config.hasMatchPreSkinOutput && !config.matchPreSkinOutputResource.empty()) {
+					config.matchPreSkinOutputTag = DX12HashPreSkinResourceTag(
+						normalizeResourceLower(config.matchPreSkinOutputResource));
+					continue;
+				}
+				if (config.hash == 0 || config.iniNamespace.empty())
+					continue;
+				if (config.vertexBufferResources.find(0) != config.vertexBufferResources.end())
+					continue;
+				const std::wstring nsLower = Bunny::IniDocumentText::ToLower(config.iniNamespace);
+				auto nsIt = nsToIndex.find(nsLower);
+				if (nsIt == nsToIndex.end())
+					continue;
+				if (auto secIt = sectionDirectTag.find(config.section); secIt != sectionDirectTag.end()) {
+					config.hasMatchPreSkinOutput = true;
+					config.matchPreSkinOutputTag = secIt->second;
+					continue;
+				}
+				auto hMapIt = nsHashToTags.find(nsLower);
+				if (hMapIt != nsHashToTags.end()) {
+					auto hIt = hMapIt->second.find(config.hash);
+					if (hIt != hMapIt->second.end() && hIt->second.size() == 1) {
+						config.hasMatchPreSkinOutput = true;
+						config.matchPreSkinOutputTag = *hIt->second.begin();
+						continue;
+					}
+				}
+				config.matchNamespacePreSkinIndex = nsIt->second;
+			}
+		}
+	}
 	BuildDx12TextureOverrideSectionIds(
 		textureOverrides, &textureOverrideSectionIds);
 	BuildDx12IaTextureOverrideIndex(

@@ -1517,6 +1517,7 @@ bool DX12CommandListRuntime::BuildIaHashStateForTargetsCached(
 		indexCount,
 		&filteredTargetPlan);
 
+	state->vb0PreSkinProducerTag = ia->vb0PreSkinProducerTag;
 	if (filteredTargetPlan.RequiresIndexBuffer(indexed) && ia->hasIndexBuffer) {
 		const bool requireIndexHash =
 			filteredTargetPlan.RequiresIndexBufferHash(indexed) &&
@@ -1576,6 +1577,7 @@ DX12IaHashStateCacheKey DX12CommandListRuntime::BuildIaHashStateCacheKeyForTarge
 	key.firstVertex = firstVertex;
 	key.firstIndex = firstIndex;
 	key.baseVertex = baseVertex;
+	key.vb0PreSkinProducerTag = ia.vb0PreSkinProducerTag;
 	key.iaViewFingerprint = 0x84222325a9582d75ull;
 	auto combineResolvedObservation = [&key](
 		const DX12BufferResourceSummary &summary, UINT64 salt) {
