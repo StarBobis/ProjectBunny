@@ -2215,7 +2215,7 @@ BuildDx12CommandExecutionRuntimeSnapshot(
 		std::sort(rules.begin(), rules.end(), [](const DX12TriggeredTextureOverride &left, const DX12TriggeredTextureOverride &right) {
 			if (left.config->matchPriority != right.config->matchPriority)
 				return left.config->matchPriority < right.config->matchPriority;
-			return _wcsicmp(left.config->section.c_str(), right.config->section.c_str()) < 0;
+			return left.config->section < right.config->section;
 		});
 	}
 	for (const auto &item : compiledCommandListPlans) {

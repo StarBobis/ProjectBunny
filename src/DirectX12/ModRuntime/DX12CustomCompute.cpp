@@ -8442,7 +8442,7 @@ static float MatchResourceTextureFilterValue(const DX12CommandExecutionRuntimeSn
 			return bool(left.dimensions);
 		if (left.matchPriority != right.matchPriority)
 			return left.matchPriority > right.matchPriority;
-		return _wcsicmp(left.section.c_str(), right.section.c_str()) > 0;
+		return left.section > right.section;
 	};
 	Bunny::TextureMatchViewContext viewCtx{};
 	viewCtx.extraBindFlags |= extraBindFlags;

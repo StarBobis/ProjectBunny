@@ -9570,8 +9570,8 @@ void TestH726UavBytesAndTieBreakerParity(ID3D12Device *device)
 			<< "match_uav_bytes = 32\n"
 			<< "filter_index = 32\n"
 			<< "$tbl_uav_ok = $tbl_uav_ok + 1\n"
-			// Case-insensitive tie-breaker on fuzzy Texture2D (same match_priority=0):
-			// ASCII 'Z'(90) < 'a'(97), but case-insensitively 'a' < 'Z' so _a runs first, _Z runs last!
+			// DX11 TextureOverrideLess tie-breaker (std::wstring operator<) on fuzzy Texture2D (same match_priority=0):
+			// Code-point order 'Z'(90) < 'a'(97), so _Z runs first and _a runs last and wins filter_index.
 			<< "[TextureOverrideTexTie_Z]\n"
 			<< "match_type = Texture2D\n"
 			<< "match_width = 4\n"
@@ -9645,10 +9645,10 @@ void TestH726UavBytesAndTieBreakerParity(ID3D12Device *device)
 		"H7-26 exact-hash match_uav_bytes matched 64B root UAV and rejected 32B rule");
 	H7Require(getG(L"$tbl_uav_ok") == 1.0 && getG(L"$tbl_uav_wrong") == 0.0 && getG(L"$tbl_uav_filter") == 32.0,
 		"H7-26 exact-hash match_uav_bytes matched 32B descriptor UAV and filter_index=32");
-	H7Require(getG(L"$tex_tie_seq") == 21.0 && getG(L"$tex_tie_filter") == 11.0,
-		"H7-26 case-insensitive tie-breaker ordered TexTie_a before TexTie_Z (seq=21, filter=11)");
-	H7Require(getG(L"$ib_tie_seq") == 43.0 && getG(L"$ib_tie_filter") == 33.0,
-		"H7-26 case-insensitive tie-breaker ordered IbTie_a before IbTie_Z (seq=43, filter=33)");
+	H7Require(getG(L"$tex_tie_seq") == 12.0 && getG(L"$tex_tie_filter") == 22.0,
+		"H7-26 DX11 TextureOverrideLess tie-breaker ordered TexTie_Z before TexTie_a (seq=12, filter=22)");
+	H7Require(getG(L"$ib_tie_seq") == 34.0 && getG(L"$ib_tie_filter") == 44.0,
+		"H7-26 DX11 TextureOverrideLess tie-breaker ordered IbTie_Z before IbTie_a (seq=34, filter=44)");
 
 	ctx.DumpDebugMessages();
 	H7Require(ctx.debugErrorCount == 0, "H7-26 WARP uav bytes & tie-breaker test had 0 debug errors");

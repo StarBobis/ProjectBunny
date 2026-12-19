@@ -2426,7 +2426,7 @@ public:
 				return !a->dimensions;
 			if (a->matchPriority != b->matchPriority)
 				return a->matchPriority < b->matchPriority;
-			return _wcsicmp(a->section.c_str(), b->section.c_str()) < 0;
+			return a->section < b->section;
 		});
 		for (const auto *cfg : foundConfigs) {
 			DX12TextureOverrideMatch m;

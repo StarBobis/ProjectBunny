@@ -335,10 +335,8 @@ void BuildDx12IaTextureOverrideIndex(
 						  return left.config != nullptr;
 					  if (left.config->matchPriority != right.config->matchPriority)
 						  return left.config->matchPriority < right.config->matchPriority;
-					  const std::wstring leftSection = Bunny::IniDocumentText::ToLower(left.config->section);
-					  const std::wstring rightSection = Bunny::IniDocumentText::ToLower(right.config->section);
-					  if (leftSection != rightSection)
-						  return leftSection < rightSection;
+					  if (left.config->section != right.config->section)
+						  return left.config->section < right.config->section;
 					  return left.order < right.order;
 				  });
 	};
@@ -1782,10 +1780,8 @@ void SortTextureOverrideMatches(
 				return !lhs.config->dimensions;
 			if (lhs.config->matchPriority != rhs.config->matchPriority)
 				return lhs.config->matchPriority < rhs.config->matchPriority;
-			if (LowerSectionLess(lhs.config->section, rhs.config->section))
-				return true;
-			if (LowerSectionLess(rhs.config->section, lhs.config->section))
-				return false;
+			if (lhs.config->section != rhs.config->section)
+				return lhs.config->section < rhs.config->section;
 			return lhs.matchedHash > rhs.matchedHash;
 		});
 }
@@ -2487,7 +2483,7 @@ float DX12TextureFilterQuery::Resolved(const std::vector<DX12ResolvedGraphicsSrv
 			return bool(left.dimensions);
 		if (left.matchPriority != right.matchPriority)
 			return left.matchPriority > right.matchPriority;
-		return _wcsicmp(left.section.c_str(), right.section.c_str()) > 0;
+		return left.section > right.section;
 	};
 	const Bunny::TextureOverrideConfig *selected = nullptr;
 	for (const auto &match : matches) {

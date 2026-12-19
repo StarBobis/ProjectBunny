@@ -4432,8 +4432,7 @@ bool DX12ModRuntimeLoad(
 			[](const auto &lhs, const auto &rhs) {
 				if (lhs->config->matchPriority != rhs->config->matchPriority)
 					return lhs->config->matchPriority < rhs->config->matchPriority;
-				return Bunny::IniDocumentText::ToLower(lhs->config->section) <
-					Bunny::IniDocumentText::ToLower(rhs->config->section);
+				return lhs->config->section < rhs->config->section;
 			});
 	};
 	sortCreationRules(creationTable->rules);
