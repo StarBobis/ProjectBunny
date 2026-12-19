@@ -53,6 +53,9 @@ bool DX12ClearCommandTarget(ID3D12Device *device, ID3D12GraphicsCommandList *com
 	const DX12ModIaReplacement *activeReplacement = nullptr,
 	const DX12ModIaReplacement::StreamOutputOverrideState *activeSoOverride = nullptr);
 
+bool DX12LookupNamedBufferSnapshot(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
+	const std::wstring &name, const DX12CustomComputeSession *session, DX12ComputeBufferSnapshot &outSnapshot);
+
 void DX12ApplyFilterReferenceAction(
 	const std::wstring &destName, const std::wstring &srcName, const std::wstring &iniNamespace);
 bool DX12ResolveTextureMatchMetadata(
@@ -6441,6 +6444,102 @@ public:
 		observedDynamicCommandState = true;
 	}
 
+	bool RunMatchedTextureOverrides(
+		const std::vector<DX12TextureOverrideMatch> &matches,
+		int depth,
+		bool includePost,
+		bool explicitPostBoth)
+	{
+		if (matches.empty())
+			return true;
+		if (explicitPostBoth) {
+			BoolScope suppressQueue(&mSuppressQueuedTextureOverridePost, true);
+			std::vector<std::unordered_map<std::wstring, double>> perMatchLocals(matches.size());
+			for (size_t mi = 0; mi < matches.size(); ++mi) {
+				if (!RunTextureOverride(matches[mi], depth + 1, false, false, nullptr, &perMatchLocals[mi]))
+					return false;
+			}
+			for (size_t mi = 0; mi < matches.size(); ++mi) {
+				if (!RunTextureOverride(matches[mi], depth + 1, true, true, &perMatchLocals[mi], nullptr))
+					return false;
+			}
+			return true;
+		}
+		for (const auto &match : matches) {
+			if (!RunTextureOverride(match, depth + 1, includePost, includePost))
+				return false;
+		}
+		return true;
+	}
+
+	bool RunCheckTextureOverrideForNamedResource(
+		const std::wstring &rawName,
+		int depth,
+		bool includePost,
+		bool explicitPostBoth)
+	{
+		const std::wstring stripped = ResolveLocalResourceAlias(
+			Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(rawName));
+		if (stripped.empty() || MigotoIniCommandListUtils::EqualsI(stripped, L"null"))
+			return true;
+		const std::wstring resolved = gResourceAliases.HasAny() ? gResourceAliases.Resolve(stripped) : stripped;
+		Microsoft::WRL::ComPtr<ID3D12Resource> targetRes;
+		DX12DescriptorSummary summary{};
+		const DX12DescriptorSummary *summaryPtr = nullptr;
+		uint32_t hash = 0;
+		std::shared_ptr<const DX12TextureView> texView;
+		if (DX12DrawTextureCaptureUtils::ReadNamedView(mDevice, mCommandList, mComputeSession.get(), resolved, texView) ==
+			DX12NamedTextureResult::Resolved && texView && texView->resource) {
+			targetRes = texView->resource;
+			summary.resource = targetRes.Get();
+			summary.hasResourceDesc = true;
+			summary.resourceDesc = targetRes->GetDesc();
+			summary.viewFormat = static_cast<UINT>(texView->desc.Format);
+			summaryPtr = &summary;
+		} else {
+			DX12ComputeBufferSnapshot bufSnap;
+			if (DX12LookupNamedBufferSnapshot(mDevice, mCommandList, resolved, mComputeSession.get(), bufSnap) &&
+				bufSnap.resource) {
+				targetRes = bufSnap.resource;
+				summary.resource = targetRes.Get();
+				summary.hasResourceDesc = true;
+				summary.resourceDesc = targetRes->GetDesc();
+				summary.viewFormat = static_cast<UINT>(bufSnap.format);
+				summary.structureByteStride = bufSnap.structureStride ? bufSnap.structureStride : bufSnap.stride;
+				summary.bufferViewOffset = bufSnap.resourceOffset;
+				summary.bufferViewBytes = bufSnap.byteWidth;
+				summaryPtr = &summary;
+			}
+			if (!targetRes) {
+				if (const auto loaded = EnsureLoadedResourceForPreSkin(mDevice, resolved); loaded && loaded->resource) {
+					targetRes = loaded->uavResource ? loaded->uavResource : loaded->resource;
+					summary.resource = targetRes.Get();
+					summary.hasResourceDesc = true;
+					summary.resourceDesc = targetRes->GetDesc();
+					summary.viewFormat = static_cast<UINT>(loaded->format);
+					summary.structureByteStride = loaded->structureStride ? loaded->structureStride : loaded->stride;
+					summaryPtr = &summary;
+				}
+			}
+		}
+		if (!targetRes)
+			return true;
+		if (summary.hasResourceDesc && summary.resourceDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+			const UINT64 queryBytes = summary.bufferViewBytes ? summary.bufferViewBytes : summary.resourceDesc.Width;
+			const D3D12_GPU_VIRTUAL_ADDRESS va = targetRes->GetGPUVirtualAddress() + summary.bufferViewOffset;
+			DX12BufferResourceSummary bufSummary{};
+			if (va && DX12ResolveBufferResourceByGpuVa(va,
+					static_cast<UINT>((std::min)(queryBytes, UINT64{UINT_MAX})), &bufSummary)) {
+				hash = DX12HashBufferResourceView(&bufSummary, va,
+					static_cast<UINT>((std::min)(queryBytes, UINT64{UINT_MAX})));
+			}
+		}
+		std::vector<DX12TextureOverrideMatch> matches;
+		if (!MatchTextureOverridesForResource(targetRes.Get(), summaryPtr, hash, &matches) || matches.empty())
+			return true;
+		return RunMatchedTextureOverrides(matches, depth, includePost, explicitPostBoth);
+	}
+
 	bool RunCheckTextureOverrideAction(
 		const Bunny::CommandListAction &action,
 		int depth,
@@ -6449,83 +6548,28 @@ public:
 	{
 		observedDynamicCommandState |= action.target.HasDynamicTarget();
 		if (action.target.kind == Bunny::CommandListTargetKind::NamedResource) {
-			const std::wstring stripped = ResolveLocalResourceAlias(
-				Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(action.resource));
-			if (stripped.empty() || MigotoIniCommandListUtils::EqualsI(stripped, L"null"))
-				return true;
-			const std::wstring resolved = gResourceAliases.HasAny() ? gResourceAliases.Resolve(stripped) : stripped;
-			Microsoft::WRL::ComPtr<ID3D12Resource> targetRes;
-			DX12DescriptorSummary summary{};
-			const DX12DescriptorSummary *summaryPtr = nullptr;
-			uint32_t hash = 0;
-			std::shared_ptr<const DX12TextureView> texView;
-			if (DX12DrawTextureCaptureUtils::ReadNamedView(mDevice, mCommandList, mComputeSession.get(), resolved, texView) ==
-				DX12NamedTextureResult::Resolved && texView && texView->resource) {
-				targetRes = texView->resource;
-				summary.resource = targetRes.Get();
-				summary.hasResourceDesc = true;
-				summary.resourceDesc = targetRes->GetDesc();
-				summary.viewFormat = static_cast<UINT>(texView->desc.Format);
-				summaryPtr = &summary;
-			} else {
-				const auto key = Bunny::IniDocumentText::ToLower(resolved);
-				if (mComputeSession) {
-					if (const auto it = mComputeSession->snapshots.find(key); it != mComputeSession->snapshots.end() && it->second.resource) {
-						targetRes = it->second.resource;
-						summary.resource = targetRes.Get();
-						summary.hasResourceDesc = true;
-						summary.resourceDesc = targetRes->GetDesc();
-						summary.viewFormat = static_cast<UINT>(it->second.format);
-						summary.structureByteStride = it->second.structureStride ? it->second.structureStride : it->second.stride;
-						summaryPtr = &summary;
-					}
-				}
-				if (!targetRes) {
-					if (const auto loaded = EnsureLoadedResourceForPreSkin(mDevice, resolved); loaded && loaded->resource) {
-						targetRes = loaded->uavResource ? loaded->uavResource : loaded->resource;
-						summary.resource = targetRes.Get();
-						summary.hasResourceDesc = true;
-						summary.resourceDesc = targetRes->GetDesc();
-						summary.viewFormat = static_cast<UINT>(loaded->format);
-						summary.structureByteStride = loaded->structureStride ? loaded->structureStride : loaded->stride;
-						summaryPtr = &summary;
-					}
-				}
-			}
-			if (!targetRes)
-				return true;
-			if (summary.hasResourceDesc && summary.resourceDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-				DX12BufferResourceSummary bufSummary{};
-				if (DX12ResolveBufferResourceByGpuVa(targetRes->GetGPUVirtualAddress(),
-						static_cast<UINT>((std::min)(summary.resourceDesc.Width, UINT64{UINT_MAX})), &bufSummary)) {
-					hash = DX12HashBufferResourceView(&bufSummary, targetRes->GetGPUVirtualAddress(),
-						static_cast<UINT>((std::min)(summary.resourceDesc.Width, UINT64{UINT_MAX})));
-				}
-			}
-			std::vector<DX12TextureOverrideMatch> matches;
-			if (!MatchTextureOverridesForResource(targetRes.Get(), summaryPtr, hash, &matches) || matches.empty())
-				return true;
-			if (explicitPostBoth) {
-				BoolScope suppressQueue(&mSuppressQueuedTextureOverridePost, true);
-				std::vector<std::unordered_map<std::wstring, double>> perMatchLocals(matches.size());
-				for (size_t mi = 0; mi < matches.size(); ++mi) {
-					if (!RunTextureOverride(matches[mi], depth + 1, false, false, nullptr, &perMatchLocals[mi]))
-						return false;
-				}
-				for (size_t mi = 0; mi < matches.size(); ++mi) {
-					if (!RunTextureOverride(matches[mi], depth + 1, true, true, &perMatchLocals[mi], nullptr))
-						return false;
-				}
-			} else {
-				for (const auto &match : matches) {
-					if (!RunTextureOverride(match, depth + 1, includePost, includePost))
-						return false;
-				}
-			}
-			return true;
+			return RunCheckTextureOverrideForNamedResource(action.resource, depth, includePost, explicitPostBoth);
 		}
 		if (action.target.kind == Bunny::CommandListTargetKind::PoolRange && action.poolReference) {
 			const auto &op = action.poolReference->source;
+			if (DX12IsGeneralResourcePool(op, mReloadGeneration)) {
+				if (!op.rangeEnd.empty()) {
+					std::vector<std::wstring> slotNames;
+					if (!DX12ResolveGeneralPoolRangeNames(op, action.iniNamespace, mVm, mReloadGeneration, false, slotNames))
+						return true;
+					for (const std::wstring &slotName : slotNames) {
+						if (!slotName.empty() && !RunCheckTextureOverrideForNamedResource(slotName, depth, includePost, explicitPostBoth))
+							return false;
+					}
+					return true;
+				}
+				std::wstring slotName;
+				if (DX12ResolveGeneralPoolSlotName(op, action.iniNamespace, mVm, mReloadGeneration, false, false, slotName) &&
+					!slotName.empty()) {
+					return RunCheckTextureOverrideForNamedResource(slotName, depth, includePost, explicitPostBoth);
+				}
+				return true;
+			}
 			std::vector<std::shared_ptr<const DX12TextureView>> views;
 			if (!op.rangeEnd.empty()) {
 				if (!ReadPoolRangeTextureViews(op, action.iniNamespace, views))
@@ -6539,18 +6583,16 @@ public:
 			for (const auto &v : views) {
 				if (!v || !v->resource)
 					continue;
+				DX12DescriptorSummary summary{};
+				summary.resource = v->resource.Get();
+				summary.hasResourceDesc = true;
+				summary.resourceDesc = v->resource->GetDesc();
+				summary.viewFormat = static_cast<UINT>(v->desc.Format);
 				std::vector<DX12TextureOverrideMatch> matches;
-				if (!MatchTextureOverridesForResource(v->resource.Get(), nullptr, 0, &matches))
+				if (!MatchTextureOverridesForResource(v->resource.Get(), &summary, 0, &matches) || matches.empty())
 					continue;
-				for (const auto &match : matches) {
-					if (explicitPostBoth) {
-						if (!RunTextureOverride(match, depth + 1, false, false) ||
-						    !RunTextureOverride(match, depth + 1, true, true))
-							return false;
-					} else if (!RunTextureOverride(match, depth + 1, includePost, includePost)) {
-						return false;
-					}
-				}
+				if (!RunMatchedTextureOverrides(matches, depth, includePost, explicitPostBoth))
+					return false;
 			}
 			return true;
 		}

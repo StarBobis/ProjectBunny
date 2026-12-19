@@ -4903,6 +4903,23 @@ static bool RecordRegionSnapshot(ID3D12Device *device, ID3D12GraphicsCommandList
 		session, recording, admission, destinationBytes, copyDesc);
 }
 
+bool DX12LookupNamedBufferSnapshot(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
+	const std::wstring &name, const DX12CustomComputeSession *session, DX12ComputeBufferSnapshot &outSnapshot)
+{
+	outSnapshot = {};
+	if (!device || name.empty())
+		return false;
+	auto *native = commandList ?
+		static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(commandList)) : nullptr;
+	DX12ComputeBufferSnapshot frame;
+	const auto *found = FindInputBufferSnapshot(
+		device, native ? RecordingSnapshots(native, false) : nullptr, SnapshotKey(name), session, frame);
+	if (!found || !found->resource)
+		return false;
+	outSnapshot = *found;
+	return true;
+}
+
 void DX12ClearPersistentCopyBuffers()
 {
 	persistentCopyBuffers.Clear();

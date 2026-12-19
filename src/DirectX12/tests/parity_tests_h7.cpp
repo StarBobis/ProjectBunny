@@ -9185,6 +9185,195 @@ void TestH720DenyCpuReadExpandRegionParity(ID3D12Device *device)
 	std::printf("PASS parity-h7-20-deny-cpu-read-expand-region-f10-and-1d3d\n");
 }
 
+void TestH725PoolCheckTextureOverrideParity(ID3D12Device *device)
+{
+	H7GpuContext ctx(device);
+	std::error_code ec;
+	const auto dir = std::filesystem::temp_directory_path() / "pb_dx12_h7_25_pool_cto";
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	// Simple graphics PSO to trigger ShaderOverride.
+	D3D12_ROOT_SIGNATURE_DESC rsDesc{ 0, nullptr, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+	ComPtr<ID3DBlob> rsBlob, errBlob;
+	H7CheckHr(D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, &errBlob), "H7-25 RS");
+	ComPtr<ID3D12RootSignature> gfxRs;
+	H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(), IID_PPV_ARGS(&gfxRs)), "H7-25 create RS");
+
+	auto vsBlob = CompileH7Shader(
+		"float4 main(uint id : SV_VertexID) : SV_Position {\n"
+		"  float2 p = float2((id << 1) & 2, id & 2);\n"
+		"  return float4(p * 2.0 - 1.0, 0.0, 1.0);\n"
+		"}\n", "main", "vs_5_0");
+	auto psBlob = CompileH7Shader("float4 main() : SV_Target { return float4(1,0,0,1); }\n", "main", "ps_5_0");
+
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC gpd{};
+	gpd.pRootSignature = gfxRs.Get();
+	gpd.VS = { vsBlob->GetBufferPointer(), vsBlob->GetBufferSize() };
+	gpd.PS = { psBlob->GetBufferPointer(), psBlob->GetBufferSize() };
+	gpd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+	gpd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+	gpd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+	gpd.SampleMask = UINT_MAX;
+	gpd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+	gpd.NumRenderTargets = 1;
+	gpd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+	gpd.SampleDesc.Count = 1;
+	ComPtr<ID3D12PipelineState> psoGfx;
+	H7CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&gpd, IID_PPV_ARGS(&psoGfx)), "H7-25 PSO");
+	DX12PsoShaderInfo infoGfx{};
+	H7Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(psoGfx.Get()), &infoGfx) && infoGfx.ps, "H7-25 ps hash");
+
+	auto rt = CreateH7Texture2D(ctx.wrappedDevice.Get(), 4, 4, DXGI_FORMAT_R8G8B8A8_UNORM,
+		D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+	D3D12_DESCRIPTOR_HEAP_DESC rtvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	ComPtr<ID3D12DescriptorHeap> rtvHeap;
+	H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHd, IID_PPV_ARGS(&rtvHeap)), "H7-25 rtv heap");
+	const auto rtvH = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+	ctx.wrappedDevice->CreateRenderTargetView(rt.Get(), nullptr, rtvH);
+
+	// Write a small 4x4 RGBA8 DDS file for the FileTexturePool slot (tests viewFormat on FileTexturePool).
+	{
+		const std::array<uint8_t, 4> px = { 255, 128, 64, 255 };
+		std::vector<uint8_t> dds(128 + 4 * 4 * 4, 0);
+		dds[0] = 'D'; dds[1] = 'D'; dds[2] = 'S'; dds[3] = ' ';
+		auto putU32 = [&](size_t off, uint32_t v) { std::memcpy(dds.data() + off, &v, 4); };
+		putU32(4, 124);         // dwSize
+		putU32(8, 0x1007);      // DDSD_CAPS | HEIGHT | WIDTH | PIXELFORMAT
+		putU32(12, 4);          // height
+		putU32(16, 4);          // width
+		putU32(28, 1);          // mipCount
+		putU32(76, 32);         // pf.dwSize
+		putU32(80, 0x41);       // DDPF_RGB | DDPF_ALPHAPIXELS
+		putU32(88, 32);         // RGBBitCount
+		putU32(92, 0x000000FF); // R mask
+		putU32(96, 0x0000FF00); // G mask
+		putU32(100, 0x00FF0000);// B mask
+		putU32(104, 0xFF000000);// A mask
+		putU32(108, 0x1000);    // DDSCAPS_TEXTURE
+		for (size_t i = 0; i < 16; ++i)
+			std::memcpy(dds.data() + 128 + i * 4, px.data(), 4);
+		std::ofstream ofs(dir / L"tex0.dds", std::ios::binary);
+		ofs.write(reinterpret_cast<const char *>(dds.data()), static_cast<std::streamsize>(dds.size()));
+	}
+
+	const auto iniPath = dir / L"d3dx.ini";
+	{
+		std::ostringstream ini;
+		ini << "[Constants]\n"
+			<< "global $buf16_hits = 0\n"
+			<< "global $buf32_hits = 0\n"
+			<< "global $tex_hits = 0\n"
+			<< "global $tex_fmt = 0\n"
+			<< "global $seq = 0\n"
+			<< "global $seq_pre = 0\n"
+			<< "global $seq_after_range_post = 0\n"
+			<< "global $seq_post = 0\n"
+			<< "global $la_out = 0\n"
+			<< "global $lb_out = 0\n"
+			<< "[ResourceBuf16]\n"
+			<< "type = Buffer\n"
+			<< "format = R32_FLOAT\n"
+			<< "data = R32_FLOAT 1 2 3 4\n"
+			<< "[ResourceBuf32]\n"
+			<< "type = Buffer\n"
+			<< "format = R32_FLOAT\n"
+			<< "data = R32_FLOAT 1 2 3 4 5 6 7 8\n"
+			<< "[PoolBuf]\n"
+			<< "pool_index_type = ring\n"
+			<< "pool_size = 2\n"
+			<< "type = Buffer\n"
+			<< "format = R32_FLOAT\n"
+			<< "[PoolTex]\n"
+			<< "type = Texture2D\n"
+			<< "pool_index_type = ring\n"
+			<< "pool_size = 1\n"
+			<< "filename = tex0.dds\n"
+			<< "[TextureOverridePoolBuf16A]\n"
+			<< "match_type = Buffer\n"
+			<< "match_byte_width = 16\n"
+			<< "match_priority = 1\n"
+			<< "local $la = 10\n"
+			<< "$buf16_hits = $buf16_hits + 1\n"
+			<< "$seq = $seq * 10 + 1\n"
+			<< "post $seq = $seq * 10 + 3\n"
+			<< "post $la_out = $la\n"
+			<< "[TextureOverridePoolBuf16B]\n"
+			<< "match_type = Buffer\n"
+			<< "match_byte_width = 16\n"
+			<< "match_priority = 2\n"
+			<< "local $lb = 20\n"
+			<< "$seq = $seq * 10 + 2\n"
+			<< "post $seq = $seq * 10 + 4\n"
+			<< "post $lb_out = $lb\n"
+			<< "[TextureOverridePoolBuf32]\n"
+			<< "match_type = Buffer\n"
+			<< "match_byte_width = 32\n"
+			<< "$buf32_hits = $buf32_hits + 1\n"
+			<< "[TextureOverridePoolTex4x4]\n"
+			<< "match_type = Texture2D\n"
+			<< "match_width = 4\n"
+			<< "match_height = 4\n"
+			<< "match_format = R8G8B8A8_UNORM\n"
+			<< "$tex_hits = $tex_hits + 1\n"
+			<< "$tex_fmt = this->format\n"
+			<< "[ShaderOverridePoolCto]\n"
+			<< "hash = " << HexHash64(infoGfx.ps) << "\n"
+			<< "PoolBuf[0] = ref ResourceBuf16\n"
+			<< "PoolBuf[1] = ref ResourceBuf32\n"
+			<< "checktextureoverride = PoolBuf[0:1]\n"
+			<< "$seq_pre = $seq\n"
+			<< "checktextureoverride = PoolTex[0]\n"
+			<< "post $seq_after_range_post = $seq\n"
+			<< "post $seq = 0\n"
+			<< "post checktextureoverride = PoolBuf[0]\n"
+			<< "post $seq_post = $seq\n";
+		WriteH7TextFile(iniPath, ini.str());
+	}
+	LoadH7Ini(iniPath, "H7-25 load pool cto ini");
+	DX12HotPathState::Update();
+
+	const D3D12_VIEWPORT vp{ 0, 0, 4, 4, 0, 1 };
+	const D3D12_RECT sc{ 0, 0, 4, 4 };
+	ctx.Reset();
+	ctx.list->OMSetRenderTargets(1, &rtvH, FALSE, nullptr);
+	ctx.list->RSSetViewports(1, &vp);
+	ctx.list->RSSetScissorRects(1, &sc);
+	ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	ctx.list->SetGraphicsRootSignature(gfxRs.Get());
+	ctx.list->SetPipelineState(psoGfx.Get());
+	ctx.list->DrawInstanced(3, 1, 0, 0);
+	ctx.ExecuteAndWait();
+
+	auto getG = [](const wchar_t *n) { return MigotoCommandVmUtils::LookupVariable({}, n); };
+	// Pre checktextureoverride = PoolBuf[0:1] matched Buf16 (1x) + Buf32 (1x) and queued post;
+	// Post checktextureoverride = PoolBuf[0] matched Buf16A & Buf16B with all-pre-then-all-post (1,2 -> 3,4)!
+	H7Require(getG(L"$buf16_hits") == 2.0, "H7-25 PoolBuf[0] and PoolBuf[0:1] both matched 16B buffer pool element");
+	H7Require(getG(L"$buf32_hits") == 1.0, "H7-25 PoolBuf[0:1] matched 32B buffer pool element at slot 1");
+	H7Require(getG(L"$tex_hits") == 1.0 && getG(L"$tex_fmt") == static_cast<double>(DXGI_FORMAT_R8G8B8A8_UNORM),
+		"H7-25 FileTexturePool checktextureoverride passed viewFormat R8G8B8A8_UNORM");
+	// Pre PoolBuf[0:1] runs pre A(1), pre B(2) => $seq_pre == 12.
+	// Post pass of PoolBuf[0:1] runs post A(3), post B(4) => $seq_after_range_post == 1234.
+	// Explicit post checktextureoverride = PoolBuf[0] (after post $seq = 0) runs all-pre then all-post (1,2,3,4) => $seq_post == 1234.
+	H7Require(getG(L"$seq_pre") == 12.0,
+		"H7-25 pre checktextureoverride = PoolBuf[0:1] ran pre A then pre B (12)");
+	H7Require(getG(L"$seq_after_range_post") == 1234.0,
+		"H7-25 post pass of checktextureoverride = PoolBuf[0:1] ran post A then post B (1234)");
+	H7Require(getG(L"$seq_post") == 1234.0 && getG(L"$seq") == 1234.0,
+		"H7-25 explicit post checktextureoverride on pool ran all-pre then all-post (1234, not 1324)");
+	H7Require(getG(L"$la_out") == 10.0 && getG(L"$lb_out") == 20.0,
+		"H7-25 explicit post checktextureoverride on pool preserved per-match locals from pre to post");
+
+	ctx.DumpDebugMessages();
+	H7Require(ctx.debugErrorCount == 0, "H7-25 WARP pool checktextureoverride test had 0 debug errors");
+
+	ReloadEmptyH7Ini(dir);
+	DX12HotPathState::Update();
+	std::filesystem::remove_all(dir, ec);
+
+	std::printf("PASS parity-h7-25-pool-checktextureoverride\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -9332,6 +9521,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-20-deny-cpu-read-expand-region-f10-and-1d3d") == 0) {
 		TestH720DenyCpuReadExpandRegionParity(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-25-pool-checktextureoverride") == 0) {
+		TestH725PoolCheckTextureOverrideParity(device);
 		return true;
 	}
 	return false;
