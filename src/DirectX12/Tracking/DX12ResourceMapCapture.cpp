@@ -109,6 +109,17 @@ static bool CaptureAllowedForCaller(const void *caller)
 {
 	if (!caller)
 		return false;
+	// Check a page-aligned return-address cache BEFORE GetModuleHandleExW so
+	// hot Unmap call sites do not hammer the OS LdrpLoaderLock.
+	const uintptr_t page = reinterpret_cast<uintptr_t>(caller) >> 12;
+	struct PageEntry { uintptr_t page = 0; bool allowed = false; };
+	static thread_local PageEntry sPageCache[16];
+	static thread_local UINT sPageCacheNext = 0;
+	for (const PageEntry &entry : sPageCache) {
+		if (entry.page == page)
+			return entry.allowed;
+	}
+
 	HMODULE module = nullptr;
 	if (!GetModuleHandleExW(
 			GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
@@ -121,8 +132,12 @@ static bool CaptureAllowedForCaller(const void *caller)
 	static thread_local Entry sCache[8];
 	static thread_local UINT sCacheNext = 0;
 	for (const Entry &entry : sCache) {
-		if (entry.module == module)
+		if (entry.module == module) {
+			PageEntry &pageEntry = sPageCache[sPageCacheNext++ & 15];
+			pageEntry.page = page;
+			pageEntry.allowed = entry.allowed;
 			return entry.allowed;
+		}
 	}
 
 	wchar_t name[MAX_PATH] = {};
@@ -149,6 +164,9 @@ static bool CaptureAllowedForCaller(const void *caller)
 	Entry &entry = sCache[sCacheNext++ % 8];
 	entry.module = module;
 	entry.allowed = allowed;
+	PageEntry &pageEntry = sPageCache[sPageCacheNext++ & 15];
+	pageEntry.page = page;
+	pageEntry.allowed = allowed;
 	return allowed;
 }
 
@@ -215,12 +233,26 @@ static bool IsCpuMappableUploadResource(ID3D12Resource *resource)
 	return gCpuMappableLookupCache.isUpload;
 }
 
+static bool ShouldCaptureMapWrites(bool *dumpOnUnmapOut = nullptr)
+{
+	const bool dumpOnUnmap = DX12FrameAnalysisState::IsCapturing() &&
+		(DX12AnalysisOptions::ActiveOptionsFast() & DX12AnalysisOptions::DumpOnUnmap) != 0;
+	if (dumpOnUnmapOut)
+		*dumpOnUnmapOut = dumpOnUnmap;
+	return dumpOnUnmap ||
+		DX12ResourceTrackingPolicyUtils::NeedsDumpOrHuntingTracking() ||
+		DX12ResourceTrackingPolicyUtils::NeedsIaContentTracking();
+}
+
 static void CaptureResourceMapWrites(
 	ID3D12Resource *resource, UINT subresource,
 	const D3D12_RANGE *writtenRange, UINT64 resourceWidth, const void *caller)
 {
 	DX12ResourceMapTracking mapping;
 	if (!TakeResourceMap(resource, subresource, &mapping))
+		return;
+	bool dumpOnUnmap = false;
+	if (!ShouldCaptureMapWrites(&dumpOnUnmap))
 		return;
 	// A null range means the whole subresource may have changed. An empty
 	// range explicitly means no CPU writes and must not update generations.
@@ -251,8 +283,6 @@ static void CaptureResourceMapWrites(
 		DX12InvalidateBufferContent(resource);
 		return;
 	}
-	const bool dumpOnUnmap = DX12FrameAnalysisState::IsCapturing() &&
-		(DX12AnalysisOptions::ActiveOptionsFast() & DX12AnalysisOptions::DumpOnUnmap) != 0;
 	// CPU upload memory may be overwritten immediately after Unmap. Capture
 	// the caller-owned written range while this mapping is still valid.
 	bool isUpload = IsCpuMappableUploadResource(resource);
@@ -311,11 +341,14 @@ HRESULT DX12ResourceTrackerHookRuntime::WrappedResourceMap(
 	}
 	{
 		DX12_PROF_CREATE_SCOPE(ResourceMapHook, Record);
-		if (SUCCEEDED(hr) && data && *data &&
-			(IsCpuMappableTrackedResource(resource) ||
-			 (DX12FrameAnalysisState::IsCapturing() &&
-			  (DX12AnalysisOptions::ActiveOptionsFast() & DX12AnalysisOptions::DumpOnUnmap)))) {
-			TrackResourceMap(resource, subresource, *data);
+		if (SUCCEEDED(hr) && data && *data) {
+			bool dumpOnUnmap = false;
+			if (ShouldCaptureMapWrites(&dumpOnUnmap)) {
+				if (!dumpOnUnmap && !IsCpuMappableTrackedResource(resource))
+					InstallMapUnmapHooks(resource);
+				if (dumpOnUnmap || IsCpuMappableTrackedResource(resource))
+					TrackResourceMap(resource, subresource, *data);
+			}
 		}
 	}
 	return hr;
@@ -329,7 +362,7 @@ void DX12ResourceTrackerHookRuntime::WrappedResourceUnmap(
 	if (!resource)
 		return;
 
-	{
+	if (!gActiveMaps.empty()) {
 		DX12_PROF_CREATE_SCOPE(ResourceUnmapHook, Record);
 		CaptureResourceMapWrites(resource, subresource, writtenRange, resourceWidth, caller);
 	}

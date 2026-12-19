@@ -258,6 +258,8 @@ std::string Dispatch(std::string_view request, IDXGISwapChain *swapChain)
 		return Status();
 	if (command == "STAGE_GATES" && fields.size() == 1)
 		return StageGates();
+	if (command == "DIRECT_DRAW_DIAG" && (fields.size() == 1 || (fields.size() == 2 && fields[1] == "reset")))
+		return DX12ModDirectDrawDiagJson(fields.size() == 2);
 	if (command == "RECORDING_VARIANTS" && (fields.size() == 1 ||
 		(fields.size() == 2 && unsignedArg(1, flag) && flag <= DX12RecordingVariants::allowedMask))) {
 		if (fields.size() == 2) {

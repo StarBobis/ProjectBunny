@@ -5,6 +5,8 @@
 #include "DX12ResourcePublishedState.h"
 #include <algorithm>
 #include <shared_mutex>
+#include <utility>
+#include <vector>
 #include <wrl/client.h>
 
 struct BufferResolveCacheEntry
@@ -22,15 +24,17 @@ struct DX12BufferResolveCacheInvalidationStats
 
 struct DX12BufferResolveInvalidatedRange
 {
-	UINT64 epoch = 0;
+	std::atomic<UINT64> epoch{0};
 	// A resource range replacement can invalidate both its old and new GPUVA
 	// ranges in one epoch. Keep both instead of letting the second append
 	// overwrite the first; a third range is conservatively coalesced by the
 	// journal writer below.
-	UINT64 begin = 0;
-	UINT64 end = 0;
-	UINT64 secondBegin = 0;
-	UINT64 secondEnd = 0;
+	// Atomic fields allow lock-free seqlock-style negative cache validation
+	// without data races; on x86-64 relaxed loads/stores compile to plain mov.
+	std::atomic<UINT64> begin{0};
+	std::atomic<UINT64> end{0};
+	std::atomic<UINT64> secondBegin{0};
+	std::atomic<UINT64> secondEnd{0};
 };
 
 constexpr size_t kDX12BufferResolveInvalidationHistoryCapacity = 4096;
@@ -65,12 +69,13 @@ extern size_t gLiveResourceCount;
 extern std::unordered_map<ID3D12Resource*, size_t> gResourceByPtr;
 extern std::map<UINT64, size_t> gBufferResourceByGpuVa;
 extern std::map<UINT64, BufferResolveCacheEntry> gBufferResolveCache;
-// Fast GPU VA 鈫?ResourceWrapper index: sorted vector for cache-friendly
-// binary search.  Stores a direct pointer to the wrapper's cached
-// ResourceRecord so the hot lookup path never needs the wrapper type.
+// Fast GPU VA -> ResourceWrapper index: compact sorted 32-byte entries
+// (2 per 64B cache line) storing endVa inline so range checks never chase
+// ResourceWrapper::mRecord on non-matching entries. Cold wrapper pointers live
+// in a parallel vector touched only during Register/Unregister.
 struct GpuVaWrapperEntry {
-	UINT64 gpuVa;
-	void *wrapper;
+	UINT64 startVa;
+	UINT64 endVa;
 	const ResourceRecord *record;
 	// Registration serial: a released resource's VA can be reused by a newer
 	// resource while a lingering wrapper entry still exists.  Resolution
@@ -78,37 +83,158 @@ struct GpuVaWrapperEntry {
 	// current resource.
 	UINT64 serial;
 };
-// Sharded by VA (64 KiB granularity): concurrent resource churn on different
-// address ranges no longer serializes on one global lock, and each shard's
-// insert/erase cost is O(n/shardCount) instead of O(n).  Resolutions that
-// span a shard boundary (rare large-offset queries) simply miss and fall
-// back to the gBufferResourceByGpuVa / resolve-cache paths.
-static constexpr UINT kGpuVaWrapperShardBits = 8;
+// Compact flat sorted GPU VA -> GpuVaWrapperEntry table: avoids per-node
+// RB-tree HeapAlloc/HeapFree churn on transient buffers, keeps each shard's
+// hot scan array contiguous in L1 cache, and tracks disjointness + maxSpan
+// so the common non-overlapping case checks only 1 entry while overlapping/
+// nested buffers remain fully covered.
+class GpuVaWrapperFlatMap
+{
+public:
+	using value_type = GpuVaWrapperEntry;
+	using container_type = std::vector<value_type>;
+
+	bool empty() const { return entries_.empty(); }
+	size_t size() const { return entries_.size(); }
+	const GpuVaWrapperEntry *data() const { return entries_.data(); }
+	const GpuVaWrapperEntry &operator[](size_t index) const { return entries_[index]; }
+	void *wrapper_at(size_t index) const { return wrappers_[index]; }
+
+	// Returns first index with entries_[idx].startVa > key (upper_bound).
+	size_t upper_bound_index(UINT64 key) const
+	{
+		size_t lo = 0;
+		size_t hi = entries_.size();
+		while (lo < hi) {
+			const size_t mid = lo + ((hi - lo) >> 1);
+			if (entries_[mid].startVa <= key)
+				lo = mid + 1;
+			else
+				hi = mid;
+		}
+		return lo;
+	}
+
+	void emplace(const GpuVaWrapperEntry &entry, void *wrapper)
+	{
+		const size_t pos = upper_bound_index(entry.startVa);
+		entries_.emplace(entries_.begin() + static_cast<ptrdiff_t>(pos), entry);
+		wrappers_.emplace(wrappers_.begin() + static_cast<ptrdiff_t>(pos), wrapper);
+		const UINT64 span = entry.endVa > entry.startVa ? (entry.endVa - entry.startVa) : 0;
+		if (span > maxSpan_)
+			maxSpan_ = span;
+		if (entries_.size() == 1) {
+			disjoint_ = true;
+		} else if (disjoint_) {
+			if (pos > 0 && entries_[pos - 1].endVa > entry.startVa)
+				disjoint_ = false;
+			else if (pos + 1 < entries_.size() && entry.endVa > entries_[pos + 1].startVa)
+				disjoint_ = false;
+		}
+	}
+
+	bool erase(UINT64 startVa, void *wrapper)
+	{
+		const size_t endPos = upper_bound_index(startVa);
+		for (size_t i = endPos; i > 0; --i) {
+			const size_t idx = i - 1;
+			if (entries_[idx].startVa != startVa)
+				break;
+			if (wrappers_[idx] == wrapper) {
+				entries_.erase(entries_.begin() + static_cast<ptrdiff_t>(idx));
+				wrappers_.erase(wrappers_.begin() + static_cast<ptrdiff_t>(idx));
+				if (entries_.size() <= 1) {
+					disjoint_ = true;
+					maxSpan_ = entries_.empty() ? 0 :
+						(entries_[0].endVa > entries_[0].startVa ?
+							entries_[0].endVa - entries_[0].startVa : 0);
+				} else if (!disjoint_ && entries_.size() <= 64) {
+					RecomputeMetadata();
+				}
+				return true;
+			}
+		}
+		return false;
+	}
+
+	bool is_disjoint() const { return disjoint_; }
+	UINT64 max_span() const { return maxSpan_; }
+
+	void ComputeBounds(UINT64 *outMinStart, UINT64 *outMaxEnd) const
+	{
+		if (entries_.empty()) {
+			*outMinStart = 0;
+			*outMaxEnd = 0;
+			return;
+		}
+		UINT64 minStart = entries_[0].startVa;
+		UINT64 maxEnd = 0;
+		for (const GpuVaWrapperEntry &e : entries_) {
+			if (e.endVa > maxEnd)
+				maxEnd = e.endVa;
+		}
+		*outMinStart = minStart;
+		*outMaxEnd = maxEnd;
+	}
+
+private:
+	void RecomputeMetadata()
+	{
+		bool disjoint = true;
+		UINT64 prevMaxEnd = 0;
+		UINT64 maxSpan = 0;
+		for (const GpuVaWrapperEntry &e : entries_) {
+			if (e.startVa < prevMaxEnd)
+				disjoint = false;
+			if (e.endVa > prevMaxEnd)
+				prevMaxEnd = e.endVa;
+			const UINT64 span = e.endVa > e.startVa ? (e.endVa - e.startVa) : 0;
+			if (span > maxSpan)
+				maxSpan = span;
+		}
+		disjoint_ = disjoint;
+		maxSpan_ = maxSpan;
+	}
+
+	container_type entries_;
+	std::vector<void*> wrappers_;
+	UINT64 maxSpan_ = 0;
+	bool disjoint_ = true;
+};
+
+// Sharded by VA (1 MiB granularity, 1024 shards = 1 GiB wrap period):
+// typical <=1 MiB buffers touch only 1 shard (instead of up to 16), and a
+// 32-shard span cap covers up to 32 MiB buffers without falling back to the
+// global gResourceLock map.
+static constexpr UINT kGpuVaWrapperShardShift = 20;
+static constexpr UINT kGpuVaWrapperShardBits = 10;
 static constexpr UINT kGpuVaWrapperShardCount = 1u << kGpuVaWrapperShardBits;
-struct GpuVaWrapperShard {
+struct alignas(64) GpuVaWrapperShard {
 	SRWLOCK lock = SRWLOCK_INIT;
-	// Sorted by GPU VA. A multimap (not a sorted vector): the game's per-frame
-	// buffer churn registers/unregisters dozens of buffers, and the vector's
-	// O(n) middle insert/erase memmoves held the shard lock for tens-to-
-	// hundreds of microseconds, blocking every GPUVA resolve on the draw
-	// thread (measured 50-240us per pre-skin slot resolve). Tree mutations
-	// are O(log n), keeping mutator critical sections in the nanosecond
-	// range; the read path (lower_bound + forward scan) is unchanged in cost.
-	std::multimap<UINT64, GpuVaWrapperEntry> wrappers;
+	std::atomic<uint32_t> entryCount{0};
+	std::atomic<UINT64> minStartVa{0};
+	std::atomic<UINT64> maxEndVa{0};
+	GpuVaWrapperFlatMap wrappers;
 };
 extern GpuVaWrapperShard gGpuVaWrapperShards[kGpuVaWrapperShardCount];
 extern std::atomic<UINT64> gGpuVaWrapperSerial;
-// 64 KiB shard granularity: queries with small offsets (the common case for
-// BufferLocation == resource base VA) resolve in the same shard as the
-// resource registration.
+extern std::atomic<size_t> gAliasedBufferAddressCount;
+bool DX12TryResolveAliasedBufferAtAddressLocked(
+	UINT64 beginAddress, UINT64 gpuVirtualAddress, UINT64 size,
+	DX12BufferResourceSummary *summary, UINT64 *resolvedBegin, UINT64 *resolvedEnd);
+inline UINT GpuVaWrapperShardIndex(UINT64 gpuVa)
+{
+	return static_cast<UINT>(
+		(gpuVa >> kGpuVaWrapperShardShift) & (kGpuVaWrapperShardCount - 1));
+}
 inline GpuVaWrapperShard &GpuVaWrapperShardFor(UINT64 gpuVa)
 {
-	const UINT index = static_cast<UINT>(
-		(gpuVa >> 16) & (kGpuVaWrapperShardCount - 1));
-	return gGpuVaWrapperShards[index];
+	return gGpuVaWrapperShards[GpuVaWrapperShardIndex(gpuVa)];
 }
 void RegisterGpuVaWrapper(UINT64 gpuVa, void *wrapper, const ResourceRecord *record);
 void UnregisterGpuVaWrapper(UINT64 gpuVa, void *wrapper, UINT64 size);
+void DX12LinkWrapperRecordIdentity(ID3D12Resource *resource, ResourceRecord *wrapperRecord);
+void DX12ModForgetPreSkinActiveBaselineForResource(ID3D12Resource *resource);
 
 // The COM reference keeps the wrapper's in-place record alive. Drop it after
 // releasing resource/descriptor locks, since the last Release can destroy the wrapper.
@@ -131,6 +257,7 @@ extern bool gCleanupRegistered;
 extern UINT64 gResourcesRecordedFromCreate;
 extern UINT64 gBufferResolveInvalidationEpoch;
 extern std::atomic<UINT64> gBufferResolveInvalidationEpochAtomic;
+extern std::atomic<UINT64> gBufferResolveDestroyEpochAtomic;
 extern DX12BufferResolveInvalidatedRange gBufferResolveInvalidatedRanges[kDX12BufferResolveInvalidationHistoryCapacity];
 
 class DX12BufferResolveCacheUtils
@@ -198,6 +325,18 @@ static size_t PurgeRangeLocked(UINT64 begin, UINT64 end)
 	return removed;
 }
 
+static void ResetInvalidatedRangeSlotLocked(UINT64 epoch)
+{
+	const size_t slot = static_cast<size_t>(
+		epoch % static_cast<UINT64>(kDX12BufferResolveInvalidationHistoryCapacity));
+	DX12BufferResolveInvalidatedRange &record = gBufferResolveInvalidatedRanges[slot];
+	record.epoch.store(0, std::memory_order_release);
+	record.begin.store(0, std::memory_order_relaxed);
+	record.end.store(0, std::memory_order_relaxed);
+	record.secondBegin.store(0, std::memory_order_relaxed);
+	record.secondEnd.store(0, std::memory_order_relaxed);
+}
+
 static void AppendInvalidatedRangeLocked(UINT64 epoch, UINT64 begin, UINT64 end)
 {
 	if (!epoch || !begin || end <= begin)
@@ -205,29 +344,53 @@ static void AppendInvalidatedRangeLocked(UINT64 epoch, UINT64 begin, UINT64 end)
 	const size_t slot = static_cast<size_t>(
 		epoch % static_cast<UINT64>(kDX12BufferResolveInvalidationHistoryCapacity));
 	DX12BufferResolveInvalidatedRange &record = gBufferResolveInvalidatedRanges[slot];
-	if (record.epoch != epoch) {
-		record = DX12BufferResolveInvalidatedRange();
-		record.epoch = epoch;
-	}
-	if (!record.begin) {
-		record.begin = begin;
-		record.end = end;
+	const UINT64 curBegin = record.begin.load(std::memory_order_relaxed);
+	const UINT64 curEnd = record.end.load(std::memory_order_relaxed);
+	if (!curBegin) {
+		record.begin.store(begin, std::memory_order_relaxed);
+		record.end.store(end, std::memory_order_relaxed);
 		return;
 	}
-	if (record.begin == begin && record.end == end)
+	if (curBegin == begin && curEnd == end)
 		return;
-	if (!record.secondBegin) {
-		record.secondBegin = begin;
-		record.secondEnd = end;
+	const UINT64 curSecondBegin = record.secondBegin.load(std::memory_order_relaxed);
+	if (!curSecondBegin) {
+		record.secondBegin.store(begin, std::memory_order_relaxed);
+		record.secondEnd.store(end, std::memory_order_relaxed);
 		return;
 	}
 	// There are currently at most two appends per epoch (old range + new
 	// range). If another producer is added later, merge conservatively rather
 	// than silently dropping an invalidation.
-	record.begin = (std::min)(record.begin, begin);
-	record.end = (std::max)(record.end, end);
-	record.secondBegin = (std::min)(record.secondBegin, begin);
-	record.secondEnd = (std::max)(record.secondEnd, end);
+	const UINT64 curSecondEnd = record.secondEnd.load(std::memory_order_relaxed);
+	record.begin.store((std::min)(curBegin, begin), std::memory_order_relaxed);
+	record.end.store((std::max)(curEnd, end), std::memory_order_relaxed);
+	record.secondBegin.store((std::min)(curSecondBegin, begin), std::memory_order_relaxed);
+	record.secondEnd.store((std::max)(curSecondEnd, end), std::memory_order_relaxed);
+}
+
+static UINT64 PrepareNextInvalidationEpochLocked()
+{
+	UINT64 nextEpoch = gBufferResolveInvalidationEpoch + 1;
+	if (!nextEpoch)
+		nextEpoch = 1;
+	ResetInvalidatedRangeSlotLocked(nextEpoch);
+	return nextEpoch;
+}
+
+static UINT64 PublishInvalidationEpochLocked(UINT64 nextEpoch, bool bumpDestroyEpoch = true)
+{
+	const size_t slot = static_cast<size_t>(
+		nextEpoch % static_cast<UINT64>(kDX12BufferResolveInvalidationHistoryCapacity));
+	gBufferResolveInvalidatedRanges[slot].epoch.store(nextEpoch, std::memory_order_release);
+	gBufferResolveInvalidationEpoch = nextEpoch;
+	if (bumpDestroyEpoch) {
+		gBufferResolveDestroyEpochAtomic.fetch_add(1, std::memory_order_release);
+	}
+	gBufferResolveInvalidationEpochAtomic.store(
+		gBufferResolveInvalidationEpoch, std::memory_order_release);
+	gBufferResolveGeneration.fetch_add(1, std::memory_order_relaxed);
+	return gBufferResolveInvalidationEpoch;
 }
 
 static bool RangeInvalidatedSinceLocked(UINT64 begin, UINT64 end, UINT64 sinceEpoch)
@@ -249,27 +412,64 @@ static bool RangeInvalidatedSinceLocked(UINT64 begin, UINT64 end, UINT64 sinceEp
 		const size_t slot = static_cast<size_t>(
 			epoch % static_cast<UINT64>(kDX12BufferResolveInvalidationHistoryCapacity));
 		const DX12BufferResolveInvalidatedRange &range = gBufferResolveInvalidatedRanges[slot];
-		if (range.epoch != epoch) {
+		if (range.epoch.load(std::memory_order_relaxed) != epoch) {
 			return true;
 		}
+		const UINT64 rBegin = range.begin.load(std::memory_order_relaxed);
+		const UINT64 rEnd = range.end.load(std::memory_order_relaxed);
+		const UINT64 rSecondBegin = range.secondBegin.load(std::memory_order_relaxed);
+		const UINT64 rSecondEnd = range.secondEnd.load(std::memory_order_relaxed);
 		if (DX12BufferResolveCacheUtils::RangesOverlap(
-				begin, end, range.begin, range.end) ||
-			(range.secondBegin && DX12BufferResolveCacheUtils::RangesOverlap(
-				begin, end, range.secondBegin, range.secondEnd)))
+				begin, end, rBegin, rEnd) ||
+			(rSecondBegin && DX12BufferResolveCacheUtils::RangesOverlap(
+				begin, end, rSecondBegin, rSecondEnd)))
 			return true;
 	}
 	return false;
 }
 
-static UINT64 BumpInvalidationEpochLocked()
+static bool IsRangeInvalidatedSinceLockFree(
+	UINT64 begin, UINT64 end, UINT64 sinceEpoch, UINT64 currentEpoch)
 {
-	gBufferResolveInvalidationEpoch++;
-	if (!gBufferResolveInvalidationEpoch)
-		gBufferResolveInvalidationEpoch = 1;
-	gBufferResolveInvalidationEpochAtomic.store(
-		gBufferResolveInvalidationEpoch, std::memory_order_release);
-	gBufferResolveGeneration.fetch_add(1, std::memory_order_relaxed);
-	return gBufferResolveInvalidationEpoch;
+	if (!begin)
+		return true;
+	if (sinceEpoch == currentEpoch)
+		return false;
+	if (sinceEpoch > currentEpoch)
+		return true;
+	constexpr UINT64 kMaxLockFreeDelta = 128;
+	const UINT64 delta = currentEpoch - sinceEpoch;
+	if (delta > kMaxLockFreeDelta ||
+		delta >= static_cast<UINT64>(kDX12BufferResolveInvalidationHistoryCapacity)) {
+		return true;
+	}
+	end = DX12BufferResolveCacheUtils::NormalizeRangeEnd(begin, end);
+	for (UINT64 epoch = sinceEpoch + 1; epoch <= currentEpoch; ++epoch) {
+		const size_t slot = static_cast<size_t>(
+			epoch % static_cast<UINT64>(kDX12BufferResolveInvalidationHistoryCapacity));
+		const DX12BufferResolveInvalidatedRange &range = gBufferResolveInvalidatedRanges[slot];
+		if (range.epoch.load(std::memory_order_acquire) != epoch)
+			return true;
+		const UINT64 rBegin = range.begin.load(std::memory_order_relaxed);
+		const UINT64 rEnd = range.end.load(std::memory_order_relaxed);
+		const UINT64 rSecondBegin = range.secondBegin.load(std::memory_order_relaxed);
+		const UINT64 rSecondEnd = range.secondEnd.load(std::memory_order_relaxed);
+		std::atomic_thread_fence(std::memory_order_acquire);
+		if (range.epoch.load(std::memory_order_acquire) != epoch)
+			return true;
+		if ((rBegin && DX12BufferResolveCacheUtils::RangesOverlap(
+				begin, end, rBegin, rEnd)) ||
+			(rSecondBegin && DX12BufferResolveCacheUtils::RangesOverlap(
+				begin, end, rSecondBegin, rSecondEnd)))
+			return true;
+	}
+	return false;
+}
+
+static UINT64 BumpInvalidationEpochLocked(bool bumpDestroyEpoch = true)
+{
+	const UINT64 nextEpoch = DX12BufferResolveCacheUtils::PrepareNextInvalidationEpochLocked();
+	return DX12BufferResolveCacheUtils::PublishInvalidationEpochLocked(nextEpoch, bumpDestroyEpoch);
 }
 
 static DX12BufferResolveCacheInvalidationStats InvalidateResourceRangeChangeLocked(
@@ -299,10 +499,13 @@ static DX12BufferResolveCacheInvalidationStats InvalidateResourceRangeChangeLock
 			DX12BufferResolveCacheUtils::RangeEnd(*newRecord));
 	// A newly published range can invalidate an unresolved IA-hash memo even
 	// when the shared resolve map had no entry to purge. Always publish the range
-	// transition to the journal; otherwise a view hashed before resource
-	// creation can remain trusted after that GPUVA becomes resolvable.
+	// transition to the journal BEFORE publishing the new epoch atomic so
+	// lock-free negative cache readers can skip unrelated buffer creations.
+	// Only destruction or range replacement of an existing live buffer can
+	// invalidate positive GPU-VA cache entries; pure creation only needs to
+	// invalidate negative entries (via gBufferResolveInvalidationEpochAtomic).
 	const UINT64 invalidationEpoch =
-		DX12BufferResolveCacheUtils::BumpInvalidationEpochLocked();
+		DX12BufferResolveCacheUtils::PrepareNextInvalidationEpochLocked();
 	if (oldHasRange)
 		DX12BufferResolveCacheUtils::AppendInvalidatedRangeLocked(
 			invalidationEpoch,
@@ -313,13 +516,16 @@ static DX12BufferResolveCacheInvalidationStats InvalidateResourceRangeChangeLock
 			invalidationEpoch,
 			newRecord->gpuVirtualAddress,
 			DX12BufferResolveCacheUtils::RangeEnd(*newRecord));
+	DX12BufferResolveCacheUtils::PublishInvalidationEpochLocked(invalidationEpoch, oldHasRange);
 	return stats;
 }
 
 static void InvalidateAllLocked(const char *reason)
 {
 	gBufferResolveCache.clear();
-	const UINT64 invalidationEpoch = DX12BufferResolveCacheUtils::BumpInvalidationEpochLocked();
+	const UINT64 invalidationEpoch =
+		DX12BufferResolveCacheUtils::PrepareNextInvalidationEpochLocked();
 	DX12BufferResolveCacheUtils::AppendInvalidatedRangeLocked(invalidationEpoch, 1, UINT64_MAX);
+	DX12BufferResolveCacheUtils::PublishInvalidationEpochLocked(invalidationEpoch, true);
 }
 };

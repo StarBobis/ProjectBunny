@@ -278,8 +278,20 @@ public:
 
 	static bool NeedsIaContentTracking()
 	{
-		return DX12ModHasConfiguredTextureOverrides() ||
-			DX12HotPathState::trackRegionHashes.load(std::memory_order_relaxed);
+		// Only intercept upload-buffer Map/Unmap writes when an active
+		// consumer actually reads CPU buffer content (data cache / HashRegion /
+		// SpatialHash, track_region_hashes, static IA replacement staleness checks,
+		// native IA buffer regions, live readback, or MCP trace upload sampling).
+		const UINT64 flags = DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed);
+		return DX12HotPathState::HasAnyFlag(
+			flags,
+			DX12HotPathState::FLAG_BUFFER_CONTENT_CONSUMER |
+			DX12HotPathState::FLAG_IA_BUFFER_REGION |
+			DX12HotPathState::FLAG_LIVE_READBACK) ||
+			DX12GetDataCacheBindFlags() != DX12DataCacheBindFlags::None ||
+			DX12HasStaticIaReplacements() ||
+			DX12HotPathState::trackRegionHashes.load(std::memory_order_relaxed) ||
+			DX12Mcp::Tracing.load(std::memory_order_relaxed);
 	}
 
 	static bool NeedsFullDescriptorHistory()

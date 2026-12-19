@@ -1,6 +1,7 @@
 // DX12BindingTracker: sharded binding state, runtime snapshots and query caches.
 // Split from DX12BindingTracking.cpp; implementation unit for its module.
 #include "../Core/CommandState/DX12AnalysisOptions.h"
+#include "../Core/DX12HashUtils.h"
 #include "DX12Core.h"
 #include "DX12Hooks.h"
 #include "DX12Tracking.h"
@@ -1632,25 +1633,19 @@ struct NativePaletteTablePlan
 	UINT root = 0;
 	std::vector<NativePaletteRangePlan> ranges;
 };
-}
 
-bool DX12BindingTracker::CollectNativePaletteBindings(ID3D12GraphicsCommandList *commandList, UINT64 srvMask,
-	std::vector<DX12CurrentComputeUavBinding> &uavs, std::vector<DX12CurrentComputeUavBinding> &srvs)
+const std::vector<NativePaletteTablePlan> *GetNativePaletteTablePlan(
+	ID3D12RootSignature *signature, UINT64 srvMask)
 {
-	DX12_PROF_STAGE_SCOPE(NativePaletteCollectBindings);
-	uavs.clear();
-	srvs.clear();
-	const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(commandList);
-	if (!runtime || !runtime->computeRootSignature)
-		return false;
-	auto *signature = runtime->computeRootSignature;
+	if (!signature || !srvMask)
+		return nullptr;
 	static thread_local Microsoft::WRL::ComPtr<ID3D12RootSignature> retainedSignature;
 	static thread_local UINT64 retainedSrvMask = 0;
 	static thread_local std::vector<NativePaletteTablePlan> tables;
 	if (retainedSignature.Get() != signature || retainedSrvMask != srvMask) {
 		DX12RootSignatureSummary summary;
 		if (!DX12GetRootSignatureSummary(signature, &summary) || !summary.parsed)
-			return false;
+			return nullptr;
 		tables.clear();
 		for (const auto &parameter : summary.parameters) {
 			if (parameter.parameterType != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE ||
@@ -1678,8 +1673,309 @@ bool DX12BindingTracker::CollectNativePaletteBindings(ID3D12GraphicsCommandList 
 		retainedSignature = signature;
 		retainedSrvMask = srvMask;
 	}
+	return &tables;
+}
+}
 
-	for (const auto &plannedTable : tables) {
+bool DX12BindingTracker::BuildNativePaletteFastProbeKey(
+	const DX12SimulateContext &runtime, UINT64 srvMask, UINT64 *keyOut, UINT64 *heapVersionOut)
+{
+	if (!keyOut || !heapVersionOut || !runtime.computeRootSignature || !runtime.cbvSrvUavHeap || !srvMask)
+		return false;
+	const auto *tables = GetNativePaletteTablePlan(runtime.computeRootSignature, srvMask);
+	if (!tables)
+		return false;
+	const UINT64 heapVersion = DX12GetDescriptorHeapVersion(runtime.cbvSrvUavHeap);
+	if (!heapVersion)
+		return false;
+	const auto combine = [](UINT64 seed, UINT64 value) {
+		return seed ^ (value + 0x9e3779b97f4a7c15ull + (seed << 6) + (seed >> 2));
+	};
+	UINT64 key = combine(reinterpret_cast<uintptr_t>(runtime.computeRootSignature), srvMask);
+	key = combine(key, reinterpret_cast<uintptr_t>(runtime.cbvSrvUavHeap));
+	for (const auto &plannedTable : *tables) {
+		const UINT root = plannedTable.root;
+		const auto &table = runtime.computeRootTables[root];
+		key = combine(key, static_cast<UINT64>(root) | (table.valid ? (UINT64{1} << 32) : 0));
+		if (!table.valid)
+			continue;
+		const bool inBoundHeap =
+			(table.runtimeHeapResolved && table.runtimeHeap == runtime.cbvSrvUavHeap) ||
+			(!table.runtimeHeapResolved && runtime.runtimeCbvSrvUavHeapResolved &&
+			 runtime.runtimeCbvSrvUavHeap.heap == runtime.cbvSrvUavHeap &&
+			 DX12BindingTrackerQuery::TableMatchesHeap(table, runtime.runtimeCbvSrvUavHeap));
+		if (!inBoundHeap)
+			return false;
+		key = combine(key, table.baseDescriptor.ptr);
+	}
+	*keyOut = key;
+	*heapVersionOut = heapVersion;
+	return true;
+}
+
+bool DX12FindNativePaletteViewInHeap(
+	DescriptorHeapRecord *heapRecord, UINT slot, SIZE_T cpuHandle,
+	UINT expectedKindId, DX12DescriptorSummary *summary);
+
+bool DX12ComputeNativePaletteBindingKeyFast(
+	const DX12SimulateContext &runtime, uint64_t computeShaderHash, UINT64 srvMask,
+	UINT64 *bindingKeyOut, UINT64 *stickyUavKeyOut)
+{
+	if (!bindingKeyOut || !stickyUavKeyOut || !runtime.computeRootSignature || !srvMask)
+		return false;
+	if (!DX12StageGates::Enabled(DX12StageGates::Gate::NativePaletteViews) ||
+		DX12ResourceTrackingPolicyUtils::NeedsSerializedDescriptorAccess())
+		return false;
+	const auto *tables = GetNativePaletteTablePlan(runtime.computeRootSignature, srvMask);
+	if (!tables)
+		return false;
+
+	struct FastSrvKeyPod
+	{
+		UINT64 regKey = 0;
+		uintptr_t resource = 0;
+		UINT64 offset = 0;
+		UINT64 viewBytes = 0;
+		UINT stride = 0;
+	};
+	constexpr UINT kMaxFastSrvPods = 64;
+	FastSrvKeyPod srvPods[kMaxFastSrvPods];
+	UINT srvCount = 0;
+
+	UINT64 bindingKey = HashCombine64(computeShaderHash, srvMask);
+	UINT64 stickyUavKey = 0;
+
+	DX12DescriptorHeapShadowUtils::ResolvedHeapSlotRaw rawSlot;
+	SIZE_T resolvedHeapCpuStart = 0;
+
+	for (const auto &plannedTable : *tables) {
+		const UINT root = plannedTable.root;
+		const auto &table = runtime.computeRootTables[root];
+		if (!table.valid)
+			continue;
+		DX12DescriptorHeapSummary heap{};
+		if (!DX12BindingTrackerQueryCacheUtils::ResolveRuntimeTableHeap(runtime, table, &heap))
+			return false;
+		if (resolvedHeapCpuStart != heap.cpuStart || !rawSlot.heap) {
+			if (DX12DescriptorHeapShadowUtils::ResolveHeapSlotFastRaw(
+					heap.cpuStart, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, &rawSlot) &&
+				rawSlot.heap && rawSlot.heap->cpuStart == heap.cpuStart &&
+				rawSlot.heap->increment == heap.increment) {
+				resolvedHeapCpuStart = heap.cpuStart;
+			} else {
+				return false;
+			}
+		}
+		DescriptorHeapRecord *rawHeap = rawSlot.heap;
+		if (!rawHeap || rawHeap->IsMaterialized() ||
+			!rawHeap->stateLocks || !rawHeap->stateLocks->IsActive())
+			return false;
+
+		const UINT64 base = (table.baseDescriptor.ptr - heap.gpuStart) / heap.increment;
+		const SIZE_T tableCpuStart = heap.cpuStart + static_cast<SIZE_T>(base) * heap.increment;
+		const bool uavTableMetaValid = heap.increment != 0 && tableCpuStart != 0 && table.baseDescriptor.ptr != 0;
+
+		for (const auto &plannedRange : plannedTable.ranges) {
+			const auto &range = plannedRange.range;
+			const bool srv = range.rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+			const UINT expectedKindId = srv ? DescriptorKind::SRV_ID : DescriptorKind::UAV_ID;
+			const UINT count = DX12BindingTrackerQuery::DescriptorCountForRange(heap, base, range);
+
+			auto probeSlot = [&](UINT offset) -> bool {
+				const UINT descriptorOffset = range.effectiveOffset + offset;
+				const UINT64 slotIndex64 = base + descriptorOffset;
+				if (slotIndex64 >= rawHeap->desc.NumDescriptors)
+					return true;
+				const UINT slot = static_cast<UINT>(slotIndex64);
+				const auto *chunk = rawHeap->chunkedSlots.ChunkForSlot(slot);
+				if (!chunk)
+					return !rawHeap->IsMaterialized();
+
+				const uint32_t off = slot & (DX12ChunkedDescriptorStore<DescriptorRecord>::ChunkSlots - 1);
+				bool occupied = false;
+				bool valid = false;
+				ID3D12Resource *resource = nullptr;
+				UINT64 viewResourceGeneration = 0;
+				UINT64 resourceOffset = 0;
+				UINT64 viewSize = 0;
+				bool hasResourceDesc = false;
+				D3D12_RESOURCE_DIMENSION resourceDim = D3D12_RESOURCE_DIMENSION_UNKNOWN;
+				UINT64 resourceWidth = 0;
+				bool hasDesc = false;
+				UINT viewDim = 0;
+				UINT stride = 0;
+				bool seqlockOk = false;
+
+				for (UINT attempt = 0; attempt < 4; ++attempt) {
+					DescriptorHeapRecord::StateLocks::SlotIdentity before;
+					if (!rawHeap->stateLocks->ObserveSlotIdentity(slot, &before))
+						return false;
+					occupied = chunk->occupied[off] != 0;
+					valid = false;
+					if (occupied) {
+						const DescriptorRecord &src = chunk->values[off];
+						if (src.staticReplacement.get() == nullptr &&
+							src.kindId == expectedKindId &&
+							src.resource != nullptr &&
+							src.viewResourceGeneration != 0) {
+							valid = true;
+							resource = src.resource;
+							viewResourceGeneration = src.viewResourceGeneration;
+							resourceOffset = src.resourceOffset;
+							viewSize = src.viewSize;
+							hasResourceDesc = src.hasResourceDesc;
+							if (hasResourceDesc) {
+								resourceDim = src.resourceDesc.Dimension;
+								resourceWidth = src.resourceDesc.Width;
+							}
+							hasDesc = src.hasDesc;
+							if (hasDesc) {
+								if (srv) {
+									viewDim = static_cast<UINT>(src.srv.ViewDimension);
+									stride = (viewDim == D3D12_SRV_DIMENSION_BUFFER)
+										? src.srv.Buffer.StructureByteStride : 0;
+								} else {
+									viewDim = static_cast<UINT>(src.uav.ViewDimension);
+									stride = (viewDim == D3D12_UAV_DIMENSION_BUFFER)
+										? src.uav.Buffer.StructureByteStride : 0;
+								}
+							} else {
+								viewDim = 0;
+								stride = 0;
+							}
+						}
+					}
+					DescriptorHeapRecord::StateLocks::SlotIdentity after;
+					if (rawHeap->stateLocks->ObserveSlotIdentity(slot, &after) &&
+						before.version == after.version) {
+						seqlockOk = true;
+						break;
+					}
+				}
+				if (!seqlockOk)
+					return false;
+				if (!occupied || !valid)
+					return true;
+
+				D3D12_RESOURCE_DESC trackedDesc{};
+				UINT64 trackedGen = 0;
+				if (!DX12LookupTrackedResourceFast(
+						resource, &trackedDesc, nullptr, nullptr, nullptr, &trackedGen))
+					return false;
+				if (!trackedGen || trackedGen != viewResourceGeneration)
+					return true;
+				if (!hasResourceDesc) {
+					hasResourceDesc = true;
+					resourceDim = trackedDesc.Dimension;
+					resourceWidth = trackedDesc.Width;
+				}
+
+				UINT64 bufferViewOffset = 0;
+				UINT64 bufferViewBytes = 0;
+				const bool isBufferView = hasDesc &&
+					(srv ? (viewDim == D3D12_SRV_DIMENSION_BUFFER) : (viewDim == D3D12_UAV_DIMENSION_BUFFER));
+				if (isBufferView) {
+					bufferViewOffset = resourceOffset;
+					bufferViewBytes = viewSize;
+					if (bufferViewBytes == 0 &&
+						hasResourceDesc &&
+						resourceDim == D3D12_RESOURCE_DIMENSION_BUFFER &&
+						resourceWidth > bufferViewOffset) {
+						bufferViewBytes = resourceWidth - bufferViewOffset;
+						if (viewSize == 0)
+							viewSize = bufferViewBytes;
+					}
+				}
+				const UINT64 effectiveViewSize = viewSize
+					? viewSize
+					: ((hasResourceDesc &&
+						resourceDim == D3D12_RESOURCE_DIMENSION_BUFFER &&
+						resourceWidth > resourceOffset)
+						? (resourceWidth - resourceOffset) : 0);
+
+				if (srv) {
+					if (srvCount >= kMaxFastSrvPods)
+						return false;
+					auto &pod = srvPods[srvCount++];
+					pod.regKey = (static_cast<UINT64>(range.registerSpace) << 32) | (range.baseShaderRegister + offset);
+					pod.resource = reinterpret_cast<uintptr_t>(resource);
+					pod.offset = resourceOffset ? resourceOffset : bufferViewOffset;
+					pod.viewBytes = effectiveViewSize ? effectiveViewSize : bufferViewBytes;
+					pod.stride = stride;
+				} else {
+					// Match IsPreSkinMatchCsUavCandidate exactly.
+					if (uavTableMetaValid && viewSize != 0 && isBufferView) {
+						bindingKey = HashCombine64(bindingKey, reinterpret_cast<uintptr_t>(resource));
+						bindingKey = HashCombine64(bindingKey, resourceOffset ? resourceOffset : bufferViewOffset);
+						bindingKey = HashCombine64(bindingKey, effectiveViewSize);
+						bindingKey = HashCombine64(bindingKey, stride);
+
+						// Match MakePreSkinStickyMatchUavKey (last candidate UAV wins).
+						UINT64 key = root;
+						key = HashCombine64(key, range.rangeIndex);
+						key = HashCombine64(key, range.baseShaderRegister + offset);
+						key = HashCombine64(key, range.registerSpace);
+						key = HashCombine64(key, descriptorOffset);
+						key = HashCombine64(key, reinterpret_cast<uintptr_t>(resource));
+						key = HashCombine64(key, effectiveViewSize);
+						key = HashCombine64(key, stride);
+						stickyUavKey = key;
+					}
+				}
+				return true;
+			};
+
+			if (srv) {
+				for (UINT64 slots = plannedRange.srvRegisters; slots; slots &= slots - 1) {
+					const UINT reg = std::countr_zero(slots);
+					if (reg - range.baseShaderRegister < count) {
+						if (!probeSlot(reg - range.baseShaderRegister))
+							return false;
+					}
+				}
+			} else {
+				if (count > 32)
+					return false;
+				for (UINT offset = 0; offset < count; ++offset) {
+					if (!probeSlot(offset))
+						return false;
+				}
+			}
+		}
+	}
+
+	for (UINT i = 0; i < srvCount; ++i) {
+		const auto &srv = srvPods[i];
+		bindingKey = HashCombine64(bindingKey, srv.regKey);
+		bindingKey = HashCombine64(bindingKey, srv.resource);
+		bindingKey = HashCombine64(bindingKey, srv.offset);
+		bindingKey = HashCombine64(bindingKey, srv.viewBytes);
+		bindingKey = HashCombine64(bindingKey, srv.stride);
+	}
+	*bindingKeyOut = bindingKey;
+	*stickyUavKeyOut = stickyUavKey;
+	return true;
+}
+
+bool DX12BindingTracker::CollectNativePaletteBindings(ID3D12GraphicsCommandList *commandList, UINT64 srvMask,
+	std::vector<DX12CurrentComputeUavBinding> &uavs, std::vector<DX12CurrentComputeUavBinding> &srvs,
+	const DX12SimulateContext *runtimeState)
+{
+	DX12_PROF_STAGE_SCOPE(NativePaletteCollectBindings);
+	uavs.clear();
+	srvs.clear();
+	const auto *runtime = runtimeState ? runtimeState : DX12CommandListRuntime::GetStatePtrFast(commandList);
+	if (!runtime || !runtime->computeRootSignature)
+		return false;
+	const auto *tables = GetNativePaletteTablePlan(runtime->computeRootSignature, srvMask);
+	if (!tables)
+		return false;
+
+	const bool useNativePaletteViews = DX12StageGates::Enabled(DX12StageGates::Gate::NativePaletteViews);
+	DX12DescriptorHeapShadowUtils::ResolvedHeapSlotRaw rawSlot;
+	SIZE_T resolvedHeapCpuStart = 0;
+
+	for (const auto &plannedTable : *tables) {
 		const UINT root = plannedTable.root;
 		const auto &table = runtime->computeRootTables[root];
 		if (!table.valid)
@@ -1687,18 +1983,45 @@ bool DX12BindingTracker::CollectNativePaletteBindings(ID3D12GraphicsCommandList 
 		DX12DescriptorHeapSummary heap{};
 		if (!DX12BindingTrackerQueryCacheUtils::ResolveRuntimeTableHeap(*runtime, table, &heap))
 			return false;
+		DescriptorHeapRecord *rawHeap = nullptr;
+		if (useNativePaletteViews) {
+			if (resolvedHeapCpuStart != heap.cpuStart || !rawSlot.heap) {
+				if (DX12DescriptorHeapShadowUtils::ResolveHeapSlotFastRaw(
+						heap.cpuStart, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, &rawSlot) &&
+					rawSlot.heap && rawSlot.heap->cpuStart == heap.cpuStart &&
+					rawSlot.heap->increment == heap.increment) {
+					resolvedHeapCpuStart = heap.cpuStart;
+				} else {
+					resolvedHeapCpuStart = 0;
+					rawSlot.heap = nullptr;
+				}
+			}
+			rawHeap = rawSlot.heap;
+		}
 		const UINT64 base = (table.baseDescriptor.ptr - heap.gpuStart) / heap.increment;
 		for (const auto &plannedRange : plannedTable.ranges) {
 			const auto &range = plannedRange.range;
 			const bool srv = range.rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+			const UINT expectedKindId = srv ? DescriptorKind::SRV_ID : DescriptorKind::UAV_ID;
 			const UINT count = DX12BindingTrackerQuery::DescriptorCountForRange(heap, base, range);
 
 			const auto append = [&](UINT offset) {
 				const UINT descriptorOffset = range.effectiveOffset + offset;
-				const SIZE_T handle = heap.cpuStart + static_cast<SIZE_T>(base + descriptorOffset) * heap.increment;
+				const UINT64 slotIndex64 = base + descriptorOffset;
+				const SIZE_T handle = heap.cpuStart + static_cast<SIZE_T>(slotIndex64) * heap.increment;
 				DX12CurrentComputeUavBinding binding{};
-				if (!DX12FindNativePaletteView(handle, &binding.descriptor) ||
-					binding.descriptor.kind != (srv ? DescriptorKind::SRV : DescriptorKind::UAV))
+				bool found = false;
+				if (rawHeap) {
+					if (slotIndex64 < rawHeap->desc.NumDescriptors) {
+						found = DX12FindNativePaletteViewInHeap(
+							rawHeap, static_cast<UINT>(slotIndex64), handle,
+							expectedKindId, &binding.descriptor);
+					}
+				} else {
+					found = DX12FindNativePaletteView(handle, &binding.descriptor) &&
+						binding.descriptor.kind == (srv ? DescriptorKind::SRV : DescriptorKind::UAV);
+				}
+				if (!found)
 					return;
 				binding.rootParameterIndex = root;
 				binding.rangeIndex = range.rangeIndex;
@@ -3923,6 +4246,113 @@ bool DX12BindingTracker::GetCurrentShaderResourceBindingsByRegister(
 			DX12CommandListRuntime::GetTrackingState(runtimeState) :
 			DX12CommandListTrackingState();
 	if (runtimeState && !tracking.trackBindings) {
+		ID3D12RootSignature *activeRootSig = compute ?
+			runtimeState->computeRootSignature :
+			runtimeState->graphicsRootSignature;
+		if (activeRootSig) {
+			const auto rootSignature = DX12GetRootSignatureSummaryShared(activeRootSig);
+			if (rootSignature && rootSignature->parsed) {
+				if (denied && (rootSignature->flags & denied))
+					return false;
+				const bool completeDescriptorResourceInfo =
+					rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_CBV ||
+					rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV ||
+					rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+				const UINT64 tableMask = compute ?
+					runtimeState->computeRootTableValidMask :
+					runtimeState->graphicsRootTableValidMask;
+				const UINT64 descMask = compute ?
+					runtimeState->computeRootDescriptorValidMask :
+					runtimeState->graphicsRootDescriptorValidMask;
+				UINT64 activeMask = tableMask | descMask;
+				while (activeMask != 0) {
+					const UINT root = static_cast<UINT>(std::countr_zero(activeMask));
+					activeMask &= (activeMask - 1);
+					if (root >= MaxRootParameters)
+						break;
+					const DX12RootParameterSummary *parameter =
+						DX12BindingTrackerQuery::FindRootParameter(*rootSignature, root);
+					if (!parameter)
+						continue;
+					const RootTableState &table = compute ?
+						runtimeState->computeRootTables[root] :
+						runtimeState->graphicsRootTables[root];
+					if (table.valid &&
+						parameter->parameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
+						for (const DX12RootDescriptorRangeSummary &range : parameter->ranges) {
+							if (range.rangeType != rangeType ||
+								range.registerSpace != registerSpace ||
+								shaderRegister < range.baseShaderRegister)
+								continue;
+							DX12DescriptorHeapSummary heap = {};
+							if (!DX12BindingTrackerQueryCacheUtils::ResolveTableHeap(
+									*runtimeState, table, &heap))
+								continue;
+							const UINT64 tableBaseIndex =
+								(table.baseDescriptor.ptr - heap.gpuStart) / heap.increment;
+							const UINT count = DX12BindingTrackerQuery::DescriptorCountForRange(
+								heap, tableBaseIndex, range);
+							const UINT offset = shaderRegister - range.baseShaderRegister;
+							if (offset >= count)
+								continue;
+							const UINT64 descriptorIndex =
+								tableBaseIndex + range.effectiveOffset + offset;
+							if (descriptorIndex >= heap.numDescriptors)
+								continue;
+							const SIZE_T cpuHandle =
+								heap.cpuStart + static_cast<SIZE_T>(descriptorIndex) * heap.increment;
+							DX12DescriptorSummary descriptor = {};
+							bool foundDescriptor = completeDescriptorResourceInfo ?
+								DX12FindDescriptorSummaryByCpuHandle(cpuHandle, &descriptor) :
+								DX12FindDescriptorSummaryByCpuHandleLight(cpuHandle, &descriptor);
+							if (!foundDescriptor &&
+								rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV &&
+								DX12StageGates::Enabled(DX12StageGates::Gate::NativePaletteViews)) {
+								foundDescriptor = DX12FindNativeTexture2DSrv(cpuHandle, &descriptor);
+							}
+							if (!foundDescriptor || descriptor.kind != descriptorKind)
+								continue;
+							DX12CurrentComputeUavBinding binding;
+							binding.rootParameterIndex = root;
+							binding.rangeIndex = range.rangeIndex;
+							binding.shaderVisibility = range.shaderVisibility;
+							binding.shaderRegister = shaderRegister;
+							binding.registerSpace = registerSpace;
+							binding.descriptorOffset = range.effectiveOffset + offset;
+							binding.descriptorIncrement = heap.increment;
+							binding.tableCopyCount = count;
+							binding.tableCpuStart =
+								heap.cpuStart + static_cast<SIZE_T>(tableBaseIndex) * heap.increment;
+							binding.tableGpuStart.ptr =
+								heap.gpuStart + tableBaseIndex * heap.increment;
+							binding.tableHeap = heap.heap;
+							binding.descriptor = descriptor;
+							binding.hasDescriptor = true;
+							bindings->push_back(std::move(binding));
+						}
+					}
+
+					const RootDescriptorState &rootDescriptor = compute ?
+						runtimeState->computeRootDescriptors[root] :
+						runtimeState->graphicsRootDescriptors[root];
+					if (!rootDescriptor.valid || rootDescriptor.type != rootDescriptorType)
+						continue;
+					if (parameter->shaderRegister != shaderRegister ||
+						parameter->registerSpace != registerSpace)
+						continue;
+					DX12CurrentComputeUavBinding binding;
+					binding.rootParameterIndex = root;
+					binding.shaderVisibility = parameter->shaderVisibility;
+					binding.shaderRegister = parameter->shaderRegister;
+					binding.registerSpace = parameter->registerSpace;
+					binding.rootDescriptor = true;
+					binding.gpuVirtualAddress = rootDescriptor.address;
+					bindings->push_back(std::move(binding));
+				}
+				return !bindings->empty();
+			}
+		}
+
 		// thread_local: BuildRuntimeBindingSnapshot resets the object before
 		// filling it, so a per-call zero-init is wasted work.
 		static thread_local CommandListBindingState snapshot;

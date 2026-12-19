@@ -128,6 +128,11 @@ static bool SearchBackwardForCoveringBuffer(
 					gpuVirtualAddress, size, resource, summary, resolvedBegin, resolvedEnd))
 				return true;
 		}
+		if (gAliasedBufferAddressCount.load(std::memory_order_relaxed) != 0 &&
+			DX12TryResolveAliasedBufferAtAddressLocked(
+				it->first, gpuVirtualAddress, size, summary, resolvedBegin, resolvedEnd)) {
+			return true;
+		}
 
 		if (it == beginIt)
 			break;
@@ -138,25 +143,155 @@ static bool SearchBackwardForCoveringBuffer(
 }
 };
 
-// Small TLS ring of recently resolved buffer ranges for
-// DX12ResolveBufferResourceByGpuVa: streamer uploads walk VAs in bursts, so
-// the last 32 resolutions cover most lookups without touching the maps.
-struct DX12LocalBufferResolveCache
+// Lock-free 2-way 512-slot TLS positive cache + 1-entry MRU + 2-way 256-slot
+// TLS negative cache for DX12ResolveBufferResourceByGpuVa /
+// DX12ResolveTrackedBufferResourceByGpuVa.
+// Positive entries validate O(1) lock-free via gBufferResolveDestroyEpochAtomic
+// and publishedState->TryRead(); negative entries validate against the
+// lock-free invalidation range journal so unrelated buffer creations do NOT
+// evict untracked/mod VAs back to gResourceLock.
+struct DX12LocalBufferResolveEntry
 {
-	size_t next = 0;
-	std::array<BufferResolveCacheEntry, 32> entries = {};
+	// Keep destroyEpoch adjacent to cache.begin/cache.end so tag checks touch
+	// a single 32-byte cache-line prefix instead of striding across summary.
+	UINT64 destroyEpoch = 0;
+	BufferResolveCacheEntry cache = {};
 };
 
-bool DX12ResolveBufferResourceByGpuVa(
-	UINT64 gpuVirtualAddress, UINT64 size, DX12BufferResourceSummary *summary)
+struct DX12LocalBufferResolveNegEntry
 {
-	if (DX12TryResolveFromGpuVaWrapper(gpuVirtualAddress, size, summary))
-		return true;
-	return DX12ResolveTrackedBufferResourceByGpuVa(gpuVirtualAddress, size, summary);
-}
+	UINT64 gpuVa = 0;
+	UINT64 invalidationEpoch = 0;
+};
 
-bool DX12ResolveTrackedBufferResourceByGpuVa(
-	UINT64 gpuVirtualAddress, UINT64 size, DX12BufferResourceSummary *summary)
+struct DX12LocalBufferResolveCache
+{
+	static constexpr size_t kSetCount = 256; // 2-way => 512 positive slots
+	static constexpr size_t kSetMask = kSetCount - 1;
+	static constexpr size_t kNegSetCount = 128; // 2-way => 256 negative slots
+	static constexpr size_t kNegSetMask = kNegSetCount - 1;
+
+	DX12LocalBufferResolveEntry lastHit = {};
+	std::array<std::array<DX12LocalBufferResolveEntry, 2>, kSetCount> sets = {};
+	std::array<uint8_t, kSetCount> nextWay = {};
+	std::array<std::array<DX12LocalBufferResolveNegEntry, 2>, kNegSetCount> negSets = {};
+	std::array<uint8_t, kNegSetCount> negNextWay = {};
+
+	static size_t SetIndex(UINT64 gpuVa)
+	{
+		// Hash at 64 KiB granularity (D3D12 buffer alignment) so committed/
+		// placed buffers spread evenly while sub-allocations in the same 64 KiB
+		// region deduplicate in-set instead of polluting unrelated sets.
+		const UINT64 block = gpuVa >> 16;
+		return static_cast<size_t>(block ^ (block >> 8) ^ (block >> 16)) & kSetMask;
+	}
+
+	static size_t NegSetIndex(UINT64 gpuVa)
+	{
+		const UINT64 key = gpuVa >> 4;
+		return static_cast<size_t>(key ^ (key >> 7) ^ (key >> 14)) & kNegSetMask;
+	}
+
+	bool LookupPositive(
+		UINT64 gpuVirtualAddress, UINT64 size, UINT64 currentDestroyEpoch,
+		DX12BufferResourceSummary *summary)
+	{
+		if (lastHit.cache.begin &&
+			lastHit.destroyEpoch == currentDestroyEpoch &&
+			gpuVirtualAddress >= lastHit.cache.begin &&
+			gpuVirtualAddress < lastHit.cache.end &&
+			DX12BufferResolveRangeUtils::FillSummaryFromCacheEntry(
+				gpuVirtualAddress, size, lastHit.cache, summary)) {
+			return true;
+		}
+
+		const size_t setIdx = SetIndex(gpuVirtualAddress);
+		auto &ways = sets[setIdx];
+		for (size_t w = 0; w < 2; ++w) {
+			const DX12LocalBufferResolveEntry &slot = ways[w];
+			if (slot.cache.begin &&
+				slot.destroyEpoch == currentDestroyEpoch &&
+				gpuVirtualAddress >= slot.cache.begin &&
+				gpuVirtualAddress < slot.cache.end &&
+				DX12BufferResolveRangeUtils::FillSummaryFromCacheEntry(
+					gpuVirtualAddress, size, slot.cache, summary)) {
+				lastHit = slot;
+				nextWay[setIdx] = static_cast<uint8_t>(w ^ 1);
+				return true;
+			}
+		}
+		return false;
+	}
+
+	void StorePositive(UINT64 gpuVa, const BufferResolveCacheEntry &entry, UINT64 destroyEpoch)
+	{
+		DX12LocalBufferResolveEntry localEntry;
+		localEntry.destroyEpoch = destroyEpoch;
+		localEntry.cache = entry;
+		lastHit = localEntry;
+
+		const size_t setIdx = SetIndex(gpuVa);
+		auto &ways = sets[setIdx];
+		for (size_t w = 0; w < 2; ++w) {
+			if (ways[w].cache.begin == entry.begin && ways[w].cache.end == entry.end) {
+				ways[w] = localEntry;
+				nextWay[setIdx] = static_cast<uint8_t>(w ^ 1);
+				return;
+			}
+		}
+		const size_t victim = nextWay[setIdx] & 1u;
+		ways[victim] = localEntry;
+		nextWay[setIdx] = static_cast<uint8_t>(victim ^ 1);
+	}
+
+	bool LookupNegative(UINT64 gpuVirtualAddress, UINT64 currentInvalidationEpoch)
+	{
+		const size_t setIdx = NegSetIndex(gpuVirtualAddress);
+		auto &ways = negSets[setIdx];
+		for (size_t w = 0; w < 2; ++w) {
+			DX12LocalBufferResolveNegEntry &slot = ways[w];
+			if (slot.gpuVa != gpuVirtualAddress)
+				continue;
+			if (slot.invalidationEpoch == currentInvalidationEpoch) {
+				negNextWay[setIdx] = static_cast<uint8_t>(w ^ 1);
+				return true;
+			}
+			const UINT64 queryEnd = (gpuVirtualAddress < UINT64_MAX) ?
+				(gpuVirtualAddress + 1) : UINT64_MAX;
+			if (!DX12BufferResolveCacheUtils::IsRangeInvalidatedSinceLockFree(
+					gpuVirtualAddress, queryEnd, slot.invalidationEpoch,
+					currentInvalidationEpoch)) {
+				slot.invalidationEpoch = currentInvalidationEpoch;
+				negNextWay[setIdx] = static_cast<uint8_t>(w ^ 1);
+				return true;
+			}
+			return false;
+		}
+		return false;
+	}
+
+	void StoreNegative(UINT64 gpuVirtualAddress, UINT64 invalidationEpoch)
+	{
+		const size_t setIdx = NegSetIndex(gpuVirtualAddress);
+		auto &ways = negSets[setIdx];
+		for (size_t w = 0; w < 2; ++w) {
+			if (ways[w].gpuVa == gpuVirtualAddress) {
+				ways[w].invalidationEpoch = invalidationEpoch;
+				negNextWay[setIdx] = static_cast<uint8_t>(w ^ 1);
+				return;
+			}
+		}
+		const size_t victim = negNextWay[setIdx] & 1u;
+		ways[victim] = { gpuVirtualAddress, invalidationEpoch };
+		negNextWay[setIdx] = static_cast<uint8_t>(victim ^ 1);
+	}
+};
+
+static thread_local DX12LocalBufferResolveCache gLocalBufferResolveCache;
+
+static bool ResolveTrackedBufferResourceSlow(
+	UINT64 gpuVirtualAddress, UINT64 size, DX12BufferResourceSummary *summary,
+	bool checkPositiveCache)
 {
 	if (!summary || gpuVirtualAddress == 0)
 		return false;
@@ -166,45 +301,43 @@ bool DX12ResolveTrackedBufferResourceByGpuVa(
 	if (requestedEnd < gpuVirtualAddress)
 		return false;
 
-	static thread_local DX12LocalBufferResolveCache localCache;
-	for (size_t cacheIndex = 0;
-			cacheIndex < localCache.entries.size();
-			++cacheIndex) {
-		const BufferResolveCacheEntry &entry = localCache.entries[cacheIndex];
-		if (entry.begin && gpuVirtualAddress >= entry.begin && gpuVirtualAddress < entry.end) {
-			const bool cacheResolved =
-				DX12BufferResolveRangeUtils::FillSummaryFromCacheEntry(
-					gpuVirtualAddress, size, entry, summary);
-			if (cacheResolved) {
-				if (cacheIndex != 0)
-					std::swap(
-						localCache.entries[0],
-						localCache.entries[cacheIndex]);
-				return true;
-			}
-		}
-	}
+	DX12LocalBufferResolveCache &localCache = gLocalBufferResolveCache;
+	const UINT64 currentDestroyEpoch =
+		gBufferResolveDestroyEpochAtomic.load(std::memory_order_acquire);
+	if (checkPositiveCache &&
+		localCache.LookupPositive(gpuVirtualAddress, size, currentDestroyEpoch, summary))
+		return true;
+
+	const UINT64 currentInvalidationEpoch =
+		gBufferResolveInvalidationEpochAtomic.load(std::memory_order_acquire);
+	if (localCache.LookupNegative(gpuVirtualAddress, currentInvalidationEpoch))
+		return false;
 
 	bool resolved = false;
 	UINT64 resolvedBegin = 0;
 	UINT64 resolvedEnd = 0;
 	UINT backwardProbes = 0;
+	UINT64 lockedDestroyEpoch = 0;
+	UINT64 lockedInvalidationEpoch = 0;
 	AcquireSRWLockShared(&gResourceLock);
-	std::map<UINT64, BufferResolveCacheEntry>::iterator cached =
-		gBufferResolveCache.upper_bound(gpuVirtualAddress);
-	if (cached != gBufferResolveCache.begin()) {
-		--cached;
-		if (gpuVirtualAddress >= cached->second.begin &&
-			gpuVirtualAddress < cached->second.end) {
-			const bool cacheResolved =
-				DX12BufferResolveRangeUtils::FillSummaryFromCacheEntry(
-					gpuVirtualAddress, size, cached->second, summary);
-			if (cacheResolved) {
-				localCache.entries[
-					localCache.next++ % localCache.entries.size()] =
-					cached->second;
-				ReleaseSRWLockShared(&gResourceLock);
-				return true;
+	lockedDestroyEpoch = gBufferResolveDestroyEpochAtomic.load(std::memory_order_relaxed);
+	lockedInvalidationEpoch = gBufferResolveInvalidationEpochAtomic.load(std::memory_order_relaxed);
+	if (!gBufferResolveCache.empty()) {
+		std::map<UINT64, BufferResolveCacheEntry>::iterator cached =
+			gBufferResolveCache.upper_bound(gpuVirtualAddress);
+		if (cached != gBufferResolveCache.begin()) {
+			--cached;
+			if (gpuVirtualAddress >= cached->second.begin &&
+				gpuVirtualAddress < cached->second.end) {
+				const bool cacheResolved =
+					DX12BufferResolveRangeUtils::FillSummaryFromCacheEntry(
+						gpuVirtualAddress, size, cached->second, summary);
+				if (cacheResolved) {
+					const BufferResolveCacheEntry hitEntry = cached->second;
+					ReleaseSRWLockShared(&gResourceLock);
+					localCache.StorePositive(gpuVirtualAddress, hitEntry, lockedDestroyEpoch);
+					return true;
+				}
 			}
 		}
 	}
@@ -223,45 +356,13 @@ bool DX12ResolveTrackedBufferResourceByGpuVa(
 			&resolvedEnd,
 			&backwardProbes);
 	}
+	// Every buffer record inserted into gResources with non-zero gpuVirtualAddress
+	// and size is synchronously indexed in gBufferResourceByGpuVa (and placed
+	// aliases in gAliasedBufferResources, checked in SearchBackwardForCoveringBuffer)
+	// under exclusive gResourceLock. Do NOT run a 512-entry x 144B linear scan of
+	// gResources here on untracked/miss VAs.
 	ReleaseSRWLockShared(&gResourceLock);
 
-	if (!resolved) {
-		AcquireSRWLockShared(&gResourceLock);
-		// Safety net for resources created before hook activation or temporarily
-		// absent from the synchronous normal-Mod index. The scan is O(n) under
-		// the lock; bound it because games with heavy per-frame buffer churn
-		// (ring rotation) pay a full-array scan per untracked VA resolve -
-		// measured at 50-500us per pre-skin slot in ZZZ with zero hits, since
-		// the pre-hook resources are exactly the oldest entries (front).
-		const size_t scanLimit =
-			std::min<size_t>(gResources.size(), 512);
-		for (size_t i = 0; i < scanLimit; ++i) {
-			const ResourceRecord &resource = gResources[i];
-			if (!resource.resource)
-				continue;
-			if (resource.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
-				continue;
-			if (resource.gpuVirtualAddress == 0 || resource.size == 0)
-				continue;
-			if (DX12BufferResolveRangeUtils::TryResolveSummaryFromResourceRecord(
-					gpuVirtualAddress, size, resource, summary,
-					&resolvedBegin, &resolvedEnd)) {
-				resolved = true;
-				DX12FrameAnalysis::LogJsonFunc("BufferResolveFallbackScanHit",
-						"\"gpuVa\":\"0x%llX\",\"size\":%llu,\"begin\":\"0x%llX\",\"end\":\"0x%llX\",\"resource\":\"%p\",\"resourceSize\":%llu,\"heapType\":%u,\"hasHeapType\":%u",
-					static_cast<unsigned long long>(gpuVirtualAddress),
-					static_cast<unsigned long long>(size),
-					static_cast<unsigned long long>(resolvedBegin),
-					static_cast<unsigned long long>(resolvedEnd),
-					resource.resource,
-					static_cast<unsigned long long>(resource.size),
-					resource.hasHeapType ? static_cast<UINT>(resource.heapType) : UINT_MAX,
-					resource.hasHeapType ? 1 : 0);
-				break;
-			}
-		}
-		ReleaseSRWLockShared(&gResourceLock);
-	}
 	if (resolved) {
 		BufferResolveCacheEntry entry;
 		entry.begin = resolvedBegin;
@@ -269,11 +370,7 @@ bool DX12ResolveTrackedBufferResourceByGpuVa(
 		entry.summary = *summary;
 		entry.summary.resourceOffset = 0;
 		entry.summary.viewSize = entry.end - entry.begin;
-		AcquireSRWLockExclusive(&gResourceLock);
-		gBufferResolveCache[entry.begin] = entry;
-		ReleaseSRWLockExclusive(&gResourceLock);
-		localCache.entries[
-			localCache.next++ % localCache.entries.size()] = entry;
+		localCache.StorePositive(gpuVirtualAddress, entry, lockedDestroyEpoch);
 		if (backwardProbes > 1) {
 			DX12FrameAnalysis::LogJsonFunc("BufferResolveBackwardScanHit",
 				"\"gpuVa\":\"0x%llX\",\"size\":%llu,\"begin\":\"0x%llX\",\"end\":\"0x%llX\",\"probes\":%u,\"resource\":\"%p\"",
@@ -284,8 +381,71 @@ bool DX12ResolveTrackedBufferResourceByGpuVa(
 				backwardProbes,
 				summary->resource);
 		}
+	} else {
+		localCache.StoreNegative(gpuVirtualAddress, lockedInvalidationEpoch);
 	}
 	return resolved;
+}
+
+bool DX12ResolveBufferResourceByGpuVa(
+	UINT64 gpuVirtualAddress, UINT64 size, DX12BufferResourceSummary *summary)
+{
+	if (!summary || gpuVirtualAddress == 0)
+		return false;
+	const UINT64 requestedEnd = gpuVirtualAddress + size;
+	if (requestedEnd < gpuVirtualAddress)
+		return false;
+
+	// Check the lock-free TLS positive cache FIRST (validated against
+	// gBufferResolveDestroyEpochAtomic + publishedState->TryRead) so repeat
+	// buffer VA lookups never acquire GpuVaWrapperShard::lock.
+	const UINT64 preCallDestroyEpoch =
+		gBufferResolveDestroyEpochAtomic.load(std::memory_order_acquire);
+	if (gLocalBufferResolveCache.LookupPositive(
+			gpuVirtualAddress, size, preCallDestroyEpoch, summary))
+		return true;
+
+	// In normal Mod mode RecordResource is synchronous, so a valid TLS
+	// negative cache entry lets repeat untracked VAs skip GpuVaWrapperShard::lock
+	// as well. (Dump/Hunt async tracking still probes the wrapper shard first.)
+	if (!DX12ResourceTrackingPolicyUtils::NeedsFullResourceMetadata()) {
+		const UINT64 currentInvalidationEpoch =
+			gBufferResolveInvalidationEpochAtomic.load(std::memory_order_acquire);
+		if (gLocalBufferResolveCache.LookupNegative(gpuVirtualAddress, currentInvalidationEpoch)) {
+			*summary = DX12BufferResourceSummary();
+			return false;
+		}
+	}
+
+	if (DX12TryResolveFromGpuVaWrapper(gpuVirtualAddress, size, summary)) {
+		if (summary->publishedState && summary->resourceGeneration &&
+			summary->hasResourceDesc &&
+			summary->resourceDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+			summary->resourceDesc.Width > 0 &&
+			summary->gpuVirtualAddress != 0) {
+			const UINT64 end = summary->gpuVirtualAddress + summary->resourceDesc.Width;
+			if (end > summary->gpuVirtualAddress &&
+				gpuVirtualAddress >= summary->gpuVirtualAddress &&
+				gpuVirtualAddress < end) {
+				BufferResolveCacheEntry entry;
+				entry.begin = summary->gpuVirtualAddress;
+				entry.end = end;
+				entry.summary = *summary;
+				entry.summary.resourceOffset = 0;
+				entry.summary.viewSize = entry.end - entry.begin;
+				gLocalBufferResolveCache.StorePositive(
+					gpuVirtualAddress, entry, preCallDestroyEpoch);
+			}
+		}
+		return true;
+	}
+	return ResolveTrackedBufferResourceSlow(gpuVirtualAddress, size, summary, false);
+}
+
+bool DX12ResolveTrackedBufferResourceByGpuVa(
+	UINT64 gpuVirtualAddress, UINT64 size, DX12BufferResourceSummary *summary)
+{
+	return ResolveTrackedBufferResourceSlow(gpuVirtualAddress, size, summary, true);
 }
 
 static bool FillBufferSummaryFromRecordLocked(
@@ -1112,6 +1272,91 @@ static std::unordered_map<ID3D12Resource*, DX12TextureHashContaminationEntry> gT
 static std::unordered_map<ID3D12Resource*, size_t> gPendingGpuTextureWrites;
 static SRWLOCK gTextureHashLock = SRWLOCK_INIT;
 static std::atomic<UINT64> gTextureMatchGeneration{1};
+struct TextureHashRegistryLifetimeGuard
+{
+	inline static std::atomic<bool> alive{true};
+	~TextureHashRegistryLifetimeGuard() { alive.store(false, std::memory_order_release); }
+};
+static TextureHashRegistryLifetimeGuard gTextureHashRegistryLifetimeGuard;
+
+static const GUID kTextureHashReleaseTrackerGuid =
+	{0x7f4c9e31, 0x2a8d, 0x4b6e, {0x95, 0x1c, 0x62, 0xd8, 0x3e, 0xa0, 0x74, 0xb9}};
+
+bool DX12HasEagerTextureHashOverrides()
+{
+	return DX12HasStaticTextureReplacements() ||
+		DX12HasDenyCpuReadOverrides() ||
+		DX12HasExpandRegionCopyOverrides();
+}
+
+bool DX12HasActiveTextureHashConsumer()
+{
+	return DX12HasEagerTextureHashOverrides() ||
+		DX12ReadbackHasWantedResources() ||
+		DX12HasAnyCachedTextureHashes();
+}
+
+static void DX12InvalidateTextureHashUpToGeneration(ID3D12Resource *resource, UINT64 maxGeneration)
+{
+	if (!resource || !TextureHashRegistryLifetimeGuard::alive.load(std::memory_order_acquire) ||
+		!DX12HasAnyCachedTextureHashes())
+		return;
+	uint32_t erasedHash = 0;
+	AcquireSRWLockExclusive(&gTextureHashLock);
+	const auto found = gTextureHashByResource.find(resource);
+	if (found != gTextureHashByResource.end() && found->second.generation <= maxGeneration) {
+		erasedHash = found->second.hash;
+		gTextureHashByResource.erase(found);
+		gDX12CachedTextureHashCount.store(gTextureHashByResource.size(), std::memory_order_release);
+	}
+	ReleaseSRWLockExclusive(&gTextureHashLock);
+	if (!erasedHash)
+		return;
+	gTextureMatchGeneration.fetch_add(1, std::memory_order_relaxed);
+	DX12_LOG("DX12TextureHashCache",
+		"stage=invalidate,resource=%p,hash=%08x", resource, erasedHash);
+}
+
+class DX12TextureHashReleaseTracker final : public IUnknown
+{
+public:
+	DX12TextureHashReleaseTracker(ID3D12Resource *resource, UINT64 generation)
+		: mRef(1), mResource(resource), mGeneration(generation) {}
+
+	HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **object) override
+	{
+		if (!object)
+			return E_POINTER;
+		if (riid == IID_IUnknown) {
+			*object = static_cast<IUnknown *>(this);
+			AddRef();
+			return S_OK;
+		}
+		*object = nullptr;
+		return E_NOINTERFACE;
+	}
+
+	ULONG STDMETHODCALLTYPE AddRef() override
+	{
+		return static_cast<ULONG>(InterlockedIncrement(&mRef));
+	}
+
+	ULONG STDMETHODCALLTYPE Release() override
+	{
+		const LONG ref = InterlockedDecrement(&mRef);
+		if (ref == 0) {
+			if (mInstalled)
+				DX12InvalidateTextureHashUpToGeneration(mResource, mGeneration);
+			delete this;
+		}
+		return static_cast<ULONG>(ref);
+	}
+
+	volatile LONG mRef;
+	ID3D12Resource *mResource;
+	UINT64 mGeneration;
+	bool mInstalled = false;
+};
 
 // Keep previous pages available to merge partial writes, but hide both old
 // and intermediate values from draw/hash lookups until the last queued
@@ -1145,6 +1390,16 @@ void DX12SetReadbackPending(ID3D12Resource *resource, bool texture, bool begin)
 	ReleaseSRWLockExclusive(&lock);
 }
 
+static bool TryAttachTextureHashReleaseTracker(
+	ID3D12Resource *resource, DX12TextureHashReleaseTracker *tracker)
+{
+	__try {
+		return SUCCEEDED(resource->SetPrivateDataInterface(kTextureHashReleaseTrackerGuid, tracker));
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+		return false;
+	}
+}
+
 bool DX12CacheTextureHash(
 	ID3D12Resource *resource, uint32_t hash, const D3D12_RESOURCE_DESC *desc, const char *source)
 {
@@ -1159,10 +1414,16 @@ bool DX12CacheTextureHash(
 
 	AcquireSRWLockExclusive(&gTextureHashLock);
 	gTextureHashByResource[resource] = entry;
+	gDX12CachedTextureHashCount.store(gTextureHashByResource.size(), std::memory_order_release);
 	auto &contam = gTextureContaminationByResource[resource];
 	if (contam.origHash == 0)
 		contam.origHash = hash;
 	ReleaseSRWLockExclusive(&gTextureHashLock);
+	if (auto *tracker = new (std::nothrow) DX12TextureHashReleaseTracker(resource, entry.generation)) {
+		if (TryAttachTextureHashReleaseTracker(resource, tracker))
+			tracker->mInstalled = true;
+		tracker->Release();
+	}
 	// Hash arrived: the wanted-texture requester (if any) is satisfied.
 	DX12ReadbackForgetWantedTexture(resource, false);
 
@@ -1187,7 +1448,7 @@ bool DX12TryGetTextureHash(ID3D12Resource *resource, uint32_t *hash)
 	if (!hash)
 		return false;
 	*hash = 0;
-	if (!resource)
+	if (!resource || !DX12HasAnyCachedTextureHashes())
 		return false;
 
 	AcquireSRWLockShared(&gTextureHashLock);
@@ -1234,7 +1495,7 @@ UINT64 DX12GetTextureMatchGeneration()
 
 void DX12InvalidateTextureHash(ID3D12Resource *resource)
 {
-	if (!resource)
+	if (!resource || !DX12HasAnyCachedTextureHashes())
 		return;
 	uint32_t erasedHash = 0;
 	AcquireSRWLockExclusive(&gTextureHashLock);
@@ -1243,6 +1504,7 @@ void DX12InvalidateTextureHash(ID3D12Resource *resource)
 	if (found != gTextureHashByResource.end()) {
 		erasedHash = found->second.hash;
 		gTextureHashByResource.erase(found);
+		gDX12CachedTextureHashCount.store(gTextureHashByResource.size(), std::memory_order_release);
 	}
 	ReleaseSRWLockExclusive(&gTextureHashLock);
 	if (!erasedHash)

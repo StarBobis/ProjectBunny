@@ -3,11 +3,100 @@
 #pragma once
 
 #include "DX12FrameAnalysisTracking.h"
+#include <emmintrin.h>
+#include <type_traits>
 
 // A reader can retain this small token after the descriptor heap is destroyed.
+// Writers only set `dirty` with a plain release store (no hardware `lock`!).
+// Readers calling Read() observe `dirty == 0` with an even non-zero version
+// (>= 2) in the common steady state, or commit `dirty` via an odd-even CAS
+// sequence while preserving bit 63 (`kRetiredBit`) across Deactivate().
 struct alignas(64) DX12DescriptorHeapVersion
 {
-	std::atomic<uint64_t> value{1};
+	static constexpr uint64_t kRetiredBit = 1ull << 63;
+
+	struct AtomicVersion
+	{
+		mutable std::atomic<uint64_t> raw{2};
+
+		uint64_t load(std::memory_order order = std::memory_order_seq_cst) const noexcept
+		{
+			const uint64_t v = raw.load(order);
+			return (v & kRetiredBit) ? 0 : v;
+		}
+
+		void store(uint64_t v, std::memory_order order = std::memory_order_seq_cst) noexcept
+		{
+			raw.store(v, order);
+		}
+
+		uint64_t fetch_add(uint64_t delta, std::memory_order order = std::memory_order_seq_cst) noexcept
+		{
+			return raw.fetch_add(delta, order);
+		}
+
+		uint64_t fetch_or(uint64_t mask, std::memory_order order = std::memory_order_seq_cst) noexcept
+		{
+			return raw.fetch_or(mask, order);
+		}
+	};
+
+	AtomicVersion value;
+	mutable std::atomic<uint32_t> dirty{0};
+
+	void MarkDirty() noexcept
+	{
+		// Plain release store (zero hardware `lock` prefix). On x86-64 TSO,
+		// Store-Store keeps preceding slot writes strictly ordered before this
+		// store, and Read()'s `dirty.exchange(0u, acq_rel)` provides the fence.
+		dirty.store(1u, std::memory_order_release);
+	}
+
+	void Retire() noexcept
+	{
+		value.fetch_or(kRetiredBit, std::memory_order_release);
+	}
+
+	uint64_t Read() const noexcept
+	{
+		// Load `dirty` BEFORE `raw` so a concurrent commit that transitions
+		// raw: v -> v+1 (odd), clears dirty -> 0, and transitions raw: v+1 -> v+2
+		// can never let us pair an old even `v` with the cleared `dirty == 0`.
+		uint32_t d = dirty.load(std::memory_order_acquire);
+		uint64_t v = value.raw.load(std::memory_order_acquire);
+		if (v & kRetiredBit)
+			return 0;
+		if (d == 0u && (v & 1ull) == 0ull)
+			return v;
+		for (;;) {
+			d = dirty.load(std::memory_order_acquire);
+			v = value.raw.load(std::memory_order_acquire);
+			if (v & kRetiredBit)
+				return 0;
+			if ((v & 1ull) != 0ull) {
+				_mm_pause();
+				continue;
+			}
+			if (d == 0u)
+				return v;
+			uint64_t expected = v;
+			if (value.raw.compare_exchange_weak(
+					expected, v + 1ull,
+					std::memory_order_acq_rel, std::memory_order_acquire)) {
+				dirty.exchange(0u, std::memory_order_acq_rel);
+				uint64_t odd = v + 1ull;
+				const uint64_t next = v + 2ull;
+				if (!value.raw.compare_exchange_strong(
+						odd, next,
+						std::memory_order_release, std::memory_order_acquire)) {
+					if (odd & kRetiredBit)
+						return 0;
+					continue;
+				}
+				return next;
+			}
+		}
+	}
 };
 
 // Lock and version storage for one descriptor heap. Each shard occupies its
@@ -90,7 +179,7 @@ public:
 	void Deactivate()
 	{
 		active_.store(false, std::memory_order_release);
-		version_->value.store(0, std::memory_order_release);
+		version_->Retire();
 	}
 
 	// Publish when the dense slot arrays are ready. Access to their records
@@ -112,7 +201,10 @@ public:
 
 	void ResetVersions()
 	{
-		version_->value.store(IsActive() ? 1 : 0, std::memory_order_release);
+		if (IsActive())
+			version_->MarkDirty();
+		else
+			version_->Retire();
 		if (!versionPages_)
 			return;
 		for (uint32_t pageIndex = 0;
@@ -145,32 +237,35 @@ public:
 	// descriptor without weakening per-slot identity validation.
 	void PublishSlotIdentity(uint32_t slot, uint64_t valueId)
 	{
-		VersionPage *page = EnsureVersionPage(slot);
-		if (page) {
-			typename VersionPage::SlotState &state =
-				page->slots[slot & (VersionPageSize - 1)];
-			// Odd means a publication is in progress. Readers only accept the
-			// value when the same even version brackets the Value ID load. Slot
-			// writers are serialized by the owning shard lock, so the second
-			// contended atomic RMW formerly used here bought no correctness. An
-			// exchange starts publication and the release store completes it.
-			const uint64_t previous = state.version.fetch_or(
-				1ull, std::memory_order_acq_rel);
-			state.valueId.store(valueId, std::memory_order_relaxed);
-			// Versions are initialized even and only one writer owns this slot.
-			// Advancing from the previous even generation preserves cache-key
-			// invalidation, including wraparound's even parity.
-			const uint64_t completedVersion = (previous + 2ull) & ~1ull;
-			state.version.store(completedVersion,
-				std::memory_order_release);
+		if (!versionPages_ || slot >= maxSlots_)
+			return;
+		VersionPage *page = versionPages_[slot / VersionPageSize].load(
+			std::memory_order_acquire);
+		if (!page) {
+			if (valueId == 0)
+				return;
+			page = EnsureVersionPage(slot);
+			if (!page)
+				return;
 		}
+		typename VersionPage::SlotState &state =
+			page->slots[slot & (VersionPageSize - 1)];
+		// Odd means a publication is in progress. Readers only accept the
+		// value when the same even version brackets the Value ID load. Each
+		// slot has a single concurrent writer under D3D12/shard locking, so
+		// under x86-64 TSO a relaxed odd store + release fence replaces the
+		// locked fetch_or RMW without weakening seqlock ordering.
+		const uint64_t previous = state.version.load(std::memory_order_relaxed);
+		state.version.store(previous | 1ull, std::memory_order_relaxed);
+		std::atomic_thread_fence(std::memory_order_release);
+		state.valueId.store(valueId, std::memory_order_relaxed);
+		const uint64_t completedVersion = (previous + 2ull) & ~1ull;
+		state.version.store(completedVersion, std::memory_order_release);
 	}
 
 	void BumpHeapVersion()
 	{
-		uint64_t current = version_->value.load(std::memory_order_relaxed);
-		while (current && !version_->value.compare_exchange_weak(
-				current, current + 1, std::memory_order_release, std::memory_order_relaxed)) {}
+		version_->MarkDirty();
 	}
 
 	struct SlotIdentity
@@ -229,7 +324,7 @@ public:
 	uint64_t ReadSlotVersion(uint32_t slot) const
 	{
 		if (!versionPages_ || slot >= maxSlots_)
-			return version_->value.load(std::memory_order_acquire);
+			return version_->Read();
 		VersionPage *page = versionPages_[slot / VersionPageSize].load(
 			std::memory_order_acquire);
 		return page ?
@@ -241,7 +336,7 @@ public:
 
 	uint64_t ReadVersion() const
 	{
-		return version_->value.load(std::memory_order_acquire);
+		return version_->Read();
 	}
 
 private:
@@ -327,6 +422,9 @@ private:
 // uses). Chunk publication is atomic because different slot locks can touch
 // the same chunk for the first time concurrently.
 template <typename Value>
+struct DX12ChunkedStoreHasSeqlock : std::false_type {};
+
+template <typename Value>
 class DX12ChunkedDescriptorStore
 {
 public:
@@ -334,7 +432,18 @@ public:
 	static_assert((ChunkSlots & (ChunkSlots - 1)) == 0,
 		"descriptor chunk slot count must be a power of two");
 
-	struct Chunk
+	struct EmptySeqlock {};
+	struct PerSlotSeqlock
+	{
+		std::array<std::atomic<uint32_t>, ChunkSlots> seq;
+		PerSlotSeqlock()
+		{
+			for (std::atomic<uint32_t> &s : seq)
+				s.store(0, std::memory_order_relaxed);
+		}
+	};
+
+	struct Chunk : std::conditional_t<DX12ChunkedStoreHasSeqlock<Value>::value, PerSlotSeqlock, EmptySeqlock>
 	{
 		std::array<Value, ChunkSlots> values = {};
 		std::array<uint8_t, ChunkSlots> occupied = {};

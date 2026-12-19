@@ -38,6 +38,8 @@ public:
 				AcquireSRWLockExclusive(&gDescriptorLock);
 				auto retired = InvalidateDescriptorHeapLocked(mHeap);
 				ReleaseSRWLockExclusive(&gDescriptorLock);
+				if (retired)
+					DX12DescriptorHeapShadowUtils::WaitForHeapReaders();
 			}
 			delete this;
 		}

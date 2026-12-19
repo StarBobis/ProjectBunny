@@ -584,14 +584,28 @@ void DX12ReadbackRecordTextureCopy(ID3D12GraphicsCommandList *list, ID3D12Resour
 	if (DX12HotPathState::trackTextureUpdates.load(std::memory_order_relaxed) != 1 &&
 		DX12HasCachedTextureHash(target))
 		return;
+	const UINT64 workFlags = DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed);
 	constexpr UINT64 captureFlags = DX12HotPathState::FLAG_HUNT_ENABLED |
 		DX12HotPathState::FLAG_FRAME_ANALYSIS_ACTIVE | DX12HotPathState::FLAG_SHADER_DUMP_ACTIVE;
-	if (!DX12StageGates::Enabled(DX12StageGates::Gate::TextureHashEager) &&
-		!(DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed) & captureFlags) && !IsWanted(target)) {
+	constexpr UINT64 eagerWorkFlags = captureFlags |
+		DX12HotPathState::FLAG_TEXTURE_FILTER_HASH | DX12HotPathState::FLAG_SKIN_PROBE |
+		DX12HotPathState::FLAG_AUTO_CHECK_COMPUTE | DX12HotPathState::FLAG_AUTO_CHECK_GRAPHICS;
+	// Auto-gate eager texture readback: only hash streamed texture uploads eagerly
+	// when an active consumer actually needs pre-populated hashes (static texture
+	// replacements, deny_cpu_read/expand_region_copy, filter_index hash, skin probe,
+	// or Hunt/FA/Dump). Direct unit-test calls bypass NeedsTextureHashTracking and
+	// preserve explicit Gate::TextureHashEager semantics.
+	const bool eagerNeeded = DX12StageGates::Enabled(DX12StageGates::Gate::TextureHashEager) &&
+		(DX12HasEagerTextureHashOverrides() ||
+		 DX12HotPathState::HasAnyFlag(workFlags, eagerWorkFlags) ||
+		 !DX12HotPathState::NeedsTextureHashTracking(workFlags));
+	if (!eagerNeeded && !(workFlags & captureFlags) && !IsWanted(target)) {
 		// Invalidate in submission order even when no GPU copy is recorded.
 		// A late hash from an older submission must not match the new contents.
+		// Skip deferral completely when no texture hashes are cached at all.
 		DX12_PROF_COUNT("Rm.TextureHashUnrequestedCopies");
-		DeferTexture(list, target, false);
+		if (DX12HasAnyCachedTextureHashes())
+			DeferTexture(list, target, false);
 		return;
 	}
 	if (!location || !location->pResource) {

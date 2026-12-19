@@ -22,17 +22,16 @@ class DX12CpuDescriptorPages
 	static constexpr UINT MinBlockSize = 256;
 	static constexpr UINT MaxBlocks = 32;
 
-	static constexpr UINT32 TagEmpty = 0;
-	static constexpr UINT32 TagInlineCbv = 2;
-	static constexpr UINT32 TagShadow = 3;
-	static constexpr UINT32 TagLegacyDeferredCbv = 4;
-	static constexpr UINT32 TagLost = 5;
+	static constexpr uint8_t TagEmpty = 0;
+	static constexpr uint8_t TagInlineCbv = 2;
+	static constexpr uint8_t TagShadow = 3;
+	static constexpr uint8_t TagLegacyDeferredCbv = 4;
+	static constexpr uint8_t TagLost = 5;
 
-	struct MirrorSlot
+	struct InlineCbvDesc
 	{
-		UINT64 a = 0;
-		UINT32 b = 0;
-		UINT32 tag = TagEmpty;
+		UINT64 bufferLocation = 0;
+		UINT32 sizeInBytes = 0;
 	};
 
 	struct Block
@@ -40,10 +39,15 @@ class DX12CpuDescriptorPages
 		std::mutex creation;
 		Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
 		std::atomic<SIZE_T> base = 0;
-		std::unique_ptr<MirrorSlot[]> slotStorage;
-		std::atomic<MirrorSlot *> slots = nullptr;
+		std::unique_ptr<uint8_t[]> tagStorage;
+		std::atomic<uint8_t *> tags = nullptr;
+		std::unique_ptr<InlineCbvDesc[]> cbvStorage;
+		std::atomic<InlineCbvDesc *> cbvs = nullptr;
 	};
 
+	// Hot read-only / rarely-mutated metadata packed into the first 64B cache line
+	// so DeferConstantBufferViewWithDesc and Write check capacity, blockShift,
+	// blockMask, and writeVersionsPtr from a single L1 line.
 	ID3D12Device *device;
 	const UINT increment;
 	const UINT capacity;
@@ -52,18 +56,32 @@ class DX12CpuDescriptorPages
 	const UINT blockShift;
 	const UINT blockMask;
 	const UINT numBlocks;
-	std::unique_ptr<Block[]> blocks;
-	// Compact flat array of per-block MirrorSlot* pointers (256B = 4 cache lines)
-	// so EnsureSlots avoids striding across 120B Block mutex structs on 1M+ writes/s.
-	std::atomic<MirrorSlot *> fastSlots[MaxBlocks]{};
+	mutable std::atomic<std::atomic<uint64_t> *> writeVersionsPtr = nullptr;
+	mutable std::atomic<std::atomic<uint64_t> *> writeVersionActiveBitsPtr = nullptr;
 	std::atomic<bool> anyWritten = false;
+	std::unique_ptr<Block[]> blocks;
+	// Coalesced per-block fast pointers (32B = half cache line per block) so
+	// EnsureBlock/EnsureTags/EnsureCbvs hit one cache line instead of striding
+	// across three separate 256B arrays or 120B Block mutex structs.
+	struct alignas(32) FastBlock
+	{
+		std::atomic<SIZE_T> base{0};
+		std::atomic<uint8_t *> tags{nullptr};
+		std::atomic<InlineCbvDesc *> cbvs{nullptr};
+	};
+	static_assert(sizeof(FastBlock) == 32, "FastBlock should pack into 32 bytes");
+	FastBlock fastBlocks[MaxBlocks]{};
 
 	// One token per 64 slots, allocated and issued lazily only when a consumer
 	// queries PhysicalWriteFingerprint to cache a cloned PreSkin table.
+	// writeVersionActiveBits tracks which 64-slot words currently hold a non-zero
+	// token in a ~2 KB L1-resident bitset so 99% of descriptor writes never touch
+	// the 125 KB writeVersionsStorage array.
 	inline static std::atomic<uint64_t> nextWriteVersion{1};
 	mutable std::mutex writeVersionMutex;
 	mutable std::unique_ptr<std::atomic<uint64_t>[]> writeVersionsStorage;
-	mutable std::atomic<std::atomic<uint64_t> *> writeVersionsPtr = nullptr;
+	mutable std::unique_ptr<std::atomic<uint64_t>[]> writeVersionActiveBitsStorage;
+	mutable std::atomic<UINT> writeVersionActiveWordCount = 0;
 
 	static UINT BlockSizeFor(UINT slots)
 	{
@@ -80,59 +98,137 @@ class DX12CpuDescriptorPages
 		std::lock_guard lock(writeVersionMutex);
 		if (!writeVersionsStorage) {
 			const UINT words = (capacity - 1) / 64 + 1;
+			const UINT activeWords = (words + 63u) >> 6;
 			writeVersionsStorage = std::make_unique<std::atomic<uint64_t>[]>(words);
 			for (UINT i = 0; i < words; ++i)
 				writeVersionsStorage[i].store(0, std::memory_order_relaxed);
+			writeVersionActiveBitsStorage = std::make_unique<std::atomic<uint64_t>[]>(activeWords);
+			for (UINT i = 0; i < activeWords; ++i)
+				writeVersionActiveBitsStorage[i].store(0, std::memory_order_relaxed);
+			writeVersionActiveWordCount.store(activeWords, std::memory_order_relaxed);
+			writeVersionActiveBitsPtr.store(
+				writeVersionActiveBitsStorage.get(), std::memory_order_release);
 			writeVersionsPtr.store(writeVersionsStorage.get(), std::memory_order_release);
 		}
 		return writeVersionsPtr.load(std::memory_order_relaxed);
 	}
 
-	void InvalidateWriteVersionRange(UINT slot, UINT count)
+	__forceinline void InvalidateWriteVersionRange(UINT slot, UINT count)
 	{
 		auto *wv = writeVersionsPtr.load(std::memory_order_acquire);
 		if (!wv || !count)
 			return;
-		const UINT first = slot >> 6;
-		const UINT last = (slot + count - 1) >> 6;
-		for (UINT word = first; word <= last; ++word) {
+		auto *activeBits = writeVersionActiveBitsPtr.load(std::memory_order_relaxed);
+		if (count == 1) {
+			const UINT word = slot >> 6;
+			if (!activeBits) {
+				if (wv[word].load(std::memory_order_relaxed))
+					wv[word].store(0, std::memory_order_release);
+				return;
+			}
+			const UINT bw = word >> 6;
+			const uint64_t bitMask = 1ull << (word & 63u);
+			if ((activeBits[bw].load(std::memory_order_acquire) & bitMask) == 0)
+				return;
 			if (wv[word].load(std::memory_order_relaxed))
 				wv[word].store(0, std::memory_order_release);
+			activeBits[bw].fetch_and(~bitMask, std::memory_order_release);
+			return;
+		}
+		const UINT first = slot >> 6;
+		const UINT last = (slot + count - 1) >> 6;
+		if (!activeBits) {
+			for (UINT word = first; word <= last; ++word) {
+				if (wv[word].load(std::memory_order_relaxed))
+					wv[word].store(0, std::memory_order_release);
+			}
+			return;
+		}
+		const UINT firstBitWord = first >> 6;
+		const UINT lastBitWord = last >> 6;
+		for (UINT bw = firstBitWord; bw <= lastBitWord; ++bw) {
+			const UINT lo = (bw == firstBitWord) ? (first & 63u) : 0u;
+			const UINT hi = (bw == lastBitWord) ? (last & 63u) : 63u;
+			const uint64_t rangeMask = (~0ull << lo) & (~0ull >> (63u - hi));
+			if ((activeBits[bw].load(std::memory_order_acquire) & rangeMask) == 0)
+				continue;
+			uint64_t cleared =
+				activeBits[bw].fetch_and(~rangeMask, std::memory_order_acq_rel) & rangeMask;
+			while (cleared) {
+				const UINT bit = static_cast<UINT>(std::countr_zero(cleared));
+				const UINT word = (bw << 6) + bit;
+				if (wv[word].load(std::memory_order_relaxed))
+					wv[word].store(0, std::memory_order_release);
+				cleared &= cleared - 1;
+			}
 		}
 	}
 
-	MirrorSlot *EnsureSlotsSlow(UINT index)
+	__declspec(noinline) uint8_t *EnsureTagsSlow(UINT index)
 	{
 		if (!anyWritten.load(std::memory_order_relaxed))
 			anyWritten.store(true, std::memory_order_release);
 		Block &block = blocks[index];
-		if (auto *s = block.slots.load(std::memory_order_acquire)) {
-			fastSlots[index].store(s, std::memory_order_release);
-			return s;
+		if (auto *t = block.tags.load(std::memory_order_acquire)) {
+			fastBlocks[index].tags.store(t, std::memory_order_release);
+			return t;
 		}
 		std::lock_guard lock(block.creation);
-		if (!block.slotStorage) {
+		if (!block.tagStorage) {
 			const UINT count = (std::min)(blockSize, capacity - (index << blockShift));
-			block.slotStorage = std::make_unique<MirrorSlot[]>(count);
-			block.slots.store(block.slotStorage.get(), std::memory_order_release);
+			block.tagStorage = std::make_unique<uint8_t[]>(count);
+			uint8_t *t = block.tagStorage.get();
+			block.tags.store(t, std::memory_order_release);
+			fastBlocks[index].tags.store(t, std::memory_order_release);
+			return t;
 		}
-		MirrorSlot *s = block.slots.load(std::memory_order_relaxed);
-		fastSlots[index].store(s, std::memory_order_release);
-		return s;
+		uint8_t *t = block.tags.load(std::memory_order_relaxed);
+		fastBlocks[index].tags.store(t, std::memory_order_release);
+		return t;
 	}
 
-	MirrorSlot *EnsureSlots(UINT index)
+	__forceinline uint8_t *EnsureTags(UINT index)
 	{
-		if (auto *s = fastSlots[index].load(std::memory_order_acquire))
-			return s;
-		return EnsureSlotsSlow(index);
+		if (auto *t = fastBlocks[index].tags.load(std::memory_order_acquire))
+			return t;
+		return EnsureTagsSlow(index);
 	}
 
-	SIZE_T EnsureBlock(UINT index)
+	__declspec(noinline) InlineCbvDesc *EnsureCbvsSlow(UINT index)
 	{
 		Block &block = blocks[index];
-		if (auto base = block.base.load(std::memory_order_acquire))
+		if (auto *c = block.cbvs.load(std::memory_order_acquire)) {
+			fastBlocks[index].cbvs.store(c, std::memory_order_release);
+			return c;
+		}
+		std::lock_guard lock(block.creation);
+		if (!block.cbvStorage) {
+			const UINT count = (std::min)(blockSize, capacity - (index << blockShift));
+			block.cbvStorage = std::make_unique<InlineCbvDesc[]>(count);
+			InlineCbvDesc *c = block.cbvStorage.get();
+			block.cbvs.store(c, std::memory_order_release);
+			fastBlocks[index].cbvs.store(c, std::memory_order_release);
+			return c;
+		}
+		InlineCbvDesc *c = block.cbvs.load(std::memory_order_relaxed);
+		fastBlocks[index].cbvs.store(c, std::memory_order_release);
+		return c;
+	}
+
+	__forceinline InlineCbvDesc *EnsureCbvs(UINT index)
+	{
+		if (auto *c = fastBlocks[index].cbvs.load(std::memory_order_acquire))
+			return c;
+		return EnsureCbvsSlow(index);
+	}
+
+	__declspec(noinline) SIZE_T EnsureBlockSlow(UINT index)
+	{
+		Block &block = blocks[index];
+		if (auto base = block.base.load(std::memory_order_acquire)) {
+			fastBlocks[index].base.store(base, std::memory_order_release);
 			return base;
+		}
 		std::lock_guard lock(block.creation);
 		if (!block.heap) {
 			D3D12_DESCRIPTOR_HEAP_DESC desc{};
@@ -141,9 +237,21 @@ class DX12CpuDescriptorPages
 			desc.NodeMask = nodeMask;
 			if (FAILED(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&block.heap))))
 				return 0;
-			block.base.store(block.heap->GetCPUDescriptorHandleForHeapStart().ptr, std::memory_order_release);
+			const SIZE_T base = block.heap->GetCPUDescriptorHandleForHeapStart().ptr;
+			block.base.store(base, std::memory_order_release);
+			fastBlocks[index].base.store(base, std::memory_order_release);
+			return base;
 		}
-		return block.base.load(std::memory_order_relaxed);
+		const SIZE_T base = block.base.load(std::memory_order_relaxed);
+		fastBlocks[index].base.store(base, std::memory_order_release);
+		return base;
+	}
+
+	__forceinline SIZE_T EnsureBlock(UINT index)
+	{
+		if (auto base = fastBlocks[index].base.load(std::memory_order_acquire))
+			return base;
+		return EnsureBlockSlow(index);
 	}
 
 public:
@@ -173,15 +281,24 @@ public:
 		auto *wv = EnsureWriteVersions();
 		if (!wv)
 			return 0;
+		auto *activeBits = writeVersionActiveBitsPtr.load(std::memory_order_acquire);
 		uint64_t hash = 0;
-		const UINT last = (slot + count - 1) / 64;
-		for (UINT word = slot / 64; word <= last; ++word) {
+		const UINT last = (slot + count - 1) >> 6;
+		for (UINT word = slot >> 6; word <= last; ++word) {
 			auto &entry = wv[word];
 			uint64_t version = entry.load(std::memory_order_acquire);
 			if (!version) {
+				const UINT bitWord = word >> 6;
+				const uint64_t bitMask = 1ull << (word & 63u);
+				if (activeBits)
+					activeBits[bitWord].fetch_or(bitMask, std::memory_order_acq_rel);
 				const auto fresh = nextWriteVersion.fetch_add(1, std::memory_order_relaxed);
 				if (entry.compare_exchange_strong(version, fresh, std::memory_order_acq_rel))
 					version = fresh;
+				// Re-assert the active bit if a concurrent invalidation cleared it
+				// before our CAS published the fresh token.
+				if (activeBits && (activeBits[bitWord].load(std::memory_order_acquire) & bitMask) == 0)
+					activeBits[bitWord].fetch_or(bitMask, std::memory_order_release);
 			}
 			hash = HashCombine64(hash, version);
 		}
@@ -192,26 +309,79 @@ public:
 	{
 		if (slot >= capacity)
 			return;
-		if (auto *s = EnsureSlots(slot >> blockShift)) {
-			MirrorSlot &entry = s[slot & blockMask];
-			entry.a = 0;
-			entry.b = 0;
-			entry.tag = TagLegacyDeferredCbv;
+		if (auto *t = EnsureTags(slot >> blockShift)) {
+			uint8_t &tagRef = t[slot & blockMask];
+			if (tagRef != TagLegacyDeferredCbv)
+				tagRef = TagLegacyDeferredCbv;
 		}
 		InvalidateWriteVersionRange(slot, 1);
 	}
 
 	void DeferConstantBufferViewWithDesc(UINT slot, const D3D12_CONSTANT_BUFFER_VIEW_DESC &desc)
 	{
-		if (slot >= capacity)
+		if (slot >= capacity) [[unlikely]]
 			return;
-		if (auto *s = EnsureSlots(slot >> blockShift)) {
-			MirrorSlot &entry = s[slot & blockMask];
-			entry.a = desc.BufferLocation;
-			entry.b = desc.SizeInBytes;
-			entry.tag = TagInlineCbv;
+		const UINT blk = slot >> blockShift;
+		const UINT inBlock = slot & blockMask;
+		FastBlock &fb = fastBlocks[blk];
+		uint8_t *t = fb.tags.load(std::memory_order_acquire);
+		InlineCbvDesc *c = fb.cbvs.load(std::memory_order_acquire);
+		if (!t) [[unlikely]]
+			t = EnsureTagsSlow(blk);
+		if (!c) [[unlikely]]
+			c = EnsureCbvsSlow(blk);
+		if (c && t) [[likely]] {
+			const uint8_t prevTag = t[inBlock];
+			InlineCbvDesc &entry = c[inBlock];
+			if (prevTag == TagInlineCbv &&
+				entry.bufferLocation == desc.BufferLocation &&
+				entry.sizeInBytes == desc.SizeInBytes)
+				return;
+			entry.bufferLocation = desc.BufferLocation;
+			entry.sizeInBytes = desc.SizeInBytes;
+			if (prevTag != TagInlineCbv)
+				t[inBlock] = TagInlineCbv;
 		}
 		InvalidateWriteVersionRange(slot, 1);
+	}
+
+	struct ShadowBlockView
+	{
+		SIZE_T base = 0;
+		uint8_t *tags = nullptr;
+		UINT blockStartSlot = 0;
+		UINT blockEndSlot = 0;
+	};
+
+	__forceinline ShadowBlockView PrepareShadowBlock(UINT slot)
+	{
+		ShadowBlockView view{};
+		if (slot >= capacity)
+			return view;
+		const UINT blk = slot >> blockShift;
+		view.base = EnsureBlock(blk);
+		view.tags = EnsureTags(blk);
+		view.blockStartSlot = blk << blockShift;
+		view.blockEndSlot = (std::min)(capacity, view.blockStartSlot + blockSize);
+		return view;
+	}
+
+	__forceinline void MarkShadowTags(uint8_t *tags, UINT inBlockStart, UINT count, SIZE_T base)
+	{
+		if (!tags || !count)
+			return;
+		const uint8_t tag = base ? TagShadow : TagLost;
+		for (UINT i = 0; i < count; ++i) {
+			uint8_t &tagRef = tags[inBlockStart + i];
+			if (tagRef != tag)
+				tagRef = tag;
+		}
+	}
+
+	__forceinline void FinishShadowWriteRange(UINT slot, UINT count)
+	{
+		if (slot < capacity && count && count <= capacity - slot)
+			InvalidateWriteVersionRange(slot, count);
 	}
 
 	Footprint GetFootprint() const
@@ -240,11 +410,11 @@ public:
 			const SIZE_T base = EnsureBlock(blk);
 			if (base)
 				write(D3D12_CPU_DESCRIPTOR_HANDLE{base + (slot & blockMask) * SIZE_T(increment)}, 0, 1, base);
-			if (auto *s = EnsureSlots(blk)) {
-				MirrorSlot &entry = s[slot & blockMask];
-				entry.a = 0;
-				entry.b = 0;
-				entry.tag = base ? TagShadow : TagLost;
+			if (auto *t = EnsureTags(blk)) {
+				const uint8_t tag = base ? TagShadow : TagLost;
+				uint8_t &tagRef = t[slot & blockMask];
+				if (tagRef != tag)
+					tagRef = tag;
 			}
 			InvalidateWriteVersionRange(slot, 1);
 			return;
@@ -258,13 +428,12 @@ public:
 			const SIZE_T base = EnsureBlock(blk);
 			if (base)
 				write(D3D12_CPU_DESCRIPTOR_HANDLE{base + inBlock * SIZE_T(increment)}, offset, n, base);
-			if (auto *s = EnsureSlots(blk)) {
-				const UINT32 tag = base ? TagShadow : TagLost;
+			if (auto *t = EnsureTags(blk)) {
+				const uint8_t tag = base ? TagShadow : TagLost;
 				for (UINT i = 0; i < n; ++i) {
-					MirrorSlot &entry = s[inBlock + i];
-					entry.a = 0;
-					entry.b = 0;
-					entry.tag = tag;
+					uint8_t &tagRef = t[inBlock + i];
+					if (tagRef != tag)
+						tagRef = tag;
 				}
 			}
 			offset += n;
@@ -286,16 +455,18 @@ public:
 			const UINT blk = current >> blockShift;
 			const UINT inBlock = current & blockMask;
 			const UINT n = (std::min)(count - offset, blockSize - inBlock);
-			const MirrorSlot *s = fastSlots[blk].load(std::memory_order_acquire);
-			if (!s) {
+			const uint8_t *t = fastBlocks[blk].tags.load(std::memory_order_acquire);
+			if (!t) {
 				offset += n;
 				continue;
 			}
-			const SIZE_T base = blocks[blk].base.load(std::memory_order_acquire);
+			SIZE_T base = fastBlocks[blk].base.load(std::memory_order_acquire);
+			if (!base)
+				base = blocks[blk].base.load(std::memory_order_acquire);
+			const InlineCbvDesc *cbvs = nullptr;
 			UINT i = 0;
 			while (i < n) {
-				const MirrorSlot &entry = s[inBlock + i];
-				const UINT32 tag = entry.tag;
+				const uint8_t tag = t[inBlock + i];
 				if (tag == TagEmpty) {
 					++i;
 					continue;
@@ -303,7 +474,15 @@ public:
 				if (tag == TagLost)
 					return false;
 				if (tag == TagInlineCbv) {
-					D3D12_CONSTANT_BUFFER_VIEW_DESC desc{entry.a, entry.b};
+					if (!cbvs) {
+						cbvs = fastBlocks[blk].cbvs.load(std::memory_order_acquire);
+						if (!cbvs)
+							cbvs = blocks[blk].cbvs.load(std::memory_order_acquire);
+						if (!cbvs)
+							return false;
+					}
+					const InlineCbvDesc &entry = cbvs[inBlock + i];
+					D3D12_CONSTANT_BUFFER_VIEW_DESC desc{entry.bufferLocation, entry.sizeInBytes};
 					device->CreateConstantBufferView(&desc,
 						{dest.ptr + static_cast<SIZE_T>(offset + i) * increment});
 					++i;
@@ -322,7 +501,7 @@ public:
 					if (!base)
 						return false;
 					UINT run = 1;
-					while (i + run < n && s[inBlock + i + run].tag == TagShadow)
+					while (i + run < n && t[inBlock + i + run] == TagShadow)
 						++run;
 					device->CopyDescriptorsSimple(run,
 						{dest.ptr + static_cast<SIZE_T>(offset + i) * increment},
