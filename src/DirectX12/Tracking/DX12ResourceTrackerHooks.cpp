@@ -57,6 +57,12 @@ const D3D12_RESOURCE_DESC1 *DX12ResourceTrackerHookRuntime::PrepareResourceDesc1
 	return DX12ModAdjustBufferResourceDesc1(storage, source) ? storage : desc;
 }
 
+namespace {
+constexpr GUID kResizedVlrBufferPrivateDataGuid =
+	{0x6a9d41e3, 0x5c2b, 0x4f7a, {0x91, 0x3e, 0x84, 0x20, 0xd5, 0x7c, 0x19, 0x4b}};
+thread_local UINT64 gLastPreparedResizedBufferWidth = 0;
+} // namespace
+
 const D3D12_RESOURCE_DESC *DX12ResourceTrackerHookRuntime::PrepareResourceDescForCreation(
 	const D3D12_RESOURCE_DESC *desc,
 	D3D12_RESOURCE_DESC *storage,
@@ -69,6 +75,7 @@ const D3D12_RESOURCE_DESC *DX12ResourceTrackerHookRuntime::PrepareResourceDescFo
 	DX12PreparedResourceCreation *preparedOut,
 	D3D12_CPU_PAGE_PROPERTY cpuPageProperty)
 {
+	gLastPreparedResizedBufferWidth = 0;
 	if (clearValueOut)
 		*clearValueOut = inClearValue;
 	if (preparedOut)
@@ -80,6 +87,8 @@ const D3D12_RESOURCE_DESC *DX12ResourceTrackerHookRuntime::PrepareResourceDescFo
 	const bool modified = DX12ModAdjustResourceDesc(
 		storage, heapType, heapFlags, inClearValue, outClearValue,
 		true, source, &prepared, cpuPageProperty);
+	if (modified && storage->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && storage->Width > desc->Width)
+		gLastPreparedResizedBufferWidth = storage->Width;
 	if (preparedOut)
 		*preparedOut = prepared;
 	if (clearValueOut && prepared.clearValueModified && outClearValue)
@@ -99,6 +108,7 @@ const D3D12_RESOURCE_DESC1 *DX12ResourceTrackerHookRuntime::PrepareResourceDesc1
 	DX12PreparedResourceCreation *preparedOut,
 	D3D12_CPU_PAGE_PROPERTY cpuPageProperty)
 {
+	gLastPreparedResizedBufferWidth = 0;
 	if (clearValueOut)
 		*clearValueOut = inClearValue;
 	if (preparedOut)
@@ -110,6 +120,8 @@ const D3D12_RESOURCE_DESC1 *DX12ResourceTrackerHookRuntime::PrepareResourceDesc1
 	const bool modified = DX12ModAdjustResourceDesc1(
 		storage, heapType, heapFlags, inClearValue, outClearValue,
 		true, source, &prepared, cpuPageProperty);
+	if (modified && storage->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && storage->Width > desc->Width)
+		gLastPreparedResizedBufferWidth = storage->Width;
 	if (preparedOut)
 		*preparedOut = prepared;
 	if (clearValueOut && prepared.clearValueModified && outClearValue)
@@ -1446,6 +1458,13 @@ void DX12ResourceTrackerHookRuntime::RecordCreatedResource(
 	const PlacedResourceInfo *placedInfo,
 	D3D12_RESOURCE_STATES initialState)
 {
+	const UINT64 resizedBufferWidth = std::exchange(gLastPreparedResizedBufferWidth, 0);
+	if (SUCCEEDED(hr) && resource && *resource && desc &&
+		desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+		resizedBufferWidth != 0 && desc->Width == resizedBufferWidth) {
+		static_cast<ID3D12Resource *>(*resource)->SetPrivateData(
+			kResizedVlrBufferPrivateDataGuid, sizeof(resizedBufferWidth), &resizedBufferWidth);
+	}
 	if (FAILED(hr) && resource && desc) {
 		DX12_LOG("DX12CreateResource", "status=failed,hr=0x%08lx,dimension=%u,width=%llu,height=%u,flags=0x%x,placed=%d,heapOffset=%llu",
 			static_cast<unsigned long>(hr), static_cast<unsigned>(desc->Dimension), desc->Width,

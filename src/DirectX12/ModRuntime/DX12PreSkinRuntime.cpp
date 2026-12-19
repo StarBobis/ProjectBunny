@@ -2399,16 +2399,28 @@ bool DX12ModResolveExpandedPreSkinBufferWidth(
 	ReleaseSRWLockShared(&gModLock);
 	if (!configured) {
 		if (const auto creationTable = gCreationTextureOverrideTable.load(std::memory_order_acquire)) {
+			const auto matchesCfg = [&](const Bunny::TextureOverrideConfig &cfg) {
+				return cfg.hasVertexLimitRaise &&
+					cfg.overrideByteWidth == info.outputByteWidth &&
+					(!info.vertexStride || cfg.overrideByteStride == info.vertexStride);
+			};
 			for (const auto &rule : creationTable->rules) {
-				if (!rule || !rule->config)
-					continue;
-				const auto &cfg = *rule->config;
-				if (!cfg.hasVertexLimitRaise)
-					continue;
-				if (cfg.overrideByteWidth == info.outputByteWidth &&
-				    (!info.vertexStride || cfg.overrideByteStride == info.vertexStride)) {
+				if (rule && rule->config && matchesCfg(*rule->config)) {
 					configured = true;
 					break;
+				}
+			}
+			if (!configured) {
+				for (const auto &[h, bucket] : creationTable->exactHashRules) {
+					(void)h;
+					for (const auto &rule : bucket) {
+						if (rule && rule->config && matchesCfg(*rule->config)) {
+							configured = true;
+							break;
+						}
+					}
+					if (configured)
+						break;
 				}
 			}
 		}
@@ -2420,6 +2432,8 @@ bool DX12ModResolveExpandedPreSkinBufferWidth(
 	return true;
 }
 
+static constexpr GUID kResizedVlrBufferPrivateDataGuid =
+	{0x6a9d41e3, 0x5c2b, 0x4f7a, {0x91, 0x3e, 0x84, 0x20, 0xd5, 0x7c, 0x19, 0x4b}};
 
 bool DX12ModAdjustUavDesc(
 	ID3D12Resource *resource, D3D12_UNORDERED_ACCESS_VIEW_DESC *desc, const char *source)
@@ -2427,7 +2441,8 @@ bool DX12ModAdjustUavDesc(
 	if (!resource || !desc || desc->ViewDimension != D3D12_UAV_DIMENSION_BUFFER)
 		return false;
 	const auto creationTable = gCreationTextureOverrideTable.load(std::memory_order_acquire);
-	const bool hasCreationRules = creationTable && !creationTable->rules.empty();
+	const bool hasCreationRules = creationTable &&
+		(!creationTable->rules.empty() || !creationTable->exactHashRules.empty());
 	if (gHasVertexLimitRaiseConfigs == 0 && !hasCreationRules)
 		return false;
 
@@ -2441,6 +2456,14 @@ bool DX12ModAdjustUavDesc(
 
 	D3D12_RESOURCE_DESC resourceDesc = resource->GetDesc();
 	if (resourceDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+		return false;
+
+	// Scope UAV expansion strictly to buffers that were actually resized at
+	// creation time by a VLR/creation override, never unrelated large buffers.
+	UINT64 resizedWidth = 0;
+	UINT tagSize = sizeof(resizedWidth);
+	if (FAILED(resource->GetPrivateData(kResizedVlrBufferPrivateDataGuid, &tagSize, &resizedWidth)) ||
+		tagSize != sizeof(resizedWidth) || resizedWidth == 0 || resizedWidth != resourceDesc.Width)
 		return false;
 
 	DX12VertexLimitRaiseConfig match;
@@ -2489,6 +2512,19 @@ bool DX12ModAdjustUavDesc(
 			considerCandidate(
 				cfg.overrideByteStride, cfg.uavByteStride,
 				cfg.overrideByteWidth, cfg.overrideNumElements);
+		}
+		for (const auto &[h, bucket] : creationTable->exactHashRules) {
+			(void)h;
+			for (const auto &rule : bucket) {
+				if (!rule || !rule->config)
+					continue;
+				const auto &cfg = *rule->config;
+				if (!cfg.hasVertexLimitRaise)
+					continue;
+				considerCandidate(
+					cfg.overrideByteStride, cfg.uavByteStride,
+					cfg.overrideByteWidth, cfg.overrideNumElements);
+			}
 		}
 	}
 

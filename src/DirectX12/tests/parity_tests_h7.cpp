@@ -1783,6 +1783,90 @@ void TestH729RegionHashReloadAndModBuffersParity(ID3D12Device *device)
 	std::puts("PASS DX12 H7-29 Region Hash Reload Resilience & Mod Compute Buffer Hashing Parity");
 }
 
+// ============================================================================
+// H7-19: DX12ModAdjustUavDesc scoped strictly to VLR-resized buffers + exactHashRules
+// ============================================================================
+void TestH719ScopedVlrUavExpansionParity(ID3D12Device *device)
+{
+	H7GpuContext ctx(device);
+	const auto dir = std::filesystem::temp_directory_path() / L"dx12_h7_19_vlr_uav_scope";
+	std::error_code ec;
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	// Compute exact DX11-style desc hash for a 64-byte DEFAULT UAV buffer.
+	D3D12_RESOURCE_DESC targetDesc{};
+	targetDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+	targetDesc.Width = 64;
+	targetDesc.Height = 1;
+	targetDesc.DepthOrArraySize = 1;
+	targetDesc.MipLevels = 1;
+	targetDesc.SampleDesc = { 1, 0 };
+	targetDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+	targetDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+	const uint32_t exactHash = DX12TextureHashUtils::Dx11StyleBufferDescHash(
+		targetDesc, static_cast<UINT>(D3D12_HEAP_TYPE_DEFAULT), 0);
+	H7Require(exactHash != 0, "H7-19 computed exact buffer desc hash");
+
+	char hexBuf[16];
+	std::snprintf(hexBuf, sizeof(hexBuf), "%08x", exactHash);
+	const auto iniPath = dir / L"vlr_exact_scope.ini";
+	WriteH7TextFile(iniPath,
+		std::string("[TextureOverrideExactVlr]\n") +
+		"hash = " + hexBuf + "\n" +
+		"override_byte_stride = 16\n" +
+		"override_vertex_count = 16\n" +
+		"uav_byte_stride = 16\n");
+	LoadH7Ini(iniPath, "H7-19 load vlr_exact_scope.ini");
+
+	D3D12_HEAP_PROPERTIES defaultHeap{ D3D12_HEAP_TYPE_DEFAULT };
+
+	// 1. Buffer matching exactHashRules gets resized 64 -> 256 AND its UAV expands 4 -> 16!
+	ComPtr<ID3D12Resource> resizedBuf;
+	H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &targetDesc,
+		D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&resizedBuf)), "H7-19 create resized buf");
+	H7Require(resizedBuf->GetDesc().Width == 256, "H7-19 exact-hash VLR resized buffer 64 -> 256");
+	{
+		D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+		uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+		uav.Format = DXGI_FORMAT_UNKNOWN;
+		uav.Buffer.FirstElement = 0;
+		uav.Buffer.NumElements = 4;
+		uav.Buffer.StructureByteStride = 16;
+		auto *rawResized = DX12WrapperRuntimeUtils::UnwrapResource(resizedBuf.Get());
+		H7Require(DX12ModAdjustUavDesc(rawResized, &uav, "H7-19_exact") && uav.Buffer.NumElements == 16,
+			"H7-19 exact-hash VLR resized buffer expanded UAV 4 -> 16");
+		UINT64 expandedW = 0;
+		H7Require(DX12ModResolveExpandedPreSkinBufferWidth(rawResized, 16, &expandedW) && expandedW == 256,
+			"H7-19 DX12ModResolveExpandedPreSkinBufferWidth honors exactHashRules");
+	}
+
+	// 2. Unrelated large 4096-byte buffer (NOT resized by VLR!) must NOT have its 4-element UAV over-expanded!
+	D3D12_RESOURCE_DESC unrelatedDesc = targetDesc;
+	unrelatedDesc.Width = 4096;
+	ComPtr<ID3D12Resource> unrelatedBuf;
+	H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &unrelatedDesc,
+		D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&unrelatedBuf)), "H7-19 create unrelated buf");
+	H7Require(unrelatedBuf->GetDesc().Width == 4096, "H7-19 unrelated buffer stayed 4096 bytes");
+	{
+		D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+		uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+		uav.Format = DXGI_FORMAT_UNKNOWN;
+		uav.Buffer.FirstElement = 0;
+		uav.Buffer.NumElements = 4;
+		uav.Buffer.StructureByteStride = 16;
+		auto *rawUnrelated = DX12WrapperRuntimeUtils::UnwrapResource(unrelatedBuf.Get());
+		H7Require(!DX12ModAdjustUavDesc(rawUnrelated, &uav, "H7-19_unrelated") && uav.Buffer.NumElements == 4,
+			"H7-19 unrelated large buffer UAV was NOT over-expanded");
+	}
+
+	ReloadEmptyH7Ini(dir);
+	ctx.DumpDebugMessages();
+	H7Require(ctx.debugErrorCount == 0, "H7-19 zero D3D12 debug layer errors");
+	std::filesystem::remove_all(dir, ec);
+	std::puts("PASS DX12 H7-19 Scoped VLR UAV Expansion & Exact-Hash Rules Parity");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -1826,6 +1910,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-29-region-hash-reload-modbuf") == 0) {
 		TestH729RegionHashReloadAndModBuffersParity(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-19-vlr-uav-scoping") == 0) {
+		TestH719ScopedVlrUavExpansionParity(device);
 		return true;
 	}
 	return false;
