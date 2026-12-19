@@ -4,6 +4,7 @@
 #include "DX12Runtime.h"
 #include "DX12Resources.h"
 #include "DX12Presentation.h"
+#include "DX12LoadLibraryRedirect.h"
 #include <Shlwapi.h>
 #include <algorithm>
 #include <crtdbg.h>
@@ -108,18 +109,23 @@ HMODULE D3D12ProxyRuntime::LoadRealD3D12()
 		DX12_LOG_WARNING("D3D12Proxy", "\"event\":\"proxy_d3d12_self_blocked\"");
 	}
 
-	HMODULE module = LoadLibraryW(targetPath.c_str());
-	if (module && selfModule && module == selfModule) {
-		FreeLibrary(module);
-		module = nullptr;
-		DX12_LOG_WARNING("D3D12Proxy", "\"event\":\"proxy_d3d12_self_handle_blocked\"");
-	}
-	if (!module && usedCustom) {
-		wchar_t fallbackPath[MAX_PATH] = {};
-		if (GetSystemDirectoryW(fallbackPath, MAX_PATH)) {
-			PathAppendW(fallbackPath, L"d3d12.dll");
-			module = LoadLibraryW(fallbackPath);
-			targetPath = fallbackPath;
+	HMODULE module = nullptr;
+	{
+		// Never let our own LoadLibraryExW redirect bounce LoadRealD3D12 back to ourselves.
+		DX12LoadLibraryRedirectSuppressScope suppressRedirect;
+		module = LoadLibraryW(targetPath.c_str());
+		if (module && selfModule && module == selfModule) {
+			FreeLibrary(module);
+			module = nullptr;
+			DX12_LOG_WARNING("D3D12Proxy", "\"event\":\"proxy_d3d12_self_handle_blocked\"");
+		}
+		if (!module && usedCustom) {
+			wchar_t fallbackPath[MAX_PATH] = {};
+			if (GetSystemDirectoryW(fallbackPath, MAX_PATH)) {
+				PathAppendW(fallbackPath, L"d3d12.dll");
+				module = LoadLibraryW(fallbackPath);
+				targetPath = fallbackPath;
+			}
 		}
 	}
 	if (!module) {

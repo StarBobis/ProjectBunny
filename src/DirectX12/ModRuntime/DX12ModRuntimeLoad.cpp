@@ -7,6 +7,7 @@
 #include "DxgiFormatNames.h"
 #include "IniResourceData.h"
 #include "DX12ModRuntimeInternal.h"
+#include "../Proxy/DX12LoadLibraryRedirect.h"
 #include "DX12PoolResources.h"
 #include "DX12DHashGpu.h"
 #include "bounded_path_format.h"
@@ -3874,6 +3875,10 @@ bool DX12ModRuntimeLoad(
 				iniLoad.warnings.push_back(L"Invalid [System] screen_height: " + entry->value);
 			}
 		}
+		if (const auto *entry = system->FindGlobalSetting(L"load_library_redirect")) {
+			if (!Vm::ReadEarlyIniInteger(entry->value))
+				iniLoad.warnings.push_back(L"Invalid [System] load_library_redirect: " + entry->value);
+		}
 	}
 	const auto resourceColorSpace = Bunny::MigotoResourceParser::ReadDefaultColorSpace(iniLoad.document, iniLoad.warnings);
 	const auto cleanup = Bunny::DX12ConstantsVmUtils::ReadCleanupPolicy(iniLoad.document);
@@ -5182,6 +5187,7 @@ bool DX12ModRuntimeLoad(
 	DX12DeviceConfig::ResetBbIsUpscalingBbForFrame();
 	DX12DeviceWindowHooks::ApplyForCurrentConfig();
 	DX12UserConfigSave::AutoSaveIntervalSeconds = autoSaveInterval;
+	DX12LoadLibraryRedirect::ConfigureFromDocument(iniLoad.document, DX12RuntimeState::GetModule());
 	DX12VmFrameVariablesUtils::SetFallbackScreenSize(fallbackScreenWidth, fallbackScreenHeight);
 	DX12OverlayStatusState::SetShowWarnings(showWarnings);
 	DX12DiagLog::SetUnbuffered(unbufferedLog);

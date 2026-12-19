@@ -43,6 +43,7 @@
 //   game's present counter stopped at 4381.
 #include "DX12Core.h"
 #include "DX12Hooks.h"
+#include "../Proxy/DX12LoadLibraryRedirect.h"
 #include "../Resources/DX12RuntimeControl.h"
 
 #include <tlhelp32.h>
@@ -413,6 +414,30 @@ public:
 	static HMODULE WINAPI HookedLoadLibraryExW(LPCWSTR name, HANDLE file,
 		DWORD flags)
 	{
+		std::wstring redirectedPath;
+		const DX12LoadLibraryRedirectAction action =
+			DX12LoadLibraryRedirect::EvaluateRequest(name, &redirectedPath, true);
+		if (action == DX12LoadLibraryRedirectAction::SuppressSentinel)
+			return nullptr;
+		if (action == DX12LoadLibraryRedirectAction::LoadOriginalSystem) {
+			DX12LoadLibraryRedirectSuppressScope suppress;
+			HMODULE module = DX12DbgHelpHookState::OrigLoadLibraryExW(
+				redirectedPath.c_str(), file, flags);
+			if (module)
+				InstallSymbolModuleHooks(module, "LoadLibraryExW");
+			return module;
+		}
+		if (action == DX12LoadLibraryRedirectAction::RedirectToLocal) {
+			DX12LoadLibraryRedirectSuppressScope suppress;
+			HMODULE module = DX12DbgHelpHookState::OrigLoadLibraryExW(
+				redirectedPath.c_str(), file, flags);
+			if (!module && _wcsicmp(redirectedPath.c_str(), L"d3d12.dll") != 0)
+				module = DX12DbgHelpHookState::OrigLoadLibraryExW(
+					L"d3d12.dll", file, flags);
+			if (module)
+				InstallSymbolModuleHooks(module, "LoadLibraryExW");
+			return module;
+		}
 		HMODULE module = DX12DbgHelpHookState::OrigLoadLibraryExW(
 			name, file, flags);
 		if (module)

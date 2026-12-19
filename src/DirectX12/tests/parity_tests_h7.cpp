@@ -13654,6 +13654,188 @@ void TestH744LoaderProcessGateParity()
 	std::printf("PASS parity-h7-44-loader-process-gate-parity\n");
 }
 
+void TestH745LoadLibraryRedirectParity()
+{
+	std::error_code ec;
+	const std::filesystem::path dir =
+		std::filesystem::temp_directory_path() / L"projectbunny_h7_45_load_library_redirect";
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	DX12LoadLibraryRedirect::ResetForTests();
+	const std::wstring sysD3d12 = DX12LoadLibraryRedirect::SystemD3D12Path();
+	H7Require(!sysD3d12.empty(), "H7-45 System32\\d3d12.dll path discovered");
+
+	// 1. INI config parsing: default=2, explicit 0/1/2, invalid warning, proxy_d3d12 auto-disables redirect
+	{
+		const auto iniDefault = dir / L"default.ini";
+		WriteH7TextFile(iniDefault, "[Constants]\n");
+		LoadH7Ini(iniDefault, "H7-45 load default INI");
+		H7Require(DX12LoadLibraryRedirect::ConfiguredMode() == 2 &&
+			DX12LoadLibraryRedirect::EffectiveMode() == 2 &&
+			!DX12LoadLibraryRedirect::ProxyChainingActive(),
+			"H7-45 default load_library_redirect is 2");
+
+		const auto iniOff = dir / L"off.ini";
+		WriteH7TextFile(iniOff, "[System]\nload_library_redirect = 0\n");
+		LoadH7Ini(iniOff, "H7-45 load off INI");
+		H7Require(DX12LoadLibraryRedirect::EffectiveMode() == 0, "H7-45 load_library_redirect=0 disables redirect");
+
+		const auto iniMode1 = dir / L"mode1.ini";
+		WriteH7TextFile(iniMode1, "[System]\nload_library_redirect = 1\n");
+		LoadH7Ini(iniMode1, "H7-45 load mode1 INI");
+		H7Require(DX12LoadLibraryRedirect::EffectiveMode() == 1, "H7-45 load_library_redirect=1 parsed");
+
+		const auto iniProxy = dir / L"proxy.ini";
+		WriteH7TextFile(iniProxy, "[System]\nload_library_redirect = 2\nproxy_d3d12 = d3d12_chain.dll\n");
+		LoadH7Ini(iniProxy, "H7-45 load proxy_d3d12 INI");
+		H7Require(DX12LoadLibraryRedirect::ProxyChainingActive() &&
+			DX12LoadLibraryRedirect::ConfiguredMode() == 2 &&
+			DX12LoadLibraryRedirect::EffectiveMode() == 0,
+			"H7-45 active proxy_d3d12 forces effective load_library_redirect=0");
+
+		const auto iniBad = dir / L"bad.ini";
+		WriteH7TextFile(iniBad, "[System]\nload_library_redirect = not_a_number\n");
+		bool hasWarn = false;
+		bool hasErr = false;
+		H7Require(DX12ModRuntimeLoad(iniBad.c_str(), nullptr, &hasWarn, &hasErr, DX12ModLoadReason::UserReload) &&
+			hasWarn && !hasErr,
+			"H7-45 invalid load_library_redirect emits warning without failing load");
+	}
+
+	// 2. Request evaluation: mode gating, path normalization, original_d3d12, SUPPRESS_3DMIGOTO_REDIRECT, RAII scope
+	{
+		DX12LoadLibraryRedirect::ResetForTests();
+		const std::wstring fakeModPath = (dir / L"d3d12.dll").wstring();
+		DX12LoadLibraryRedirect::Configure(2, false, fakeModPath.c_str());
+
+		std::wstring resolved;
+		// Standard System32\d3d12.dll redirects to local module directory
+		H7Require(DX12LoadLibraryRedirect::EvaluateRequest(sysD3d12.c_str(), &resolved, false) ==
+			DX12LoadLibraryRedirectAction::RedirectToLocal &&
+			_wcsicmp(resolved.c_str(), fakeModPath.c_str()) == 0,
+			"H7-45 redirects System32\\d3d12.dll to local proxy path");
+
+		// Forward slashes + \\?\ prefix + uppercase still match
+		std::wstring slashExtended = L"\\\\?\\" + sysD3d12;
+		for (wchar_t &ch : slashExtended)
+			if (ch == L'\\')
+				ch = L'/';
+		slashExtended[0] = L'\\'; slashExtended[1] = L'\\'; slashExtended[2] = L'?'; slashExtended[3] = L'\\';
+		H7Require(DX12LoadLibraryRedirect::EvaluateRequest(slashExtended.c_str(), &resolved, false) ==
+			DX12LoadLibraryRedirectAction::RedirectToLocal &&
+			_wcsicmp(resolved.c_str(), fakeModPath.c_str()) == 0,
+			"H7-45 normalizes \\\\?\\ and forward slashes when matching System32\\d3d12.dll");
+
+		// Unrelated DLL passes through
+		H7Require(DX12LoadLibraryRedirect::EvaluateRequest(L"C:\\Windows\\System32\\dxgi.dll", &resolved, false) ==
+			DX12LoadLibraryRedirectAction::PassThrough,
+			"H7-45 unrelated system DLL passes through");
+
+		// original_d3d12.dll bypasses directly to System32\d3d12.dll
+		H7Require(DX12LoadLibraryRedirect::EvaluateRequest(L"original_d3d12.dll", &resolved, false) ==
+			DX12LoadLibraryRedirectAction::LoadOriginalSystem &&
+			_wcsicmp(resolved.c_str(), sysD3d12.c_str()) == 0,
+			"H7-45 original_d3d12.dll resolves to System32\\d3d12.dll");
+
+		// SUPPRESS_3DMIGOTO_REDIRECT suppresses exactly ONE subsequent call, then re-arms
+		H7Require(DX12LoadLibraryRedirect::EvaluateRequest(L"SUPPRESS_3DMIGOTO_REDIRECT", &resolved, false) ==
+			DX12LoadLibraryRedirectAction::SuppressSentinel,
+			"H7-45 SUPPRESS_3DMIGOTO_REDIRECT returns SuppressSentinel");
+		H7Require(DX12LoadLibraryRedirect::EvaluateRequest(sysD3d12.c_str(), &resolved, false) ==
+			DX12LoadLibraryRedirectAction::PassThrough,
+			"H7-45 call immediately after SUPPRESS_3DMIGOTO_REDIRECT passes through");
+		H7Require(DX12LoadLibraryRedirect::EvaluateRequest(sysD3d12.c_str(), &resolved, false) ==
+			DX12LoadLibraryRedirectAction::RedirectToLocal,
+			"H7-45 redirect automatically re-arms after suppressed call");
+
+		// Nested RAII DX12LoadLibraryRedirectSuppressScope suppresses internal LoadRealD3D12 calls
+		{
+			DX12LoadLibraryRedirectSuppressScope outer;
+			H7Require(DX12LoadLibraryRedirect::EvaluateRequest(sysD3d12.c_str(), &resolved, false) ==
+				DX12LoadLibraryRedirectAction::PassThrough,
+				"H7-45 outer suppress scope passes through");
+			{
+				DX12LoadLibraryRedirectSuppressScope inner;
+				H7Require(DX12LoadLibraryRedirect::EvaluateRequest(sysD3d12.c_str(), &resolved, false) ==
+					DX12LoadLibraryRedirectAction::PassThrough,
+					"H7-45 nested suppress scope passes through");
+			}
+			H7Require(DX12LoadLibraryRedirect::EvaluateRequest(sysD3d12.c_str(), &resolved, false) ==
+				DX12LoadLibraryRedirectAction::PassThrough,
+				"H7-45 outer suppress scope remains active after inner exits");
+		}
+		H7Require(DX12LoadLibraryRedirect::EvaluateRequest(sysD3d12.c_str(), &resolved, false) ==
+			DX12LoadLibraryRedirectAction::RedirectToLocal,
+			"H7-45 redirect resumes after suppress scope exits");
+
+		// Mode 1 & Mode 0 do not redirect d3d12.dll
+		DX12LoadLibraryRedirect::Configure(1, false, fakeModPath.c_str());
+		H7Require(DX12LoadLibraryRedirect::EvaluateRequest(sysD3d12.c_str(), &resolved, false) ==
+			DX12LoadLibraryRedirectAction::PassThrough,
+			"H7-45 mode 1 does not redirect d3d12.dll");
+		DX12LoadLibraryRedirect::Configure(0, false, fakeModPath.c_str());
+		H7Require(DX12LoadLibraryRedirect::EvaluateRequest(sysD3d12.c_str(), &resolved, false) ==
+			DX12LoadLibraryRedirectAction::PassThrough,
+			"H7-45 mode 0 does not redirect d3d12.dll");
+	}
+
+	// 3. Live LoadLibraryExW hook end-to-end verification
+	{
+		DX12DbgHelpHooks::Install();
+		DX12LoadLibraryRedirect::ResetForTests();
+
+		// Stage a local benign PE file named d3d12.dll in our temp dir and load it as DATAFILE
+		wchar_t sysDir[MAX_PATH] = {};
+		H7Require(GetSystemDirectoryW(sysDir, ARRAYSIZE(sysDir)) > 0, "H7-45 GetSystemDirectoryW");
+		const std::filesystem::path srcPe = std::filesystem::path(sysDir) / L"version.dll";
+		const std::filesystem::path localFakeD3d12 = dir / L"d3d12.dll";
+		std::filesystem::copy_file(srcPe, localFakeD3d12, std::filesystem::copy_options::overwrite_existing, ec);
+		H7Require(!ec && std::filesystem::exists(localFakeD3d12), "H7-45 staged local PE datafile copy");
+
+		DX12LoadLibraryRedirect::Configure(2, false, localFakeD3d12.c_str());
+
+		// Live SUPPRESS_3DMIGOTO_REDIRECT -> returns NULL and bypasses next call
+		const uint64_t suppBefore = DX12LoadLibraryRedirect::SuppressSentinelCount();
+		const uint64_t redirBefore = DX12LoadLibraryRedirect::RedirectCount();
+		HMODULE suppMod = LoadLibraryExW(L"SUPPRESS_3DMIGOTO_REDIRECT", nullptr, 0);
+		H7Require(suppMod == nullptr && DX12LoadLibraryRedirect::SuppressSentinelCount() == suppBefore + 1,
+			"H7-45 live LoadLibraryExW(SUPPRESS_3DMIGOTO_REDIRECT) returns NULL and arms suppression");
+
+		HMODULE bypassed = LoadLibraryExW(sysD3d12.c_str(), nullptr, LOAD_LIBRARY_AS_DATAFILE);
+		H7Require(bypassed != nullptr && DX12LoadLibraryRedirect::RedirectCount() == redirBefore,
+			"H7-45 live call immediately after sentinel bypassed redirect");
+		FreeLibrary(bypassed);
+
+		// Live redirected call -> hits HookedLoadLibraryExW and loads local d3d12.dll copy
+		HMODULE redirected = LoadLibraryExW(sysD3d12.c_str(), nullptr, LOAD_LIBRARY_AS_DATAFILE);
+		H7Require(redirected != nullptr && DX12LoadLibraryRedirect::RedirectCount() == redirBefore + 1,
+			"H7-45 live LoadLibraryExW(System32\\d3d12.dll) redirected to local proxy path");
+		FreeLibrary(redirected);
+
+		// Live original_d3d12.dll -> bypasses directly to System32\d3d12.dll
+		const uint64_t origBefore = DX12LoadLibraryRedirect::OriginalBypassCount();
+		HMODULE origMod = LoadLibraryExW(L"original_d3d12.dll", nullptr, LOAD_LIBRARY_AS_DATAFILE);
+		H7Require(origMod != nullptr && DX12LoadLibraryRedirect::OriginalBypassCount() == origBefore + 1,
+			"H7-45 live LoadLibraryExW(original_d3d12.dll) resolved System32\\d3d12.dll");
+		FreeLibrary(origMod);
+
+		// Disable redirect (mode 0) -> live call does NOT bump RedirectCount
+		DX12LoadLibraryRedirect::Configure(0, false, localFakeD3d12.c_str());
+		const uint64_t redirOffBefore = DX12LoadLibraryRedirect::RedirectCount();
+		HMODULE unredirected = LoadLibraryExW(sysD3d12.c_str(), nullptr, LOAD_LIBRARY_AS_DATAFILE);
+		H7Require(unredirected != nullptr && DX12LoadLibraryRedirect::RedirectCount() == redirOffBefore,
+			"H7-45 live LoadLibraryExW with mode=0 passes through unchanged");
+		FreeLibrary(unredirected);
+	}
+
+	DX12LoadLibraryRedirect::ResetForTests();
+	ReloadEmptyH7Ini(dir);
+	DX12HotPathState::Update();
+	std::filesystem::remove_all(dir, ec);
+	std::printf("PASS parity-h7-45-load-library-redirect-parity\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -13873,6 +14055,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-44-loader-process-gate-parity") == 0) {
 		TestH744LoaderProcessGateParity();
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-45-load-library-redirect-parity") == 0) {
+		TestH745LoadLibraryRedirectParity();
 		return true;
 	}
 	return false;

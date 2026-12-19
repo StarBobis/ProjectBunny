@@ -14,6 +14,7 @@
 #include "../Core/DX12RecordingVariants.h"
 #include "../Core/Diag/DX12CrashReport.h"
 #include "../Presentation/DX12DeviceWindowHooks.h"
+#include "../Proxy/DX12LoadLibraryRedirect.h"
 
 // Defined in ShaderTools/DX12NativeOverlay.cpp; the declaration also lives in
 // DX12Resources.h, but this header must stay self-contained because it is
@@ -231,6 +232,12 @@ public:
 			DX12DiagLog::ApplyVerbosity(ResolveVerbosityFromDocument(Config.Ini()));
 		else
 			DX12DiagLog::ConfigureFromIni(nullptr);
+		if (ConfigLoaded)
+			DX12LoadLibraryRedirect::ConfigureFromDocument(Config.Ini(), module);
+		else
+			DX12LoadLibraryRedirect::Configure(DX12LoadLibraryRedirect::kDefaultMode, false);
+		if (!NativePassthrough && DX12LoadLibraryRedirect::EffectiveMode() > 1)
+			DX12DbgHelpHooks::Install();
 		if (!NativePassthrough) {
 			if (legacyCrashHandler != 0) {
 				// DX11 parity: [Logging] crash = 1 / 2 installs the legacy
