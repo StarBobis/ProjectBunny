@@ -3334,6 +3334,7 @@ static void PropagateResourceBindFlags(
 	const Bunny::ShaderOverrideMap &shaderOverrides,
 	const Bunny::ShaderRegexMap &shaderRegexes,
 	const Bunny::TextureOverrideMap &textureOverrides,
+	const std::vector<Bunny::CommandListConfig> &extraCommandSections,
 	std::vector<std::wstring> &warnings)
 {
 	std::unordered_map<std::wstring, Bunny::ResourceConfig *> resByLower;
@@ -3482,6 +3483,8 @@ static void PropagateResourceBindFlags(
 		for (const auto &to : list)
 			inspectActionList(to.actions);
 	}
+	for (const auto &extra : extraCommandSections)
+		inspectActionList(extra.actions);
 
 	bool changed = false;
 	do {
@@ -4027,6 +4030,29 @@ bool DX12ModRuntimeLoad(
 		Bunny::MigotoShaderOverrideParser::ParseSections(iniLoad.document, &shaderOverrides, &iniLoad.warnings, context);
 		Bunny::MigotoShaderRegexParser::ParseSections(iniLoad.document, &shaderRegexes, iniLoad.warnings, context);
 		Bunny::MigotoTextureOverrideParser::ParseSections(iniLoad.document, &textureOverrides, &iniLoad.warnings, context);
+		std::vector<Bunny::CommandListConfig> clearCommandSections;
+		static const wchar_t *const kClearSectionTitles[4] = {
+			L"ClearRenderTargetView",
+			L"ClearDepthStencilView",
+			L"ClearUnorderedAccessViewUint",
+			L"ClearUnorderedAccessViewFloat",
+		};
+		for (const wchar_t *clearName : kClearSectionTitles) {
+			const Bunny::IniSection *sec = iniLoad.document.FindSection(clearName);
+			if (!sec)
+				continue;
+			Bunny::CommandListConfig cfg;
+			cfg.section = sec->name;
+			cfg.originalSection = sec->originalName.empty() ? sec->name : sec->originalName;
+			cfg.iniNamespace = sec->iniNamespace;
+			for (const Bunny::IniEntry &entry : sec->entries) {
+				Bunny::CommandListAction act;
+				if (Bunny::MigotoCommandListParser::ParseSectionAction(entry, act, sec->name, &iniLoad.document))
+					cfg.actions.push_back(std::move(act));
+			}
+			AuditActionListBindHazards(cfg.originalSection, cfg.actions, iniLoad.warnings);
+			clearCommandSections.push_back(std::move(cfg));
+		}
 		for (const auto &[name, cl] : commandLists)
 			AuditActionListBindHazards(cl.originalSection.empty() ? name : cl.originalSection, cl.actions, iniLoad.warnings);
 		for (const auto &[h, so] : shaderOverrides)
@@ -4048,7 +4074,7 @@ bool DX12ModRuntimeLoad(
 					resCfg.section.c_str());
 			}
 		}
-		PropagateResourceBindFlags(resources, texturePools, commandLists, shaderOverrides, shaderRegexes, textureOverrides, iniLoad.warnings);
+		PropagateResourceBindFlags(resources, texturePools, commandLists, shaderOverrides, shaderRegexes, textureOverrides, clearCommandSections, iniLoad.warnings);
 		for (const auto &[name, pool] : texturePools) {
 			if (!pool || pool->lazyInitialization)
 				continue;

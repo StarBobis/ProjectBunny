@@ -165,20 +165,40 @@ bool RunClearThisTextureOverrides(
 		viewCtx.uavByteWidth = view.bufferViewBytes ? view.bufferViewBytes : view.viewSize;
 		viewCtx.hasUavByteWidth = viewCtx.uavByteWidth != 0;
 	}
-	if (inv.viewSummary.huntHash != 0) {
-		const auto bucket = inv.snapshot->textureOverridesByHash.find(inv.viewSummary.huntHash);
-		if (bucket != inv.snapshot->textureOverridesByHash.end()) {
-			for (const auto &triggered : bucket->second) {
-				const auto *config = triggered.config;
-				if (!config || TextureOverrideHasDrawContextMatch(*config))
-					continue;
-				if (config->hasMatchUavBytes && (!viewCtx.hasUavByteWidth || !config->MatchesUavBytes(viewCtx.uavByteWidth)))
-					continue;
-				if (seenSections.insert(config->section).second)
-					matched.push_back(config);
+	Microsoft::WRL::ComPtr<ID3D12Resource> retainedTarget = AcquireClearViewResource(inv.viewSummary);
+	uint32_t contentHash = 0;
+	if (retainedTarget && inv.viewSummary.hasResourceDesc) {
+		if (inv.viewSummary.resourceDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+			DX12TryGetTextureHash(retainedTarget.Get(), &contentHash);
+		} else if (inv.viewSummary.resourceDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+			inv.viewSummary.huntHash == 0 && inv.viewSummary.resourceDesc.Width > 0) {
+			const D3D12_GPU_VIRTUAL_ADDRESS gpuVa = retainedTarget->GetGPUVirtualAddress();
+			if (gpuVa != 0) {
+				DX12BufferResourceSummary bufSummary{};
+				const bool resolved = DX12ResolveTrackedBufferResourceByGpuVa(gpuVa, inv.viewSummary.resourceDesc.Width, &bufSummary);
+				contentHash = DX12HashBufferResourceView(resolved ? &bufSummary : nullptr, gpuVa, inv.viewSummary.resourceDesc.Width);
 			}
 		}
 	}
+	const auto appendExactHashMatches = [&](uint32_t candidateHash) {
+		if (candidateHash == 0)
+			return;
+		const auto bucket = inv.snapshot->textureOverridesByHash.find(candidateHash);
+		if (bucket == inv.snapshot->textureOverridesByHash.end())
+			return;
+		for (const auto &triggered : bucket->second) {
+			const auto *config = triggered.config;
+			if (!config || TextureOverrideHasDrawContextMatch(*config))
+				continue;
+			if (config->hasMatchUavBytes && (!viewCtx.hasUavByteWidth || !config->MatchesUavBytes(viewCtx.uavByteWidth)))
+				continue;
+			if (seenSections.insert(config->section).second)
+				matched.push_back(config);
+		}
+	};
+	appendExactHashMatches(inv.viewSummary.huntHash);
+	if (contentHash != 0 && contentHash != inv.viewSummary.huntHash)
+		appendExactHashMatches(contentHash);
 	if (inv.viewSummary.hasResourceDesc && inv.snapshot->hasAnyDimensionRules) {
 		const UINT heapType = inv.viewSummary.hasResourceHeapType ?
 			inv.viewSummary.resourceHeapType : static_cast<UINT>(D3D12_HEAP_TYPE_DEFAULT);
@@ -244,7 +264,8 @@ bool RunClearThisTextureOverrides(
 			match.config = config;
 			match.preRuntimeEffect = true;
 			match.postRuntimeEffect = true;
-			match.matchedHash = inv.viewSummary.huntHash;
+			match.matchedHash = contentHash != 0 ? contentHash : inv.viewSummary.huntHash;
+			match.resourceHash = contentHash;
 			match.descriptorHash = inv.viewSummary.huntHash;
 			match.thisResource = retainedTarget;
 			match.thisFormat = static_cast<DXGI_FORMAT>(inv.viewSummary.viewFormat);
@@ -426,9 +447,15 @@ void RunClearEventPhase(DX12ClearEventInvocation &inv, bool post, bool &skip)
 					return false;
 			}
 			break;
-		case Kind::DrawOverlay:
+		case Kind::DrawOverlay: {
 			DX12SuppressAutoOverlayForCurrentPresent();
+			DX12ModIaReplacement::CustomElementRecord record;
+			record.generation = inv.generation;
+			record.drawOverlayHere = true;
+			inv.dummyReplacement.AddCustomElementRecord(record);
+			DX12ModQueuePresentCustomElements(inv.commandList, &inv.dummyReplacement);
 			break;
+		}
 		case Kind::UpscalingSwitchBb:
 			DX12DeviceConfig::SwitchBbToReal();
 			break;

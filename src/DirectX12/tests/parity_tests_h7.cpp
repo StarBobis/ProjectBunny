@@ -1413,6 +1413,142 @@ void TestH724NonLazyPoolAndHazardParity(ID3D12Device *device)
 	std::puts("PASS DX12 H7-24 Non-Lazy Pool Bind Flags, Missing Template Props & Static Pool Hazards");
 }
 
+// ============================================================================
+// H7-16: [Clear*] BindHazards, PropagateResourceBindFlags, content-hash this & draw_3dmigoto_overlay
+// ============================================================================
+void TestH716ClearSectionsParity(ID3D12Device *device)
+{
+	H7GpuContext ctx(device);
+	const auto dir = std::filesystem::temp_directory_path() / L"dx12_h7_16_clear_sections";
+	std::error_code ec;
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	// 1. Bind-flag propagation from [ClearRenderTargetView] and bind-hazard audit in [Clear*].
+	{
+		const auto iniClean = dir / L"clear_clean.ini";
+		WriteH7TextFile(iniClean,
+			"[ResourceClearUav]\n"
+			"type = Texture2D\n"
+			"format = R8G8B8A8_UNORM\n"
+			"width = 4\n"
+			"height = 4\n\n"
+			"[ClearRenderTargetView]\n"
+			"cs-u0 = ResourceClearUav\n");
+		std::wstring status;
+		bool hasWarnings = false, hasErrors = false;
+		H7Require(DX12ModRuntimeLoad(iniClean.c_str(), &status, &hasWarnings, &hasErrors, DX12ModLoadReason::UserReload),
+			"H7-16 load clear_clean.ini");
+		H7Require(!hasWarnings && !hasErrors, "H7-16 clean [ClearRenderTargetView] has zero warnings");
+		AcquireSRWLockShared(&gModLock);
+		const auto it = gModResources.find(L"ResourceClearUav");
+		const bool hasUav = it != gModResources.end() &&
+			(it->second.bindFlagsMask & static_cast<uint32_t>(CustomResourceBindFlags::UNORDERED_ACCESS)) != 0;
+		ReleaseSRWLockShared(&gModLock);
+		H7Require(hasUav, "H7-16 PropagateResourceBindFlags propagated UNORDERED_ACCESS from [ClearRenderTargetView]");
+	}
+	{
+		const auto iniHazard = dir / L"clear_hazard.ini";
+		WriteH7TextFile(iniHazard,
+			"[ResourceClearConflict]\n"
+			"type = Texture2D\n"
+			"format = R8G8B8A8_UNORM\n"
+			"width = 4\n"
+			"height = 4\n\n"
+			"[ClearRenderTargetView]\n"
+			"ps-t0 = ResourceClearConflict\n"
+			"o0 = ResourceClearConflict\n");
+		std::wstring status;
+		bool hasWarnings = false, hasErrors = false;
+		H7Require(DX12ModRuntimeLoad(iniHazard.c_str(), &status, &hasWarnings, &hasErrors, DX12ModLoadReason::UserReload),
+			"H7-16 load clear_hazard.ini");
+		H7Require(hasWarnings && !hasErrors, "H7-16 AuditActionListBindHazards detected conflict inside [ClearRenderTargetView]");
+	}
+
+	// 2. [ClearRenderTargetView] checktextureoverride = this matches Texture2D by content hash + draw_3dmigoto_overlay.
+	{
+		// Bootstrap texture hashing with a dummy TextureOverride first so upload computes content hash.
+		const auto bootIni = dir / L"boot.ini";
+		WriteH7TextFile(bootIni, "[TextureOverrideBoot]\nhash = 12345678\n");
+		LoadH7Ini(bootIni, "H7-16 boot hash tracking");
+
+		ComPtr<ID3D12Resource> rtTex = CreateH7Texture2D(ctx.wrappedDevice.Get(), 4, 4, DXGI_FORMAT_R8G8B8A8_UNORM,
+			D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST);
+		ID3D12Resource *rawRt = DX12WrapperRuntimeUtils::UnwrapResource(rtTex.Get());
+		DX12MarkTextureHashWanted(rawRt);
+
+		// Upload distinctive pixel pattern so content hash != desc hash.
+		D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+		UINT numRows = 0;
+		UINT64 rowBytes = 0, totalBytes = 0;
+		const auto td = rawRt->GetDesc();
+		ctx.nativeDevice->GetCopyableFootprints(&td, 0, 1, 0, &fp, &numRows, &rowBytes, &totalBytes);
+		std::vector<uint8_t> initBytes(static_cast<size_t>(totalBytes), 0u);
+		for (UINT y = 0; y < 4; ++y) {
+			for (UINT x = 0; x < 4; ++x) {
+				uint8_t *px = initBytes.data() + y * fp.Footprint.RowPitch + x * 4;
+				px[0] = static_cast<uint8_t>(0x30 + x * 17 + y * 5);
+				px[1] = static_cast<uint8_t>(0x70 + y * 23);
+				px[2] = 0xC5;
+				px[3] = 0xFF;
+			}
+		}
+		ComPtr<ID3D12Resource> upBuf = CreateH7UploadBuffer(ctx.wrappedDevice.Get(), totalBytes, initBytes.data());
+		ctx.Reset();
+		D3D12_TEXTURE_COPY_LOCATION dstLoc{ rtTex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {} };
+		dstLoc.SubresourceIndex = 0;
+		D3D12_TEXTURE_COPY_LOCATION srcLoc{ upBuf.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {} };
+		srcLoc.PlacedFootprint = fp;
+		ctx.list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+		D3D12_RESOURCE_BARRIER toRt{};
+		toRt.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		toRt.Transition = { rtTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET };
+		ctx.list->ResourceBarrier(1, &toRt);
+		ctx.ExecuteAndWait();
+		DX12ReadbackPublishReady();
+
+		uint32_t contentHash = 0;
+		H7Require(DX12TryGetTextureHash(rawRt, &contentHash) && contentHash != 0,
+			"H7-16 RT texture content hash computed");
+
+		// Create RTV through wrapped device so ClearRenderTargetView sees the descriptor summary.
+		D3D12_DESCRIPTOR_HEAP_DESC rtvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+		ComPtr<ID3D12DescriptorHeap> rtvHeap;
+		H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHd, IID_PPV_ARGS(&rtvHeap)), "H7-16 create rtv heap");
+		ctx.wrappedDevice->CreateRenderTargetView(rtTex.Get(), nullptr, rtvHeap->GetCPUDescriptorHandleForHeapStart());
+
+		char hexBuf[16];
+		std::snprintf(hexBuf, sizeof(hexBuf), "%08x", contentHash);
+		const auto clearIni = dir / L"clear_content_match.ini";
+		WriteH7TextFile(clearIni,
+			std::string("[Constants]\n") +
+			"global $clear_hit = 0\n\n" +
+			"[ClearRenderTargetView]\n" +
+			"checktextureoverride = this\n" +
+			"draw_3dmigoto_overlay\n\n" +
+			"[TextureOverrideClearContent]\n" +
+			"hash = " + hexBuf + "\n" +
+			"$clear_hit = 42\n");
+		LoadH7Ini(clearIni, "H7-16 load clear_content_match.ini");
+
+		ctx.Reset();
+		const float clearColor[4] = { 0.1f, 0.2f, 0.3f, 1.0f };
+		ctx.list->ClearRenderTargetView(rtvHeap->GetCPUDescriptorHandleForHeapStart(), clearColor, 0, nullptr);
+		ctx.ExecuteAndWait();
+
+		MigotoCommandVmUtils::State vm;
+		H7Require(std::fabs(MigotoCommandVmUtils::LookupVariable(vm.Context(), L"$clear_hit") - 42.0f) < 0.01f,
+			"H7-16 [ClearRenderTargetView] checktextureoverride=this matched Texture2D by content hash");
+	}
+
+	ReloadEmptyH7Ini(dir);
+	ctx.DumpDebugMessages();
+	H7Require(ctx.debugErrorCount == 0, "H7-16 zero D3D12 debug layer errors");
+	std::filesystem::remove_all(dir, ec);
+	std::puts("PASS DX12 H7-16 Clear* BindHazards, BindFlags, Content-Hash Matching & DrawOverlay Parity");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -1444,6 +1580,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-24-pool-bindflags-hazards") == 0) {
 		TestH724NonLazyPoolAndHazardParity(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-16-clear-sections-parity") == 0) {
+		TestH716ClearSectionsParity(device);
 		return true;
 	}
 	return false;
