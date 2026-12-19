@@ -9374,6 +9374,292 @@ void TestH725PoolCheckTextureOverrideParity(ID3D12Device *device)
 	std::printf("PASS parity-h7-25-pool-checktextureoverride\n");
 }
 
+void TestH726UavBytesAndTieBreakerParity(ID3D12Device *device)
+{
+	H7GpuContext ctx(device);
+
+	const auto dir = std::filesystem::temp_directory_path() / "pb_dx12_h7_26_uav_tie";
+	std::error_code ec;
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	// 1. Compute root signature with root UAV at slot 0 (u0) AND descriptor table UAV at slot 1 (u1).
+	D3D12_DESCRIPTOR_RANGE uavRange{};
+	uavRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+	uavRange.NumDescriptors = 1;
+	uavRange.BaseShaderRegister = 1;
+	uavRange.OffsetInDescriptorsFromTableStart = 0;
+
+	D3D12_ROOT_PARAMETER csParams[2]{};
+	csParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+	csParams[0].Descriptor.ShaderRegister = 0;
+	csParams[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+	csParams[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	csParams[1].DescriptorTable.NumDescriptorRanges = 1;
+	csParams[1].DescriptorTable.pDescriptorRanges = &uavRange;
+	csParams[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+	D3D12_ROOT_SIGNATURE_DESC csRsDesc{ 2, csParams, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+	ComPtr<ID3DBlob> csRsBlob, csRsErr;
+	H7CheckHr(D3D12SerializeRootSignature(&csRsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &csRsBlob, &csRsErr), "H7-26 serialize cs RS");
+	ComPtr<ID3D12RootSignature> csRs;
+	H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, csRsBlob->GetBufferPointer(), csRsBlob->GetBufferSize(), IID_PPV_ARGS(&csRs)), "H7-26 create cs RS");
+
+	auto csBlob = CompileH7Shader(
+		"RWByteAddressBuffer u0 : register(u0);\n"
+		"RWByteAddressBuffer u1 : register(u1);\n"
+		"[numthreads(1,1,1)] void main() { u0.Store(0, u0.Load(0)); u1.Store(0, u1.Load(0)); }\n",
+		"main", "cs_5_0");
+	D3D12_COMPUTE_PIPELINE_STATE_DESC cpd{};
+	cpd.pRootSignature = csRs.Get();
+	cpd.CS = { csBlob->GetBufferPointer(), csBlob->GetBufferSize() };
+	ComPtr<ID3D12PipelineState> csPso;
+	H7CheckHr(ctx.wrappedDevice->CreateComputePipelineState(&cpd, IID_PPV_ARGS(&csPso)), "H7-26 create cs PSO");
+	DX12PsoShaderInfo csInfo{};
+	H7Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(csPso.Get()), &csInfo) && csInfo.cs, "H7-26 cs hash");
+
+	// Graphics PSO with SRV t0 + IB for case-insensitive tie-breaker verification across descriptor & IA paths.
+	D3D12_DESCRIPTOR_RANGE srvRange{};
+	srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+	srvRange.NumDescriptors = 1;
+	srvRange.BaseShaderRegister = 0;
+	D3D12_ROOT_PARAMETER gfxParam{};
+	gfxParam.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	gfxParam.DescriptorTable.NumDescriptorRanges = 1;
+	gfxParam.DescriptorTable.pDescriptorRanges = &srvRange;
+	gfxParam.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+	D3D12_ROOT_SIGNATURE_DESC gfxRsDesc{ 1, &gfxParam, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+	ComPtr<ID3DBlob> gfxRsBlob, gfxRsErr;
+	H7CheckHr(D3D12SerializeRootSignature(&gfxRsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &gfxRsBlob, &gfxRsErr), "H7-26 serialize gfx RS");
+	ComPtr<ID3D12RootSignature> gfxRs;
+	H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, gfxRsBlob->GetBufferPointer(), gfxRsBlob->GetBufferSize(), IID_PPV_ARGS(&gfxRs)), "H7-26 create gfx RS");
+
+	auto vsBlob = CompileH7Shader(
+		"float4 main(uint id : SV_VertexID) : SV_Position {\n"
+		"  float2 p = float2((id << 1) & 2, id & 2);\n"
+		"  return float4(p * 2.0 - 1.0, 0.0, 1.0);\n"
+		"}\n", "main", "vs_5_0");
+	auto psBlob = CompileH7Shader(
+		"Texture2D<float4> t0 : register(t0);\n"
+		"float4 main() : SV_Target { return t0.Load(int3(0,0,0)); }\n", "main", "ps_5_0");
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC gpd{};
+	gpd.pRootSignature = gfxRs.Get();
+	gpd.VS = { vsBlob->GetBufferPointer(), vsBlob->GetBufferSize() };
+	gpd.PS = { psBlob->GetBufferPointer(), psBlob->GetBufferSize() };
+	gpd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+	gpd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+	gpd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+	gpd.SampleMask = UINT_MAX;
+	gpd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+	gpd.NumRenderTargets = 1;
+	gpd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+	gpd.SampleDesc.Count = 1;
+	ComPtr<ID3D12PipelineState> gfxPso;
+	H7CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&gpd, IID_PPV_ARGS(&gfxPso)), "H7-26 create gfx PSO");
+	DX12PsoShaderInfo gfxInfo{};
+	H7Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(gfxPso.Get()), &gfxInfo) && gfxInfo.ps, "H7-26 ps hash");
+
+	// Enable buffer content tracking before creating/uploading uavBuf1 & uavBuf2 so real Map/Unmap+CopyBufferRegion hashes are captured.
+	const auto bootIni = dir / L"boot.ini";
+	WriteH7TextFile(bootIni, "[Hunting]\nhunting = 1\n");
+	LoadH7Ini(bootIni, "H7-26 bootstrap hunting ini for content hashing");
+
+	// Create two distinct UAV buffers on DEFAULT heap (64B for root UAV u0, 128B for 32B-view table UAV u1).
+	D3D12_HEAP_PROPERTIES defaultHeap{ D3D12_HEAP_TYPE_DEFAULT };
+	D3D12_RESOURCE_DESC uavBufDesc1{};
+	uavBufDesc1.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+	uavBufDesc1.Width = 64;
+	uavBufDesc1.Height = 1;
+	uavBufDesc1.DepthOrArraySize = 1;
+	uavBufDesc1.MipLevels = 1;
+	uavBufDesc1.Format = DXGI_FORMAT_UNKNOWN;
+	uavBufDesc1.SampleDesc.Count = 1;
+	uavBufDesc1.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+	uavBufDesc1.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+	D3D12_RESOURCE_DESC uavBufDesc2 = uavBufDesc1;
+	uavBufDesc2.Width = 128;
+	ComPtr<ID3D12Resource> uavBuf1, uavBuf2;
+	H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &uavBufDesc1,
+		D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&uavBuf1)), "H7-26 create uavBuf1");
+	H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &uavBufDesc2,
+		D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&uavBuf2)), "H7-26 create uavBuf2");
+
+	// Compute the exact hashes matching DX12TextureOverrideMatching for uavBuf1 (64B root UAV) and uavBuf2 (32B view on 128B buffer).
+	const D3D12_GPU_VIRTUAL_ADDRESS uavVa1 = uavBuf1->GetGPUVirtualAddress();
+	DX12BufferResourceSummary uavSummary1{};
+	H7Require(DX12ResolveBufferResourceByGpuVa(uavVa1, 1, &uavSummary1), "H7-26 resolve uavBuf1 VA");
+	const uint32_t uavHash64 = DX12HashBufferResourceView(&uavSummary1, uavVa1, 64);
+
+	// Create descriptor heap: slot 0 = 32-byte raw UAV on uavBuf2 (for u1), slot 1 = SRV of 4x4 tex (for ps-t0).
+	D3D12_DESCRIPTOR_HEAP_DESC hd{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+	ComPtr<ID3D12DescriptorHeap> heap;
+	H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap)), "H7-26 create srv/uav heap");
+	const UINT inc = ctx.wrappedDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+	auto cpuH = heap->GetCPUDescriptorHandleForHeapStart();
+	auto gpuH = heap->GetGPUDescriptorHandleForHeapStart();
+
+	D3D12_UNORDERED_ACCESS_VIEW_DESC uav32Desc{};
+	uav32Desc.Format = DXGI_FORMAT_R32_TYPELESS;
+	uav32Desc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+	uav32Desc.Buffer.FirstElement = 0;
+	uav32Desc.Buffer.NumElements = 8; // 8 * 4 = 32 bytes (on a 128-byte buffer)!
+	uav32Desc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+	ctx.wrappedDevice->CreateUnorderedAccessView(uavBuf2.Get(), nullptr, &uav32Desc, cpuH);
+
+	DX12DescriptorSummary uav32Summary{};
+	H7Require(DX12FindDescriptorSummaryByCpuHandle(cpuH.ptr, &uav32Summary), "H7-26 lookup uav32 descriptor");
+	const uint32_t uavHash32 = uav32Summary.huntHash ? uav32Summary.huntHash :
+		DX12TextureHashUtils::DescriptorHuntHash(ctx.nativeDevice.Get(), uav32Summary);
+	H7Require(uavHash64 != 0 && uavHash32 != 0 && uavHash64 != uavHash32, "H7-26 distinct uav buffer hashes nonzero");
+
+	auto srvTex = CreateH7Texture2D(ctx.wrappedDevice.Get(), 4, 4, DXGI_FORMAT_R8G8B8A8_UNORM,
+		D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+	D3D12_CPU_DESCRIPTOR_HANDLE srvCpu{ cpuH.ptr + inc };
+	D3D12_GPU_DESCRIPTOR_HANDLE srvGpu{ gpuH.ptr + inc };
+	D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+	srvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+	srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	srvDesc.Texture2D.MipLevels = 1;
+	ctx.wrappedDevice->CreateShaderResourceView(srvTex.Get(), &srvDesc, srvCpu);
+
+	auto rt = CreateH7Texture2D(ctx.wrappedDevice.Get(), 4, 4, DXGI_FORMAT_R8G8B8A8_UNORM,
+		D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+	D3D12_DESCRIPTOR_HEAP_DESC rtvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	ComPtr<ID3D12DescriptorHeap> rtvHeap;
+	H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHd, IID_PPV_ARGS(&rtvHeap)), "H7-26 rtv heap");
+	const auto rtvH = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+	ctx.wrappedDevice->CreateRenderTargetView(rt.Get(), nullptr, rtvH);
+
+	const std::array<uint16_t, 6> ibData{ 0, 1, 2, 0, 1, 2 };
+	auto ibBuf = CreateH7UploadBuffer(ctx.wrappedDevice.Get(), sizeof(ibData), ibData.data());
+	D3D12_INDEX_BUFFER_VIEW ibv{ ibBuf->GetGPUVirtualAddress(), sizeof(ibData), DXGI_FORMAT_R16_UINT };
+
+	const auto iniPath = dir / L"d3dx.ini";
+	{
+		std::ostringstream ini;
+		ini << "[Constants]\n"
+			<< "global $root_uav_ok = 0\n"
+			<< "global $root_uav_wrong = 0\n"
+			<< "global $tbl_uav_ok = 0\n"
+			<< "global $tbl_uav_wrong = 0\n"
+			<< "global $tbl_uav_filter = 0\n"
+			<< "global $tex_tie_filter = 0\n"
+			<< "global $ib_tie_filter = 0\n"
+			<< "global $tex_tie_seq = 0\n"
+			<< "global $ib_tie_seq = 0\n"
+			// Exact-hash match_uav_bytes on root UAV (64 bytes):
+			<< "[TextureOverrideRootUavWrong]\n"
+			<< "hash = " << HexHash32(uavHash64) << "\n"
+			<< "match_uav_bytes = 32\n"
+			<< "filter_index = 91\n"
+			<< "$root_uav_wrong = $root_uav_wrong + 1\n"
+			<< "[TextureOverrideRootUavRight]\n"
+			<< "hash = " << HexHash32(uavHash64) << "\n"
+			<< "match_uav_bytes = 64\n"
+			<< "filter_index = 64\n"
+			<< "$root_uav_ok = $root_uav_ok + 1\n"
+			// Exact-hash match_uav_bytes on 32-byte descriptor UAV (u1 on 128B buffer):
+			<< "[TextureOverrideTblUavWrong]\n"
+			<< "hash = " << HexHash32(uavHash32) << "\n"
+			<< "match_uav_bytes = 128\n"
+			<< "filter_index = 99\n"
+			<< "$tbl_uav_wrong = $tbl_uav_wrong + 1\n"
+			<< "[TextureOverrideTblUavRight]\n"
+			<< "hash = " << HexHash32(uavHash32) << "\n"
+			<< "match_uav_bytes = 32\n"
+			<< "filter_index = 32\n"
+			<< "$tbl_uav_ok = $tbl_uav_ok + 1\n"
+			// Case-insensitive tie-breaker on fuzzy Texture2D (same match_priority=0):
+			// ASCII 'Z'(90) < 'a'(97), but case-insensitively 'a' < 'Z' so _a runs first, _Z runs last!
+			<< "[TextureOverrideTexTie_Z]\n"
+			<< "match_type = Texture2D\n"
+			<< "match_width = 4\n"
+			<< "match_height = 4\n"
+			<< "match_priority = 0\n"
+			<< "filter_index = 11\n"
+			<< "$tex_tie_seq = $tex_tie_seq * 10 + 1\n"
+			<< "[TextureOverrideTexTie_a]\n"
+			<< "match_type = Texture2D\n"
+			<< "match_width = 4\n"
+			<< "match_height = 4\n"
+			<< "match_priority = 0\n"
+			<< "filter_index = 22\n"
+			<< "$tex_tie_seq = $tex_tie_seq * 10 + 2\n"
+			// Case-insensitive tie-breaker on fuzzy Buffer IB (same match_priority=0):
+			<< "[TextureOverrideIbTie_Z]\n"
+			<< "match_type = Buffer\n"
+			<< "match_usage = dynamic\n"
+			<< "match_byte_width = 12\n"
+			<< "match_priority = 0\n"
+			<< "filter_index = 33\n"
+			<< "$ib_tie_seq = $ib_tie_seq * 10 + 3\n"
+			<< "[TextureOverrideIbTie_a]\n"
+			<< "match_type = Buffer\n"
+			<< "match_usage = dynamic\n"
+			<< "match_byte_width = 12\n"
+			<< "match_priority = 0\n"
+			<< "filter_index = 44\n"
+			<< "$ib_tie_seq = $ib_tie_seq * 10 + 4\n"
+			<< "[ShaderOverrideCsUav]\n"
+			<< "hash = " << HexHash64(csInfo.cs) << "\n"
+			<< "checktextureoverride = cs-u0\n"
+			<< "checktextureoverride = cs-u1\n"
+			<< "$tbl_uav_filter = cs-u1\n"
+			<< "[ShaderOverrideGfxTie]\n"
+			<< "hash = " << HexHash64(gfxInfo.ps) << "\n"
+			<< "checktextureoverride = ps-t0\n"
+			<< "checktextureoverride = ib\n"
+			<< "$tex_tie_filter = ps-t0\n"
+			<< "$ib_tie_filter = ib\n";
+		WriteH7TextFile(iniPath, ini.str());
+	}
+	LoadH7Ini(iniPath, "H7-26 load uav bytes and tie-breaker ini");
+	DX12HotPathState::Update();
+
+	ID3D12DescriptorHeap *heaps[] = { heap.Get() };
+	const D3D12_VIEWPORT vp{ 0, 0, 4, 4, 0, 1 };
+	const D3D12_RECT sc{ 0, 0, 4, 4 };
+	ctx.Reset();
+	ctx.list->SetDescriptorHeaps(1, heaps);
+	// Dispatch with root UAV (u0 = 64B) and table UAV (u1 = 32B).
+	ctx.list->SetComputeRootSignature(csRs.Get());
+	ctx.list->SetPipelineState(csPso.Get());
+	ctx.list->SetComputeRootUnorderedAccessView(0, uavVa1);
+	ctx.list->SetComputeRootDescriptorTable(1, gpuH);
+	ctx.list->Dispatch(1, 1, 1);
+	// Graphics draw with 4x4 SRV (t0) and 12B IB for case-insensitive tie-breaker.
+	ctx.list->OMSetRenderTargets(1, &rtvH, FALSE, nullptr);
+	ctx.list->RSSetViewports(1, &vp);
+	ctx.list->RSSetScissorRects(1, &sc);
+	ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	ctx.list->IASetIndexBuffer(&ibv);
+	ctx.list->SetGraphicsRootSignature(gfxRs.Get());
+	ctx.list->SetPipelineState(gfxPso.Get());
+	ctx.list->SetGraphicsRootDescriptorTable(0, srvGpu);
+	ctx.list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+	ctx.ExecuteAndWait();
+
+	auto getG = [](const wchar_t *n) { return MigotoCommandVmUtils::LookupVariable({}, n); };
+	H7Require(getG(L"$root_uav_ok") == 1.0 && getG(L"$root_uav_wrong") == 0.0,
+		"H7-26 exact-hash match_uav_bytes matched 64B root UAV and rejected 32B rule");
+	H7Require(getG(L"$tbl_uav_ok") == 1.0 && getG(L"$tbl_uav_wrong") == 0.0 && getG(L"$tbl_uav_filter") == 32.0,
+		"H7-26 exact-hash match_uav_bytes matched 32B descriptor UAV and filter_index=32");
+	H7Require(getG(L"$tex_tie_seq") == 21.0 && getG(L"$tex_tie_filter") == 11.0,
+		"H7-26 case-insensitive tie-breaker ordered TexTie_a before TexTie_Z (seq=21, filter=11)");
+	H7Require(getG(L"$ib_tie_seq") == 43.0 && getG(L"$ib_tie_filter") == 33.0,
+		"H7-26 case-insensitive tie-breaker ordered IbTie_a before IbTie_Z (seq=43, filter=33)");
+
+	ctx.DumpDebugMessages();
+	H7Require(ctx.debugErrorCount == 0, "H7-26 WARP uav bytes & tie-breaker test had 0 debug errors");
+
+	ReloadEmptyH7Ini(dir);
+	DX12HotPathState::Update();
+	std::filesystem::remove_all(dir, ec);
+
+	std::printf("PASS parity-h7-26-uav-bytes-and-tiebreaker\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -9525,6 +9811,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-25-pool-checktextureoverride") == 0) {
 		TestH725PoolCheckTextureOverrideParity(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-26-uav-bytes-and-tiebreaker") == 0) {
+		TestH726UavBytesAndTieBreakerParity(device);
 		return true;
 	}
 	return false;

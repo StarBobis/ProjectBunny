@@ -2317,6 +2317,46 @@ public:
 				call.VertexCount, call.IndexCount, call.InstanceCount,
 				call.FirstVertex, call.FirstIndex, call.FirstInstance);
 		};
+		Bunny::TextureMatchViewContext viewCtx{};
+		if (summary) {
+			if (summary->kind == DescriptorKind::SRV) {
+				viewCtx.extraBindFlags |= static_cast<uint32_t>(CustomResourceBindFlags::SHADER_RESOURCE);
+				if (summary->viewDimension == D3D12_SRV_DIMENSION_TEXTURECUBE ||
+					summary->viewDimension == D3D12_SRV_DIMENSION_TEXTURECUBEARRAY)
+					viewCtx.extraMiscFlags |= static_cast<uint32_t>(Bunny::ResourceMiscFlags::TextureCube);
+				if (summary->viewDimension == D3D12_SRV_DIMENSION_BUFFER) {
+					if (summary->bufferViewRaw)
+						viewCtx.extraMiscFlags |= static_cast<uint32_t>(Bunny::ResourceMiscFlags::BufferAllowRawViews);
+					if (summary->structureByteStride) {
+						viewCtx.structureByteStride = summary->structureByteStride;
+						viewCtx.extraMiscFlags |= static_cast<uint32_t>(Bunny::ResourceMiscFlags::BufferStructured);
+					}
+				}
+			} else if (summary->kind == DescriptorKind::UAV) {
+				viewCtx.extraBindFlags |= static_cast<uint32_t>(CustomResourceBindFlags::UNORDERED_ACCESS);
+				if (summary->viewDimension == D3D12_UAV_DIMENSION_BUFFER ||
+					(hasDesc && desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)) {
+					if (summary->bufferViewRaw)
+						viewCtx.extraMiscFlags |= static_cast<uint32_t>(Bunny::ResourceMiscFlags::BufferAllowRawViews);
+					if (summary->structureByteStride) {
+						viewCtx.structureByteStride = summary->structureByteStride;
+						viewCtx.extraMiscFlags |= static_cast<uint32_t>(Bunny::ResourceMiscFlags::BufferStructured);
+					}
+					const UINT64 bytes = summary->bufferViewBytes ? summary->bufferViewBytes :
+						(summary->viewSize ? summary->viewSize : (hasDesc ? desc.Width : 0));
+					if (bytes > 0) {
+						viewCtx.hasUavByteWidth = true;
+						viewCtx.uavByteWidth = bytes;
+					}
+				}
+			} else if (summary->kind == DescriptorKind::RTV) {
+				viewCtx.extraBindFlags |= static_cast<uint32_t>(CustomResourceBindFlags::RENDER_TARGET);
+			} else if (summary->kind == DescriptorKind::DSV) {
+				viewCtx.extraBindFlags |= static_cast<uint32_t>(CustomResourceBindFlags::DEPTH_STENCIL);
+			} else if (summary->kind == DescriptorKind::CBV) {
+				viewCtx.extraBindFlags |= static_cast<uint32_t>(CustomResourceBindFlags::CONSTANT_BUFFER);
+			}
+		}
 		std::vector<const Bunny::TextureOverrideConfig *> foundConfigs;
 		std::unordered_set<std::wstring> seenSections;
 		uint32_t matchedHash = candidateHashCount ? candidateHashes[0] : 0;
@@ -2325,6 +2365,9 @@ public:
 			if (bucket != snapshot->textureOverridesByHash.end()) {
 				for (const auto &triggered : bucket->second) {
 					if (!triggered.config || !drawMatches(*triggered.config))
+						continue;
+					if (triggered.config->hasMatchUavBytes &&
+						(!viewCtx.hasUavByteWidth || !triggered.config->MatchesUavBytes(viewCtx.uavByteWidth)))
 						continue;
 					if (!matches)
 						return true;
@@ -2347,45 +2390,6 @@ public:
 			Bunny::TextureDimensionMatch::Usage usages[2];
 			const size_t usageCount = Bunny::TextureDimensionMatch::UsagesForResource(heapType, desc, usages);
 			if (usageCount > 0) {
-				Bunny::TextureMatchViewContext viewCtx{};
-				if (summary) {
-					if (summary->kind == DescriptorKind::SRV) {
-						viewCtx.extraBindFlags |= static_cast<uint32_t>(CustomResourceBindFlags::SHADER_RESOURCE);
-						if (summary->viewDimension == D3D12_SRV_DIMENSION_TEXTURECUBE ||
-							summary->viewDimension == D3D12_SRV_DIMENSION_TEXTURECUBEARRAY)
-							viewCtx.extraMiscFlags |= static_cast<uint32_t>(Bunny::ResourceMiscFlags::TextureCube);
-						if (summary->viewDimension == D3D12_SRV_DIMENSION_BUFFER) {
-							if (summary->bufferViewRaw)
-								viewCtx.extraMiscFlags |= static_cast<uint32_t>(Bunny::ResourceMiscFlags::BufferAllowRawViews);
-							if (summary->structureByteStride) {
-								viewCtx.structureByteStride = summary->structureByteStride;
-								viewCtx.extraMiscFlags |= static_cast<uint32_t>(Bunny::ResourceMiscFlags::BufferStructured);
-							}
-						}
-					} else if (summary->kind == DescriptorKind::UAV) {
-						viewCtx.extraBindFlags |= static_cast<uint32_t>(CustomResourceBindFlags::UNORDERED_ACCESS);
-						if (summary->viewDimension == D3D12_UAV_DIMENSION_BUFFER ||
-							desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-							if (summary->bufferViewRaw)
-								viewCtx.extraMiscFlags |= static_cast<uint32_t>(Bunny::ResourceMiscFlags::BufferAllowRawViews);
-							if (summary->structureByteStride) {
-								viewCtx.structureByteStride = summary->structureByteStride;
-								viewCtx.extraMiscFlags |= static_cast<uint32_t>(Bunny::ResourceMiscFlags::BufferStructured);
-							}
-							const UINT64 bytes = summary->bufferViewBytes ? summary->bufferViewBytes : summary->viewSize;
-							if (bytes > 0) {
-								viewCtx.hasUavByteWidth = true;
-								viewCtx.uavByteWidth = bytes;
-							}
-						}
-					} else if (summary->kind == DescriptorKind::RTV) {
-						viewCtx.extraBindFlags |= static_cast<uint32_t>(CustomResourceBindFlags::RENDER_TARGET);
-					} else if (summary->kind == DescriptorKind::DSV) {
-						viewCtx.extraBindFlags |= static_cast<uint32_t>(CustomResourceBindFlags::DEPTH_STENCIL);
-					} else if (summary->kind == DescriptorKind::CBV) {
-						viewCtx.extraBindFlags |= static_cast<uint32_t>(CustomResourceBindFlags::CONSTANT_BUFFER);
-					}
-				}
 				const uint64_t resolution = DX12GetTextureMatchResolution();
 				for (size_t u = 0; u < usageCount; ++u) {
 					const auto &candidates = snapshot->textureOverridesByUsage[usages[u]];
@@ -2411,7 +2415,7 @@ public:
 				return !a->dimensions;
 			if (a->matchPriority != b->matchPriority)
 				return a->matchPriority < b->matchPriority;
-			return a->section < b->section;
+			return _wcsicmp(a->section.c_str(), b->section.c_str()) < 0;
 		});
 		for (const auto *cfg : foundConfigs) {
 			DX12TextureOverrideMatch m;

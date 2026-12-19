@@ -1931,7 +1931,7 @@ float DX12CommandListExecutor::ReadTargetTextureFilter(std::wstring_view targetN
 				return bool(left.dimensions);
 			if (left.matchPriority != right.matchPriority)
 				return left.matchPriority > right.matchPriority;
-			return left.section > right.section;
+			return _wcsicmp(left.section.c_str(), right.section.c_str()) > 0;
 		};
 		const Bunny::TextureOverrideConfig *selected = nullptr;
 		for (const auto &match : matches) {

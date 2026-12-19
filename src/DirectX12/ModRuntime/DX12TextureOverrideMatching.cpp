@@ -1019,8 +1019,22 @@ static void AppendBindingTextureOverrideCandidates(
 	const std::vector<uint32_t> &allowedSectionIds,
 	std::vector<DX12TextureOverrideMatch> *matches)
 {
-	const Bunny::TextureMatchViewContext descriptorViewCtx =
+	bool rootBufferResolved = false;
+	bool hasRootBuffer = false;
+	DX12BufferResourceSummary rootBuffer{};
+	const auto ensureRootBuffer = [&]() -> bool {
+		if (!rootBufferResolved) {
+			rootBufferResolved = true;
+			hasRootBuffer = binding.rootDescriptor && binding.gpuVirtualAddress &&
+				DX12ResolveTrackedBufferResourceByGpuVa(binding.gpuVirtualAddress, 1, &rootBuffer) &&
+				rootBuffer.hasResourceDesc && rootBuffer.resourceOffset < rootBuffer.resourceDesc.Width;
+		}
+		return hasRootBuffer;
+	};
+	Bunny::TextureMatchViewContext descriptorViewCtx =
 		binding.hasDescriptor ? BuildTextureMatchViewContextForDescriptor(binding.descriptor, targetKind) : Bunny::TextureMatchViewContext{};
+	if (binding.rootDescriptor && targetKind == Bunny::CommandListTargetKind::UnorderedAccessView && ensureRootBuffer())
+		descriptorViewCtx = BuildTextureMatchViewContextForRootBuffer(targetKind, rootBuffer);
 	const auto appendHash = [&](uint32_t hash) {
 		if (!hash)
 			return;
@@ -1052,17 +1066,15 @@ static void AppendBindingTextureOverrideCandidates(
 		}
 	};
 	if (binding.rootDescriptor) {
-		if (!snapshot.hasBufferDimensionRules || !binding.gpuVirtualAddress)
+		if (!snapshot.hasBufferDimensionRules || !ensureRootBuffer())
 			return;
-		DX12BufferResourceSummary rootBuffer{};
 		// Wrapper-local VA records lack heap metadata; use the authoritative creation record.
-		if (DX12ResolveTrackedBufferResourceByGpuVa(binding.gpuVirtualAddress, 1, &rootBuffer) &&
-			rootBuffer.hasResourceDesc && rootBuffer.resourceOffset < rootBuffer.resourceDesc.Width) {
-			const UINT heapType = rootBuffer.hasResourceHeapType ? rootBuffer.resourceHeapType :
-				TrackedResourceHeapType(rootBuffer.resource, rootBuffer.resourceGeneration);
-			const auto rootCtx = BuildTextureMatchViewContextForRootBuffer(targetKind, rootBuffer);
-			appendDimensions(rootBuffer.resourceDesc, heapType, rootCtx);
-		}
+		const UINT heapType = rootBuffer.hasResourceHeapType ? rootBuffer.resourceHeapType :
+			TrackedResourceHeapType(rootBuffer.resource, rootBuffer.resourceGeneration);
+		const auto rootCtx = (targetKind == Bunny::CommandListTargetKind::UnorderedAccessView)
+			? descriptorViewCtx
+			: BuildTextureMatchViewContextForRootBuffer(targetKind, rootBuffer);
+		appendDimensions(rootBuffer.resourceDesc, heapType, rootCtx);
 		return;
 	}
 	const auto &descriptor = binding.descriptor;
@@ -2475,7 +2487,7 @@ float DX12TextureFilterQuery::Resolved(const std::vector<DX12ResolvedGraphicsSrv
 			return bool(left.dimensions);
 		if (left.matchPriority != right.matchPriority)
 			return left.matchPriority > right.matchPriority;
-		return left.section > right.section;
+		return _wcsicmp(left.section.c_str(), right.section.c_str()) > 0;
 	};
 	const Bunny::TextureOverrideConfig *selected = nullptr;
 	for (const auto &match : matches) {
