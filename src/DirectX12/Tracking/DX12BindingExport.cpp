@@ -71,6 +71,11 @@ void DX12BindingFrameExport::BuildShaderHashNamePart(
 		return;
 	text[0] = L'\0';
 	DX12BindingFrameExport::AppendShaderHashNamePart(text, textCount, "vs", info.hasVS, info.vs);
+	if (info.extraGraphics) {
+		DX12BindingFrameExport::AppendShaderHashNamePart(text, textCount, "hs", info.extraGraphics->hull.hash != 0, info.extraGraphics->hull.hash);
+		DX12BindingFrameExport::AppendShaderHashNamePart(text, textCount, "ds", info.extraGraphics->domain.hash != 0, info.extraGraphics->domain.hash);
+		DX12BindingFrameExport::AppendShaderHashNamePart(text, textCount, "gs", info.extraGraphics->geometry.hash != 0, info.extraGraphics->geometry.hash);
+	}
 	DX12BindingFrameExport::AppendShaderHashNamePart(text, textCount, "ps", info.hasPS, info.ps);
 	DX12BindingFrameExport::AppendShaderHashNamePart(text, textCount, "cs", info.hasCS, info.cs);
 }
@@ -268,6 +273,7 @@ void DX12BindingFrameExport::AddFrameIaBufferRow(
 	FlatBufferRow row;
 	row.role = role ? role : "";
 	row.eventSerial = event.serial;
+	row.captureFrameNumber = event.captureFrameNumber;
 	row.resourceIdentityLimit = event.resourceIdentityLimit;
 	row.drawId = event.drawId;
 	row.dispatchId = event.dispatchId;
@@ -288,7 +294,19 @@ void DX12BindingFrameExport::AddFrameIaBufferRow(
 		row.drawIndexCount = event.indexCountPerInstance;
 	} else {
 		row.drawStartIndex = vb.StrideInBytes ? static_cast<UINT>(region.viewOffset / vb.StrideInBytes) : 0;
-		row.drawIndexCount = vb.StrideInBytes ? static_cast<UINT>(region.size / vb.StrideInBytes) : 0;
+		if (event.kind == "draw_indexed" && event.indexBufferValid) {
+			// Preserve full remaining VB vertex count until determine_vb_count scans the actual IB.
+			const UINT totalVerts = vb.StrideInBytes ? static_cast<UINT>(viewSize / vb.StrideInBytes) : 0;
+			row.drawIndexCount = totalVerts > row.drawStartIndex ? (totalVerts - row.drawStartIndex) : 0;
+			row.drawIndexed = true;
+			row.drawIbGpuVa = event.indexBuffer.BufferLocation;
+			row.drawIbSize = event.indexBuffer.SizeInBytes;
+			row.drawIbFormat = static_cast<UINT>(event.indexBuffer.Format);
+			row.drawIbStartIndex = event.startIndexLocation;
+			row.drawIbIndexCount = event.indexCountPerInstance;
+		} else {
+			row.drawIndexCount = vb.StrideInBytes ? static_cast<UINT>(region.size / vb.StrideInBytes) : 0;
+		}
 	}
 	row.drawBaseVertex = event.baseVertexLocation;
 	row.drawStartInstance = event.startInstanceLocation;
@@ -567,6 +585,7 @@ DX12FrameIaBufferBinding DX12BindingFrameExport::FrameIaBufferFromFlatRow(const 
 	buffer.role = row.role;
 	buffer.skinningClass = row.skinningClass;
 	buffer.eventSerial = row.eventSerial;
+	buffer.captureFrameNumber = row.captureFrameNumber;
 	buffer.resourceIdentityLimit = row.resourceIdentityLimit;
 	buffer.drawId = row.drawId;
 	buffer.dispatchId = row.dispatchId;
@@ -596,6 +615,12 @@ DX12FrameIaBufferBinding DX12BindingFrameExport::FrameIaBufferFromFlatRow(const 
 	buffer.drawBaseVertex = row.drawBaseVertex;
 	buffer.drawStartInstance = row.drawStartInstance;
 	buffer.drawInstanceCount = row.drawInstanceCount;
+	buffer.drawIndexed = row.drawIndexed;
+	buffer.drawIbGpuVa = row.drawIbGpuVa;
+	buffer.drawIbSize = row.drawIbSize;
+	buffer.drawIbFormat = row.drawIbFormat;
+	buffer.drawIbStartIndex = row.drawIbStartIndex;
+	buffer.drawIbIndexCount = row.drawIbIndexCount;
 	buffer.topology = row.topology;
 	buffer.inputLayout = row.inputLayout;
 	buffer.huntHash = row.huntHash;
@@ -614,7 +639,7 @@ void DX12BindingFrameExport::BuildIaBufferFileName(
 	const char *role = buffer.role.empty() ? "BUF" : buffer.role.c_str();
 	const wchar_t eventKind = buffer.dispatchId ? L'c' : L'd';
 	const UINT64 eventId = buffer.dispatchId ? buffer.dispatchId : buffer.drawId;
-	wchar_t shaderPart[96];
+	wchar_t shaderPart[160];
 	DX12BindingFrameExport::BuildShaderHashNamePart(buffer.shaderInfo, shaderPart, ARRAYSIZE(shaderPart));
 	swprintf_s(fileName, fileNameCount,
 		L"%c%06llu-pso%llu%s-ia_%S_slot%u_hash%08x_va%016llx_off%llu_size%llu_stride%u_fmt%u.buf",
@@ -909,6 +934,7 @@ bool DX12BindingResourceExport::MakeTableBinding(
 		return false;
 
 	binding->eventSerial = event.serial;
+	binding->captureFrameNumber = event.captureFrameNumber;
 	binding->resourceIdentityLimit = event.resourceIdentityLimit;
 	binding->drawId = event.drawId;
 	binding->dispatchId = event.dispatchId;
@@ -1082,6 +1108,7 @@ void DX12BindingResourceExport::CollectFrameRootDescriptorBinding(
 
 	DX12FrameResourceBinding binding;
 	binding.eventSerial = event.serial;
+	binding.captureFrameNumber = event.captureFrameNumber;
 	binding.resourceIdentityLimit = event.resourceIdentityLimit;
 	binding.drawId = event.drawId;
 	binding.dispatchId = event.dispatchId;
@@ -1437,6 +1464,7 @@ void DX12BindingResourceExport::GetCurrentFrameOutputBindings(std::vector<DX12Fr
 		DX12FrameOutputBinding binding;
 		binding.kind = event.kind;
 		binding.eventSerial = event.serial;
+		binding.captureFrameNumber = event.captureFrameNumber;
 		binding.drawId = event.drawId;
 		binding.dispatchId = event.dispatchId;
 		binding.psoIndex = event.shaderInfo.psoIndex;

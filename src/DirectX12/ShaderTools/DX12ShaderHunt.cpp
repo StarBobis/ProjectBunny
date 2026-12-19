@@ -132,6 +132,28 @@ struct HuntIaBuffer
 	bool valid = false;
 };
 
+struct HuntDrawCoOccurrence
+{
+	UINT64 vs = 0;
+	UINT64 ps = 0;
+	UINT64 gs = 0;
+	UINT64 ds = 0;
+	UINT64 hs = 0;
+	uint32_t ib = 0;
+	std::vector<uint32_t> vbs;
+	std::vector<uint32_t> rts;
+};
+
+struct HuntTargetAssociations
+{
+	std::set<UINT64> peerShaders;
+	std::set<UINT64> vs;
+	std::set<UINT64> ps;
+	std::set<uint32_t> ibs;
+	std::set<uint32_t> vbs;
+	std::set<uint32_t> rts;
+};
+
 struct HuntCommandListVisits
 {
 	std::set<UINT64> vs;
@@ -144,6 +166,7 @@ struct HuntCommandListVisits
 	std::map<uint32_t, HuntIaVisitRecord> vb;
 	uint32_t vbSlotMask = 0;
 	std::map<uintptr_t, uint32_t> rt;
+	std::vector<HuntDrawCoOccurrence> coOccurrences;
 };
 
 struct PendingMarkSnapshot
@@ -206,6 +229,10 @@ std::atomic<bool> gShowOriginal{ false };
 
 std::wstring gLastMarkedHash; // protected by gHuntLock
 std::string gLastMarkLog; // protected by gHuntLock
+std::unordered_map<UINT64, HuntTargetAssociations> gShaderCoOccurrences; // protected by gHuntLock
+std::unordered_map<uint32_t, HuntTargetAssociations> gIbCoOccurrences; // protected by gHuntLock
+std::unordered_map<uint32_t, HuntTargetAssociations> gVbCoOccurrences; // protected by gHuntLock
+std::unordered_map<uint32_t, HuntTargetAssociations> gRtCoOccurrences; // protected by gHuntLock
 ULONGLONG gLastHuntingInputTick = 0; // protected by gHuntLock
 constexpr ULONGLONG kHuntingBufferTimeoutMs = 60000ULL;
 std::optional<PendingMarkSnapshot> gPendingMarkSnapshot; // protected by gHuntLock
@@ -220,8 +247,6 @@ std::wstring LookupShaderFixInfoText(const char *stage, UINT64 hash)
 	if (!stage || !*stage || !hash)
 		return {};
 	const std::wstring dir = DX12GetShaderFixesDirectory();
-	if (dir.empty())
-		return {};
 
 	std::lock_guard<std::mutex> lock(gShaderInfoCacheMutex);
 	if (gShaderInfoCacheDir != dir) {
@@ -232,32 +257,34 @@ std::wstring LookupShaderFixInfoText(const char *stage, UINT64 hash)
 	if (const auto it = gShaderInfoCache.find(key); it != gShaderInfoCache.end())
 		return it->second;
 
-	wchar_t fileName[64];
-	const wchar_t *suffixes[] = { L"_replace.txt", L".txt" };
 	std::wstring result;
-	for (const wchar_t *suffix : suffixes) {
-		swprintf_s(fileName, L"%016llx-%S%ls", static_cast<unsigned long long>(hash), stage, suffix);
-		const std::wstring fullPath = (std::filesystem::path(dir) / fileName).native();
-		FILE *file = _wfsopen(fullPath.c_str(), L"rb", _SH_DENYNO);
-		if (!file)
-			continue;
-		char line[512] = {};
-		const bool gotLine = fgets(line, static_cast<int>(sizeof(line)), file) != nullptr;
-		fclose(file);
-		if (!gotLine)
-			break;
-		const char *p = line;
-		if (static_cast<unsigned char>(p[0]) == 0xEF &&
-			static_cast<unsigned char>(p[1]) == 0xBB &&
-			static_cast<unsigned char>(p[2]) == 0xBF) {
-			p += 3;
-		}
-		while (*p == ' ' || *p == '\t')
-			++p;
-		if (p[0] == '/' && p[1] == '/') {
-			p += 2;
+	if (!dir.empty()) {
+		wchar_t fileName[64];
+		const wchar_t *suffixes[] = { L"_replace.txt", L".txt" };
+		for (const wchar_t *suffix : suffixes) {
+			swprintf_s(fileName, L"%016llx-%S%ls", static_cast<unsigned long long>(hash), stage, suffix);
+			const std::wstring fullPath = (std::filesystem::path(dir) / fileName).native();
+			FILE *file = _wfsopen(fullPath.c_str(), L"rb", _SH_DENYNO);
+			if (!file)
+				continue;
+			char line[512] = {};
+			const bool gotLine = fgets(line, static_cast<int>(sizeof(line)), file) != nullptr;
+			fclose(file);
+			if (!gotLine)
+				break;
+			const char *p = line;
+			if (static_cast<unsigned char>(p[0]) == 0xEF &&
+				static_cast<unsigned char>(p[1]) == 0xBB &&
+				static_cast<unsigned char>(p[2]) == 0xBF) {
+				p += 3;
+			}
 			while (*p == ' ' || *p == '\t')
 				++p;
+			if (p[0] == '/' && p[1] == '/') {
+				p += 2;
+				while (*p == ' ' || *p == '\t')
+					++p;
+			}
 			size_t len = strlen(p);
 			while (len > 0 && (p[len - 1] == '\r' || p[len - 1] == '\n' || p[len - 1] == ' ' || p[len - 1] == '\t'))
 				--len;
@@ -273,9 +300,11 @@ std::wstring LookupShaderFixInfoText(const char *stage, UINT64 hash)
 					MultiByteToWideChar(cp, 0, p, static_cast<int>(len), &result[0], wlen);
 				}
 			}
+			break;
 		}
-		break;
 	}
+	if (result.empty())
+		DX12ModLookupShaderRegexInfoText(hash, &result);
 	gShaderInfoCache.emplace(key, result);
 	return result;
 }
@@ -303,6 +332,10 @@ void TimeoutHuntingBuffersLocked()
 	gVB.selectedPosition = 0;
 	gRT.active.clear();
 	gRT.selectedPosition = 0;
+	gShaderCoOccurrences.clear();
+	gIbCoOccurrences.clear();
+	gVbCoOccurrences.clear();
+	gRtCoOccurrences.clear();
 }
 
 HuntVisitsShard &HuntVisitsShardFor(ID3D12GraphicsCommandList *commandList)
@@ -469,6 +502,10 @@ void ClearAllSelectionsLocked()
 	gRT = RtSelection();
 	gSelectedVbSlot = -1;
 	gObservedVbSlotMask = 0;
+	gShaderCoOccurrences.clear();
+	gIbCoOccurrences.clear();
+	gVbCoOccurrences.clear();
+	gRtCoOccurrences.clear();
 	gActiveCategories.store(0, std::memory_order_release);
 }
 
@@ -959,58 +996,79 @@ void DX12HuntRecordDraw(
 		return;
 
 	UINT64 vsHash = 0, psHash = 0, gsHash = 0, dsHash = 0, hsHash = 0;
-	if (cats & kCatGraphicsShaders) {
+	UINT64 drawVS = 0, drawPS = 0, drawGS = 0, drawDS = 0, drawHS = 0;
+	if (runtimeState->pipelineState) {
 		DX12PsoShaderInfo info = {};
-		if (runtimeState->pipelineState && DX12GetPipelineStateShaderInfo(runtimeState->pipelineState, &info)) {
-			if ((cats & kCatVS) && info.hasVS) vsHash = info.vs;
-			if ((cats & kCatPS) && info.hasPS) psHash = info.ps;
+		if (DX12GetPipelineStateShaderInfo(runtimeState->pipelineState, &info)) {
+			if (info.hasVS) drawVS = info.vs;
+			if (info.hasPS) drawPS = info.ps;
 			if (info.extraGraphics) {
-				if ((cats & kCatGS) && info.extraGraphics->geometry.hash) gsHash = info.extraGraphics->geometry.hash;
-				if ((cats & kCatDS) && info.extraGraphics->domain.hash) dsHash = info.extraGraphics->domain.hash;
-				if ((cats & kCatHS) && info.extraGraphics->hull.hash) hsHash = info.extraGraphics->hull.hash;
+				if (info.extraGraphics->geometry.hash) drawGS = info.extraGraphics->geometry.hash;
+				if (info.extraGraphics->domain.hash) drawDS = info.extraGraphics->domain.hash;
+				if (info.extraGraphics->hull.hash) drawHS = info.extraGraphics->hull.hash;
 			}
+			if (cats & kCatVS) vsHash = drawVS;
+			if (cats & kCatPS) psHash = drawPS;
+			if (cats & kCatGS) gsHash = drawGS;
+			if (cats & kCatDS) dsHash = drawDS;
+			if (cats & kCatHS) hsHash = drawHS;
 		}
 	}
 
 	uint32_t ibSelection = 0;
 	uint32_t ibHash = 0;
-	if ((cats & kCatIB) && indexed)
-		ibSelection = IaSelectionHash(HuntIndexView(runtimeState->ia), &ibHash);
+	uint32_t drawIbHash = 0;
+	if (indexed) {
+		const uint32_t sel = IaSelectionHash(HuntIndexView(runtimeState->ia), &drawIbHash);
+		if (cats & kCatIB) {
+			ibSelection = sel;
+			ibHash = drawIbHash;
+		}
+	}
 
 	std::array<std::pair<uint32_t, uint32_t>, ARRAYSIZE(runtimeState->ia.vertexBuffers)> vbHashes;
+	std::array<uint32_t, ARRAYSIZE(runtimeState->ia.vertexBuffers)> drawVbHashes;
 	UINT vbCount = 0;
+	UINT drawVbCount = 0;
 	uint32_t observedSlotMask = 0;
+	int filterSlot = -1;
 	if (cats & kCatVB) {
-		int filterSlot = -1;
 		AcquireSRWLockShared(&gHuntLock);
 		filterSlot = gSelectedVbSlot;
 		ReleaseSRWLockShared(&gHuntLock);
-		for (UINT slot = 0; slot < ARRAYSIZE(runtimeState->ia.vertexBuffers); ++slot) {
-			if (!runtimeState->ia.hasVertexBuffer[slot])
-				continue;
+	}
+	for (UINT slot = 0; slot < ARRAYSIZE(runtimeState->ia.vertexBuffers); ++slot) {
+		if (!runtimeState->ia.hasVertexBuffer[slot])
+			continue;
+		if (cats & kCatVB)
 			observedSlotMask |= (1u << slot);
-			if (filterSlot >= 0 && static_cast<int>(slot) != filterSlot)
-				continue;
-			uint32_t hash = 0;
-			const uint32_t selection = IaSelectionHash(HuntVertexView(runtimeState->ia, slot), &hash);
-			if (hash)
+		uint32_t hash = 0;
+		const uint32_t selection = IaSelectionHash(HuntVertexView(runtimeState->ia, slot), &hash);
+		if (hash) {
+			drawVbHashes[drawVbCount++] = hash;
+			if ((cats & kCatVB) && (filterSlot < 0 || static_cast<int>(slot) == filterSlot))
 				vbHashes[vbCount++] = { selection, hash };
 		}
 	}
 
 	std::array<std::pair<uintptr_t, uint32_t>, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> rtVisits;
+	std::array<uint32_t, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> drawRtHashes;
 	UINT rtCount = 0;
-	if (cats & kCatRT) {
-		if (const auto &meta = runtimeState->callerOutputs.Metadata()) {
-			for (UINT i = 0; i < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
-				const auto &entry = (*meta)[i];
-				if (!entry.tracked || !entry.descriptor.resource)
-					continue;
-				const uintptr_t key = reinterpret_cast<uintptr_t>(
-					DX12WrapperRuntimeUtils::UnwrapResource(entry.descriptor.resource));
-				if (key)
-					rtVisits[rtCount++] = { key, ComputeRtDisplayHash(entry) };
-			}
+	UINT drawRtCount = 0;
+	if (const auto &meta = runtimeState->callerOutputs.Metadata()) {
+		for (UINT i = 0; i < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
+			const auto &entry = (*meta)[i];
+			if (!entry.tracked || !entry.descriptor.resource)
+				continue;
+			const uintptr_t key = reinterpret_cast<uintptr_t>(
+				DX12WrapperRuntimeUtils::UnwrapResource(entry.descriptor.resource));
+			if (!key)
+				continue;
+			const uint32_t rtHash = ComputeRtDisplayHash(entry);
+			if (rtHash)
+				drawRtHashes[drawRtCount++] = rtHash;
+			if (cats & kCatRT)
+				rtVisits[rtCount++] = { key, rtHash };
 		}
 	}
 
@@ -1052,6 +1110,20 @@ void DX12HuntRecordDraw(
 			const auto &[key, hash] = rtVisits[i];
 			visits.rt.try_emplace(key, hash);
 		}
+		// Record draw-level co-occurrences (capped per CL to bound memory).
+		if (visits.coOccurrences.size() < 512 &&
+			(drawVS || drawPS || drawGS || drawDS || drawHS || drawIbHash || drawVbCount || drawRtCount)) {
+			HuntDrawCoOccurrence co;
+			co.vs = drawVS;
+			co.ps = drawPS;
+			co.gs = drawGS;
+			co.ds = drawDS;
+			co.hs = drawHS;
+			co.ib = drawIbHash;
+			co.vbs.assign(drawVbHashes.begin(), drawVbHashes.begin() + drawVbCount);
+			co.rts.assign(drawRtHashes.begin(), drawRtHashes.begin() + drawRtCount);
+			visits.coOccurrences.push_back(std::move(co));
+		}
 	}
 	ReleaseSRWLockExclusive(&shard.lock);
 }
@@ -1085,6 +1157,43 @@ void DX12HuntPublishCommandList(ID3D12GraphicsCommandList *commandList)
 			PublishIaVisitsLocked(gVB, visits.vb);
 		}
 		if (activeCats & kCatRT) PublishRtVisitsLocked(gRT, visits.rt);
+		// Publish draw-correlated co-occurrences for Mark* logging.
+		for (const HuntDrawCoOccurrence &co : visits.coOccurrences) {
+			const UINT64 shaders[] = { co.vs, co.ps, co.gs, co.ds, co.hs };
+			for (UINT64 sh : shaders) {
+				if (!sh)
+					continue;
+				auto &assoc = gShaderCoOccurrences[sh];
+				for (UINT64 other : shaders) {
+					if (other && other != sh)
+						assoc.peerShaders.insert(other);
+				}
+				if (co.ib) assoc.ibs.insert(co.ib);
+				for (uint32_t vb : co.vbs) assoc.vbs.insert(vb);
+				for (uint32_t rt : co.rts) assoc.rts.insert(rt);
+			}
+			if (co.ib) {
+				auto &assoc = gIbCoOccurrences[co.ib];
+				if (co.vs) assoc.vs.insert(co.vs);
+				if (co.ps) assoc.ps.insert(co.ps);
+				for (uint32_t vb : co.vbs) assoc.vbs.insert(vb);
+				for (uint32_t rt : co.rts) assoc.rts.insert(rt);
+			}
+			for (uint32_t vb : co.vbs) {
+				auto &assoc = gVbCoOccurrences[vb];
+				if (co.vs) assoc.vs.insert(co.vs);
+				if (co.ps) assoc.ps.insert(co.ps);
+				if (co.ib) assoc.ibs.insert(co.ib);
+				for (uint32_t rt : co.rts) assoc.rts.insert(rt);
+			}
+			for (uint32_t rt : co.rts) {
+				auto &assoc = gRtCoOccurrences[rt];
+				if (co.vs) assoc.vs.insert(co.vs);
+				if (co.ps) assoc.ps.insert(co.ps);
+				if (co.ib) assoc.ibs.insert(co.ib);
+				for (uint32_t vb : co.vbs) assoc.vbs.insert(vb);
+			}
+		}
 	}
 	ReleaseSRWLockExclusive(&gHuntLock);
 }
@@ -1577,12 +1686,50 @@ void DX12HuntCopySelectedHash(HuntCopyTarget target)
 	default:
 		break;
 	}
+	std::vector<UINT64> coPeerShaders;
 	if (hash64) {
-		visitedVS.assign(gVS.visited.begin(), gVS.visited.end());
-		visitedPS.assign(gPS.visited.begin(), gPS.visited.end());
-		for (const auto &entry : gIB.active) visitedIB.push_back(entry.second.viewHash);
-		for (const auto &entry : gVB.active) visitedVB.push_back(entry.second.viewHash);
-		for (const auto &entry : gRT.active) visitedRT.push_back(entry.second.displayHash);
+		if (IsShaderCopyTarget(target)) {
+			if (const auto it = gShaderCoOccurrences.find(hash64); it != gShaderCoOccurrences.end()) {
+				coPeerShaders.assign(it->second.peerShaders.begin(), it->second.peerShaders.end());
+				visitedIB.assign(it->second.ibs.begin(), it->second.ibs.end());
+				visitedVB.assign(it->second.vbs.begin(), it->second.vbs.end());
+				visitedRT.assign(it->second.rts.begin(), it->second.rts.end());
+			}
+		} else if (target == HuntCopyTarget::IB) {
+			if (const auto it = gIbCoOccurrences.find(static_cast<uint32_t>(hash64)); it != gIbCoOccurrences.end()) {
+				visitedVS.assign(it->second.vs.begin(), it->second.vs.end());
+				visitedPS.assign(it->second.ps.begin(), it->second.ps.end());
+				visitedVB.assign(it->second.vbs.begin(), it->second.vbs.end());
+				visitedRT.assign(it->second.rts.begin(), it->second.rts.end());
+			}
+		} else if (target == HuntCopyTarget::VB) {
+			if (const auto it = gVbCoOccurrences.find(static_cast<uint32_t>(hash64)); it != gVbCoOccurrences.end()) {
+				visitedVS.assign(it->second.vs.begin(), it->second.vs.end());
+				visitedPS.assign(it->second.ps.begin(), it->second.ps.end());
+				visitedIB.assign(it->second.ibs.begin(), it->second.ibs.end());
+				visitedRT.assign(it->second.rts.begin(), it->second.rts.end());
+			}
+		} else if (target == HuntCopyTarget::RT) {
+			if (const auto it = gRtCoOccurrences.find(static_cast<uint32_t>(hash64)); it != gRtCoOccurrences.end()) {
+				visitedVS.assign(it->second.vs.begin(), it->second.vs.end());
+				visitedPS.assign(it->second.ps.begin(), it->second.ps.end());
+				visitedIB.assign(it->second.ibs.begin(), it->second.ibs.end());
+				visitedVB.assign(it->second.vbs.begin(), it->second.vbs.end());
+			}
+			visitedRT.push_back(static_cast<uint32_t>(hash64));
+		}
+		// Fallback to frame-visited sets only when no draw co-occurrence was captured
+		// (e.g. a PSO-observed shader or a test that didn't bind companion targets).
+		if (visitedVS.empty() && !IsShaderCopyTarget(target))
+			visitedVS.assign(gVS.visited.begin(), gVS.visited.end());
+		if (visitedPS.empty() && !IsShaderCopyTarget(target))
+			visitedPS.assign(gPS.visited.begin(), gPS.visited.end());
+		if (visitedIB.empty() && IsShaderCopyTarget(target))
+			for (const auto &entry : gIB.active) visitedIB.push_back(entry.second.viewHash);
+		if (visitedVB.empty() && IsShaderCopyTarget(target))
+			for (const auto &entry : gVB.active) visitedVB.push_back(entry.second.viewHash);
+		if (visitedRT.empty())
+			for (const auto &entry : gRT.active) visitedRT.push_back(entry.second.displayHash);
 	}
 	ReleaseSRWLockExclusive(&gHuntLock);
 
@@ -1633,7 +1780,7 @@ void DX12HuntCopySelectedHash(HuntCopyTarget target)
 		markLog += "]";
 	};
 	if (IsShaderCopyTarget(target)) {
-		const auto peers = DX12GetShaderPeerHashes(CopyTargetShortName(target), hash64);
+		const auto peers = !coPeerShaders.empty() ? coPeerShaders : DX12GetShaderPeerHashes(CopyTargetShortName(target), hash64);
 		appendHex64("peer_shaders", peers);
 		appendHex32("visited_ib", visitedIB);
 		appendHex32("visited_vb", visitedVB);
@@ -1641,7 +1788,14 @@ void DX12HuntCopySelectedHash(HuntCopyTarget target)
 	} else if (target == HuntCopyTarget::IB || target == HuntCopyTarget::VB) {
 		appendHex64("visited_vs", visitedVS);
 		appendHex64("visited_ps", visitedPS);
+		appendHex32("visited_ib", visitedIB);
+		appendHex32("visited_vb", visitedVB);
+		appendHex32("visited_rt", visitedRT);
 	} else if (target == HuntCopyTarget::RT) {
+		appendHex64("visited_vs", visitedVS);
+		appendHex64("visited_ps", visitedPS);
+		appendHex32("visited_ib", visitedIB);
+		appendHex32("visited_vb", visitedVB);
 		appendHex32("visited_rt", visitedRT);
 	}
 	AcquireSRWLockExclusive(&gHuntLock);
@@ -1669,9 +1823,16 @@ void DX12HuntCopySelectedHash(HuntCopyTarget target)
 		status = markBuf;
 	}
 
-	if (IsShaderCopyTarget(target) && (actions & DX12HuntMarkingAction::DumpMask)) {
+	if (IsShaderCopyTarget(target)) {
 		std::wstring dumpSummary;
-		if (DX12HuntDumpMarkedShader(CopyTargetShortName(target), hash64, actions, &dumpSummary) && !dumpSummary.empty()) {
+		if (actions & DX12HuntMarkingAction::DumpMask) {
+			if (DX12HuntDumpMarkedShader(CopyTargetShortName(target), hash64, actions, &dumpSummary) && !dumpSummary.empty()) {
+				status += L" (";
+				status += dumpSummary;
+				status += L")";
+			}
+		} else if (DX12HuntCheckShaderAlreadyDumped(CopyTargetShortName(target), hash64, &dumpSummary) && !dumpSummary.empty()) {
+			// DX11 parity: touch existing .txt mtime & warn on conflicts even for clipboard-only marks.
 			status += L" (";
 			status += dumpSummary;
 			status += L")";
@@ -1872,4 +2033,102 @@ void DX12HuntComposeOverlayText(wchar_t *buffer, size_t bufferCount)
 	appendInfoText("gs", L"GS", gsArmed, gs);
 	appendInfoText("ds", L"DS", dsArmed, ds);
 	appendInfoText("hs", L"HS", hsArmed, hs);
+}
+
+std::string DX12HuntQueryTargetJson(std::string_view target, unsigned offset)
+{
+	std::string lower;
+	lower.reserve(target.size());
+	for (char c : target)
+		lower.push_back(static_cast<char>(c >= 'A' && c <= 'Z' ? (c + ('a' - 'A')) : c));
+
+	std::vector<std::string> hashes;
+	int selectedIndex = -1;
+	std::string selectedHash;
+	bool validTarget = true;
+
+	AcquireSRWLockShared(&gHuntLock);
+	auto collectStage = [&](const StageSelection &stage) {
+		hashes.reserve(stage.visited.size());
+		size_t idx = 0;
+		for (UINT64 h : stage.visited) {
+			char buf[20];
+			snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(h));
+			if (stage.armed && h == stage.selectedHash) {
+				selectedIndex = static_cast<int>(idx);
+				selectedHash = buf;
+			}
+			hashes.emplace_back(buf);
+			++idx;
+		}
+	};
+	auto collectIa = [&](const IaSelection &sel) {
+		hashes.reserve(sel.active.size());
+		size_t idx = 0;
+		for (const auto &[selKey, rec] : sel.active) {
+			char buf[16];
+			snprintf(buf, sizeof(buf), "%08x", rec.viewHash);
+			if (sel.selectedPosition > 0 && selKey == sel.selectedHash) {
+				selectedIndex = static_cast<int>(idx);
+				selectedHash = buf;
+			}
+			hashes.emplace_back(buf);
+			++idx;
+		}
+	};
+	if (lower == "vs") collectStage(gVS);
+	else if (lower == "ps") collectStage(gPS);
+	else if (lower == "cs") collectStage(gCS);
+	else if (lower == "gs") collectStage(gGS);
+	else if (lower == "ds") collectStage(gDS);
+	else if (lower == "hs") collectStage(gHS);
+	else if (lower == "ib") collectIa(gIB);
+	else if (lower == "vb") collectIa(gVB);
+	else if (lower == "rt") {
+		hashes.reserve(gRT.active.size());
+		size_t idx = 0;
+		for (const auto &[key, rec] : gRT.active) {
+			char buf[16];
+			snprintf(buf, sizeof(buf), "%08x", rec.displayHash);
+			if (gRT.selectedPosition > 0 && key == gRT.selectedKey) {
+				selectedIndex = static_cast<int>(idx);
+				selectedHash = buf;
+			}
+			hashes.emplace_back(buf);
+			++idx;
+		}
+	} else {
+		validTarget = false;
+	}
+	const bool huntingActive = DX12HuntIsEnabled();
+	const wchar_t *modeNameW = DX12HuntMarkingModeName(DX12HuntGetMarkingMode());
+	ReleaseSRWLockShared(&gHuntLock);
+
+	if (!validTarget)
+		return "{\"error\":\"Unknown hunting target. Expected ib, vb, vs, ps, cs, gs, hs, ds or rt.\"}";
+
+	std::string modeName;
+	if (modeNameW) {
+		for (const wchar_t *p = modeNameW; *p; ++p)
+			modeName.push_back(static_cast<char>(*p < 128 ? *p : '?'));
+	}
+	const size_t total = hashes.size();
+	size_t end = (std::min)(static_cast<size_t>(offset), total);
+	std::string out = "{\"target\":\"" + lower +
+		"\",\"hunting\":" + (huntingActive ? "true" : "false") +
+		",\"marking_mode\":\"" + modeName +
+		"\",\"total\":" + std::to_string(total) +
+		",\"selected_index\":" + std::to_string(selectedIndex) +
+		",\"selected_hash\":" + (selectedHash.empty() ? std::string("null") : ("\"" + selectedHash + "\"")) +
+		",\"items\":[";
+	for (const size_t limit = (std::min)(total, end + 64); end < limit; ++end) {
+		if (end != offset)
+			out += ',';
+		const bool isSel = (static_cast<int>(end) == selectedIndex);
+		out += "{\"index\":" + std::to_string(end) +
+			",\"hash\":\"" + hashes[end] +
+			"\",\"selected\":" + (isSel ? "true" : "false") + "}";
+	}
+	out += "],\"next_offset\":" + std::to_string(end) + "}";
+	return out;
 }

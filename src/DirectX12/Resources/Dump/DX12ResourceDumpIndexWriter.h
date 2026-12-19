@@ -43,7 +43,7 @@ public:
 			selection.Options(task.binding.drawId, task.binding.dispatchId);
 		if (!(options & DX12AnalysisOptions::Description))
 			return nullptr;
-		const bool texture = recorded.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+		const bool texture = IsTextureResourceDimension(recorded.Dimension);
 		const auto kind = std::string_view(DX12ResourceDumpCore::BindingKindName(task.binding));
 		const auto role = !ia ? DX12ResourceDumpCore::BindingOption(kind) :
 			task.iaBuffer.role == "VB" ? DX12AnalysisOptions::Vb : DX12AnalysisOptions::Ib;
@@ -59,11 +59,14 @@ public:
 				return nullptr;
 			}
 			desc = resource->GetDesc();
-			if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D)
+			if (!IsTextureResourceDimension(desc.Dimension))
 				return nullptr;
+			const wchar_t *dimPrefix =
+				desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D ? L"texture1d" :
+				(desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? L"texture3d" : L"texture2d");
 			// Each component is a physical field serialized by the shared description writer.
-			swprintf_s(name, L"texture2d-%llux%u-m%u-n%u-f%u-s%u-q%u-a%llu-l%u-r%x.dsc",
-				desc.Width, desc.Height, UINT(desc.MipLevels), UINT(desc.DepthOrArraySize), UINT(desc.Format),
+			swprintf_s(name, L"%ls-%llux%u-m%u-n%u-f%u-s%u-q%u-a%llu-l%u-r%x.dsc",
+				dimPrefix, desc.Width, desc.Height, UINT(desc.MipLevels), UINT(desc.DepthOrArraySize), UINT(desc.Format),
 				desc.SampleDesc.Count, desc.SampleDesc.Quality, desc.Alignment, UINT(desc.Layout), UINT(desc.Flags));
 		} else {
 			if (recorded.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || !recorded.Width ||
@@ -98,7 +101,7 @@ public:
 		return it->second ? it->first.c_str() : nullptr;
 	}
 
-	void WriteIndexRow(
+	const wchar_t *WriteIndexRow(
 	FILE *index, const char *status, const DumpTask &task, const D3D12_RESOURCE_DESC &desc,
 	UINT64 sourceOffset, UINT64 copyBytes, D3D12_RESOURCE_STATES sourceState,
 	bool hasCurrentState, const wchar_t *semanticName, const wchar_t *filePath, const char *note, const wchar_t *textPath = nullptr)
@@ -110,12 +113,13 @@ public:
 		DX12FrameAnalysisManifest::WriteIaBinding(
 			task.iaBuffer, desc, sourceOffset, copyBytes, sourceState,
 			hasCurrentState, filePath, textPath, description, captureId);
-		return;
+		return description;
 	}
 
 	DX12FrameAnalysisManifest::WriteResourceBinding(
 		task.binding, desc, sourceOffset, copyBytes, sourceState,
 		hasCurrentState, filePath, status, note, textPath, task.enhancedLayout, description, captureId);
+	return description;
 }
 
 

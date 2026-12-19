@@ -2705,6 +2705,7 @@ bool DX12BindingTracker::BuildEvent(
 	// need to reset it here; doing so would zero ~60KB of arrays twice.
 	event->kind = kind ? kind : "";
 	event->captureSessionId = captureSessionId;
+	event->captureFrameNumber = DX12FrameAnalysisState::CurrentFrameNumber();
 	const bool isDrawKind = kind && (!strcmp(kind, "draw") || !strcmp(kind, "draw_indexed"));
 	const bool isDispatchKind = kind && !strcmp(kind, "dispatch");
 	event->drawId = isDrawKind ? state.drawSerial : 0;
@@ -2797,6 +2798,7 @@ void DX12BindingTracker::StoreOutputEventLocked(
 	OutputBindingEvent event;
 	event.serial = 0;
 	event.captureSessionId = captureSessionId;
+	event.captureFrameNumber = DX12FrameAnalysisState::CurrentFrameNumber();
 	event.kind = kind ? kind : "";
 	event.commandList = commandList;
 	event.pipelineState = state.pipelineState;

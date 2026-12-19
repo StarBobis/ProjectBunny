@@ -5,6 +5,7 @@
 
 #include "DX12VmFrameVariablesUtils.h"
 
+#include <array>
 #include <atomic>
 #include <deque>
 #include <string>
@@ -35,9 +36,10 @@ class DX12OverlayStatusState
 {
 public:
 	static constexpr size_t kMaxNotices = 10;
+	static constexpr size_t kSeverityLevels = 5;
 
 	SRWLOCK lock;
-	std::deque<DX12OverlayNotice> notices;
+	std::array<std::deque<DX12OverlayNotice>, kSeverityLevels> queues;
 	// Latched by SetStatusOnce: the one notice that must not come back.
 	bool announced = false;
 
@@ -54,6 +56,20 @@ public:
 
 	inline static std::atomic<bool> sShowWarnings{ true };
 	inline static std::atomic<size_t> sNoticeCount{ 0 };
+
+	static size_t SeverityIndex(DX12OverlayNoticeSeverity severity) noexcept
+	{
+		const int raw = static_cast<int>(severity);
+		return (raw >= 0 && raw < static_cast<int>(kSeverityLevels)) ? static_cast<size_t>(raw) : (kSeverityLevels - 1);
+	}
+
+	static size_t TotalQueuedLocked(const DX12OverlayStatusState &state) noexcept
+	{
+		size_t total = 0;
+		for (const auto &q : state.queues)
+			total += q.size();
+		return total;
+	}
 
 	static void SetShowWarnings(bool enabled)
 	{
@@ -101,13 +117,14 @@ public:
 		if (!status || !status[0])
 			return;
 		DX12OverlayStatusState &state = Get();
-		// Coalesce identical consecutive messages rather than filling all 10 slots.
-		if (!state.notices.empty() &&
-			state.notices.back().severity == severity &&
-			state.notices.back().text == status) {
-			state.notices.back().color = color;
-			state.notices.back().durationMs = durationMs ? durationMs : DefaultDurationForSeverity(severity);
-			state.notices.back().expireTick = 0;
+		auto &q = state.queues[SeverityIndex(severity)];
+		// Coalesce identical consecutive messages rather than filling all slots.
+		if (!q.empty() &&
+			q.back().severity == severity &&
+			q.back().text == status) {
+			q.back().color = color;
+			q.back().durationMs = durationMs ? durationMs : DefaultDurationForSeverity(severity);
+			q.back().expireTick = 0;
 			return;
 		}
 		DX12OverlayNotice entry;
@@ -117,10 +134,10 @@ public:
 		entry.durationMs = durationMs ? durationMs : DefaultDurationForSeverity(severity);
 		entry.expireTick = 0;
 		entry.monospace = (severity == DX12OverlayNoticeSeverity::WarningMonospace);
-		while (state.notices.size() >= kMaxNotices)
-			state.notices.pop_front();
-		state.notices.push_back(std::move(entry));
-		sNoticeCount.store(state.notices.size(), std::memory_order_release);
+		while (q.size() >= kMaxNotices)
+			q.pop_front();
+		q.push_back(std::move(entry));
+		sNoticeCount.store(TotalQueuedLocked(state), std::memory_order_release);
 	}
 
 	static void PostNotice(
@@ -180,7 +197,8 @@ public:
 	{
 		DX12OverlayStatusState &state = Get();
 		AcquireSRWLockExclusive(&state.lock);
-		state.notices.clear();
+		for (auto &q : state.queues)
+			q.clear();
 		sNoticeCount.store(0, std::memory_order_release);
 		ReleaseSRWLockExclusive(&state.lock);
 	}
@@ -193,13 +211,14 @@ public:
 		DX12OverlayStatusState &state = Get();
 		AcquireSRWLockExclusive(&state.lock);
 		PruneExpiredLocked(state, now, false);
-		const bool hasAny = !state.notices.empty();
+		const bool hasAny = TotalQueuedLocked(state) > 0;
 		ReleaseSRWLockExclusive(&state.lock);
 		return hasAny;
 	}
 
-	// Collects active notices for rendering and starts expiration timers on
-	// notices being presented for the first time.
+	// Collects up to kMaxNotices active notices prioritized by severity
+	// (Dire > Warning > WarningMonospace > Notice > Info) so Info never evicts
+	// higher-severity warnings, starting expiration timers on displayed notices.
 	static bool CollectActiveNotices(std::vector<DX12OverlayNotice> &out, ULONGLONG nowTick = 0)
 	{
 		out.clear();
@@ -208,15 +227,25 @@ public:
 		const ULONGLONG now = nowTick ? nowTick : GetTickCount64();
 		DX12OverlayStatusState &state = Get();
 		AcquireSRWLockExclusive(&state.lock);
-		PruneExpiredLocked(state, now, true);
-		out.reserve(state.notices.size());
-		for (const DX12OverlayNotice &entry : state.notices)
-			out.push_back(entry);
+		PruneExpiredLocked(state, now, false);
+		out.reserve(kMaxNotices);
+		for (auto &q : state.queues) {
+			for (DX12OverlayNotice &entry : q) {
+				if (out.size() >= kMaxNotices)
+					break;
+				if (entry.expireTick == 0)
+					entry.expireTick = now + (entry.durationMs ? entry.durationMs : 2000ull);
+				out.push_back(entry);
+			}
+			if (out.size() >= kMaxNotices)
+				break;
+		}
 		ReleaseSRWLockExclusive(&state.lock);
 		return !out.empty();
 	}
 
-	// Backward-compatible single-notice accessor: returns the newest live notice.
+	// Backward-compatible single-notice accessor: returns the newest live notice
+	// from the highest active severity level.
 	static bool GetTransientStatus(wchar_t *status, size_t statusCount, COLORREF *color)
 	{
 		if (!status || statusCount == 0)
@@ -227,12 +256,16 @@ public:
 		DX12OverlayStatusState &state = Get();
 		AcquireSRWLockExclusive(&state.lock);
 		PruneExpiredLocked(state, now, true);
-		const bool alive = !state.notices.empty();
-		if (alive) {
-			const DX12OverlayNotice &latest = state.notices.back();
-			wcsncpy_s(status, statusCount, latest.text.c_str(), _TRUNCATE);
-			if (color)
-				*color = latest.color;
+		bool alive = false;
+		for (auto &q : state.queues) {
+			if (!q.empty()) {
+				const DX12OverlayNotice &latest = q.back();
+				wcsncpy_s(status, statusCount, latest.text.c_str(), _TRUNCATE);
+				if (color)
+					*color = latest.color;
+				alive = true;
+				break;
+			}
 		}
 		ReleaseSRWLockExclusive(&state.lock);
 		return alive;
@@ -241,18 +274,22 @@ public:
 private:
 	static void PruneExpiredLocked(DX12OverlayStatusState &state, ULONGLONG now, bool startTimers)
 	{
-		auto it = state.notices.begin();
-		while (it != state.notices.end()) {
-			if (it->expireTick == 0) {
-				if (startTimers)
-					it->expireTick = now + (it->durationMs ? it->durationMs : 2000ull);
-				++it;
-			} else if (now >= it->expireTick) {
-				it = state.notices.erase(it);
-			} else {
-				++it;
+		size_t remaining = 0;
+		for (auto &q : state.queues) {
+			auto it = q.begin();
+			while (it != q.end()) {
+				if (it->expireTick == 0) {
+					if (startTimers)
+						it->expireTick = now + (it->durationMs ? it->durationMs : 2000ull);
+					++it;
+				} else if (now >= it->expireTick) {
+					it = q.erase(it);
+				} else {
+					++it;
+				}
 			}
+			remaining += q.size();
 		}
-		sNoticeCount.store(state.notices.size(), std::memory_order_release);
+		sNoticeCount.store(remaining, std::memory_order_release);
 	}
 };

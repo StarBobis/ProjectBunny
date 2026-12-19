@@ -38,9 +38,13 @@ int DX12GetTextureHashVersion();
 
 void DX12SetShaderExportConfig(const DX12ShaderExportConfig &config);
 DX12ShaderExportConfig DX12GetShaderExportConfig();
+struct D3D12_RESOURCE_DESC;
+
 bool DX12DumpShaderUsageIfEnabled(const wchar_t *overrideDir = nullptr);
+bool DX12DumpShaderUsageToDirectory(const wchar_t *dir);
 void DX12RecordShaderRuntimeUsage(uint64_t shaderHash, const char *bindPrefix, uint32_t slot, uint32_t resourceHash);
 void DX12RecordShaderOutputUsage(uint64_t shaderHash, bool isDepth, uint32_t resourceHash);
+void DX12RecordResourceUsageSummary(const char *tag, uint32_t resourceHash, uint32_t origHash, bool contaminated, const D3D12_RESOURCE_DESC &desc);
 void DX12ClearShaderRuntimeUsage();
 std::vector<uint64_t> DX12GetShaderPeerHashes(const char *stage, uint64_t hash);
 std::string DX12ModGetShaderOverrideModel(uint64_t hash);

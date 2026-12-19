@@ -663,6 +663,8 @@ private:
 	static void FormatTopCommandEntries(
 		Emitter &e, const Page &page, const DX12ProfilingWindow &window,
 		const char *heading, const DX12ProfilingCommandEntry *entries, UINT entryCount);
+	static void FormatCtoWarning(
+		Emitter &e, const Page &page, const DX12ProfilingWindow &window);
 
 	static void BuildTimeTable(
 		Column &column, const DX12ProfilingWindow &window,
@@ -1917,6 +1919,16 @@ inline void DX12ProfilingText::FormatCounters(
 	middle.Line("worker idle waits %lld | dropped summaries %ld",
 		static_cast<long long>(window.workerWaitCalls),
 		static_cast<long>(window.droppedFrameSummaries));
+	{
+		const DX12ProfilingModSummary mod = DX12ProfilingHud::SnapshotModSummary();
+		middle.Line("mod ops: so=%lld to=%lld cs=%lld cl=%lld copy=%lld post_cto=%lld",
+			static_cast<long long>(mod.shaderOverrideRuns),
+			static_cast<long long>(mod.textureOverrideRuns),
+			static_cast<long long>(mod.customShaderRuns),
+			static_cast<long long>(mod.commandListRuns),
+			static_cast<long long>(mod.resourceCopyRuns),
+			static_cast<long long>(mod.implicitPostCtoCount));
+	}
 	middle.Line("counters with items (ranked by items)");
 	middle.Line("%-*.*s %10s %10s", nameWidth, nameWidth, "counter", "items/s", "calls/s");
 	// `rows` arrives ranked by total time, but this column is about item counts -
@@ -2002,6 +2014,34 @@ inline void DX12ProfilingText::FormatTopCommandEntries(
 }
 
 
+inline void DX12ProfilingText::FormatCtoWarning(
+	Emitter &e, const Page &page, const DX12ProfilingWindow &window)
+{
+	PageTitle(e, window);
+	UnitsLegend(e);
+
+	const DX12ProfilingModSummary mod = DX12ProfilingHud::SnapshotModSummary();
+	e.Line("CTO Warning (post [TextureOverride] commands) | implicit_post_cto=%lld",
+		static_cast<long long>(mod.implicitPostCtoCount));
+	e.Line("Mod op summary: shader_overrides=%lld texture_overrides=%lld custom_shaders=%lld command_lists=%lld copies=%lld",
+		static_cast<long long>(mod.shaderOverrideRuns),
+		static_cast<long long>(mod.textureOverrideRuns),
+		static_cast<long long>(mod.customShaderRuns),
+		static_cast<long long>(mod.commandListRuns),
+		static_cast<long long>(mod.resourceCopyRuns));
+
+	std::vector<std::string> warnings;
+	DX12ProfilingHud::CopyCtoWarnings(warnings);
+	if (warnings.empty()) {
+		e.Line("  (no commands prevented optimising out implicit post checktextureoverrides)");
+		return;
+	}
+	e.Line("The following commands prevented optimising out all implicit post checktextureoverrides:");
+	const UINT maxRows = static_cast<UINT>(page.rows > 3 ? page.rows - 3 : 1);
+	for (UINT i = 0; i < warnings.size() && i < maxRows && !e.Full(); ++i)
+		e.Line("  %s", warnings[i].c_str());
+}
+
 // Domain of a bucket name: the prefix up to the first dot, which is what the
 // section headers on page 2 group by. Names without a dot are plain scopes.
 inline const char *DX12ProfilingText::DomainOf(const char *name)
@@ -2073,6 +2113,9 @@ inline size_t DX12ProfilingText::Format(
 		break;
 	case DX12ProfilingHud::Mode::TopCommands:
 		FormatTopCommandEntries(e, page, window, "Top Commands", commands, commandCount);
+		break;
+	case DX12ProfilingHud::Mode::CtoWarning:
+		FormatCtoWarning(e, page, window);
 		break;
 	default:
 		return 0;

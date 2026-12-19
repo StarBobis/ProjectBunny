@@ -33,6 +33,7 @@ struct LiveJob
 	UINT64 pso = 0;
 	DX12PsoShaderInfo shaders;
 	unsigned mip = 0;
+	unsigned slot = 0;
 	std::string bytes[2];
 	std::string dhash;
 };
@@ -66,6 +67,7 @@ std::string Describe()
 		",\"vs\":" + (job.shaders.hasVS ? Hex(job.shaders.vs) : "null") +
 		",\"ps\":" + (job.shaders.hasPS ? Hex(job.shaders.ps) : "null") +
 		",\"cs\":" + (job.shaders.hasCS ? Hex(job.shaders.cs) : "null") +
+		",\"slot\":" + std::to_string(job.slot) +
 		",\"mip\":" + std::to_string(job.mip) + ",\"dhash\":" + (job.dhash.empty() ? "null" : job.dhash) + "}";
 }
 
@@ -178,13 +180,24 @@ const char *FindBinding(ID3D12GraphicsCommandList *list, const DX12SimulateConte
 	// query also resolves compute root descriptors and descriptor tables.
 	DX12BindingTracker::GetCurrentShaderResourceBindings(list, call == Call::Dispatch, type, &bindings);
 	const DX12CurrentShaderResourceBinding *match = nullptr;
+	auto slotMatches = [&](unsigned reg) {
+		if (selector.slots.empty())
+			return reg == selector.slot;
+		return std::find(selector.slots.begin(), selector.slots.end(), reg) != selector.slots.end();
+	};
 	for (const auto &item : bindings) {
-		if (item.shaderRegister != selector.slot || item.registerSpace != selector.space)
+		if (!slotMatches(item.shaderRegister) || item.registerSpace != selector.space)
 			continue;
 		if (selector.resource && item.descriptor.resource != selector.resource &&
 			!item.rootDescriptor)
 			continue;
 		if (match) {
+			// When multi-slot TEXTURE_DHASH is armed, pick the lowest matching slot cleanly.
+			if (!selector.slots.empty() && selector.binding == Binding::Texture) {
+				if (item.shaderRegister < match->shaderRegister)
+					match = &item;
+				continue;
+			}
 			// Graphics can expose the exact same view in VS and PS tables.
 			// Treat those bindings as aliases only when their byte ranges agree.
 			const auto &first = match->descriptor;
@@ -200,6 +213,7 @@ const char *FindBinding(ID3D12GraphicsCommandList *list, const DX12SimulateConte
 	}
 	if (!match)
 		return "no_binding";
+	source.matchedSlot = match->shaderRegister;
 	const auto &descriptor = match->descriptor;
 	if (selector.binding == Binding::Texture) {
 		if (!match->hasDescriptor || !Retain(descriptor.resource, source))
@@ -347,6 +361,18 @@ LiveCall::LiveCall(ID3D12GraphicsCommandList *target, const DX12SimulateContext 
 	if (selector.call != call || (selector.commandList && selector.commandList != target) ||
 		(selector.elementCount && selector.elementCount != count))
 		return;
+	if (selector.ibHash) {
+		if (!runtime.ia.hasIndexBuffer)
+			return;
+		const uint32_t boundIbHash = DX12HashIaBufferContentView(
+			runtime.ia.indexBuffer.BufferLocation,
+			runtime.ia.indexBuffer.SizeInBytes,
+			0,
+			static_cast<UINT>(runtime.ia.indexBuffer.Format),
+			0);
+		if (boundIbHash != selector.ibHash)
+			return;
+	}
 	DX12PsoShaderInfo shaders{};
 	if (!DX12GetPipelineStateShaderInfo(runtime.pipelineState, &shaders) && selector.shader)
 		return;
@@ -390,6 +416,7 @@ LiveCall::LiveCall(ID3D12GraphicsCommandList *target, const DX12SimulateContext 
 		job.length = source.bytes;
 		job.pso = shaders.psoIndex;
 		job.shaders = shaders;
+		job.slot = source.matchedSlot;
 		job.mip = source.subresource;
 		LiveCaptureId.store(0, std::memory_order_release);
 	}

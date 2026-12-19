@@ -654,7 +654,13 @@ void DX12BindingCollectQueue::EnqueueSubmitCommandList(
 	task.kind = DX12BindingCollectTaskKind::CommandListSubmit;
 	task.commandList = commandList;
 	task.captureSessionId = captureSessionId;
-	EnqueueTask(std::move(task), nullptr, nullptr);
+	if (!EnqueueTask(std::move(task), nullptr, nullptr)) {
+		DX12BindingCollectTask inlineTask;
+		inlineTask.kind = DX12BindingCollectTaskKind::CommandListSubmit;
+		inlineTask.commandList = commandList;
+		inlineTask.captureSessionId = captureSessionId;
+		ProcessSubmitTask(&inlineTask, "inline");
+	}
 }
 
 void DX12BindingCollectQueue::EnqueueUnregisterCommandList(

@@ -44,7 +44,49 @@ UINT64 dropped = 0;
 UINT64 droppedSamples = 0;
 bool collectStacks = false;
 bool collectSamples = false;
+TraceFilter activeFilter{};
 const char *state = "idle";
+
+std::string SymbolizeFrame(void *address)
+{
+	if (!address)
+		return "0x0";
+	HMODULE mod = nullptr;
+	if (GetModuleHandleExA(
+			GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+			static_cast<LPCSTR>(address), &mod) && mod) {
+		char path[MAX_PATH] = {};
+		const DWORD len = GetModuleFileNameA(mod, path, MAX_PATH);
+		if (len > 0 && len < MAX_PATH) {
+			const char *base = path;
+			for (const char *p = path; *p; ++p) {
+				if (*p == '\\' || *p == '/')
+					base = p + 1;
+			}
+			const uintptr_t offset = reinterpret_cast<uintptr_t>(address) - reinterpret_cast<uintptr_t>(mod);
+			char buf[320];
+			sprintf_s(buf, "%s+0x%llx", base, static_cast<unsigned long long>(offset));
+			return buf;
+		}
+	}
+	char buf[32];
+	sprintf_s(buf, "0x%llx", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(address)));
+	return buf;
+}
+
+bool MatchesActiveFilter(
+	Operation operation, const void *resource, const void *source, UINT64 arg0, uint32_t indexHash)
+{
+	if (activeFilter.hasOperation && operation != activeFilter.operation)
+		return false;
+	if (activeFilter.resource && resource != activeFilter.resource && source != activeFilter.resource)
+		return false;
+	if (activeFilter.indexHash && indexHash != activeFilter.indexHash)
+		return false;
+	if (activeFilter.shader && arg0 != activeFilter.shader)
+		return false;
+	return true;
+}
 
 const char *Name(Operation operation)
 {
@@ -129,6 +171,12 @@ std::string DescribeEvent(const Event &event, unsigned id)
 			result += ',';
 		result += Pointer(event.stack[i]);
 	}
+	result += "],\"stack_symbols\":[";
+	for (USHORT i = 0; i < event.stackSize; ++i) {
+		if (i)
+			result += ',';
+		result += Quote(SymbolizeFrame(event.stack[i]));
+	}
 	result += ']';
 	if (event.indexHash) {
 		char hash[9];
@@ -145,6 +193,8 @@ void Record(Operation operation, const void *list, const void *resource, const v
 {
 	std::lock_guard lock(traceLock);
 	if (!Tracing.load(std::memory_order_relaxed))
+		return;
+	if (!MatchesActiveFilter(operation, resource, source, arg0, indexHash))
 		return;
 	if (events.size() == MaxEvents) {
 		++dropped;
@@ -220,6 +270,11 @@ void TickTrace()
 
 std::string ArmTrace(unsigned frames, bool stacks, bool wantSamples)
 {
+	return ArmTrace(frames, stacks, wantSamples, TraceFilter{});
+}
+
+std::string ArmTrace(unsigned frames, bool stacks, bool wantSamples, const TraceFilter &filter)
+{
 	std::lock_guard lock(traceLock);
 	if (Tracing.load(std::memory_order_relaxed))
 		return Error("A resource trace is already running.");
@@ -234,6 +289,7 @@ std::string ArmTrace(unsigned frames, bool stacks, bool wantSamples)
 	dropped = droppedSamples = 0;
 	collectStacks = stacks;
 	collectSamples = wantSamples;
+	activeFilter = filter;
 	state = "recording";
 	Tracing.store(true, std::memory_order_release);
 	return StatusLocked();

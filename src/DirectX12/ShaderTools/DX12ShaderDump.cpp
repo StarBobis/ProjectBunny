@@ -68,9 +68,18 @@ struct ShaderRuntimeUsageRecord
 	std::set<uint32_t> depthTargets;
 };
 
+struct ResourceUsageSummaryRecord
+{
+	uint32_t hash = 0;
+	uint32_t origHash = 0;
+	bool contaminated = false;
+	D3D12_RESOURCE_DESC desc{};
+};
+
 static SRWLOCK gDumpLock = SRWLOCK_INIT;
 static SRWLOCK gUsageLock = SRWLOCK_INIT;
 static std::unordered_map<uint64_t, ShaderRuntimeUsageRecord> gRuntimeUsageByShader;
+static std::map<std::string, std::map<uint32_t, ResourceUsageSummaryRecord>> gResourceUsageSummaries;
 static std::unordered_map<std::string, ShaderRecord> gShaders;
 static std::vector<PsoRecord> gPsos;
 static std::unordered_map<ID3D12PipelineState*, DX12PsoShaderInfo> gPsoShaderInfo;
@@ -544,6 +553,17 @@ bool DX12FrameAnalysis::WriteImmediateUpdateBuffer(const wchar_t *prefix, const 
 	if (!(formats & DX12AnalysisOptions::BothFormats))
 		formats |= DX12AnalysisOptions::BothFormats;
 	const bool ok = WriteCommandBuffer(directory, number, label, formats, data, bytes, 0, captureId, 0, prefix);
+	if (options & DX12AnalysisOptions::Description) {
+		D3D12_RESOURCE_DESC bufDesc{};
+		bufDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+		bufDesc.Width = bytes;
+		bufDesc.Height = 1;
+		bufDesc.DepthOrArraySize = 1;
+		bufDesc.MipLevels = 1;
+		bufDesc.SampleDesc.Count = 1;
+		bufDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+		WriteCommandDescription(directory, number, label, bufDesc, 0, captureId, 0, prefix);
+	}
 	if (ok) {
 		char fields[512];
 		sprintf_s(fields, "\"func\":\"DumpOn%S\",\"occurrence\":%llu,\"resource\":\"%p\",\"hash\":\"%08x\",\"bytes\":%llu",
@@ -582,6 +602,8 @@ bool DX12FrameAnalysis::WriteImmediateUpdateTexture(const wchar_t *prefix, const
 	unsigned formats = migoto::DefaultFrameAnalysisFormats(options, false, FrameAnalysisOptions::FMT_2D_DDS);
 	const bool ok = WriteCommandTextureReadback(directory, number, label, formats, desc, fp,
 		desc.Height, rowBytes, srcData, totalBytes, captureId, 0, prefix);
+	if (options & DX12AnalysisOptions::Description)
+		WriteCommandDescription(directory, number, label, desc, 0, captureId, 0, prefix);
 	if (ok) {
 		char fields[512];
 		sprintf_s(fields, "\"func\":\"DumpOn%S\",\"occurrence\":%llu,\"resource\":\"%p\",\"hash\":\"%08x\",\"bytes\":%llu",
@@ -2058,10 +2080,27 @@ void DX12RecordShaderOutputUsage(uint64_t shaderHash, bool isDepth, uint32_t res
 	ReleaseSRWLockExclusive(&gUsageLock);
 }
 
+void DX12RecordResourceUsageSummary(
+	const char *tag, uint32_t resourceHash, uint32_t origHash, bool contaminated, const D3D12_RESOURCE_DESC &desc)
+{
+	if (!tag || !*tag || !resourceHash)
+		return;
+	AcquireSRWLockExclusive(&gUsageLock);
+	auto &rec = gResourceUsageSummaries[std::string(tag)][resourceHash];
+	rec.hash = resourceHash;
+	if (origHash)
+		rec.origHash = origHash;
+	rec.contaminated = rec.contaminated || contaminated;
+	if (desc.Width)
+		rec.desc = desc;
+	ReleaseSRWLockExclusive(&gUsageLock);
+}
+
 void DX12ClearShaderRuntimeUsage()
 {
 	AcquireSRWLockExclusive(&gUsageLock);
 	gRuntimeUsageByShader.clear();
+	gResourceUsageSummaries.clear();
 	ReleaseSRWLockExclusive(&gUsageLock);
 }
 
@@ -2090,14 +2129,8 @@ std::vector<uint64_t> DX12GetShaderPeerHashes(const char *stage, uint64_t hash)
 	return result;
 }
 
-bool DX12DumpShaderUsageIfEnabled(const wchar_t *overrideDir)
+static bool WriteShaderUsageXmlFile(const std::wstring &dir)
 {
-	const DX12ShaderExportConfig config = DX12GetShaderExportConfig();
-	if (!config.dumpUsage)
-		return false;
-	std::wstring dir = (overrideDir && *overrideDir) ? std::wstring(overrideDir) : DX12GetShaderFixesDirectory();
-	if (dir.empty())
-		dir = config.cacheDirectory;
 	if (dir.empty())
 		return false;
 	std::error_code dirError;
@@ -2110,8 +2143,10 @@ bool DX12DumpShaderUsageIfEnabled(const wchar_t *overrideDir)
 	SnapshotShadersAndPsos(&shaders, &psos);
 
 	std::unordered_map<uint64_t, ShaderRuntimeUsageRecord> runtimeUsage;
+	std::map<std::string, std::map<uint32_t, ResourceUsageSummaryRecord>> resourceSummaries;
 	AcquireSRWLockShared(&gUsageLock);
 	runtimeUsage = gRuntimeUsageByShader;
+	resourceSummaries = gResourceUsageSummaries;
 	ReleaseSRWLockShared(&gUsageLock);
 
 	std::unordered_map<std::string, uint64_t> hashByKey;
@@ -2213,10 +2248,59 @@ bool DX12DumpShaderUsageIfEnabled(const wchar_t *overrideDir)
 			fprintf(file, "</%s>\n", tag);
 		}
 	}
+
+	// DX11 parity: 5 resource summary sections (RenderTarget, DepthTarget, UAV, Register, CopySource)
+	// carrying orig_hash, hash_contaminated, and physical resource metadata.
+	const char *resourceTags[] = { "RenderTarget", "DepthTarget", "UAV", "Register", "CopySource" };
+	for (const char *resTag : resourceTags) {
+		const auto catIt = resourceSummaries.find(resTag);
+		if (catIt == resourceSummaries.end() || catIt->second.empty())
+			continue;
+		for (const auto &[resHash, rec] : catIt->second) {
+			fprintf(file, "<%s hash=\"%08x\"", resTag, resHash);
+			if (rec.origHash && rec.origHash != resHash)
+				fprintf(file, " orig_hash=\"%08x\"", rec.origHash);
+			if (rec.contaminated)
+				fprintf(file, " hash_contaminated=\"true\"");
+			if (rec.desc.Width) {
+				if (rec.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+					fprintf(file, " type=\"Buffer\" byte_width=\"%llu\"",
+						static_cast<unsigned long long>(rec.desc.Width));
+				} else {
+					const char *dimName = rec.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D ? "Texture1D" :
+						(rec.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? "Texture3D" : "Texture2D");
+					fprintf(file, " type=\"%s\" width=\"%llu\" height=\"%u\" mips=\"%u\" array=\"%u\" format=\"%s\"",
+						dimName, static_cast<unsigned long long>(rec.desc.Width), rec.desc.Height,
+						static_cast<unsigned>(rec.desc.MipLevels), static_cast<unsigned>(rec.desc.DepthOrArraySize),
+						TexFormatStr(rec.desc.Format));
+				}
+			}
+			fprintf(file, "/>\n");
+		}
+	}
+
 	const bool ok = !ferror(file);
 	if (fclose(file) != 0 || !ok)
 		return false;
 	return staged.Replace(path) == ERROR_SUCCESS;
+}
+
+bool DX12DumpShaderUsageToDirectory(const wchar_t *dir)
+{
+	if (!dir || !*dir)
+		return false;
+	return WriteShaderUsageXmlFile(std::wstring(dir));
+}
+
+bool DX12DumpShaderUsageIfEnabled(const wchar_t *overrideDir)
+{
+	const DX12ShaderExportConfig config = DX12GetShaderExportConfig();
+	if (!config.dumpUsage)
+		return false;
+	std::wstring dir = (overrideDir && *overrideDir) ? std::wstring(overrideDir) : DX12GetShaderFixesDirectory();
+	if (dir.empty())
+		dir = config.cacheDirectory;
+	return WriteShaderUsageXmlFile(dir);
 }
 
 void DX12DumpFrameAnalysis(UINT64 session)
@@ -2264,6 +2348,7 @@ void DX12DumpFrameAnalysis(UINT64 session)
 	}
 	DX12EndFrameAnalysisMetadataCache();
 	DX12FrameAnalysis::FinishCommandReadbacks(dir, captureId);
+	DX12DumpShaderUsageToDirectory(dir);
 	DX12DumpShaderUsageIfEnabled();
 
 	DX12OverlayStatusState::SetStatus(L"F8 frame analysis complete");
@@ -2510,6 +2595,128 @@ static void TouchPathLastWriteTime(const std::wstring &path, bool isDirectory)
 	CloseHandle(handle);
 }
 
+static bool BuildDisassemblyText(const ShaderRecord &record, bool patchCbOffsets, std::string &outText)
+{
+	outText.clear();
+	if (record.bytecode.empty())
+		return false;
+	if (ShaderIsDXIL(record)) {
+		const auto text = DX12DisassembleDxil(record.bytecode);
+		if (!text || !text->GetStringLength())
+			return false;
+		outText.assign(text->GetStringPointer(), text->GetStringLength());
+		return true;
+	}
+	if (patchCbOffsets) {
+		auto bytecode = record.bytecode;
+		std::vector<uint8_t> listing;
+		if (DX12DisassembleDxbc(bytecode, listing, { true, true })) {
+			outText.assign(reinterpret_cast<const char *>(listing.data()), listing.size());
+			return !outText.empty();
+		}
+	}
+	if (!EnsureD3DDisassemble())
+		return false;
+	Microsoft::WRL::ComPtr<ID3DBlob> disassembly;
+	const UINT flags = D3D_DISASM_ENABLE_DEFAULT_VALUE_PRINTS | D3D_DISASM_DISABLE_DEBUG_INFO;
+	if (FAILED(gD3DDisassemble(record.bytecode.data(), record.bytecode.size(), flags, nullptr, &disassembly)) ||
+		!disassembly || !disassembly->GetBufferSize())
+		return false;
+	const char *ptr = static_cast<const char *>(disassembly->GetBufferPointer());
+	size_t len = disassembly->GetBufferSize();
+	while (len > 0 && ptr[len - 1] == '\0')
+		--len;
+	outText.assign(ptr, len);
+	if (outText.find("undecipherable custom data") != std::string::npos) {
+		auto bytecode = record.bytecode;
+		std::vector<uint8_t> listing;
+		if (DX12DisassembleDxbc(bytecode, listing, { patchCbOffsets, true }))
+			outText.assign(reinterpret_cast<const char *>(listing.data()), listing.size());
+	}
+	return !outText.empty();
+}
+
+static bool CompileTestDecompiledHlsl(
+	const std::string &hlsl, const std::string &model, std::string &outErrors)
+{
+	outErrors.clear();
+	if (hlsl.empty() || model.empty()) {
+		outErrors = "empty HLSL source or shader model";
+		return false;
+	}
+	Microsoft::WRL::ComPtr<ID3DBlob> compiled;
+	Microsoft::WRL::ComPtr<ID3DBlob> errors;
+	const HRESULT hr = D3DCompile(
+		hlsl.data(), hlsl.size(), nullptr, nullptr, nullptr,
+		"main", model.c_str(), D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &compiled, &errors);
+	if (errors && errors->GetBufferSize() > 1) {
+		const char *ptr = static_cast<const char *>(errors->GetBufferPointer());
+		size_t len = errors->GetBufferSize();
+		while (len > 0 && ptr[len - 1] == '\0')
+			--len;
+		outErrors.assign(ptr, len);
+	}
+	return SUCCEEDED(hr) && compiled && compiled->GetBufferSize() > 0;
+}
+
+bool DX12HuntCheckShaderAlreadyDumped(const char *stage, UINT64 hash, std::wstring *outSummary)
+{
+	if (outSummary)
+		outSummary->clear();
+	if (!stage || !*stage || !hash)
+		return false;
+	const std::wstring dir = DX12GetShaderFixesDirectory();
+	if (dir.empty())
+		return false;
+	ShaderRecord stub;
+	stub.stage = stage;
+	stub.hash = hash;
+	const std::wstring replaceTxtPath = ShaderDumpPath(dir.c_str(), stub, L"_replace.txt");
+	const std::wstring asmTxtPath = ShaderDumpPath(dir.c_str(), stub, L".txt");
+	std::vector<std::wstring> existingTxt;
+	if (HaveDumpFile(replaceTxtPath))
+		existingTxt.push_back(replaceTxtPath);
+	if (HaveDumpFile(asmTxtPath))
+		existingTxt.push_back(asmTxtPath);
+	if (!existingTxt.empty()) {
+		for (const auto &existing : existingTxt)
+			TouchPathLastWriteTime(existing, false);
+		TouchPathLastWriteTime(dir, true);
+		if (existingTxt.size() > 1) {
+			wchar_t warnBuf[256];
+			swprintf_s(warnBuf,
+				L"Conflicting ShaderFixes files exist for %016llx-%S (.txt and _replace.txt)",
+				static_cast<unsigned long long>(hash), stage);
+			DX12OverlayStatusState::SetWarning(warnBuf);
+			DX12_LOG("DX12HuntDumpConflict", "hash=%016llx,stage=%s,count=%zu",
+				static_cast<unsigned long long>(hash), stage, existingTxt.size());
+			if (outSummary)
+				*outSummary = L"conflict: multiple ShaderFixes files";
+		} else if (outSummary) {
+			*outSummary = L"already exists in ShaderFixes";
+		}
+		return true;
+	}
+
+	const std::wstring replaceBinPath = ShaderDumpPath(dir.c_str(), stub, L"_replace.bin");
+	const std::wstring asmBinPath = ShaderDumpPath(dir.c_str(), stub, L".bin");
+	const bool hasReplaceBin = HaveDumpFile(replaceBinPath);
+	const bool hasAsmBin = HaveDumpFile(asmBinPath);
+	if (hasReplaceBin || hasAsmBin) {
+		const std::wstring &binPath = hasReplaceBin ? replaceBinPath : asmBinPath;
+		wchar_t warnBuf[320];
+		swprintf_s(warnBuf, L"Cached shader found without matching .txt: %ls",
+			std::filesystem::path(binPath).filename().c_str());
+		DX12OverlayStatusState::SetWarning(warnBuf);
+		DX12_LOG("DX12HuntDumpBinOnly", "hash=%016llx,stage=%s,path=%S",
+			static_cast<unsigned long long>(hash), stage, binPath.c_str());
+		if (outSummary)
+			*outSummary = L"cached .bin exists without .txt";
+		return true;
+	}
+	return false;
+}
+
 bool DX12HuntDumpMarkedShader(const char *stage, UINT64 hash, uint32_t markingActions, std::wstring *outSummary)
 {
 	if (outSummary)
@@ -2549,55 +2756,8 @@ bool DX12HuntDumpMarkedShader(const char *stage, UINT64 hash, uint32_t markingAc
 	// DX11 shader_already_dumped parity: check all existing .txt and .bin fix
 	// variants for this shader, touch existing .txt mtimes + ShaderFixes dir,
 	// and warn on conflicting files or orphan .bin caches.
-	const std::wstring replaceTxtPath = ShaderDumpPath(dir.c_str(), record, L"_replace.txt");
-	const std::wstring asmTxtPath = ShaderDumpPath(dir.c_str(), record, L".txt");
-	std::vector<std::wstring> existingTxt;
-	if (HaveDumpFile(replaceTxtPath))
-		existingTxt.push_back(replaceTxtPath);
-	if (HaveDumpFile(asmTxtPath))
-		existingTxt.push_back(asmTxtPath);
-	if (!existingTxt.empty()) {
-		for (const auto &existing : existingTxt)
-			TouchPathLastWriteTime(existing, false);
-		TouchPathLastWriteTime(dir, true);
-		if (existingTxt.size() > 1) {
-			wchar_t warnBuf[256];
-			swprintf_s(warnBuf,
-				L"Conflicting ShaderFixes files exist for %016llx-%S (.txt and _replace.txt)",
-				static_cast<unsigned long long>(hash), stage);
-			DX12OverlayStatusState::SetWarning(warnBuf);
-			DX12_LOG("DX12HuntDumpConflict", "hash=%016llx,stage=%s,count=%zu",
-				static_cast<unsigned long long>(hash), stage, existingTxt.size());
-			if (outSummary)
-				*outSummary = L"conflict: multiple ShaderFixes files";
-		} else if (outSummary) {
-			*outSummary = L"already exists in ShaderFixes";
-		}
+	if (DX12HuntCheckShaderAlreadyDumped(stage, hash, outSummary))
 		return true;
-	}
-
-	const std::wstring replaceBinPath = ShaderDumpPath(dir.c_str(), record, L"_replace.bin");
-	const std::wstring asmBinPath = ShaderDumpPath(dir.c_str(), record, L".bin");
-	const bool hasReplaceBin = HaveDumpFile(replaceBinPath);
-	const bool hasAsmBin = HaveDumpFile(asmBinPath);
-	if (hasReplaceBin || hasAsmBin) {
-		const std::wstring &binPath = hasReplaceBin ? replaceBinPath : asmBinPath;
-		wchar_t warnBuf[320];
-		swprintf_s(warnBuf, L"Cached shader found without matching .txt: %ls",
-			std::filesystem::path(binPath).filename().c_str());
-		DX12OverlayStatusState::SetWarning(warnBuf);
-		DX12_LOG("DX12HuntDumpBinOnly", "hash=%016llx,stage=%s,path=%S",
-			static_cast<unsigned long long>(hash), stage, binPath.c_str());
-		if (outSummary)
-			*outSummary = L"cached .bin exists without .txt";
-		return true;
-	}
-
-	if (markingActions & DX12HuntMarkingAction::Regex) {
-		std::vector<uint8_t> patchedBytes;
-		if (DX12ModFindShaderRegexPatchBytes(hash, patchedBytes) && !patchedBytes.empty())
-			record.bytecode = std::move(patchedBytes);
-	}
 
 	bool wroteAny = false;
 	bool skipped = false;
@@ -2606,18 +2766,114 @@ bool DX12HuntDumpMarkedShader(const char *stage, UINT64 hash, uint32_t markingAc
 	const bool wantHlsl = (markingActions & DX12HuntMarkingAction::Hlsl) != 0;
 	const bool wantRegex = (markingActions & DX12HuntMarkingAction::Regex) != 0;
 
-	if (wantAsm || (wantRegex && !wantHlsl) || (wantHlsl && isDxil)) {
-		if (WriteShaderDisassemblyFileWithSuffix(dir.c_str(), record, L".txt", patchCbOffsets, skipped))
-			wroteAny = true;
+	// 1. marking_actions = regex: dump patched ShaderRegex ASM with // MANUALLY DUMPED header + RDEF comments.
+	if (wantRegex) {
+		std::vector<uint8_t> patchedBytes;
+		if (DX12ModFindShaderRegexPatchBytes(hash, patchedBytes) && !patchedBytes.empty()) {
+			ShaderRecord patchedRec = record;
+			patchedRec.bytecode = std::move(patchedBytes);
+			std::string listing;
+			if (!isDxil) {
+				auto bytesCopy = patchedRec.bytecode;
+				std::vector<uint8_t> annotated;
+				if (DX12DisassembleDxbc(bytesCopy, annotated, { patchCbOffsets, true }) && !annotated.empty())
+					listing.assign(reinterpret_cast<const char *>(annotated.data()), annotated.size());
+			}
+			if (listing.empty())
+				BuildDisassemblyText(patchedRec, patchCbOffsets, listing);
+			if (!listing.empty()) {
+				std::wstring regexInfo;
+				std::string header = "// MANUALLY DUMPED";
+				if (DX12ModLookupShaderRegexInfoText(hash, &regexInfo) && !regexInfo.empty()) {
+					header += " (";
+					for (wchar_t ch : regexInfo)
+						header.push_back(ch >= 32 && ch < 127 ? static_cast<char>(ch) : '?');
+					header += ")";
+				}
+				header += "\n";
+				header += listing;
+				const auto path = ShaderDumpPath(dir.c_str(), record, L".txt");
+				if (WriteNewDumpFile(path, header.data(), header.size(), skipped))
+					wroteAny = true;
+			}
+		}
 	}
-	if (wantHlsl && !isDxil) {
+
+	// 2. marking_actions = hlsl (with DX11 compile-test + ASM fallback when wantAsm is also set).
+	std::string failedHlslSource;
+	std::string failedHlslErrors;
+	if (!wroteAny && wantHlsl && !isDxil) {
 		DX12ShaderExportConfig cfg = DX12GetShaderExportConfig();
-		if (cfg.exportHlsl <= 0)
-			cfg.exportHlsl = 1;
-		cfg.patchCbOffsets = patchCbOffsets;
-		if (WriteShaderHlslFile(dir.c_str(), record, cfg, dir, skipped))
-			wroteAny = true;
+		DX12HlslDecompileOptions opts;
+		// Always append Original ASM comments on marking_actions=hlsl (DX11 parity).
+		opts.exportLevel = (std::max)(cfg.exportHlsl, 2);
+		opts.iniParamsRegister = cfg.iniParamsRegister;
+		opts.patchCbOffsets = patchCbOffsets;
+		opts.overrideShaderModel = DX12ModGetShaderOverrideModel(record.hash);
+		const auto replacePath = ShaderDumpPath(dir.c_str(), record, L"_replace.txt");
+		opts.sourcePath = replacePath.native();
+		opts.includeMode = cfg.includeMode;
+
+		std::string hlsl;
+		std::string model;
+		std::string diag;
+		const bool decompiled = DX12DecompileDxbcToHlsl(record.bytecode, opts, hlsl, &model, &diag);
+		bool compileOk = false;
+		if (decompiled && !hlsl.empty()) {
+			const std::string effectiveModel = !opts.overrideShaderModel.empty() ? opts.overrideShaderModel : model;
+			compileOk = CompileTestDecompiledHlsl(hlsl, effectiveModel, failedHlslErrors);
+		} else {
+			failedHlslErrors = diag.empty() ? "HLSL decompilation failed" : diag;
+		}
+
+		if (decompiled && (compileOk || !wantAsm)) {
+			if (!compileOk && !failedHlslErrors.empty()) {
+				hlsl.append("\n\n/*~~~~~~~~~~~~~~~~~~~~~~~~~~~~ HLSL errors ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n");
+				hlsl.append(failedHlslErrors);
+				hlsl.append("\n~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~*/\n");
+			}
+			if (WriteNewDumpFile(replacePath, hlsl.data(), hlsl.size(), skipped))
+				wroteAny = true;
+		} else if (wantAsm) {
+			failedHlslSource = std::move(hlsl);
+			DeleteFileW(replacePath.c_str());
+			DX12OverlayStatusState::PostNotice(
+				DX12OverlayNoticeSeverity::Notice,
+				L"HLSL decompilation failed. Falling back to assembly",
+				4000);
+		}
 	}
+
+	// 3. marking_actions = asm (or DXIL / HLSL failure fallback).
+	if (!wroteAny && (wantAsm || (wantRegex && !wantHlsl) || (wantHlsl && isDxil))) {
+		std::string asmListing;
+		if (BuildDisassemblyText(record, patchCbOffsets, asmListing)) {
+			if (!failedHlslErrors.empty()) {
+				asmListing.append("\n\n/*~~~~~~~~~~~~~~~~~~~~~~~~~~~~ HLSL errors ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n");
+				asmListing.append(failedHlslErrors);
+				asmListing.append("\n~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~*/\n");
+			}
+			if (!failedHlslSource.empty()) {
+				asmListing.append("\n\n/*~~~~~~~~~~~~~~~~~~~~~~~~~~~~ Failed HLSL ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n");
+				asmListing.append(failedHlslSource);
+				asmListing.append("\n~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~*/\n");
+			}
+			const auto asmPath = ShaderDumpPath(dir.c_str(), record, L".txt");
+			if (WriteNewDumpFile(asmPath, asmListing.data(), asmListing.size(), skipped))
+				wroteAny = true;
+		}
+	}
+
+	// 4. Immediately unlink active ShaderRegex and live-reload ShaderFixes so the
+	// newly dumped shader fix is active without requiring a manual F10.
+	if (wroteAny && !skipped) {
+		if (DX12ModUnlinkShaderRegexForHash(hash)) {
+			DX12OverlayStatusState::SetWarning(
+				L"NOTICE: ShaderRegex command lists were dropped from the ShaderOverride");
+		}
+		DX12ModReloadShaderFixesOnly(true);
+	}
+
 	if (outSummary) {
 		if (wroteAny)
 			*outSummary = skipped ? L"already exists in ShaderFixes" : L"dumped to ShaderFixes";
@@ -2876,5 +3132,33 @@ std::string Shader(UINT64 id)
 		",\"bytes\":" + std::to_string(rec.bytecode.size()) +
 		",\"bytecode_hex\":" + Quote(hexBytes) +
 		",\"truncated\":" + (maxEncodedBytes < rec.bytecode.size() ? "true" : "false") + "}";
+}
+
+std::string ShaderBytes(UINT64 id, unsigned offset, unsigned length)
+{
+	if (id == 0)
+		return Error("Unknown shader id.");
+	if (!length || length > 60 * 1024)
+		return Error("Requested shader byte chunk length must be between 1 and 61440.");
+	std::vector<std::pair<std::string, ShaderRecord>> sorted;
+	AcquireSRWLockShared(&gDumpLock);
+	sorted.reserve(gShaders.size());
+	for (const auto &[key, rec] : gShaders)
+		sorted.emplace_back(key, rec);
+	ReleaseSRWLockShared(&gDumpLock);
+
+	std::sort(sorted.begin(), sorted.end(), [](const auto &a, const auto &b) {
+		if (a.second.firstPsoIndex != b.second.firstPsoIndex)
+			return a.second.firstPsoIndex < b.second.firstPsoIndex;
+		return a.first < b.first;
+	});
+	if (id > sorted.size())
+		return Error("Unknown shader id.");
+	const auto &bytecode = sorted[static_cast<size_t>(id - 1)].second.bytecode;
+	if (offset > bytecode.size())
+		return Error("Shader byte offset exceeds shader bytecode length.");
+	const size_t avail = bytecode.size() - offset;
+	const size_t take = (std::min)(avail, static_cast<size_t>(length));
+	return "B" + std::string(reinterpret_cast<const char *>(bytecode.data() + offset), take);
 }
 } // namespace DX12Mcp

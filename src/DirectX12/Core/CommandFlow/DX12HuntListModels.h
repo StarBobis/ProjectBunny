@@ -134,9 +134,13 @@ void DX12HuntResetSelection();
 void DX12HuntComposeOverlayText(wchar_t *buffer, size_t bufferCount);
 
 // Helpers implemented in ShaderDump / ModRuntime for marking_actions, marking_mode PSOs, and reload_fixes.
+bool DX12HuntCheckShaderAlreadyDumped(const char *stage, UINT64 hash, std::wstring *outSummary = nullptr);
 bool DX12HuntDumpMarkedShader(const char *stage, UINT64 hash, uint32_t markingActions, std::wstring *outSummary = nullptr);
 bool DX12HuntWriteSnapshotJpeg(IDXGISwapChain *swapChain, const std::wstring &fullPath);
 bool DX12ModFindShaderRegexPatchBytes(UINT64 hash, std::vector<uint8_t> &outBytes);
+bool DX12ModLookupShaderRegexInfoText(UINT64 hash, std::wstring *outInfoText);
+bool DX12ModUnlinkShaderRegexForHash(UINT64 hash);
 ID3D12PipelineState *DX12ModGetHuntMarkingPipeline(ID3D12PipelineState *gamePso, DX12HuntMarkingMode mode);
 void DX12ModClearHuntMarkingPipelines();
-bool DX12ModReloadShaderFixesOnly();
+bool DX12ModReloadShaderFixesOnly(bool quietStatus = false);
+std::string DX12HuntQueryTargetJson(std::string_view target, unsigned offset);

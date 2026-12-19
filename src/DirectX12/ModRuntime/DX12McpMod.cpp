@@ -1,6 +1,8 @@
 #include "DX12ModRuntimeInternal.h"
 #include "Runtime/DX12Mcp.h"
 #include "Config/DX12HuntingHotkeys.h"
+#include "Presentation/DX12WrapperRuntimeUtils.h"
+#include "Tracking/DX12CommandQueueExecution.h"
 
 namespace DX12Mcp
 {
@@ -181,32 +183,158 @@ std::string Customs(unsigned offset)
 	return out + "],\"next_offset\":" + std::to_string(end) + "}";
 }
 
+static bool ReadbackGpuBufferRange(ID3D12Resource *resource, UINT64 offset, UINT64 size, std::string &outBytes)
+{
+	outBytes.clear();
+	if (!resource || !size)
+		return false;
+	ID3D12Resource *rawRes = DX12WrapperRuntimeUtils::UnwrapResource(resource);
+	if (!rawRes)
+		return false;
+	D3D12_HEAP_PROPERTIES heapProps{};
+	D3D12_HEAP_FLAGS heapFlags{};
+	if (FAILED(rawRes->GetHeapProperties(&heapProps, &heapFlags)))
+		return false;
+	if (heapFlags & (D3D12_HEAP_FLAG_HARDWARE_PROTECTED | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER))
+		return false;
+
+	// UPLOAD / READBACK heaps can be mapped directly without scheduling a GPU copy.
+	if (heapProps.Type == D3D12_HEAP_TYPE_UPLOAD || heapProps.Type == D3D12_HEAP_TYPE_READBACK) {
+		D3D12_RANGE readRange{ static_cast<SIZE_T>(offset), static_cast<SIZE_T>(offset + size) };
+		void *mapped = nullptr;
+		if (SUCCEEDED(rawRes->Map(0, &readRange, &mapped)) && mapped) {
+			outBytes.assign(static_cast<const char *>(mapped) + offset, static_cast<size_t>(size));
+			D3D12_RANGE emptyRange{ 0, 0 };
+			rawRes->Unmap(0, &emptyRange);
+			return true;
+		}
+	}
+
+	Microsoft::WRL::ComPtr<ID3D12Device> device;
+	if (FAILED(rawRes->GetDevice(IID_PPV_ARGS(&device))) || !device)
+		return false;
+	Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
+	queue.Attach(DX12CommandQueueState::Acquire());
+	if (!queue)
+		return false;
+	ID3D12CommandQueue *rawQueue = static_cast<ID3D12CommandQueue *>(DX12Wrapper::Unwrap(queue.Get()));
+	if (!rawQueue)
+		return false;
+	Microsoft::WRL::ComPtr<ID3D12Device> qDevice;
+	if (FAILED(rawQueue->GetDevice(IID_PPV_ARGS(&qDevice))) ||
+		static_cast<ID3D12Device *>(DX12Wrapper::Unwrap(qDevice.Get())) != device.Get())
+		return false;
+
+	D3D12_HEAP_PROPERTIES rbHeap{};
+	rbHeap.Type = D3D12_HEAP_TYPE_READBACK;
+	D3D12_RESOURCE_DESC rbDesc{};
+	rbDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+	rbDesc.Width = size;
+	rbDesc.Height = 1;
+	rbDesc.DepthOrArraySize = 1;
+	rbDesc.MipLevels = 1;
+	rbDesc.SampleDesc.Count = 1;
+	rbDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+	Microsoft::WRL::ComPtr<ID3D12Resource> readback;
+	if (FAILED(device->CreateCommittedResource(&rbHeap, D3D12_HEAP_FLAG_NONE, &rbDesc,
+			D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback))) || !readback)
+		return false;
+
+	Microsoft::WRL::ComPtr<ID3D12CommandAllocator> alloc;
+	Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
+	Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+	if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc))) ||
+		FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&list))) ||
+		FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))))
+		return false;
+
+	// Default-heap buffers decay to COMMON at ExecuteCommandLists boundaries
+	// and implicitly promote to COPY_SOURCE for CopyBufferRegion.
+	list->CopyBufferRegion(readback.Get(), 0, rawRes, offset, size);
+	if (FAILED(list->Close()))
+		return false;
+
+	HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+	if (!ev)
+		return false;
+	bool signaled = false;
+	{
+		DX12InternalReplayScope replay;
+		DX12UploadChannelWaitOnQueue(rawQueue);
+		ID3D12CommandList *lists[1] = { list.Get() };
+		rawQueue->ExecuteCommandLists(1, lists);
+		signaled = SUCCEEDED(rawQueue->Signal(fence.Get(), 1));
+	}
+	bool ok = false;
+	if (signaled && (fence->GetCompletedValue() >= 1 ||
+			(SUCCEEDED(fence->SetEventOnCompletion(1, ev)) && WaitForSingleObject(ev, 5000) == WAIT_OBJECT_0))) {
+		D3D12_RANGE readRange{ 0, static_cast<SIZE_T>(size) };
+		void *mapped = nullptr;
+		if (SUCCEEDED(readback->Map(0, &readRange, &mapped)) && mapped) {
+			outBytes.assign(static_cast<const char *>(mapped), static_cast<size_t>(size));
+			D3D12_RANGE emptyRange{ 0, 0 };
+			readback->Unmap(0, &emptyRange);
+			ok = true;
+		}
+	}
+	CloseHandle(ev);
+	return ok;
+}
+
 std::string Custom(std::wstring_view name, UINT64 offset, unsigned length)
 {
-	SharedModLock lock;
 	auto protocolError = [](std::string_view code, std::string_view message) {
 		return "{\"error_code\":" + Quote(code) + ",\"error\":" + Quote(message) + "}";
 	};
-	const auto declaredIt = std::find_if(gModResources.begin(), gModResources.end(),
-		[&](const auto &entry) { return _wcsicmp(entry.first.c_str(), std::wstring(name).c_str()) == 0; });
-	if (declaredIt == gModResources.end())
-		return protocolError("CUSTOM_RESOURCE_NOT_FOUND", "No loaded Resource section has this name.");
-	const auto loadedIt = gLoadedResources.find(declaredIt->first);
-	if (loadedIt == gLoadedResources.end() || !loadedIt->second.resource)
-		return protocolError("CUSTOM_RESOURCE_UNINITIALIZED", "Resource declaration has no initialized instance.");
-	const auto &resource = loadedIt->second;
-	const auto desc = resource.resource->GetDesc();
-	if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
-		return protocolError("CUSTOM_RESOURCE_NOT_BUFFER", "Live resource is not a D3D12 buffer.");
-	if (offset >= desc.Width || !length || length > 60 * 1024)
-		return protocolError("CUSTOM_RANGE_INVALID", "Expected a valid buffer byte range.");
-	const UINT64 size = (std::min)(desc.Width - offset, UINT64{ length });
-	const uint8_t *bytes = nullptr;
-	size_t available = 0;
-	if (!DX12TryGetBufferContent(resource.resource->GetGPUVirtualAddress() + offset, size, &bytes, &available) ||
-		available < size)
-		return protocolError("CUSTOM_RESOURCE_CPU_UNAVAILABLE",
-			"Current bytes are absent from the CPU content cache; use LIVE_ARM for GPU readback.");
-	return "B" + std::string(reinterpret_cast<const char *>(bytes), static_cast<size_t>(size));
+	Microsoft::WRL::ComPtr<ID3D12Resource> retainedResource;
+	UINT64 size = 0;
+	{
+		SharedModLock lock;
+		const auto declaredIt = std::find_if(gModResources.begin(), gModResources.end(),
+			[&](const auto &entry) { return _wcsicmp(entry.first.c_str(), std::wstring(name).c_str()) == 0; });
+		if (declaredIt == gModResources.end())
+			return protocolError("CUSTOM_RESOURCE_NOT_FOUND", "No loaded Resource section has this name.");
+		const auto loadedIt = gLoadedResources.find(declaredIt->first);
+		ID3D12Resource *liveBuffer = nullptr;
+		bool preferGpuReadback = false;
+		if (loadedIt != gLoadedResources.end()) {
+			const auto &resource = loadedIt->second;
+			if (resource.uavResource) {
+				liveBuffer = resource.uavResource;
+				preferGpuReadback = true;
+			} else if (resource.soBuffer) {
+				liveBuffer = resource.soBuffer;
+				preferGpuReadback = true;
+			} else if (resource.resource) {
+				liveBuffer = resource.resource;
+			} else if (resource.srvResource) {
+				liveBuffer = resource.srvResource;
+			}
+		}
+		if (!liveBuffer)
+			return protocolError("CUSTOM_RESOURCE_UNINITIALIZED", "Resource declaration has no initialized instance.");
+		const auto desc = liveBuffer->GetDesc();
+		if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+			return protocolError("CUSTOM_RESOURCE_NOT_BUFFER", "Live resource is not a D3D12 buffer.");
+		if (offset >= desc.Width || !length || length > 60 * 1024)
+			return protocolError("CUSTOM_RANGE_INVALID", "Expected a valid buffer byte range.");
+		size = (std::min)(desc.Width - offset, UINT64{ length });
+		if (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+			preferGpuReadback = true;
+		const uint8_t *bytes = nullptr;
+		size_t available = 0;
+		if (!preferGpuReadback &&
+			DX12TryGetBufferContent(liveBuffer->GetGPUVirtualAddress() + offset, size, &bytes, &available) &&
+			available >= size) {
+			return "B" + std::string(reinterpret_cast<const char *>(bytes), static_cast<size_t>(size));
+		}
+		retainedResource = liveBuffer;
+	}
+	// Fallback: GPU staging readback for default-heap / UAV buffers absent from CPU cache.
+	std::string gpuBytes;
+	if (ReadbackGpuBufferRange(retainedResource.Get(), offset, size, gpuBytes))
+		return "B" + gpuBytes;
+	return protocolError("CUSTOM_RESOURCE_CPU_UNAVAILABLE",
+		"Current bytes are absent from the CPU content cache and GPU staging readback failed.");
 }
 }

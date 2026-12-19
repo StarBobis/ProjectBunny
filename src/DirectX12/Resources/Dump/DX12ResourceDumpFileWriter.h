@@ -4,6 +4,7 @@
 // Split out of Resources/DX12ResourceDump.h; include that umbrella header from existing code.
 #include "../DX12Runtime.h"
 #include <Shlwapi.h>
+#include <shobjidl.h>
 #include <d3d11.h>
 #include <array>
 #include <cstddef>
@@ -13,6 +14,20 @@
 class DX12ResourceDumpFileWriter
 {
 public:
+class ShellLinkComScope
+{
+	HRESULT hr = E_FAIL;
+public:
+	ShellLinkComScope() : hr(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)) {}
+	~ShellLinkComScope()
+	{
+		if (hr == S_OK || hr == S_FALSE)
+			CoUninitialize();
+	}
+	explicit operator bool() const { return SUCCEEDED(hr) || hr == RPC_E_CHANGED_MODE; }
+	ShellLinkComScope(const ShellLinkComScope &) = delete;
+	ShellLinkComScope &operator=(const ShellLinkComScope &) = delete;
+};
 
 static bool WriteTextureDDSFile(FILE *file, const DumpTask &task, const void *mappedData)
 {
@@ -267,7 +282,118 @@ static void WriteBindingFiles(const std::wstring &directory, const std::wstring 
 	}
 }
 
-static const char *CreateDedupedFileLink(const std::wstring &linkPath, const std::wstring &dedupePath, bool useSymlink)
+static bool ComputeMaxVertexCountFromIndexBytes(
+	const void *ibData, UINT64 ibBytes, UINT format,
+	UINT startIndex, UINT indexCount, INT baseVertex, UINT *outVertexCount)
+{
+	if (!ibData || !ibBytes || !indexCount || !outVertexCount)
+		return false;
+	if (format == DXGI_FORMAT_R16_UINT) {
+		const UINT elemCount = static_cast<UINT>(ibBytes / sizeof(uint16_t));
+		if (startIndex >= elemCount)
+			return false;
+		const UINT end = (std::min<UINT>)(elemCount, startIndex + indexCount);
+		if (end <= startIndex)
+			return false;
+		const auto *indices = static_cast<const uint16_t *>(ibData);
+		UINT maxVert = 0;
+		bool any = false;
+		for (UINT i = startIndex; i < end; ++i) {
+			const int64_t idx = static_cast<int64_t>(indices[i]) + (baseVertex < 0 ? static_cast<int64_t>(baseVertex) : 0ll);
+			if (idx >= 0) {
+				const UINT uIdx = static_cast<UINT>(idx);
+				if (!any || uIdx > maxVert)
+					maxVert = uIdx;
+				any = true;
+			}
+		}
+		if (!any)
+			return false;
+		*outVertexCount = maxVert + 1u;
+		return true;
+	}
+	if (format == DXGI_FORMAT_R32_UINT) {
+		const UINT elemCount = static_cast<UINT>(ibBytes / sizeof(uint32_t));
+		if (startIndex >= elemCount)
+			return false;
+		const UINT end = (std::min<UINT>)(elemCount, startIndex + indexCount);
+		if (end <= startIndex)
+			return false;
+		const auto *indices = static_cast<const uint32_t *>(ibData);
+		UINT maxVert = 0;
+		bool any = false;
+		for (UINT i = startIndex; i < end; ++i) {
+			const int64_t idx = static_cast<int64_t>(indices[i]) + (baseVertex < 0 ? static_cast<int64_t>(baseVertex) : 0ll);
+			if (idx >= 0) {
+				const UINT uIdx = static_cast<UINT>(idx);
+				if (!any || uIdx > maxVert)
+					maxVert = uIdx;
+				any = true;
+			}
+		}
+		if (!any)
+			return false;
+		*outVertexCount = maxVert + 1u;
+		return true;
+	}
+	return false;
+}
+
+static bool RotateDedupedFileInPlace(const std::wstring &dedupePath)
+{
+	// Clone the deduped target to a fresh inode and atomically replace the
+	// deduped path so existing hardlinks stay valid while the new inode starts
+	// with link count 1 (matches DX11's NTFS 1024-hardlink rotation).
+	const std::wstring tmpPath = dedupePath + L".hlrot.tmp";
+	DeleteFileW(tmpPath.c_str());
+	if (!CopyFileW(dedupePath.c_str(), tmpPath.c_str(), FALSE))
+		return false;
+	if (!MoveFileExW(tmpPath.c_str(), dedupePath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+		DeleteFileW(tmpPath.c_str());
+		return false;
+	}
+	return true;
+}
+
+static bool RotateWhenNearingHardLinkLimit(const std::wstring &dedupePath, DWORD hardlinkLimit)
+{
+	if (!hardlinkLimit)
+		return false;
+	HANDLE fh = CreateFileW(dedupePath.c_str(), 0,
+		FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+		nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+	if (fh == INVALID_HANDLE_VALUE)
+		return false;
+	BY_HANDLE_FILE_INFORMATION info{};
+	const BOOL gotInfo = GetFileInformationByHandle(fh, &info);
+	CloseHandle(fh);
+	if (!gotInfo || info.nNumberOfLinks < hardlinkLimit)
+		return false;
+	return RotateDedupedFileInPlace(dedupePath);
+}
+
+static bool CreateShortcutLink(const std::wstring &linkPath, const std::wstring &dedupePath)
+{
+	ShellLinkComScope com;
+	if (!com)
+		return false;
+	Microsoft::WRL::ComPtr<IShellLinkW> psl;
+	HRESULT hr = CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&psl));
+	if (FAILED(hr) || !psl)
+		return false;
+	psl->SetPath(dedupePath.c_str());
+	Microsoft::WRL::ComPtr<IPersistFile> ppf;
+	hr = psl.As(&ppf);
+	if (FAILED(hr) || !ppf)
+		return false;
+	const std::wstring lnkPath = linkPath + L".lnk";
+	hr = ppf->Save(lnkPath.c_str(), TRUE);
+	return SUCCEEDED(hr);
+}
+
+static const char *CreateDedupedFileLink(
+	const std::wstring &linkPath, const std::wstring &dedupePath, bool useSymlink,
+	DWORD hardlinkLimit = 1020, bool allowHardlink = true)
 {
 	if (linkPath.empty() || dedupePath.empty())
 		return nullptr;
@@ -283,8 +409,17 @@ static const char *CreateDedupedFileLink(const std::wstring &linkPath, const std
 		if (CreateSymbolicLinkW(linkPath.c_str(), target, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE))
 			return "symlink";
 	}
-	if (CreateHardLinkW(linkPath.c_str(), dedupePath.c_str(), nullptr))
-		return "hardlink";
+	if (allowHardlink) {
+		const bool preRotated = RotateWhenNearingHardLinkLimit(dedupePath, hardlinkLimit);
+		if (CreateHardLinkW(linkPath.c_str(), dedupePath.c_str(), nullptr))
+			return preRotated ? "hardlink_rotated" : "hardlink";
+		if (GetLastError() == ERROR_TOO_MANY_LINKS && RotateDedupedFileInPlace(dedupePath)) {
+			if (CreateHardLinkW(linkPath.c_str(), dedupePath.c_str(), nullptr))
+				return "hardlink_rotated";
+		}
+	}
+	if (CreateShortcutLink(linkPath, dedupePath))
+		return "shortcut";
 	if (CopyFileW(dedupePath.c_str(), linkPath.c_str(), TRUE))
 		return "copy";
 	return nullptr;

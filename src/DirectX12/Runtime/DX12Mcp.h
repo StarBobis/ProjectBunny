@@ -30,6 +30,7 @@ std::string ModResources(unsigned offset);
 std::string CustomBuffer(std::wstring_view name, UINT64 offset, unsigned length);
 std::string Shaders(unsigned offset);
 std::string Shader(UINT64 id);
+std::string ShaderBytes(UINT64 id, unsigned offset, unsigned length);
 std::string Customs(unsigned offset);
 std::string Custom(std::wstring_view name, UINT64 offset, unsigned length);
 #if defined(PROJECTBUNNY_DX12_AUDIT)
@@ -53,10 +54,20 @@ void Record(Operation operation, const void *list = nullptr, const void *resourc
 	const void *source = nullptr, UINT64 offset = 0, UINT64 sourceOffset = 0, UINT64 size = 0,
 	UINT64 arg0 = 0, UINT64 arg1 = 0, UINT64 arg2 = 0, const void *sample = nullptr,
 	uint32_t indexHash = 0);
+struct TraceFilter
+{
+	bool hasOperation = false;
+	Operation operation = Operation::Draw;
+	const void *resource = nullptr;
+	UINT64 shader = 0;
+	uint32_t indexHash = 0;
+};
+
 void ForgetList(ID3D12CommandList *list);
 void Submit(ID3D12CommandQueue *queue, UINT count, ID3D12CommandList *const *lists);
 void TickTrace();
 std::string ArmTrace(unsigned frames, bool stacks, bool samples);
+std::string ArmTrace(unsigned frames, bool stacks, bool samples, const TraceFilter &filter);
 std::string TraceStatus();
 std::string StopTrace();
 std::string TraceEvents(UINT64 id, unsigned offset);

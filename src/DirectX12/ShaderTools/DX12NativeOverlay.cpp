@@ -1136,20 +1136,26 @@ float4 PSMain(PSIn input) : SV_TARGET
 		return mCellW;
 	}
 
-	float MeasureLineWidth(const wchar_t *line, size_t length)
+	float MeasureCharWidth(wchar_t ch, bool monospace)
 	{
-		float total = 0.0f;
-		for (size_t i = 0; i < length; ++i) {
-			const wchar_t ch = line[i];
-			if (ch >= kFirstGlyph && ch < kFirstGlyph + kGlyphCount) {
-				total += mCellW;
-			} else if (ch >= 127) {
-				const DynamicGlyphEntry *dyn = ResolveDynamicGlyph(ch);
-				total += dyn ? dyn->advanceW : mCellW;
-			} else {
-				total += mCellW;
-			}
+		if (monospace)
+			return mCellW;
+		if (ch >= kFirstGlyph && ch < kFirstGlyph + kGlyphCount)
+			return mCellW;
+		if (ch >= 127) {
+			const DynamicGlyphEntry *dyn = ResolveDynamicGlyph(ch);
+			return dyn ? dyn->advanceW : mCellW;
 		}
+		return mCellW;
+	}
+
+	float MeasureLineWidth(const wchar_t *line, size_t length, bool monospace = false)
+	{
+		if (monospace)
+			return static_cast<float>(length) * mCellW;
+		float total = 0.0f;
+		for (size_t i = 0; i < length; ++i)
+			total += MeasureCharWidth(line[i], false);
 		return total;
 	}
 
@@ -1200,11 +1206,13 @@ float4 PSMain(PSIn input) : SV_TARGET
 		mVertices.push_back({ px, y1, u, v, color[0], color[1], color[2], color[3] });
 	}
 
-	void EmitLine(const wchar_t *line, size_t length, float px, float py, const float color[4])
+	void EmitLine(const wchar_t *line, size_t length, float px, float py, const float color[4], bool monospace = false)
 	{
 		float cursorX = px;
-		for (size_t i = 0; i < length; ++i)
-			cursorX += EmitChar(line[i], cursorX, py, color);
+		for (size_t i = 0; i < length; ++i) {
+			const float adv = EmitChar(line[i], cursorX, py, color);
+			cursorX += monospace ? mCellW : adv;
+		}
 	}
 
 	void EmitLineOutlined(const wchar_t *line, size_t length, float px, float py, const float color[4])
@@ -1270,22 +1278,78 @@ float4 PSMain(PSIn input) : SV_TARGET
 		return py;
 	}
 
+	void WrapNoticeText(
+		const std::wstring &text, float maxWidth, bool monospace,
+		std::vector<std::wstring> &outLines, float &maxLineWidth)
+	{
+		const float limit = (std::max)(maxWidth, mCellW * 4.0f);
+		for (const wchar_t *line = text.c_str(); line && *line;) {
+			const wchar_t *end = wcschr(line, L'\n');
+			const size_t rawLen = end ? static_cast<size_t>(end - line) : wcslen(line);
+			size_t pos = 0;
+			if (rawLen == 0) {
+				outLines.emplace_back();
+			}
+			while (pos < rawLen) {
+				float width = 0.0f;
+				size_t count = 0;
+				size_t lastBreak = 0;
+				while (pos + count < rawLen) {
+					const wchar_t ch = line[pos + count];
+					const float cw = MeasureCharWidth(ch, monospace);
+					if (count > 0 && width + cw > limit)
+						break;
+					width += cw;
+					++count;
+					if (ch == L' ' || ch == L'\t' || ch == L'/' || ch == L'\\')
+						lastBreak = count;
+				}
+				size_t take = count;
+				if (pos + count < rawLen && lastBreak > 0) {
+					take = lastBreak;
+					width = MeasureLineWidth(line + pos, take, monospace);
+				}
+				if (take == 0)
+					take = 1;
+				size_t trimmed = take;
+				while (trimmed > 0 && (line[pos + trimmed - 1] == L' ' || line[pos + trimmed - 1] == L'\t'))
+					--trimmed;
+				outLines.emplace_back(line + pos, trimmed);
+				const float actualW = MeasureLineWidth(line + pos, trimmed, monospace);
+				if (actualW > maxLineWidth)
+					maxLineWidth = actualW;
+				pos += take;
+				while (pos < rawLen && (line[pos] == L' ' || line[pos] == L'\t'))
+					++pos;
+			}
+			line = end ? end + 1 : nullptr;
+		}
+	}
+
 	float EmitNoticeStack(const std::vector<DX12OverlayNotice> &notices, float py)
 	{
 		if (notices.empty())
 			return py;
+		const bool allowWrap = mBackW >= 200.0f;
+		const float maxNoticeW = (std::max)(mCellW * 8.0f, mBackW - 2.0f * kTextMarginX);
+		std::vector<std::vector<std::wstring>> wrappedByNotice(notices.size());
 		float maxWidth = 0.0f;
 		size_t totalLines = 0;
-		for (const DX12OverlayNotice &entry : notices) {
-			for (const wchar_t *line = entry.text.c_str(); line && *line;) {
-				const wchar_t *end = wcschr(line, L'\n');
-				const size_t len = end ? static_cast<size_t>(end - line) : wcslen(line);
-				const float w = MeasureLineWidth(line, len);
-				if (w > maxWidth)
-					maxWidth = w;
-				++totalLines;
-				line = end ? end + 1 : nullptr;
+		for (size_t i = 0; i < notices.size(); ++i) {
+			if (allowWrap) {
+				WrapNoticeText(notices[i].text, maxNoticeW, notices[i].monospace, wrappedByNotice[i], maxWidth);
+			} else {
+				for (const wchar_t *line = notices[i].text.c_str(); line && *line;) {
+					const wchar_t *end = wcschr(line, L'\n');
+					const size_t len = end ? static_cast<size_t>(end - line) : wcslen(line);
+					const float w = MeasureLineWidth(line, len, notices[i].monospace);
+					if (w > maxWidth)
+						maxWidth = w;
+					wrappedByNotice[i].emplace_back(line, len);
+					line = end ? end + 1 : nullptr;
+				}
 			}
+			totalLines += wrappedByNotice[i].size();
 		}
 		if (totalLines == 0)
 			return py;
@@ -1295,10 +1359,13 @@ float4 PSMain(PSIn input) : SV_TARGET
 		const float boxH = static_cast<float>(totalLines) * (mCellH + kLineGap) - kLineGap + 2.0f * kNoticePadding;
 		EmitSolid(boxX, boxY, boxW, boxH, kHudBackdrop);
 		float textY = py;
-		for (const DX12OverlayNotice &entry : notices) {
+		for (size_t i = 0; i < notices.size(); ++i) {
 			float color4[4];
-			ColorFromRef(entry.color, color4);
-			textY = EmitLinesLeft(entry.text.c_str(), textY, color4, kTextMarginX);
+			ColorFromRef(notices[i].color, color4);
+			for (const std::wstring &wline : wrappedByNotice[i]) {
+				EmitLine(wline.c_str(), wline.size(), kTextMarginX, textY, color4, notices[i].monospace);
+				textY += mCellH + kLineGap;
+			}
 		}
 		return boxY + boxH + kLineGap;
 	}
@@ -1532,7 +1599,10 @@ float4 PSMain(PSIn input) : SV_TARGET
 			y = EmitLinesCentered(text, y, kHuntGreen, true);
 			if (!notices.empty())
 				y = EmitNoticeStack(notices, y + kLineGap);
-			EmitLineCentered(L"Shader Hunting Mode (DX12)",
+			wchar_t huntBanner[128];
+			swprintf_s(huntBanner, L"Shader Hunting Mode (DX12) | Mode: %ls",
+				DX12HuntMarkingModeName(DX12HuntGetMarkingMode()));
+			EmitLineCentered(huntBanner,
 				mBackH - 2.0f * (mCellH + kLineGap) - kTextMarginY, kHuntGreen, true);
 			EmitLineCentered(
 				L"Num0 off | 1/2 4/5 7/8 / * prev/next PS VS IB VB | 3 6 9 - copy hash | "

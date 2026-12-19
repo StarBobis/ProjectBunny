@@ -50,6 +50,7 @@ class DX12FrameResourceBinding
 public:
 	UINT64 resourceIdentityLimit = 0;
 	UINT64 eventSerial = 0;
+	UINT captureFrameNumber = 0;
 	UINT64 drawId = 0;
 	UINT64 dispatchId = 0;
 	UINT64 psoIndex = 0;
@@ -81,6 +82,7 @@ public:
 	std::string role;
 	std::string skinningClass;
 	UINT64 eventSerial = 0;
+	UINT captureFrameNumber = 0;
 	UINT64 drawId = 0;
 	UINT64 dispatchId = 0;
 	UINT64 psoIndex = 0;
@@ -109,6 +111,12 @@ public:
 	INT drawBaseVertex = 0;
 	UINT drawStartInstance = 0;
 	UINT drawInstanceCount = 0;
+	bool drawIndexed = false;
+	UINT64 drawIbGpuVa = 0;
+	UINT64 drawIbSize = 0;
+	UINT drawIbFormat = 0;
+	UINT drawIbStartIndex = 0;
+	UINT drawIbIndexCount = 0;
 	D3D12_PRIMITIVE_TOPOLOGY topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
 	DX12PsoInputLayoutInfo inputLayout;
 	uint32_t huntHash = 0;
@@ -121,6 +129,7 @@ class DX12FrameOutputBinding
 public:
 	std::string kind;
 	UINT64 eventSerial = 0;
+	UINT captureFrameNumber = 0;
 	UINT64 drawId = 0;
 	UINT64 dispatchId = 0;
 	UINT64 psoIndex = 0;
@@ -342,6 +351,7 @@ class BindingEvent
 public:
 	UINT64 serial = 0;
 	UINT64 captureSessionId = 0;
+	UINT captureFrameNumber = 0;
 	std::string kind;
 	UINT64 drawId = 0;
 	UINT64 dispatchId = 0;
@@ -387,6 +397,7 @@ class OutputBindingEvent
 public:
 	UINT64 serial = 0;
 	UINT64 captureSessionId = 0;
+	UINT captureFrameNumber = 0;
 	std::string kind;
 	ID3D12GraphicsCommandList *commandList = nullptr;
 	ID3D12PipelineState *pipelineState = nullptr;

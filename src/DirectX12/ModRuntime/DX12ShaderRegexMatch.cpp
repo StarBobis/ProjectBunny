@@ -37,6 +37,7 @@ struct ShaderMatches {
 // Protected by gModLock. Group IDs refer to the current configuration generation.
 std::shared_ptr<const DX12ShaderRegexCache> diskCache;
 std::unordered_map<UINT64, ShaderMatches> shaderMatches;
+std::unordered_set<UINT64> unlinkedRegexShaders;
 bool hasPatterns = false;
 bool needsFixMatch = false;
 
@@ -53,7 +54,7 @@ struct ShaderMatchWork {
 
 void CollectShaderLocked(const char *stage, UINT64 hash, const std::string &model, std::vector<ShaderMatchWork> &work)
 {
-	if (!hash || model.size() < 6 || shaderMatches.contains(hash))
+	if (!hash || model.size() < 6 || shaderMatches.contains(hash) || unlinkedRegexShaders.contains(hash))
 		return;
 	const bool dxil = model[3] == '6';
 	if (!dxil && model[3] != '4' && model[3] != '5')
@@ -382,6 +383,7 @@ bool DX12ResetShaderRegexMatchesLocked(std::shared_ptr<const DX12ShaderRegexCach
 {
 	diskCache = std::move(cache);
 	shaderMatches.clear();
+	unlinkedRegexShaders.clear();
 	hasPatterns = std::any_of(gShaderRegexes.begin(), gShaderRegexes.end(),
 		[](const auto &entry) { return bool(entry.second.pattern); });
 	// With export enabled, even a cold model-only or nonmatching group may
@@ -400,6 +402,8 @@ std::shared_ptr<const DX12FixedShader> DX12ShaderRegexPatchLocked(UINT64 hash)
 
 bool DX12ShaderRegexMatchedLocked(const Bunny::ShaderRegexConfig &group, uint64_t hash, const std::string &model, bool boundDxilPatch)
 {
+	if (unlinkedRegexShaders.contains(hash))
+		return false;
 	const auto found = shaderMatches.find(hash);
 	if (found != shaderMatches.end()) {
 		const auto &groups = !boundDxilPatch && found->second.gameGroups ? *found->second.gameGroups : found->second.groups;
@@ -471,4 +475,68 @@ bool DX12ModFindShaderRegexPatchBytes(UINT64 hash, std::vector<uint8_t> &outByte
 	}
 	ReleaseSRWLockShared(&gModLock);
 	return !outBytes.empty();
+}
+
+bool DX12ModLookupShaderRegexInfoText(UINT64 hash, std::wstring *outInfoText)
+{
+	if (outInfoText)
+		outInfoText->clear();
+	if (!hash || !outInfoText)
+		return false;
+	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+	if (unlinkedRegexShaders.contains(hash)) {
+		ReleaseSRWLockShared(&gModLock);
+		return false;
+	}
+	std::vector<std::wstring> matchedNames;
+	const auto it = shaderMatches.find(hash);
+	if (it != shaderMatches.end() && !it->second.groups.empty()) {
+		for (const auto &[name, group] : gShaderRegexes) {
+			if (std::binary_search(it->second.groups.begin(), it->second.groups.end(), group.groupIndex))
+				matchedNames.push_back(group.section);
+		}
+	}
+	ReleaseSRWLockShared(&gModLock);
+	if (matchedNames.empty())
+		return false;
+	std::sort(matchedNames.begin(), matchedNames.end());
+	std::wstring text = L"ShaderRegex: ";
+	for (size_t i = 0; i < matchedNames.size(); ++i) {
+		if (i)
+			text += L", ";
+		text += matchedNames[i];
+	}
+	*outInfoText = std::move(text);
+	return true;
+}
+
+bool DX12ModUnlinkShaderRegexForHash(UINT64 hash)
+{
+	if (!hash)
+		return false;
+	bool unlinked = false;
+	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
+	const auto it = shaderMatches.find(hash);
+	if (it != shaderMatches.end() && (!it->second.groups.empty() || it->second.patch)) {
+		shaderMatches.erase(it);
+		unlinked = true;
+	}
+	if (unlinked) {
+		unlinkedRegexShaders.insert(hash);
+		++gReloadGeneration;
+		InterlockedExchange64(
+			reinterpret_cast<volatile LONG64 *>(&gShaderOverrideNegativeCacheGeneration),
+			static_cast<LONG64>(gReloadGeneration));
+		for (auto &item : gPsoRecords) {
+			gShaderFixIndex.PrepareReload(item.second.previousReplacement, item.second.replacement, true);
+			item.second.replacementNoopGeneration = 0;
+		}
+	}
+	ReleaseSRWLockExclusive(&gModLock);
+	if (unlinked) {
+		DX12HuntClearShaderInfoCache();
+		DX12CommandListRuntime::BumpTrackingGeneration();
+		DX12_LOG("DX12ShaderRegexUnlink", "hash=%016llx", static_cast<unsigned long long>(hash));
+	}
+	return unlinked;
 }

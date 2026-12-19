@@ -188,6 +188,14 @@ static bool FillDescriptorDumpTask(
 		return false;
 	}
 
+	D3D12_RESOURCE_STATES liveState = D3D12_RESOURCE_STATE_COMMON;
+	bool liveKnown = false;
+	bool liveBarrierTracked = false;
+	if (DX12GetResourceCurrentState(task->source, &liveState, &liveKnown, &liveBarrierTracked) &&
+		liveKnown && (!task->binding.descriptor.hasCurrentState || liveBarrierTracked)) {
+		task->binding.descriptor.currentState = static_cast<UINT>(liveState);
+		task->binding.descriptor.hasCurrentState = true;
+	}
 	task->sourceState = task->binding.descriptor.hasCurrentState ?
 		static_cast<D3D12_RESOURCE_STATES>(task->binding.descriptor.currentState) :
 		DX12ResourceStateTracker::InferDescriptorSourceState(task->binding);

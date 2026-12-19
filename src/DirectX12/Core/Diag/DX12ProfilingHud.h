@@ -46,6 +46,16 @@ struct DX12ProfilingCommandEntry
 	LONG64 maxUs = 0;
 };
 
+struct DX12ProfilingModSummary
+{
+	LONG64 shaderOverrideRuns = 0;
+	LONG64 textureOverrideRuns = 0;
+	LONG64 customShaderRuns = 0;
+	LONG64 commandListRuns = 0;
+	LONG64 resourceCopyRuns = 0;
+	LONG64 implicitPostCtoCount = 0;
+};
+
 // ============================================================================
 // Build stamp.
 //
@@ -237,6 +247,7 @@ public:
 		Counters,
 		TopCommandLists,
 		TopCommands,
+		CtoWarning,
 
 		ModeCount,
 	};
@@ -363,9 +374,69 @@ public:
 
 	static void CycleMode()
 	{
-		const LONG next = (sMode.load(std::memory_order_relaxed) + 1) %
+		LONG next = (sMode.load(std::memory_order_relaxed) + 1) %
 			static_cast<LONG>(Mode::ModeCount);
+		if (next == static_cast<LONG>(Mode::CtoWarning) && !HasCtoWarnings())
+			next = (next + 1) % static_cast<LONG>(Mode::ModeCount);
 		sMode.store(next, std::memory_order_relaxed);
+	}
+
+	static void SetCtoWarnings(std::vector<std::string> warnings)
+	{
+		AcquireSRWLockExclusive(&sCtoLock);
+		sCtoWarnings = std::move(warnings);
+		sHasCtoWarnings.store(!sCtoWarnings.empty(), std::memory_order_release);
+		ReleaseSRWLockExclusive(&sCtoLock);
+	}
+
+	static void ClearCtoWarnings()
+	{
+		AcquireSRWLockExclusive(&sCtoLock);
+		sCtoWarnings.clear();
+		sHasCtoWarnings.store(false, std::memory_order_release);
+		ReleaseSRWLockExclusive(&sCtoLock);
+	}
+
+	static bool HasCtoWarnings()
+	{
+		return sHasCtoWarnings.load(std::memory_order_acquire);
+	}
+
+	static void CopyCtoWarnings(std::vector<std::string> &out)
+	{
+		out.clear();
+		AcquireSRWLockShared(&sCtoLock);
+		out = sCtoWarnings;
+		ReleaseSRWLockShared(&sCtoLock);
+	}
+
+	static void AddModOpShaderOverride(LONG64 delta = 1) { sModShaderOverrides.fetch_add(delta, std::memory_order_relaxed); }
+	static void AddModOpTextureOverride(LONG64 delta = 1) { sModTextureOverrides.fetch_add(delta, std::memory_order_relaxed); }
+	static void AddModOpCustomShader(LONG64 delta = 1) { sModCustomShaders.fetch_add(delta, std::memory_order_relaxed); }
+	static void AddModOpCommandList(LONG64 delta = 1) { sModCommandLists.fetch_add(delta, std::memory_order_relaxed); }
+	static void AddModOpResourceCopy(LONG64 delta = 1) { sModResourceCopies.fetch_add(delta, std::memory_order_relaxed); }
+	static void SetImplicitPostCtoCount(LONG64 count) { sModImplicitPostCto.store(count, std::memory_order_relaxed); }
+
+	static DX12ProfilingModSummary SnapshotModSummary()
+	{
+		DX12ProfilingModSummary s;
+		s.shaderOverrideRuns = sModShaderOverrides.load(std::memory_order_relaxed);
+		s.textureOverrideRuns = sModTextureOverrides.load(std::memory_order_relaxed);
+		s.customShaderRuns = sModCustomShaders.load(std::memory_order_relaxed);
+		s.commandListRuns = sModCommandLists.load(std::memory_order_relaxed);
+		s.resourceCopyRuns = sModResourceCopies.load(std::memory_order_relaxed);
+		s.implicitPostCtoCount = sModImplicitPostCto.load(std::memory_order_relaxed);
+		return s;
+	}
+
+	static void ResetModSummary()
+	{
+		sModShaderOverrides.store(0, std::memory_order_relaxed);
+		sModTextureOverrides.store(0, std::memory_order_relaxed);
+		sModCustomShaders.store(0, std::memory_order_relaxed);
+		sModCommandLists.store(0, std::memory_order_relaxed);
+		sModResourceCopies.store(0, std::memory_order_relaxed);
+		sModImplicitPostCto.store(0, std::memory_order_relaxed);
 	}
 
 	// Freezing keeps the report the screen is showing. The profiler keeps
@@ -385,6 +456,7 @@ public:
 		case Mode::Counters:        return "Counters";
 		case Mode::TopCommandLists: return "TopCommandLists";
 		case Mode::TopCommands:     return "TopCommands";
+		case Mode::CtoWarning:      return "CtoWarning";
 		default:                    return "Off";
 		}
 	}
@@ -587,6 +659,15 @@ private:
 	inline static std::unordered_map<std::string, DX12ProfilingCommandEntry> sCmdLists;
 	inline static SRWLOCK sCmdLock = SRWLOCK_INIT;
 	inline static std::unordered_map<std::string, DX12ProfilingCommandEntry> sCommands;
+	inline static SRWLOCK sCtoLock = SRWLOCK_INIT;
+	inline static std::vector<std::string> sCtoWarnings;
+	inline static std::atomic<bool> sHasCtoWarnings{ false };
+	inline static std::atomic<LONG64> sModShaderOverrides{ 0 };
+	inline static std::atomic<LONG64> sModTextureOverrides{ 0 };
+	inline static std::atomic<LONG64> sModCustomShaders{ 0 };
+	inline static std::atomic<LONG64> sModCommandLists{ 0 };
+	inline static std::atomic<LONG64> sModResourceCopies{ 0 };
+	inline static std::atomic<LONG64> sModImplicitPostCto{ 0 };
 	inline static SRWLOCK sLock = SRWLOCK_INIT;
 	inline static char sText[kTextBytes] = {};
 	inline static size_t sLength = 0;

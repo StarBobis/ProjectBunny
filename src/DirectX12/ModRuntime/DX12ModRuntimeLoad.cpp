@@ -11,6 +11,7 @@
 #include "DX12DHashGpu.h"
 #include "bounded_path_format.h"
 #include "DX12ShaderFixIndex.h"
+#include "DX12ShaderFixFiles.h"
 #include "DX12DispatchCommandLists.h"
 #include "DX12ClearCommandLists.h"
 #include "DX12DispatchConstantBuffer.h"
@@ -4789,7 +4790,39 @@ bool DX12ModRuntimeLoad(
 				break;
 		}
 	}
+	std::vector<std::string> ctoWarnings;
+	auto narrowIniLine = [](const std::wstring &sec, const std::wstring &raw) -> std::string {
+		std::string s = "[";
+		for (wchar_t ch : sec) s.push_back(ch >= 32 && ch < 127 ? static_cast<char>(ch) : '?');
+		s += "] ";
+		for (wchar_t ch : raw) s.push_back(ch >= 32 && ch < 127 ? static_cast<char>(ch) : '?');
+		return s;
+	};
+	for (const auto &bucket : gTextureOverrides) {
+		for (const auto &entry : bucket.second) {
+			for (const auto &action : entry.actions) {
+				if (action.phase == Bunny::CommandListActionPhase::PostOnly)
+					ctoWarnings.push_back(narrowIniLine(entry.section, action.rawLine));
+			}
+		}
+	}
+	for (const auto &entry : gCommandLists) {
+		for (const auto &action : entry.second.actions) {
+			if (action.phase == Bunny::CommandListActionPhase::PostOnly &&
+				action.kind == Bunny::CommandListActionKind::CheckTextureOverride)
+				ctoWarnings.push_back(narrowIniLine(entry.second.section, action.rawLine));
+		}
+	}
+	for (const auto &entry : gShaderOverrides) {
+		for (const auto &action : entry.second.actions) {
+			if (action.phase == Bunny::CommandListActionPhase::PostOnly &&
+				action.kind == Bunny::CommandListActionKind::CheckTextureOverride)
+				ctoWarnings.push_back(narrowIniLine(entry.second.section, action.rawLine));
+		}
+	}
 	ReleaseSRWLockExclusive(&gModLock);
+	DX12ProfilingHud::SetImplicitPostCtoCount(static_cast<LONG64>(ctoWarnings.size()));
+	DX12ProfilingHud::SetCtoWarnings(std::move(ctoWarnings));
 	computeBindings.unlock();
 	discardedSrvViews.clear();
 	DX12DeviceConfig::Apply(deviceSettings);
@@ -5829,15 +5862,36 @@ void BuildDx12CompiledShaderOverridePlans(
 	}
 }
 
-bool DX12ModReloadShaderFixesOnly()
+struct DX12ReloadShaderFixCandidate
 {
+	std::wstring stageW;
+	std::string stageA;
+	UINT64 hash = 0;
+	std::wstring stem;
+	std::string overrideModel;
+};
+
+bool DX12ModReloadShaderFixesOnly(bool quietStatus)
+{
+	std::vector<DX12ReloadShaderFixCandidate> candidates;
+	std::vector<std::wstring> conflicts;
+	std::error_code scanErr;
+	DX12ShaderFixOptions fixOpts{};
+	UINT64 gen = 0;
+	bool hasAnyShaderFix = false;
+
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
 	if (gShaderFixIndex.directory.empty()) {
 		ReleaseSRWLockExclusive(&gModLock);
-		DX12OverlayStatusState::SetWarning(L"Reload ShaderFixes skipped: override_directory is empty");
+		if (!quietStatus)
+			DX12OverlayStatusState::SetWarning(L"Reload ShaderFixes skipped: override_directory is empty");
 		return false;
 	}
 	for (auto &stage : gShaderFixIndex.hashes)
+		stage.clear();
+	for (auto &stage : gShaderFixIndex.hlslHashes)
+		stage.clear();
+	for (auto &stage : gShaderFixIndex.asmHashes)
 		stage.clear();
 	gShaderFixIndex.scanError.clear();
 	gShaderFixIndex.Scan();
@@ -5849,18 +5903,127 @@ bool DX12ModReloadShaderFixesOnly()
 		gShaderFixIndex.PrepareReload(item.second.previousReplacement, item.second.replacement, true);
 		item.second.replacementNoopGeneration = 0;
 	}
-	const bool hasAnyShaderFix = gShaderFixIndex.HasCandidates();
+	hasAnyShaderFix = gShaderFixIndex.HasCandidates();
 	const bool hasRegexFixes = !gShaderRegexes.empty();
 	gHasShaderFixCandidates.store(hasRegexFixes || hasAnyShaderFix || !gShaderOverrides.empty(), std::memory_order_release);
 	if (hasAnyShaderFix)
 		DX12HotPathState::augmentedRootActive.store(true, std::memory_order_release);
-	const UINT64 gen = gReloadGeneration;
+	gen = gReloadGeneration;
+	scanErr = gShaderFixIndex.scanError;
+	conflicts = gShaderFixIndex.conflictWarnings;
+	fixOpts.cacheShaders = gShaderFixIndex.cacheShaders;
+	fixOpts.assembleSignatureComments = gShaderFixIndex.assembleSignatureComments;
+	fixOpts.includeMode = gShaderFixIndex.includeMode;
+	fixOpts.generation = gen;
+	fixOpts.exportFixed = gShaderFixIndex.exportFixed;
+	fixOpts.cacheDirectory = gShaderFixIndex.cacheDirectory.native();
+	const std::filesystem::path fixDir = gShaderFixIndex.directory;
+	for (size_t s = 0; s < gShaderFixIndex.hashes.size(); ++s) {
+		const wchar_t *stageW = DX12ShaderFixIndex::StageName(s);
+		std::string stageA;
+		for (const wchar_t *p = stageW; *p; ++p)
+			stageA.push_back(static_cast<char>(*p));
+		for (UINT64 h : gShaderFixIndex.hashes[s]) {
+			wchar_t stemName[48];
+			swprintf_s(stemName, L"%016llx-%ls", static_cast<unsigned long long>(h), stageW);
+			DX12ReloadShaderFixCandidate cand;
+			cand.stageW = stageW;
+			cand.stageA = stageA;
+			cand.hash = h;
+			cand.stem = (fixDir / stemName).native();
+			if (const auto ovIt = gShaderOverrides.find(h); ovIt != gShaderOverrides.end() && !ovIt->second.model.empty())
+				cand.overrideModel = ovIt->second.model;
+			candidates.push_back(std::move(cand));
+		}
+	}
 	ReleaseSRWLockExclusive(&gModLock);
+
 	DX12HuntClearShaderInfoCache();
 	DX12HotPathState::Update();
 	DX12CommandListRuntime::BumpTrackingGeneration();
-	DX12_LOG("DX12ModReloadShaderFixes", "\"status\":\"ok\",\"generation\":%llu,\"hasFixes\":%s",
-		static_cast<unsigned long long>(gen), hasAnyShaderFix ? "true" : "false");
-	DX12OverlayStatusState::SetTemporary(L"Reloaded ShaderFixes", 2000);
-	return true;
+
+	size_t compileErrors = 0;
+	if (scanErr) {
+		DX12OverlayStatusState::SetError(L"Reload ShaderFixes failed to scan override_directory");
+		++compileErrors;
+	}
+	for (const std::wstring &w : conflicts)
+		DX12OverlayStatusState::SetWarning(w.c_str());
+
+	// Eagerly compile-validate ShaderFixes so syntax/assembly errors surface
+	// immediately on F10/reload_fixes instead of waiting for a later draw.
+	for (const DX12ReloadShaderFixCandidate &cand : candidates) {
+		const std::vector<uint8_t> origBytes = DX12CopyOriginalShaderBytecode(cand.stageA.c_str(), cand.hash);
+		if (!origBytes.empty()) {
+			DX12ShaderFixFile fixFile;
+			fixFile.stem = cand.stem;
+			fixFile.model = cand.overrideModel;
+			fixFile.hash = cand.hash;
+			D3D12_SHADER_BYTECODE origBc{ origBytes.data(), origBytes.size() };
+			std::shared_ptr<const DX12FixedShader> selected;
+			DX12ReadShaderFix(fixFile, fixOpts, origBc, selected);
+			if (!selected)
+				++compileErrors;
+		} else {
+			// Shader not yet observed in a PSO: still eagerly compile-check _replace.txt HLSL.
+			const std::wstring hlslPath = cand.stem + L"_replace.txt";
+			if (GetFileAttributesW(hlslPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+				FILE *f = _wfsopen(hlslPath.c_str(), L"rb", _SH_DENYNO);
+				if (f) {
+					fseek(f, 0, SEEK_END);
+					const long sz = ftell(f);
+					fseek(f, 0, SEEK_SET);
+					std::string src;
+					if (sz > 0) {
+						src.resize(static_cast<size_t>(sz));
+						if (fread(src.data(), 1, src.size(), f) != src.size())
+							src.clear();
+					}
+					fclose(f);
+					if (!src.empty()) {
+						const std::string targetModel = !cand.overrideModel.empty() ?
+							cand.overrideModel : (cand.stageA + "_5_0");
+						Microsoft::WRL::ComPtr<ID3DBlob> blob, errBlob;
+						const HRESULT hr = D3DCompile(
+							src.data(), src.size(), nullptr, nullptr, nullptr,
+							"main", targetModel.c_str(), D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
+							&blob, &errBlob);
+						if (FAILED(hr) || !blob) {
+							++compileErrors;
+							std::wstring msg = L"ShaderFix compile error in " +
+								std::filesystem::path(hlslPath).filename().native();
+							if (errBlob && errBlob->GetBufferSize() > 1) {
+								const char *ep = static_cast<const char *>(errBlob->GetBufferPointer());
+								const size_t elen = (std::min)(errBlob->GetBufferSize(), size_t{ 240 });
+								msg += L": ";
+								for (size_t i = 0; i < elen && ep[i]; ++i) {
+									const char c = ep[i];
+									msg.push_back(c == '\r' || c == '\n' ? L' ' : static_cast<wchar_t>(static_cast<unsigned char>(c)));
+								}
+							}
+							DX12OverlayStatusState::SetError(msg.c_str());
+							DX12_LOG("DX12ModReloadShaderFixesError", "\"file\":\"%S\",\"model\":\"%s\",\"hr\":\"0x%lx\"",
+								hlslPath.c_str(), targetModel.c_str(), hr);
+						}
+					}
+				}
+			}
+		}
+	}
+
+	DX12_LOG("DX12ModReloadShaderFixes", "\"status\":\"%s\",\"generation\":%llu,\"hasFixes\":%s,\"errors\":%zu",
+		compileErrors ? "errors" : "ok",
+		static_cast<unsigned long long>(gen),
+		hasAnyShaderFix ? "true" : "false",
+		compileErrors);
+	if (!quietStatus) {
+		if (compileErrors > 0) {
+			wchar_t errBuf[128];
+			swprintf_s(errBuf, L"Reloaded ShaderFixes with %zu compile error(s)", compileErrors);
+			DX12OverlayStatusState::SetError(errBuf);
+		} else {
+			DX12OverlayStatusState::SetTemporary(L"Reloaded ShaderFixes", 2000);
+		}
+	}
+	return compileErrors == 0;
 }

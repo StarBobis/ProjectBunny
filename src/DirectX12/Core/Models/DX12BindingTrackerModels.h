@@ -257,6 +257,7 @@ public:
 	std::string role;
 	std::string skinningClass;
 	UINT64 eventSerial = 0;
+	UINT captureFrameNumber = 0;
 	UINT64 drawId = 0;
 	UINT64 dispatchId = 0;
 	UINT64 psoIndex = 0;
@@ -285,6 +286,12 @@ public:
 	INT drawBaseVertex = 0;
 	UINT drawStartInstance = 0;
 	UINT drawInstanceCount = 0;
+	bool drawIndexed = false;
+	UINT64 drawIbGpuVa = 0;
+	UINT64 drawIbSize = 0;
+	UINT drawIbFormat = 0;
+	UINT drawIbStartIndex = 0;
+	UINT drawIbIndexCount = 0;
 	D3D12_PRIMITIVE_TOPOLOGY topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
 	DX12PsoInputLayoutInfo inputLayout;
 	uint32_t huntHash = 0;
@@ -296,6 +303,7 @@ class BufferProducer
 {
 public:
 	UINT64 eventSerial = 0;
+	UINT captureFrameNumber = 0;
 	UINT64 drawId = 0;
 	UINT64 dispatchId = 0;
 	UINT64 psoIndex = 0;

@@ -91,7 +91,12 @@ static void AppendShaderHashNamePart(
 
 static bool HasAnyShaderHash(const DX12PsoShaderInfo &info)
 {
-	return info.hasVS || info.hasPS || info.hasCS;
+	if (info.hasVS || info.hasPS || info.hasCS)
+		return true;
+	return info.extraGraphics && (
+		info.extraGraphics->hull.hash != 0 ||
+		info.extraGraphics->domain.hash != 0 ||
+		info.extraGraphics->geometry.hash != 0);
 }
 
 static void BuildShaderHashNamePart(
@@ -101,6 +106,11 @@ static void BuildShaderHashNamePart(
 		return;
 	text[0] = L'\0';
 	AppendShaderHashNamePart(text, textCount, "vs", info.hasVS, info.vs);
+	if (info.extraGraphics) {
+		AppendShaderHashNamePart(text, textCount, "hs", info.extraGraphics->hull.hash != 0, info.extraGraphics->hull.hash);
+		AppendShaderHashNamePart(text, textCount, "ds", info.extraGraphics->domain.hash != 0, info.extraGraphics->domain.hash);
+		AppendShaderHashNamePart(text, textCount, "gs", info.extraGraphics->geometry.hash != 0, info.extraGraphics->geometry.hash);
+	}
 	AppendShaderHashNamePart(text, textCount, "ps", info.hasPS, info.ps);
 	AppendShaderHashNamePart(text, textCount, "cs", info.hasCS, info.cs);
 }
@@ -133,7 +143,7 @@ static void BuildFileName(const DumpTask &task, wchar_t *fileName, size_t fileNa
 			FormatEventPrefix(task.binding.drawId, task.binding.dispatchId,
 				eventPrefix, ARRAYSIZE(eventPrefix));
 	}
-	wchar_t shaderPart[96];
+	wchar_t shaderPart[160];
 	// Metadata texture discovery is not tied to a draw/dispatch PSO. Keeping
 	// shader hashes out of those names avoids presenting missing context as a
 	// bogus slot, which showed up as debug-fill cccccccc in hunting dumps.
@@ -176,7 +186,7 @@ static void BuildFileName(const DumpTask &task, wchar_t *fileName, size_t fileNa
 
 static void BuildPerCallLinkName(
 	const DumpTask &task, unsigned options, bool holdMode, UINT frameNumber,
-	const wchar_t *extension, wchar_t *outName, size_t outCount)
+	const wchar_t *extension, wchar_t *outName, size_t outCount, uint32_t resourceHash = 0)
 {
 	if (!outName || outCount == 0)
 		return;
@@ -184,12 +194,14 @@ static void BuildPerCallLinkName(
 	const wchar_t *ext = (extension && extension[0]) ? extension : (task.isTexture ? L"dds" : L"buf");
 	wchar_t callPart[48] = {};
 	wchar_t regPart[48] = {};
+	wchar_t hashPart[48] = {};
 	wchar_t handlePart[32] = {};
-	wchar_t shaderPart[96] = {};
+	wchar_t shaderPart[160] = {};
 	const void *resourcePtr = task.source;
+	const UINT effectiveFrame = task.captureFrameNumber ? task.captureFrameNumber : frameNumber;
 	if (task.sourceKind == DumpTaskSource::InputAssembler) {
 		if (holdMode)
-			swprintf_s(callPart, L"%u.d%06llu", frameNumber, static_cast<unsigned long long>(task.iaBuffer.drawId));
+			swprintf_s(callPart, L"%u.d%06llu", effectiveFrame, static_cast<unsigned long long>(task.iaBuffer.drawId));
 		else
 			swprintf_s(callPart, L"d%06llu", static_cast<unsigned long long>(task.iaBuffer.drawId));
 		if (task.iaBuffer.role == IaBufferRole::IB)
@@ -198,6 +210,8 @@ static void BuildPerCallLinkName(
 			swprintf_s(regPart, L"vb%u", task.iaBuffer.slot);
 		if (!resourcePtr)
 			resourcePtr = task.iaBuffer.resource.resource;
+		if (!resourceHash)
+			resourceHash = task.iaBuffer.huntHash;
 		if (HasAnyShaderHash(task.iaBuffer.shaderInfo))
 			BuildShaderHashNamePart(task.iaBuffer.shaderInfo, shaderPart, ARRAYSIZE(shaderPart));
 	} else {
@@ -216,7 +230,7 @@ static void BuildPerCallLinkName(
 		wchar_t eventPrefix[32] = {};
 		FormatEventPrefixWithSerial(drawId, dispatchId, serial, eventPrefix, ARRAYSIZE(eventPrefix));
 		if (holdMode)
-			swprintf_s(callPart, L"%u.%ls", frameNumber, eventPrefix);
+			swprintf_s(callPart, L"%u.%ls", effectiveFrame, eventPrefix);
 		else
 			wcsncpy_s(callPart, eventPrefix, _TRUNCATE);
 		char semanticSlot[32] = {};
@@ -234,18 +248,34 @@ static void BuildPerCallLinkName(
 		}
 		if (!resourcePtr)
 			resourcePtr = binding->descriptor.resource;
+		if (!resourceHash)
+			resourceHash = binding->descriptor.huntHash;
 		if (HasAnyShaderHash(binding->shaderInfo))
 			BuildShaderHashNamePart(binding->shaderInfo, shaderPart, ARRAYSIZE(shaderPart));
+	}
+	if (resourceHash) {
+		uint32_t contaminationFlags = 0;
+		bool contaminated = false;
+		std::string tag;
+		if (resourcePtr && DX12GetResourceHashContamination(
+				static_cast<ID3D12Resource *>(const_cast<void *>(resourcePtr)),
+				&contaminationFlags, &contaminated)) {
+			tag = DX12FormatHashContaminationTag(contaminationFlags, contaminated);
+		}
+		if (!tag.empty())
+			swprintf_s(hashPart, L"-%08x%S", resourceHash, tag.c_str());
+		else
+			swprintf_s(hashPart, L"-%08x", resourceHash);
 	}
 	if ((options & DX12AnalysisOptions::FilenameHandle) && resourcePtr)
 		swprintf_s(handlePart, L"@%p", resourcePtr);
 
 	if (options & DX12AnalysisOptions::FilenameReg) {
-		swprintf_s(outName, outCount, L"%ls-%ls%ls%ls.%ls",
-			regPart, callPart, handlePart, shaderPart, ext);
+		swprintf_s(outName, outCount, L"%ls-%ls%ls%ls%ls.%ls",
+			regPart, callPart, hashPart, handlePart, shaderPart, ext);
 	} else {
-		swprintf_s(outName, outCount, L"%ls-%ls%ls%ls.%ls",
-			callPart, regPart, handlePart, shaderPart, ext);
+		swprintf_s(outName, outCount, L"%ls-%ls%ls%ls%ls.%ls",
+			callPart, regPart, hashPart, handlePart, shaderPart, ext);
 	}
 }
 

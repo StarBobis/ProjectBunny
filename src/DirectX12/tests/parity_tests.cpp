@@ -8887,7 +8887,8 @@ void TestF14HuntingFullParity(ID3D12Device *device)
 		std::filesystem::remove_all(shaderFixesDir);
 		std::filesystem::create_directories(shaderFixesDir);
 
-		// 3A: clipboard + hlsl + asm on psGreen (SM5 DXBC)
+		// 3A: clipboard + hlsl writes ShaderFixes/<hash>-ps_replace.txt (with Original ASM comments)
+		// and does not emit a conflicting .txt when HLSL compiles cleanly; clipboard + asm writes .txt.
 		loadIni("[Rendering]\noverride_directory=" + shaderFixesDir.string() +
 			"\n[Hunting]\nhunting=1\nmarking_mode=skip\nmarking_actions=clipboard hlsl asm\n");
 		DX12HuntResetSelection();
@@ -8910,10 +8911,30 @@ void TestF14HuntingFullParity(ID3D12Device *device)
 			"F14 marking_actions=clipboard records exact PS hash");
 		const auto asmPath = shaderFixesDir / (greenHex + "-ps.txt");
 		const auto hlslPath = shaderFixesDir / (greenHex + "-ps_replace.txt");
-		ParityRequire(std::filesystem::exists(asmPath) && std::filesystem::file_size(asmPath) > 0,
-			"F14 marking_actions=asm writes ShaderFixes/<hash>-ps.txt");
 		ParityRequire(std::filesystem::exists(hlslPath) && std::filesystem::file_size(hlslPath) > 0,
 			"F14 marking_actions=hlsl decompiles DXBC to ShaderFixes/<hash>-ps_replace.txt");
+		ParityRequire(!std::filesystem::exists(asmPath),
+			"F14 marking_actions=hlsl asm keeps only _replace.txt when HLSL compiles cleanly (no self-conflict)");
+
+		// Verify marking_actions=clipboard asm writes ShaderFixes/<hash>-ps.txt cleanly.
+		std::filesystem::remove(hlslPath);
+		loadIni("[Rendering]\noverride_directory=" + shaderFixesDir.string() +
+			"\n[Hunting]\nhunting=1\nmarking_mode=skip\nmarking_actions=clipboard asm\n");
+		DX12HuntResetSelection();
+		DX12HuntNextPS();
+		ctx.Reset();
+		ctx.list->OMSetRenderTargets(1, &rtv0, FALSE, nullptr);
+		ctx.list->RSSetViewports(1, &vp4);
+		ctx.list->RSSetScissorRects(1, &sc4);
+		ctx.list->SetGraphicsRootSignature(emptyRs.Get());
+		ctx.list->SetPipelineState(psoGreen.Get());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.SubmitAndWait();
+		DX12HuntOnPresent();
+		DX12HuntCopySelectedHash(HuntCopyTarget::PS);
+		ParityRequire(std::filesystem::exists(asmPath) && std::filesystem::file_size(asmPath) > 0,
+			"F14 marking_actions=asm writes ShaderFixes/<hash>-ps.txt");
 
 		// 3B: regex marking action writes regex-patched ASM
 		std::filesystem::remove_all(shaderFixesDir);

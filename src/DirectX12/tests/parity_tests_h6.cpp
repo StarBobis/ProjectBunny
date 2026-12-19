@@ -3703,6 +3703,848 @@ void TestH6eDeviceLoaderIniParity(IDXGIFactory4 *factory, ID3D12Device *rawDevic
 	std::puts("PASS DX12 H6e Device, Loader, Logging, System & INI Validation Parity");
 }
 
+// ============================================================================
+// Batch H6f: Hunting, Frame Analysis (F8), Overlay, Profiling & MCP Parity
+// ============================================================================
+void TestH6fHuntingFaOverlayMcpParity(IDXGIFactory4 *factory, ID3D12Device *rawDevice)
+{
+	H6Require(factory != nullptr && rawDevice != nullptr, "H6f factory and WARP device available");
+	H6GpuContext ctx(rawDevice);
+
+	const auto dir = std::filesystem::temp_directory_path() /
+		("dx12_h6f_parity_" + std::to_string(GetCurrentProcessId()));
+	std::error_code ec;
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+	const auto shaderFixesDir = dir / L"ShaderFixes";
+	std::filesystem::create_directories(shaderFixesDir, ec);
+
+	auto readText = [](const std::filesystem::path &p) -> std::string {
+		std::ifstream f(p, std::ios::binary);
+		if (!f)
+			return {};
+		return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+	};
+	auto loadIni = [&](const std::string &iniText) {
+		const auto iniPath = dir / L"d3dx.ini";
+		WriteUtf8TextFile(iniPath, iniText);
+		bool hasWarnings = false;
+		bool hasErrors = false;
+		H6Require(DX12ModRuntimeLoad(iniPath.c_str(), nullptr, &hasWarnings, &hasErrors, DX12ModLoadReason::UserReload),
+			"H6f load d3dx.ini");
+		H6Require(!hasErrors, "H6f d3dx.ini had no parse errors");
+		DX12ModRefreshRuntimeStateAfterReload();
+	};
+	auto hex64 = [](UINT64 h) -> std::string {
+		char buf[20];
+		std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(h));
+		return buf;
+	};
+
+	// =========================================================================
+	// Part 1: Frame Analysis (F8) Parity
+	// =========================================================================
+	{
+		// 1a. All 6 shader stages in BuildShaderHashNamePart & HasAnyShaderHash + contamination + hold frame prefix
+		DX12PsoShaderInfo fullInfo{};
+		fullInfo.hasVS = true; fullInfo.vs = 0x1111111111111111ULL;
+		fullInfo.hasPS = true; fullInfo.ps = 0x5555555555555555ULL;
+		auto fullExtra = std::make_shared<DX12TessellationAndGeometryShaders>();
+		fullExtra->hull.hash = 0x2222222222222222ULL;
+		fullExtra->domain.hash = 0x3333333333333333ULL;
+		fullExtra->geometry.hash = 0x4444444444444444ULL;
+		fullInfo.extraGraphics = fullExtra;
+		wchar_t stageBuf[160]{};
+		DX12ResourceDumpNaming::BuildShaderHashNamePart(fullInfo, stageBuf, ARRAYSIZE(stageBuf));
+		const std::wstring stageStr(stageBuf);
+		H6Require(stageStr.find(L"-vs1111111111111111") != std::wstring::npos &&
+			stageStr.find(L"-hs2222222222222222") != std::wstring::npos &&
+			stageStr.find(L"-ds3333333333333333") != std::wstring::npos &&
+			stageStr.find(L"-gs4444444444444444") != std::wstring::npos &&
+			stageStr.find(L"-ps5555555555555555") != std::wstring::npos,
+			"H6f BuildShaderHashNamePart emits all graphics stages vs/hs/ds/gs/ps");
+
+		DX12PsoShaderInfo gsOnly{};
+		auto gsExtra = std::make_shared<DX12TessellationAndGeometryShaders>();
+		gsExtra->geometry.hash = 0x4444444444444444ULL;
+		gsOnly.extraGraphics = gsExtra;
+		H6Require(DX12ResourceDumpNaming::HasAnyShaderHash(gsOnly),
+			"H6f HasAnyShaderHash recognizes GS/HS/DS-only info");
+
+		// BuildPerCallLinkName: hold per-event captureFrameNumber + resource hash + =!<MUCS>! contamination tag
+		auto contTex = CreateH6Texture2D(ctx.wrappedDevice.Get(), 4, 4, DXGI_FORMAT_R8G8B8A8_UNORM,
+			D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+		ID3D12Resource *rawContTex = DX12WrapperRuntimeUtils::UnwrapResource(contTex.Get());
+		DX12MarkResourceHashContaminated(rawContTex, 0, nullptr, 0,
+			DX12HashContaminationMap | DX12HashContaminationUpdate, true);
+		DumpTask linkTask;
+		linkTask.sourceKind = DumpTaskSource::Descriptor;
+		linkTask.source = rawContTex;
+		linkTask.isTexture = true;
+		linkTask.captureFrameNumber = 3;
+		linkTask.binding.drawId = 7;
+		linkTask.binding.bindSpace = "graphics_cbv_srv_uav";
+		linkTask.binding.rangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+		linkTask.binding.shaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+		linkTask.binding.shaderRegister = 0;
+		linkTask.binding.descriptor.kind = DescriptorKind::SRV;
+		linkTask.binding.shaderInfo = fullInfo;
+		wchar_t perCallBuf[MAX_PATH]{};
+		DX12ResourceDumpNaming::BuildPerCallLinkName(
+			linkTask, DX12AnalysisOptions::Hold, true, 1, L"dds", perCallBuf, ARRAYSIZE(perCallBuf), 0xdeadbeefu);
+		const std::wstring perCallStr(perCallBuf);
+		H6Require(perCallStr.find(L"3.d000007-ps-t0-deadbeef=!MU!") != std::wstring::npos,
+			"H6f BuildPerCallLinkName uses event captureFrameNumber, resource hash, and =!MU! contamination tag");
+		DX12ForgetResourceHashContamination(rawContTex);
+
+		// 1b. determine_vb_count (ComputeMaxVertexCountFromIndexBytes) for R16_UINT and R32_UINT
+		const uint16_t ib16[] = { 0, 1, 2, 10, 11, 12 };
+		UINT vCount = 0;
+		H6Require(DX12ResourceDumpFileWriter::ComputeMaxVertexCountFromIndexBytes(
+				ib16, sizeof(ib16), DXGI_FORMAT_R16_UINT, 0, 3, 0, &vCount) && vCount == 3,
+			"H6f determine_vb_count R16_UINT subrange [0..2] -> 3 vertices");
+		H6Require(DX12ResourceDumpFileWriter::ComputeMaxVertexCountFromIndexBytes(
+				ib16, sizeof(ib16), DXGI_FORMAT_R16_UINT, 0, 6, 0, &vCount) && vCount == 13,
+			"H6f determine_vb_count R16_UINT full range -> 13 vertices");
+		const uint32_t ib32[] = { 5, 9, 4 };
+		H6Require(DX12ResourceDumpFileWriter::ComputeMaxVertexCountFromIndexBytes(
+				ib32, sizeof(ib32), DXGI_FORMAT_R32_UINT, 0, 3, 0, &vCount) && vCount == 10,
+			"H6f determine_vb_count R32_UINT -> 10 vertices");
+
+		// 1c. NTFS hardlink rotation + Windows .lnk shortcut fallback
+		const auto linkDir = dir / L"link_test";
+		const auto linkDedupe = linkDir / L"deduped";
+		std::filesystem::create_directories(linkDedupe, ec);
+		const auto dedupeTarget = linkDedupe / L"sample.buf";
+		WriteUtf8TextFile(dedupeTarget, "H6f-Link-Payload-12345");
+		const char *k1 = DX12ResourceDumpFileWriter::CreateDedupedFileLink(
+			(linkDir / L"link1.buf").native(), dedupeTarget.native(), false, 2, true);
+		const char *k2 = DX12ResourceDumpFileWriter::CreateDedupedFileLink(
+			(linkDir / L"link2.buf").native(), dedupeTarget.native(), false, 2, true);
+		const char *k3 = DX12ResourceDumpFileWriter::CreateDedupedFileLink(
+			(linkDir / L"link3.buf").native(), dedupeTarget.native(), false, 2, true);
+		H6Require(k1 && std::strcmp(k1, "hardlink") == 0, "H6f first deduped link creates hardlink");
+		H6Require(k2 && std::strcmp(k2, "hardlink_rotated") == 0, "H6f hardlink limit triggers in-place rotation");
+		H6Require(k3 && (std::strcmp(k3, "hardlink") == 0 || std::strcmp(k3, "hardlink_rotated") == 0),
+			"H6f post-rotation hardlink succeeds");
+		H6Require(readText(linkDir / L"link1.buf") == "H6f-Link-Payload-12345" &&
+			readText(linkDir / L"link2.buf") == "H6f-Link-Payload-12345" &&
+			readText(linkDir / L"link3.buf") == "H6f-Link-Payload-12345",
+			"H6f all pre- and post-rotation hardlinks retain exact file bytes");
+		const char *kShortcut = DX12ResourceDumpFileWriter::CreateDedupedFileLink(
+			(linkDir / L"shortcut_test.buf").native(), dedupeTarget.native(), false, 1020, false);
+		H6Require(kShortcut && std::strcmp(kShortcut, "shortcut") == 0 &&
+			std::filesystem::exists(linkDir / L"shortcut_test.buf.lnk"),
+			"H6f hardlink failure falls back to Windows .lnk shortcut");
+
+		// 1d. TEXTURE1D / TEXTURE3D .dsc + dump_on_unmap .dsc + declared PS SRV filter + F8 log.txt / ShaderUsage.txt / determine_vb_count
+		const char *vsSrc =
+			"struct VSIn { float4 pos : POSITION; };\n"
+			"float4 main(VSIn v) : SV_Position { return v.pos; }\n";
+		const char *psSrc =
+			"Texture2D<float4> tex0 : register(t0);\n"
+			"SamplerState smp0 : register(s0);\n"
+			"float4 main(float4 pos : SV_Position) : SV_Target { return tex0.Sample(smp0, float2(0.5, 0.5)); }\n";
+		ComPtr<ID3DBlob> vsBlob, psBlob, errBlob, rsBlob;
+		H6CheckHr(D3DCompile(vsSrc, std::strlen(vsSrc), nullptr, nullptr, nullptr, "main", "vs_5_0", 0, 0, &vsBlob, &errBlob),
+			"H6f compile FA VS");
+		H6CheckHr(D3DCompile(psSrc, std::strlen(psSrc), nullptr, nullptr, nullptr, "main", "ps_5_0", 0, 0, &psBlob, &errBlob),
+			"H6f compile FA PS (declares only t0)");
+
+		// Root sig exposes 2 SRVs (t0 and t1) in one table so we can prove undeclared t1 is skipped!
+		D3D12_DESCRIPTOR_RANGE srvRange{};
+		srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+		srvRange.NumDescriptors = 2;
+		srvRange.BaseShaderRegister = 0;
+		srvRange.RegisterSpace = 0;
+		D3D12_ROOT_PARAMETER rootParam{};
+		rootParam.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+		rootParam.DescriptorTable.NumDescriptorRanges = 1;
+		rootParam.DescriptorTable.pDescriptorRanges = &srvRange;
+		rootParam.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+		D3D12_STATIC_SAMPLER_DESC staticSmp{};
+		staticSmp.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+		staticSmp.AddressU = staticSmp.AddressV = staticSmp.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+		staticSmp.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+		D3D12_ROOT_SIGNATURE_DESC rsDesc{};
+		rsDesc.NumParameters = 1;
+		rsDesc.pParameters = &rootParam;
+		rsDesc.NumStaticSamplers = 1;
+		rsDesc.pStaticSamplers = &staticSmp;
+		rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+		H6CheckHr(D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, &errBlob), "H6f serialize FA RS");
+		ComPtr<ID3D12RootSignature> faRs;
+		H6CheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(),
+			IID_PPV_ARGS(&faRs)), "H6f create FA RS");
+
+		D3D12_INPUT_ELEMENT_DESC inputElems[1] = {};
+		inputElems[0].SemanticName = "POSITION";
+		inputElems[0].Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+		inputElems[0].InputSlotClass = D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA;
+		D3D12_GRAPHICS_PIPELINE_STATE_DESC psoDesc{};
+		psoDesc.pRootSignature = faRs.Get();
+		psoDesc.VS = { vsBlob->GetBufferPointer(), vsBlob->GetBufferSize() };
+		psoDesc.PS = { psBlob->GetBufferPointer(), psBlob->GetBufferSize() };
+		psoDesc.InputLayout = { inputElems, 1 };
+		psoDesc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+		psoDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+		psoDesc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+		psoDesc.SampleMask = UINT_MAX;
+		psoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+		psoDesc.NumRenderTargets = 1;
+		psoDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+		psoDesc.SampleDesc.Count = 1;
+		ComPtr<ID3D12PipelineState> faPso;
+		H6CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&faPso)), "H6f create FA PSO");
+
+		// Verify ShouldSkipUndeclaredPixelSrv directly on reflected PS hash
+		DX12PsoShaderInfo faPsoInfo{};
+		H6Require(DX12GetPipelineStateShaderInfo(static_cast<ID3D12PipelineState *>(DX12Wrapper::Unwrap(faPso.Get())), &faPsoInfo) &&
+			faPsoInfo.hasPS, "H6f FA PSO shader info recorded");
+		std::unordered_map<uint64_t, DX12ResourceDump::ShaderSrvDeclarationMask> srvCache;
+		DX12FrameResourceBinding bT0{};
+		bT0.drawId = 1;
+		bT0.bindSpace = "graphics_cbv_srv_uav";
+		bT0.rangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+		bT0.shaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+		bT0.shaderRegister = 0;
+		bT0.descriptor.kind = DescriptorKind::SRV;
+		bT0.shaderInfo = faPsoInfo;
+		DX12FrameResourceBinding bT1 = bT0;
+		bT1.shaderRegister = 1;
+		H6Require(!DX12ResourceDump::ShouldSkipUndeclaredPixelSrv(bT0, srvCache),
+			"H6f declared PS SRV slot t0 is NOT skipped");
+		H6Require(DX12ResourceDump::ShouldSkipUndeclaredPixelSrv(bT1, srvCache),
+			"H6f undeclared PS SRV slot t1 IS skipped via reflection");
+
+		// Verify TEXTURE1D and TEXTURE3D descriptions via DX12ResourceDumpIndexWriter
+		D3D12_HEAP_PROPERTIES defaultHeap{ D3D12_HEAP_TYPE_DEFAULT };
+		D3D12_RESOURCE_DESC tex1dDesc{};
+		tex1dDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE1D;
+		tex1dDesc.Width = 16;
+		tex1dDesc.Height = 1;
+		tex1dDesc.DepthOrArraySize = 1;
+		tex1dDesc.MipLevels = 1;
+		tex1dDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		tex1dDesc.SampleDesc.Count = 1;
+		ComPtr<ID3D12Resource> tex1d;
+		H6CheckHr(ctx.wrappedDevice->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &tex1dDesc,
+			D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&tex1d)), "H6f create Texture1D");
+
+		D3D12_RESOURCE_DESC tex3dDesc{};
+		tex3dDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+		tex3dDesc.Width = 4;
+		tex3dDesc.Height = 4;
+		tex3dDesc.DepthOrArraySize = 4;
+		tex3dDesc.MipLevels = 1;
+		tex3dDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		tex3dDesc.SampleDesc.Count = 1;
+		ComPtr<ID3D12Resource> tex3d;
+		H6CheckHr(ctx.wrappedDevice->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &tex3dDesc,
+			D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&tex3d)), "H6f create Texture3D");
+
+		const auto dscDir = dir / L"dsc_1d_3d";
+		std::filesystem::create_directories(dscDir, ec);
+		DX12AnalysisOptions::Selection dscSel{};
+		dscSel.settings.options = DX12AnalysisOptions::DefaultOptions | DX12AnalysisOptions::Description;
+		DX12ResourceDumpIndexWriter dscWriter(dscDir.c_str(), 0, dscSel);
+		auto makeTexDescTask = [&](ID3D12Resource *res, const D3D12_RESOURCE_DESC &desc) {
+			DumpTask t;
+			t.sourceKind = DumpTaskSource::Output;
+			t.isTexture = true;
+			t.desc = desc;
+			t.binding.bindSpace = "output";
+			t.binding.descriptor.kind = DescriptorKind::RTV;
+			ID3D12Resource *raw = DX12WrapperRuntimeUtils::UnwrapResource(res);
+			t.binding.descriptor.resource = raw;
+			t.binding.descriptor.hasResourceDesc = true;
+			t.binding.descriptor.resourceDesc = desc;
+			auto cap = std::make_shared<DX12OutputDescriptor>();
+			cap->tracked = true;
+			cap->descriptor = t.binding.descriptor;
+			raw->AddRef();
+			cap->retainedResource.reset(raw, [](ID3D12Resource *r) {
+				if (r)
+					r->Release();
+			});
+			t.outputBinding.kind = DescriptorKind::RTV;
+			t.outputBinding.captured = cap;
+			return t;
+		};
+		const wchar_t *dsc1d = dscWriter.Description(makeTexDescTask(tex1d.Get(), tex1dDesc), tex1dDesc);
+		const wchar_t *dsc3d = dscWriter.Description(makeTexDescTask(tex3d.Get(), tex3dDesc), tex3dDesc);
+		H6Require(dsc1d && std::wstring(dsc1d).starts_with(L"texture1d-") &&
+			readText(dscDir / dsc1d).find("type=Texture1D") != std::string::npos,
+			"H6f DX12ResourceDumpIndexWriter emits Texture1D .dsc");
+		H6Require(dsc3d && std::wstring(dsc3d).starts_with(L"texture3d-") &&
+			readText(dscDir / dsc3d).find("type=Texture3D") != std::string::npos,
+			"H6f DX12ResourceDumpIndexWriter emits Texture3D .dsc");
+
+		// End-to-end real WARP F8 Frame Analysis capture!
+		// Create 32-vertex VB + IB referencing ONLY vertices 0..3 -> determine_vb_count must trim VB .txt to 4 vertices!
+		std::vector<float> vbVerts(32 * 4, 0.0f);
+		vbVerts[0] = -0.5f; vbVerts[1] = -0.5f; vbVerts[3] = 1.0f;
+		vbVerts[4] = 0.0f;  vbVerts[5] = 0.5f;  vbVerts[7] = 1.0f;
+		vbVerts[8] = 0.5f;  vbVerts[9] = -0.5f; vbVerts[11] = 1.0f;
+		vbVerts[12] = 0.25f; vbVerts[13] = 0.25f; vbVerts[15] = 1.0f;
+		for (size_t v = 4; v < 32; ++v) {
+			vbVerts[v * 4 + 0] = 99.0f;
+			vbVerts[v * 4 + 3] = 1.0f;
+		}
+		const std::array<uint16_t, 6> ibIndices = { 0, 1, 2, 1, 2, 3 };
+		auto vbRes = CreateH6UploadBuffer(ctx.wrappedDevice.Get(), vbVerts.size() * sizeof(float), vbVerts.data());
+		auto ibRes = CreateH6UploadBuffer(ctx.wrappedDevice.Get(), sizeof(ibIndices), ibIndices.data());
+		auto rtTex = CreateH6Texture2D(ctx.wrappedDevice.Get(), 4, 4, DXGI_FORMAT_R8G8B8A8_UNORM,
+			D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+		auto srvTex0 = CreateH6Texture2D(ctx.wrappedDevice.Get(), 4, 4, DXGI_FORMAT_R8G8B8A8_UNORM,
+			D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+		auto srvTex1 = CreateH6Texture2D(ctx.wrappedDevice.Get(), 8, 8, DXGI_FORMAT_R8G8B8A8_UNORM,
+			D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+
+		D3D12_DESCRIPTOR_HEAP_DESC srvHeapDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+		ComPtr<ID3D12DescriptorHeap> srvHeap;
+		H6CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&srvHeapDesc, IID_PPV_ARGS(&srvHeap)), "H6f create SRV heap");
+		const UINT inc = ctx.wrappedDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+		D3D12_CPU_DESCRIPTOR_HANDLE srvCpu = srvHeap->GetCPUDescriptorHandleForHeapStart();
+		ctx.wrappedDevice->CreateShaderResourceView(srvTex0.Get(), nullptr, srvCpu);
+		srvCpu.ptr += inc;
+		ctx.wrappedDevice->CreateShaderResourceView(srvTex1.Get(), nullptr, srvCpu);
+
+		D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+		ComPtr<ID3D12DescriptorHeap> rtvHeap;
+		H6CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHeapDesc, IID_PPV_ARGS(&rtvHeap)), "H6f create RTV heap");
+		const auto rtvCpu = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+		ctx.wrappedDevice->CreateRenderTargetView(rtTex.Get(), nullptr, rtvCpu);
+
+		loadIni(
+			"[Rendering]\n"
+			"override_directory = " + shaderFixesDir.string() + "\n"
+			"dump_usage = 1\n"
+			"[Hunting]\n"
+			"hunting = 1\n"
+			"analyse_options = dump_tex dump_vb dump_ib dump_rt desc dds buf txt\n");
+
+		DX12ClearShaderRuntimeUsage();
+		// Record an extra contaminated resource summary to verify orig_hash + hash_contaminated in ShaderUsage.txt!
+		D3D12_RESOURCE_DESC fakeCopyDesc{};
+		fakeCopyDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+		fakeCopyDesc.Width = 256;
+		DX12RecordResourceUsageSummary("CopySource", 0xCAFEBABEu, 0x11223344u, true, fakeCopyDesc);
+
+		const auto faDir = dir / L"FrameAnalysis-h6f";
+		wchar_t faDirBuf[MAX_PATH]{};
+		UINT64 faSession = 0;
+		H6Require(DX12FrameAnalysisState::BeginAtDirectoryForAudit(faDir.c_str()), "H6f begin audit FA dir");
+		DX12FrameAnalysis::RequestCapture();
+		DX12FrameAnalysis::BeginCapture();
+		H6Require(DX12FrameAnalysisState::GetPath(faDirBuf, ARRAYSIZE(faDirBuf), &faSession), "H6f F8 capture dir active");
+		DX12CaptureLedger::BeginCapture(faSession);
+		const UINT64 ledgerId = DX12CaptureLedger::CurrentCaptureSessionId();
+
+		// Also exercise WriteImmediateUpdateBuffer with Description -> must emit .dsc!
+		const uint32_t immBuf[4] = { 1, 2, 3, 4 };
+		H6Require(DX12FrameAnalysis::WriteImmediateUpdateBuffer(L"unmap", vbRes.Get(), immBuf, sizeof(immBuf),
+			DX12AnalysisOptions::Binary | DX12AnalysisOptions::Description),
+			"H6f WriteImmediateUpdateBuffer with Description succeeds");
+		bool sawImmediateDsc = false;
+		for (const auto &entry : std::filesystem::directory_iterator(faDir)) {
+			const auto fn = entry.path().filename().wstring();
+			if (fn.find(L"unmap-") != std::wstring::npos && fn.ends_with(L".dsc"))
+				sawImmediateDsc = true;
+		}
+		H6Require(sawImmediateDsc, "H6f dump_on_unmap emits companion .dsc when Description option is set");
+
+		// Execute real WARP indexed draw while F8 capture is active
+		ctx.Reset();
+		D3D12_VIEWPORT vp{ 0, 0, 4, 4, 0, 1 };
+		D3D12_RECT sc{ 0, 0, 4, 4 };
+		ctx.list->OMSetRenderTargets(1, &rtvCpu, FALSE, nullptr);
+		ctx.list->RSSetViewports(1, &vp);
+		ctx.list->RSSetScissorRects(1, &sc);
+		ID3D12DescriptorHeap *heaps[1] = { srvHeap.Get() };
+		ctx.list->SetDescriptorHeaps(1, heaps);
+		ctx.list->SetGraphicsRootSignature(faRs.Get());
+		ctx.list->SetGraphicsRootDescriptorTable(0, srvHeap->GetGPUDescriptorHandleForHeapStart());
+		ctx.list->SetPipelineState(faPso.Get());
+		const D3D12_VERTEX_BUFFER_VIEW vbv{ vbRes->GetGPUVirtualAddress(), static_cast<UINT>(vbVerts.size() * sizeof(float)), 16 };
+		const D3D12_INDEX_BUFFER_VIEW ibv{ ibRes->GetGPUVirtualAddress(), sizeof(ibIndices), DXGI_FORMAT_R16_UINT };
+		ctx.list->IASetVertexBuffers(0, 1, &vbv);
+		ctx.list->IASetIndexBuffer(&ibv);
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->DrawIndexedInstanced(6, 1, 0, 0, 0);
+		ctx.ExecuteAndWait();
+		DX12BindingTracker::DrainPendingEvents("h6f_fa");
+		DX12CaptureLedger::EndCapture(ledgerId, faSession);
+		DX12DumpFrameAnalysis(faSession);
+		DX12FrameAnalysis::EndCapture(faSession);
+		DX12FrameAnalysis::End(faSession);
+		DX12CaptureLedger::Clear(ledgerId);
+
+		// Verify companion human-readable FrameAnalysis-*/log.txt
+		const std::string faLogTxt = readText(faDir / L"log.txt");
+		H6Require(faLogTxt.find("3DMigoto DX12 Frame Analysis Log") != std::string::npos &&
+			faLogTxt.find("--- Dump Timing Summary ---") != std::string::npos &&
+			faLogTxt.find("dhash=") != std::string::npos,
+			"H6f F8 writes companion human-readable log.txt with dhash and timing summary");
+
+		// Verify FrameAnalysis-*/ShaderUsage.txt with 5 resource summary sections + orig_hash + hash_contaminated
+		const std::string faUsageTxt = readText(faDir / L"ShaderUsage.txt");
+		H6Require(faUsageTxt.find("<PixelShader") != std::string::npos &&
+			faUsageTxt.find("<Register hash=") != std::string::npos &&
+			faUsageTxt.find("<RenderTarget hash=") != std::string::npos &&
+			faUsageTxt.find("<CopySource hash=\"cafebabe\" orig_hash=\"11223344\" hash_contaminated=\"true\"") != std::string::npos,
+			"H6f F8 writes FrameAnalysis-*/ShaderUsage.txt with resource summaries, orig_hash, and hash_contaminated");
+
+		// Verify per-call links emitted by default + .dsc linked + undeclared ps-t1 skipped + VB .txt trimmed to 4 vertices!
+		bool sawPerCallT0 = false, sawPerCallT1 = false, sawPerCallDsc = false, sawTrimmedVb = false;
+		for (const auto &entry : std::filesystem::directory_iterator(faDir)) {
+			if (!entry.is_regular_file())
+				continue;
+			const std::wstring fn = entry.path().filename().wstring();
+			if (fn.find(L"-ps-t0-") != std::wstring::npos && fn.ends_with(L".dds"))
+				sawPerCallT0 = true;
+			if (fn.find(L"-ps-t1-") != std::wstring::npos)
+				sawPerCallT1 = true;
+			if (fn.find(L"-ps-t0-") != std::wstring::npos && fn.ends_with(L".dsc"))
+				sawPerCallDsc = true;
+			if (fn.find(L"-vb0-") != std::wstring::npos && fn.ends_with(L".txt")) {
+				const std::string vbTxt = readText(entry.path());
+				if (vbTxt.find("vb0[3]+000 POSITION:") != std::string::npos &&
+					vbTxt.find("vb0[4]+000 POSITION:") == std::string::npos) {
+					sawTrimmedVb = true;
+				}
+			}
+		}
+		H6Require(sawPerCallT0, "H6f F8 emits per-call link for declared ps-t0 by default");
+		H6Require(!sawPerCallT1, "H6f F8 filters out undeclared ps-t1 via shader reflection");
+		H6Require(sawPerCallDsc, "H6f F8 links .dsc description files alongside per-call dumps");
+		H6Require(sawTrimmedVb, "H6f F8 determine_vb_count trims 32-vertex VB text dump to 4 IB-referenced vertices");
+
+		std::filesystem::remove_all(faDir, ec);
+		ctx.DumpDebugMessages();
+		H6Require(ctx.debugErrorCount == 0, "H6f Part 1 zero D3D12 debug layer errors");
+	}
+
+	// =========================================================================
+	// Part 2: Hunting Parity (hlsl+asm no-conflict + Original ASM + live reload,
+	//         clipboard-only touch, draw-correlated Mark* co-occurrences,
+	//         ShaderRegex OSD infoText & unlink, eager reload_fixes compile errors)
+	// =========================================================================
+	{
+		const char *vsSrcA = "float4 main(uint id : SV_VertexID) : SV_Position { return float4(0.1, 0.2, 0.0, 1.0); }";
+		const char *vsSrcB = "float4 main(uint id : SV_VertexID) : SV_Position { return float4(-0.1, -0.2, 0.0, 1.0); }";
+		const char *psSrcA = "float4 main() : SV_Target { return float4(0.25, 0.5, 0.75, 1.0); }";
+		const char *psSrcB = "float4 main() : SV_Target { return float4(0.75, 0.25, 0.5, 1.0); }";
+		ComPtr<ID3DBlob> vsA, vsB, psA, psB, err, rsBlob;
+		H6CheckHr(D3DCompile(vsSrcA, std::strlen(vsSrcA), nullptr, nullptr, nullptr, "main", "vs_5_0", 0, 0, &vsA, &err), "H6f compile vsA");
+		H6CheckHr(D3DCompile(vsSrcB, std::strlen(vsSrcB), nullptr, nullptr, nullptr, "main", "vs_5_0", 0, 0, &vsB, &err), "H6f compile vsB");
+		H6CheckHr(D3DCompile(psSrcA, std::strlen(psSrcA), nullptr, nullptr, nullptr, "main", "ps_5_0", 0, 0, &psA, &err), "H6f compile psA");
+		H6CheckHr(D3DCompile(psSrcB, std::strlen(psSrcB), nullptr, nullptr, nullptr, "main", "ps_5_0", 0, 0, &psB, &err), "H6f compile psB");
+		const UINT64 vsAHash = DX12ModHashShaderBytecode(vsA->GetBufferPointer(), vsA->GetBufferSize());
+		const UINT64 psAHash = DX12ModHashShaderBytecode(psA->GetBufferPointer(), psA->GetBufferSize());
+		const UINT64 psBHash = DX12ModHashShaderBytecode(psB->GetBufferPointer(), psB->GetBufferSize());
+
+		D3D12_ROOT_SIGNATURE_DESC emptyRsDesc{};
+		H6CheckHr(D3D12SerializeRootSignature(&emptyRsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, &err), "H6f serialize hunt RS");
+		ComPtr<ID3D12RootSignature> huntRs;
+		H6CheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(),
+			IID_PPV_ARGS(&huntRs)), "H6f create hunt RS");
+		auto makePso = [&](ID3DBlob *v, ID3DBlob *p) {
+			D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+			pd.pRootSignature = huntRs.Get();
+			pd.VS = { v->GetBufferPointer(), v->GetBufferSize() };
+			pd.PS = { p->GetBufferPointer(), p->GetBufferSize() };
+			pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+			pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+			pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+			pd.SampleMask = UINT_MAX;
+			pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+			pd.NumRenderTargets = 1;
+			pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+			pd.SampleDesc.Count = 1;
+			ComPtr<ID3D12PipelineState> out;
+			H6CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&out)), "H6f create hunt PSO");
+			return out;
+		};
+		auto psoA = makePso(vsA.Get(), psA.Get());
+		auto psoB = makePso(vsB.Get(), psB.Get());
+		const std::array<uint16_t, 3> ibAData = { 0, 1, 2 };
+		const std::array<uint16_t, 6> ibBData = { 0, 1, 2, 2, 1, 0 };
+		auto ibA = CreateH6UploadBuffer(ctx.wrappedDevice.Get(), 64, ibAData.data());
+		auto ibB = CreateH6UploadBuffer(ctx.wrappedDevice.Get(), 128, ibBData.data());
+		const uint32_t ibAHash = DX12HashIaBufferContentView(ibA->GetGPUVirtualAddress(), 64, 0, DXGI_FORMAT_R16_UINT, 0);
+		const uint32_t ibBHash = DX12HashIaBufferContentView(ibB->GetGPUVirtualAddress(), 128, 0, DXGI_FORMAT_R16_UINT, 0);
+		H6Require(ibAHash != ibBHash, "H6f distinct IB hashes for co-occurrence test");
+
+		// 2a. Draw-correlated co-occurrences: Draw 1 = (vsA, psA, ibA), Draw 2 = (vsB, psB, ibB)
+		std::filesystem::remove_all(shaderFixesDir, ec);
+		std::filesystem::create_directories(shaderFixesDir, ec);
+		loadIni(
+			"[Rendering]\n"
+			"override_directory = " + shaderFixesDir.string() + "\n"
+			"[Hunting]\n"
+			"hunting = 1\n"
+			"marking_actions = clipboard hlsl asm\n"
+			"[ShaderRegexH6fOsd]\n"
+			"shader_model = ps_5_0\n"
+			"[ShaderRegexH6fOsd.Pattern]\n"
+			"mov (o0\\.xyzw), l\\(0\\.750000,0\\.250000,0\\.500000,1\\.000000\\)\n"
+			"[ShaderRegexH6fOsd.Pattern.Replace]\n"
+			"mov $1, l(0.900000,0.100000,0.200000,1.000000)\n");
+
+		auto rt = CreateH6Texture2D(ctx.wrappedDevice.Get(), 4, 4, DXGI_FORMAT_R8G8B8A8_UNORM,
+			D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+		D3D12_DESCRIPTOR_HEAP_DESC rhDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+		ComPtr<ID3D12DescriptorHeap> rHeap;
+		H6CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rhDesc, IID_PPV_ARGS(&rHeap)), "H6f hunt rtv heap");
+		const auto rCpu = rHeap->GetCPUDescriptorHandleForHeapStart();
+		ctx.wrappedDevice->CreateRenderTargetView(rt.Get(), nullptr, rCpu);
+
+		DX12HuntResetSelection();
+		DX12HuntNextVS();
+		DX12HuntNextPS();
+		DX12HuntNextIB();
+		ctx.Reset();
+		D3D12_VIEWPORT vp{ 0, 0, 4, 4, 0, 1 };
+		D3D12_RECT sc{ 0, 0, 4, 4 };
+		ctx.list->OMSetRenderTargets(1, &rCpu, FALSE, nullptr);
+		ctx.list->RSSetViewports(1, &vp);
+		ctx.list->RSSetScissorRects(1, &sc);
+		ctx.list->SetGraphicsRootSignature(huntRs.Get());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+		// Draw 1: psoA + ibA
+		const D3D12_INDEX_BUFFER_VIEW ibvA{ ibA->GetGPUVirtualAddress(), 64, DXGI_FORMAT_R16_UINT };
+		ctx.list->SetPipelineState(psoA.Get());
+		ctx.list->IASetIndexBuffer(&ibvA);
+		ctx.list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+
+		// Draw 2: psoB + ibB (also triggers ShaderRegexH6fOsd match on psB!)
+		const D3D12_INDEX_BUFFER_VIEW ibvB{ ibB->GetGPUVirtualAddress(), 128, DXGI_FORMAT_R16_UINT };
+		ctx.list->SetPipelineState(psoB.Get());
+		ctx.list->IASetIndexBuffer(&ibvB);
+		ctx.list->DrawIndexedInstanced(6, 1, 0, 0, 0);
+		ctx.ExecuteAndWait();
+		DX12HuntOnPresent();
+
+		// Select vsA explicitly
+		const std::string vsAHex = hex64(vsAHash);
+		const std::wstring vsAHexW(vsAHex.begin(), vsAHex.end());
+		for (int s = 0; s < 4; ++s) {
+			wchar_t buf[2048]{};
+			DX12HuntComposeOverlayText(buf, ARRAYSIZE(buf));
+			if (std::wstring(buf).find(vsAHexW) != std::wstring::npos)
+				break;
+			DX12HuntNextVS();
+		}
+		DX12HuntCopySelectedHash(HuntCopyTarget::VS);
+		const std::string markLog = DX12HuntGetLastMarkLog();
+		char ibAHex[16], ibBHex[16];
+		std::snprintf(ibAHex, sizeof(ibAHex), "%08x", ibAHash);
+		std::snprintf(ibBHex, sizeof(ibBHex), "%08x", ibBHash);
+		H6Require(markLog.find(hex64(psAHash)) != std::string::npos &&
+			markLog.find(hex64(psBHash)) == std::string::npos,
+			"H6f Mark VS logs only draw-correlated peer psA (excludes unrelated psB)");
+		H6Require(markLog.find(ibAHex) != std::string::npos &&
+			markLog.find(ibBHex) == std::string::npos,
+			"H6f Mark VS logs only draw-correlated ibA (excludes unrelated ibB)");
+
+		// Verify marking_actions = hlsl asm wrote ONLY _replace.txt (with Original ASM) and NO conflicting .txt
+		const auto vsAReplace = shaderFixesDir / (vsAHex + "-vs_replace.txt");
+		const auto vsAAsm = shaderFixesDir / (vsAHex + "-vs.txt");
+		H6Require(std::filesystem::exists(vsAReplace) && !std::filesystem::exists(vsAAsm),
+			"H6f marking_actions=hlsl asm writes only _replace.txt when HLSL compiles cleanly");
+		H6Require(readText(vsAReplace).find("Original ASM") != std::string::npos,
+			"H6f marking_actions=hlsl includes Original ASM comment block");
+
+		// 2b. Clipboard-only mark still touches already-dumped .txt mtime
+		SYSTEMTIME oldSys{};
+		oldSys.wYear = 2020; oldSys.wMonth = 1; oldSys.wDay = 1;
+		FILETIME oldFt{};
+		H6Require(SystemTimeToFileTime(&oldSys, &oldFt) != 0, "H6f build 2020 FILETIME");
+		{
+			HANDLE fh = CreateFileW(vsAReplace.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+				nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+			H6Require(fh != INVALID_HANDLE_VALUE && SetFileTime(fh, nullptr, nullptr, &oldFt) != 0, "H6f age vsAReplace");
+			CloseHandle(fh);
+		}
+		DX12HuntSetMarkingActions(DX12HuntMarkingAction::Clipboard);
+		DX12HuntCopySelectedHash(HuntCopyTarget::VS);
+		WIN32_FILE_ATTRIBUTE_DATA touchedAttr{};
+		H6Require(GetFileAttributesExW(vsAReplace.c_str(), GetFileExInfoStandard, &touchedAttr) != 0 &&
+			CompareFileTime(&touchedAttr.ftLastWriteTime, &oldFt) > 0,
+			"H6f clipboard-only Mark* still touches existing ShaderFix mtime");
+
+		// 2c. Hunting OSD shows ShaderRegex header for psB AND non-// first line for vsA
+		WriteUtf8TextFile(vsAReplace, "cbuffer NonCommentFirstLine : register(b0) { float4 c; };\nfloat4 main() : SV_Position { return c; }\n");
+		DX12HuntClearShaderInfoCache();
+		const std::string psBHex = hex64(psBHash);
+		const std::wstring psBHexW(psBHex.begin(), psBHex.end());
+		for (int s = 0; s < 4; ++s) {
+			wchar_t buf[2048]{};
+			DX12HuntComposeOverlayText(buf, ARRAYSIZE(buf));
+			if (std::wstring(buf).find(psBHexW) != std::wstring::npos)
+				break;
+			DX12HuntNextPS();
+		}
+		wchar_t osdBuf[2048]{};
+		DX12HuntComposeOverlayText(osdBuf, ARRAYSIZE(osdBuf));
+		const std::wstring osdStr(osdBuf);
+		H6Require(osdStr.find(L"VS: cbuffer NonCommentFirstLine") != std::wstring::npos,
+			"H6f Hunting OSD displays non-// first line of ShaderFixes file");
+		H6Require(osdStr.find(L"PS: ShaderRegex: ShaderRegexH6fOsd") != std::wstring::npos,
+			"H6f Hunting OSD displays matched ShaderRegex group infoText");
+
+		// 2d. marking_actions = regex dumps with // MANUALLY DUMPED header & unlinks ShaderRegex
+		DX12HuntSetMarkingActions(DX12HuntMarkingAction::Regex | DX12HuntMarkingAction::Clipboard);
+		DX12HuntCopySelectedHash(HuntCopyTarget::PS);
+		const auto psBRegexDump = shaderFixesDir / (psBHex + "-ps.txt");
+		H6Require(std::filesystem::exists(psBRegexDump), "H6f marking_actions=regex writes patched ps.txt");
+		H6Require(readText(psBRegexDump).find("// MANUALLY DUMPED") != std::string::npos,
+			"H6f marking_actions=regex prepends // MANUALLY DUMPED header");
+		std::wstring postUnlinkInfo;
+		H6Require(!DX12ModLookupShaderRegexInfoText(psBHash, &postUnlinkInfo),
+			"H6f dumping marked shader unlinks active ShaderRegex for that hash");
+
+		// 2e. Eager reload_fixes compile validation surfaces broken HLSL immediately to overlay
+		DX12OverlayStatusState::ClearNotices();
+		const auto brokenPath = shaderFixesDir / (hex64(psAHash) + "-ps_replace.txt");
+		WriteUtf8TextFile(brokenPath, "float4 main() : SV_Target { return THIS_IS_A_SYNTAX_ERROR; }\n");
+		const bool reloadOk = DX12ModReloadShaderFixesOnly(false);
+		H6Require(!reloadOk, "H6f DX12ModReloadShaderFixesOnly detects syntax error eagerly");
+		std::vector<DX12OverlayNotice> errNotices;
+		H6Require(DX12OverlayStatusState::CollectActiveNotices(errNotices) && !errNotices.empty() &&
+			errNotices.front().severity == DX12OverlayNoticeSeverity::Dire,
+			"H6f eager reload_fixes compile error posts Dire overlay notice immediately");
+		std::filesystem::remove(brokenPath, ec);
+		ctx.DumpDebugMessages();
+		H6Require(ctx.debugErrorCount == 0, "H6f Part 2 zero D3D12 debug layer errors");
+	}
+
+	ComPtr<IDXGISwapChain1> sharedSwapChain;
+
+	// =========================================================================
+	// Part 3: Overlay Severity Priority + Word-Wrap/Monospace + Profiling CTO_WARNING
+	// =========================================================================
+	{
+		// 3a. 5-level severity priority: 12 Info notices must NEVER evict Dire/Warning/WarningMonospace
+		DX12OverlayStatusState::SetShowWarnings(true);
+		DX12OverlayStatusState::ClearNotices();
+		DX12OverlayStatusState::PostNotice(DX12OverlayNoticeSeverity::Dire, L"H6f Critical Dire Error", 20000);
+		DX12OverlayStatusState::PostNotice(DX12OverlayNoticeSeverity::Warning, L"H6f Important Warning", 10000);
+		DX12OverlayStatusState::PostNotice(DX12OverlayNoticeSeverity::WarningMonospace,
+			L"H6f Monospace Warning Line With Enough Words To Wrap Cleanly On A 256px SwapChain", 10000);
+		for (int i = 0; i < 12; ++i) {
+			const std::wstring info = L"H6f Info Flood #" + std::to_wstring(i);
+			DX12OverlayStatusState::PostNotice(DX12OverlayNoticeSeverity::Info, info.c_str(), 2000);
+		}
+		std::vector<DX12OverlayNotice> prioritized;
+		H6Require(DX12OverlayStatusState::CollectActiveNotices(prioritized, 500000ULL) &&
+			prioritized.size() == DX12OverlayStatusState::kMaxNotices,
+			"H6f prioritized overlay collects up to 10 active notices");
+		H6Require(prioritized[0].severity == DX12OverlayNoticeSeverity::Dire &&
+			prioritized[1].severity == DX12OverlayNoticeSeverity::Warning &&
+			prioritized[2].severity == DX12OverlayNoticeSeverity::WarningMonospace &&
+			prioritized[2].monospace &&
+			prioritized[3].severity == DX12OverlayNoticeSeverity::Info,
+			"H6f severity queues prevent Info flood from evicting Dire/Warning/WarningMonospace");
+
+		// 3b. Real WARP native overlay render exercising wrapped monospace notice + hunting marking_mode bar
+		DX12HuntSetMarkingMode(DX12HuntMarkingMode::Pink);
+		ComPtr<IDXGIFactory4> wrappedFactory = factory;
+		void *fPtr = wrappedFactory.Detach();
+		H6Require(DX12Wrapper::WrapDXGIFactoryResult(__uuidof(IDXGIFactory4), &fPtr), "H6f wrap factory for overlay");
+		wrappedFactory.Attach(static_cast<IDXGIFactory4 *>(fPtr));
+		DXGI_SWAP_CHAIN_DESC1 scDesc{};
+		scDesc.Width = 256;
+		scDesc.Height = 256;
+		scDesc.BufferCount = 2;
+		scDesc.SampleDesc.Count = 1;
+		scDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+		scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+		ComPtr<IDXGISwapChain1> sc;
+		H6CheckHr(wrappedFactory->CreateSwapChainForComposition(ctx.queue.Get(), &scDesc, nullptr, &sc),
+			"H6f create overlay composition swapchain");
+		H6CheckHr(sc->Present(0, 0), "H6f Present renders wrapped monospace notice and hunting mode banner");
+		ctx.WaitIdle();
+		sharedSwapChain = sc;
+		DX12OverlayStatusState::ClearNotices();
+
+		// 3c. Profiling Mode::CtoWarning + cycle skip when empty + Mod op summary counters
+		DX12ProfilingHud::ClearCtoWarnings();
+		DX12ProfilingHud::ResetModSummary();
+		DX12ProfilingHud::SetMode(DX12ProfilingHud::Mode::TopCommands);
+		DX12ProfilingHud::CycleMode();
+		H6Require(DX12ProfilingHud::GetMode() == DX12ProfilingHud::Mode::Off,
+			"H6f CycleMode skips CtoWarning when no CTO warnings exist");
+
+		loadIni(
+			"[Constants]\n"
+			"global $h6f_cto = 0\n"
+			"[TextureOverrideH6fCto]\n"
+			"hash = 12345678\n"
+			"post $h6f_cto = 1\n");
+		H6Require(DX12ProfilingHud::HasCtoWarnings(),
+			"H6f post action in [TextureOverride*] populates CTO warnings");
+		DX12ProfilingHud::SetMode(DX12ProfilingHud::Mode::TopCommands);
+		DX12ProfilingHud::CycleMode();
+		H6Require(DX12ProfilingHud::GetMode() == DX12ProfilingHud::Mode::CtoWarning,
+			"H6f CycleMode visits CtoWarning when CTO warnings are present");
+		DX12ProfilingHud::AddModOpShaderOverride(5);
+		DX12ProfilingHud::AddModOpTextureOverride(3);
+		DX12ProfilingHud::AddModOpCustomShader(2);
+		DX12ProfilingWindow win{};
+		win.frames = 60;
+		win.frameIntervalUs = 1000000;
+		char profBuf[DX12ProfilingHud::kTextBytes]{};
+		const size_t ctoLen = DX12ProfilingText::Format(
+			profBuf, sizeof(profBuf), DX12ProfilingHud::Mode::CtoWarning, win, nullptr, 0);
+		const std::string ctoText(profBuf, ctoLen);
+		H6Require(ctoText.find("CTO Warning") != std::string::npos &&
+			ctoText.find("TextureOverrideH6fCto") != std::string::npos &&
+			ctoText.find("shader_overrides=5") != std::string::npos &&
+			ctoText.find("texture_overrides=3") != std::string::npos,
+			"H6f CtoWarning page formats CTO offending lines and Mod operation summary");
+		DX12ProfilingHud::SetMode(DX12ProfilingHud::Mode::Off);
+		ctx.DumpDebugMessages();
+		H6Require(ctx.debugErrorCount == 0, "H6f Part 3 zero D3D12 debug layer errors");
+	}
+
+	// =========================================================================
+	// Part 4: MCP Parity (KEY show_original press/release/tap, HUNT pagination,
+	//         SHADER_BYTES chunked download, CUSTOM GPU staging readback,
+	//         TRACE_ARM filters + stack_symbols, TEXTURE_DHASH multi-slot + IB)
+	// =========================================================================
+	{
+		// 4a. KEY show_original press/release/tap
+		DX12HuntSetShowOriginal(false);
+		const std::string soPress = DX12Mcp::DispatchForAudit("KEY\tshow_original\tpress\t0\t0");
+		H6Require(DX12HuntIsShowingOriginal() && soPress.find("\"show_original\":true") != std::string::npos,
+			"H6f MCP KEY show_original press enables ShowOriginal");
+		const std::string soRelease = DX12Mcp::DispatchForAudit("KEY\tshow_original\trelease\t0\t0");
+		H6Require(!DX12HuntIsShowingOriginal() && soRelease.find("\"show_original\":false") != std::string::npos,
+			"H6f MCP KEY show_original release disables ShowOriginal");
+		const std::string soTapOn = DX12Mcp::DispatchForAudit("KEY\tshow_original\ttap\t0\t0");
+		H6Require(DX12HuntIsShowingOriginal() && soTapOn.find("\"show_original\":true") != std::string::npos,
+			"H6f MCP KEY show_original tap toggles on");
+		const std::string soTapOff = DX12Mcp::DispatchForAudit("KEY\tshow_original\ttap\t0\t0");
+		H6Require(!DX12HuntIsShowingOriginal() && soTapOff.find("\"show_original\":false") != std::string::npos,
+			"H6f MCP KEY show_original tap toggles off");
+
+		// 4b. Structured paginated HUNT <target> <offset>
+		const std::string huntVs = DX12Mcp::DispatchForAudit("HUNT\tvs\t0");
+		H6Require(huntVs.find("\"target\":\"vs\"") != std::string::npos &&
+			huntVs.find("\"items\":[") != std::string::npos &&
+			huntVs.find("\"selected_index\":") != std::string::npos &&
+			huntVs.find("\"next_offset\":") != std::string::npos,
+			"H6f MCP HUNT vs 0 returns structured paginated JSON");
+		const std::string huntBad = DX12Mcp::DispatchForAudit("HUNT\tinvalid_target\t0");
+		H6Require(huntBad.find("\"error\"") != std::string::npos, "H6f MCP HUNT rejects unknown target");
+
+		// 4c. Chunked SHADER_BYTES full bytecode download
+		const std::string shaderMeta = DX12Mcp::DispatchForAudit("SHADER\t1");
+		const auto bytesPos = shaderMeta.find("\"bytes\":");
+		H6Require(bytesPos != std::string::npos, "H6f MCP SHADER 1 reports total byte size");
+		const size_t totalShaderBytes = std::strtoull(shaderMeta.c_str() + bytesPos + 8, nullptr, 10);
+		H6Require(totalShaderBytes >= 32, "H6f MCP SHADER 1 has non-empty bytecode");
+		std::string fullStreamed;
+		for (size_t off = 0; off < totalShaderBytes; off += 64) {
+			const size_t chunkLen = (std::min)(size_t{ 64 }, totalShaderBytes - off);
+			const std::string chunk = DX12Mcp::DispatchForAudit(
+				"SHADER_BYTES\t1\t" + std::to_string(off) + "\t" + std::to_string(chunkLen));
+			H6Require(chunk.size() == chunkLen + 1 && chunk[0] == 'B',
+				"H6f MCP SHADER_BYTES returns exact binary chunk");
+			fullStreamed.append(chunk.data() + 1, chunkLen);
+		}
+		H6Require(fullStreamed.size() == totalShaderBytes && fullStreamed.substr(0, 4) == "DXBC",
+			"H6f MCP SHADER_BYTES reconstructs full DXBC bytecode without truncation");
+
+		// 4d. CUSTOM GPU staging readback fallback on a real DEFAULT-heap UAV buffer (absent from CPU cache!)
+		const char *csWriteSrc =
+			"RWStructuredBuffer<uint> outBuf : register(u0);\n"
+			"[numthreads(4, 1, 1)]\n"
+			"void main(uint3 id : SV_DispatchThreadID) {\n"
+			"    outBuf[id.x] = 0xA0B0C0D0u + id.x;\n"
+			"}\n";
+		const auto csFile = dir / L"h6f_write_uav.hlsl";
+		WriteUtf8TextFile(csFile, csWriteSrc);
+		loadIni(
+			"[Constants]\n"
+			"[ResourceMcpGpuUav]\n"
+			"type = RWStructuredBuffer\n"
+			"stride = 4\n"
+			"array = 4\n"
+			"[CustomShaderH6fWriteUav]\n"
+			"cs = h6f_write_uav.hlsl\n"
+			"cs-u0 = ResourceMcpGpuUav\n"
+			"dispatch = 1, 1, 1\n"
+			"[Present]\n"
+			"run = CustomShaderH6fWriteUav\n");
+
+		// Execute [Present] via real wrapped WARP swapchain so CustomShader populates ResourceMcpGpuUav on GPU!
+		H6CheckHr(sharedSwapChain->Present(0, 0), "H6f Present runs CustomShaderH6fWriteUav");
+		ctx.WaitIdle();
+		const std::string customGpu = DX12Mcp::DispatchForAudit("CUSTOM\tResourceMcpGpuUav\t0\t16");
+		H6Require(customGpu.size() == 17 && customGpu[0] == 'B',
+			"H6f MCP CUSTOM falls back to GPU staging readback for default-heap UAV buffer");
+		uint32_t gpuWords[4]{};
+		std::memcpy(gpuWords, customGpu.data() + 1, sizeof(gpuWords));
+		H6Require(gpuWords[0] == 0xA0B0C0D0u && gpuWords[1] == 0xA0B0C0D1u &&
+			gpuWords[2] == 0xA0B0C0D2u && gpuWords[3] == 0xA0B0C0D3u,
+			"H6f MCP CUSTOM GPU staging readback returns exact compute-written UAV words");
+
+		// 4e. TRACE_ARM targeted filters + module+0xoffset stack symbolization
+		const std::string traceArm = DX12Mcp::DispatchForAudit("TRACE_ARM\t2\t1\t0\top=map");
+		const auto tidPos = traceArm.find("\"trace_id\":");
+		H6Require(tidPos != std::string::npos, "H6f MCP TRACE_ARM with op=map filter succeeds");
+		const UINT64 tid = std::strtoull(traceArm.c_str() + tidPos + 11, nullptr, 10);
+		DX12Mcp::Record(DX12Mcp::Operation::Draw, nullptr, reinterpret_cast<const void *>(0x1111));
+		DX12Mcp::Record(DX12Mcp::Operation::Map, nullptr, reinterpret_cast<const void *>(0x2222));
+		DX12Mcp::DispatchForAudit("TRACE_CANCEL");
+		const std::string traceList = DX12Mcp::DispatchForAudit("TRACE_LIST\t" + std::to_string(tid) + "\t0");
+		H6Require(traceList.find("\"total\":1") != std::string::npos &&
+			traceList.find("\"kind\":\"map\"") != std::string::npos &&
+			traceList.find("\"stack_symbols\":[") != std::string::npos &&
+			traceList.find("+0x") != std::string::npos,
+			"H6f MCP TRACE_ARM filters non-matching ops and symbolizes stack frames as module+0xoffset");
+
+		// 4f. TEXTURE_DHASH multi-slot (0,1 / 0-2) + IB-hash filter
+		const std::string dhMulti = DX12Mcp::DispatchForAudit("TEXTURE_DHASH\tdraw_indexed\t0,1\t0\t1\t5\t0\t0\t12345678");
+		const auto dhPos = dhMulti.find("\"capture_id\":");
+		H6Require(dhPos != std::string::npos && dhMulti.find("\"state\":\"searching\"") != std::string::npos,
+			"H6f MCP TEXTURE_DHASH accepts multi-slot and IB-hash filter");
+		const UINT64 dhId = std::strtoull(dhMulti.c_str() + dhPos + 13, nullptr, 10);
+		DX12Mcp::DispatchForAudit("LIVE_CANCEL\t" + std::to_string(dhId));
+		const std::string dhRange = DX12Mcp::DispatchForAudit("TEXTURE_DHASH\tdraw_indexed\t0-2\t0\t1\t5\t0\t0\tdeadbeef");
+		const auto dhPos2 = dhRange.find("\"capture_id\":");
+		H6Require(dhPos2 != std::string::npos && dhRange.find("\"state\":\"searching\"") != std::string::npos,
+			"H6f MCP TEXTURE_DHASH accepts slot range 0-2 and IB-hash filter");
+		const UINT64 dhId2 = std::strtoull(dhRange.c_str() + dhPos2 + 13, nullptr, 10);
+		DX12Mcp::DispatchForAudit("LIVE_CANCEL\t" + std::to_string(dhId2));
+	}
+
+	// Restore clean global state
+	DX12HuntResetSelection();
+	DX12HuntSetShowOriginal(false);
+	DX12OverlayStatusState::ClearNotices();
+	DX12ProfilingHud::ClearCtoWarnings();
+	DX12ProfilingHud::ResetModSummary();
+	DX12ProfilingHud::SetMode(DX12ProfilingHud::Mode::Off);
+	{
+		const auto emptyIni = dir / L"empty_h6f.ini";
+		WriteUtf8TextFile(emptyIni, "[Constants]\n");
+		DX12ModRuntimeLoad(emptyIni.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload);
+		DX12ModRefreshRuntimeStateAfterReload();
+	}
+
+	ctx.DumpDebugMessages();
+	H6Require(ctx.debugErrorCount == 0, "H6f zero D3D12 debug layer errors");
+
+	std::filesystem::remove_all(dir, ec);
+	std::puts("PASS DX12 H6f Hunting, Frame Analysis, Overlay, Profiling & MCP Parity");
+}
+
 } // namespace
 
 bool RunDx12ParityH6AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -3725,6 +4567,10 @@ bool RunDx12ParityH6AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h6e-device-loader-ini-parity") == 0) {
 		TestH6eDeviceLoaderIniParity(factory, device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h6f-hunting-fa-overlay-mcp-parity") == 0) {
+		TestH6fHuntingFaOverlayMcpParity(factory, device);
 		return true;
 	}
 	return false;

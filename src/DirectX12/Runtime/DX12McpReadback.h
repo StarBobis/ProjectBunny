@@ -20,6 +20,7 @@ struct LiveSelector
 	Call call{};
 	Binding binding{};
 	unsigned slot = 0;
+	std::vector<unsigned> slots;
 	unsigned space = 0;
 	unsigned ordinal = 1;
 	unsigned frames = 30;
@@ -32,6 +33,7 @@ struct LiveSelector
 	bool before = true;
 	bool after = true;
 	UINT64 shader = 0;
+	uint32_t ibHash = 0;
 	unsigned elementCount = 0;
 };
 
@@ -41,6 +43,7 @@ struct LiveSource
 	UINT64 offset = 0;
 	UINT64 bytes = 0;
 	UINT subresource = 0;
+	unsigned matchedSlot = 0;
 	DXGI_FORMAT sampleFormat = DXGI_FORMAT_UNKNOWN;
 	D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
 };

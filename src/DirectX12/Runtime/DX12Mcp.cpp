@@ -138,6 +138,7 @@ std::string Status()
 		",\"rendered_frame\":" + std::to_string(DX12RuntimeState::GetRenderedFrameCount()) +
 		",\"rendered_recording_clock\":" + (DX12RuntimeState::UsesRenderedRecordingClock() ? "true" : "false") +
 		",\"hunting\":" + (DX12HuntIsEnabled() ? "true" : "false") +
+		",\"show_original\":" + (DX12HuntIsShowingOriginal() ? "true" : "false") +
 		",\"frame_analysis_active\":" + (DX12FrameAnalysis::IsActive() ? "true" : "false") +
 		",\"frame_analysis_path\":" + Quote(frameDir) +
 		",\"shader_fixes_path\":" + Quote(DX12GetShaderFixesDirectory()) +
@@ -175,8 +176,8 @@ std::string Key(std::string_view key, std::string_view phase, unsigned trigger, 
 		return Error("Mod key execution is disabled by the active DX12 gates.");
 	if (!action)
 		return ModKey(id, trigger, phase, swapChain);
-	if (phase != "tap")
-		return Error("Built-in actions accept the tap phase.");
+	if (phase != "tap" && phase != "press" && phase != "release")
+		return Error("Expected tap, press or release.");
 	const auto bits = static_cast<DX12UiActionBits>(action);
 	if (bits == DX12UiActionBits::WipeUserConfig &&
 		!DX12StageGates::Enabled(DX12StageGates::Gate::ModLoad))
@@ -190,8 +191,26 @@ std::string Key(std::string_view key, std::string_view phase, unsigned trigger, 
 	auto &hotkeys = DX12HuntingHotkeys::Instance();
 	const auto scope = hotkeys.RemoteScope();
 	if (bits != DX12UiActionBits::InputToggled &&
+		!(bits == DX12UiActionBits::ShowOriginalDown && phase == "release") &&
 		migoto::InputBindingSuppressed(scope, migoto::InputDisableScope::ALL))
 		return Error("The current input settings block this action.");
+	if (bits == DX12UiActionBits::ShowOriginalDown) {
+		if (phase == "press")
+			DX12HuntSetShowOriginal(true);
+		else if (phase == "release")
+			DX12HuntSetShowOriginal(false);
+		else
+			DX12HuntSetShowOriginal(!DX12HuntIsShowingOriginal());
+		DX12HotPathState::Update();
+		DX12CommandListRuntime::BumpTrackingGeneration();
+		return Status();
+	}
+	if (bits == DX12UiActionBits::FrameAnalysis && phase == "release") {
+		DX12FrameAnalysisState::SetAnalyseFrameHeld(false);
+		return Status();
+	}
+	if (phase == "release")
+		return Status();
 	if (bits == DX12UiActionBits::InputToggled)
 		hotkeys.ToggleInput();
 	if (bits == DX12UiActionBits::WipeUserConfig && !confirm)
@@ -199,6 +218,8 @@ std::string Key(std::string_view key, std::string_view phase, unsigned trigger, 
 	if (bits == DX12UiActionBits::FrameAnalysis) {
 		if (DX12FrameAnalysis::IsActive() || DX12ShaderDumpIsBusy())
 			return Error("A frame or shader capture is already active.");
+		if (phase == "press")
+			DX12FrameAnalysisState::SetAnalyseFrameHeld(true);
 		if (!DX12UiActions::RunFrameAnalysisRequest(false))
 			return Error("Frame analysis could not be armed. Check Hunting and the output directory.");
 	} else if (bits == DX12UiActionBits::ShaderDump) {
@@ -291,6 +312,8 @@ std::string Dispatch(std::string_view request, IDXGISwapChain *swapChain)
 		DX12HuntComposeOverlayText(text, ARRAYSIZE(text));
 		return "{\"enabled\":" + std::string(DX12HuntIsEnabled() ? "true" : "false") + ",\"text\":" + Quote(text) + "}";
 	}
+	if (command == "HUNT" && (fields.size() == 2 || (fields.size() == 3 && unsignedArg(2, offset))))
+		return DX12HuntQueryTargetJson(fields[1], fields.size() == 3 ? offset : 0u);
 	if (command == "PROFILE" && fields.size() == 1) {
 		char report[DX12ProfilingHud::kTextBytes]{};
 		size_t bytes = 0;
@@ -340,11 +363,14 @@ std::string Dispatch(std::string_view request, IDXGISwapChain *swapChain)
 		return Shaders(offset);
 	if (command == "SHADER" && fields.size() == 2 && Number(fields[1], id))
 		return Shader(id);
+	if (command == "SHADER_BYTES" && fields.size() == 4 && Number(fields[1], id) &&
+		unsignedArg(2, offset) && unsignedArg(3, argument))
+		return ShaderBytes(id, offset, argument);
 	if (command == "CUSTOMS" && fields.size() == 2 && unsignedArg(1, offset))
 		return Customs(offset);
 	if (command == "CUSTOM" && fields.size() == 4 && Number(fields[2], id) && unsignedArg(3, offset))
 		return Custom(Wide(fields[1]), id, offset);
-	if (command == "TEXTURE_DHASH" && (fields.size() == 7 || fields.size() == 8)) {
+	if (command == "TEXTURE_DHASH" && (fields.size() >= 7 && fields.size() <= 9)) {
 		LiveSelector selector;
 		constexpr std::string_view calls[]{ "draw", "draw_indexed", "dispatch", "execute_indirect" };
 		const auto call = std::find(std::begin(calls), std::end(calls), fields[1]);
@@ -354,12 +380,53 @@ std::string Dispatch(std::string_view request, IDXGISwapChain *swapChain)
 		selector.binding = Binding::Texture;
 		selector.before = true;
 		selector.after = false;
-		if (!unsignedArg(2, selector.slot) || !unsignedArg(3, selector.space) ||
+		// Parse single slot ("0"), comma list ("0,1,2"), or range ("0-3").
+		auto parseSlots = [](std::string_view spec, unsigned &firstSlot, std::vector<unsigned> &slotsOut) -> bool {
+			slotsOut.clear();
+			if (spec.empty())
+				return false;
+			size_t pos = 0;
+			while (pos < spec.size()) {
+				const size_t comma = spec.find(',', pos);
+				const std::string_view tok = spec.substr(pos, comma == spec.npos ? spec.size() - pos : comma - pos);
+				const size_t dash = tok.find('-');
+				if (dash != tok.npos) {
+					UINT64 lo = 0, hi = 0;
+					if (!Number(tok.substr(0, dash), lo) || !Number(tok.substr(dash + 1), hi) ||
+						lo > hi || hi > 127 || (hi - lo) > 64)
+						return false;
+					for (UINT64 s = lo; s <= hi; ++s)
+						slotsOut.push_back(static_cast<unsigned>(s));
+				} else {
+					UINT64 v = 0;
+					if (!Number(tok, v) || v > 127)
+						return false;
+					slotsOut.push_back(static_cast<unsigned>(v));
+				}
+				if (comma == spec.npos)
+					break;
+				pos = comma + 1;
+			}
+			if (slotsOut.empty())
+				return false;
+			firstSlot = slotsOut.front();
+			if (slotsOut.size() == 1)
+				slotsOut.clear();
+			return true;
+		};
+		if (!parseSlots(fields[2], selector.slot, selector.slots) ||
+			!unsignedArg(3, selector.space) ||
 			!unsignedArg(4, selector.ordinal) || !unsignedArg(5, selector.frames) ||
 			!Number(fields[6], selector.shader, 16))
 			return ProtocolError("TEXTURE_DHASH_SELECTOR_INVALID", "Invalid TEXTURE_DHASH selector.");
-		if (fields.size() == 8 && !unsignedArg(7, selector.mipMin))
+		if (fields.size() >= 8 && !unsignedArg(7, selector.mipMin))
 			return ProtocolError("TEXTURE_DHASH_SELECTOR_INVALID", "Invalid TEXTURE_DHASH mip_min.");
+		if (fields.size() == 9) {
+			UINT64 ibHex = 0;
+			if (!Number(fields[8], ibHex, 16) || ibHex > UINT32_MAX)
+				return ProtocolError("TEXTURE_DHASH_SELECTOR_INVALID", "Invalid TEXTURE_DHASH ib_hash.");
+			selector.ibHash = static_cast<uint32_t>(ibHex);
+		}
 		auto result = LiveArm(selector);
 		DX12HotPathState::Update();
 		DX12CommandListRuntime::BumpTrackingGeneration();
@@ -412,9 +479,63 @@ std::string Dispatch(std::string_view request, IDXGISwapChain *swapChain)
 	if (command == "LIVE_BYTES" && fields.size() == 5 && Number(fields[1], id) &&
 		unsignedArg(2, flag) && flag <= 1 && unsignedArg(3, offset) && unsignedArg(4, argument))
 		return LiveBytes(id, static_cast<ReadPhase>(flag), offset, argument);
-	if (command == "TRACE_ARM" && fields.size() == 4 && unsignedArg(1, offset) &&
-		unsignedArg(2, argument) && argument <= 1 && unsignedArg(3, flag) && flag <= 1)
-		return ArmTrace(offset, argument != 0, flag != 0);
+	if (command == "TRACE_ARM" && fields.size() >= 4 && unsignedArg(1, offset) &&
+		unsignedArg(2, argument) && argument <= 1 && unsignedArg(3, flag) && flag <= 1) {
+		TraceFilter filter{};
+		auto parseTraceOp = [](std::string_view name, Operation &outOp) -> bool {
+			if (name == "create") { outOp = Operation::Create; return true; }
+			if (name == "destroy") { outOp = Operation::Destroy; return true; }
+			if (name == "map") { outOp = Operation::Map; return true; }
+			if (name == "unmap") { outOp = Operation::Unmap; return true; }
+			if (name == "upload_sample") { outOp = Operation::UploadSample; return true; }
+			if (name == "write_subresource") { outOp = Operation::WriteSubresource; return true; }
+			if (name == "copy_buffer") { outOp = Operation::CopyBuffer; return true; }
+			if (name == "copy_resource") { outOp = Operation::CopyResource; return true; }
+			if (name == "copy_texture") { outOp = Operation::CopyTexture; return true; }
+			if (name == "draw") { outOp = Operation::Draw; return true; }
+			if (name == "draw_indexed") { outOp = Operation::DrawIndexed; return true; }
+			if (name == "dispatch") { outOp = Operation::Dispatch; return true; }
+			if (name == "execute_indirect") { outOp = Operation::ExecuteIndirect; return true; }
+			if (name == "submit") { outOp = Operation::Submit; return true; }
+			if (name == "transition") { outOp = Operation::Transition; return true; }
+			if (name == "pipeline") { outOp = Operation::Pipeline; return true; }
+			if (name == "render_targets") { outOp = Operation::RenderTargets; return true; }
+			if (name == "clear_color") { outOp = Operation::ClearColor; return true; }
+			if (name == "clear_depth") { outOp = Operation::ClearDepth; return true; }
+			return false;
+		};
+		for (size_t fi = 4; fi < fields.size(); ++fi) {
+			const std::string_view tok = fields[fi];
+			const size_t eq = tok.find('=');
+			if (eq == tok.npos)
+				return Error("Invalid TRACE_ARM filter token (expected key=value).");
+			const std::string_view fk = tok.substr(0, eq);
+			const std::string_view fv = tok.substr(eq + 1);
+			if (fk == "op" || fk == "kind") {
+				if (!parseTraceOp(fv, filter.operation))
+					return Error("Unknown TRACE_ARM operation filter.");
+				filter.hasOperation = true;
+			} else if (fk == "resource") {
+				UINT64 ptr = 0;
+				if (!Number(fv, ptr, 16))
+					return Error("Invalid TRACE_ARM resource pointer filter.");
+				filter.resource = reinterpret_cast<const void *>(static_cast<UINT_PTR>(ptr));
+			} else if (fk == "ib" || fk == "ib_hash") {
+				UINT64 h = 0;
+				if (!Number(fv, h, 16) || h > UINT32_MAX)
+					return Error("Invalid TRACE_ARM ib_hash filter.");
+				filter.indexHash = static_cast<uint32_t>(h);
+			} else if (fk == "shader") {
+				UINT64 sh = 0;
+				if (!Number(fv, sh, 16))
+					return Error("Invalid TRACE_ARM shader filter.");
+				filter.shader = sh;
+			} else {
+				return Error("Unknown TRACE_ARM filter key.");
+			}
+		}
+		return ArmTrace(offset, argument != 0, flag != 0, filter);
+	}
 	if (command == "TRACE_STATUS" && fields.size() == 1)
 		return TraceStatus();
 	if (command == "TRACE_CANCEL" && fields.size() == 1)

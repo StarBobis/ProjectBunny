@@ -142,9 +142,11 @@ public:
 	unsigned bufferFormats = 0;
 	unsigned textureFormats = 0;
 	unsigned callOptions = 0;
+	UINT captureFrameNumber = 0;
 	std::wstring primaryFile;
 	std::wstring jpegFile;
 	std::wstring textFile;
+	std::wstring descriptionFile;
 	std::wstring fileName;
 	std::string dedupeKey;
 	const char *skipNote = nullptr;
