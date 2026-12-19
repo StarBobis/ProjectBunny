@@ -58,6 +58,8 @@ struct LiveJob
 	unsigned slot = 0;
 	std::string bytes[2];
 	std::string dhash;
+	std::string callSource;
+	std::string drawSummary;
 	std::vector<TextureSlotResult> slotResults;
 };
 
@@ -78,6 +80,24 @@ std::string Hex(UINT64 value)
 	return Quote(text);
 }
 
+std::string Hex32(uint32_t value)
+{
+	char text[9];
+	sprintf_s(text, "%08x", static_cast<unsigned>(value));
+	return Quote(text);
+}
+
+const char *CallName(Call call)
+{
+	switch (call) {
+	case Call::Draw: return "draw";
+	case Call::DrawIndexed: return "draw_indexed";
+	case Call::Dispatch: return "dispatch";
+	case Call::ExecuteIndirect: return "execute_indirect";
+	}
+	return "unknown";
+}
+
 std::string Describe()
 {
 	std::string out = "{\"capture_id\":" + std::to_string(job.id) + ",\"state\":" + Quote(job.state) +
@@ -91,7 +111,12 @@ std::string Describe()
 		",\"ps\":" + (job.shaders.hasPS ? Hex(job.shaders.ps) : "null") +
 		",\"cs\":" + (job.shaders.hasCS ? Hex(job.shaders.cs) : "null") +
 		",\"slot\":" + std::to_string(job.slot) +
-		",\"mip\":" + std::to_string(job.mip) + ",\"dhash\":" + (job.dhash.empty() ? "null" : job.dhash);
+		",\"mip\":" + std::to_string(job.mip) + ",\"dhash\":" + (job.dhash.empty() ? "null" : job.dhash) +
+		",\"source\":" + (job.callSource.empty() ? "null" : Quote(job.callSource));
+	if (!job.drawSummary.empty()) {
+		out += ",\"draw\":";
+		out += job.drawSummary;
+	}
 	if (!job.slotResults.empty()) {
 		out += ",\"slots\":[";
 		for (size_t i = 0; i < job.slotResults.size(); ++i) {
@@ -214,20 +239,268 @@ const char *PrepareTextureViewSource(const DX12CurrentShaderResourceBinding &mat
 	return nullptr;
 }
 
-const char *ValidateSourceHeapAndState(const ReadbackRecording &recording, UINT64 id, LiveSource &source)
+const char *ValidateSourceHeapAndState(const ReadbackRecording &recording, UINT64 id,
+	Binding binding, LiveSource &source,
+	D3D12_RESOURCE_STATES *afterStateOut = nullptr, bool *afterFromCommonOut = nullptr)
 {
+	source.transitionFromCommon = false;
+	if (afterStateOut)
+		*afterStateOut = D3D12_RESOURCE_STATE_COMMON;
+	if (afterFromCommonOut)
+		*afterFromCommonOut = false;
+
 	D3D12_HEAP_TYPE heap{};
 	if (!HeapAllowsCopy(source.resource.Get(), heap))
 		return "unsupported_heap";
-	if (heap != D3D12_HEAP_TYPE_UPLOAD && heap != D3D12_HEAP_TYPE_GPU_UPLOAD) {
-		if (!recording.TryState(id, source.resource.Get(), source.subresource, source.state))
-			return "source_state_unobserved";
-		if (heap == D3D12_HEAP_TYPE_DEFAULT && source.state == D3D12_RESOURCE_STATE_COMMON)
-			return "source_uses_implicit_promotion";
-	} else {
+	if (heap == D3D12_HEAP_TYPE_UPLOAD || heap == D3D12_HEAP_TYPE_GPU_UPLOAD) {
 		source.state = D3D12_RESOURCE_STATE_GENERIC_READ;
+		if (afterStateOut)
+			*afterStateOut = D3D12_RESOURCE_STATE_GENERIC_READ;
+		return nullptr;
 	}
-	return nullptr;
+
+	const D3D12_RESOURCE_DESC desc = source.resource->GetDesc();
+	const bool isBuffer = desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+	const bool isReadOnlyBuffer = isBuffer && (binding == Binding::Ib || binding == Binding::Vb ||
+		binding == Binding::Cbv || binding == Binding::Srv || binding == Binding::Indirect);
+
+	if (recording.TryState(id, source.resource.Get(), source.subresource, source.state)) {
+		if (source.state == D3D12_RESOURCE_STATE_COMMON) {
+			// Explicitly transitioned to COMMON on this command list: bracket
+			// the pre-call copy with COMMON <-> COPY_SOURCE so textures and
+			// writable buffers remain in COMMON for the game's implicit promotion.
+			source.transitionFromCommon = true;
+			if (afterStateOut) {
+				if (binding == Binding::Uav)
+					*afterStateOut = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+				else if (binding == Binding::So)
+					*afterStateOut = D3D12_RESOURCE_STATE_STREAM_OUT;
+				else
+					*afterStateOut = D3D12_RESOURCE_STATE_COMMON;
+			}
+			if (afterFromCommonOut)
+				*afterFromCommonOut = false;
+			return nullptr;
+		}
+		if (afterStateOut)
+			*afterStateOut = source.state;
+		return nullptr;
+	}
+
+	// Default-heap buffers decay to COMMON across ExecuteCommandLists boundaries
+	// and allow additive implicit read-state promotion to COPY_SOURCE without a barrier.
+	if (isReadOnlyBuffer) {
+		source.state = D3D12_RESOURCE_STATE_COMMON;
+		source.transitionFromCommon = false;
+		if (afterStateOut)
+			*afterStateOut = D3D12_RESOURCE_STATE_COMMON;
+		return nullptr;
+	}
+	return "source_state_unobserved";
+}
+
+bool MatchBindingHash(const DX12SimulateContext &runtime, const LiveSelector &selector,
+	const LiveSource &source, Call call)
+{
+	if (!selector.bufferHash)
+		return true;
+	if (!source.resource)
+		return false;
+	if (selector.binding == Binding::Texture) {
+		uint32_t texHash = 0;
+		return DX12TryGetTextureHash(source.resource.Get(), &texHash) && texHash == selector.bufferHash;
+	}
+	if (selector.binding == Binding::Ib && call == Call::DrawIndexed && runtime.ia.hasIndexBuffer) {
+		const auto &ib = runtime.ia.indexBuffer;
+		if (DX12HashIaBufferContentView(ib.BufferLocation, ib.SizeInBytes, 0, static_cast<UINT>(ib.Format), 0) ==
+			selector.bufferHash)
+			return true;
+		const UINT64 sliceAddr = source.resource->GetGPUVirtualAddress() + source.offset;
+		if (DX12HashIaBufferContentView(sliceAddr, source.bytes, 0, static_cast<UINT>(ib.Format), 0) ==
+			selector.bufferHash)
+			return true;
+	}
+	if (selector.binding == Binding::Vb && call != Call::Dispatch &&
+		selector.slot < MaxVertexBufferSlots && runtime.ia.hasVertexBuffer[selector.slot]) {
+		const auto &vb = runtime.ia.vertexBuffers[selector.slot];
+		if (DX12HashIaBufferContentView(vb.BufferLocation, vb.SizeInBytes, vb.StrideInBytes, 0, selector.slot) ==
+			selector.bufferHash)
+			return true;
+		if (DX12HashIaBufferContentView(vb.BufferLocation, vb.SizeInBytes, 0, 0, 0) == selector.bufferHash)
+			return true;
+	}
+	const D3D12_RESOURCE_DESC desc = source.resource->GetDesc();
+	if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+		const UINT64 baseVa = source.resource->GetGPUVirtualAddress();
+		if (baseVa) {
+			if (source.bytes && DX12HashIaBufferContentView(baseVa + source.offset, source.bytes, 0, 0, 0) ==
+				selector.bufferHash)
+				return true;
+			if (DX12HashIaBufferContentView(baseVa, desc.Width, 0, 0, 0) == selector.bufferHash)
+				return true;
+			uint32_t contentCrc = 0;
+			if (source.bytes && DX12ComputeOrCachedBufferRegionCrc32c(baseVa, source.offset, source.bytes, &contentCrc) &&
+				contentCrc == selector.bufferHash)
+				return true;
+			if (DX12ComputeOrCachedBufferRegionCrc32c(baseVa, 0, desc.Width, &contentCrc) &&
+				contentCrc == selector.bufferHash)
+				return true;
+		}
+	}
+	return false;
+}
+
+std::string BuildDrawCaptureSummary(ID3D12GraphicsCommandList *target, const DX12SimulateContext &runtime,
+	Call call, unsigned count, unsigned first, bool isModCall,
+	ID3D12Resource *indirectArgumentBuffer, UINT64 indirectArgumentOffset,
+	uint32_t requiredHash, bool &hashMatched)
+{
+	hashMatched = (requiredHash == 0);
+	const bool isCompute = (call == Call::Dispatch);
+	std::string out = "{\"call\":" + Quote(CallName(call)) +
+		",\"source\":" + Quote(isModCall ? "mod" : "game") +
+		",\"count\":" + std::to_string(count) +
+		",\"first\":" + std::to_string(first);
+
+	// Index buffer
+	out += ",\"ib\":";
+	if (!isCompute && runtime.ia.hasIndexBuffer) {
+		const auto &ib = runtime.ia.indexBuffer;
+		DX12BufferResourceSummary summary{};
+		const bool resolved = ib.BufferLocation &&
+			DX12ResolveBufferResourceByGpuVa(ib.BufferLocation, ib.SizeInBytes ? ib.SizeInBytes : 1, &summary);
+		const uint32_t h = DX12HashIaBufferContentView(
+			ib.BufferLocation, ib.SizeInBytes, 0, static_cast<UINT>(ib.Format), 0);
+		uint32_t crc = 0;
+		const bool hasCrc = ib.BufferLocation && ib.SizeInBytes &&
+			DX12ComputeOrCachedBufferRegionCrc32c(ib.BufferLocation, 0, ib.SizeInBytes, &crc);
+		if (requiredHash && (h == requiredHash || (hasCrc && crc == requiredHash)))
+			hashMatched = true;
+		out += "{\"resource\":" + Pointer(resolved ? summary.resource : nullptr) +
+			",\"gpu_address\":" + Hex(ib.BufferLocation) +
+			",\"bytes\":" + std::to_string(ib.SizeInBytes) +
+			",\"format\":" + std::to_string(static_cast<unsigned>(ib.Format)) +
+			",\"hash\":" + (h ? Hex32(h) : "null") + "}";
+	} else {
+		out += "null";
+	}
+
+	// Vertex buffers
+	out += ",\"vbs\":[";
+	bool anyVb = false;
+	if (!isCompute) {
+		for (unsigned slot = 0; slot < MaxVertexBufferSlots; ++slot) {
+			if (!runtime.ia.hasVertexBuffer[slot])
+				continue;
+			const auto &vb = runtime.ia.vertexBuffers[slot];
+			DX12BufferResourceSummary summary{};
+			const bool resolved = vb.BufferLocation &&
+				DX12ResolveBufferResourceByGpuVa(vb.BufferLocation, vb.SizeInBytes ? vb.SizeInBytes : 1, &summary);
+			const uint32_t h = DX12HashIaBufferContentView(
+				vb.BufferLocation, vb.SizeInBytes, vb.StrideInBytes, 0, slot);
+			const uint32_t rawH = DX12HashIaBufferContentView(vb.BufferLocation, vb.SizeInBytes, 0, 0, 0);
+			if (requiredHash && (h == requiredHash || rawH == requiredHash))
+				hashMatched = true;
+			if (anyVb)
+				out += ',';
+			anyVb = true;
+			out += "{\"slot\":" + std::to_string(slot) +
+				",\"resource\":" + Pointer(resolved ? summary.resource : nullptr) +
+				",\"gpu_address\":" + Hex(vb.BufferLocation) +
+				",\"bytes\":" + std::to_string(vb.SizeInBytes) +
+				",\"stride\":" + std::to_string(vb.StrideInBytes) +
+				",\"hash\":" + (h ? Hex32(h) : "null") + "}";
+		}
+	}
+	out += ']';
+
+	// Stream-output buffers
+	out += ",\"sos\":[";
+	bool anySo = false;
+	if (!isCompute) {
+		for (unsigned slot = 0; slot < D3D12_SO_BUFFER_SLOT_COUNT; ++slot) {
+			if ((runtime.streamOutputMask & (1u << slot)) == 0)
+				continue;
+			const auto &so = runtime.streamOutputViews[slot];
+			DX12BufferResourceSummary summary{};
+			const bool resolved = so.BufferLocation &&
+				DX12ResolveBufferResourceByGpuVa(so.BufferLocation, so.SizeInBytes ? so.SizeInBytes : 1, &summary);
+			const uint32_t h = so.BufferLocation ?
+				DX12HashIaBufferContentView(so.BufferLocation, so.SizeInBytes, 0, 0, 0) : 0;
+			if (requiredHash && h == requiredHash)
+				hashMatched = true;
+			if (anySo)
+				out += ',';
+			anySo = true;
+			out += "{\"slot\":" + std::to_string(slot) +
+				",\"resource\":" + Pointer(resolved ? summary.resource : nullptr) +
+				",\"gpu_address\":" + Hex(so.BufferLocation) +
+				",\"bytes\":" + std::to_string(so.SizeInBytes) +
+				",\"hash\":" + (h ? Hex32(h) : "null") + "}";
+		}
+	}
+	out += ']';
+
+	// Indirect argument buffer
+	out += ",\"indirect\":";
+	if (call == Call::ExecuteIndirect && indirectArgumentBuffer) {
+		const D3D12_RESOURCE_DESC desc = indirectArgumentBuffer->GetDesc();
+		const UINT64 baseVa = desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ?
+			indirectArgumentBuffer->GetGPUVirtualAddress() : 0;
+		const uint32_t h = baseVa ? DX12HashIaBufferContentView(baseVa, desc.Width, 0, 0, 0) : 0;
+		if (requiredHash && h == requiredHash)
+			hashMatched = true;
+		out += "{\"resource\":" + Pointer(indirectArgumentBuffer) +
+			",\"offset\":" + std::to_string(indirectArgumentOffset) +
+			",\"hash\":" + (h ? Hex32(h) : "null") + "}";
+	} else {
+		out += "null";
+	}
+
+	// Tracked CBV/SRV/UAV bindings (bounded to avoid huge pipe payloads)
+	out += ",\"bindings\":[";
+	bool anyBind = false;
+	const std::pair<D3D12_DESCRIPTOR_RANGE_TYPE, const char *> rangeKinds[] = {
+		{ D3D12_DESCRIPTOR_RANGE_TYPE_CBV, "cbv" },
+		{ D3D12_DESCRIPTOR_RANGE_TYPE_SRV, "srv" },
+		{ D3D12_DESCRIPTOR_RANGE_TYPE_UAV, "uav" },
+	};
+	for (const auto &[rangeType, kindName] : rangeKinds) {
+		std::vector<DX12CurrentShaderResourceBinding> list;
+		DX12BindingTracker::GetCurrentShaderResourceBindings(target, isCompute, rangeType, &list);
+		for (const auto &item : list) {
+			if (out.size() > 16384)
+				break;
+			const UINT64 addr = item.gpuVirtualAddress ? item.gpuVirtualAddress : item.descriptor.gpuVirtualAddress;
+			const UINT64 bytes = item.descriptor.bufferViewBytes ? item.descriptor.bufferViewBytes :
+				(item.descriptor.cbvSize ? item.descriptor.cbvSize : item.descriptor.viewSize);
+			ID3D12Resource *res = item.hasDescriptor ? item.descriptor.resource : nullptr;
+			if (!res && addr) {
+				DX12BufferResourceSummary summary{};
+				if (DX12ResolveBufferResourceByGpuVa(addr, bytes ? bytes : 1, &summary))
+					res = summary.resource;
+			}
+			uint32_t h = 0;
+			if (addr && bytes)
+				h = DX12HashIaBufferContentView(addr, bytes, 0, 0, 0);
+			else if (res && rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV)
+				DX12TryGetTextureHash(res, &h);
+			if (requiredHash && h && h == requiredHash)
+				hashMatched = true;
+			if (anyBind)
+				out += ',';
+			anyBind = true;
+			out += "{\"type\":" + Quote(kindName) +
+				",\"slot\":" + std::to_string(item.shaderRegister) +
+				",\"space\":" + std::to_string(item.registerSpace) +
+				",\"resource\":" + Pointer(res) +
+				",\"gpu_address\":" + Hex(addr) +
+				",\"bytes\":" + std::to_string(bytes) +
+				",\"hash\":" + (h ? Hex32(h) : "null") + "}";
+		}
+	}
+	out += "]}";
+	return out;
 }
 
 const char *FindBinding(ID3D12GraphicsCommandList *list, const DX12SimulateContext &runtime,
@@ -444,6 +717,10 @@ LiveCall::LiveCall(ID3D12GraphicsCommandList *target, const DX12SimulateContext 
 	if (selector.call != call || (selector.commandList && selector.commandList != target) ||
 		(selector.elementCount && selector.elementCount != count))
 		return;
+	const bool isModCall = DX12InternalReplayState::IsActive();
+	if ((selector.sourceFilter == SourceFilter::Game && isModCall) ||
+		(selector.sourceFilter == SourceFilter::Mod && !isModCall))
+		return;
 	if (selector.ibHash) {
 		if (!runtime.ia.hasIndexBuffer)
 			return;
@@ -461,6 +738,28 @@ LiveCall::LiveCall(ID3D12GraphicsCommandList *target, const DX12SimulateContext 
 		return;
 	if (!MatchShader(selector, shaders))
 		return;
+	if (selector.binding == Binding::Draw) {
+		bool hashMatched = true;
+		std::string summary = BuildDrawCaptureSummary(target, runtime, call, count, first, isModCall,
+			indirectArgumentBuffer, indirectArgumentOffset, selector.bufferHash, hashMatched);
+		if (!hashMatched)
+			return;
+		std::lock_guard lock(liveLock);
+		if (id != job.id || LiveCaptureId.load(std::memory_order_relaxed) != id)
+			return;
+		if (++job.matches < selector.ordinal)
+			return;
+		job.state = "ready";
+		job.reason = "";
+		job.commandList = target;
+		job.pso = shaders.psoIndex;
+		job.shaders = shaders;
+		job.callSource = isModCall ? "mod" : "game";
+		job.drawSummary = std::move(summary);
+		pending.store(false, std::memory_order_release);
+		LiveCaptureId.store(0, std::memory_order_release);
+		return;
+	}
 	const char *failure = nullptr;
 	if (!recording.IsFresh(id))
 		failure = "recording_state_unavailable";
@@ -521,7 +820,7 @@ LiveCall::LiveCall(ID3D12GraphicsCommandList *target, const DX12SimulateContext 
 			entry.height = texHeight;
 			entry.format = texFormat;
 			entry.resource = slotSource.resource.Get();
-			const char *stateErr = ValidateSourceHeapAndState(recording, id, slotSource);
+			const char *stateErr = ValidateSourceHeapAndState(recording, id, Binding::Texture, slotSource);
 			if (stateErr) {
 				entry.state = "unavailable";
 				entry.reason = stateErr;
@@ -568,6 +867,7 @@ LiveCall::LiveCall(ID3D12GraphicsCommandList *target, const DX12SimulateContext 
 			job.shaders = shaders;
 			job.slot = primary.slot;
 			job.mip = primary.mip;
+			job.callSource = isModCall ? "mod" : "game";
 			job.slotResults = std::move(slotResults);
 			job.pendingMultiSlots = static_cast<unsigned>(queuedSlots.size());
 			LiveCaptureId.store(0, std::memory_order_release);
@@ -615,8 +915,11 @@ LiveCall::LiveCall(ID3D12GraphicsCommandList *target, const DX12SimulateContext 
 	if (!failure)
 		failure = FindBinding(target, runtime, selector, call, count, first, source,
 			indirectArgumentBuffer, indirectArgumentOffset);
+	if (!failure && selector.bufferHash && !MatchBindingHash(runtime, selector, source, call))
+		return;
 	if (!failure)
-		failure = ValidateSourceHeapAndState(recording, id, source);
+		failure = ValidateSourceHeapAndState(recording, id, selector.binding, source,
+			&afterState, &afterTransitionFromCommon);
 	{
 		std::lock_guard lock(liveLock);
 		if (id != job.id || LiveCaptureId.load(std::memory_order_relaxed) != id)
@@ -639,6 +942,7 @@ LiveCall::LiveCall(ID3D12GraphicsCommandList *target, const DX12SimulateContext 
 		job.shaders = shaders;
 		job.slot = source.matchedSlot;
 		job.mip = source.subresource;
+		job.callSource = isModCall ? "mod" : "game";
 		LiveCaptureId.store(0, std::memory_order_release);
 	}
 	list = target;
@@ -652,16 +956,21 @@ LiveCall::LiveCall(ID3D12GraphicsCommandList *target, const DX12SimulateContext 
 
 LiveCall::~LiveCall()
 {
-	if (after && LiveWantsResult(request) && !RecordLiveCopy(list, source, {request, ReadPhase::After}))
-		LiveFail(request, "could_not_record_after_copy");
+	if (after && LiveWantsResult(request)) {
+		source.state = afterState;
+		source.transitionFromCommon = afterTransitionFromCommon;
+		if (!RecordLiveCopy(list, source, {request, ReadPhase::After}))
+			LiveFail(request, "could_not_record_after_copy");
+	}
 }
 
 std::string LiveArm(const LiveSelector &selector)
 {
 	if (!DX12StageGates::CompleteLogical() &&
 		selector.binding != Binding::Ib && selector.binding != Binding::Vb &&
-		selector.binding != Binding::So && selector.binding != Binding::Indirect)
-		return Error("This binding requires descriptor tracking. IB, VB, SO, and indirect capture are available.");
+		selector.binding != Binding::So && selector.binding != Binding::Indirect &&
+		selector.binding != Binding::Draw)
+		return Error("This binding requires descriptor tracking. IB, VB, SO, indirect, and draw capture are available.");
 	std::lock_guard lock(liveLock);
 	if (InFlight())
 		return Error("A live GPU capture is already in flight.");

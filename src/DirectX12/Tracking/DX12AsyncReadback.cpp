@@ -807,7 +807,7 @@ static bool RecordReadbackCopy(ID3D12GraphicsCommandList *list, const DX12Mcp::L
 		heapForbidsBarrier = true;
 	}
 	const bool transition = !heapForbidsBarrier &&
-		source.state != D3D12_RESOURCE_STATE_COMMON &&
+		(source.state != D3D12_RESOURCE_STATE_COMMON || source.transitionFromCommon) &&
 		!(source.state & D3D12_RESOURCE_STATE_COPY_SOURCE);
 	D3D12_RESOURCE_BARRIER barrier{};
 	if (transition) {

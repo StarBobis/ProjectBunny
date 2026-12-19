@@ -47,6 +47,7 @@
 
 struct ShaderRecord
 {
+	UINT64 catalogId = 0;
 	std::string stage;
 	uint64_t hash = 0;
 	std::vector<uint8_t> bytecode;
@@ -81,6 +82,8 @@ static SRWLOCK gUsageLock = SRWLOCK_INIT;
 static std::unordered_map<uint64_t, ShaderRuntimeUsageRecord> gRuntimeUsageByShader;
 static std::map<std::string, std::map<uint32_t, ResourceUsageSummaryRecord>> gResourceUsageSummaries;
 static std::unordered_map<std::string, ShaderRecord> gShaders;
+static std::unordered_map<UINT64, std::string> gShaderKeyByCatalogId;
+static UINT64 gNextShaderCatalogId = 1;
 static std::vector<PsoRecord> gPsos;
 static std::unordered_map<ID3D12PipelineState*, DX12PsoShaderInfo> gPsoShaderInfo;
 static std::unordered_map<UINT64, DX12PsoShaderSummary> gPsoShaderSummaryByIndex;
@@ -660,6 +663,7 @@ static void RecordShaderLocked(
 	auto it = gShaders.find(key);
 	if (it == gShaders.end()) {
 		ShaderRecord record;
+		record.catalogId = gNextShaderCatalogId++;
 		record.stage = stage;
 		record.hash = hash;
 		record.bytecode.resize(bytecode.BytecodeLength);
@@ -667,7 +671,9 @@ static void RecordShaderLocked(
 		record.firstPsoIndex = psoIndex;
 		record.useCount = 1;
 		DX12RegisterShaderResourceLayout(hash, bytecode.pShaderBytecode, bytecode.BytecodeLength);
+		const UINT64 assignedCatalogId = record.catalogId;
 		auto inserted = gShaders.emplace(key, std::move(record));
+		gShaderKeyByCatalogId[assignedCatalogId] = key;
 		if (newlyAdded)
 			newlyAdded->push_back(inserted.first->second);
 	} else {
@@ -3041,6 +3047,7 @@ std::string Shaders(unsigned offset)
 	sorted.reserve(gShaders.size());
 	for (const auto &[key, rec] : gShaders) {
 		DX12McpShaderCatalogEntry e;
+		e.id = rec.catalogId;
 		e.key = key;
 		e.stage = rec.stage;
 		e.hash = rec.hash;
@@ -3057,12 +3064,8 @@ std::string Shaders(unsigned offset)
 
 	std::sort(sorted.begin(), sorted.end(),
 		[](const DX12McpShaderCatalogEntry &a, const DX12McpShaderCatalogEntry &b) {
-			if (a.firstPsoIndex != b.firstPsoIndex)
-				return a.firstPsoIndex < b.firstPsoIndex;
-			return a.key < b.key;
+			return a.id < b.id;
 		});
-	for (size_t i = 0; i < sorted.size(); ++i)
-		sorted[i].id = static_cast<UINT64>(i + 1);
 
 	const size_t total = sorted.size();
 	size_t end = (std::min)(size_t{ offset }, total);
@@ -3091,21 +3094,20 @@ std::string Shader(UINT64 id)
 {
 	if (id == 0)
 		return Error("Unknown shader id.");
-	std::vector<std::pair<std::string, ShaderRecord>> sorted;
+	ShaderRecord rec;
+	bool found = false;
 	AcquireSRWLockShared(&gDumpLock);
-	sorted.reserve(gShaders.size());
-	for (const auto &[key, rec] : gShaders)
-		sorted.emplace_back(key, rec);
+	const auto keyIt = gShaderKeyByCatalogId.find(id);
+	if (keyIt != gShaderKeyByCatalogId.end()) {
+		const auto shaderIt = gShaders.find(keyIt->second);
+		if (shaderIt != gShaders.end()) {
+			rec = shaderIt->second;
+			found = true;
+		}
+	}
 	ReleaseSRWLockShared(&gDumpLock);
-
-	std::sort(sorted.begin(), sorted.end(), [](const auto &a, const auto &b) {
-		if (a.second.firstPsoIndex != b.second.firstPsoIndex)
-			return a.second.firstPsoIndex < b.second.firstPsoIndex;
-		return a.first < b.first;
-	});
-	if (id > sorted.size())
+	if (!found)
 		return Error("Unknown shader id.");
-	const ShaderRecord &rec = sorted[static_cast<size_t>(id - 1)].second;
 	std::string model;
 	if (!rec.bytecode.empty()) {
 		D3D12_SHADER_BYTECODE bc{ rec.bytecode.data(), rec.bytecode.size() };
@@ -3140,25 +3142,30 @@ std::string ShaderBytes(UINT64 id, unsigned offset, unsigned length)
 		return Error("Unknown shader id.");
 	if (!length || length > 60 * 1024)
 		return Error("Requested shader byte chunk length must be between 1 and 61440.");
-	std::vector<std::pair<std::string, ShaderRecord>> sorted;
+	std::string chunk;
+	bool found = false;
+	bool outOfRange = false;
 	AcquireSRWLockShared(&gDumpLock);
-	sorted.reserve(gShaders.size());
-	for (const auto &[key, rec] : gShaders)
-		sorted.emplace_back(key, rec);
+	const auto keyIt = gShaderKeyByCatalogId.find(id);
+	if (keyIt != gShaderKeyByCatalogId.end()) {
+		const auto shaderIt = gShaders.find(keyIt->second);
+		if (shaderIt != gShaders.end()) {
+			found = true;
+			const auto &bytecode = shaderIt->second.bytecode;
+			if (offset > bytecode.size()) {
+				outOfRange = true;
+			} else {
+				const size_t avail = bytecode.size() - offset;
+				const size_t take = (std::min)(avail, static_cast<size_t>(length));
+				chunk.assign(reinterpret_cast<const char *>(bytecode.data() + offset), take);
+			}
+		}
+	}
 	ReleaseSRWLockShared(&gDumpLock);
-
-	std::sort(sorted.begin(), sorted.end(), [](const auto &a, const auto &b) {
-		if (a.second.firstPsoIndex != b.second.firstPsoIndex)
-			return a.second.firstPsoIndex < b.second.firstPsoIndex;
-		return a.first < b.first;
-	});
-	if (id > sorted.size())
+	if (!found)
 		return Error("Unknown shader id.");
-	const auto &bytecode = sorted[static_cast<size_t>(id - 1)].second.bytecode;
-	if (offset > bytecode.size())
+	if (outOfRange)
 		return Error("Shader byte offset exceeds shader bytecode length.");
-	const size_t avail = bytecode.size() - offset;
-	const size_t take = (std::min)(avail, static_cast<size_t>(length));
-	return "B" + std::string(reinterpret_cast<const char *>(bytecode.data() + offset), take);
+	return "B" + chunk;
 }
 } // namespace DX12Mcp

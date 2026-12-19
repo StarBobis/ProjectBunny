@@ -441,10 +441,10 @@ std::string Dispatch(std::string_view request, IDXGISwapChain *swapChain)
 		return ModResources(offset);
 	if (command == "CUSTOM_BUFFER" && fields.size() == 4 && Number(fields[2], id) && unsignedArg(3, offset))
 		return CustomBuffer(Wide(fields[1]), id, offset);
-	if (command == "LIVE_ARM" && fields.size() == 16) {
+	if (command == "LIVE_ARM" && fields.size() >= 16) {
 		LiveSelector selector;
 		constexpr std::string_view calls[]{"draw", "draw_indexed", "dispatch", "execute_indirect"};
-		constexpr std::string_view bindings[]{"ib", "vb", "cbv", "srv", "uav", "texture", "so", "indirect"};
+		constexpr std::string_view bindings[]{"ib", "vb", "cbv", "srv", "uav", "texture", "so", "indirect", "draw"};
 		const auto call = std::find(std::begin(calls), std::end(calls), fields[1]);
 		const auto binding = std::find(std::begin(bindings), std::end(bindings), fields[2]);
 		if (call == std::end(calls) || binding == std::end(bindings))
@@ -461,6 +461,36 @@ std::string Dispatch(std::string_view request, IDXGISwapChain *swapChain)
 			!Number(fields[12], selector.shader, 16) || !unsignedArg(13, selector.elementCount) ||
 			!unsignedArg(14, flag) || flag > 1 || !unsignedArg(15, selector.mipMin))
 			return Error("Invalid live capture selector.");
+		for (size_t fi = 16; fi < fields.size(); ++fi) {
+			const std::string_view tok = fields[fi];
+			const size_t eq = tok.find('=');
+			if (eq == tok.npos)
+				return Error("Invalid live capture filter token (expected key=value).");
+			const std::string_view fk = tok.substr(0, eq);
+			const std::string_view fv = tok.substr(eq + 1);
+			if (fk == "hash") {
+				UINT64 h = 0;
+				if (!Number(fv, h, 16) || h > UINT32_MAX)
+					return Error("Invalid live capture hash filter.");
+				selector.bufferHash = static_cast<uint32_t>(h);
+			} else if (fk == "ib" || fk == "ib_hash") {
+				UINT64 h = 0;
+				if (!Number(fv, h, 16) || h > UINT32_MAX)
+					return Error("Invalid live capture ib_hash filter.");
+				selector.ibHash = static_cast<uint32_t>(h);
+			} else if (fk == "source") {
+				if (fv == "any")
+					selector.sourceFilter = SourceFilter::Any;
+				else if (fv == "game")
+					selector.sourceFilter = SourceFilter::Game;
+				else if (fv == "mod")
+					selector.sourceFilter = SourceFilter::Mod;
+				else
+					return Error("Invalid live capture source filter (expected any, game, or mod).");
+			} else {
+				return Error("Unknown live capture filter key.");
+			}
+		}
 		selector.indexedRange = flag != 0;
 		selector.commandList = reinterpret_cast<void *>(static_cast<UINT_PTR>(list));
 		selector.resource = reinterpret_cast<void *>(static_cast<UINT_PTR>(resource));

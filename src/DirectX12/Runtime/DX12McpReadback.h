@@ -12,8 +12,9 @@ class DX12SimulateContext;
 namespace DX12Mcp
 {
 enum class Call { Draw, DrawIndexed, Dispatch, ExecuteIndirect };
-enum class Binding { Ib, Vb, Cbv, Srv, Uav, Texture, So, Indirect };
+enum class Binding { Ib, Vb, Cbv, Srv, Uav, Texture, So, Indirect, Draw };
 enum class ReadPhase : unsigned { Before, After };
+enum class SourceFilter : unsigned { Any = 0, Game = 1, Mod = 2 };
 
 struct LiveSelector
 {
@@ -34,6 +35,8 @@ struct LiveSelector
 	bool after = true;
 	UINT64 shader = 0;
 	uint32_t ibHash = 0;
+	uint32_t bufferHash = 0;
+	SourceFilter sourceFilter = SourceFilter::Any;
 	unsigned elementCount = 0;
 };
 
@@ -46,6 +49,7 @@ struct LiveSource
 	unsigned matchedSlot = 0;
 	DXGI_FORMAT sampleFormat = DXGI_FORMAT_UNKNOWN;
 	D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+	bool transitionFromCommon = false;
 };
 
 struct LiveCopy
@@ -85,6 +89,8 @@ class LiveCall
 	LiveSource source;
 	UINT64 request = 0;
 	bool after = false;
+	D3D12_RESOURCE_STATES afterState = D3D12_RESOURCE_STATE_COMMON;
+	bool afterTransitionFromCommon = false;
 
 public:
 	LiveCall() = default;

@@ -2287,6 +2287,411 @@ void TestH751ProfilingPlainExportParity(ID3D12Device *device)
 	std::puts("PASS DX12 H7-51 Profiling HUD Plain-Text Export & Column-Marker Stripping Parity");
 }
 
+UINT64 FindShaderIdByHashInCatalog(const std::string &catalogJson, const std::string &hashHex)
+{
+	const std::string hashNeedle = "\"hash\":\"" + hashHex + "\"";
+	const size_t hashPos = catalogJson.find(hashNeedle);
+	if (hashPos == std::string::npos)
+		return 0;
+	const size_t idPos = catalogJson.rfind("\"shader_id\":", hashPos);
+	if (idPos == std::string::npos)
+		return 0;
+	return std::strtoull(catalogJson.c_str() + idPos + 12, nullptr, 10);
+}
+
+void TestH758McpShadersAndLiveArmParity(ID3D12Device *device)
+{
+	H7GpuContext ctx(device);
+	DX12Mcp::LiveStop();
+
+	std::error_code ec;
+	const auto dir = std::filesystem::temp_directory_path() / "pb_dx12_h7_58_mcp";
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	// Load minimal INI with a TextureOverride so buffer upload content caching is active for hash=<hex32>.
+	const auto iniPath = dir / L"d3dx.ini";
+	{
+		std::ofstream ofs(iniPath, std::ios::binary);
+		ofs << "[Constants]\n"
+			<< "[TextureOverrideH758Dummy]\n"
+			<< "hash = 01020304\n";
+	}
+	DX12ModRuntimeLoad(iniPath.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload);
+	DX12ModRefreshRuntimeStateAfterReload();
+	DX12HotPathState::Update();
+
+	// Graphics RS: 1 SRV table (t0)
+	D3D12_DESCRIPTOR_RANGE srvRange{};
+	srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+	srvRange.NumDescriptors = 1;
+	srvRange.BaseShaderRegister = 0;
+	D3D12_ROOT_PARAMETER gfxParam{};
+	gfxParam.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	gfxParam.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+	gfxParam.DescriptorTable.NumDescriptorRanges = 1;
+	gfxParam.DescriptorTable.pDescriptorRanges = &srvRange;
+	D3D12_ROOT_SIGNATURE_DESC gfxRsDesc{};
+	gfxRsDesc.NumParameters = 1;
+	gfxRsDesc.pParameters = &gfxParam;
+	gfxRsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+	ComPtr<ID3DBlob> gfxRsBlob, rsErr;
+	H7CheckHr(D3D12SerializeRootSignature(&gfxRsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &gfxRsBlob, &rsErr), "H7-58 gfx RS");
+	ComPtr<ID3D12RootSignature> gfxRs;
+	H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, gfxRsBlob->GetBufferPointer(), gfxRsBlob->GetBufferSize(),
+		IID_PPV_ARGS(&gfxRs)), "H7-58 create gfx RS");
+
+	const char *vsSrc = R"(
+		struct VSIn { float4 pos : POSITION; };
+		float4 main(VSIn i) : SV_Position { return i.pos; }
+	)";
+	const char *psSrc = R"(
+		Texture2D<float4> t0 : register(t0);
+		float4 main() : SV_Target { return t0.Load(int3(0, 0, 0)); }
+	)";
+	const char *csSrc = R"(
+		RWByteAddressBuffer u0 : register(u0);
+		[numthreads(1, 1, 1)]
+		void main() { u0.Store(0, 0xCAFEBABEu); }
+	)";
+	auto vs = CompileH7Shader(vsSrc, "main", "vs_5_0");
+	auto ps = CompileH7Shader(psSrc, "main", "ps_5_0");
+	auto cs = CompileH7Shader(csSrc, "main", "cs_5_0");
+
+	D3D12_INPUT_ELEMENT_DESC ieDesc{};
+	ieDesc.SemanticName = "POSITION";
+	ieDesc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+	ieDesc.InputSlotClass = D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA;
+
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC gfxPsoDesc{};
+	gfxPsoDesc.pRootSignature = gfxRs.Get();
+	gfxPsoDesc.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
+	gfxPsoDesc.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
+	gfxPsoDesc.InputLayout = { &ieDesc, 1 };
+	gfxPsoDesc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+	gfxPsoDesc.SampleMask = UINT_MAX;
+	gfxPsoDesc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+	gfxPsoDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+	gfxPsoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+	gfxPsoDesc.NumRenderTargets = 1;
+	gfxPsoDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+	gfxPsoDesc.SampleDesc.Count = 1;
+	ComPtr<ID3D12PipelineState> gfxPso;
+	H7CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&gfxPsoDesc, IID_PPV_ARGS(&gfxPso)), "H7-58 gfx PSO");
+
+	// 1. SHADERS stable monotonic shader IDs: snapshot VS & PS IDs before creating CS PSO
+	DX12PsoShaderInfo gfxInfo{};
+	H7Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(gfxPso.Get()), &gfxInfo) &&
+		gfxInfo.hasVS && gfxInfo.hasPS, "H7-58 gfx PSO shader info available");
+	const std::string vsHashHex = HexHash64(gfxInfo.vs);
+	const std::string psHashHex = HexHash64(gfxInfo.ps);
+	const std::string catBefore = DX12Mcp::DispatchForAudit("SHADERS\t0");
+	const UINT64 vsIdBefore = FindShaderIdByHashInCatalog(catBefore, vsHashHex);
+	const UINT64 psIdBefore = FindShaderIdByHashInCatalog(catBefore, psHashHex);
+	H7Require(vsIdBefore > 0 && psIdBefore > 0 && vsIdBefore != psIdBefore,
+		"H7-58 SHADERS assigns distinct positive IDs to VS and PS");
+
+	// Compute RS: root UAV u0
+	D3D12_ROOT_PARAMETER csParam{};
+	csParam.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+	csParam.Descriptor.ShaderRegister = 0;
+	csParam.Descriptor.RegisterSpace = 0;
+	D3D12_ROOT_SIGNATURE_DESC csRsDesc{};
+	csRsDesc.NumParameters = 1;
+	csRsDesc.pParameters = &csParam;
+	ComPtr<ID3DBlob> csRsBlob;
+	H7CheckHr(D3D12SerializeRootSignature(&csRsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &csRsBlob, &rsErr), "H7-58 cs RS");
+	ComPtr<ID3D12RootSignature> csRs;
+	H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, csRsBlob->GetBufferPointer(), csRsBlob->GetBufferSize(),
+		IID_PPV_ARGS(&csRs)), "H7-58 create cs RS");
+	D3D12_COMPUTE_PIPELINE_STATE_DESC csPsoDesc{};
+	csPsoDesc.pRootSignature = csRs.Get();
+	csPsoDesc.CS = { cs->GetBufferPointer(), cs->GetBufferSize() };
+	ComPtr<ID3D12PipelineState> csPso;
+	H7CheckHr(ctx.wrappedDevice->CreateComputePipelineState(&csPsoDesc, IID_PPV_ARGS(&csPso)), "H7-58 cs PSO");
+
+	DX12PsoShaderInfo csInfo{};
+	H7Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(csPso.Get()), &csInfo) &&
+		csInfo.hasCS, "H7-58 cs PSO shader info available");
+	const std::string csHashHex = HexHash64(csInfo.cs);
+	const std::string catAfter = DX12Mcp::DispatchForAudit("SHADERS\t0");
+	const UINT64 vsIdAfter = FindShaderIdByHashInCatalog(catAfter, vsHashHex);
+	const UINT64 psIdAfter = FindShaderIdByHashInCatalog(catAfter, psHashHex);
+	const UINT64 csIdAfter = FindShaderIdByHashInCatalog(catAfter, csHashHex);
+	H7Require(vsIdAfter == vsIdBefore && psIdAfter == psIdBefore,
+		"H7-58 existing SHADERS IDs stay stable after new shaders register");
+	H7Require(csIdAfter > (std::max)(vsIdBefore, psIdBefore),
+		"H7-58 newly registered CS receives strictly larger monotonic ID");
+	const std::string csDetail = DX12Mcp::DispatchForAudit("SHADER\t" + std::to_string(csIdAfter));
+	H7Require(csDetail.find("\"hash\":\"" + csHashHex + "\"") != std::string::npos,
+		"H7-58 SHADER O(1) lookup returns exact CS record");
+	const std::string csBytes = DX12Mcp::DispatchForAudit("SHADER_BYTES\t" + std::to_string(csIdAfter) + "\t0\t4");
+	H7Require(csBytes.size() == 5 && csBytes[0] == 'B' &&
+		std::memcmp(csBytes.data() + 1, cs->GetBufferPointer(), 4) == 0,
+		"H7-58 SHADER_BYTES returns exact DXBC header bytes");
+
+	// Common GPU resources for draw/dispatch tests
+	ComPtr<ID3D12Resource> rt = CreateH7Texture2D(ctx.wrappedDevice.Get(), 16, 16,
+		DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+	D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	ComPtr<ID3D12DescriptorHeap> rtvHeap;
+	H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHeapDesc, IID_PPV_ARGS(&rtvHeap)), "H7-58 RTV heap");
+	ctx.wrappedDevice->CreateRenderTargetView(rt.Get(), nullptr, rtvHeap->GetCPUDescriptorHandleForHeapStart());
+
+	ComPtr<ID3D12Resource> tex = CreateH7Texture2D(ctx.wrappedDevice.Get(), 32, 32,
+		DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+	UploadH7PatternTexture2DRgba8(ctx, tex.Get(), 32, 32, true, D3D12_RESOURCE_STATE_COPY_DEST);
+
+	D3D12_DESCRIPTOR_HEAP_DESC srvHeapDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+	ComPtr<ID3D12DescriptorHeap> srvHeap;
+	H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&srvHeapDesc, IID_PPV_ARGS(&srvHeap)), "H7-58 SRV heap");
+	D3D12_SHADER_RESOURCE_VIEW_DESC texSrv{};
+	texSrv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	texSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+	texSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	texSrv.Texture2D.MipLevels = 1;
+	ctx.wrappedDevice->CreateShaderResourceView(tex.Get(), &texSrv, srvHeap->GetCPUDescriptorHandleForHeapStart());
+
+	// Default-heap VB (48 bytes = 3 float4 vertices) populated via CopyBufferRegion
+	const float verts[12] = { -1.0f, -1.0f, 0.0f, 1.0f, 3.0f, -1.0f, 0.0f, 1.0f, -1.0f, 3.0f, 0.0f, 1.0f };
+	ComPtr<ID3D12Resource> vbUpload = CreateH7UploadBuffer(ctx.wrappedDevice.Get(), sizeof(verts), verts);
+	D3D12_HEAP_PROPERTIES defaultHeap{ D3D12_HEAP_TYPE_DEFAULT };
+	D3D12_RESOURCE_DESC bufDesc{};
+	bufDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+	bufDesc.Width = sizeof(verts);
+	bufDesc.Height = 1;
+	bufDesc.DepthOrArraySize = 1;
+	bufDesc.MipLevels = 1;
+	bufDesc.SampleDesc.Count = 1;
+	bufDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+	ComPtr<ID3D12Resource> vbDefault;
+	H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &bufDesc,
+		D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&vbDefault)), "H7-58 create default VB");
+
+	const uint16_t idxA[3] = { 0, 1, 2 };
+	const uint16_t idxB[6] = { 0, 2, 1, 0, 2, 1 };
+	ComPtr<ID3D12Resource> ibA = CreateH7UploadBuffer(ctx.wrappedDevice.Get(), sizeof(idxA), idxA);
+	ComPtr<ID3D12Resource> ibB = CreateH7UploadBuffer(ctx.wrappedDevice.Get(), sizeof(idxB), idxB);
+	DX12CacheBufferContent(DX12WrapperRuntimeUtils::UnwrapResource(ibA.Get()), idxA, sizeof(idxA));
+	DX12CacheBufferContent(DX12WrapperRuntimeUtils::UnwrapResource(ibB.Get()), idxB, sizeof(idxB));
+
+	const D3D12_VERTEX_BUFFER_VIEW vbv{ vbDefault->GetGPUVirtualAddress(), sizeof(verts), 16 };
+	const D3D12_INDEX_BUFFER_VIEW ibvA{ ibA->GetGPUVirtualAddress(), sizeof(idxA), DXGI_FORMAT_R16_UINT };
+	const D3D12_INDEX_BUFFER_VIEW ibvB{ ibB->GetGPUVirtualAddress(), sizeof(idxB), DXGI_FORMAT_R16_UINT };
+	const uint32_t ibAHash = DX12HashIaBufferContentView(ibvA.BufferLocation, ibvA.SizeInBytes, 0, ibvA.Format, 0);
+	const uint32_t ibBHash = DX12HashIaBufferContentView(ibvB.BufferLocation, ibvB.SizeInBytes, 0, ibvB.Format, 0);
+	H7Require(ibAHash != 0 && ibBHash != 0 && ibAHash != ibBHash, "H7-58 distinct IB content hashes");
+
+	// Seed vbDefault via CopyBufferRegion (implicitly promotes COMMON->COPY_DEST, decays back to COMMON on Execute!)
+	ctx.Reset();
+	ctx.list->CopyBufferRegion(vbDefault.Get(), 0, vbUpload.Get(), 0, sizeof(verts));
+	ctx.ExecuteAndWait();
+
+	ID3D12DescriptorHeap *heaps[] = { srvHeap.Get() };
+	const D3D12_VIEWPORT vp{ 0.0f, 0.0f, 16.0f, 16.0f, 0.0f, 1.0f };
+	const D3D12_RECT sc{ 0, 0, 16, 16 };
+	const auto rtvHandle = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+
+	auto bindGfxState = [&]() {
+		ctx.list->SetDescriptorHeaps(1, heaps);
+		ctx.list->SetGraphicsRootSignature(gfxRs.Get());
+		ctx.list->SetPipelineState(gfxPso.Get());
+		ctx.list->SetGraphicsRootDescriptorTable(0, srvHeap->GetGPUDescriptorHandleForHeapStart());
+		ctx.list->RSSetViewports(1, &vp);
+		ctx.list->RSSetScissorRects(1, &sc);
+		ctx.list->OMSetRenderTargets(1, &rtvHandle, FALSE, nullptr);
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->IASetVertexBuffers(0, 1, &vbv);
+	};
+
+	// 2. LIVE_ARM kind=draw metadata capture + source=mod filtering
+	{
+		const std::string armMod = DX12Mcp::DispatchForAudit(
+			"LIVE_ARM\tdraw_indexed\tdraw\t0\t0\t1\t5\tbefore\t0\t0\t0\t0\t0\t0\t0\t0\tsource=mod");
+		const size_t idPos = armMod.find("\"capture_id\":");
+		H7Require(idPos != std::string::npos, "H7-58 LIVE_ARM draw source=mod armed");
+		const UINT64 capId = std::strtoull(armMod.c_str() + idPos + 13, nullptr, 10);
+
+		ctx.Reset();
+		// First transition tex COPY_DEST -> COMMON (also tests COMMON texture draw)
+		D3D12_RESOURCE_BARRIER texToCommon{};
+		texToCommon.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		texToCommon.Transition = { tex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON };
+		ctx.list->ResourceBarrier(1, &texToCommon);
+		bindGfxState();
+		// Draw #1: game draw with ibA, count=3 (must be skipped by source=mod!)
+		ctx.list->IASetIndexBuffer(&ibvA);
+		ctx.list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+		// Draw #2: mod draw inside DX12InternalReplayScope with ibB, count=6 (must be captured!)
+		ctx.list->IASetIndexBuffer(&ibvB);
+		{
+			DX12InternalReplayScope modScope;
+			ctx.list->DrawIndexedInstanced(6, 1, 0, 0, 0);
+		}
+		ctx.ExecuteAndWait();
+
+		const std::string st = DX12Mcp::DispatchForAudit("LIVE_STATUS\t" + std::to_string(capId));
+		char ibBHex[16]{};
+		sprintf_s(ibBHex, "%08x", ibBHash);
+		const bool drawModOk = st.find("\"state\":\"ready\"") != std::string::npos &&
+			st.find("\"source\":\"mod\"") != std::string::npos &&
+			st.find("\"draw\":{") != std::string::npos &&
+			st.find("\"count\":6,") != std::string::npos &&
+			st.find("\"hash\":\"" + std::string(ibBHex) + "\"") != std::string::npos &&
+			st.find("\"vbs\":[{\"slot\":0") != std::string::npos;
+		if (!drawModOk)
+			std::fprintf(stderr, "H7-58 drawMod st=%s ibBHex=%s\n", st.c_str(), ibBHex);
+		H7Require(drawModOk,
+			"H7-58 LIVE_ARM kind=draw + source=mod skips game draw and captures mod draw inventory immediately");
+	}
+
+	// 3. LIVE_ARM hash=<hex32> filtering + source=game filtering
+	{
+		char ibBHex[16]{};
+		sprintf_s(ibBHex, "%08x", ibBHash);
+		const std::string armHash = DX12Mcp::DispatchForAudit(
+			std::string("LIVE_ARM\tdraw_indexed\tib\t0\t0\t1\t5\tbefore\t0\t6\t0\t0\t0\t0\t0\t0\thash=") +
+			ibBHex + "\tsource=game");
+		const size_t idPos = armHash.find("\"capture_id\":");
+		H7Require(idPos != std::string::npos, "H7-58 LIVE_ARM hash + source=game armed");
+		const UINT64 capId = std::strtoull(armHash.c_str() + idPos + 13, nullptr, 10);
+
+		ctx.Reset();
+		bindGfxState();
+		// Draw #1: mod draw with ibB (skipped by source=game)
+		ctx.list->IASetIndexBuffer(&ibvB);
+		{
+			DX12InternalReplayScope modScope;
+			ctx.list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+		}
+		// Draw #2: game draw with ibA (skipped by hash=ibBHash)
+		ctx.list->IASetIndexBuffer(&ibvA);
+		ctx.list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+		// Draw #3: game draw with ibB (MATCH!)
+		ctx.list->IASetIndexBuffer(&ibvB);
+		ctx.list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+		ctx.ExecuteAndWait();
+		DX12ReadbackPublishReady();
+
+		const std::string st = DX12Mcp::DispatchForAudit("LIVE_STATUS\t" + std::to_string(capId));
+		H7Require(st.find("\"state\":\"ready\"") != std::string::npos &&
+			st.find("\"source\":\"game\"") != std::string::npos,
+			"H7-58 LIVE_ARM hash + source=game reached ready on matching game draw");
+		const std::string bytes = DX12Mcp::DispatchForAudit("LIVE_BYTES\t" + std::to_string(capId) + "\t0\t0\t6");
+		H7Require(bytes.size() == 7 && bytes[0] == 'B' &&
+			std::memcmp(bytes.data() + 1, idxB, 6) == 0,
+			"H7-58 LIVE_ARM hash filter captured exact ibB bytes");
+	}
+
+	// 4a. COMMON implicit-promotion readback: decayed DEFAULT VB with NO barrier on fresh command list (both before & after)
+	{
+		const std::string armVb = DX12Mcp::DispatchForAudit(
+			"LIVE_ARM\tdraw_indexed\tvb\t0\t0\t1\t5\tboth\t0\t16\t0\t0\t0\t0\t0\t0");
+		const size_t idPos = armVb.find("\"capture_id\":");
+		H7Require(idPos != std::string::npos, "H7-58 decayed COMMON VB capture armed");
+		const UINT64 capId = std::strtoull(armVb.c_str() + idPos + 13, nullptr, 10);
+
+		ctx.Reset();
+		bindGfxState();
+		ctx.list->IASetIndexBuffer(&ibvA);
+		ctx.list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+		ctx.ExecuteAndWait();
+		DX12ReadbackPublishReady();
+
+		const std::string st = DX12Mcp::DispatchForAudit("LIVE_STATUS\t" + std::to_string(capId));
+		H7Require(st.find("\"state\":\"ready\"") != std::string::npos,
+			"H7-58 decayed COMMON DEFAULT VB readback reached ready");
+		const std::string b0 = DX12Mcp::DispatchForAudit("LIVE_BYTES\t" + std::to_string(capId) + "\t0\t0\t16");
+		const std::string b1 = DX12Mcp::DispatchForAudit("LIVE_BYTES\t" + std::to_string(capId) + "\t1\t0\t16");
+		H7Require(b0.size() == 17 && b1.size() == 17 &&
+			std::memcmp(b0.data() + 1, verts, 16) == 0 &&
+			std::memcmp(b1.data() + 1, verts, 16) == 0,
+			"H7-58 decayed COMMON DEFAULT VB before & after bytes match vertex data");
+	}
+
+	// 4b. COMMON implicit-promotion readback: DEFAULT Texture2D explicitly transitioned to COMMON before draw
+	{
+		const std::string armTex = DX12Mcp::DispatchForAudit(
+			"TEXTURE_DHASH\tdraw_indexed\t0\t0\t1\t5\t0\t0");
+		const size_t idPos = armTex.find("\"capture_id\":");
+		H7Require(idPos != std::string::npos, "H7-58 COMMON texture dHash armed");
+		const UINT64 capId = std::strtoull(armTex.c_str() + idPos + 13, nullptr, 10);
+
+		ctx.Reset();
+		// Explicit transition PSR -> COMMON -> draw implicitly promotes COMMON -> PSR
+		D3D12_RESOURCE_BARRIER bToPsr{};
+		bToPsr.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		bToPsr.Transition = { tex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE };
+		ctx.list->ResourceBarrier(1, &bToPsr);
+		D3D12_RESOURCE_BARRIER bToCommon = bToPsr;
+		std::swap(bToCommon.Transition.StateBefore, bToCommon.Transition.StateAfter);
+		ctx.list->ResourceBarrier(1, &bToCommon);
+		bindGfxState();
+		ctx.list->IASetIndexBuffer(&ibvA);
+		ctx.list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+		ctx.ExecuteAndWait();
+		DX12ReadbackPublishReady();
+
+		const std::string st = DX12Mcp::DispatchForAudit("LIVE_STATUS\t" + std::to_string(capId));
+		const std::string dhash = ExtractJsonStringField(st, 0, "dhash");
+		H7Require(st.find("\"state\":\"ready\"") != std::string::npos && dhash.size() == 16,
+			"H7-58 COMMON DEFAULT Texture2D dHash readback reached ready without implicit-promotion error");
+	}
+
+	// 4c. COMMON implicit-promotion readback: DEFAULT UAV explicitly transitioned to COMMON before Dispatch (both before & after)
+	{
+		const uint32_t uavSeed[4] = { 0x11223344u, 0x55667788u, 0, 0 };
+		ComPtr<ID3D12Resource> uavUpload = CreateH7UploadBuffer(ctx.wrappedDevice.Get(), sizeof(uavSeed), uavSeed);
+		D3D12_RESOURCE_DESC uavDesc = bufDesc;
+		uavDesc.Width = 64;
+		uavDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+		ComPtr<ID3D12Resource> uavBuf;
+		H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &uavDesc,
+			D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&uavBuf)), "H7-58 create default UAV");
+
+		const std::string armUav = DX12Mcp::DispatchForAudit(
+			"LIVE_ARM\tdispatch\tuav\t0\t0\t1\t5\tboth\t0\t4\t0\t0\t0\t0\t0\t0");
+		const size_t idPos = armUav.find("\"capture_id\":");
+		H7Require(idPos != std::string::npos, "H7-58 COMMON UAV both-phase readback armed");
+		const UINT64 capId = std::strtoull(armUav.c_str() + idPos + 13, nullptr, 10);
+
+		ctx.Reset();
+		ctx.list->CopyBufferRegion(uavBuf.Get(), 0, uavUpload.Get(), 0, sizeof(uavSeed));
+		D3D12_RESOURCE_BARRIER uavToCommon{};
+		uavToCommon.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		uavToCommon.Transition = { uavBuf.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON };
+		ctx.list->ResourceBarrier(1, &uavToCommon);
+		ctx.list->SetComputeRootSignature(csRs.Get());
+		ctx.list->SetPipelineState(csPso.Get());
+		ctx.list->SetComputeRootUnorderedAccessView(0, uavBuf->GetGPUVirtualAddress());
+		ctx.list->Dispatch(1, 1, 1);
+		ctx.ExecuteAndWait();
+		DX12ReadbackPublishReady();
+
+		const std::string st = DX12Mcp::DispatchForAudit("LIVE_STATUS\t" + std::to_string(capId));
+		H7Require(st.find("\"state\":\"ready\"") != std::string::npos,
+			"H7-58 COMMON UAV both-phase readback reached ready");
+		const std::string b0 = DX12Mcp::DispatchForAudit("LIVE_BYTES\t" + std::to_string(capId) + "\t0\t0\t4");
+		const std::string b1 = DX12Mcp::DispatchForAudit("LIVE_BYTES\t" + std::to_string(capId) + "\t1\t0\t4");
+		uint32_t beforeVal = 0, afterVal = 0;
+		H7Require(b0.size() == 5 && b1.size() == 5, "H7-58 COMMON UAV before/after byte chunks returned");
+		std::memcpy(&beforeVal, b0.data() + 1, 4);
+		std::memcpy(&afterVal, b1.data() + 1, 4);
+		H7Require(beforeVal == 0x11223344u && afterVal == 0xCAFEBABEu,
+			"H7-58 COMMON UAV before sees seed and after sees compute-written 0xCAFEBABE");
+	}
+
+	DX12Mcp::LiveStop();
+	ReloadEmptyH7Ini(dir);
+	ctx.DumpDebugMessages();
+	H7Require(ctx.debugErrorCount == 0, "H7-58 zero D3D12 debug layer errors");
+	std::filesystem::remove_all(dir, ec);
+	std::puts("PASS DX12 H7-58 MCP Stable Shader IDs, LIVE_ARM kind=draw/hash/source & COMMON Readback Parity");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -2342,6 +2747,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-51-profiling-plain-export") == 0) {
 		TestH751ProfilingPlainExportParity(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-58-mcp-shaders-and-live-arm") == 0) {
+		TestH758McpShadersAndLiveArmParity(device);
 		return true;
 	}
 	return false;
