@@ -1549,6 +1549,141 @@ void TestH716ClearSectionsParity(ID3D12Device *device)
 	std::puts("PASS DX12 H7-16 Clear* BindHazards, BindFlags, Content-Hash Matching & DrawOverlay Parity");
 }
 
+// ============================================================================
+// H7-28: DX12DHashGpu cache count leak fix, F10 reload generation retention,
+//        uninitialized-first-hash rehash & isolated Live cache
+// ============================================================================
+void TestH728DHashGpuCacheAndReloadParity(ID3D12Device *device)
+{
+	H7GpuContext ctx(device);
+	const auto dir = std::filesystem::temp_directory_path() / L"dx12_h7_28_dhash_cache";
+	std::error_code ec;
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	auto uploadGradient = [&](ID3D12Resource *wrappedTex, UINT mip, bool rightToLeft) {
+		ID3D12Resource *raw = DX12WrapperRuntimeUtils::UnwrapResource(wrappedTex);
+		const auto td = raw->GetDesc();
+		D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+		UINT numRows = 0;
+		UINT64 rowBytes = 0, totalBytes = 0;
+		ctx.nativeDevice->GetCopyableFootprints(&td, mip, 1, 0, &fp, &numRows, &rowBytes, &totalBytes);
+		std::vector<uint8_t> bytes(static_cast<size_t>(totalBytes), 0u);
+		for (UINT y = 0; y < fp.Footprint.Height; ++y) {
+			for (UINT x = 0; x < fp.Footprint.Width; ++x) {
+				const uint8_t v = rightToLeft ?
+					static_cast<uint8_t>(255u - (x * 255u) / (fp.Footprint.Width > 1 ? fp.Footprint.Width - 1u : 1u)) :
+					static_cast<uint8_t>((x * 255u) / (fp.Footprint.Width > 1 ? fp.Footprint.Width - 1u : 1u));
+				uint8_t *px = bytes.data() + y * fp.Footprint.RowPitch + x * 4;
+				px[0] = v; px[1] = v; px[2] = v; px[3] = 255;
+			}
+		}
+		ComPtr<ID3D12Resource> up = CreateH7UploadBuffer(ctx.wrappedDevice.Get(), totalBytes, bytes.data());
+		ctx.Reset();
+		D3D12_RESOURCE_BARRIER toDst{};
+		toDst.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		toDst.Transition = { wrappedTex, mip,
+			D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST };
+		ctx.list->ResourceBarrier(1, &toDst);
+		D3D12_TEXTURE_COPY_LOCATION dstLoc{ wrappedTex, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {} };
+		dstLoc.SubresourceIndex = mip;
+		D3D12_TEXTURE_COPY_LOCATION srcLoc{ up.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {} };
+		srcLoc.PlacedFootprint = fp;
+		ctx.list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+		std::swap(toDst.Transition.StateBefore, toDst.Transition.StateAfter);
+		ctx.list->ResourceBarrier(1, &toDst);
+		ctx.ExecuteAndWait();
+	};
+
+	// 1. gDHashCacheCount leak fix: insert ONLY via DX12DHashGetForTexture -> ForgetResource must erase it!
+	{
+		DX12DHashSetActive(false);
+		DX12DHashClearCache();
+		ComPtr<ID3D12Resource> untracked = CreateH7Texture2D(ctx.wrappedDevice.Get(), 16, 16,
+			DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+		uploadGradient(untracked.Get(), 0, true);
+		uint64_t h = 0;
+		H7Require(DX12DHashGetForTexture(ctx.wrappedDevice.Get(), untracked.Get(), DXGI_FORMAT_R8G8B8A8_UNORM,
+			D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, true, 0, false, &h, 0, 1, DX12DHashReadPolicy::Cached),
+			"H7-28 untracked texture hash succeeded");
+		H7Require(h == UINT64_MAX, "H7-28 right-to-left gradient produces UINT64_MAX dHash");
+		uint64_t gen = 0;
+		std::vector<uint64_t> subs;
+		H7Require(DX12DHashGetUploadStateSnapshot(untracked.Get(), &gen, &subs),
+			"H7-28 entry present in cache after GetForTexture");
+		DX12DHashForgetResource(DX12WrapperRuntimeUtils::UnwrapResource(untracked.Get()));
+		H7Require(!DX12DHashGetUploadStateSnapshot(untracked.Get(), &gen, &subs),
+			"H7-28 ForgetResource actually erased GetForTexture-inserted entry (gDHashCacheCount updated)");
+	}
+
+	// 2. F10 reload preserves upload generations + 3. pre-init hash rehashes on first upload + 4. isolated Live cache.
+	{
+		DX12DHashSetActive(true);
+		DX12DHashClearCache();
+		D3D12_HEAP_PROPERTIES hp{ D3D12_HEAP_TYPE_DEFAULT };
+		D3D12_RESOURCE_DESC md{};
+		md.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+		md.Width = 16; md.Height = 16; md.DepthOrArraySize = 1; md.MipLevels = 2;
+		md.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		md.SampleDesc = { 1, 0 };
+		ComPtr<ID3D12Resource> mipTex;
+		H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &md,
+			D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&mipTex)), "H7-28 create mipTex");
+
+		// Hash while completely uninitialized (gen == 0).
+		uint64_t preInitHash = 0;
+		H7Require(DX12DHashGetForTexture(ctx.wrappedDevice.Get(), mipTex.Get(), DXGI_FORMAT_R8G8B8A8_UNORM,
+			D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, true, 0, false, &preInitHash, 1, 1, DX12DHashReadPolicy::Cached),
+			"H7-28 hash before first upload");
+
+		// Upload ONLY mip 1 with right-to-left gradient (UINT64_MAX).
+		uploadGradient(mipTex.Get(), 1, true);
+
+		// Even with allowRehash=false, pre-init hash (gen 0) must re-hash once texture gets its first upload!
+		uint64_t afterFirstInit = 0;
+		H7Require(DX12DHashGetForTexture(ctx.wrappedDevice.Get(), mipTex.Get(), DXGI_FORMAT_R8G8B8A8_UNORM,
+			D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, true, 0, false, &afterFirstInit, 1, 1, DX12DHashReadPolicy::Cached),
+			"H7-28 hash after first upload with allowRehash=false");
+		H7Require(afterFirstInit == UINT64_MAX,
+			"H7-28 first real upload invalidates pre-init gen=0 cached hash even when allowRehash=false");
+
+		// Overwrite mip 1 with L->R gradient (0) — allowRehash=false keeps cached UINT64_MAX, while Live sees 0 (and caches it separately!).
+		uploadGradient(mipTex.Get(), 1, false);
+		uint64_t live1 = 123, live2 = 456, cachedStill = 0;
+		H7Require(DX12DHashGetForTexture(ctx.wrappedDevice.Get(), mipTex.Get(), DXGI_FORMAT_R8G8B8A8_UNORM,
+			D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, true, 0, false, &live1, 1, 1, DX12DHashReadPolicy::Live),
+			"H7-28 Live read 1");
+		H7Require(DX12DHashGetForTexture(ctx.wrappedDevice.Get(), mipTex.Get(), DXGI_FORMAT_R8G8B8A8_UNORM,
+			D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, true, 0, false, &live2, 1, 1, DX12DHashReadPolicy::Live),
+			"H7-28 Live read 2 (same gen cache hit)");
+		H7Require(DX12DHashGetForTexture(ctx.wrappedDevice.Get(), mipTex.Get(), DXGI_FORMAT_R8G8B8A8_UNORM,
+			D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, true, 0, false, &cachedStill, 1, 1, DX12DHashReadPolicy::Cached),
+			"H7-28 Cached read after Live");
+		H7Require(live1 != UINT64_MAX && live1 == live2 && cachedStill == UINT64_MAX,
+			"H7-28 Live cache returns consistent fresh hash without clobbering Cached entry");
+
+		// Perform F10 reload — upload generations (mip0=0, mip1>0) MUST survive reload!
+		const auto reloadIni = dir / L"reload.ini";
+		WriteH7TextFile(reloadIni, "[Constants]\n");
+		LoadH7Ini(reloadIni, "H7-28 F10 reload");
+
+		uint64_t genAfterReload = 0;
+		std::vector<uint64_t> subsAfterReload;
+		H7Require(DX12DHashGetUploadStateSnapshot(mipTex.Get(), &genAfterReload, &subsAfterReload) &&
+			subsAfterReload.size() == 2 && subsAfterReload[0] == 0 && subsAfterReload[1] > 0,
+			"H7-28 F10 reload preserved per-subresource upload generations (mip0=0, mip1>0)");
+	}
+
+	DX12DHashSetActive(false);
+	DX12DHashClearCache();
+	DX12DHashResetDeviceContext();
+	ReloadEmptyH7Ini(dir);
+	ctx.DumpDebugMessages();
+	H7Require(ctx.debugErrorCount == 0, "H7-28 zero D3D12 debug layer errors");
+	std::filesystem::remove_all(dir, ec);
+	std::puts("PASS DX12 H7-28 DHash Cache Leak, Reload Retention, Pre-Init Rehash & Live Cache Parity");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -1584,6 +1719,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-16-clear-sections-parity") == 0) {
 		TestH716ClearSectionsParity(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-28-dhash-cache-reload") == 0) {
+		TestH728DHashGpuCacheAndReloadParity(device);
 		return true;
 	}
 	return false;

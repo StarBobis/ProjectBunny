@@ -18,6 +18,7 @@ struct DX12DHashSettings
 void DX12DHashSetSettings(UINT mipSize, bool allowRehash);
 DX12DHashSettings DX12DHashGetSettings();
 void DX12DHashClearCache();
+void DX12DHashInvalidateCachedHashes();
 void DX12DHashResetDeviceContext();
 
 // Compute or retrieve cached 64-bit perceptual dHash (DX11-bit-exact GPU shader)

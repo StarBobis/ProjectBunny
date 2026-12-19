@@ -396,6 +396,7 @@ struct TextureDHashCacheEntry
 	UINT height = 0;
 	UINT mipLevels = 0;
 	uint64_t resourceGeneration = 1;
+	bool trackedUploads = false;
 	std::vector<uint64_t> subresourceGenerations;
 
 	bool dhashValid = false;
@@ -406,6 +407,14 @@ struct TextureDHashCacheEntry
 	UINT dhashPreferMipSize = 0;
 	UINT dhashMostDetailedMip = 0;
 	UINT dhashMipLevels = UINT_MAX;
+
+	bool liveDHashValid = false;
+	uint64_t liveDHash = 0;
+	uint64_t liveDHashGeneration = 0;
+	DXGI_FORMAT liveDHashFormat = DXGI_FORMAT_UNKNOWN;
+	UINT liveDHashPreferMipSize = 0;
+	UINT liveDHashMostDetailedMip = 0;
+	UINT liveDHashMipLevels = UINT_MAX;
 };
 
 std::atomic<bool> gDHashActive{ false };
@@ -471,7 +480,10 @@ TextureDHashCacheEntry *EnsureDHashEntryLocked(ID3D12Resource *raw, const D3D12_
 		entry.height = desc.Height;
 		entry.mipLevels = desc.MipLevels;
 		entry.resourceGeneration = 0;
+		entry.trackedUploads = true;
 		entry.subresourceGenerations.assign(desc.MipLevels, 0);
+	} else {
+		entry.trackedUploads = true;
 	}
 	return &entry;
 }
@@ -706,6 +718,18 @@ void DX12DHashClearCache()
 		std::lock_guard lock(gDHashPendingListMutex);
 		drained.swap(gDHashPendingByList);
 		gDHashPendingListCount.store(0, std::memory_order_release);
+	}
+}
+
+void DX12DHashInvalidateCachedHashes()
+{
+	if (!gDHashCacheAlive.load(std::memory_order_acquire))
+		return;
+	std::lock_guard lock(gDHashCacheMutex);
+	for (auto &[res, entry] : gDHashCache) {
+		(void)res;
+		entry.dhashValid = false;
+		entry.liveDHashValid = false;
 	}
 }
 
@@ -1002,25 +1026,42 @@ bool DX12DHashGetForTexture(
 	{
 		std::lock_guard lock(gDHashCacheMutex);
 		auto &entry = gDHashCache[rawTexture];
+		gDHashCacheCount.store(gDHashCache.size(), std::memory_order_release);
 		if (entry.mipLevels != desc.MipLevels || entry.width != desc.Width || entry.height != desc.Height) {
 			entry = TextureDHashCacheEntry{};
 			entry.width = desc.Width;
 			entry.height = desc.Height;
 			entry.mipLevels = desc.MipLevels;
 			entry.resourceGeneration = 1;
+			entry.trackedUploads = false;
 			entry.subresourceGenerations.assign(desc.MipLevels, 1);
 		}
-		const bool sameKey = entry.dhashValid && entry.dhashFormat == format &&
-			entry.dhashPreferMipSize == preferMipSize &&
-			entry.dhashMostDetailedMip == clampedFirstMip &&
-			entry.dhashMipLevels == normalizedMipLevels;
-		const bool currentGen = entry.dhashGeneration == entry.resourceGeneration;
-		if (readPolicy != DX12DHashReadPolicy::Live && sameKey && (currentGen || !allowRehash)) {
-			*outHash = entry.dhash;
-			return true;
+		if (readPolicy == DX12DHashReadPolicy::Live) {
+			const bool sameLiveKey = entry.trackedUploads && entry.liveDHashValid &&
+				entry.liveDHashGeneration == entry.resourceGeneration &&
+				entry.liveDHashFormat == format &&
+				entry.liveDHashPreferMipSize == preferMipSize &&
+				entry.liveDHashMostDetailedMip == clampedFirstMip &&
+				entry.liveDHashMipLevels == normalizedMipLevels;
+			if (sameLiveKey) {
+				*outHash = entry.liveDHash;
+				return true;
+			}
+		} else {
+			const bool sameKey = entry.dhashValid && entry.dhashFormat == format &&
+				entry.dhashPreferMipSize == preferMipSize &&
+				entry.dhashMostDetailedMip == clampedFirstMip &&
+				entry.dhashMipLevels == normalizedMipLevels;
+			const bool currentGen = entry.dhashGeneration == entry.resourceGeneration;
+			const bool hashedBeforeAnyInit = entry.trackedUploads && entry.dhashGeneration == 0 && entry.resourceGeneration > 0;
+			if (sameKey && (currentGen || (!allowRehash && !hashedBeforeAnyInit))) {
+				*outHash = entry.dhash;
+				return true;
+			}
 		}
+		const bool currentGen = entry.dhashGeneration == entry.resourceGeneration;
 		const bool needLatest = readPolicy == DX12DHashReadPolicy::Live ||
-			(entry.dhashValid && allowRehash && !currentGen);
+			(entry.dhashValid && (allowRehash || (entry.trackedUploads && entry.dhashGeneration == 0)) && !currentGen);
 		const uint64_t requiredGen = needLatest ? entry.resourceGeneration : 0;
 		mipToSample = SelectOptimalMip(desc, entry, preferMipSize, requiredGen, clampedFirstMip, normalizedMipLevels);
 		observedGen = entry.resourceGeneration;
@@ -1059,19 +1100,31 @@ bool DX12DHashGetForTexture(
 			return false;
 	}
 
-	if (readPolicy != DX12DHashReadPolicy::Live) {
+	{
 		std::lock_guard lock(gDHashCacheMutex);
 		const auto it = gDHashCache.find(rawTexture);
 		if (it != gDHashCache.end() && it->second.resourceGeneration == observedGen &&
 			it->second.width == desc.Width && it->second.height == desc.Height && it->second.mipLevels == desc.MipLevels) {
-			it->second.dhash = computed;
-			it->second.dhashValid = true;
-			it->second.dhashGeneration = observedGen;
-			it->second.dhashMipLevel = mipToSample;
-			it->second.dhashFormat = format;
-			it->second.dhashPreferMipSize = preferMipSize;
-			it->second.dhashMostDetailedMip = clampedFirstMip;
-			it->second.dhashMipLevels = normalizedMipLevels;
+			if (readPolicy == DX12DHashReadPolicy::Live) {
+				if (it->second.trackedUploads) {
+					it->second.liveDHash = computed;
+					it->second.liveDHashValid = true;
+					it->second.liveDHashGeneration = observedGen;
+					it->second.liveDHashFormat = format;
+					it->second.liveDHashPreferMipSize = preferMipSize;
+					it->second.liveDHashMostDetailedMip = clampedFirstMip;
+					it->second.liveDHashMipLevels = normalizedMipLevels;
+				}
+			} else {
+				it->second.dhash = computed;
+				it->second.dhashValid = true;
+				it->second.dhashGeneration = observedGen;
+				it->second.dhashMipLevel = mipToSample;
+				it->second.dhashFormat = format;
+				it->second.dhashPreferMipSize = preferMipSize;
+				it->second.dhashMostDetailedMip = clampedFirstMip;
+				it->second.dhashMipLevels = normalizedMipLevels;
+			}
 		}
 	}
 

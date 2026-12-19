@@ -4701,7 +4701,7 @@ bool DX12ModRuntimeLoad(
 	DX12ClearBufferContentCache();
 	DX12DHashSetSettings(dhashSettings.mipSize, dhashSettings.allowRehash);
 	DX12DHashSetActive(usesDHash);
-	DX12DHashClearCache();
+	DX12DHashInvalidateCachedHashes();
 	InterlockedExchange(&gHasCustomCompute, hasCustomCompute ? 1 : 0);
 	InterlockedExchange(
 		&gHasDrawSrvTextureReplacementOverrides,
