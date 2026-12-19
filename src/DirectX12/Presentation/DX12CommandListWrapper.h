@@ -678,8 +678,18 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			}
 			if (mRuntimeState.viewportCount > 0)
 				mCommandList->RSSetViewports(mRuntimeState.viewportCount, mRuntimeState.viewports);
-			if (mRuntimeState.scissorRectCount > 0)
-				mCommandList->RSSetScissorRects(mRuntimeState.scissorRectCount, mRuntimeState.scissorRects);
+			if (mRuntimeState.scissorRectCount > 0) {
+				if (DX12HotPathState::rasterizerDisableScissor.load(std::memory_order_relaxed)) {
+					const UINT scCount = (std::min)(mRuntimeState.scissorRectCount,
+						static_cast<UINT>(D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE));
+					std::array<D3D12_RECT, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> wide{};
+					for (UINT i = 0; i < scCount; ++i)
+						wide[i] = { 0, 0, D3D12_VIEWPORT_BOUNDS_MAX, D3D12_VIEWPORT_BOUNDS_MAX };
+					mCommandList->RSSetScissorRects(scCount, wide.data());
+				} else {
+					mCommandList->RSSetScissorRects(mRuntimeState.scissorRectCount, mRuntimeState.scissorRects);
+				}
+			}
 			if (mRuntimeState.ia.primitiveTopology != D3D_PRIMITIVE_TOPOLOGY_UNDEFINED)
 				mCommandList->IASetPrimitiveTopology(mRuntimeState.ia.primitiveTopology);
 			if (mRuntimeState.ia.hasIndexBuffer)
@@ -1286,13 +1296,14 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		{
 			DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::Rasterizer);
 		DX12_PROF_STAGE_BEGIN(RSSetScissorRects);
-			if (mCommandListType == D3D12_COMMAND_LIST_TYPE_DIRECT &&
+			const bool internalReplay = DX12InternalReplayState::IsActive();
+			if (!internalReplay && mCommandListType == D3D12_COMMAND_LIST_TYPE_DIRECT &&
 					NumRects <= std::size(mRuntimeState.scissorRects) && (!NumRects || pRects)) {
 				if (NumRects)
 					std::copy_n(pRects, NumRects, mRuntimeState.scissorRects);
 				mRuntimeState.scissorRectCount = NumRects;
 			}
-			if (!DX12InternalReplayState::IsActive() &&
+			if (!internalReplay &&
 				DX12HotPathState::rasterizerDisableScissor.load(std::memory_order_relaxed) &&
 				NumRects > 0 && NumRects <= D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE && pRects) {
 				std::array<D3D12_RECT, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> wide{};

@@ -12588,6 +12588,254 @@ void main(uint3 id : SV_DispatchThreadID) {
 	std::printf("PASS parity-h7-39-dump-usage-continuous-recording\n");
 }
 
+void TestH740RasterizerDisableScissorRestoreGuardParity(ID3D12Device *device)
+{
+	std::error_code ec;
+	const std::filesystem::path dir =
+		std::filesystem::temp_directory_path() / L"projectbunny_h7_40_scissor_guard";
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	H7GpuContext ctx(device);
+
+	const char *vsSrc = R"(
+float4 main(uint vid : SV_VertexID) : SV_Position {
+	float2 p[3] = { float2(-1, -1), float2(-1, 3), float2(3, -1) };
+	return float4(p[vid % 3], 0.5, 1.0);
+}
+)";
+	const char *psGreenSrc = R"(
+float4 main(float4 pos : SV_Position) : SV_Target0 { return float4(0.0, 1.0, 0.0, 1.0); }
+)";
+	const char *psBlueSrc = R"(
+float4 main(float4 pos : SV_Position) : SV_Target0 { return float4(0.0, 0.0, 1.0, 1.0); }
+)";
+	const char *psYellowSrc = R"(
+float4 main(float4 pos : SV_Position) : SV_Target0 { return float4(1.0, 1.0, 0.0, 1.0); }
+)";
+	const std::filesystem::path inlineVsPath = dir / L"inline_vs.hlsl";
+	const std::filesystem::path inlinePsRedPath = dir / L"inline_ps_red.hlsl";
+	WriteH7TextFile(inlineVsPath, vsSrc);
+	WriteH7TextFile(inlinePsRedPath,
+		"float4 main(float4 pos : SV_Position) : SV_Target0 { return float4(1.0, 0.0, 0.0, 1.0); }\n");
+
+	ComPtr<ID3DBlob> vsBlob, psGreenBlob, psBlueBlob, psYellowBlob, errBlob;
+	H7CheckHr(D3DCompile(vsSrc, std::strlen(vsSrc), "h740_vs.hlsl", nullptr, nullptr, "main", "vs_5_0", 0, 0, &vsBlob, &errBlob), "H7-40 VS");
+	H7CheckHr(D3DCompile(psGreenSrc, std::strlen(psGreenSrc), "h740_psg.hlsl", nullptr, nullptr, "main", "ps_5_0", 0, 0, &psGreenBlob, &errBlob), "H7-40 PS green");
+	H7CheckHr(D3DCompile(psBlueSrc, std::strlen(psBlueSrc), "h740_psb.hlsl", nullptr, nullptr, "main", "ps_5_0", 0, 0, &psBlueBlob, &errBlob), "H7-40 PS blue");
+	H7CheckHr(D3DCompile(psYellowSrc, std::strlen(psYellowSrc), "h740_psy.hlsl", nullptr, nullptr, "main", "ps_5_0", 0, 0, &psYellowBlob, &errBlob), "H7-40 PS yellow");
+
+	const uint64_t psBlueHash = DX12ModHashShaderBytecode(psBlueBlob->GetBufferPointer(), psBlueBlob->GetBufferSize());
+	const uint64_t psYellowHash = DX12ModHashShaderBytecode(psYellowBlob->GetBufferPointer(), psYellowBlob->GetBufferSize());
+
+	D3D12_ROOT_SIGNATURE_DESC rsDesc{ 0, nullptr, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+	ComPtr<ID3DBlob> rsBlob;
+	H7CheckHr(D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, &errBlob), "H7-40 RS blob");
+	ComPtr<ID3D12RootSignature> rootSig;
+	H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(), IID_PPV_ARGS(&rootSig)), "H7-40 RS");
+
+	auto makePso = [&](ID3DBlob *ps) {
+		D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+		pd.pRootSignature = rootSig.Get();
+		pd.VS = { vsBlob->GetBufferPointer(), vsBlob->GetBufferSize() };
+		pd.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
+		pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+		pd.SampleMask = UINT_MAX;
+		pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+		pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+		pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+		pd.NumRenderTargets = 1;
+		pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+		pd.SampleDesc.Count = 1;
+		ComPtr<ID3D12PipelineState> pso;
+		H7CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso)), "H7-40 PSO");
+		return pso;
+	};
+	ComPtr<ID3D12PipelineState> psoGreen = makePso(psGreenBlob.Get());
+	ComPtr<ID3D12PipelineState> psoBlue = makePso(psBlueBlob.Get());
+	ComPtr<ID3D12PipelineState> psoYellow = makePso(psYellowBlob.Get());
+
+	D3D12_HEAP_PROPERTIES defHeap{ D3D12_HEAP_TYPE_DEFAULT };
+	D3D12_RESOURCE_DESC rtDesc{};
+	rtDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+	rtDesc.Width = 4;
+	rtDesc.Height = 4;
+	rtDesc.DepthOrArraySize = 1;
+	rtDesc.MipLevels = 1;
+	rtDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	rtDesc.SampleDesc.Count = 1;
+	rtDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+	ComPtr<ID3D12Resource> rt1, rt2;
+	H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&defHeap, D3D12_HEAP_FLAG_NONE, &rtDesc,
+		D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&rt1)), "H7-40 rt1");
+	H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&defHeap, D3D12_HEAP_FLAG_NONE, &rtDesc,
+		D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&rt2)), "H7-40 rt2");
+
+	D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	ComPtr<ID3D12DescriptorHeap> rtvHeap;
+	H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHeapDesc, IID_PPV_ARGS(&rtvHeap)), "H7-40 rtvHeap");
+	const UINT rtvInc = ctx.wrappedDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+	const D3D12_CPU_DESCRIPTOR_HANDLE rtv1 = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+	const D3D12_CPU_DESCRIPTOR_HANDLE rtv2{ rtv1.ptr + rtvInc };
+	ctx.wrappedDevice->CreateRenderTargetView(rt1.Get(), nullptr, rtv1);
+	ctx.wrappedDevice->CreateRenderTargetView(rt2.Get(), nullptr, rtv2);
+
+	D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+	UINT64 rbBytes = 0;
+	device->GetCopyableFootprints(&rtDesc, 0, 1, 0, &fp, nullptr, nullptr, &rbBytes);
+	ComPtr<ID3D12Resource> rb = CreateH7ReadbackBuffer(device, rbBytes);
+
+	auto readPixel = [&](ID3D12Resource *rt, UINT x, UINT y) -> std::array<uint8_t, 4> {
+		ctx.Reset();
+		D3D12_RESOURCE_BARRIER b{};
+		b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		b.Transition = { rt, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE };
+		ctx.list->ResourceBarrier(1, &b);
+		D3D12_TEXTURE_COPY_LOCATION srcLoc{ rt, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {} };
+		srcLoc.SubresourceIndex = 0;
+		D3D12_TEXTURE_COPY_LOCATION dstLoc{ rb.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {} };
+		dstLoc.PlacedFootprint = fp;
+		ctx.list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+		std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+		ctx.list->ResourceBarrier(1, &b);
+		ctx.ExecuteAndWait();
+		void *p = nullptr;
+		const D3D12_RANGE r{ 0, static_cast<SIZE_T>(rbBytes) };
+		H7CheckHr(rb->Map(0, &r, &p), "H7-40 map rb");
+		const uint8_t *row = static_cast<const uint8_t *>(p) + fp.Offset + y * fp.Footprint.RowPitch + x * 4u;
+		const std::array<uint8_t, 4> px{ row[0], row[1], row[2], row[3] };
+		rb->Unmap(0, nullptr);
+		return px;
+	};
+
+	// Config with rasterizer_disable_scissor = 1, deferred pass draw, and inline scissor_enable = true draw
+	const std::filesystem::path iniOnPath = dir / L"d3dx_on.ini";
+	{
+		std::ostringstream ini;
+		ini << "[Rendering]\n"
+			<< "rasterizer_disable_scissor = 1\n"
+			<< "[CustomShaderH740Defer]\n"
+			<< "defer = end_render_pass\n"
+			<< "draw = from_caller\n"
+			<< "[ShaderOverrideH740DeferTrigger]\n"
+			<< "hash = " << std::hex << std::setw(16) << std::setfill('0') << psBlueHash << "\n"
+			<< "handling = skip\n"
+			<< "run = CustomShaderH740Defer\n"
+			<< "[CustomShaderH740InlineScissorOn]\n"
+			<< "scope = inline\n"
+			<< "vs = inline_vs.hlsl\n"
+			<< "ps = inline_ps_red.hlsl\n"
+			<< "scissor_enable = true\n"
+			<< "draw = 3, 0\n"
+			<< "[ShaderOverrideH740InlineTrigger]\n"
+			<< "hash = " << std::hex << std::setw(16) << std::setfill('0') << psYellowHash << "\n"
+			<< "handling = skip\n"
+			<< "run = CustomShaderH740InlineScissorOn\n";
+		WriteH7TextFile(iniOnPath, ini.str());
+	}
+	LoadH7Ini(iniOnPath, "H7-40 load rasterizer_disable_scissor=1 INI");
+	DX12HotPathState::Update();
+	H7Require(DX12HotPathState::rasterizerDisableScissor.load(std::memory_order_acquire),
+		"H7-40 rasterizerDisableScissor active");
+
+	const FLOAT black[4] = { 0.f, 0.f, 0.f, 1.f };
+	const D3D12_VIEWPORT vp{ 0.f, 0.f, 4.f, 4.f, 0.f, 1.f };
+	const D3D12_RECT tightSc{ 0, 0, 1, 1 };
+	const D3D12_RECT fullSc{ 0, 0, 4, 4 };
+
+	// Part A: Deferred RenderPass draw + FlushDeferredRenderPassDraws on OMSetRenderTargets must keep wide scissor
+	{
+		ctx.Reset();
+		ctx.list->ClearRenderTargetView(rtv1, black, 0, nullptr);
+		ctx.list->ClearRenderTargetView(rtv2, black, 0, nullptr);
+		ctx.list->RSSetViewports(1, &vp);
+		ctx.list->RSSetScissorRects(1, &tightSc);
+		ctx.list->OMSetRenderTargets(1, &rtv1, FALSE, nullptr);
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->SetGraphicsRootSignature(rootSig.Get());
+		ctx.list->SetPipelineState(psoBlue.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0); // queued as deferred draw on rt1
+		// Switch RT -> triggers FlushDeferredRenderPassDraws (draws blue to rt1, then restores caller state!)
+		ctx.list->OMSetRenderTargets(1, &rtv2, FALSE, nullptr);
+		// Draw green on rt2 WITHOUT re-calling RSSetScissorRects!
+		ctx.list->SetPipelineState(psoGreen.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.ExecuteAndWait();
+
+		const auto rt1p33 = readPixel(rt1.Get(), 3, 3);
+		const auto rt2p33 = readPixel(rt2.Get(), 3, 3);
+		H7Require(rt1p33[2] >= 250 && rt1p33[0] == 0 && rt1p33[1] == 0,
+			"H7-40 Part A deferred draw kept wide scissor at (3,3)");
+		H7Require(rt2p33[1] >= 250 && rt2p33[0] == 0 && rt2p33[2] == 0,
+			"H7-40 Part A FlushDeferredRenderPassDraws restored wide scissor for subsequent game draw at (3,3)");
+	}
+
+	// Part B + Part C: InternalReplay RSSetScissorRects does not clobber saved tightSc;
+	// inline custom draw with scissor_enable=true clips to tightSc (0,0) only,
+	// and restores wide scissor so subsequent game draw hits (3,3)!
+	{
+		ctx.Reset();
+		ctx.list->ClearRenderTargetView(rtv1, black, 0, nullptr);
+		ctx.list->ClearRenderTargetView(rtv2, black, 0, nullptr);
+		ctx.list->RSSetViewports(1, &vp);
+		ctx.list->RSSetScissorRects(1, &tightSc);
+		{
+			DX12InternalReplayScope replay;
+			ctx.list->RSSetScissorRects(1, &fullSc); // must NOT overwrite saved tightSc
+		}
+		ctx.list->OMSetRenderTargets(1, &rtv1, FALSE, nullptr);
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->SetGraphicsRootSignature(rootSig.Get());
+		ctx.list->SetPipelineState(psoYellow.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0); // runs CustomShaderH740InlineScissorOn (red, scissor_enable=true -> tightSc)
+
+		// Now switch to rt2 (no RSSetScissorRects!) and draw normal game green -> must hit (3,3) via restored wide scissor
+		ctx.list->OMSetRenderTargets(1, &rtv2, FALSE, nullptr);
+		ctx.list->SetPipelineState(psoGreen.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.ExecuteAndWait();
+
+		const auto rt1p00 = readPixel(rt1.Get(), 0, 0);
+		const auto rt1p33 = readPixel(rt1.Get(), 3, 3);
+		const auto rt2p33 = readPixel(rt2.Get(), 3, 3);
+		H7Require(rt1p00[0] >= 250 && rt1p00[1] == 0, "H7-40 Part B/C inline scissor_enable=true drew red at (0,0)");
+		H7Require(rt1p33[0] == 0 && rt1p33[1] == 0 && rt1p33[2] == 0,
+			"H7-40 Part B/C inline scissor_enable=true clipped (3,3) using preserved tightSc (not clobbered by InternalReplay)");
+		H7Require(rt2p33[1] >= 250 && rt2p33[0] == 0,
+			"H7-40 Part B inline draw restored wide scissor for subsequent game draw at (3,3)");
+	}
+
+	// Part D: rasterizer_disable_scissor = 0 restores normal clipping
+	{
+		ReloadEmptyH7Ini(dir);
+		DX12HotPathState::Update();
+		H7Require(!DX12HotPathState::rasterizerDisableScissor.load(std::memory_order_acquire),
+			"H7-40 reload empty disables rasterizerDisableScissor");
+
+		ctx.Reset();
+		ctx.list->ClearRenderTargetView(rtv1, black, 0, nullptr);
+		ctx.list->RSSetViewports(1, &vp);
+		ctx.list->RSSetScissorRects(1, &tightSc);
+		ctx.list->OMSetRenderTargets(1, &rtv1, FALSE, nullptr);
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->SetGraphicsRootSignature(rootSig.Get());
+		ctx.list->SetPipelineState(psoGreen.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.ExecuteAndWait();
+
+		const auto p00 = readPixel(rt1.Get(), 0, 0);
+		const auto p33 = readPixel(rt1.Get(), 3, 3);
+		H7Require(p00[1] >= 250, "H7-40 Part D disabled mode drew green at (0,0)");
+		H7Require(p33[0] == 0 && p33[1] == 0 && p33[2] == 0, "H7-40 Part D disabled mode clipped (3,3)");
+	}
+
+	ctx.DumpDebugMessages();
+	H7Require(ctx.debugErrorCount == 0, "H7-40 WARP parity test had 0 debug errors");
+	std::filesystem::remove_all(dir, ec);
+	std::printf("PASS parity-h7-40-rasterizer-disable-scissor-restore-guard\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -12787,6 +13035,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-39-dump-usage-continuous-recording") == 0) {
 		TestH739DumpUsageContinuousRecordingParity(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-40-rasterizer-disable-scissor-restore-guard") == 0) {
+		TestH740RasterizerDisableScissorRestoreGuardParity(device);
 		return true;
 	}
 	return false;

@@ -4304,6 +4304,10 @@ bool DX12ModExecuteInlineCustomDraw(
 	if (forceWideScissor) {
 		const D3D12_RECT wideSc{ 0, 0, D3D12_VIEWPORT_BOUNDS_MAX, D3D12_VIEWPORT_BOUNDS_MAX };
 		commandList->RSSetScissorRects(1, &wideSc);
+	} else if (op.spec.scissorEnable.value_or(false) && state->scissorRectCount > 0) {
+		const UINT scCount = (std::min)(state->scissorRectCount,
+			static_cast<UINT>(D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE));
+		commandList->RSSetScissorRects(scCount, state->scissorRects);
 	} else if (op.hasRecordedScissor) {
 		commandList->RSSetScissorRects(1, &op.recordedScissor);
 	} else if (setFallbackVp) {

@@ -1099,7 +1099,12 @@ public:
 					const UINT scCount = (std::min)(st->scissorRectCount, static_cast<UINT>(D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE));
 					std::array<D3D12_RECT, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> scissors{};
 					UINT effectiveScCount = scCount;
-					if (draw.scissorEnable.has_value() && !*draw.scissorEnable) {
+					const bool globalDisableScissor =
+						DX12HotPathState::rasterizerDisableScissor.load(std::memory_order_relaxed);
+					const bool useWideScissor =
+						(draw.scissorEnable.has_value() && !*draw.scissorEnable) ||
+						(globalDisableScissor && !draw.scissorEnable.value_or(false));
+					if (useWideScissor) {
 						effectiveScCount = (std::max)(1u, scCount);
 						for (UINT i = 0; i < effectiveScCount; ++i)
 							scissors[i] = { 0, 0, D3D12_VIEWPORT_BOUNDS_MAX, D3D12_VIEWPORT_BOUNDS_MAX };
