@@ -942,6 +942,8 @@ bool IsPersistentRwTextureConfig(const Bunny::ResourceConfig &config)
 	return false;
 }
 
+static DXGI_FORMAT ResolveDepthResourceBackingFormat(DXGI_FORMAT depthFormat, DXGI_FORMAT *outSrvFormat);
+
 DX12LoadedResource *EnsurePersistentRwTexture(
 	ID3D12Device *device, const std::wstring &name,
 	std::shared_ptr<const DX12TextureView> *view)
@@ -1011,6 +1013,16 @@ DX12LoadedResource *EnsurePersistentRwTexture(
 		(config.textureMipLevels == 0u ? ComputeFullMipLevels(width, is1D ? 1u : height, is3D ? depthOrSlices : 1u) :
 			(config.textureMipLevels != UINT32_MAX ? config.textureMipLevels : 1u));
 	const DXGI_FORMAT format = ParseDx12ResourceFormat(config.format);
+	const bool isDepthFormat =
+		format == DXGI_FORMAT_D32_FLOAT ||
+		format == DXGI_FORMAT_D16_UNORM ||
+		format == DXGI_FORMAT_D24_UNORM_S8_UINT ||
+		format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+	const bool depthBacked = explicitDs || isDepthFormat;
+	DXGI_FORMAT srvFormat = format;
+	DXGI_FORMAT resourceFormat = format;
+	if (depthBacked)
+		resourceFormat = ResolveDepthResourceBackingFormat(format, &srvFormat);
 
 	std::vector<unsigned char> inlineBytes;
 	bool hasInlineData = false;
@@ -1021,20 +1033,20 @@ DX12LoadedResource *EnsurePersistentRwTexture(
 		hasInlineData = true;
 	}
 
-	D3D12_FEATURE_DATA_FORMAT_SUPPORT support{format};
+	D3D12_FEATURE_DATA_FORMAT_SUPPORT support{ srvFormat };
 	const UINT reqDimBit = is1D ? D3D12_FORMAT_SUPPORT1_TEXTURE1D :
 		(is3D ? D3D12_FORMAT_SUPPORT1_TEXTURE3D :
 			(isCubeType ? D3D12_FORMAT_SUPPORT1_TEXTURECUBE : D3D12_FORMAT_SUPPORT1_TEXTURE2D));
-	const UINT required1 = reqDimBit | (explicitRw && msaaCount == 1 ? D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW : 0u);
+	const UINT required1 = reqDimBit | (!depthBacked && explicitRw && msaaCount == 1 ? D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW : 0u);
 	const bool validParams = width > 0 && width <= D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION &&
 		(is1D || (height > 0 && height <= D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION)) &&
 		(!isCubeType || (width == height && depthOrSlices >= 6u && (depthOrSlices % 6u) == 0u)) &&
 		depthOrSlices > 0 && depthOrSlices <= static_cast<UINT>(is3D ? D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION : D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION) &&
 		(is1D || is3D || isCubeType || isArray || depthOrSlices == 1) &&
-		format != DXGI_FORMAT_UNKNOWN &&
+		srvFormat != DXGI_FORMAT_UNKNOWN &&
 		SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) &&
 		(support.Support1 & required1) == required1 &&
-		(!explicitRw || msaaCount > 1 || (support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE) != 0);
+		(depthBacked || !explicitRw || msaaCount > 1 || (support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE) != 0);
 
 	ID3D12Resource *texture = nullptr;
 	ID3D12DescriptorHeap *srvHeap = nullptr;
@@ -1052,11 +1064,11 @@ DX12LoadedResource *EnsurePersistentRwTexture(
 		desc.Height = height;
 		desc.DepthOrArraySize = static_cast<UINT16>(depthOrSlices);
 		desc.MipLevels = static_cast<UINT16>(mips);
-		desc.Format = format;
+		desc.Format = resourceFormat;
 		desc.SampleDesc.Count = msaaCount;
 		desc.SampleDesc.Quality = msaaQuality;
 		desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-		if (explicitDs) {
+		if (depthBacked) {
 			desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
 		} else {
 			if (explicitRw && msaaCount == 1)
@@ -1065,7 +1077,7 @@ DX12LoadedResource *EnsurePersistentRwTexture(
 				desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
 		}
 		const auto initState = hasInlineData ? D3D12_RESOURCE_STATE_COPY_DEST :
-			((msaaCount > 1 && !explicitDs) ?
+			((msaaCount > 1 && !depthBacked) ?
 				(DX12ModTextureReadState | D3D12_RESOURCE_STATE_RESOLVE_SOURCE) : DX12ModTextureReadState);
 
 		if (SUCCEEDED(device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &desc,
@@ -1122,7 +1134,7 @@ DX12LoadedResource *EnsurePersistentRwTexture(
 				}
 			}
 			if (uploadedOk && DX12DrawTextureSrvViewUtils::CreateSrvHeap(device, &srvHeap) && srvHeap) {
-				srvDesc.Format = format;
+				srvDesc.Format = srvFormat;
 				srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
 				if (is1D) {
 					if (isArray || depthOrSlices > 1) {

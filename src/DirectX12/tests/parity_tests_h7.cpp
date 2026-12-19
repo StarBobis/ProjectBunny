@@ -823,6 +823,68 @@ void TestH721ResourceDataPrecedenceParity(ID3D12Device *device)
 	std::puts("PASS DX12 H7-21 Typed Inline Resource data= Precedence & Conflict Warning");
 }
 
+void TestH722DepthSrvFirstParity(ID3D12Device *device)
+{
+	H7GpuContext ctx(device);
+	const std::filesystem::path dir =
+		std::filesystem::temp_directory_path() / ("dx12_h7_22_" + std::to_string(GetCurrentProcessId()));
+	std::error_code ec;
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	const auto iniPath = dir / L"depth_srv_first.ini";
+	WriteH7TextFile(iniPath,
+		"[ResourceDepth32]\n"
+		"type = Texture2D\n"
+		"format = D32_FLOAT\n"
+		"width = 16\n"
+		"height = 16\n"
+		"bind_flags = depth_stencil shader_resource\n\n"
+		"[ResourceDepth24S8]\n"
+		"type = Texture2D\n"
+		"format = D24_UNORM_S8_UINT\n"
+		"width = 16\n"
+		"height = 16\n"
+		"bind_flags = depth_stencil shader_resource\n");
+	LoadH7Ini(iniPath, "H7-22 load depth_srv_first.ini");
+
+	// Read SRV FIRST before any oD/DSV creation — must allocate TYPELESS backing + typed SRV format.
+	std::shared_ptr<const DX12TextureView> srv32, srv24;
+	H7Require(DX12DrawTextureCaptureUtils::ReadNamedView(ctx.nativeDevice.Get(), nullptr, nullptr, L"ResourceDepth32", srv32) ==
+		DX12NamedTextureResult::Resolved && srv32 && srv32->resource,
+		"H7-22 SRV-first creation of D32_FLOAT succeeded");
+	H7Require(srv32->resource->GetDesc().Format == DXGI_FORMAT_R32_TYPELESS &&
+		(srv32->resource->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0 &&
+		srv32->desc.Format == DXGI_FORMAT_R32_FLOAT,
+		"H7-22 D32_FLOAT SRV-first uses R32_TYPELESS backing + R32_FLOAT SRV");
+
+	H7Require(DX12DrawTextureCaptureUtils::ReadNamedView(ctx.nativeDevice.Get(), nullptr, nullptr, L"ResourceDepth24S8", srv24) ==
+		DX12NamedTextureResult::Resolved && srv24 && srv24->resource,
+		"H7-22 SRV-first creation of D24_UNORM_S8_UINT succeeded");
+	H7Require(srv24->resource->GetDesc().Format == DXGI_FORMAT_R24G8_TYPELESS &&
+		(srv24->resource->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0 &&
+		srv24->desc.Format == DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+		"H7-22 D24_UNORM_S8_UINT SRV-first uses R24G8_TYPELESS backing + R24_UNORM_X8_TYPELESS SRV");
+
+	// Now bind the SAME resources as DSV (oD) and confirm they reuse the same backing resource cleanly!
+	ComPtr<ID3D12Resource> dsvRes32, dsvRes24;
+	D3D12_CPU_DESCRIPTOR_HANDLE dsvCpu32{}, dsvCpu24{};
+	ComPtr<ID3D12DescriptorHeap> dsvHeap32, dsvHeap24;
+	D3D12_RESOURCE_STATES restore32{}, restore24{};
+	H7Require(DX12EnsureNamedDepthStencilView(ctx.nativeDevice.Get(), L"ResourceDepth32", dsvRes32, dsvCpu32, dsvHeap32, restore32) &&
+		dsvRes32.Get() == srv32->resource.Get() && dsvCpu32.ptr != 0,
+		"H7-22 D32_FLOAT DSV reuses SRV-first typeless backing resource");
+	H7Require(DX12EnsureNamedDepthStencilView(ctx.nativeDevice.Get(), L"ResourceDepth24S8", dsvRes24, dsvCpu24, dsvHeap24, restore24) &&
+		dsvRes24.Get() == srv24->resource.Get() && dsvCpu24.ptr != 0,
+		"H7-22 D24_UNORM_S8_UINT DSV reuses SRV-first typeless backing resource");
+
+	ReloadEmptyH7Ini(dir);
+	ctx.DumpDebugMessages();
+	H7Require(ctx.debugErrorCount == 0, "H7-22 zero D3D12 debug layer errors");
+	std::filesystem::remove_all(dir, ec);
+	std::puts("PASS DX12 H7-22 SRV-First Depth Resource Typeless Creation Parity");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -838,6 +900,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-21-resource-data") == 0) {
 		TestH721ResourceDataPrecedenceParity(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-22-depth-srv-first") == 0) {
+		TestH722DepthSrvFirstParity(device);
 		return true;
 	}
 	return false;
