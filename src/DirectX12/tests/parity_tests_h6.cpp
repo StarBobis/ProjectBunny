@@ -3962,11 +3962,8 @@ void TestH6fHuntingFaOverlayMcpParity(IDXGIFactory4 *factory, ID3D12Device *rawD
 			auto cap = std::make_shared<DX12OutputDescriptor>();
 			cap->tracked = true;
 			cap->descriptor = t.binding.descriptor;
-			raw->AddRef();
-			cap->retainedResource.reset(raw, [](ID3D12Resource *r) {
-				if (r)
-					r->Release();
-			});
+			if (DX12RetainResource(raw))
+				cap->retainedResource.Attach(raw);
 			t.outputBinding.kind = DescriptorKind::RTV;
 			t.outputBinding.captured = cap;
 			return t;
