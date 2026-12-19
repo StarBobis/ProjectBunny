@@ -1990,6 +1990,7 @@ bool TextureOverridesHaveDrawSrvReplacement(
 struct RecordingRequirements {
 	bool nativeIaRegions = false;
 	bool drawNeedsIa = false;
+	bool needsAugmentedGraphicsRoot = false;
 	unsigned bindingProperties = 0;
 };
 
@@ -2210,19 +2211,28 @@ static RecordingRequirements FindRecordingRequirements(const Bunny::CommandListM
 		byName.emplace(Bunny::IniDocumentText::ToLower(name), &list);
 	std::unordered_map<const Bunny::CommandListConfig *, unsigned> visitedScopes;
 	std::unordered_map<std::wstring, const Bunny::DX12CustomShaderElementSpec *> gameElements;
+	std::unordered_set<std::wstring> graphicsRootElements;
 	if (elements) {
 		for (const auto &[name, element] : *elements) {
+			const auto lower = Bunny::IniDocumentText::ToLower(name);
 			const auto &body = element.gameDrawBody;
 			if (body && (body->needsObservedIa || element.hasTopology || body->drawsIndexed || !body->assignments.empty()))
-				gameElements.emplace(Bunny::IniDocumentText::ToLower(name), &element);
+				gameElements.emplace(lower, &element);
+			if (!element.IsComputeOnly() &&
+				(element.HasStreamOutputConfig() || element.iniParamsRegister >= 0 || element.hasSamplerOverride ||
+				 element.hasStage[0] || element.hasStage[1] || element.hasStage[2] ||
+				 element.hasStage[3] || element.hasStage[4]))
+				graphicsRootElements.insert(lower);
 		}
 	}
-	const auto scanPending = [&](bool fromShaderOverride, bool allowGraphicsWrite = true) {
+	const auto scanPending = [&](bool fromShaderOverride, bool allowGraphicsWrite = true, bool fromGraphicsHook = false) {
 		while (!pending.empty()) {
 			const auto item = std::move(pending.back());
 			pending.pop_back();
 			const auto name = Bunny::IniDocumentText::ToLower(item.first);
 			const auto scope = item.second;
+			if (fromGraphicsHook && graphicsRootElements.contains(name))
+				result.needsAugmentedGraphicsRoot = true;
 			if (fromShaderOverride) {
 				const auto element = gameElements.find(name);
 				if (element != gameElements.end()) {
@@ -2258,19 +2268,21 @@ static RecordingRequirements FindRecordingRequirements(const Bunny::CommandListM
 	for (const auto &[name, regex] : regexes)
 		if (MatchesGraphicsShader(regex))
 			scanOverride(regex);
-	scanPending(true, true);
-	if (gamePresent)
-		pending.emplace_back(L"Present", BindingScope::All);
+	scanPending(true, true, true);
 	for (const auto &[hash, group] : textures)
 		for (const auto &texture : group)
 			scanOverride(texture);
-	scanPending(false, true);
+	scanPending(false, true, true);
+	if (gamePresent) {
+		pending.emplace_back(L"Present", BindingScope::All);
+		scanPending(false, true, false);
+	}
 	// Visit shared lists in the broader scope first. A CS-only regex must not
 	// re-enable unsupported graphics filters through its flat action list.
 	for (const auto &[name, regex] : regexes)
 		if (!MatchesGraphicsShader(regex))
 			scanOverride(regex, BindingScope::Dispatch);
-	scanPending(false, false);
+	scanPending(false, false, false);
 	return result;
 }
 
@@ -4474,7 +4486,10 @@ bool DX12ModRuntimeLoad(
 		(ShaderOverridesHaveDescriptorTextureOverrideTrigger(shaderOverrides, commandLists, &proxyGraph) ||
 		 ShaderRegexesHaveDescriptorTextureOverrideTrigger(shaderRegexes, commandLists, &proxyGraph));
 	const bool hasCustomCompute = std::any_of(customShaderElements.begin(), customShaderElements.end(),
-		[](const auto &entry) { return entry.second.IsComputeOnly(true); });
+		[](const auto &entry) {
+			return entry.second.IsComputeOnly(true) ||
+				(entry.second.hasStage[5] && _wcsicmp(entry.second.stageFiles[5].c_str(), L"null") != 0);
+		});
 	bool capturesSlot = false, copiesSlot = false, copiesName = false, storeCbv = false;
 	for (const auto &section : iniLoad.document.Sections()) {
 		for (const auto &entry : section.entries) {
@@ -4986,15 +5001,17 @@ bool DX12ModRuntimeLoad(
 			});
 		});
 	const bool callerOutputTracking = hasCallerOutputAction || gateNeedsCallerOutputs || std::any_of(gCustomShaderElements.begin(), gCustomShaderElements.end(),
-		[](const auto &entry) { return !entry.second.hasStage[5] && (entry.second.hasOutputAssignment || entry.second.inlineGraphics); });
+		[](const auto &entry) { return !entry.second.IsComputeOnly() && (entry.second.hasOutputAssignment || entry.second.inlineGraphics); });
 	gDX12CallerOutputGeneration.store(callerOutputTracking ? gReloadGeneration : 0, std::memory_order_release);
 	const bool hasAnyShaderFix = std::any_of(gShaderFixIndex.hashes.begin(), gShaderFixIndex.hashes.end(),
 		[](const auto &set) { return !set.empty(); });
 	const bool hasAnyStreamOutput = std::any_of(gCustomShaderElements.begin(), gCustomShaderElements.end(),
 		[](const auto &entry) {
-			return !entry.second.hasStage[5] && entry.second.HasStreamOutputConfig();
+			return !entry.second.IsComputeOnly() && entry.second.HasStreamOutputConfig();
 		});
-	DX12HotPathState::augmentedRootActive.store(hasAnyShaderFix || hasAnyStreamOutput, std::memory_order_release);
+	DX12HotPathState::augmentedRootActive.store(
+		hasAnyShaderFix || hasAnyStreamOutput || requirements.needsAugmentedGraphicsRoot,
+		std::memory_order_release);
 	const bool verboseOverlay = huntingKeys.verboseOverlay;
 	const bool tuneEnable = huntingKeys.tuneEnable;
 	const float tuneStep = huntingKeys.tuneStep;

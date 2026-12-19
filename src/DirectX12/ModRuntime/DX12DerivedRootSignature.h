@@ -4,9 +4,11 @@
 #include <wrl/client.h>
 
 #include <array>
+#include <memory>
 #include <vector>
 
 class DX12SimulateContext;
+struct DX12TextureView;
 
 struct DX12AugmentedRootResult {
 	Microsoft::WRL::ComPtr<ID3D12RootSignature> rootSignature;
@@ -18,6 +20,13 @@ struct DX12AugmentedRootResult {
 	bool hasSamplerTableOverride = false;
 	uint8_t samplerOverrideMode = 0; // Bunny::DX12CustomShaderSamplerMode
 	bool sampler0IsComparison = false;
+};
+
+struct DX12AugmentedTableSrvPatch {
+	UINT rootParameterIndex = 0;
+	UINT descriptorOffset = 0;
+	D3D12_CPU_DESCRIPTOR_HANDLE cpuHandle = {};
+	std::shared_ptr<const DX12TextureView> textureView;
 };
 
 struct DX12AugmentedBindOptions {
@@ -69,15 +78,17 @@ public:
 		ID3D12RootSignature *augmentedRoot, UINT iniParamsRootParam, bool iniParamsIsBuffer,
 		bool isCompute, const float *iniParams = nullptr,
 		int iniParamsTableSlot = -1, bool hasSamplerTableOverride = false,
-		uint8_t samplerOverrideMode = 0, bool sampler0IsComparison = false);
+		uint8_t samplerOverrideMode = 0, bool sampler0IsComparison = false,
+		const std::vector<DX12AugmentedTableSrvPatch> *srvPatches = nullptr);
 
 	bool Bind(ID3D12GraphicsCommandList *list, DX12SimulateContext &state,
 		ID3D12RootSignature *augmentedRoot, const DX12AugmentedBindOptions &options,
-		bool isCompute, const float *iniParams = nullptr)
+		bool isCompute, const float *iniParams = nullptr,
+		const std::vector<DX12AugmentedTableSrvPatch> *srvPatches = nullptr)
 	{
 		return Bind(list, state, augmentedRoot, options.iniParamsRootParam, options.iniParamsIsBuffer,
 			isCompute, iniParams, options.iniParamsTableSlot, options.hasSamplerTableOverride,
-			options.samplerOverrideMode, options.sampler0IsComparison);
+			options.samplerOverrideMode, options.sampler0IsComparison, srvPatches);
 	}
 
 	explicit operator bool() const { return active; }

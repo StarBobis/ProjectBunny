@@ -1265,17 +1265,36 @@ bool DX12ModRecordPresentOverlay(
 				for (const auto &[slot, name] : record.cbvSlots) {
 					if (slot >= 14 || name.empty())
 						continue;
-					const auto &input = channel.ResolveInputBuffer(name);
-					Microsoft::WRL::ComPtr<ID3D12Resource> srcRes = input.resource;
-					std::shared_ptr<const std::vector<unsigned char>> cpuBytes = input.immutableCpuBytes;
+					Microsoft::WRL::ComPtr<ID3D12Resource> srcRes;
+					std::shared_ptr<const std::vector<unsigned char>> cpuBytes;
 					D3D12_RESOURCE_STATES srcState = D3D12_RESOURCE_STATE_GENERIC_READ;
-					if (!srcRes) {
+					{
 						DX12ComputeBufferSnapshot snap{};
 						if (DX12LookupNamedBufferSnapshot(device, commandList, name, nullptr, snap) && snap.resource) {
 							srcRes = snap.resource;
 							cpuBytes = snap.immutableCpuBytes;
 							srcState = snap.readState;
 						}
+					}
+					if (!srcRes) {
+						const std::wstring resolvedName = gResourceAliases.HasAny() ? gResourceAliases.Resolve(name) : name;
+						AcquireSRWLockShared(&gModLock);
+						auto found = gLoadedResources.find(resolvedName);
+						if (found == gLoadedResources.end()) {
+							found = std::find_if(gLoadedResources.begin(), gLoadedResources.end(),
+								[&](const auto &item) { return !_wcsicmp(item.first.c_str(), resolvedName.c_str()); });
+						}
+						if (found != gLoadedResources.end() && found->second.uavResource && found->second.uavByteWidth) {
+							srcRes = found->second.uavResource;
+							srcState = found->second.uavState != D3D12_RESOURCE_STATE_COPY_DEST ?
+								found->second.uavState : D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+						}
+						ReleaseSRWLockShared(&gModLock);
+					}
+					if (!srcRes) {
+						const auto &input = channel.ResolveInputBuffer(name);
+						srcRes = input.resource;
+						cpuBytes = input.immutableCpuBytes;
 					}
 					if (!srcRes)
 						continue;
@@ -1285,7 +1304,11 @@ bool DX12ModRecordPresentOverlay(
 					if (alignedSize == 0)
 						continue;
 					Microsoft::WRL::ComPtr<ID3D12Resource> cbvRes = srcRes;
-					if (rawSize < alignedSize) {
+					const bool needsStage = rawSize < alignedSize ||
+						(srcState != D3D12_RESOURCE_STATE_GENERIC_READ &&
+						 srcState != D3D12_RESOURCE_STATE_COMMON &&
+						 (srcState & D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER) == 0);
+					if (needsStage) {
 						const UINT64 copyBytes = (std::min)(rawSize, UINT64{alignedSize});
 						D3D12_RESOURCE_DESC stageDesc{};
 						stageDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;

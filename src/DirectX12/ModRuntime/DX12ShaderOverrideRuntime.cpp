@@ -2972,7 +2972,7 @@ void DX12CommandListExecutor::RunDynamicDrawPhase(const Bunny::DynamicShaderDraw
 						std::swap(mVm, caller);
 						return completed;
 					}
-					if (!spec->second.HasStreamOutputConfig() && !spec->second.hasOutputAssignment)
+					if (spec->second.hasInvalidIaSlot)
 						return true;
 				}
 			}

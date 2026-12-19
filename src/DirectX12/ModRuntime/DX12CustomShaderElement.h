@@ -254,6 +254,7 @@ public:
 	bool hasDrawCommand = false;   // body records Draw/DrawIndexed/...
 	bool replaysCaller = false;
 	bool hasControlFlow = false;   // body branches on VM state
+	bool hasInvalidIaSlot = false; // body writes a VB slot outside D3D12 IA range (>= 32)
 
 	bool IsComputeOnly(bool callerIsDispatch = false) const
 	{
@@ -323,6 +324,10 @@ public:
 			case CommandListActionKind::SetStreamOutput:
 				out->hasStreamOutputAssignment = true;
 				anyState = true;
+				break;
+			case CommandListActionKind::SetVertexBuffer:
+				if (action.target.slot >= 32)
+					out->hasInvalidIaSlot = true;
 				break;
 			case CommandListActionKind::Dispatch:
 				break;

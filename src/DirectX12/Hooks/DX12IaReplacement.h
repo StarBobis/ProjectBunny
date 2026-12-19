@@ -172,13 +172,15 @@ class DX12CallerPipelineScope
 {
 public:
 	DX12CallerPipelineScope(ID3D12GraphicsCommandList *list, const DX12ModIaReplacement::DrawCall &draw,
-		D3D12_PRIMITIVE_TOPOLOGY topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED)
-		: DX12CallerPipelineScope(list, draw.callerPipeline.Get(), &draw, topology)
+		D3D12_PRIMITIVE_TOPOLOGY topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED,
+		const std::vector<DX12ModIaReplacement::DrawSrvTablePatch> *activeSrvPatches = nullptr)
+		: DX12CallerPipelineScope(list, draw.callerPipeline.Get(), &draw, topology, activeSrvPatches)
 	{
 	}
 
 	DX12CallerPipelineScope(ID3D12GraphicsCommandList *list, ID3D12PipelineState *pipeline,
-		const DX12ModIaReplacement::DrawCall *draw = nullptr, D3D12_PRIMITIVE_TOPOLOGY topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED)
+		const DX12ModIaReplacement::DrawCall *draw = nullptr, D3D12_PRIMITIVE_TOPOLOGY topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED,
+		const std::vector<DX12ModIaReplacement::DrawSrvTablePatch> *activeSrvPatches = nullptr)
 		: commandList(list)
 	{
 		const D3D12_PRIMITIVE_TOPOLOGY effectiveTopology =
@@ -200,12 +202,29 @@ public:
 		DX12InternalReplayScope replay;
 		const bool huntMarking = DX12HuntActiveMarkingScope::Active();
 		if (hasAugmentedRoot && !huntMarking) {
+			std::vector<DX12AugmentedTableSrvPatch> tableSrvPatches;
+			if (activeSrvPatches && !activeSrvPatches->empty()) {
+				tableSrvPatches.reserve(activeSrvPatches->size());
+				for (const auto &p : *activeSrvPatches) {
+					if (p.compute || p.binding.rootDescriptor)
+						continue;
+					if (!p.replacementCpu.ptr && !p.textureView)
+						continue;
+					DX12AugmentedTableSrvPatch entry{};
+					entry.rootParameterIndex = p.binding.rootParameterIndex;
+					entry.descriptorOffset = p.binding.descriptorOffset;
+					entry.cpuHandle = p.replacementCpu;
+					entry.textureView = p.textureView;
+					tableSrvPatches.push_back(std::move(entry));
+				}
+			}
 			augmentedRoot.emplace();
 			if (!augmentedRoot->Bind(list, *state, draw->callerRootSignature.Get(),
 					draw->iniParamsRootParam, draw->iniParamsIsBuffer, false,
 					draw->callerIniParams.empty() ? nullptr : draw->callerIniParams.data(),
 					draw->iniParamsTableSlot, draw->hasSamplerTableOverride,
-					draw->samplerOverrideMode, draw->sampler0IsComparison)) {
+					draw->samplerOverrideMode, draw->sampler0IsComparison,
+					tableSrvPatches.empty() ? nullptr : &tableSrvPatches)) {
 				augmentedRoot.reset();
 				return;
 			}
@@ -1314,7 +1333,33 @@ public:
 					batch.reset();
 				}
 			}
-			if (batch) {
+			const bool augmentedHandlesSrvPatches =
+				draw.callerRootSignature != nullptr && !DX12HuntActiveMarkingScope::Active();
+			std::vector<DX12ModIaReplacement::DrawSrvTablePatch> mergedAugmentedSrvPatches;
+			if (augmentedHandlesSrvPatches) {
+				// Augmented root binding builds a unified staging table from the game's
+				// tracked descriptor heap; flush any pending draw-SRV mirror first so
+				// state->cbvSrvUavHeap points to the tracked game heap rather than a mirror.
+				DX12ModFlushDrawSrvReplacement(commandList);
+				if (orderedSrvPatches || !replacement.drawSrvPatches.empty()) {
+					mergedAugmentedSrvPatches = replacement.drawSrvPatches;
+					if (draw.orderedSrvPatches) {
+						for (const auto &patch : *draw.orderedSrvPatches) {
+							auto it = std::find_if(mergedAugmentedSrvPatches.begin(), mergedAugmentedSrvPatches.end(),
+								[&](const auto &cand) {
+									return cand.compute == patch.compute &&
+										cand.binding.rootParameterIndex == patch.binding.rootParameterIndex &&
+										cand.binding.descriptorOffset == patch.binding.descriptorOffset &&
+										cand.binding.rootDescriptor == patch.binding.rootDescriptor;
+								});
+							if (it == mergedAugmentedSrvPatches.end())
+								mergedAugmentedSrvPatches.push_back(patch);
+							else
+								*it = patch;
+						}
+					}
+				}
+			} else if (batch) {
 				DX12ModBindOrderedDrawBatch(commandList, *batch, index - batchFirst);
 			} else if (orderedSrvPatches) {
 				drawSrvState.emplace();
@@ -1324,7 +1369,9 @@ public:
 			if (auto *st = DX12CommandListRuntime::GetStatePtrFast(commandList))
 				++st->depthWriteVersion;
 			DX12IaReplacementDrawScope replacementDrawScope;
-			const DX12CallerPipelineScope pipelineScope(commandList, draw);
+			const std::vector<DX12ModIaReplacement::DrawSrvTablePatch> *activeSrvPatches =
+				!mergedAugmentedSrvPatches.empty() ? &mergedAugmentedSrvPatches : nullptr;
+			const DX12CallerPipelineScope pipelineScope(commandList, draw, D3D_PRIMITIVE_TOPOLOGY_UNDEFINED, activeSrvPatches);
 			if (draw.requiresCallerPipeline && !pipelineScope) {
 				if (drawSrvState)
 					DX12ModRestoreDrawSrvReplacement(commandList, &*drawSrvState);
@@ -2551,10 +2598,13 @@ public:
 			!replacement->vertexBuffers.empty() || replacement->nullVertexBufferMask != 0 ||
 			replacement->hasPerDrawIaOverride || !replacement->uavIaBarriers.empty();
 		const bool hasDrawSrvPatches = !replacement->drawSrvPatches.empty();
-		const bool orderedSrvPatches = originalHasOrderedSrvs || std::any_of(replacement->draws.begin(), replacement->draws.end(),
-			[hasDrawSrvPatches](const auto &draw) {
-				return static_cast<bool>(draw.orderedSrvPatches) || (hasDrawSrvPatches && draw.deferToRenderPassEnd);
-			});
+		const bool orderedSrvPatches = originalHasOrderedSrvs ||
+			(hasDrawSrvPatches && !replacement->skip && replacement->originalDraw.callerRootSignature != nullptr) ||
+			std::any_of(replacement->draws.begin(), replacement->draws.end(),
+				[hasDrawSrvPatches](const auto &draw) {
+					return static_cast<bool>(draw.orderedSrvPatches) ||
+						(hasDrawSrvPatches && (draw.deferToRenderPassEnd || draw.callerRootSignature != nullptr));
+				});
 		const bool applySharedSrvPatches = hasDrawSrvPatches && !orderedSrvPatches;
 		const DX12ActiveIaState *restoreIa = &runtimeState.ia;
 		DX12ActiveIaState redirectedIa;
@@ -2651,7 +2701,30 @@ public:
 			const auto &original = replacement->originalDraw;
 			std::optional<DX12ModIaReplacement> originalSrvs;
 			std::optional<DX12OrderedDrawBatch> originalDirectBatch;
-			if (orderedSrvPatches) {
+			const bool originalAugmentedSrv =
+				original.callerRootSignature != nullptr && !DX12HuntActiveMarkingScope::Active();
+			std::vector<DX12ModIaReplacement::DrawSrvTablePatch> originalMergedSrvs;
+			if (originalAugmentedSrv) {
+				DX12ModFlushDrawSrvReplacement(commandList);
+				if (hasDrawSrvPatches || originalHasOrderedSrvs) {
+					originalMergedSrvs = replacement->drawSrvPatches;
+					if (original.orderedSrvPatches) {
+						for (const auto &patch : *original.orderedSrvPatches) {
+							auto it = std::find_if(originalMergedSrvs.begin(), originalMergedSrvs.end(),
+								[&](const auto &cand) {
+									return cand.compute == patch.compute &&
+										cand.binding.rootParameterIndex == patch.binding.rootParameterIndex &&
+										cand.binding.descriptorOffset == patch.binding.descriptorOffset &&
+										cand.binding.rootDescriptor == patch.binding.rootDescriptor;
+								});
+							if (it == originalMergedSrvs.end())
+								originalMergedSrvs.push_back(patch);
+							else
+								*it = patch;
+						}
+					}
+				}
+			} else if (orderedSrvPatches) {
 				if (hasDrawSrvPatches || originalHasOrderedSrvs) {
 					if (DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvDirect) &&
 						!original.requiresCallerPipeline && !original.callerPipeline && !original.blendFactorMask &&
@@ -2676,7 +2749,8 @@ public:
 					DX12ModFlushDrawSrvReplacement(commandList);
 				}
 			}
-			const DX12CallerPipelineScope layoutScope(commandList, original);
+			const DX12CallerPipelineScope layoutScope(commandList, original, D3D_PRIMITIVE_TOPOLOGY_UNDEFINED,
+				originalMergedSrvs.empty() ? nullptr : &originalMergedSrvs);
 			if (original.outputOverride && original.outputOverride->rtMask && !runtimeState.inRenderPass &&
 				DX12FrameAnalysisState::IsCapturing() &&
 				(DX12AnalysisOptions::CurrentCallOptionsFast() & DX12AnalysisOptions::ClearRt)) {

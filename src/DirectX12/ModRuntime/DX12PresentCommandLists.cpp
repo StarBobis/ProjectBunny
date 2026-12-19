@@ -109,8 +109,6 @@ bool StandaloneElement(const Bunny::DX12CustomShaderElementSpec &spec, bool hasD
 		return true;
 	if (spec.callerGraphics || !spec.hasStage[0] || !_wcsicmp(spec.stageFiles[0].c_str(), L"null"))
 		return false;
-	if (spec.hasStage[5] && _wcsicmp(spec.stageFiles[5].c_str(), L"null"))
-		return false;
 	const bool hasPs = spec.hasStage[4] && _wcsicmp(spec.stageFiles[4].c_str(), L"null");
 	const bool hasSo = spec.HasStreamOutputConfig();
 	return hasPs || hasSo || hasDepthBinding;
@@ -784,6 +782,13 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 			DX12SuppressAutoOverlayForCurrentPresent();
 		} else if (action.kind == Kind::UpscalingSwitchBb) {
 			DX12DeviceConfig::SwitchBbToReal();
+		} else if ((action.kind == Kind::Dispatch || action.kind == Kind::DispatchIndirect) && shader &&
+			shader->hasStage[5] && _wcsicmp(shader->stageFiles[5].c_str(), L"null") != 0) {
+			if (auto *exec = gpu.EnsureExecutor(vm.call)) {
+				const bool ok = exec->DispatchCustomShaderAction(*shader, action, vm, generation);
+				vm.computeDispatchSucceeded = ok;
+				gpu.Flush(true);
+			}
 		} else if (IsPresentDraw(action.kind) && shader) {
 			DX12ModIaReplacement::DrawCall draw;
 			std::wstring argumentBuffer;

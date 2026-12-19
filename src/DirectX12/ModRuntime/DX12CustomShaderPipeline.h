@@ -535,8 +535,6 @@ public:
 	static bool MergeCallerDrawState(const DX12CustomShaderElementSpec &spec, D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc,
 		DX12ExtendedPipelineOverrides *overrides = nullptr)
 	{
-		if (spec.hasStage[5])
-			return false;
 		// Rebinding a PSO resets any RSSetDepthBias values on the list. A stored
 		// descriptor cannot supply the live values needed for inheritance or restore.
 		if ((desc.Flags & D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS) &&

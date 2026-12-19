@@ -511,11 +511,12 @@ public:
 			if (!snapshot)
 				return;
 			const auto found = snapshot->find(section);
-			if (found != snapshot->end() && !found->second.hasStage[5]) {
+			if (found != snapshot->end() && !found->second.IsComputeOnly()) {
 				const auto &spec = found->second;
-				const bool inlineCaller = spec.callerGraphics || !spec.hasStage[0] || !spec.hasStage[4] ||
+				const bool inlineCaller = !spec.hasInvalidIaSlot &&
+					(spec.callerGraphics || !spec.hasStage[0] || !spec.hasStage[4] ||
 					!_wcsicmp(spec.stageFiles[4].c_str(), L"null") ||
-					spec.HasStreamOutputConfig() || spec.hasOutputAssignment;
+					spec.HasStreamOutputConfig() || spec.hasOutputAssignment || !spec.gameDrawBody);
 				if (inlineCaller)
 					states.push_back(&spec);
 			}
@@ -2185,37 +2186,52 @@ public:
 				return queued;
 			}
 		}
-		if (graphicsSrv && rawView) {
+		auto tryBindGraphicsBufferSrv = [&](bool allowStaticLoaded) -> bool {
+			if (!graphicsSrv)
+				return false;
 			const auto ref = DX12ComputeResourceRef::Capture(source);
-			if (!MigotoIniCommandListUtils::EqualsI(ref.name, L"null")) {
-				DX12ComputeBufferSnapshot snap;
-				const auto key = Bunny::IniDocumentText::ToLower(ref.name);
-				bool haveSnap = false;
-				if (mComputeSession) {
-					if (const auto it = mComputeSession->snapshots.find(key); it != mComputeSession->snapshots.end() && it->second.resource) {
-						snap = it->second;
-						haveSnap = true;
-					}
+			if (MigotoIniCommandListUtils::EqualsI(ref.name, L"null"))
+				return false;
+			DX12ComputeBufferSnapshot snap;
+			const auto key = Bunny::IniDocumentText::ToLower(ref.name);
+			bool haveSnap = false;
+			if (mComputeSession) {
+				if (const auto it = mComputeSession->snapshots.find(key); it != mComputeSession->snapshots.end() && it->second.resource) {
+					snap = it->second;
+					haveSnap = true;
 				}
-				if (!haveSnap) {
-					if (const auto loaded = EnsureLoadedResourceForPreSkin(mDevice, ref.name); loaded && loaded->resource) {
-						snap.resource = loaded->uavResource ? loaded->uavResource : loaded->resource;
+			}
+			if (!haveSnap && allowStaticLoaded) {
+				if (const auto loaded = EnsureLoadedResourceForPreSkin(mDevice, ref.name);
+					loaded && (loaded->uavResource || loaded->resource) &&
+					(rawView || (!loaded->drawSrvTextureResource && !loaded->primaryTextureView))) {
+					ID3D12Resource *buf = loaded->uavResource ? loaded->uavResource : loaded->resource;
+					if (buf && buf->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+						snap.resource = buf;
 						snap.byteWidth = loaded->uavResource ? loaded->uavByteWidth : loaded->byteWidth;
-						snap.stride = 4;
+						snap.stride = rawView ? 4u :
+							(loaded->structureStride ? loaded->structureStride :
+								(loaded->uavResource && loaded->uavStride ? loaded->uavStride : (loaded->stride ? loaded->stride : 4u)));
+						snap.format = rawView ? DXGI_FORMAT_UNKNOWN :
+							(loaded->uavResource && loaded->uavFormat != DXGI_FORMAT_UNKNOWN ? loaded->uavFormat : loaded->format);
+						snap.rawView = rawView || (loaded->uavResource ? loaded->uavRaw : loaded->srvRaw);
 						snap.immutableUpload = loaded->uavResource == nullptr;
 						snap.immutableCpuBytes = loaded->uavResource ? nullptr : loaded->immutableCpuBytes;
 						snap.readState = loaded->uavResource ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_GENERIC_READ;
 						haveSnap = true;
 					}
 				}
-				if (haveSnap && ApplyGraphicsBufferSrvSnapshot(target, snap, true, ref.name))
-					return true;
 			}
-		}
+			return haveSnap && ApplyGraphicsBufferSrvSnapshot(target, snap, rawView, ref.name);
+		};
+		if (graphicsSrv && rawView && tryBindGraphicsBufferSrv(true))
+			return true;
 		DX12AssignedDescriptor assigned;
 		std::wstring selectedName;
 		if (!BuildResolvedDescriptorBindingsForResourceOverride(
 				mDevice, mCommandList, target, source, assigned, &selectedName, graphicsSrv)) {
+			if (graphicsSrv && tryBindGraphicsBufferSrv(!mCallerGraphicsStates.empty()))
+				return true;
 			if (graphicsSrv && !preserveSrvOnNull)
 				unbind();
 			return appliedGraphicsUav;
@@ -2227,7 +2243,10 @@ public:
 			if (setViewport && stored.texture->resource)
 				ApplySetViewportFromResource(stored.texture->resource.Get());
 		} else if (graphicsSrv) {
-			discardSlotPatch(); // A buffer replaces the logical SRV without queuing a texture.
+			// Bind GPU-written compute buffers or CustomShader structured/typed buffers;
+			// plain game draws assigning a static buffer clear texture patches (logical SRV only).
+			if (!tryBindGraphicsBufferSrv(!mCallerGraphicsStates.empty()))
+				discardSlotPatch();
 		}
 		// UI-texture bookkeeping: pixel-stage shader-resource assignments in
 		// the current run ("ps-t100 = ResourceFoo") are recorded by name so a
@@ -3546,6 +3565,15 @@ public:
 		if (unlessNull)
 			return false;
 		return RememberCustomComputeResource(target, L"null", false);
+	}
+
+	const Bunny::DX12CustomShaderElementSpec *ActiveCustomComputeSpec() const
+	{
+		for (auto it = mCallerGraphicsStates.rbegin(); it != mCallerGraphicsStates.rend(); ++it) {
+			if (*it && (*it)->hasStage[5] && _wcsicmp((*it)->stageFiles[5].c_str(), L"null") != 0)
+				return *it;
+		}
+		return nullptr;
 	}
 
 	bool DispatchCustomShader(const Bunny::DX12CustomShaderElementSpec &spec, const std::array<UINT, 3> &groups,
@@ -6067,8 +6095,10 @@ public:
 						return PrepareGameShader(*spec);
 					return true;
 				}
-				if (!spec->HasStreamOutputConfig() && !spec->hasOutputAssignment)
+				if (spec->hasInvalidIaSlot)
 					return true;
+				// Fall through to full inline command-list execution under CallerGraphicsScope
+				// so VS+PS CustomShaders with SRV/CBV/UAV/IniParams/copy/dispatch actions never silently drop.
 				outFallthroughInline = true;
 				return true;
 			}
@@ -6499,12 +6529,32 @@ public:
 				ApplyGpuDrawGate(action);
 			break;
 		case Bunny::CommandListActionKind::Dispatch:
-			if (executeActions)
-				AppendDispatch(action);
+			if (executeActions) {
+				const Bunny::DX12CustomShaderElementSpec *activeCs = ActiveCustomComputeSpec();
+				if (activeCs) {
+					const bool ok = DispatchCustomShaderAction(*activeCs, action, mVm, mReloadGeneration);
+					mVm.computeDispatchSucceeded = ok;
+					observedDynamicCommandState = true;
+					if (ok)
+						MarkChanged();
+				} else {
+					AppendDispatch(action);
+				}
+			}
 			break;
 		case Bunny::CommandListActionKind::DispatchIndirect:
-			if (executeActions)
-				AppendIndirectDispatch(action);
+			if (executeActions) {
+				const Bunny::DX12CustomShaderElementSpec *activeCs = ActiveCustomComputeSpec();
+				if (activeCs) {
+					const bool ok = DispatchCustomShaderAction(*activeCs, action, mVm, mReloadGeneration);
+					mVm.computeDispatchSucceeded = ok;
+					observedDynamicCommandState = true;
+					if (ok)
+						MarkChanged();
+				} else {
+					AppendIndirectDispatch(action);
+				}
+			}
 			break;
 		case Bunny::CommandListActionKind::SetRenderState:
 			ApplyOutputNullRenderState(action);

@@ -607,7 +607,8 @@ bool DX12AugmentedRootBindScope::Bind(ID3D12GraphicsCommandList *list, DX12Simul
 	ID3D12RootSignature *augmentedRoot, UINT iniParamsRootParam, bool iniParamsIsBuffer,
 	bool isCompute, const float *iniParams,
 	int iniParamsTableSlot, bool hasSamplerTableOverride,
-	uint8_t samplerOverrideMode, bool sampler0IsComparison)
+	uint8_t samplerOverrideMode, bool sampler0IsComparison,
+	const std::vector<DX12AugmentedTableSrvPatch> *srvPatches)
 {
 	if (!list || !augmentedRoot)
 		return false;
@@ -634,13 +635,17 @@ bool DX12AugmentedRootBindScope::Bind(ID3D12GraphicsCommandList *list, DX12Simul
 
 	const auto &boundTables = isCompute ? state.computeRootTables : state.graphicsRootTables;
 	const bool needIniParamsBind = (iniParamsRootParam != UINT_MAX) || (iniParamsTableSlot >= 0);
+	const bool hasTableSrvPatches = srvPatches && !srvPatches->empty();
 
-	if (needIniParamsBind) {
+	if (needIniParamsBind || hasTableSrvPatches) {
 		std::vector<float> fallbackParams;
-		const float *paramData = iniParams;
-		if (!paramData) {
-			fallbackParams = SnapshotDx12ElementIniParams();
-			paramData = fallbackParams.data();
+		const float *paramData = nullptr;
+		if (needIniParamsBind) {
+			paramData = iniParams;
+			if (!paramData) {
+				fallbackParams = SnapshotDx12ElementIniParams();
+				paramData = fallbackParams.data();
+			}
 		}
 		constexpr UINT kParamBytes = Bunny::DX12CustomShaderRegisters::kIniParamsFloat4Count * 16u;
 
@@ -677,9 +682,20 @@ bool DX12AugmentedRootBindScope::Bind(ID3D12GraphicsCommandList *list, DX12Simul
 				}
 			}
 
+			if (srvPatches) {
+				for (const auto &p : *srvPatches) {
+					const D3D12_CPU_DESCRIPTOR_HANDLE cpu = p.cpuHandle.ptr ?
+						p.cpuHandle : (p.textureView ? p.textureView->cpu : D3D12_CPU_DESCRIPTOR_HANDLE{});
+					if (p.rootParameterIndex == param.rootParameterIndex && cpu.ptr &&
+						p.descriptorOffset < 2048) {
+						maxRequiredForPatch = (std::max)(maxRequiredForPatch, p.descriptorOffset + 1u);
+					}
+				}
+			}
+
 			const bool isBound = boundTables[param.rootParameterIndex].valid && state.cbvSrvUavHeap != nullptr;
 			if (!isBound) {
-				if (!patchOffsets.empty()) {
+				if (maxRequiredForPatch > 0) {
 					CopiedTableEntry entry{};
 					entry.rootParameterIndex = param.rootParameterIndex;
 					entry.offsetInStaging = totalStaging;
@@ -750,7 +766,7 @@ bool DX12AugmentedRootBindScope::Bind(ID3D12GraphicsCommandList *list, DX12Simul
 
 				ComPtr<ID3D12Resource> uploadBuf;
 				D3D12_GPU_VIRTUAL_ADDRESS uploadGpuVa = 0;
-				if (iniParamsIsBuffer) {
+				if (needIniParamsBind && iniParamsIsBuffer) {
 					if (!gIniParamsUploads.Allocate(device.Get(), paramData, kParamBytes, &uploadBuf, &uploadGpuVa, 16))
 						return false;
 					DX12RetainRecordedPipelineObject(list, &state, uploadBuf.Get());
@@ -761,7 +777,7 @@ bool DX12AugmentedRootBindScope::Bind(ID3D12GraphicsCommandList *list, DX12Simul
 					iniSrvDesc.Buffer.FirstElement = byteOffset / 16u;
 					iniSrvDesc.Buffer.NumElements = Bunny::DX12CustomShaderRegisters::kIniParamsFloat4Count;
 					iniResource = uploadBuf.Get();
-				} else {
+				} else if (needIniParamsBind) {
 					DeviceIniParamsSurface surface;
 					if (!EnsureIniParamsSurface(device.Get(), surface))
 						return false;
@@ -819,6 +835,23 @@ bool DX12AugmentedRootBindScope::Bind(ID3D12GraphicsCommandList *list, DX12Simul
 				for (UINT pad = entry.copyCount; pad < entry.descriptorCount; ++pad) {
 					D3D12_CPU_DESCRIPTOR_HANDLE padDst{ dstCpu.ptr + SIZE_T(pad) * increment };
 					device->CreateShaderResourceView(nullptr, &nullSrv, padDst);
+				}
+				if (srvPatches) {
+					for (const auto &p : *srvPatches) {
+						const D3D12_CPU_DESCRIPTOR_HANDLE cpu = p.cpuHandle.ptr ?
+							p.cpuHandle : (p.textureView ? p.textureView->cpu : D3D12_CPU_DESCRIPTOR_HANDLE{});
+						if (p.rootParameterIndex != entry.rootParameterIndex || !cpu.ptr ||
+							p.descriptorOffset >= entry.descriptorCount)
+							continue;
+						D3D12_CPU_DESCRIPTOR_HANDLE patchDst{ dstCpu.ptr + SIZE_T(p.descriptorOffset) * increment };
+						device->CopyDescriptorsSimple(1, patchDst, cpu, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+						if (p.textureView) {
+							if (p.textureView->resource)
+								DX12RetainRecordedPipelineObject(list, &state, p.textureView->resource.Get());
+							if (p.textureView->heap)
+								DX12RetainRecordedPipelineObject(list, &state, p.textureView->heap.Get());
+						}
+					}
 				}
 				for (UINT patchOff : entry.patchOffsets) {
 					D3D12_CPU_DESCRIPTOR_HANDLE patchDst{ dstCpu.ptr + SIZE_T(patchOff) * increment };

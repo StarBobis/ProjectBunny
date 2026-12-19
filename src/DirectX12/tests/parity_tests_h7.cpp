@@ -10893,6 +10893,249 @@ void TestH734PresentCbvMrtAndCapacityParity(IDXGIFactory4 *factory, ID3D12Device
 	std::printf("PASS parity-h7-34-present-cbv-mrt-and-capacity\n");
 }
 
+void TestH735GeneralizedCustomShaderAndMixedComputeParity(IDXGIFactory4 *factory, ID3D12Device *device)
+{
+	H7GpuContext ctx(device);
+	const auto dir = std::filesystem::temp_directory_path() / "pb_dx12_h7_35_general_mixed";
+	std::error_code ec;
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+	const auto iniPath = dir / "d3dx.ini";
+
+	WriteH7SolidRgbaDds(dir / L"green.dds", 0, 255, 0, 255);
+	WriteH7TextFile(dir / L"custom_vs.hlsl",
+		"float4 main(uint id : SV_VertexID) : SV_Position {\n"
+		"  float2 p[3] = { float2(-1,-1), float2(-1,3), float2(3,-1) };\n"
+		"  return float4(p[id], 0.5, 1.0);\n"
+		"}\n");
+	WriteH7TextFile(dir / L"custom_tex_params_ps.hlsl",
+		"Texture2D<float4> tex0 : register(t0);\n"
+		"Texture1D<float4> IniParams : register(t120);\n"
+		"float4 main() : SV_Target {\n"
+		"  float4 t = tex0.Load(int3(0, 0, 0));\n"
+		"  float x = IniParams.Load(int2(0, 0)).x;\n"
+		"  return float4(x, t.g, t.b, 1.0);\n"
+		"}\n");
+	WriteH7TextFile(dir / L"mixed_cs.hlsl",
+		"RWStructuredBuffer<float4> outBuf : register(u0);\n"
+		"[numthreads(1,1,1)]\n"
+		"void main() { outBuf[0] = float4(0.25, 0.75, 1.0, 1.0); }\n");
+	WriteH7TextFile(dir / L"mixed_ps.hlsl",
+		"StructuredBuffer<float4> inBuf : register(t0);\n"
+		"float4 main() : SV_Target { return inBuf[0]; }\n");
+	WriteH7TextFile(dir / L"mixed_present_cs.hlsl",
+		"RWStructuredBuffer<float4> outBuf : register(u0);\n"
+		"[numthreads(1,1,1)]\n"
+		"void main() { outBuf[0] = float4(0.5, 0.25, 1.0, 1.0); }\n");
+	WriteH7TextFile(dir / L"mixed_present_ps.hlsl",
+		"cbuffer Cb0 : register(b0) { float4 val; };\n"
+		"float4 main() : SV_Target { return val; }\n");
+
+	// Game pipeline with t0 SRV table so ps-t0 overrides patch cleanly.
+	const auto gameVs = CompileH7Shader(
+		"float4 main(uint id : SV_VertexID) : SV_Position {\n"
+		"  float2 p[3] = { float2(-1,-1), float2(-1,3), float2(3,-1) };\n"
+		"  return float4(p[id], 0.5, 1.0);\n"
+		"}\n", "main", "vs_5_0");
+	const auto gamePs = CompileH7Shader(
+		"Texture2D<float4> t0 : register(t0);\n"
+		"float4 main() : SV_Target { return t0.Load(int3(0,0,0)); }\n", "main", "ps_5_0");
+	const uint64_t gamePsHash = DX12ModHashShaderBytecode(gamePs->GetBufferPointer(), gamePs->GetBufferSize());
+
+	D3D12_DESCRIPTOR_RANGE srvRange{ D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0 };
+	D3D12_ROOT_PARAMETER rp{};
+	rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	rp.DescriptorTable = { 1, &srvRange };
+	rp.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+	D3D12_ROOT_SIGNATURE_DESC rsDesc{ 1, &rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+	ComPtr<ID3DBlob> rsBlob, rsErr;
+	H7CheckHr(D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, &rsErr), "H7-35 serialize RS");
+	ComPtr<ID3D12RootSignature> rs;
+	H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(), IID_PPV_ARGS(&rs)), "H7-35 create RS");
+
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+	pd.pRootSignature = rs.Get();
+	pd.VS = { gameVs->GetBufferPointer(), gameVs->GetBufferSize() };
+	pd.PS = { gamePs->GetBufferPointer(), gamePs->GetBufferSize() };
+	pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+	pd.SampleMask = UINT_MAX;
+	pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+	pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+	pd.RasterizerState.DepthClipEnable = TRUE;
+	pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+	pd.NumRenderTargets = 1;
+	pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+	pd.SampleDesc.Count = 1;
+	ComPtr<ID3D12PipelineState> pso;
+	H7CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso)), "H7-35 create game PSO");
+
+	auto rt = CreateH7Texture2D(ctx.wrappedDevice.Get(), 4, 4, DXGI_FORMAT_R8G8B8A8_UNORM,
+		D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+	auto dummyTex = CreateH7Texture2D(ctx.wrappedDevice.Get(), 4, 4, DXGI_FORMAT_R8G8B8A8_UNORM,
+		D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+	D3D12_DESCRIPTOR_HEAP_DESC rtvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	D3D12_DESCRIPTOR_HEAP_DESC srvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+	ComPtr<ID3D12DescriptorHeap> rtvHeap, srvHeap;
+	H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHd, IID_PPV_ARGS(&rtvHeap)), "H7-35 rtvHeap");
+	H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&srvHd, IID_PPV_ARGS(&srvHeap)), "H7-35 srvHeap");
+	const auto rtvH = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+	ctx.wrappedDevice->CreateRenderTargetView(rt.Get(), nullptr, rtvH);
+	ctx.wrappedDevice->CreateShaderResourceView(dummyTex.Get(), nullptr, srvHeap->GetCPUDescriptorHandleForHeapStart());
+
+	auto runGameDraw = [&]() {
+		const float black[4] = { 0, 0, 0, 0 };
+		const D3D12_VIEWPORT vp{ 0, 0, 4, 4, 0, 1 };
+		const D3D12_RECT sc{ 0, 0, 4, 4 };
+		ID3D12DescriptorHeap *heaps[] = { srvHeap.Get() };
+		ctx.Reset();
+		ctx.list->ClearRenderTargetView(rtvH, black, 0, nullptr);
+		ctx.list->OMSetRenderTargets(1, &rtvH, FALSE, nullptr);
+		ctx.list->RSSetViewports(1, &vp);
+		ctx.list->RSSetScissorRects(1, &sc);
+		ctx.list->SetDescriptorHeaps(1, heaps);
+		ctx.list->SetGraphicsRootSignature(rs.Get());
+		ctx.list->SetGraphicsRootDescriptorTable(0, srvHeap->GetGPUDescriptorHandleForHeapStart());
+		ctx.list->SetPipelineState(pso.Get());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.ExecuteAndWait();
+		return ReadbackH7PixelRgba8(ctx, rt.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET);
+	};
+
+	// 1. Generalized VS+PS CustomShader with ps-t0 + x0 + draw inside game ShaderOverride (not dropped by BuildGameDrawBody).
+	{
+		std::ostringstream ini;
+		ini << "[ResourceGreen]\nfilename = green.dds\n"
+			<< "[CustomShaderGenVsPs]\n"
+			<< "vs = custom_vs.hlsl\n"
+			<< "ps = custom_tex_params_ps.hlsl\n"
+			<< "cull = none\n"
+			<< "ps-t0 = ResourceGreen\n"
+			<< "x0 = 0.5\n"
+			<< "draw = 3, 0\n"
+			<< "[ShaderOverrideGame]\n"
+			<< "hash = " << std::hex << gamePsHash << std::dec << "\n"
+			<< "handling = skip\n"
+			<< "run = CustomShaderGenVsPs\n";
+		WriteH7TextFile(iniPath, ini.str());
+		LoadH7Ini(iniPath, "H7-35 load generalized VS+PS ini");
+		DX12HotPathState::Update();
+		const auto px = runGameDraw();
+		if (px[0] < 126 || px[0] > 130 || px[1] != 255 || px[2] != 0)
+			std::fprintf(stderr, "H7-35 generalized VS+PS got (%u,%u,%u,%u)\n", px[0], px[1], px[2], px[3]);
+		H7Require(px[0] >= 126 && px[0] <= 130 && px[1] == 255 && px[2] == 0 && px[3] == 255,
+			"H7-35 generalized VS+PS CustomShader with ps-t0 + x0 executed in game draw");
+	}
+
+	// 2. Mixed graphics + compute CustomShader (cs + vs + ps, dispatch + draw) inside game ShaderOverride.
+	{
+		std::ostringstream ini;
+		ini << "[ResourceMixedBuf]\n"
+			<< "type = RWStructuredBuffer\n"
+			<< "stride = 16\n"
+			<< "array = 1\n"
+			<< "[CustomShaderMixedGfxCs]\n"
+			<< "cs = mixed_cs.hlsl\n"
+			<< "vs = custom_vs.hlsl\n"
+			<< "ps = mixed_ps.hlsl\n"
+			<< "cull = none\n"
+			<< "cs-u0 = ResourceMixedBuf\n"
+			<< "dispatch = 1, 1, 1\n"
+			<< "ps-t0 = ResourceMixedBuf\n"
+			<< "draw = 3, 0\n"
+			<< "[ShaderOverrideGameMixed]\n"
+			<< "hash = " << std::hex << gamePsHash << std::dec << "\n"
+			<< "handling = skip\n"
+			<< "run = CustomShaderMixedGfxCs\n";
+		WriteH7TextFile(iniPath, ini.str());
+		LoadH7Ini(iniPath, "H7-35 load mixed graphics+compute ini");
+		DX12HotPathState::Update();
+		const auto px = runGameDraw();
+		if (px[0] < 62 || px[0] > 66 || px[1] < 189 || px[1] > 193 || px[2] != 255)
+			std::fprintf(stderr, "H7-35 mixed game CustomShader got (%u,%u,%u,%u)\n", px[0], px[1], px[2], px[3]);
+		H7Require(px[0] >= 62 && px[0] <= 66 && px[1] >= 189 && px[1] <= 193 && px[2] == 255 && px[3] == 255,
+			"H7-35 mixed graphics+compute CustomShader ran CS dispatch then VS+PS draw in game draw");
+	}
+
+	// 3. Mixed graphics + compute CustomShader in [Present].
+	{
+		WNDCLASSW wc{};
+		wc.lpfnWndProc = DefWindowProcW;
+		wc.hInstance = GetModuleHandleW(nullptr);
+		wc.lpszClassName = L"H735PresentMixedWindow";
+		RegisterClassW(&wc);
+		HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"H735", WS_OVERLAPPEDWINDOW,
+			0, 0, 64, 64, nullptr, nullptr, wc.hInstance, nullptr);
+		H7Require(hwnd != nullptr, "H7-35 create window");
+
+		ComPtr<IDXGIFactory4> wf = factory;
+		void *rawFactory = wf.Detach();
+		H7Require(DX12Wrapper::WrapDXGIFactoryResult(__uuidof(IDXGIFactory4), &rawFactory), "H7-35 wrap factory");
+		wf.Attach(static_cast<IDXGIFactory4 *>(rawFactory));
+
+		DXGI_SWAP_CHAIN_DESC1 scDesc{};
+		scDesc.Width = 4;
+		scDesc.Height = 4;
+		scDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		scDesc.SampleDesc.Count = 1;
+		scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+		scDesc.BufferCount = 2;
+		scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+		ComPtr<IDXGISwapChain1> sc1;
+		H7CheckHr(wf->CreateSwapChainForHwnd(ctx.queue.Get(), hwnd, &scDesc, nullptr, nullptr, &sc1),
+			"H7-35 CreateSwapChainForHwnd");
+		ComPtr<IDXGISwapChain3> sc3;
+		H7CheckHr(sc1.As(&sc3), "H7-35 QI IDXGISwapChain3");
+
+		WriteH7TextFile(iniPath,
+			"[ResourceMixedPresent]\n"
+			"type = RWStructuredBuffer\n"
+			"stride = 16\n"
+			"array = 1\n"
+			"[CustomShaderPresentMixed]\n"
+			"cs = mixed_present_cs.hlsl\n"
+			"vs = custom_vs.hlsl\n"
+			"ps = mixed_present_ps.hlsl\n"
+			"cull = none\n"
+			"cs-u0 = ResourceMixedPresent\n"
+			"dispatch = 1, 1, 1\n"
+			"ps-cb0 = ResourceMixedPresent\n"
+			"o0 = bb\n"
+			"draw = 3, 0\n"
+			"[Present]\n"
+			"post run = CustomShaderPresentMixed\n");
+		LoadH7Ini(iniPath, "H7-35 load Present mixed ini");
+		DX12HotPathState::Update();
+		H7Require(!DX12ModPresentReplacementPendingForCurrentPresent(),
+			"H7-35 Present accepted mixed graphics+compute CustomShader");
+
+		H7CheckHr(sc3->Present(0, 0), "H7-35 Present");
+		const UINT idx = sc3->GetCurrentBackBufferIndex();
+		ComPtr<ID3D12Resource> bb;
+		H7CheckHr(sc3->GetBuffer(idx, IID_PPV_ARGS(&bb)), "H7-35 GetBuffer");
+		const auto px = ReadbackH7PixelRgba8(ctx, DX12WrapperRuntimeUtils::UnwrapResource(bb.Get()),
+			D3D12_RESOURCE_STATE_PRESENT);
+		if (px[0] < 126 || px[0] > 130 || px[1] < 62 || px[1] > 66 || px[2] != 255)
+			std::fprintf(stderr, "H7-35 Present mixed got (%u,%u,%u,%u)\n", px[0], px[1], px[2], px[3]);
+		H7Require(px[0] >= 126 && px[0] <= 130 && px[1] >= 62 && px[1] <= 66 && px[2] == 255 && px[3] == 255,
+			"H7-35 Present mixed graphics+compute CustomShader ran CS then VS+PS draw");
+
+		DX12RuntimeState::SetActiveSwapChain(nullptr);
+		sc3.Reset();
+		sc1.Reset();
+		DestroyWindow(hwnd);
+		UnregisterClassW(wc.lpszClassName, wc.hInstance);
+	}
+
+	ctx.DumpDebugMessages();
+	H7Require(ctx.debugErrorCount == 0, "H7-35 WARP generalized/mixed CustomShader test had 0 debug errors");
+
+	ReloadEmptyH7Ini(dir);
+	DX12HotPathState::Update();
+	std::filesystem::remove_all(dir, ec);
+	std::printf("PASS parity-h7-35-generalized-customshader-and-mixed-compute\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -11072,6 +11315,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-34-present-cbv-mrt-and-capacity") == 0) {
 		TestH734PresentCbvMrtAndCapacityParity(factory, device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-35-generalized-customshader-and-mixed-compute") == 0) {
+		TestH735GeneralizedCustomShaderAndMixedComputeParity(factory, device);
 		return true;
 	}
 	return false;
