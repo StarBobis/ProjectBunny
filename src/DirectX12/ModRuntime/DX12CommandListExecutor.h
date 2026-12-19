@@ -2297,13 +2297,14 @@ public:
 	{
 		if (!mDevice || !mCommandList || !mReplacement || !thisMatch)
 			return false;
-		const bool plainNamed = !action.poolReference && !action.sourceTarget &&
+		const bool plainNamed = !action.poolReference && !action.sourceTarget && !action.bufferRegion &&
 			action.copyOptions == Bunny::ResourceCopyOptionFlags::None &&
 			!action.resource.empty() && !MigotoIniCommandListUtils::EqualsI(action.resource, L"null");
-		if (plainNamed && thisMatch->hasThisSrvTarget)
-			return ApplySetThisResourceAction(action.resource, thisMatch);
-		if (!thisMatch->thisTarget)
+		if (!thisMatch->thisTarget) {
+			if (plainNamed && thisMatch->hasThisSrvTarget)
+				return ApplySetThisResourceAction(action.resource, thisMatch);
 			return false;
+		}
 		Bunny::CommandListAction routed = action;
 		routed.target = *thisMatch->thisTarget;
 		switch (routed.target.kind) {
@@ -2331,25 +2332,60 @@ public:
 			routed.kind = Bunny::CommandListActionKind::SetStreamOutput;
 			ApplySetStreamOutputAction(routed);
 			return true;
-		case Bunny::CommandListTargetKind::IndexBuffer:
-			if (routed.poolReference) {
+		case Bunny::CommandListTargetKind::IndexBuffer: {
+			const bool preserveIa = routed.preserveIaOnNull || routed.preserveSrvOnNull;
+			if (routed.bufferRegion) {
+				ApplyIaRegionBinding(routed, std::nullopt);
+			} else if (routed.sourceTarget) {
+				routed.preserveIaOnNull = preserveIa;
+				ApplyIaSourceTargetBinding(routed, std::nullopt);
+			} else if (routed.poolReference) {
 				std::wstring slotName;
 				if (DX12ResolveGeneralPoolSlotName(routed.poolReference->source, routed.iniNamespace,
-						mVm, mReloadGeneration, false, false, slotName))
-					AppendResourceViews(slotName, {});
+						mVm, mReloadGeneration, false, false, slotName)) {
+					const std::wstring resolvedSlot = gResourceAliases.HasAny() ? gResourceAliases.Resolve(slotName) : slotName;
+					const bool isNull = MigotoIniCommandListUtils::EqualsI(resolvedSlot, L"null") ||
+						(preserveIa && !DX12NamedBufferReferenceExists(mDevice, mCommandList, resolvedSlot, mComputeSession.get()));
+					if (!preserveIa || !isNull)
+						AppendResourceViews(slotName, {});
+				}
 			} else if (!routed.resource.empty()) {
-				AppendResourceViews(routed.resource, {});
+				const std::wstring stripped = Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(routed.resource);
+				const std::wstring resolvedRes = ResolveLocalResourceAlias(stripped);
+				const bool skipNull = preserveIa &&
+					(MigotoIniCommandListUtils::EqualsI(resolvedRes, L"null") ||
+					 !DX12NamedBufferReferenceExists(mDevice, mCommandList, resolvedRes, mComputeSession.get()));
+				if (!skipNull)
+					AppendResourceViews(routed.resource, {});
 			}
 			return true;
+		}
 		case Bunny::CommandListTargetKind::VertexBuffer: {
 			const uint32_t vbSlot = routed.target.slot;
-			if (routed.poolReference) {
+			const bool preserveIa = routed.preserveIaOnNull || routed.preserveSrvOnNull;
+			if (routed.bufferRegion) {
+				ApplyIaRegionBinding(routed, vbSlot);
+			} else if (routed.sourceTarget) {
+				routed.preserveIaOnNull = preserveIa;
+				ApplyIaSourceTargetBinding(routed, vbSlot);
+			} else if (routed.poolReference) {
 				std::wstring slotName;
 				if (DX12ResolveGeneralPoolSlotName(routed.poolReference->source, routed.iniNamespace,
-						mVm, mReloadGeneration, false, false, slotName))
-					AppendResourceViews(L"", {{ vbSlot, slotName }});
+						mVm, mReloadGeneration, false, false, slotName)) {
+					const std::wstring resolvedSlot = gResourceAliases.HasAny() ? gResourceAliases.Resolve(slotName) : slotName;
+					const bool isNull = MigotoIniCommandListUtils::EqualsI(resolvedSlot, L"null") ||
+						(preserveIa && !DX12NamedBufferReferenceExists(mDevice, mCommandList, resolvedSlot, mComputeSession.get()));
+					if (!preserveIa || !isNull)
+						AppendResourceViews(L"", {{ vbSlot, slotName }});
+				}
 			} else if (!routed.resource.empty()) {
-				AppendResourceViews(L"", {{ vbSlot, routed.resource }});
+				const std::wstring stripped = Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(routed.resource);
+				const std::wstring resolvedRes = ResolveLocalResourceAlias(stripped);
+				const bool skipNull = preserveIa &&
+					(MigotoIniCommandListUtils::EqualsI(resolvedRes, L"null") ||
+					 !DX12NamedBufferReferenceExists(mDevice, mCommandList, resolvedRes, mComputeSession.get()));
+				if (!skipNull)
+					AppendResourceViews(L"", {{ vbSlot, routed.resource }});
 			}
 			return true;
 		}
@@ -2364,14 +2400,22 @@ public:
 	{
 		if (!mDevice || !mCommandList || !mReplacement)
 			return false;
-		if (!thisMatch || !thisMatch->hasThisSrvTarget || resourceName.empty()) {
-			// TIMING-build trace: conditional this= executed without a
-			// descriptor-matched target (e.g. the override fired on an IA
-			// binding, where "this" has no meaning) - the branch intent is
-			// visible even though nothing was replaced.
+		if (!thisMatch || resourceName.empty()) {
 			DX12_LOG("DX12SetThisResourceDiag",
 				"event=skipped_no_target resource=%S thisTarget=%d",
 				resourceName.c_str(), thisMatch ? (thisMatch->hasThisSrvTarget ? 1 : 0) : -1);
+			return false;
+		}
+		if (!thisMatch->hasThisSrvTarget) {
+			if (thisMatch->thisTarget) {
+				Bunny::CommandListAction synth;
+				synth.kind = Bunny::CommandListActionKind::SetThisResource;
+				synth.resource = resourceName;
+				return ApplySetThisResourceAction(synth, thisMatch);
+			}
+			DX12_LOG("DX12SetThisResourceDiag",
+				"event=skipped_no_target resource=%S thisTarget=0",
+				resourceName.c_str());
 			return false;
 		}
 		std::vector<DX12DrawSrvPatchRequest> requests;
@@ -2379,7 +2423,9 @@ public:
 			mDevice, mCommandList, thisMatch, resourceName, &requests);
 		if (!added)
 			return false;
-		if (!DX12DrawSrvReplacementUtils::QueueRequests(requests, mReplacement))
+		if (!DX12DrawSrvReplacementUtils::QueueRequests(
+				requests,
+				thisMatch->compute ? &mReplacement->drawSrvPatches : &WritableOrderedSrvPatches()))
 			return false;
 		DX12_LOG("DX12SetThisResourceDiag",
 			"event=applied resource=%S",

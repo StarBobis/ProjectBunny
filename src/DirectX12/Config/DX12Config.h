@@ -4459,6 +4459,7 @@ inline void MigotoTextureOverrideParser::ParseSections(
 			}
 		};
 		std::vector<std::pair<uint32_t, std::wstring>> pendingPreSkinCsSrvs;
+		std::wstring pendingStaticThisResource;
 
 			for (const IniEntry &entry : section.entries) {
 				CommandListAction rawAction;
@@ -4827,12 +4828,13 @@ inline void MigotoTextureOverrideParser::ParseSections(
 					trimmedVal.find_first_of(L" \t") == std::wstring::npos &&
 					trimmedVal.find(L"->") == std::wstring::npos;
 				if (bareResource) {
-					config.drawReplaceThisResource =
+					pendingStaticThisResource =
 						MigotoTextureOverrideParserText::ResolveResourceReference(trimmedVal, entry.iniNamespace);
 				} else {
 					config.hasConditionalThisReplacement = true;
-					appendBindingAction(entry, key);
+					pendingStaticThisResource.clear();
 				}
+				appendBindingAction(entry, key);
 				continue;
 			}
 
@@ -5090,6 +5092,24 @@ inline void MigotoTextureOverrideParser::ParseSections(
 			config.dimensions = std::make_shared<const TextureDimensionMatch>(dimensions);
 		}
 		MigotoCommandListParser::ResolveLinks(&config.commandLists, section.iniNamespace);
+		if (!pendingStaticThisResource.empty()) {
+			const bool pureStaticThisOnly = !config.hasConditionalThisReplacement &&
+				config.actions.size() == 1 &&
+				config.actions[0].kind == CommandListActionKind::SetThisResource &&
+				config.actions[0].phase == CommandListActionPhase::Default &&
+				config.commandLists.pre.empty() &&
+				config.commandLists.main.empty() &&
+				config.commandLists.post.empty() &&
+				!config.handlingSkip &&
+				config.indexBufferResource.empty() &&
+				config.vertexBufferResources.empty();
+			if (pureStaticThisOnly) {
+				config.drawReplaceThisResource = std::move(pendingStaticThisResource);
+				config.actions.clear();
+			} else {
+				config.hasConditionalThisReplacement = true;
+			}
+		}
 		if (!context.allowBufferResize) {
 			config.hasVertexLimitRaise = false;
 			config.overrideByteStride = 0;

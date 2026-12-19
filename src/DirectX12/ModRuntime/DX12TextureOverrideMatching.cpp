@@ -168,13 +168,13 @@ bool TextureOverrideMatchesIaBinding(
 		return true;
 
 	// Hash-matched overrides without static IA bindings (e.g., setting globals,
-	// textures, checktextureoverride, filter_index, or explicit ib/vb=null)
-	// still match IB/VB targets just like DX11's unified hash map, while pure
-	// `this = ResourceX` texture replacements stay out of IA matching.
+	// textures, checktextureoverride, filter_index, explicit ib/vb=null, or
+	// `this = ...` replacing the checked IA slot) still match IB/VB targets
+	// just like DX11's unified hash map.
 	if (config.hash != 0 && config.indexBufferResource.empty() && config.vertexBufferResources.empty() &&
 		!config.hasCsHash && config.preSkinMatchCsSrvHashes.empty() &&
-		config.drawReplaceThisResource.empty() && !config.hasConditionalThisReplacement &&
-		(!config.actions.empty() || !config.commandLists.pre.empty() ||
+		(!config.drawReplaceThisResource.empty() || config.hasConditionalThisReplacement ||
+		 !config.actions.empty() || !config.commandLists.pre.empty() ||
 		 !config.commandLists.main.empty() || !config.commandLists.post.empty() ||
 		 config.filterIndex != migoto::UnsetShaderFilterIndex || config.explicitNullBindings)) {
 		return true;
