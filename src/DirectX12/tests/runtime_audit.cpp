@@ -15053,6 +15053,156 @@ static void TestLightOutputViewLifetime(ID3D12Device *device)
 	puts("PASS light output view overlapping copy and lifetime eviction");
 }
 
+static void TestVramEvictionAndDdsGuards()
+{
+	{
+		Bunny::ResourceConfig ddsCfg;
+		ddsCfg.filename = L"CharacterDiffuse.dds";
+		Require(!ResourceConfigLooksLikeBuffer(ddsCfg),
+			"typeless .dds resource must not be classified as a buffer");
+		Bunny::ResourceConfig pngCfg;
+		pngCfg.filename = L"MenuIcon.PNG";
+		Require(!ResourceConfigLooksLikeBuffer(pngCfg),
+			"typeless .png resource must not be classified as a buffer");
+		Bunny::ResourceConfig bufCfg;
+		bufCfg.filename = L"Position.buf";
+		Require(ResourceConfigLooksLikeBuffer(bufCfg),
+			"typeless .buf resource remains classified as a buffer");
+		Bunny::ResourceConfig explicitBufCfg;
+		explicitBufCfg.type = L"StructuredBuffer";
+		explicitBufCfg.filename = L"WeirdName.dds";
+		Require(ResourceConfigLooksLikeBuffer(explicitBufCfg),
+			"explicit StructuredBuffer type overrides image filename heuristic");
+	}
+	{
+		DX12DdsTextureInfo info{};
+		info.dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+		info.width = 8192;
+		info.height = 8192;
+		info.arraySize = 1;
+		info.mipLevels = 4;
+		info.format = DXGI_FORMAT_BC7_UNORM;
+		info.subresources = {
+			{32768, 2048, 0, 1},
+			{16384, 1024, 67108864, 1},
+			{8192, 512, 83886080, 1},
+			{4096, 256, 88080384, 1},
+		};
+		Require(DX12DdsTextureLoadUtils::TrySkipOversizedDdsTopMips(info, L"ResourceTest8K"),
+			"8K mipmapped BC7 2D DDS skips top mip");
+		Require(info.width == 4096 && info.height == 4096 && info.mipLevels == 3 && info.subresources.size() == 3,
+			"8K mip-0 skip lands on 4K with remaining mip chain intact");
+		Require(info.subresources.front().dataOffset == 67108864,
+			"8K mip-0 skip advances first subresource offset to original mip-1");
+		Require(!DX12DdsTextureLoadUtils::TrySkipOversizedDdsTopMips(info, L"ResourceTest4K"),
+			"4K DDS is not downgraded");
+
+		DX12DdsTextureInfo singleMip{};
+		singleMip.dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+		singleMip.width = 8192;
+		singleMip.height = 8192;
+		singleMip.arraySize = 1;
+		singleMip.mipLevels = 1;
+		singleMip.format = DXGI_FORMAT_BC7_UNORM;
+		singleMip.subresources = {{32768, 2048, 0, 1}};
+		Require(!DX12DdsTextureLoadUtils::TrySkipOversizedDdsTopMips(singleMip, L"ResourceTest8KSingleMip"),
+			"single-mip 8K DDS is preserved when no lower mip exists");
+	}
+	{
+		DX12LoadedResource rec;
+		rec.TouchLastUsedPresent(1234ull);
+		Require(rec.ReadLastUsedPresent() == 1234ull, "DX12LoadedResource::TouchLastUsedPresent stores frame");
+		DX12TextureView tv;
+		tv.TouchLastUsedPresent(5678ull);
+		Require(tv.ReadLastUsedPresent() == 5678ull, "DX12TextureView::TouchLastUsedPresent stores frame");
+	}
+	puts("PASS DX12 VRAM eviction and DDS guard checks");
+}
+
+static void TestVramEvictionLifecycle(ID3D12Device *device)
+{
+	const auto iniPath = std::filesystem::current_path() /
+		(L"vram-evict-lifecycle-" + std::to_wstring(GetCurrentProcessId()) + L".ini");
+	auto ddsPath = iniPath;
+	ddsPath.replace_extension(L".dds");
+	WriteSinglePixelDds(ddsPath, 0xff445566u);
+	{
+		std::ofstream ini(iniPath);
+		ini << "[ResourceEvictTex]\nfilename=" << ddsPath.filename().string() << "\n"
+			<< "[ResourceEvictAlias]\n";
+	}
+	Require(DX12ModRuntimeReload(DX12ModLoadReason::UserReload, iniPath.c_str()),
+		"load VRAM eviction lifecycle INI");
+	std::filesystem::remove(iniPath);
+
+	const UINT64 reloadGen = DX12ModGetReloadGenerationFast();
+	std::shared_ptr<const DX12TextureView> pinnedView;
+	auto *tex = DX12DdsTextureLoadUtils::EnsureResidentTexture(
+		device, L"ResourceEvictTex", true, &pinnedView);
+	Require(tex && pinnedView && pinnedView->resource && !tex->resource && tex->evictableFileTexture,
+		"typeless .dds loads as evictable file texture without duplicate buffer allocation");
+
+	Require(DX12DrawTextureCaptureUtils::Save(L"ResourceEvictAlias", pinnedView, reloadGen, 0),
+		"save <captured> alias referencing file texture view");
+
+	auto advancePresents = [](int count) {
+		for (int i = 0; i < count; ++i)
+			DX12RuntimeState::IncrementPresentCount(0);
+	};
+
+	// While externally pinned, idle sweep must not evict ResourceEvictTex or cause duplicate reload.
+	advancePresents(960);
+	RetireExpiredLoadedResources();
+	{
+		AcquireSRWLockShared(&gModLock);
+		const bool stillResident = gLoadedResources.contains(L"ResourceEvictTex");
+		ReleaseSRWLockShared(&gModLock);
+		Require(stillResident, "externally pinned file texture is not evicted");
+	}
+
+	// Drop external pin, then read through <captured> alias so shared primaryTextureView stays fresh.
+	pinnedView.reset();
+	{
+		std::shared_ptr<const DX12TextureView> aliasView;
+		Require(DX12DrawTextureCaptureUtils::ReadNamedView(
+				device, nullptr, nullptr, L"ResourceEvictAlias", aliasView) == DX12NamedTextureResult::Resolved &&
+			aliasView != nullptr,
+			"read active <captured> alias");
+	}
+	advancePresents(120);
+	RetireExpiredLoadedResources();
+	{
+		AcquireSRWLockShared(&gModLock);
+		const bool texAlive = gLoadedResources.contains(L"ResourceEvictTex");
+		const bool aliasAlive = gLoadedResources.contains(L"ResourceEvictAlias");
+		ReleaseSRWLockShared(&gModLock);
+		Require(texAlive && aliasAlive, "active <captured> alias keeps underlying file texture alive");
+	}
+
+	// Once both file texture and <captured> alias go idle past normal limit, both are evicted cleanly.
+	advancePresents(960);
+	RetireExpiredLoadedResources();
+	{
+		AcquireSRWLockShared(&gModLock);
+		const bool texEvicted = !gLoadedResources.contains(L"ResourceEvictTex");
+		const bool aliasEvicted = !gLoadedResources.contains(L"ResourceEvictAlias");
+		ReleaseSRWLockShared(&gModLock);
+		Require(texEvicted && aliasEvicted, "unpinned idle file texture and stale <captured> alias evict cleanly");
+	}
+
+	// Drain retirement delay and confirm on-demand reload still succeeds.
+	advancePresents(RetiredLoadedResourcePresentDelay + 2);
+	RetireExpiredLoadedResources();
+	std::shared_ptr<const DX12TextureView> reloadedView;
+	auto *reloaded = DX12DdsTextureLoadUtils::EnsureResidentTexture(
+		device, L"ResourceEvictTex", true, &reloadedView);
+	Require(reloaded && reloadedView && reloadedView->resource,
+		"evicted file texture reloads cleanly on next demand");
+	reloadedView.reset();
+	std::filesystem::remove(ddsPath);
+	puts("PASS DX12 VRAM eviction lifecycle");
+}
+
 int main(int argc, char **argv)
 {
 	try {
@@ -15128,6 +15278,10 @@ int main(int argc, char **argv)
 		}
 		if (argc == 2 && !strcmp(argv[1], "--shader-regex-runtime")) {
 			TestShaderRegexExclusions();
+			return 0;
+		}
+		if (argc == 2 && !strcmp(argv[1], "--vram-eviction-guards")) {
+			TestVramEvictionAndDdsGuards();
 			return 0;
 		}
 		if (argc == 3 && !strcmp(argv[1], "--yixuan-hair-config")) {
@@ -15526,6 +15680,7 @@ int main(int argc, char **argv)
 		TestFlatPostBranchLocals();
 		TestUnaryMath();
 		TestPerRtBlendAndDynamicBlendFactor();
+		TestVramEvictionAndDdsGuards();
 		TestLightOutputViewLifetime(device.Get());
 		DpiProbe::Test();
 		TestFrameTiming();
@@ -15556,6 +15711,7 @@ int main(int argc, char **argv)
 		TestPreSkinOutputResizeAndDescriptorCache(device.Get());
 		TestStaticIaBindings(device.Get());
 		TestImmutableUploadAllocator(device.Get());
+		TestVramEvictionLifecycle(device.Get());
 		TestNativePaletteUploads(device.Get());
 		TestSkinProbeAndReflection(device.Get());
 		TestPersistentRwTexture2D(device.Get());

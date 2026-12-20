@@ -198,12 +198,14 @@ struct TextureCopyReuseEntry {
 	DXGI_FORMAT srvFormat = DXGI_FORMAT_UNKNOWN;
 	D3D12_SRV_DIMENSION viewDimension = D3D12_SRV_DIMENSION_UNKNOWN;
 	D3D12_RESOURCE_STATES readState = D3D12_RESOURCE_STATE_COMMON;
+	UINT64 lastUsedPresent = 0;
 	std::shared_ptr<DX12TextureView> view;
 };
 
 constexpr size_t kMaxTextureCopyReuseEntries = 64;
 std::mutex gTextureCopyReuseMutex;
 std::vector<TextureCopyReuseEntry> gTextureCopyReusePool;
+std::atomic<bool> gTextureCopyReuseNonEmpty{false};
 
 bool TextureCopyDescMatches(const D3D12_RESOURCE_DESC &a, const D3D12_RESOURCE_DESC &b)
 {
@@ -227,7 +229,8 @@ std::shared_ptr<DX12TextureView> AcquireReusableTextureCopy(ID3D12Device *device
 	std::erase_if(gTextureCopyReusePool, [generation](const TextureCopyReuseEntry &e) {
 		return e.generation != generation;
 	});
-	for (const auto &entry : gTextureCopyReusePool) {
+	const UINT64 currentPresent = static_cast<UINT64>(static_cast<uint32_t>(DX12RuntimeState::GetPresentCount()));
+	for (auto &entry : gTextureCopyReusePool) {
 		if (entry.device != device || !entry.view || !entry.view->resource)
 			continue;
 		if (entry.srvFormat != viewDesc.Format || entry.viewDimension != viewDesc.ViewDimension ||
@@ -240,8 +243,10 @@ std::shared_ptr<DX12TextureView> AcquireReusableTextureCopy(ID3D12Device *device
 		const ULONG comRefs = entry.view->resource->Release();
 		if (comRefs != 1)
 			continue;
+		entry.lastUsedPresent = currentPresent;
 		return entry.view;
 	}
+	gTextureCopyReuseNonEmpty.store(!gTextureCopyReusePool.empty(), std::memory_order_release);
 	return {};
 }
 
@@ -263,9 +268,11 @@ void RememberReusableTextureCopy(ID3D12Device *device, UINT64 generation,
 		else
 			gTextureCopyReusePool.erase(gTextureCopyReusePool.begin());
 	}
+	const UINT64 currentPresent = static_cast<UINT64>(static_cast<uint32_t>(DX12RuntimeState::GetPresentCount()));
 	gTextureCopyReusePool.push_back(TextureCopyReuseEntry{
-		generation, device, desc, viewDesc.Format, viewDesc.ViewDimension, readState, view
+		generation, device, desc, viewDesc.Format, viewDesc.ViewDimension, readState, currentPresent, view
 	});
+	gTextureCopyReuseNonEmpty.store(true, std::memory_order_release);
 }
 
 void ApplyDestinationCopyOverrides(ID3D12Device *device, D3D12_RESOURCE_DESC &desc,
@@ -316,6 +323,34 @@ void DX12DrawTextureCaptureUtils::ClearCopyReusePool()
 {
 	std::lock_guard lock(gTextureCopyReuseMutex);
 	gTextureCopyReusePool.clear();
+	gTextureCopyReuseNonEmpty.store(false, std::memory_order_release);
+}
+
+void DX12EvictIdleTextureCopyReusePool(UINT64 currentPresent, bool underPressure)
+{
+	if (!gTextureCopyReuseNonEmpty.load(std::memory_order_relaxed))
+		return;
+	std::vector<std::shared_ptr<DX12TextureView>> evicted;
+	{
+		std::unique_lock lock(gTextureCopyReuseMutex, std::try_to_lock);
+		if (!lock)
+			return;
+		const UINT64 maxIdle = underPressure ? 60ull : 300ull;
+		std::erase_if(gTextureCopyReusePool, [&](TextureCopyReuseEntry &entry) {
+			if (!entry.view || !entry.view->resource) {
+				if (entry.view)
+					evicted.push_back(std::move(entry.view));
+				return true;
+			}
+			const UINT64 idlePresents = currentPresent >= entry.lastUsedPresent
+				? (currentPresent - entry.lastUsedPresent) : 0ull;
+			if (idlePresents < maxIdle || entry.view.use_count() != 1)
+				return false;
+			evicted.push_back(std::move(entry.view));
+			return true;
+		});
+		gTextureCopyReuseNonEmpty.store(!gTextureCopyReusePool.empty(), std::memory_order_release);
+	}
 }
 
 static DXGI_FORMAT CopyDescDepthToSrvFormat(DXGI_FORMAT format)

@@ -14,6 +14,7 @@
 #include "DX12TextureView.h"
 
 #include <algorithm>
+#include <atomic>
 #include <map>
 #include <memory>
 #include <string>
@@ -86,6 +87,21 @@ public:
 	const void *uavDirtyOnList = nullptr;
 	std::wstring name;
 	std::wstring path;
+	mutable UINT64 lastUsedPresent = 0;
+	UINT64 estimatedVramBytes = 0;
+	bool evictableFileTexture = false;
+
+	void TouchLastUsedPresent(UINT64 present) const noexcept
+	{
+		std::atomic_ref<UINT64> ref(lastUsedPresent);
+		if (ref.load(std::memory_order_relaxed) != present)
+			ref.store(present, std::memory_order_relaxed);
+	}
+
+	UINT64 ReadLastUsedPresent() const noexcept
+	{
+		return std::atomic_ref<UINT64>(lastUsedPresent).load(std::memory_order_relaxed);
+	}
 
 	D3D12_INDEX_BUFFER_VIEW IndexView(DXGI_FORMAT fallback = DXGI_FORMAT_R32_UINT) const
 	{

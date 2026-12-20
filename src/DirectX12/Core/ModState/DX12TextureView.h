@@ -19,6 +19,19 @@ struct DX12TextureView {
 	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
 	D3D12_CPU_DESCRIPTOR_HANDLE cpu{};
 	UINT64 gameAllocation = 0; // File uploads have no game barriers.
+	mutable UINT64 lastUsedPresent = 0;
+
+	__forceinline void TouchLastUsedPresent(UINT64 present) const noexcept
+	{
+		auto ref = std::atomic_ref<UINT64>(lastUsedPresent);
+		if (ref.load(std::memory_order_relaxed) != present)
+			ref.store(present, std::memory_order_relaxed);
+	}
+
+	__forceinline UINT64 ReadLastUsedPresent() const noexcept
+	{
+		return std::atomic_ref<UINT64>(lastUsedPresent).load(std::memory_order_relaxed);
+	}
 
 	DX12TextureView() = default;
 	DX12TextureView(ID3D12Device *owner, ID3D12Resource *texture, const D3D12_SHADER_RESOURCE_VIEW_DESC &view,

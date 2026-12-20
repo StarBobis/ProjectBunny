@@ -614,6 +614,83 @@ public:
 		return &record;
 	}
 
+	static bool IsBlockCompressedFormat(DXGI_FORMAT format)
+	{
+		switch (format) {
+		case DXGI_FORMAT_BC1_TYPELESS:
+		case DXGI_FORMAT_BC1_UNORM:
+		case DXGI_FORMAT_BC1_UNORM_SRGB:
+		case DXGI_FORMAT_BC2_TYPELESS:
+		case DXGI_FORMAT_BC2_UNORM:
+		case DXGI_FORMAT_BC2_UNORM_SRGB:
+		case DXGI_FORMAT_BC3_TYPELESS:
+		case DXGI_FORMAT_BC3_UNORM:
+		case DXGI_FORMAT_BC3_UNORM_SRGB:
+		case DXGI_FORMAT_BC4_TYPELESS:
+		case DXGI_FORMAT_BC4_UNORM:
+		case DXGI_FORMAT_BC4_SNORM:
+		case DXGI_FORMAT_BC5_TYPELESS:
+		case DXGI_FORMAT_BC5_UNORM:
+		case DXGI_FORMAT_BC5_SNORM:
+		case DXGI_FORMAT_BC6H_TYPELESS:
+		case DXGI_FORMAT_BC6H_UF16:
+		case DXGI_FORMAT_BC6H_SF16:
+		case DXGI_FORMAT_BC7_TYPELESS:
+		case DXGI_FORMAT_BC7_UNORM:
+		case DXGI_FORMAT_BC7_UNORM_SRGB:
+			return true;
+		default:
+			return false;
+		}
+	}
+
+	inline static std::atomic<UINT64> sMip0SkipCount{0};
+	inline static std::atomic<UINT64> sMip0SavedBytes{0};
+
+	static bool TrySkipOversizedDdsTopMips(DX12DdsTextureInfo &info, const std::wstring &resourceName)
+	{
+		constexpr UINT kMaxAutoLoadDimension = 4096u;
+		if (info.dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+			info.arraySize != 1u ||
+			info.cube ||
+			info.mipLevels <= 1u ||
+			info.subresources.size() != info.mipLevels ||
+			(info.width <= kMaxAutoLoadDimension && info.height <= kMaxAutoLoadDimension)) {
+			return false;
+		}
+		const UINT origWidth = info.width;
+		const UINT origHeight = info.height;
+		const UINT origMips = info.mipLevels;
+		const bool blockCompressed = IsBlockCompressedFormat(info.format);
+		bool skipped = false;
+		UINT64 savedBytes = 0;
+		while ((info.width > kMaxAutoLoadDimension || info.height > kMaxAutoLoadDimension) &&
+			info.mipLevels > 1u &&
+			info.subresources.size() > 1u) {
+			if (info.width <= 1u || info.height <= 1u)
+				break;
+			const UINT nextWidth = (std::max)(1u, info.width >> 1);
+			const UINT nextHeight = (std::max)(1u, info.height >> 1);
+			if (blockCompressed && (nextWidth < 4u || nextHeight < 4u || (nextWidth % 4u) != 0u || (nextHeight % 4u) != 0u))
+				break;
+			savedBytes += info.subresources.front().rowBytes * info.subresources.front().numRows;
+			info.width = nextWidth;
+			info.height = nextHeight;
+			--info.mipLevels;
+			info.subresources.erase(info.subresources.begin());
+			skipped = true;
+		}
+		if (skipped) {
+			sMip0SkipCount.fetch_add(1, std::memory_order_relaxed);
+			sMip0SavedBytes.fetch_add(savedBytes, std::memory_order_relaxed);
+			DX12_LOG("DX12DrawSrvReplacement",
+				"stage=dds_mip0_skip,resource=%S,orig=%ux%u,origMips=%u,new=%ux%u,newMips=%u,format=%u",
+				resourceName.c_str(), origWidth, origHeight, origMips,
+				info.width, info.height, info.mipLevels, static_cast<UINT>(info.format));
+		}
+		return skipped;
+	}
+
 	static bool EnsureTextureSrv(
 		ID3D12Device *device,
 		Bunny::TextureColorSpace colorSpace,
@@ -653,6 +730,7 @@ public:
 		if (info.Parse(bytes, parseReason)) {
 			if (colorSpace == Bunny::TextureColorSpace::Srgb || colorSpace == Bunny::TextureColorSpace::Linear)
 				info.SetSrgb(colorSpace == Bunny::TextureColorSpace::Srgb);
+			TrySkipOversizedDdsTopMips(info, resource->name);
 		} else {
 			bool srgb = false;
 			unsigned decodedWidth = 0, decodedHeight = 0;
@@ -863,6 +941,13 @@ public:
 		upload->Release();
 		upload = nullptr;
 
+		const D3D12_RESOURCE_ALLOCATION_INFO allocInfo =
+			device->GetResourceAllocationInfo(0, 1, &textureDesc);
+		const UINT64 estimatedVramBytes =
+			(allocInfo.SizeInBytes != 0 && allocInfo.SizeInBytes != UINT64_MAX)
+				? allocInfo.SizeInBytes
+				: uploadBytes;
+
 		resource->drawSrvTextureResource = texture;
 		resource->drawSrvUploadResource = nullptr;
 		resource->drawSrvHeap = srvHeap;
@@ -871,6 +956,14 @@ public:
 		resource->drawSrvWidth = info.width;
 		resource->drawSrvHeight = info.height;
 		resource->drawSrvMipLevels = info.mipLevels;
+		resource->estimatedVramBytes = estimatedVramBytes;
+		resource->evictableFileTexture =
+			(textureDesc.Flags == D3D12_RESOURCE_FLAG_NONE &&
+			 !resource->name.empty() &&
+			 !path.empty() &&
+			 path != L"<captured>" &&
+			 path != L"<render_target>" &&
+			 path != L"<depth_stencil>");
 		resource->path = path;
 		DX12MarkStage("tex_srv_create");
 		const auto view = info.View();
