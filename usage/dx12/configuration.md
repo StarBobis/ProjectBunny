@@ -1,6 +1,6 @@
 # INI 与命名空间
 
-DX12 优先读取进程工作目录的 `d3dx.ini`，其次读取 DLL 目录（若两处存在内容不同的 `d3dx.ini`，启动时会发出冲突警告）。INI 文件推荐使用 UTF-8（带或不带 BOM 均可）；UTF-16 BOM 文件会被直接拒绝并报错，含非法 UTF-8 字节的文件会输出带具体行号的警告后回退到系统 ANSI 代码页；加载期同时会对节外孤立行、缺少 `=` 的无效行与未闭合括号等结构异常输出诊断警告。配置路径确定后，include 与资源以所属文件的位置解析。
+DX12 与 DX11 一致，优先读取 `d3d12.dll` 所在目录的 `d3dx.ini`，其次回退到进程工作目录（若两处存在内容不同的 `d3dx.ini`，启动时会发出冲突警告）。INI 文件应使用 UTF-8（带或不带 BOM 均可）；UTF-16 BOM 文件在启动与加载阶段都会被直接拒绝并报错，含非法 UTF-8 字节的文件会输出带具体行号的警告并将非法字节替换为 `U+FFFD`（保留其余合法 UTF-8 中文/Unicode 字符）；注释行仅识别 `;`（不将 `#` 静默当作注释），节头兼容 `]` 后尾部注释与未闭合节头；`[Include*]` 中的未知键会发出 `Unrecognised entry` 告警，且 `user_config` 仅在根配置精确 `[Include]` 节中生效；加载期同时会对节外孤立行、缺少 `=` 的无效行与未闭合括号等结构异常输出诊断警告。配置路径确定后，include 与资源以所属文件的位置解析。
 
 ```ini
 [Include]
@@ -35,7 +35,7 @@ global $enabled = 1
 | --- | --- |
 | `[Loader]` | 外部加载器与进程门控（`target` / `targets = A.exe \| B.exe`、`check_target_even_without_loader`、`module`、`loader` 等） |
 | `[Device]` | 交换链分辨率、刷新率过滤、全屏切换、窗口消息控制与自定义缩放（`upscaling`、`upscale_mode = 1` 次级交换链） |
-| `[System]` | 代理链（`proxy_d3d12`）、前台输入检查、MCP 服务、启动模式、直绑预留槽与色彩空间检测 |
+| `[System]` | 代理链（`proxy_d3d12`）、`load_library_redirect`、前台输入检查、MCP 服务、启动模式、直绑预留槽与色彩空间检测 |
 | `[Rendering]` | 着色器目录、缓存、贴图自动检测（`auto_check_texture_slots`）、更新跟踪（`track_texture_updates`）、`IniParams` 寄存器与运行期求值优化 |
 | `[Logging]` | Release 与 TIMING 通用 4 级日志（`log_level = disabled\|warning\|info\|debug`）、`show_warnings`、`unbuffered`、`debug_locks` 锁顺序死锁环检测与 `crash_dump` |
 | `[Hunting]` | Hunting 模式、F8 帧分析选项、5 页性能 HUD 与内置快捷键 |
@@ -104,19 +104,20 @@ additional_foreground_window = My Controller
 
 切到其他窗口时，正在进行的变量过渡会继续。已按下的 `hold` 会保持，回到允许的窗口后才检查按键是否已经松开。窗口标题最多可配置 259 个 UTF-16 代码单元。更换标题后按 F10 即可生效。删除标题再按 F10 会沿用上次的标题，重启游戏后才会清除该例外。
 
-模板中的 `[Loader] target/targets/loader/check_target_even_without_loader` 驱动进程门控（`targets` 支持任意长度的 `|` 分隔可执行文件名列表且优先于 `target`，自动规范化 `/`→`\`、`\\?\` 与 UNC 路径并严格校验 `rundll32.exe` 引导参数）；`module` 为 `d3d12.dll`，`launch`、`require_admin`、`delay` 等是否生效由外部加载器决定。
+模板中的 `[Loader] target/targets/loader/check_target_even_without_loader` 驱动进程门控（`targets` 支持任意长度的 `|` 分隔可执行文件名列表且优先于 `target`，自动规范化 `/`→`\`、`\\?\` 与 UNC 路径，绝对路径按完整路径精确匹配，支持 DLL/EXE 双向目录树校验与 `rundll32.exe` 引导校验；配置了 `loader=` 且 `check_target_even_without_loader = 0` 时同目录非目标进程安全进入原生直通）；`module` 为 `d3d12.dll`，`launch`、`require_admin`、`delay` 等是否生效由外部加载器决定。
 
 `[System]` 还支持以下运行期控制项（标“需重启”的项只在进程启动时读取）：
 
 | 键 | 默认值 | 说明 |
 | --- | --- | --- |
 | `proxy_d3d12` | 空（默认 `System32\d3d12.dll`，需重启） | 自定义代理链下游 `d3d12` DLL 路径（支持相对 DLL 目录、绝对路径或按 `SearchPathW` 系统搜索），带自加载递归保护并在失败时自动回退至 `System32\d3d12.dll` |
+| `load_library_redirect` | `2`（启用 `proxy_d3d12` 时自动为 `0`） | 拦截 `LoadLibraryExW` 对 `System32\d3d12.dll` 绝对路径的加载并重定向到本机代理 `d3d12.dll`（`0` 关闭、`1` 延迟启用、`2` 启动即安装；支持 `SUPPRESS_3DMIGOTO_REDIRECT` 单次线程级抑制与 `original_d3d12.dll` 绕过） |
 | `clear_unknown_settings` | `1`（模板显式设为 `0`） | `0` 保留未加载 Mod 的已保存变量；`1` 在连续两次显式重载观察到相同未知项后清理 |
-| `settings_auto_save_interval` | `60` | 持久设置自动保存间隔（秒）；负值禁用周期自动保存 |
+| `settings_auto_save_interval` | `60` | 持久设置自动保存间隔（秒）；负值禁用周期自动保存（正常退出经 `atexit` 安全刷盘，不在 `DLL_PROCESS_DETACH` 持加载器锁执行文件 I/O） |
 | `screen_width` / `screen_height` | 自动探测（无效范围回退 `1920`/`1080`） | 窗口/后备缓冲尺寸无效时的 `window_width`/`window_height` 回退值（有效范围 `640..15360` / `480..8640`） |
 | `dll_initialization_delay` | `0`（需重启） | 启动初始化延迟毫秒数 |
-| `skip_early_includes_load` | `1`（需重启） | 启动阶段是否等待前 2 次 Present 后再加载 Mod（`0` 取消帧数等待） |
-| `config_initialization_delay` | 省略时 `2` 秒（需重启） | 首次加载等待秒数（负值启动时同步立即加载、`0` 取消延迟与帧数等待、正值等待对应秒数） |
+| `skip_early_includes_load` | `1`（需重启） | 设为 `0` 时在启动初始化阶段即同步加载包含文件；设为 `1` 时延后至延迟重载阶段（默认等待 2 帧） |
+| `config_initialization_delay` | 省略时 `2` 秒（需重启） | 首次延迟重载等待秒数（负值启动时同步加载并禁用延迟重载、`0` 在首个 Present 立即触发、正值等待对应秒数） |
 | `force_detect_color_space` | `0` | 设为 `1` 时对未声明 `color_space` 的 PNG/JPG/WIC 纹理自动检测 sRGB（见[资源与引用](./resources)） |
 | `mcp_enabled` | `0` | 设为 `1` 开启本机 DX12 MCP 命名管道，支持 F10 重载开关 |
 | `mcp_trace_startup_frames` | `0`（需重启） | 范围 `1`–`300`；在首个 Present 前即自动开启资源上传追踪窗口 |
@@ -142,7 +143,7 @@ additional_foreground_window = My Controller
 | `export_shaders` | `0` | 设为 `1` 时自动将首次见到的游戏着色器反汇编为 `cache_directory/<哈希>-<阶段>.txt`（支持 DXBC 与 DXIL） |
 | `export_hlsl` | `0` | 自动使用内置反编译器将 DXBC SM4/SM5 着色器导出为 `_replace.txt`（`1` 仅 HLSL、`2` 含原 ASM、`3` 含重编译 ASM 并遵循 `[ShaderOverride*] model =` 目标模型；同时作用于 F9 导出） |
 | `export_binary` | `0` | 设为 `1` 时自动将首次见到的游戏着色器原始字节码导出为 `cache_directory/<哈希>-<阶段>.bin`（遇到同哈希字节码冲突时自动附加后缀避免覆盖） |
-| `dump_usage` | `0` | 设为 `1` 时按 DX11 XML 格式导出含 `<PeerShaders>` 与静态反射寄存器的 `ShaderUsage.txt` |
+| `dump_usage` | `0` | 设为 `1` 时持续记录运行期绘制/派发的 SRV/RT/DSV/UAV/CopySource 并在 F8 之外也能按 DX11 XML 格式导出含 `<PeerShaders>` 与静态反射寄存器的 `ShaderUsage.txt` |
 | `assemble_signature_comments` | `1` | DXBC 汇编时是否校验/保留签名注释 |
 | `disassemble_undecipherable_custom_data` | `0` | F9 反汇编 DXBC 时保留无法识别的自定义数据段 |
 | `patch_assembly_cb_offsets` | `0` | F9 反汇编 DXBC 时修补常量缓冲偏移注释 |
@@ -168,7 +169,7 @@ expression_short_circuit = 1
 
 例如在 `if $enabled && vertex_count > 0` 中，若 `$enabled` 为 0，就会跳过右侧比较。整个逻辑子表达式都满足 DX11 的可跳过条件时才会短路。`0 && random(1)` 仍会取一次随机数，含有时间读取或普通加减法的逻辑子表达式也会对两侧求值。
 
-任一开关关闭、正在捕获帧或主 INI 的 `[Logging] log_level = debug` 生效时，逻辑运算对两侧求值。旧式 `calls = 1` 和 `debug = 1` 同时生效时也使用此规则。`[Logging]` 在 **Release 与 TIMING 全构建**均支持 4 级 `log_level`（`disabled`/`warning`/`info`/`debug`，Release 默认 `disabled` 保持零开销）、`show_warnings`（默认 `1`，设为 `0` 抑制全部非 Info 级告警叠字）、`unbuffered`（实时刷新日志）、`debug_locks`（运行期锁顺序死锁环检测，发现 AB-BA 或传递成环时写日志并弹出叠字告警）、`force_cpu_affinity`、`waitfordebugger` 与 `crash_dump`/`crash`（`1` 写常规 `CrashDumps/` 专用工作线程 minidump，`2` 启用完整内存 `MiniDumpWithFullMemory`）。
+任一开关关闭、正在捕获帧或主 INI 的 `[Logging] log_level = debug` 生效时，逻辑运算对两侧求值。旧式 `calls = 1` 和 `debug = 1` 同时生效时也使用此规则。`[Logging]` 在 **Release 与 TIMING 全构建**均支持 4 级 `log_level`（`disabled`/`warning`/`info`/`debug`，Release 默认 `disabled` 保持零开销）、`show_warnings`（默认 `1`，设为 `0` 抑制全部非 Info 级告警叠字）、`unbuffered`（实时刷新日志）、`debug = 1` / `log_level = debug` 自动在 DLL 目录输出 `hooks_log.txt`（共享冲突时自动轮转 `hooks_log1..10.txt`）记录 Nektra 与 User32 MinHook 安装/卸载事件、`debug_locks`（运行期 `SRWLOCK` + `CRITICAL_SECTION` 锁顺序死锁环检测，含 `DeleteCriticalSection` 图清理、`module+0xoffset` 调用栈记录与附加调试器时 `__debugbreak()`）、`force_cpu_affinity`、`waitfordebugger` 与 `crash_dump`/`crash`（支持 F10 热重载；预创建常驻崩溃转储工作线程，崩溃时零 `CreateThread` 写出 `CrashDumps/` minidump）。
 
 ### 显示器与交换链（`[Device]`）
 
@@ -181,8 +182,8 @@ expression_short_circuit = 1
 | `full_screen` | `0` | `0` 不干预；`1` 强制全屏；`2` 禁止切入独占全屏并覆写为窗口模式 |
 | `filter_refresh_rate` | 无（逗号分隔 Hz 列表） | 在 `IDXGIOutput::GetDisplayModeList*` 中过滤仅允许列出的刷新率 |
 | `allow_windowcommands` | `0` | 设为 `1` 时允许 `Alt+Enter` 等 DXGI 窗口切换命令（拦截屏蔽 `DXGI_MWA_NO_WINDOW_CHANGES`/`NO_ALT_ENTER` 的标志） |
-| `get_resolution_from` | `swap_chain` | 指定 `res_width`/`res_height` 来源：`swap_chain`、`depth_stencil`、`display_mode` 或 `window` |
-| `upscaling` | `0` | 设为 `1` 时向游戏暴露虚拟缩放后备缓冲（`f_bb`），并在呈现阶段与真实交换链后备缓冲（`r_bb`）分离，可配合 `special = upscaling_switch_bb` 切换 |
+| `get_resolution_from` | `swap_chain` | 指定 `res_width`/`res_height` 与 `SRES`/`SR*2`/`SR/2` 分辨率相对哈希来源：`swap_chain`、`depth_stencil`（应用 `>=640x480` 且非方/非 4:1 启发式过滤，且不被交换链创建/Present/Resize 覆盖）、`display_mode` 或 `window` |
+| `upscaling` | `0` | 设为 `1` 时向游戏暴露虚拟缩放后备缓冲（`f_bb`），并在呈现阶段与真实交换链后备缓冲（`r_bb`）分离，可配合 `special = upscaling_switch_bb` 切换；创建或 `ResizeBuffers` 失败时自动原子回滚缩放状态 |
 | `upscale_mode` | `0` | 配合 `upscaling = 1` 与窗口尺寸钩子选择缩放模式：`0` 使用虚拟纹理后备缓冲；`1` 创建隐藏窗口真实次级 `IDXGISwapChain3`（支持就地 `ResizeBuffers`，创建失败自动回退模式 `0`） |
 | `toggle_full_screen` / `force_full_screen_on_key` | 空 | 绑定快捷键以切换全屏状态或强制进入全屏 |
 

@@ -20,15 +20,16 @@ d3dx.ini
 Mods/
 ShaderFixes/
 d3dx_user.ini       ← 保存的设置
-d3d12_log.txt       ← TIMING 构建诊断日志
-d3d12_crash_*.dmp   ← TIMING 构建崩溃转储（与同名 .txt 一起生成）
+d3d12_log.txt       ← 日志文件（TIMING 构建或启用 [Logging] 时生成）
+hooks_log.txt       ← 可选：[Logging] debug = 1 / log_level = debug 时生成钩子日志（共享冲突时轮转 hooks_log1..10.txt）
+CrashDumps/         ← 崩溃转储目录（Release 与 TIMING 全构建常驻工作线程生成）
 FrameAnalysis-*/    ← F8 帧分析输出目录
 ```
 
-DX12 主配置优先查找进程当前工作目录的 `d3dx.ini`，其次查找 DLL 所在目录；进程门控（`[Loader]`）则固定检查 DLL 同目录的 `d3dx.ini`。当工作目录与 DLL 目录不同时：
+DX12 主配置与 DX11 一致，优先查找 `d3d12.dll` 所在目录的 `d3dx.ini`，其次回退到进程当前工作目录；进程门控（`[Loader]`）固定检查 DLL 同目录的 `d3dx.ini`。当工作目录与 DLL 目录不同时：
 
 - `Mods/`、`d3dx_user.ini` 以及省略 `[Rendering] override_directory` 时的默认 `ShaderFixes/` 跟随所加载 `d3dx.ini` 所在目录；
-- `d3d12_log.txt`、`d3d12_crash_*` 和 `FrameAnalysis-*` 固定输出在 `d3d12.dll` 所在目录。
+- `d3d12_log.txt`、`hooks_log.txt`、`CrashDumps/` 和 `FrameAnalysis-*` 固定输出在 `d3d12.dll` 所在目录。
 
 修改配置无效时，先排除两处存在不同 `d3dx.ini`。
 

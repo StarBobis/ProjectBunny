@@ -13,19 +13,19 @@ F8 捕获一帧，前提是 `[DX12Gates]` 的 `descriptor_history`（及从设�
 
 ## 按调用选择导出资源
 
-对于直接的 `DrawInstanced`、`DrawIndexedInstanced` 和 `Dispatch`，可以在着色器命令列表中用 `analyse_options` 限定当前调用的资源文件。它在 F8 录制期间生效。完整的绘制和派发时间线仍会写入 `log.jsonl`。MCP 的仅元数据捕获保留原有绑定信息。
+对于 `DrawInstanced`、`DrawIndexedInstanced`、`Dispatch`、`ExecuteIndirect`，以及 `[Present]`、`[Constants]`、`[Clear*]` 与 `[Key*]` 上下文，均可在命令列表中用 `analyse_options` 限定资源导出选项（含 `post analyse_options` 延后至下一次调用生效）。它在 F8 录制期间生效。完整的绘制和派发时间线仍会写入 `log.jsonl`。MCP 的仅元数据捕获保留原有绑定信息。
 
 | 选项 | 作用 |
 | --- | --- |
-| `dump_vb`、`dump_ib` | 顶点缓冲区、索引缓冲区 |
+| `dump_vb`、`dump_ib` | 顶点缓冲区、索引缓冲区（`dump_ib` 在 `ExecuteIndirect` 中同时触发间接参数缓冲导出） |
 | `dump_tex`、`dump_cb` | SRV、常量缓冲区，包括根描述符 |
 | `dump_rt` | 颜色输出和 UAV |
 | `dump_depth` | 深度模板输出 |
-| `dump_indirect` | `ExecuteIndirect` 间接参数缓冲与可选 count 缓冲（导出为 `indirect-*.buf`/`.txt`） |
+| `dump_indirect` | `ExecuteIndirect` 间接参数缓冲与可选 count 缓冲（导出为二进制 `.buf` 及按命令签名解析的人类可读参数 `.txt`） |
 | `buf`、`txt`、`desc` | 缓冲二进制、浮点文本、`.dsc` 物理分配描述 |
 | `dds`、`jpg`/`jpeg`/`jps`、`jpg_dds`/`jps_dds` | 纹理导出格式（`jpg_dds` 优先导出 JPEG，BC 压缩等不支持 JPEG 的格式自动回退 DDS） |
 | `persist` | 修改本次捕获后续调用的默认选项 |
-| `clear_rt` | 每次捕获中首次见到绑定的渲染目标时先清零为 `(0,0,0,0)`，同帧后续绘制不重复清零 |
+| `clear_rt` | 在命令列表选项生效后执行，每次捕获中首次见到绑定的渲染目标与 UAV 时清零，同帧后续绘制/派发不重复清零 |
 | `hold` | 按住 `analyse_frame`（F8）期间跨多帧持续抓帧，文件加 `<frameNo>.` 前缀，松开后结束（单次最多 64 帧） |
 | `dump_on_unmap` | 捕获期间拦截上传缓冲 `Map`/`Unmap` 写入并导出为 `unmap-*`（配合 `desc` 同步写出伴随 `.dsc`） |
 | `dump_on_update` | 捕获期间拦截 `WriteToSubresource`、`CopyBufferRegion`、`CopyTextureRegion` 与 `CopyResource` 并导出为 `update-*`（配合 `desc` 同步写出伴随 `.dsc`） |

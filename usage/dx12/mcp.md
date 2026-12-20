@@ -79,7 +79,7 @@ hunting = 2
 | 读取 Mod 资源及其已缓存字节（协议 `CUSTOMS`/`CUSTOM` 返回结构化错误码） | `dx12_custom_buffers`、`dx12_custom_buffer` |
 | 导出和读取运行时捕获或 ShaderFixes 编译的 DXIL/DXBC（协议 `SHADERS`/`SHADER`） | `dx12_hotkey(action="F9")`、`dx12_shaders`、`dx12_shader` |
 
-`dx12_status` 返回进程、模块、DLL 版本号（`version`）、模式标志（含 `show_original`）、当前 Present 与渲染帧计数、Hunting/F8 状态、`shader_fixes_path`、`shader_dump_busy`、`reload_busy` 和 `reload_result`。F10 重载 `[Rendering] override_directory` 后，`dx12_shaders` 和 `dx12_shader` 随之切换；底层管道还支持直接分页查询当前 Hunting 候选与选中索引（`HUNT <target> [offset]`）、查询运行期捕获的着色器目录与分片下载完整原始字节码（`SHADERS` / `SHADER <id>` / `SHADER_BYTES <id> <off> <len>`）；`CUSTOM` 在资源缺失或尚未 GPU 实例化时分别返回结构化错误码 `CUSTOM_RESOURCE_NOT_FOUND` / `CUSTOM_RESOURCE_UNINITIALIZED`，对于默认堆/UAV/Stream-Output 等不在 CPU 内容缓存中的缓冲自动回退 GPU 暂存读回；`PROFILE_BEGIN` / `PROFILE_META` / `PROFILE_READ` 支持对性能报告分片流式读取（过期 ID 返回 `PROFILE_SNAPSHOT_EXPIRED`）。
+`dx12_status` 返回进程、模块、DLL 版本号（`version`）、模式标志（含 `show_original`）、当前 Present 与渲染帧计数、Hunting/F8 状态、`shader_fixes_path`、`shader_dump_busy`、`reload_busy` 和 `reload_result`。F10 重载 `[Rendering] override_directory` 后，`dx12_shaders` 和 `dx12_shader` 随之切换；底层管道还支持直接分页查询当前 Hunting 候选与选中索引（`HUNT <target> [offset]`）、查询运行期捕获的着色器目录（`SHADERS` 跨重载保持单调稳定 ID）与分片下载完整原始字节码（`SHADER <id>` / `SHADER_BYTES <id> <off> <len>`）；`CUSTOM` 在资源缺失或尚未 GPU 实例化时分别返回结构化错误码 `CUSTOM_RESOURCE_NOT_FOUND` / `CUSTOM_RESOURCE_UNINITIALIZED`，对于默认堆/UAV/Stream-Output 等不在 CPU 内容缓存中的缓冲自动回退 GPU 暂存读回；`PROFILE_BEGIN` / `PROFILE_META` / `PROFILE_READ` 支持对剥离内部列控制符的纯文本性能报告分片流式读取（过期 ID 返回 `PROFILE_SNAPSHOT_EXPIRED`）。
 
 `dx12_hotkey` 的内置动作（包括 `toggle_hunting`、`previous_*`/`next_*`/`mark_*`、`done_hunting`、`analyse_frame`/`F8`、`show_original`、`dump_shaders`/`F9`、`reload_config`/`F10`、`wipe_user_config`、`monitor_performance`/`F11`、`freeze_performance_monitor`/`F12`、`toggle_input`）支持 `tap`，其中 `show_original` 与 `analyse_frame`（`hold` 模式）等按住型内置动作同时支持 `press`/`release`（`show_original` 的 `tap` 为开关切换）；当 `[Input] input_disable_mode = all` 且输入已暂停时，远程热键除 `toggle_input` 外均被拦截。Mod 键可以用 `tap`、`press` 和 `release`（对 Hold 键使用一对 `press`/`release`）。`trigger` 是 `dx12_hotkeys` 返回的 `triggers` 数组中从 0 开始的索引，该数组元素带有 `reverse: true` 标记对应 cycle `back` 触发项。MCP 直接投递动作边沿，条件、变量过渡与命令列表仍使用当前运行时逻辑。物理输入的按下与释放延时用于本机轮询。清空用户设置需要显式传 `confirm_wipe: true`。
 
@@ -87,11 +87,11 @@ hunting = 2
 
 ## 定点 GPU 采集
 
-`dx12_live_capture` 在下一次匹配的应用 `draw`、`draw_indexed`、`dispatch` 或 `execute_indirect` 周围录制 GPU 复制。可以选择 `ib`、`vb`、`cbv`、`srv`、`uav`、`so`（Stream Output 目标缓冲）或 `indirect`（`ExecuteIndirect` 参数缓冲），指定槽位/寄存器、space、字节范围，以及 before、after 或 both。也可以用着色器 hash、命令列表地址、元素数量和匹配序号缩小范围。对于 DrawIndexed 的 IB，`indexed_range: true` 先缩到本次 draw 消耗的索引范围。`ib`、`vb`、`so` 与 `indirect` 在关闭逻辑描述符追踪时同样可用。
+`dx12_live_capture` 在下一次匹配的应用 `draw`（同时匹配 `DrawInstanced` 与 `DrawIndexedInstanced`）、`draw_indexed`、`dispatch` 或 `execute_indirect` 周围录制 GPU 复制（底层 `LIVE_ARM` 支持 `source=game|mod`、着色器/IB 哈希匹配与 `COMMON` 状态资源直接安全读回）。可以选择 `ib`、`vb`、`cbv`、`srv`、`uav`、`so`（Stream Output 目标缓冲）或 `indirect`（`ExecuteIndirect` 参数缓冲），指定槽位/寄存器、space、字节范围，以及 before、after 或 both。也可以用着色器 hash、命令列表地址、元素数量和匹配序号缩小范围。对于 DrawIndexed 的 IB，`indexed_range: true` 先缩到本次 draw 消耗的索引范围。`ib`、`vb`、`so` 与 `indirect` 在关闭逻辑描述符追踪时同样可用。
 
 `dx12_gpu_readback` 按目前仍存活的 buffer GPU 虚拟地址，在主 direct 队列上提交独立的复制列表（单次最大 16 MiB，数据写入 `phase="before"`）。可以使用实时抓取返回的 `gpu_address`，或 F8 绑定中实际需要的 GPU 地址。请在读取前完成其他队列对同一资源的写入。两个入口都通过 `dx12_live_capture_status` 等待 GPU fence，用 `dx12_live_capture_bytes` 分页取回字节（每片最大 60 KiB，返回 Base64），或用 `dx12_live_capture_cancel` 取消尚未完成的定点任务。
 
-`dx12_texture_dhash` 按匹配调用的 SRV 寄存器和 space 采集 Texture2D 输入的一个 mip（底层 `TEXTURE_DHASH` 支持逗号/区间多槽如 `0,1` / `0-2` 与可选 IB 哈希过滤，返回命中的 `slot`）。复制后的纹理交给隔离的 WARP 设备执行 DX11 的 dHash 着色器。支持规格化采样和 sRGB 视图，结果为 64 位十六进制。`mip_min` 默认 256，设为 0 时取视图的首个 mip。
+`dx12_texture_dhash` 按匹配调用的 SRV 寄存器和 space 采集 Texture2D 输入的一个 mip（底层 `TEXTURE_DHASH` 支持逗号/区间多槽如 `0,1` / `0-2` 与可选 IB 哈希过滤，在一次匹配调用中采集全部目标槽并通过 `"slots": [...]` 数组返回各槽独立 dHash 与元数据）。复制后的纹理交给隔离的 WARP 设备执行 DX11 的 dHash 着色器。支持规格化采样和 sRGB 视图，结果为 64 位十六进制。`mip_min` 默认 256，设为 0 时取视图的首个 mip。
 
 额外的绑定跟踪和复制只在请求有效时启用。每个进程同时接收一个定点任务。新任务会替换已结束的结果，请先读完字节。工具会报告资源状态未观测、列表在采集开始前已开始录制、帧数超时，以及渲染通道、受保护资源或 predication 等复制限制。实时前后快照包围应用调用，启用 Mod 时可能涵盖该调用内部的 Mod 命令。
 
@@ -122,7 +122,7 @@ python scripts/dx12-draw-plan.py FrameAnalysis-001 --ib e86cea62 --first-index 4
 3. 结束记录后，从 `dx12_calls` 取得 `call_index`，调用 `dx12_resource_trace_chain`（`call_index` 与 `event` 二选一）。有多个匹配时，用 `dx12_resource_trace_list` 的 submit 引用选定具体 event。
 4. 用 `dx12_resource_trace_event` 检查单个证据。启用了 `samples` 且事件包含样本时，使用 `dx12_resource_trace_bytes` 读取 CPU 字节（单样本上限 4096 字节）。
 
-命令列表的录制事件和每次提交的回放记录分别保留。GPU 拷贝会保存源、目标与已知字节范围。创建、Map、Unmap、WriteToSubresource 和销毁事件保留 CPU 线程与 QPC，`stacks` 可记录原生调用栈地址并同步解析 `stack_symbols`（`module.dll+0x偏移` 格式）；底层 `TRACE_ARM` 支持按 `op=`/`resource=`/`ib=`/`shader=` 定向过滤记录事件。GPU 计算生产者根据 F8 的 UAV 绑定和录制事件关联。跨队列路径返回观测到的 Signal/Wait 候选，用于判断先后关系。
+命令列表的录制事件和每次提交的回放记录分别保留。GPU 拷贝会保存源、目标与已知字节范围。创建、Map、Unmap、WriteToSubresource 和销毁事件保留 CPU 线程与 QPC，`stacks` 可记录原生调用栈地址并同步解析 `stack_symbols`（`module.dll+0x偏移` 格式）；底层 `TRACE_ARM` 支持按 `op=`/`resource=`/`ib=`/`shader=<hex>` 定向过滤记录事件，`TRACE_CHAIN` 完整追踪 Draw/Dispatch 因果溯源（含着色器哈希与已绑定资源句柄/字节范围）。GPU 计算生产者根据 F8 的 UAV 绑定和录制事件关联。跨队列路径返回观测到的 Signal/Wait 候选，用于判断先后关系。
 
 对于首个 Present 前发生的资源创建与上传，可在 [System] 下设置 `mcp_trace_startup_frames`（1 至 300）并重启。记录会受采集窗口、事件容量和采样上限约束。持续映射内存的普通 CPU 写入、采集开始前的调用、未通过包装接口的操作和引擎内部排队需要相应的生产者观测点。UAV 绑定记录表明资源可写，着色器实际写入的精确字节范围需要额外证据。
 

@@ -13,7 +13,7 @@ draw = 3, 0
 run = CustomShaderDraw
 ```
 
-图形自定义元素支持全 5 个图形阶段（`vs`、`hs`、`ds`、`gs`、`ps`）任意组合、单阶段覆写（在游戏绘制中未指定的阶段继承调用者管线）以及 `ps = null`（配合深度或流输出使用）。着色器可以是 `.hlsl`、`.cso`、`.dxil` 或 `.bin`，`.hlsl` 默认入口为 `main`。部署编译器时保留配套的 `dxcompiler.dll` 与 `dxil.dll`。
+图形自定义元素支持全 5 个图形阶段（`vs`、`hs`、`ds`、`gs`、`ps`）任意组合、泛化 VS+PS 与混合图形+计算执行、单阶段覆写（在游戏绘制中未指定的阶段继承调用者管线）、独立/Present/Inline 自动反射 `InputLayout` 以及 `ps = null`（配合仅深度或流输出使用）；独立 Present 图形元素无 64 项硬上限，支持非 256 字节 CBV 自动暂存与稀疏 MRT 槽位保留。着色器可以是 `.hlsl`、`.cso`、`.dxil` 或 `.bin`，`.hlsl` 默认入口为 `main`。部署编译器时保留配套的 `dxcompiler.dll` 与 `dxil.dll`。
 
 独立图形路径根据反射布局支持多寄存器空间与显式 CBV/UAV/SRV/自定义采样器（默认提供 `s0` 线性 clamp 采样器，可用 `sampler = ...` 定制）。`IniParams` 默认占用 `t120`，可在 `[Rendering]` 下设置 `ini_params = 0..127`（负数关闭自动绑定）。对于游戏自有的图形/计算 PSO，如果通过 `ShaderFixes` 替换且着色器引用了 `IniParams`（`Texture1D<float4>` 或 `Buffer<float4>`）而游戏原根签名不含该槽位，DX12 运行时会自动派生增强根签名并注入 `IniParams`。
 
@@ -37,14 +37,14 @@ draw = 3, 0
 | `blend` / `blend[0]`–`blend[7]` | `disable`、3 项形式 `操作 源因子 目标因子`，或 6 项形式 `颜色操作 源因子 目标因子 Alpha操作 Alpha源因子 Alpha目标因子`；指定目标索引自动启用 `IndependentBlendEnable` |
 | `alpha` / `alpha[0]`–`alpha[7]` | 单独覆盖全局或指定渲染目标的 Alpha 混合，格式 `操作 源因子 目标因子` |
 | `mask` / `mask[0]`–`mask[7]` / `write_mask[0]`–`write_mask[7]` | 颜色通道写掩码（`r`/`g`/`b`/`a`/`all`/`none` 或十六进制 `0x0`–`0xF`），可作用于全局或单个渲染目标；整数格式与未绑定 MRT 槽位在构建 PSO 时自动禁用混合以符合 D3D12 校验 |
-| `rasterizer_state_merge` / `blend_state_merge` / `depth_stencil_state_merge` | 布尔表达式；省略或为 `true` 时未指定字段继承调用者对应光栅化/混合/深度模板状态，显式设为 `false` 时先重置对应状态块为 D3D 默认值（实心填充、背面剔除、深度裁剪开启；混合关闭、全通道写入、`SampleMask = 0xFFFFFFFF`；`LESS` 深度比较与全深度写入）再应用本节显式指定的字段 |
+| `rasterizer_state_merge` / `blend_state_merge` / `depth_stencil_state_merge` | 布尔表达式；省略或为 `true` 时未指定字段继承调用者对应光栅化/混合/深度模板状态，显式设为 `false` 时先重置对应状态块为 D3D 默认值（含动态 `blend_factor`/`stencil_ref`/`scissor_enable` 及 Present 逐元素 OM 状态隔离）再应用本节显式指定的字段 |
 | `flags` | HLSL 编译标志列表（空格、逗号或 `|` 分隔，可带可选 `d3dcompile_` 前缀），支持全部 22 个 DX11 `D3DCompileFlags`（如 `debug`、`skip_validation`、`skip_optimization`、`pack_matrix_row_major`/`column_major`、`optimization_level0..3`、`warnings_are_errors`、`resources_may_alias`、`all_resources_bound` 等）；同步转发到 FXC SM5 与 DXC SM6（`-Zi`/`-Vd`/`-Od`/`-Zpr`/`-Zpc`/`-Gfa`/`-Gfp`/`-Ges`/`-Gec`/`-Gis`/`-O0..3`/`-WX`/`-res-may-alias`/`-all-resources-bound`），并按编译标志隔离着色器缓存 |
 | `depth` / `stencil` | 深度/模板快捷预设（如 `depth = off/on/read/write`、`stencil = off/on`），可与细粒度 `depth_*`/`stencil_*` 搭配，同时支持独立图形与游戏绘制 |
 | `sampler` | 自定义采样器描述（过滤、寻址与比较模式），或设 `sampler = null` 显式关闭默认采样器，同时支持独立图形与调用者图形元素 |
 | `scissor_enable` | 在独立图形与游戏绘制中显式控制裁剪矩形开关（`on`/`off`/`true`/`false`） |
 | `so_decl` / `stream_output` / `so_stride` / `so_rasterized_stream` | 流输出语义声明（如 `0:TEXCOORD0.xyzw`）、最多 4 个槽位步长字节数（如 `so_stride = 32`）与光栅化流索引（`0`–`3` 或 `no_rasterized_stream`/`none` 禁用光栅化并自动清空 PS/RTV/DSV），配合 `so0`–`so3` 捕获顶点/几何阶段输出（必要时自动增强 `ALLOW_STREAM_OUTPUT` 根签名） |
 | `blend_factor[0]`–`blend_factor[3]` | 混合常数因子（支持有限浮点字面量及每绘制运行时表达式，如 `blend_factor[0] = $opacity`，对应 `OMSetBlendFactor`）；在游戏绘制、`scope = caller` 与 `scope = inline` 中生效并在返回后恢复原值，独立 Present 绘制不应用 |
-| `scope` | `caller`（沿用调用者 VS/输入布局/根签名）或 `inline`（在当前游戏命令列表上内联执行自定义全屏/合成绘制并自动恢复调用者状态） |
+| `scope` | `caller`（沿用调用者 VS/输入布局/根签名）或 `inline`（在当前游戏命令列表上内联执行自定义全屏/合成或索引绘制，完整支持 `IniParams`、CBV/UAV、多 RTV+DSV、`stencil_ref`、`DrawIndexedInstanced` 与 `rasterizer_disable_scissor`，并自动恢复调用者状态） |
 | `defer` | 设为 `end_render_pass` 时将绘制延迟至当前渲染通道结束前刷出（兼容 `OMSetRenderTargets` 与原生 `BeginRenderPass`/`EndRenderPass` 通道） |
 | `root_const[0]`–`root_const[3]` | 为 `scope = inline` 着色器 `cbuffer : register(b0)` 传递最多 4 个运行时浮点根常量（同 `root_const0`–`root_const3`） |
 | `alpha_to_coverage` | 多重采样目标使用像素着色器输出的 alpha 生成采样覆盖掩码。支持 `on`、`off` 及加载时求值的布尔表达式 |
