@@ -5,7 +5,9 @@
 #include "ShaderBindings.h"
 #include "FrameAnalysisTiming.h"
 
-void BeginFrameAnalysis();
+class FrameAnalysisContext;
+
+void BeginFrameAnalysis(FrameAnalysisContext *primary_context = nullptr);
 bool FrameAnalysisCompleteAtPresent(HackerContext &context);
 
 // {2AEE5B3A-68ED-44E9-AA4D-9EAA6315D72B}
@@ -107,10 +109,20 @@ private:
 	void FrameAnalysisLogConstantBuffer(int slot, char* slot_name, ID3D11Resource* resource, UINT first_constant, UINT num_constants);
 	void FrameAnalysisLogConstantBufferArray(UINT start, UINT len, ID3D11Resource* const* ppResources, const UINT* pFirstConstant, const UINT* pNumConstants);
 
+	const uint64_t fa_context_id;
 	FILE *frame_analysis_log;
+	uint64_t frame_analysis_log_session;
+	std::wstring frame_analysis_log_dir;
+	uint64_t secondary_context_session;
+	std::wstring secondary_context_dir;
+	std::wstring secondary_context_tag;
 	FrameAnalysisTiming dump_timing;
 	unsigned draw_call;
 	unsigned non_draw_call_dump_counter;
+
+	bool EnsureFrameAnalysisLogOpen();
+	void CloseFrameAnalysisLog();
+	bool ResolveSecondaryContextSubdir(const std::wstring &analysis_path, std::wstring &out_tag);
 
 	FrameAnalysisDeferredBuffersPtr deferred_buffers;
 	FrameAnalysisDeferredTex2DPtr deferred_tex2d;
@@ -226,6 +238,7 @@ public:
 
 	FrameAnalysisContext(ID3D11Device1 *pDevice, ID3D11DeviceContext1 *pContext);
 	~FrameAnalysisContext();
+	uint64_t GetFrameAnalysisContextId() const { return fa_context_id; }
 
 	// public to allow CommandList access
 	void FrameAnalysisLog(char *fmt, ...) override;

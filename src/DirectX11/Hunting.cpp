@@ -1104,16 +1104,15 @@ static void _AnalyseFrameStop()
 
 static void AnalyseFrame(HackerDevice *device, void *private_data)
 {
-	FrameAnalysisContext *factx = NULL;
+	Microsoft::WRL::ComPtr<FrameAnalysisContext> factx;
 	wchar_t path[MAX_PATH], subdir[MAX_PATH];
 	time_t ltime;
 	struct tm tm;
 
-	if (FAILED(device->GetHackerContext()->QueryInterface(IID_FrameAnalysisContext, (void**)&factx))) {
+	if (FAILED(device->GetHackerContext()->QueryInterface(IID_FrameAnalysisContext, (void**)factx.GetAddressOf()))) {
 		LogOverlay(LOG_DIRE, "Frame Analysis Context is missing: Restart the game with hunting enabled\n");
 		return;
 	}
-	factx->Release();
 
 	if (G->analyse_frame) {
 		// Frame analysis key has been pressed again while FA was
@@ -1147,7 +1146,7 @@ static void AnalyseFrame(HackerDevice *device, void *private_data)
 
 	wcscpy(G->ANALYSIS_PATH, path);
 
-	BeginFrameAnalysis();
+	BeginFrameAnalysis(factx.Get());
 }
 
 static void AnalyseFrameStop(HackerDevice *device, void *private_data)

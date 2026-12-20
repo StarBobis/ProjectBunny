@@ -57,6 +57,7 @@ void test_dx11_texture_hash_layout_regression();
 void test_dx11_empty_hunting_present_regression();
 void test_dx11_versioned_swap_chain();
 void test_dx11_frame_analysis_empty_presents();
+void test_dx11_multi_immediate_context_log_isolation();
 void test_dx11_f113_swap_chain_fallback_regression();
 void test_dx11_f113_rc_regression();
 void test_dx11_f113_ra_regression();
@@ -3834,6 +3835,7 @@ const AuditCase audit_cases[] = {{"F-003", test_dx11_file_publication_regression
     {"DXGI-versioned-present", test_dx11_versioned_swap_chain},
     {"Shader-filter-context-swap", test_shader_filter_context_swap},
     {"F8-empty-present", test_dx11_frame_analysis_empty_presents},
+    {"F8-multi-immediate-log", test_dx11_multi_immediate_context_log_isolation},
     {"F-113", test_dx11_f113_swap_chain_fallback_regression},
     {"F-113-RC", test_dx11_f113_rc_regression},
     {"F-113-RA", test_dx11_f113_ra_regression},
