@@ -14317,6 +14317,210 @@ void TestH747SystemDeviceLifecycleParity(IDXGIFactory4 *factory, ID3D12Device *d
 	std::printf("PASS parity-h7-47-system-device-lifecycle-parity\n");
 }
 
+void TestH748DebugLocksAndHooksLogParity()
+{
+	std::error_code ec;
+	const std::filesystem::path dir =
+		std::filesystem::temp_directory_path() / L"projectbunny_h7_48_locks_hooks_log";
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	// 1. [Logging] debug_locks: CRITICAL_SECTION IAT hooks, DeleteCriticalSection cleanup,
+	//    stack backtraces, and __debugbreak() policy/eligibility.
+	{
+		H7Require(DX12LockOrderChecker::BreakOnCycleWhenDebuggerAttached(),
+			"H7-48 BreakOnCycleWhenDebuggerAttached defaults to true");
+		DX12LockOrderChecker::SetBreakOnCycleWhenDebuggerAttached(false);
+		DX12LockOrderChecker::Reset();
+		DX12LockOrderChecker::SetEnabled(true);
+
+		H7Require(DX12LockOrderChecker::SelfModuleHooksInstalled(),
+			"H7-48 self-module lock IAT hooks installed");
+		H7Require(DX12LockOrderChecker::CriticalSectionHooksInstalled(),
+			"H7-48 CRITICAL_SECTION IAT hooks installed");
+
+		CRITICAL_SECTION csA{};
+		CRITICAL_SECTION csB{};
+		InitializeCriticalSection(&csA);
+		InitializeCriticalSection(&csB);
+
+		// Recursive same-thread CRITICAL_SECTION entry must NOT report a cycle.
+		DX12LockOrderChecker::HintNextLockName(&csA, "H748_CsA");
+		EnterCriticalSection(&csA);
+		EnterCriticalSection(&csA);
+		H7Require(TryEnterCriticalSection(&csA) != FALSE, "H7-48 recursive TryEnterCriticalSection succeeded");
+		LeaveCriticalSection(&csA);
+		LeaveCriticalSection(&csA);
+		LeaveCriticalSection(&csA);
+		H7Require(DX12LockOrderChecker::CycleCount() == 0,
+			"H7-48 recursive CRITICAL_SECTION acquisition produced 0 cycles");
+
+		// Record order csA -> csB.
+		DX12LockOrderChecker::HintNextLockName(&csA, "H748_CsA");
+		EnterCriticalSection(&csA);
+		DX12LockOrderChecker::HintNextLockName(&csB, "H748_CsB");
+		EnterCriticalSection(&csB);
+		LeaveCriticalSection(&csB);
+		LeaveCriticalSection(&csA);
+		H7Require(DX12LockOrderChecker::CycleCount() == 0,
+			"H7-48 first csA -> csB order produced 0 cycles");
+
+		// Trigger AB-BA inversion csB -> csA via TryEnterCriticalSection.
+		EnterCriticalSection(&csB);
+		H7Require(TryEnterCriticalSection(&csA) != FALSE, "H7-48 TryEnterCriticalSection(&csA) succeeded");
+		LeaveCriticalSection(&csA);
+		LeaveCriticalSection(&csB);
+
+		H7Require(DX12LockOrderChecker::CycleCount() == 1,
+			"H7-48 CRITICAL_SECTION AB-BA inversion detected");
+		const std::string lastCycle = DX12LockOrderChecker::LastCycle();
+		H7Require(lastCycle.find("Lock-order inversion") != std::string::npos &&
+			lastCycle.find("H748_CsA") != std::string::npos &&
+			lastCycle.find("H748_CsB") != std::string::npos,
+			"H7-48 LastCycle named both inverted CRITICAL_SECTION locks");
+		const std::string backtrace = DX12LockOrderChecker::LastCycleBacktrace();
+		H7Require(!backtrace.empty() &&
+			backtrace.find("+0x") != std::string::npos &&
+			backtrace.find("dx12_runtime_audit") != std::string::npos,
+			"H7-48 LastCycleBacktrace captured formatted module+0xoffset stack frames");
+		H7Require(DX12LockOrderChecker::BreakOnCycleEligibleCount() == 1,
+			"H7-48 debugger-break eligibility incremented on cycle detection");
+
+		// DeleteCriticalSection must purge csA from the dependency graph so address reuse
+		// in the opposite order (csB -> csA) does NOT report a false cycle!
+		DeleteCriticalSection(&csA);
+		InitializeCriticalSection(&csA);
+		EnterCriticalSection(&csB);
+		EnterCriticalSection(&csA);
+		LeaveCriticalSection(&csA);
+		LeaveCriticalSection(&csB);
+		H7Require(DX12LockOrderChecker::CycleCount() == 1,
+			"H7-48 DeleteCriticalSection purged csA edges so reused address csB -> csA produced no false cycle");
+
+		// Now csB -> csA is recorded, so taking csA -> csB detects the new cycle!
+		EnterCriticalSection(&csA);
+		EnterCriticalSection(&csB);
+		LeaveCriticalSection(&csB);
+		LeaveCriticalSection(&csA);
+		H7Require(DX12LockOrderChecker::CycleCount() == 2,
+			"H7-48 new reverse order csA -> csB after address reuse detected cleanly");
+
+		DeleteCriticalSection(&csA);
+		DeleteCriticalSection(&csB);
+
+		DX12LockOrderChecker::Reset();
+		H7Require(DX12LockOrderChecker::CycleCount() == 0 &&
+			DX12LockOrderChecker::LastCycle().empty() &&
+			DX12LockOrderChecker::LastCycleBacktrace().empty() &&
+			DX12LockOrderChecker::BreakOnCycleEligibleCount() == 0,
+			"H7-48 Reset cleared cycles, backtrace, and break counter");
+		DX12LockOrderChecker::SetEnabled(false);
+		DX12LockOrderChecker::SetBreakOnCycleWhenDebuggerAttached(true);
+	}
+
+	// 2. hooks_log.txt under [Logging] debug = 1 + hook event logging + sharing-violation rotation
+	{
+		DX12HooksLog::Close();
+		DX12HooksLog::SetDirectoryOverride(dir.wstring());
+		DX12DeviceWindowHooks::Shutdown();
+
+		const std::wstring selfModDir = DX12HooksLog::ResolveModuleDirectory(GetModuleHandleW(nullptr));
+		H7Require(!selfModDir.empty() && std::filesystem::exists(selfModDir),
+			"H7-48 ResolveModuleDirectory resolves current executable directory");
+
+		const auto iniOff = dir / L"debug_off.ini";
+		WriteH7TextFile(iniOff,
+			"[Logging]\n"
+			"debug = 0\n");
+		LoadH7Ini(iniOff, "H7-48 load debug=0 ini");
+		H7Require(!DX12HooksLog::IsOpen(), "H7-48 hooks_log.txt stays closed when debug=0");
+
+		const auto iniInfoOverride = dir / L"log_level_info.ini";
+		WriteH7TextFile(iniInfoOverride,
+			"[Logging]\n"
+			"log_level = info\n"
+			"debug = 1\n");
+		LoadH7Ini(iniInfoOverride, "H7-48 load log_level=info overriding debug=1");
+		H7Require(!DX12HooksLog::IsOpen(), "H7-48 explicit log_level=info keeps hooks_log.txt closed even if debug=1");
+
+		const auto iniLogLevelDebug = dir / L"log_level_debug.ini";
+		WriteH7TextFile(iniLogLevelDebug,
+			"[Logging]\n"
+			"log_level = debug\n");
+		LoadH7Ini(iniLogLevelDebug, "H7-48 load log_level=debug ini");
+		H7Require(DX12HooksLog::IsOpen(), "H7-48 log_level=debug opens hooks_log.txt");
+		DX12HooksLog::Close();
+
+		const auto iniOn = dir / L"debug_on.ini";
+		WriteH7TextFile(iniOn,
+			"[Logging]\n"
+			"debug = 1\n"
+			"[Device]\n"
+			"full_screen = 2\n");
+		LoadH7Ini(iniOn, "H7-48 load debug=1 + full_screen=2 ini");
+		H7Require(DX12HooksLog::IsOpen(), "H7-48 hooks_log.txt opened when [Logging] debug=1");
+		const std::filesystem::path logPath(DX12HooksLog::ActivePath());
+		H7Require(_wcsicmp(logPath.filename().c_str(), L"hooks_log.txt") == 0,
+			"H7-48 first hooks log file is hooks_log.txt");
+
+		// Also exercise DX12HookRegistry logging (nullptr target fails fast with ERROR_PROC_NOT_FOUND,
+		// so log a direct Nektra HookFunction attempt on a non-null dummy? Better: read SetWindowPos entry
+		// AND exercise DX12HooksLog::Write + DX12DeviceWindowHooks::Shutdown removal log).
+		DX12DeviceWindowHooks::Shutdown();
+		DX12HooksLog::Close();
+
+		std::ifstream ifs(logPath, std::ios::binary);
+		H7Require(ifs.good(), "H7-48 hooks_log.txt readable on disk");
+		const std::string logText((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+		ifs.close();
+		H7Require(logText.find("3DMigoto DX12 hooks log opened") != std::string::npos,
+			"H7-48 hooks_log.txt contains startup banner");
+		H7Require(logText.find("Installed user32 hook SetWindowPos") != std::string::npos,
+			"H7-48 hooks_log.txt recorded real user32 SetWindowPos MinHook installation");
+		H7Require(logText.find("Removed user32 SetWindowPos hook") != std::string::npos,
+			"H7-48 hooks_log.txt recorded real user32 SetWindowPos MinHook removal");
+
+		// Sharing-violation rotation: lock hooks_log.txt and hooks_log1.txt -> must rotate to hooks_log2.txt!
+		const auto lock0Path = dir / L"hooks_log.txt";
+		const auto lock1Path = dir / L"hooks_log1.txt";
+		HANDLE hLock0 = CreateFileW(lock0Path.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+			nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+		HANDLE hLock1 = CreateFileW(lock1Path.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+			nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+		H7Require(hLock0 != INVALID_HANDLE_VALUE && hLock1 != INVALID_HANDLE_VALUE,
+			"H7-48 hold exclusive-write locks on hooks_log.txt and hooks_log1.txt");
+
+		H7Require(DX12HooksLog::OpenInDirectory(dir.wstring()),
+			"H7-48 OpenInDirectory succeeded via sharing-violation rotation");
+		const std::filesystem::path rotatedPath(DX12HooksLog::ActivePath());
+		H7Require(_wcsicmp(rotatedPath.filename().c_str(), L"hooks_log2.txt") == 0,
+			"H7-48 sharing violations rotated to hooks_log2.txt");
+		DX12HooksLog::Write("INFO", "H7-48 rotated entry check");
+
+		// Reloading with debug=0 closes hooks_log2.txt cleanly.
+		LoadH7Ini(iniOff, "H7-48 reload debug=0 closes hooks log");
+		H7Require(!DX12HooksLog::IsOpen(), "H7-48 reload with debug=0 closed hooks_log2.txt");
+
+		std::ifstream ifs2(rotatedPath, std::ios::binary);
+		const std::string rotText((std::istreambuf_iterator<char>(ifs2)), std::istreambuf_iterator<char>());
+		ifs2.close();
+		H7Require(rotText.find("H7-48 rotated entry check") != std::string::npos,
+			"H7-48 rotated hooks_log2.txt contains written entry");
+
+		CloseHandle(hLock1);
+		CloseHandle(hLock0);
+		DX12HooksLog::SetDirectoryOverride(L"");
+	}
+
+	ReloadEmptyH7Ini(dir);
+	DX12DeviceConfig::Reset();
+	DX12HooksLog::SetDirectoryOverride(L"");
+	DX12HooksLog::Close();
+	DX12HotPathState::Update();
+	std::filesystem::remove_all(dir, ec);
+	std::printf("PASS parity-h7-48-debug-locks-and-hooks-log-parity\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -14548,6 +14752,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-47-system-device-lifecycle-parity") == 0) {
 		TestH747SystemDeviceLifecycleParity(factory, device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-48-debug-locks-and-hooks-log-parity") == 0) {
+		TestH748DebugLocksAndHooksLogParity();
 		return true;
 	}
 	return false;

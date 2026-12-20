@@ -4,6 +4,7 @@
 // Split out of DX12Hooks.h; include that umbrella header from existing code.
 
 #include "../DX12Core.h"
+#include "../Core/Diag/DX12HooksLog.h"
 
 #include "Nektra/NktHookLib.h"
 #include "util_min.h"
@@ -81,6 +82,10 @@ public:
 			"\"event\":\"HookInstall\",\"status\":\"%s\",\"target\":\"%p\",\"original\":\"%p\",\"result\":\"0x%lx\"",
 			result == ERROR_SUCCESS ? "installed" : "failed",
 			target, original ? *original : nullptr, result);
+		DX12HooksLog::Write(
+			result == ERROR_SUCCESS ? "INFO" : "ERROR",
+			"Nektra HookFunction %s target=%p original=%p result=0x%lx",
+			name ? name : "(unnamed)", target, original ? *original : nullptr, result);
 		return result;
 	}
 
@@ -89,8 +94,10 @@ public:
 		DX12HookRegistry &state = Get();
 		state.hookManager.UnhookAll();
 		AcquireSRWLockExclusive(&state.lock);
+		const size_t count = state.hookedFunctions.size();
 		state.hookedFunctions.clear();
 		ReleaseSRWLockExclusive(&state.lock);
+		DX12HooksLog::Write("INFO", "Nektra UnhookAll removed %zu hooks", count);
 	}
 
 };

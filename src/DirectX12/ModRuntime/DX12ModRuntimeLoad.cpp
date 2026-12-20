@@ -5213,6 +5213,16 @@ bool DX12ModRuntimeLoad(
 	DX12ProfilingHud::SetCtoWarnings(std::move(ctoWarnings));
 	computeBindings.unlock();
 	discardedSrvViews.clear();
+	const auto resolvedVerbosity = DX12Runtime::ResolveVerbosityFromDocument(iniLoad.document);
+	if (DX12Runtime::Initialized)
+		DX12DiagLog::ApplyVerbosity(resolvedVerbosity);
+	else
+		DX12DiagLog::SetVerbosity(resolvedVerbosity);
+	if (DX12Runtime::ShouldOpenHooksLog(iniLoad.document)) {
+		DX12HooksLog::OpenForModule(DX12RuntimeState::GetModule());
+	} else {
+		DX12HooksLog::Close();
+	}
 	DX12DeviceConfig::Apply(deviceSettings);
 	DX12DeviceConfig::SetExplicitBbFlipUsed(hasExplicitUpscalingBbFlip);
 	DX12DeviceConfig::ResetBbIsUpscalingBbForFrame();
@@ -5222,11 +5232,6 @@ bool DX12ModRuntimeLoad(
 	DX12VmFrameVariablesUtils::SetFallbackScreenSize(fallbackScreenWidth, fallbackScreenHeight);
 	DX12OverlayStatusState::SetShowWarnings(showWarnings);
 	DX12DiagLog::SetUnbuffered(unbufferedLog);
-	const auto resolvedVerbosity = DX12Runtime::ResolveVerbosityFromDocument(iniLoad.document);
-	if (DX12Runtime::Initialized)
-		DX12DiagLog::ApplyVerbosity(resolvedVerbosity);
-	else
-		DX12DiagLog::SetVerbosity(resolvedVerbosity);
 	DX12ProfilingHud::SetRefreshIntervalSeconds(perfInterval.value_or(0.0f));
 	bool mcpEnabled = false;
 	iniLoad.document.GetGlobalBool(L"System", L"mcp_enabled", &mcpEnabled);

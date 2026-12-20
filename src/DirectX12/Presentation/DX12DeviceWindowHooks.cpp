@@ -1,5 +1,6 @@
 #include "DX12DeviceWindowHooks.h"
 #include "../Core/DX12DeviceConfig.h"
+#include "../Core/Diag/DX12HooksLog.h"
 #include <MinHook.h>
 
 #include <atomic>
@@ -238,19 +239,30 @@ bool EnsureMinHookInitialized()
 bool HookUser32Export(
 	HMODULE user32, const char *exportName, void **origOut, void *detour, LPVOID *targetOut = nullptr)
 {
-	if (!EnsureMinHookInitialized())
+	if (!EnsureMinHookInitialized()) {
+		DX12HooksLog::Write("ERROR", "MinHook init failed while preparing user32!%s", exportName ? exportName : "(null)");
 		return false;
+	}
 	FARPROC target = GetProcAddress(user32, exportName);
-	if (!target)
+	if (!target) {
+		DX12HooksLog::Write("ERROR", "Failed to resolve user32!%s", exportName ? exportName : "(null)");
 		return false;
+	}
 	const MH_STATUS created = MH_CreateHook(reinterpret_cast<LPVOID>(target), detour, origOut);
-	if (created != MH_OK && created != MH_ERROR_ALREADY_CREATED)
+	if (created != MH_OK && created != MH_ERROR_ALREADY_CREATED) {
+		DX12HooksLog::Write("ERROR", "Failed to create hook for user32!%s (status=%d)",
+			exportName ? exportName : "(null)", static_cast<int>(created));
 		return false;
+	}
 	const MH_STATUS enabled = MH_EnableHook(reinterpret_cast<LPVOID>(target));
 	if (enabled != MH_OK && enabled != MH_ERROR_ENABLED) {
 		MH_RemoveHook(reinterpret_cast<LPVOID>(target));
+		DX12HooksLog::Write("ERROR", "Failed to enable hook for user32!%s (status=%d)",
+			exportName ? exportName : "(null)", static_cast<int>(enabled));
 		return false;
 	}
+	DX12HooksLog::Write("INFO", "Installed user32 hook %s target=%p trampoline=%p",
+		exportName ? exportName : "(null)", reinterpret_cast<void*>(target), origOut ? *origOut : nullptr);
 	if (targetOut)
 		*targetOut = reinterpret_cast<LPVOID>(target);
 	return true;
@@ -350,10 +362,12 @@ void DX12DeviceWindowHooks::InstallMouseHooksIfNeeded(bool hide)
 	if (ok) {
 		gInstalledMouseTargets = std::move(installed);
 		gMouseHooksInstalled.store(true, std::memory_order_release);
+		DX12HooksLog::Write("INFO", "Installed %zu user32 mouse/cursor hooks", gInstalledMouseTargets.size());
 		if (hide && gOrigSetCursor)
 			gOrigSetCursor(invisible);
 	} else {
 		// Transactional rollback: never leave partially installed hooks behind.
+		DX12HooksLog::Write("ERROR", "Rolling back %zu partially installed user32 mouse/cursor hooks", installed.size());
 		RemoveHookTargets(installed);
 		gOrigSetCursor = nullptr;
 		gOrigGetCursor = nullptr;
@@ -371,7 +385,9 @@ void DX12DeviceWindowHooks::Shutdown()
 {
 	std::lock_guard<std::mutex> lock(gWindowHookMutex);
 	if (gMouseHooksInstalled.exchange(false, std::memory_order_acq_rel)) {
+		const size_t removed = gInstalledMouseTargets.size();
 		RemoveHookTargets(gInstalledMouseTargets);
+		DX12HooksLog::Write("INFO", "Removed %zu user32 mouse/cursor hooks", removed);
 		gOrigSetCursor = nullptr;
 		gOrigGetCursor = nullptr;
 		gOrigGetCursorInfo = nullptr;
@@ -387,6 +403,7 @@ void DX12DeviceWindowHooks::Shutdown()
 			MH_DisableHook(gInstalledSetWindowPosTarget);
 			MH_RemoveHook(gInstalledSetWindowPosTarget);
 			gInstalledSetWindowPosTarget = nullptr;
+			DX12HooksLog::Write("INFO", "Removed user32 SetWindowPos hook");
 		}
 		gOrigSetWindowPos = nullptr;
 	}

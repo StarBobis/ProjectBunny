@@ -70,6 +70,10 @@ public:
 	using AcquireSrwFn = VOID (WINAPI *)(PSRWLOCK);
 	using TryAcquireSrwFn = BOOLEAN (WINAPI *)(PSRWLOCK);
 	using ReleaseSrwFn = VOID (WINAPI *)(PSRWLOCK);
+	using EnterCsFn = VOID (WINAPI *)(LPCRITICAL_SECTION);
+	using TryEnterCsFn = BOOL (WINAPI *)(LPCRITICAL_SECTION);
+	using LeaveCsFn = VOID (WINAPI *)(LPCRITICAL_SECTION);
+	using DeleteCsFn = VOID (WINAPI *)(LPCRITICAL_SECTION);
 
 	static void SetEnabled(bool enabled) noexcept
 	{
@@ -86,6 +90,26 @@ public:
 	static bool SelfModuleHooksInstalled() noexcept
 	{
 		return sHooksInstalled.load(std::memory_order_acquire);
+	}
+
+	static bool CriticalSectionHooksInstalled() noexcept
+	{
+		return sCsHooksInstalled.load(std::memory_order_acquire);
+	}
+
+	static void SetBreakOnCycleWhenDebuggerAttached(bool enabled) noexcept
+	{
+		sBreakOnCycle.store(enabled, std::memory_order_release);
+	}
+
+	static bool BreakOnCycleWhenDebuggerAttached() noexcept
+	{
+		return sBreakOnCycle.load(std::memory_order_acquire);
+	}
+
+	static uint64_t BreakOnCycleEligibleCount() noexcept
+	{
+		return sBreakEligibleCount.load(std::memory_order_acquire);
 	}
 
 	static void HintNextLockName(const void *lock, const char *name) noexcept
@@ -132,6 +156,26 @@ public:
 		(sOrigReleaseExclusive ? sOrigReleaseExclusive : &::ReleaseSRWLockExclusive)(lock);
 	}
 
+	static void RawEnterCriticalSection(LPCRITICAL_SECTION lock) noexcept
+	{
+		(sOrigEnterCs ? sOrigEnterCs : &::EnterCriticalSection)(lock);
+	}
+
+	static BOOL RawTryEnterCriticalSection(LPCRITICAL_SECTION lock) noexcept
+	{
+		return (sOrigTryEnterCs ? sOrigTryEnterCs : &::TryEnterCriticalSection)(lock);
+	}
+
+	static void RawLeaveCriticalSection(LPCRITICAL_SECTION lock) noexcept
+	{
+		(sOrigLeaveCs ? sOrigLeaveCs : &::LeaveCriticalSection)(lock);
+	}
+
+	static void RawDeleteCriticalSection(LPCRITICAL_SECTION lock) noexcept
+	{
+		(sOrigDeleteCs ? sOrigDeleteCs : &::DeleteCriticalSection)(lock);
+	}
+
 	static void Reset()
 	{
 		DX12LockThreadStack &stack = ThreadStack();
@@ -143,7 +187,9 @@ public:
 		sNames.clear();
 		sReportedPairs.clear();
 		sLastCycle.clear();
+		sLastCycleBacktrace.clear();
 		sCycleCount.store(0, std::memory_order_relaxed);
+		sBreakEligibleCount.store(0, std::memory_order_relaxed);
 		RawReleaseExclusive(&sGraphLock);
 		stack.depth = 0;
 		stack.hintLock = nullptr;
@@ -163,6 +209,18 @@ public:
 			return {};
 		RawAcquireShared(&sGraphLock);
 		std::string copy = sLastCycle;
+		RawReleaseShared(&sGraphLock);
+		return copy;
+	}
+
+	static std::string LastCycleBacktrace()
+	{
+		DX12LockThreadStack &stack = ThreadStack();
+		DX12LockCheckerReentryGuard guard(stack);
+		if (!guard.Entered())
+			return {};
+		RawAcquireShared(&sGraphLock);
+		std::string copy = sLastCycleBacktrace;
 		RawReleaseShared(&sGraphLock);
 		return copy;
 	}
@@ -209,8 +267,7 @@ public:
 				if (HasPathLocked(lock, held)) {
 					cycleFound = true;
 					sCycleCount.fetch_add(1, std::memory_order_relaxed);
-					const uint64_t pairKey = MixPair(held, lock);
-					if (sReportedPairs.insert(pairKey).second || sLastCycle.empty()) {
+					if (sReportedPairs[held].insert(lock).second || sLastCycle.empty()) {
 						cycleMessage = "Lock-order inversion: acquiring " +
 							NameLocked(lock, name) + " while holding " +
 							NameLocked(held, stack.entries[i].name);
@@ -233,10 +290,41 @@ public:
 		}
 
 		if (cycleFound && !cycleMessage.empty()) {
+			const std::string backtrace = CaptureBacktrace();
+			RawAcquireExclusive(&sGraphLock);
+			sLastCycleBacktrace = backtrace;
+			RawReleaseExclusive(&sGraphLock);
 			if (WarningCallback cb = sWarningCallback.load(std::memory_order_acquire))
 				cb(cycleMessage.c_str());
+			sBreakEligibleCount.fetch_add(1, std::memory_order_acq_rel);
+			if (sBreakOnCycle.load(std::memory_order_acquire) && IsDebuggerPresent())
+				__debugbreak();
 		}
 		return !cycleFound;
+	}
+
+	static void OnDelete(const void *lock) noexcept
+	{
+		if (!lock || lock == &sGraphLock)
+			return;
+		DX12LockThreadStack &stack = ThreadStack();
+		if (stack.inChecker)
+			return;
+		DX12LockCheckerReentryGuard guard(stack);
+		OnReleaseAll(stack, lock);
+		if (!sEnabled.load(std::memory_order_relaxed))
+			return;
+		RawAcquireExclusive(&sGraphLock);
+		sGraph.erase(lock);
+		for (auto &kv : sGraph) {
+			auto &edges = kv.second;
+			edges.erase(std::remove(edges.begin(), edges.end(), lock), edges.end());
+		}
+		sNames.erase(lock);
+		sReportedPairs.erase(lock);
+		for (auto &kv : sReportedPairs)
+			kv.second.erase(lock);
+		RawReleaseExclusive(&sGraphLock);
 	}
 
 	static void OnRelease(const void *lock) noexcept
@@ -301,12 +389,89 @@ private:
 		OnRelease(lock);
 	}
 
-	static bool IsSrwImportDll(const char *name) noexcept
+	static VOID WINAPI HookEnterCriticalSection(LPCRITICAL_SECTION lock)
+	{
+		OnAcquire(lock);
+		RawEnterCriticalSection(lock);
+	}
+
+	static BOOL WINAPI HookTryEnterCriticalSection(LPCRITICAL_SECTION lock)
+	{
+		const BOOL acquired = RawTryEnterCriticalSection(lock);
+		if (acquired)
+			OnAcquire(lock);
+		return acquired;
+	}
+
+	static VOID WINAPI HookLeaveCriticalSection(LPCRITICAL_SECTION lock)
+	{
+		RawLeaveCriticalSection(lock);
+		OnRelease(lock);
+	}
+
+	static VOID WINAPI HookDeleteCriticalSection(LPCRITICAL_SECTION lock)
+	{
+		OnDelete(lock);
+		RawDeleteCriticalSection(lock);
+	}
+
+	static bool IsLockImportDll(const char *name) noexcept
 	{
 		if (!name)
 			return false;
 		return _stricmp(name, "kernel32.dll") == 0 ||
+			_stricmp(name, "ntdll.dll") == 0 ||
 			_strnicmp(name, "api-ms-win-core-synch-", 22) == 0;
+	}
+
+	static void OnReleaseAll(DX12LockThreadStack &stack, const void *lock) noexcept
+	{
+		if (stack.hintLock == lock) {
+			stack.hintLock = nullptr;
+			stack.hintName = nullptr;
+		}
+		for (size_t i = stack.depth; i-- > 0;) {
+			if (stack.entries[i].lock == lock) {
+				for (size_t j = i + 1; j < stack.depth; ++j)
+					stack.entries[j - 1] = stack.entries[j];
+				--stack.depth;
+			}
+		}
+	}
+
+	static std::string CaptureBacktrace()
+	{
+		void *frames[32] = {};
+		const USHORT count = CaptureStackBackTrace(1, static_cast<DWORD>(std::size(frames)), frames, nullptr);
+		std::string out;
+		out.reserve(count * 48);
+		for (USHORT i = 0; i < count; ++i) {
+			if (i > 0)
+				out += "; ";
+			HMODULE mod = nullptr;
+			char modPath[MAX_PATH] = {};
+			if (GetModuleHandleExA(
+					GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+					reinterpret_cast<LPCSTR>(frames[i]), &mod) &&
+				mod &&
+				GetModuleFileNameA(mod, modPath, ARRAYSIZE(modPath)) > 0) {
+				const char *baseName = modPath;
+				for (const char *p = modPath; *p; ++p) {
+					if (*p == '\\' || *p == '/')
+						baseName = p + 1;
+				}
+				const uintptr_t offset =
+					reinterpret_cast<uintptr_t>(frames[i]) - reinterpret_cast<uintptr_t>(mod);
+				char buf[MAX_PATH + 32] = {};
+				snprintf(buf, sizeof(buf), "%s+0x%llx", baseName, static_cast<unsigned long long>(offset));
+				out += buf;
+			} else {
+				char buf[32] = {};
+				snprintf(buf, sizeof(buf), "0x%p", frames[i]);
+				out += buf;
+			}
+		}
+		return out;
 	}
 
 	static void InstallSelfModuleHooksOnce() noexcept
@@ -350,6 +515,7 @@ private:
 		}
 
 		bool patchedAny = false;
+		bool patchedCs = false;
 		const auto *imports = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR *>(base + dir.VirtualAddress);
 		const size_t maxDescriptors = dir.Size / sizeof(IMAGE_IMPORT_DESCRIPTOR);
 		for (size_t i = 0; i < maxDescriptors && imports[i].Name; ++i) {
@@ -357,7 +523,7 @@ private:
 			if (entry.Name >= imageSize || !entry.OriginalFirstThunk || !entry.FirstThunk)
 				continue;
 			const char *dllName = reinterpret_cast<const char *>(base + entry.Name);
-			if (!IsSrwImportDll(dllName))
+			if (!IsLockImportDll(dllName))
 				continue;
 			for (size_t idx = 0; ; ++idx) {
 				const size_t off = idx * sizeof(IMAGE_THUNK_DATA64);
@@ -376,6 +542,7 @@ private:
 				const char *fnName = reinterpret_cast<const char *>(base + nameRva);
 				void **slot = reinterpret_cast<void **>(base + entry.FirstThunk + off);
 				void *replacement = nullptr;
+				bool isCsEntry = false;
 				if (strcmp(fnName, "AcquireSRWLockShared") == 0) {
 					if (!sOrigAcquireShared)
 						sOrigAcquireShared = reinterpret_cast<AcquireSrwFn>(*slot);
@@ -400,6 +567,30 @@ private:
 					if (!sOrigReleaseExclusive)
 						sOrigReleaseExclusive = reinterpret_cast<ReleaseSrwFn>(*slot);
 					replacement = reinterpret_cast<void *>(&HookReleaseExclusive);
+				} else if (strcmp(fnName, "EnterCriticalSection") == 0 ||
+					strcmp(fnName, "RtlEnterCriticalSection") == 0) {
+					if (!sOrigEnterCs)
+						sOrigEnterCs = reinterpret_cast<EnterCsFn>(*slot);
+					replacement = reinterpret_cast<void *>(&HookEnterCriticalSection);
+					isCsEntry = true;
+				} else if (strcmp(fnName, "TryEnterCriticalSection") == 0 ||
+					strcmp(fnName, "RtlTryEnterCriticalSection") == 0) {
+					if (!sOrigTryEnterCs)
+						sOrigTryEnterCs = reinterpret_cast<TryEnterCsFn>(*slot);
+					replacement = reinterpret_cast<void *>(&HookTryEnterCriticalSection);
+					isCsEntry = true;
+				} else if (strcmp(fnName, "LeaveCriticalSection") == 0 ||
+					strcmp(fnName, "RtlLeaveCriticalSection") == 0) {
+					if (!sOrigLeaveCs)
+						sOrigLeaveCs = reinterpret_cast<LeaveCsFn>(*slot);
+					replacement = reinterpret_cast<void *>(&HookLeaveCriticalSection);
+					isCsEntry = true;
+				} else if (strcmp(fnName, "DeleteCriticalSection") == 0 ||
+					strcmp(fnName, "RtlDeleteCriticalSection") == 0) {
+					if (!sOrigDeleteCs)
+						sOrigDeleteCs = reinterpret_cast<DeleteCsFn>(*slot);
+					replacement = reinterpret_cast<void *>(&HookDeleteCriticalSection);
+					isCsEntry = true;
 				}
 				if (!replacement || *slot == replacement)
 					continue;
@@ -409,11 +600,15 @@ private:
 					DWORD ignored = 0;
 					VirtualProtect(slot, sizeof(void *), oldProtect, &ignored);
 					patchedAny = true;
+					if (isCsEntry)
+						patchedCs = true;
 				}
 			}
 		}
 		if (patchedAny)
 			sHooksInstalled.store(true, std::memory_order_release);
+		if (patchedCs)
+			sCsHooksInstalled.store(true, std::memory_order_release);
 		RawReleaseExclusive(&sHookInitLock);
 	}
 
@@ -421,13 +616,6 @@ private:
 	{
 		static thread_local DX12LockThreadStack stack;
 		return stack;
-	}
-
-	static uint64_t MixPair(const void *a, const void *b) noexcept
-	{
-		const uint64_t ha = reinterpret_cast<uintptr_t>(a);
-		const uint64_t hb = reinterpret_cast<uintptr_t>(b);
-		return ha ^ (hb * 0x9e3779b97f4a7c15ull + (ha << 6) + (ha >> 2));
 	}
 
 	static std::string NameLocked(const void *lock, const char *fallback)
@@ -468,7 +656,10 @@ private:
 
 	inline static std::atomic<bool> sEnabled{ false };
 	inline static std::atomic<bool> sHooksInstalled{ false };
+	inline static std::atomic<bool> sCsHooksInstalled{ false };
+	inline static std::atomic<bool> sBreakOnCycle{ true };
 	inline static std::atomic<uint64_t> sCycleCount{ 0 };
+	inline static std::atomic<uint64_t> sBreakEligibleCount{ 0 };
 	inline static std::atomic<WarningCallback> sWarningCallback{ nullptr };
 	inline static SRWLOCK sGraphLock = SRWLOCK_INIT;
 	inline static SRWLOCK sHookInitLock = SRWLOCK_INIT;
@@ -478,10 +669,15 @@ private:
 	inline static TryAcquireSrwFn sOrigTryAcquireExclusive = nullptr;
 	inline static ReleaseSrwFn sOrigReleaseShared = nullptr;
 	inline static ReleaseSrwFn sOrigReleaseExclusive = nullptr;
+	inline static EnterCsFn sOrigEnterCs = nullptr;
+	inline static TryEnterCsFn sOrigTryEnterCs = nullptr;
+	inline static LeaveCsFn sOrigLeaveCs = nullptr;
+	inline static DeleteCsFn sOrigDeleteCs = nullptr;
 	inline static std::unordered_map<const void *, std::vector<const void *>> sGraph;
 	inline static std::unordered_map<const void *, std::string> sNames;
-	inline static std::unordered_set<uint64_t> sReportedPairs;
+	inline static std::unordered_map<const void *, std::unordered_set<const void *>> sReportedPairs;
 	inline static std::string sLastCycle;
+	inline static std::string sLastCycleBacktrace;
 };
 
 class DX12ScopedSrwSharedLock

@@ -13,6 +13,7 @@
 #include "../Core/DX12DirectDrawConfig.h"
 #include "../Core/DX12RecordingVariants.h"
 #include "../Core/Diag/DX12CrashReport.h"
+#include "../Core/Diag/DX12HooksLog.h"
 #include "../Presentation/DX12DeviceWindowHooks.h"
 #include "../Proxy/DX12LoadLibraryRedirect.h"
 
@@ -146,6 +147,19 @@ public:
 		return DX12DiagLog::ResolveVerbosity(levelText.c_str(), callsOpt, debugOpt);
 	}
 
+	static bool ShouldOpenHooksLog(const Bunny::IniDocument &ini)
+	{
+		std::wstring levelText;
+		ini.GetGlobalString(L"Logging", L"log_level", &levelText);
+		levelText = Bunny::IniDocumentText::Trim(levelText);
+		if (!levelText.empty())
+			return _wcsicmp(levelText.c_str(), L"debug") == 0;
+		bool debugVal = false;
+		if (ini.GetGlobalBool(L"Logging", L"debug", &debugVal) && debugVal)
+			return true;
+		return ResolveVerbosityFromDocument(ini) == DX12DiagLog::Verbosity::DEBUG;
+	}
+
 	static void StartWorkerThread(EnsureInitFn ensureInit = nullptr)
 	{
 		if (ensureInit)
@@ -252,7 +266,11 @@ public:
 		DX12LockOrderChecker::SetWarningCallback([](const char *msg) {
 			if (!msg || !msg[0])
 				return;
-			DX12_LOG_WARNING("DX12LockOrder", "\"message\":\"%s\"", msg);
+			const std::string backtrace = DX12LockOrderChecker::LastCycleBacktrace();
+			if (!backtrace.empty())
+				DX12_LOG_WARNING("DX12LockOrder", "\"message\":\"%s\",\"stack\":\"%s\"", msg, backtrace.c_str());
+			else
+				DX12_LOG_WARNING("DX12LockOrder", "\"message\":\"%s\"", msg);
 			wchar_t wide[512] = {};
 			if (MultiByteToWideChar(CP_UTF8, 0, msg, -1, wide, ARRAYSIZE(wide)) > 0)
 				DX12OverlayStatusState::SetWarning(wide);
@@ -262,10 +280,15 @@ public:
 		HandleWaitForDebugger(waitForDebugger);
 		if (dllInitDelayMs > 0)
 			Sleep(static_cast<DWORD>(dllInitDelayMs));
+		const auto startupVerbosity = ConfigLoaded
+			? ResolveVerbosityFromDocument(Config.Ini())
+			: DX12DiagLog::ResolveVerbosity(L"", std::nullopt, std::nullopt);
 		if (ConfigLoaded)
-			DX12DiagLog::ApplyVerbosity(ResolveVerbosityFromDocument(Config.Ini()));
+			DX12DiagLog::ApplyVerbosity(startupVerbosity);
 		else
 			DX12DiagLog::ConfigureFromIni(nullptr);
+		if (!NativePassthrough && ConfigLoaded && ShouldOpenHooksLog(Config.Ini()))
+			DX12HooksLog::OpenForModule(module);
 		if (ConfigLoaded)
 			DX12LoadLibraryRedirect::ConfigureFromDocument(Config.Ini(), module);
 		else
@@ -428,6 +451,7 @@ public:
 		DX12DbgHelpHooks::Shutdown();
 		DXGIHooks::Shutdown();
 		DX12HookRegistry::UnhookAll();
+		DX12HooksLog::Close();
 		DX12CrashReportShutdownStandbyWorker();
 		// Unconditional on the build mode: a non-TIMING build opens no log, but
 		// it still starts the aggregation pump the first time the profiling HUD
