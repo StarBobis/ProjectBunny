@@ -26,6 +26,8 @@
 
 #include <stdexcept>
 #include <array>
+#include <atomic>
+#include <unordered_set>
 
 // Flag introduced in Windows 10 Fall Creators Update
 // Someone was clearly on crack when they decided this flag was necessary
@@ -68,6 +70,60 @@ bool write_frame_analysis_utf8(FILE *file, const wchar_t *format, va_list args)
         return false;
     return fwrite(utf8.data(), 1, utf8.size(), file) == utf8.size();
 }
+
+struct FrameAnalysisSessionLogState {
+    uint64_t session_generation = 0;
+    std::wstring analysis_path;
+    uint64_t primary_context_id = 0;
+    bool primary_explicit = false;
+    bool primary_context_alive = false;
+    std::unordered_set<std::wstring> used_secondary_tags;
+    uint64_t secondary_tag_seq = 0;
+};
+
+std::atomic<uint64_t> next_frame_analysis_context_id{1};
+std::atomic<uint64_t> current_frame_analysis_session_generation{0};
+FrameAnalysisSessionLogState frame_analysis_session_log_state;
+
+void sync_session_log_state_locked(const std::wstring &analysis_path)
+{
+    bool reset = (frame_analysis_session_log_state.analysis_path != analysis_path);
+    if (!reset &&
+        !frame_analysis_session_log_state.primary_explicit &&
+        frame_analysis_session_log_state.primary_context_id != 0 &&
+        !frame_analysis_session_log_state.primary_context_alive) {
+        const std::wstring primary_log_path = analysis_path + L"\\log.txt";
+        if (GetFileAttributesW(primary_log_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            reset = true;
+        }
+    }
+    if (reset) {
+        frame_analysis_session_log_state.analysis_path = analysis_path;
+        frame_analysis_session_log_state.primary_context_id = 0;
+        frame_analysis_session_log_state.primary_explicit = false;
+        frame_analysis_session_log_state.primary_context_alive = false;
+        frame_analysis_session_log_state.used_secondary_tags.clear();
+        frame_analysis_session_log_state.secondary_tag_seq = 0;
+    }
+}
+
+std::wstring allocate_secondary_tag_locked(const void *context_ptr)
+{
+    wchar_t base_tag[64];
+    swprintf_s(base_tag, _countof(base_tag), L"0x%p", context_ptr);
+    std::wstring tag(base_tag);
+    if (frame_analysis_session_log_state.used_secondary_tags.insert(tag).second)
+        return tag;
+    for (;;) {
+        const uint64_t suffix = ++frame_analysis_session_log_state.secondary_tag_seq;
+        wchar_t numbered_tag[96];
+        swprintf_s(numbered_tag, _countof(numbered_tag), L"0x%p-%llu", context_ptr,
+            static_cast<unsigned long long>(suffix));
+        tag.assign(numbered_tag);
+        if (frame_analysis_session_log_state.used_secondary_tags.insert(tag).second)
+            return tag;
+    }
+}
 } // namespace
 
 static unordered_map<ID3D11CommandList*, FrameAnalysisDeferredBuffersPtr> frame_analysis_deferred_buffer_lists;
@@ -78,13 +134,22 @@ static unordered_map<ID3D11CommandList*, FrameAnalysisDeferredTex2DPtr> frame_an
 // Present access the session's remaining allowance under mCriticalSection.
 static unsigned empty_analysis_presents_remaining = 0;
 
-void BeginFrameAnalysis()
+void BeginFrameAnalysis(FrameAnalysisContext *primary_context)
 {
 	CriticalSectionGuard(&G->mCriticalSection);
 	G->cur_analyse_options = G->def_analyse_options;
 	G->frame_analysis_seen_rts.clear();
 	empty_analysis_presents_remaining = migoto::EmptyAnalysisPresentAllowance(static_cast<unsigned>(G->def_analyse_options));
 	G->analyse_frame_no = 1;
+	const uint64_t generation = ++frame_analysis_session_log_state.session_generation;
+	current_frame_analysis_session_generation.store(generation, std::memory_order_release);
+	frame_analysis_session_log_state.analysis_path = G->ANALYSIS_PATH;
+	frame_analysis_session_log_state.primary_context_id =
+		primary_context ? primary_context->GetFrameAnalysisContextId() : 0;
+	frame_analysis_session_log_state.primary_explicit = (primary_context != nullptr);
+	frame_analysis_session_log_state.primary_context_alive = (primary_context != nullptr);
+	frame_analysis_session_log_state.used_secondary_tags.clear();
+	frame_analysis_session_log_state.secondary_tag_seq = 0;
 	G->analyse_frame = true;
 }
 
@@ -112,37 +177,168 @@ static void NoteSubmittedAnalysisDump(const std::wstring &filename)
 }
 
 FrameAnalysisContext::FrameAnalysisContext(ID3D11Device1 *pDevice, ID3D11DeviceContext1 *pContext) :
-	HackerContext(pDevice, pContext)
+	HackerContext(pDevice, pContext),
+	fa_context_id(next_frame_analysis_context_id.fetch_add(1, std::memory_order_relaxed)),
+	frame_analysis_log(NULL),
+	frame_analysis_log_session(0),
+	secondary_context_session(0)
 {
 	analyse_options = FrameAnalysisOptions::INVALID;
 	oneshot_analyse_options = FrameAnalysisOptions::INVALID;
 	oneshot_valid = false;
-	frame_analysis_log = NULL;
 	draw_call = 0;
 	non_draw_call_dump_counter = 0;
 }
 
 FrameAnalysisContext::~FrameAnalysisContext()
 {
+	CloseFrameAnalysisLog();
+	if (G) {
+		CriticalSectionGuard(&G->mCriticalSection);
+		if (frame_analysis_session_log_state.primary_context_id == fa_context_id) {
+			frame_analysis_session_log_state.primary_context_alive = false;
+		}
+	}
+}
+
+void FrameAnalysisContext::CloseFrameAnalysisLog()
+{
 	if (frame_analysis_log) {
 		dump_timing.write(frame_analysis_log, draw_call);
 		fclose(frame_analysis_log);
+		frame_analysis_log = NULL;
 	}
+	if (G && !G->analyse_frame && !frame_analysis_log_dir.empty()) {
+		CriticalSectionGuard(&G->mCriticalSection);
+		if (!frame_analysis_session_log_state.primary_explicit &&
+			frame_analysis_session_log_state.session_generation == frame_analysis_log_session &&
+			frame_analysis_session_log_state.analysis_path == frame_analysis_log_dir &&
+			frame_analysis_session_log_state.primary_context_id == fa_context_id) {
+			frame_analysis_session_log_state.primary_context_id = 0;
+			frame_analysis_session_log_state.primary_context_alive = false;
+		}
+	}
+	frame_analysis_log_dir.clear();
+	frame_analysis_log_session = 0;
+}
+
+bool FrameAnalysisContext::EnsureFrameAnalysisLogOpen()
+{
+	const uint64_t observed_session =
+		current_frame_analysis_session_generation.load(std::memory_order_acquire);
+	if (frame_analysis_log &&
+		frame_analysis_log_session == observed_session &&
+		wcscmp(frame_analysis_log_dir.c_str(), G->ANALYSIS_PATH) == 0) {
+		return true;
+	}
+
+	// Use the original context to check the type, otherwise we
+	// will recursively call ourselves:
+	const bool is_immediate =
+		(GetPassThroughOrigContext1()->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE);
+
+	uint64_t current_session = 0;
+	std::wstring current_analysis_path;
+	bool use_primary_log = false;
+	std::wstring secondary_tag;
+
+	{
+		CriticalSectionGuard(&G->mCriticalSection);
+		current_analysis_path = G->ANALYSIS_PATH;
+		sync_session_log_state_locked(current_analysis_path);
+		current_session = frame_analysis_session_log_state.session_generation;
+
+		if (frame_analysis_log &&
+			frame_analysis_log_session == current_session &&
+			frame_analysis_log_dir == current_analysis_path) {
+			return true;
+		}
+
+		if (is_immediate) {
+			if (frame_analysis_session_log_state.primary_context_id == fa_context_id) {
+				frame_analysis_session_log_state.primary_context_alive = true;
+				use_primary_log = true;
+			} else if (frame_analysis_session_log_state.primary_context_id == 0) {
+				frame_analysis_session_log_state.primary_context_id = fa_context_id;
+				frame_analysis_session_log_state.primary_context_alive = true;
+				use_primary_log = true;
+			}
+		}
+
+		if (!use_primary_log) {
+			if (secondary_context_session != current_session ||
+				secondary_context_dir != current_analysis_path ||
+				secondary_context_tag.empty()) {
+				secondary_context_tag = allocate_secondary_tag_locked(this);
+				secondary_context_session = current_session;
+				secondary_context_dir = current_analysis_path;
+			}
+			secondary_tag = secondary_context_tag;
+		}
+	}
+
+	if (frame_analysis_log) {
+		CloseFrameAnalysisLog();
+	}
+
+	wchar_t filename[MAX_PATH];
+	if (use_primary_log)
+		swprintf_s(filename, MAX_PATH, L"%ls\\log.txt", current_analysis_path.c_str());
+	else
+		swprintf_s(filename, MAX_PATH, L"%ls\\log-%ls.txt", current_analysis_path.c_str(), secondary_tag.c_str());
+
+	frame_analysis_log = _wfsopen(filename, L"w", _SH_DENYNO);
+	if (!frame_analysis_log) {
+		LogInfoW(L"Error opening %s\n", filename);
+		return false;
+	}
+	frame_analysis_log_session = current_session;
+	frame_analysis_log_dir = current_analysis_path;
+	draw_call = 1;
+
+	fprintf(frame_analysis_log, "analyse_options: %08x\n", G->cur_analyse_options);
+	return true;
+}
+
+bool FrameAnalysisContext::ResolveSecondaryContextSubdir(const std::wstring &analysis_path, std::wstring &out_tag)
+{
+	const bool is_immediate =
+		(GetPassThroughOrigContext1()->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE);
+
+	CriticalSectionGuard(&G->mCriticalSection);
+	sync_session_log_state_locked(analysis_path);
+	const uint64_t current_session = frame_analysis_session_log_state.session_generation;
+
+	if (is_immediate) {
+		if (frame_analysis_session_log_state.primary_context_id == fa_context_id) {
+			frame_analysis_session_log_state.primary_context_alive = true;
+			return false;
+		}
+		if (frame_analysis_session_log_state.primary_context_id == 0) {
+			frame_analysis_session_log_state.primary_context_id = fa_context_id;
+			frame_analysis_session_log_state.primary_context_alive = true;
+			return false;
+		}
+	}
+
+	if (secondary_context_session != current_session ||
+		secondary_context_dir != analysis_path ||
+		secondary_context_tag.empty()) {
+		secondary_context_tag = allocate_secondary_tag_locked(this);
+		secondary_context_session = current_session;
+		secondary_context_dir = analysis_path;
+	}
+	out_tag = secondary_context_tag;
+	return true;
 }
 
 void FrameAnalysisContext::vFrameAnalysisLog(char *fmt, va_list ap)
 {
-	wchar_t filename[MAX_PATH];
-
 	LogDebugNoNL("FrameAnalysisContext(%s@%p)::", type_name(this), this);
 	vLogDebug(fmt, ap);
 
 	if (!G->analyse_frame) {
-		if (frame_analysis_log) {
-			dump_timing.write(frame_analysis_log, draw_call);
-			fclose(frame_analysis_log);
-		}
-		frame_analysis_log = NULL;
+		CloseFrameAnalysisLog();
 		return;
 	}
 
@@ -158,23 +354,8 @@ void FrameAnalysisContext::vFrameAnalysisLog(char *fmt, va_list ap)
 	// it so that this is called from FrameAnalysisAfterDraw, but we want
 	// to log calls for deferred contexts here as well.
 
-	if (!frame_analysis_log) {
-		// Use the original context to check the type, otherwise we
-		// will recursively call ourselves:
-		if (GetPassThroughOrigContext1()->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE)
-			swprintf_s(filename, MAX_PATH, L"%ls\\log.txt", G->ANALYSIS_PATH);
-		else
-			swprintf_s(filename, MAX_PATH, L"%ls\\log-0x%p.txt", G->ANALYSIS_PATH, this);
-
-		frame_analysis_log = _wfsopen(filename, L"w", _SH_DENYNO);
-		if (!frame_analysis_log) {
-			LogInfoW(L"Error opening %s\n", filename);
-			return;
-		}
-		draw_call = 1;
-
-		fprintf(frame_analysis_log, "analyse_options: %08x\n", G->cur_analyse_options);
-	}
+	if (!EnsureFrameAnalysisLogOpen())
+		return;
 
 	// We don't allow hold to be changed mid-frame due to potential
 	// for filename conflicts, so use def_analyse_options:
@@ -189,17 +370,11 @@ void FrameAnalysisContext::vFrameAnalysisLog(char *fmt, va_list ap)
 
 void FrameAnalysisContext::vFrameAnalysisLogW(wchar_t* fmt, va_list ap)
 {
-	wchar_t filename[MAX_PATH];
-
 	LogDebugNoNL("FrameAnalysisContext(%s@%p)::", type_name(this), this);
 	vLogDebugW(fmt, ap);
 
 	if (!G->analyse_frame) {
-		if (frame_analysis_log) {
-			dump_timing.write(frame_analysis_log, draw_call);
-			fclose(frame_analysis_log);
-		}
-		frame_analysis_log = NULL;
+		CloseFrameAnalysisLog();
 		return;
 	}
 
@@ -215,23 +390,8 @@ void FrameAnalysisContext::vFrameAnalysisLogW(wchar_t* fmt, va_list ap)
 	// it so that this is called from FrameAnalysisAfterDraw, but we want
 	// to log calls for deferred contexts here as well.
 
-	if (!frame_analysis_log) {
-		// Use the original context to check the type, otherwise we
-		// will recursively call ourselves:
-		if (GetPassThroughOrigContext1()->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE)
-			swprintf_s(filename, MAX_PATH, L"%ls\\log.txt", G->ANALYSIS_PATH);
-		else
-			swprintf_s(filename, MAX_PATH, L"%ls\\log-0x%p.txt", G->ANALYSIS_PATH, this);
-
-		frame_analysis_log = _wfsopen(filename, L"w", _SH_DENYNO);
-		if (!frame_analysis_log) {
-			LogInfoW(L"Error opening %s\n", filename);
-			return;
-		}
-		draw_call = 1;
-
-		fprintf(frame_analysis_log, "analyse_options: %08x\n", G->cur_analyse_options);
-	}
+	if (!EnsureFrameAnalysisLogOpen())
+		return;
 
 	// We don't allow hold to be changed mid-frame due to potential
 	// for filename conflicts, so use def_analyse_options:
@@ -2114,8 +2274,9 @@ HRESULT FrameAnalysisContext::FrameAnalysisFilename(wchar_t *filename, size_t si
 	HRESULT hr;
 
 	StringCchPrintfExW(filename, size, &pos, &rem, NULL, L"%ls\\", G->ANALYSIS_PATH);
-	if (GetPassThroughOrigContext1()->GetType() == D3D11_DEVICE_CONTEXT_DEFERRED) {
-		StringCchPrintfExW(pos, rem, &pos, &rem, NULL, L"ctx-0x%p\\", this);
+	std::wstring secondary_tag;
+	if (ResolveSecondaryContextSubdir(G->ANALYSIS_PATH, secondary_tag)) {
+		StringCchPrintfExW(pos, rem, &pos, &rem, NULL, L"ctx-%ls\\", secondary_tag.c_str());
 		if (!CreateDeferredFADirectory(filename))
 			return E_FAIL;
 	}
@@ -2223,8 +2384,9 @@ HRESULT FrameAnalysisContext::FrameAnalysisFilenameResource(wchar_t *filename, s
 	HRESULT hr;
 
 	StringCchPrintfExW(filename, size, &pos, &rem, NULL, L"%ls\\", G->ANALYSIS_PATH);
-	if (GetPassThroughOrigContext1()->GetType() == D3D11_DEVICE_CONTEXT_DEFERRED) {
-		StringCchPrintfExW(pos, rem, &pos, &rem, NULL, L"ctx-0x%p\\", this);
+	std::wstring secondary_tag;
+	if (ResolveSecondaryContextSubdir(G->ANALYSIS_PATH, secondary_tag)) {
+		StringCchPrintfExW(pos, rem, &pos, &rem, NULL, L"ctx-%ls\\", secondary_tag.c_str());
 		if (!CreateDeferredFADirectory(filename))
 			return E_FAIL;
 	}
