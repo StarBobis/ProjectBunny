@@ -17,7 +17,7 @@ _spec.loader.exec_module(bridge)
 integer, choice, string = bridge.integer, bridge.choice, bridge.string
 CHUNK = 24 * 1024
 BOOL = {"type": "boolean"}
-CRASH_DUMP = re.compile(r"d3d12_crash_[0-9]{8}-[0-9]{6}\.dmp")
+CRASH_DUMP = re.compile(r"(?:(?:d3d12|dx12)_crash_[0-9]{8}-[0-9]{6}|3DM-[0-9]{14})\.dmp")
 
 
 def page(items, offset, limit):
@@ -591,8 +591,16 @@ class Dx12Bridge(bridge.Bridge):
 
     @staticmethod
     def retained_dumps(root):
-        return sorted((item for item in root.iterdir() if CRASH_DUMP.fullmatch(item.name) and item.is_file()),
-                      key=lambda item: item.name, reverse=True)
+        found = {}
+        search_dirs = [root]
+        crash_subdir = root / "CrashDumps"
+        if crash_subdir.is_dir():
+            search_dirs.append(crash_subdir)
+        for directory in search_dirs:
+            for item in directory.iterdir():
+                if CRASH_DUMP.fullmatch(item.name) and item.is_file():
+                    found[item.name] = item
+        return sorted(found.values(), key=lambda item: item.name, reverse=True)
 
     def crash_dump_path(self, pid, target_id, directory, name):
         root = self.crash_directory(pid, target_id, directory)
@@ -603,12 +611,14 @@ class Dx12Bridge(bridge.Bridge):
             name = latest.name
         if not CRASH_DUMP.fullmatch(name):
             raise ValueError("Select a timestamped DX12 crash dump from the catalog.")
+        if (root / "CrashDumps" / name).is_file():
+            return safe_file(root, f"CrashDumps/{name}")
         return safe_file(root, name)
 
     def crash_dumps(self, pid=None, target_id=None, directory=None, offset=0, limit=64):
         root = self.crash_directory(pid, target_id, directory)
         dumps = self.retained_dumps(root)
-        items = [{"name": item.name, "bytes": safe_file(root, item.name).stat().st_size}
+        items = [{"name": item.name, "bytes": item.stat().st_size}
                  for item in dumps[offset:offset + limit]]
         return {"directory": str(root), "items": items, "total": len(dumps),
                 "next_offset": min(len(dumps), offset + limit)}
