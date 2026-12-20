@@ -189,20 +189,21 @@ BOOL WINAPI HookedSetCursorPos(int X, int Y)
 template <bool IsUnicode, typename Fn>
 LRESULT HandleDefWindowProc(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam, Fn orig)
 {
-	if (Msg == WM_SETCURSOR && LOWORD(lParam) == HTCLIENT) {
-		const ULONG_PTR classCursor = IsUnicode
-			? GetClassLongPtrW(hWnd, GCLP_HCURSOR)
-			: GetClassLongPtrA(hWnd, GCLP_HCURSOR);
-		if (HCURSOR cursor = reinterpret_cast<HCURSOR>(classCursor))
-			gCurrentCursor.store(cursor, std::memory_order_relaxed);
-		if (DX12DeviceConfig::HideCursor()) {
-			if (HWND parent = GetAncestor(hWnd, GA_PARENT)) {
-				const LRESULT ret = IsUnicode
-					? SendMessageW(parent, Msg, wParam, lParam)
-					: SendMessageA(parent, Msg, wParam, lParam);
-				if (ret)
-					return ret;
-			}
+	if (Msg == WM_SETCURSOR) {
+		// DX11 parity (cursor.cpp:237-266): always give parent windows first
+		// opportunity to handle WM_SETCURSOR, then route HTCLIENT through
+		// ::SetCursor so HookedSetCursor tracks (and hides when HideCursor is on).
+		if (HWND parent = GetAncestor(hWnd, GA_PARENT)) {
+			const LRESULT ret = IsUnicode
+				? SendMessageW(parent, Msg, wParam, lParam)
+				: SendMessageA(parent, Msg, wParam, lParam);
+			if (ret)
+				return ret;
+		}
+		if (LOWORD(lParam) == HTCLIENT) {
+			const ULONG_PTR classCursor = IsUnicode
+				? GetClassLongPtrW(hWnd, GCLP_HCURSOR)
+				: GetClassLongPtrA(hWnd, GCLP_HCURSOR);
 			if (HCURSOR cursor = reinterpret_cast<HCURSOR>(classCursor))
 				::SetCursor(cursor);
 			return FALSE;

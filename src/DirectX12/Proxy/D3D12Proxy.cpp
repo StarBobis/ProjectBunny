@@ -625,17 +625,20 @@ BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID lpvReserved)
 	}
 	case DLL_PROCESS_DETACH:
 		if (gD3D12ProxyRuntimeInitialized.load(std::memory_order_acquire)) {
-			if (!DX12Runtime::NativePassthrough) {
-				DX12ModSavePersistStateOnExit();
-				if (!lpvReserved) {
+			// Avoid persist file I/O under the Windows loader lock when the
+			// process is terminating (lpvReserved != nullptr); normal exit
+			// flushes via atexit & periodic autosave, and explicit FreeLibrary
+			// flushes safely here.
+			if (!lpvReserved) {
+				if (!DX12Runtime::NativePassthrough) {
+					DX12ModSavePersistStateOnExit();
 					RestoreMainD3D12Imports();
 					DX12Wrapper::Shutdown();
 				}
-			}
-			if (!lpvReserved)
 				D3D12ProxyRuntime::Shutdown();
-			else
+			} else {
 				gD3D12ProxyRuntimeInitialized.store(false, std::memory_order_release);
+			}
 		}
 		break;
 	}

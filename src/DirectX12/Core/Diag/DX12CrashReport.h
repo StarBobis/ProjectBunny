@@ -83,9 +83,14 @@ inline void DX12CrashBreadcrumb(const char *) {}
 #endif // DX12_RELEASE_TIMING
 
 // Installs the crash report filter in both Release and TIMING builds.
-// Pins the DLL module handle so the filter cannot dangle on early unload.
+// Pins the DLL module handle so the filter cannot dangle on early unload, and
+// pre-spawns a dormant standby dump worker thread so crash minidump generation
+// never needs CreateThread under a corrupted heap or loader lock.
 void DX12CrashReportInstall();
 bool DX12CrashReportIsInstalled() noexcept;
+bool DX12CrashReportHasStandbyWorker() noexcept;
+uint64_t DX12CrashReportStandbyDumpCount() noexcept;
+void DX12CrashReportShutdownStandbyWorker() noexcept;
 
 // DX11-compatible [Logging] crash = 1 / crash = 2 legacy handler.
 // Level 1: SOS beep, exception log, 3DM-YYYYMMDDHHMMSS.dmp minidump, continue.
@@ -94,6 +99,7 @@ bool DX12CrashReportIsInstalled() noexcept;
 // unhandled-exception filters do not conflict.
 void DX12CrashReportInstallLegacy(int level);
 int DX12CrashReportLegacyLevel() noexcept;
+void DX12CrashReportUninstallLegacy() noexcept;
 void DX12CrashReportResetLegacyForTests() noexcept;
 
 // Tells the report how to stop the asynchronous log writer. That writer owns a

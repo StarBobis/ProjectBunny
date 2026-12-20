@@ -45,6 +45,19 @@ namespace
 	// Registered by the runtime; see DX12CrashReportSetLogQuiesce.
 	bool (*gLogQuiesce)() = nullptr;
 
+	// Pre-spawned standby minidump worker: wakes via SetEvent during a crash
+	// with zero thread creation / loader-lock acquisition.
+	SRWLOCK gStandbyWorkerLock = SRWLOCK_INIT;
+	HANDLE gStandbyWorkerThread = nullptr;
+	HANDLE gStandbyRequestEvent = nullptr;
+	HANDLE gStandbyDoneEvent = nullptr;
+	std::atomic<bool> gStandbyWorkerReady{ false };
+	std::atomic<bool> gStandbyWorkerStop{ false };
+	volatile LONG gStandbyWorkerBusy = 0;
+	std::atomic<uint64_t> gStandbyDumpCount{ 0 };
+	struct CrashDumpWorkerParams;
+	CrashDumpWorkerParams *gStandbyDumpParams = nullptr;
+
 	struct CrashDumpWorkerParams
 	{
 		EXCEPTION_POINTERS *exception = nullptr;
@@ -506,12 +519,66 @@ namespace
 		return 0;
 	}
 
-	// Runs MiniDumpWriteDump on a dedicated worker thread so stack-overflow
-	// crashes still have a clean stack for DbgHelp.
+	DWORD WINAPI StandbyCrashWorkerThreadProc(LPVOID)
+	{
+		for (;;) {
+			if (WaitForSingleObject(gStandbyRequestEvent, INFINITE) != WAIT_OBJECT_0)
+				break;
+			if (gStandbyWorkerStop.load(std::memory_order_acquire))
+				break;
+			CrashDumpWorkerParams *params = gStandbyDumpParams;
+			gStandbyDumpParams = nullptr;
+			if (params)
+				WriteDumpDirect(params);
+			if (gStandbyDoneEvent)
+				SetEvent(gStandbyDoneEvent);
+		}
+		gStandbyWorkerReady.store(false, std::memory_order_release);
+		return 0;
+	}
+
+	void EnsureStandbyWorkerSpawned()
+	{
+		if (gStandbyWorkerReady.load(std::memory_order_acquire))
+			return;
+		AcquireSRWLockExclusive(&gStandbyWorkerLock);
+		if (!gStandbyWorkerReady.load(std::memory_order_relaxed)) {
+			gStandbyWorkerStop.store(false, std::memory_order_release);
+			if (!gStandbyRequestEvent)
+				gStandbyRequestEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+			if (!gStandbyDoneEvent)
+				gStandbyDoneEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+			if (gStandbyRequestEvent && gStandbyDoneEvent && !gStandbyWorkerThread) {
+				gStandbyWorkerThread = CreateThread(
+					nullptr, 0, StandbyCrashWorkerThreadProc, nullptr, 0, nullptr);
+			}
+			if (gStandbyWorkerThread)
+				gStandbyWorkerReady.store(true, std::memory_order_release);
+		}
+		ReleaseSRWLockExclusive(&gStandbyWorkerLock);
+	}
+
+	// Runs MiniDumpWriteDump on the pre-spawned standby worker thread so
+	// stack-overflow / loader-lock / heap-corruption crashes never need
+	// CreateThread during the fault. Falls back to CreateThread / direct write
+	// if the standby worker was not pre-spawned.
 	bool WriteDumpOnWorkerThread(CrashDumpWorkerParams *params)
 	{
 		if (!params)
 			return false;
+		if (gStandbyWorkerReady.load(std::memory_order_acquire) &&
+			gStandbyRequestEvent && gStandbyDoneEvent &&
+			InterlockedCompareExchange(&gStandbyWorkerBusy, 1, 0) == 0) {
+			ResetEvent(gStandbyDoneEvent);
+			gStandbyDumpParams = params;
+			SetEvent(gStandbyRequestEvent);
+			const DWORD wait = WaitForSingleObject(gStandbyDoneEvent, 15000);
+			if (wait == WAIT_OBJECT_0)
+				gStandbyDumpCount.fetch_add(1, std::memory_order_relaxed);
+			InterlockedExchange(&gStandbyWorkerBusy, 0);
+			if (wait == WAIT_OBJECT_0)
+				return params->succeeded;
+		}
 		HANDLE worker = CreateThread(nullptr, 0, CrashDumpWorkerThreadProc, params, 0, nullptr);
 		if (worker) {
 			WaitForSingleObject(worker, 15000);
@@ -757,6 +824,7 @@ void DX12CrashReportInstall()
 {
 	if (gLegacyCrashLevel.load(std::memory_order_acquire) != 0)
 		return;
+	EnsureStandbyWorkerSpawned();
 	if (gFilterInstalled.exchange(true, std::memory_order_acq_rel))
 		return;
 	HMODULE pinned = nullptr;
@@ -771,6 +839,55 @@ bool DX12CrashReportIsInstalled() noexcept
 	return gFilterInstalled.load(std::memory_order_acquire);
 }
 
+bool DX12CrashReportHasStandbyWorker() noexcept
+{
+	return gStandbyWorkerReady.load(std::memory_order_acquire);
+}
+
+uint64_t DX12CrashReportStandbyDumpCount() noexcept
+{
+	return gStandbyDumpCount.load(std::memory_order_acquire);
+}
+
+void DX12CrashReportShutdownStandbyWorker() noexcept
+{
+	HANDLE thread = nullptr;
+	HANDLE reqEvent = nullptr;
+	AcquireSRWLockExclusive(&gStandbyWorkerLock);
+	gStandbyWorkerStop.store(true, std::memory_order_release);
+	gStandbyWorkerReady.store(false, std::memory_order_release);
+	thread = gStandbyWorkerThread;
+	reqEvent = gStandbyRequestEvent;
+	ReleaseSRWLockExclusive(&gStandbyWorkerLock);
+
+	if (reqEvent)
+		SetEvent(reqEvent);
+	bool joined = true;
+	if (thread)
+		joined = (WaitForSingleObject(thread, 2000) == WAIT_OBJECT_0);
+
+	HANDLE closeThread = nullptr;
+	HANDLE closeReq = nullptr;
+	HANDLE closeDone = nullptr;
+	AcquireSRWLockExclusive(&gStandbyWorkerLock);
+	if (joined) {
+		closeThread = gStandbyWorkerThread;
+		gStandbyWorkerThread = nullptr;
+		closeReq = gStandbyRequestEvent;
+		gStandbyRequestEvent = nullptr;
+		closeDone = gStandbyDoneEvent;
+		gStandbyDoneEvent = nullptr;
+	}
+	ReleaseSRWLockExclusive(&gStandbyWorkerLock);
+
+	if (closeThread)
+		CloseHandle(closeThread);
+	if (closeReq)
+		CloseHandle(closeReq);
+	if (closeDone)
+		CloseHandle(closeDone);
+}
+
 void DX12CrashReportInstallLegacy(int level)
 {
 	if (level <= 0)
@@ -783,6 +900,7 @@ void DX12CrashReportInstallLegacy(int level)
 	GetModuleHandleExW(
 		GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
 		reinterpret_cast<LPCWSTR>(&DX12CrashReportInstallLegacy), &pinned);
+	EnsureStandbyWorkerSpawned();
 	SetErrorMode(SEM_FAILCRITICALERRORS);
 	LPTOP_LEVEL_EXCEPTION_FILTER prev = SetUnhandledExceptionFilter(DX12LegacyCrashFilter);
 	if (prev != DX12LegacyCrashFilter && prev != DX12CrashFilter)
@@ -794,10 +912,15 @@ int DX12CrashReportLegacyLevel() noexcept
 	return gLegacyCrashLevel.load(std::memory_order_acquire);
 }
 
-void DX12CrashReportResetLegacyForTests() noexcept
+void DX12CrashReportUninstallLegacy() noexcept
 {
 	if (gLegacyCrashLevel.exchange(0, std::memory_order_acq_rel) != 0)
 		SetUnhandledExceptionFilter(gPreviousFilter);
+}
+
+void DX12CrashReportResetLegacyForTests() noexcept
+{
+	DX12CrashReportUninstallLegacy();
 }
 
 void DX12CrashReportSetLogQuiesce(bool (*quiesce)())

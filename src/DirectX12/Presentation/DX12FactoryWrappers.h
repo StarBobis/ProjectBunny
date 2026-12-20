@@ -1475,9 +1475,12 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 				const UINT targetCount = BufferCount > 0 ? BufferCount : static_cast<UINT>(mFakeBackBuffers.size());
 				const DXGI_FORMAT targetFmt = NewFormat != DXGI_FORMAT_UNKNOWN ? NewFormat : mFakeFormat;
 				const HRESULT hr = RecreateFakeBackBuffers(targetCount, effectiveW, effectiveH, targetFmt);
-				if (SUCCEEDED(hr) && effectiveW > 0 && effectiveH > 0 &&
-					DX12DeviceConfig::GetResolutionFrom() != DX12GetResolutionFrom::DepthStencil)
+				if (FAILED(hr)) {
+					RollbackUpscalingState();
+				} else if (effectiveW > 0 && effectiveH > 0 &&
+					DX12DeviceConfig::GetResolutionFrom() != DX12GetResolutionFrom::DepthStencil) {
 					DX12SetTextureMatchResolution(effectiveW, effectiveH);
+				}
 				return hr;
 			}
 			return DX12WrapperRuntimeUtils::ResizeBuffers(
@@ -1811,9 +1814,12 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 				const UINT targetCount = BufferCount > 0 ? BufferCount : static_cast<UINT>(mFakeBackBuffers.size());
 				const DXGI_FORMAT targetFmt = Format != DXGI_FORMAT_UNKNOWN ? Format : mFakeFormat;
 				hr = RecreateFakeBackBuffers(targetCount, effectiveW, effectiveH, targetFmt);
-				if (SUCCEEDED(hr) && effectiveW > 0 && effectiveH > 0 &&
-					DX12DeviceConfig::GetResolutionFrom() != DX12GetResolutionFrom::DepthStencil)
+				if (FAILED(hr)) {
+					RollbackUpscalingState();
+				} else if (effectiveW > 0 && effectiveH > 0 &&
+					DX12DeviceConfig::GetResolutionFrom() != DX12GetResolutionFrom::DepthStencil) {
 					DX12SetTextureMatchResolution(effectiveW, effectiveH);
+				}
 				swapChain3->Release();
 				return hr;
 			}
@@ -1857,6 +1863,18 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 			return hr;
 		}
 
+		void RollbackUpscalingState()
+		{
+			mGameWidth = 0;
+			mGameHeight = 0;
+			mUpscaleWidth = 0;
+			mUpscaleHeight = 0;
+			mFakeFormat = DXGI_FORMAT_UNKNOWN;
+			mUpscalingActive = false;
+			ReleaseFakeBackBuffers();
+			DX12DeviceConfig::ResetBbIsUpscalingBbForFrame();
+		}
+
 		bool EnableUpscaling(
 			UINT gameWidth, UINT gameHeight, UINT upscaleWidth, UINT upscaleHeight, bool wantFullscreen = false)
 		{
@@ -1871,10 +1889,7 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 			mUpscaleWidth = upscaleWidth;
 			mUpscaleHeight = upscaleHeight;
 			if (FAILED(RecreateFakeBackBuffers(count, gameWidth, gameHeight, format))) {
-				mUpscaleWidth = 0;
-				mUpscaleHeight = 0;
-				mUpscalingActive = false;
-				ReleaseFakeBackBuffers();
+				RollbackUpscalingState();
 				return false;
 			}
 			mUpscalingActive = true;
@@ -1977,7 +1992,10 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 
 		HRESULT RecreateFakeBackBuffers(UINT count, UINT width, UINT height, DXGI_FORMAT format)
 		{
-			if (!mSwapChain || !count || !width || !height)
+			if (!mSwapChain || !count || !width || !height ||
+				format == DXGI_FORMAT_UNKNOWN ||
+				width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+				height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION)
 				return E_INVALIDARG;
 
 			if (DX12DeviceConfig::UpscaleMode() == 1) {

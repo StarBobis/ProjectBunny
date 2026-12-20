@@ -78,6 +78,7 @@ class DX12Runtime
 public:
 	using LoadRealD3D12Fn = HMODULE (*)();
 	using EnsureInitFn = void (*)();
+	using WaitForDebuggerFn = void (*)(int level);
 
 	inline static bool Initialized = false;
 	inline static Bunny::MigotoConfig Config;
@@ -85,8 +86,46 @@ public:
 	inline static bool NativePassthrough = false;
 	inline static std::atomic<bool> HuntingHudSetupPending{false};
 	inline static std::atomic<bool> WorkerStarted{false};
+	inline static std::atomic<bool> AtExitPersistRegistered{false};
+	inline static std::atomic<WaitForDebuggerFn> WaitForDebuggerOverride{nullptr};
 	inline static LoadRealD3D12Fn LoadRealD3D12 = nullptr;
 	inline static EnsureInitFn EnsureDeferredInit = nullptr;
+
+	// DX11 parity (IniHandler.cpp:4603-4608): load includes synchronously at
+	// startup when config_initialization_delay < 0 OR skip_early_includes_load = 0.
+	static bool ShouldLoadIncludesSynchronouslyAtStartup(
+		std::optional<int> configInitDelaySeconds, bool skipEarlyIncludesLoad) noexcept
+	{
+		return (configInitDelaySeconds.has_value() && *configInitDelaySeconds < 0) ||
+			!skipEarlyIncludesLoad;
+	}
+
+	// DX11 parity (HackerDXGI.cpp:256-261): unless config_initialization_delay < 0,
+	// still schedule the delayed post-startup reload after the configured delay.
+	static bool ShouldScheduleDeferredReload(std::optional<int> configInitDelaySeconds) noexcept
+	{
+		return !configInitDelaySeconds.has_value() || *configInitDelaySeconds >= 0;
+	}
+
+	static void HandleWaitForDebugger(int level)
+	{
+		if (level <= 0)
+			return;
+		if (WaitForDebuggerFn fn = WaitForDebuggerOverride.load(std::memory_order_acquire)) {
+			fn(level);
+			return;
+		}
+		while (!IsDebuggerPresent())
+			Sleep(250);
+		if (level > 1)
+			__debugbreak();
+	}
+
+	static void OnNormalProcessExit()
+	{
+		if (Initialized && !NativePassthrough)
+			DX12ModSavePersistStateOnExit();
+	}
 
 	static DX12DiagLog::Verbosity ResolveVerbosityFromDocument(const Bunny::IniDocument &ini)
 	{
@@ -220,12 +259,7 @@ public:
 		});
 		if (forceCpuAffinity)
 			SetProcessAffinityMask(GetCurrentProcess(), 1);
-		if (waitForDebugger > 0) {
-			while (!IsDebuggerPresent())
-				Sleep(250);
-			if (waitForDebugger > 1)
-				__debugbreak();
-		}
+		HandleWaitForDebugger(waitForDebugger);
 		if (dllInitDelayMs > 0)
 			Sleep(static_cast<DWORD>(dllInitDelayMs));
 		if (ConfigLoaded)
@@ -254,6 +288,8 @@ public:
 			DX12_LOG_FLUSH("DX12NativePassthrough", "\"mode\":\"native\",\"config\":\"%S\"", Config.Path().c_str());
 			return;
 		}
+		if (!AtExitPersistRegistered.exchange(true, std::memory_order_acq_rel))
+			std::atexit(&DX12Runtime::OnNormalProcessExit);
 		DX12_LOG_TEXT(
 			"\n*** 3DMigoto DX12 runtime initialized - version %s (swapchain-boundary-v1+crash-code-v2+pso-owned-storage-v3) ***\n",
 			MigotoDx12FileVersionString());
@@ -289,12 +325,15 @@ public:
 				HuntingHudSetupPending.store(true, std::memory_order_release);
 				DX12_LOG_FLUSH("DX12HuntingHudOnly", "status=scheduled,descriptor_tracking=%s",
 					DX12StageGates::CompleteLogical() ? "full" : "partial_or_off");
-			} else if (configInitDelaySeconds.has_value() && *configInitDelaySeconds < 0) {
-				// Negative config_initialization_delay loads synchronously during initialization.
+			} else if (ShouldLoadIncludesSynchronouslyAtStartup(configInitDelaySeconds, skipEarlyIncludesLoad)) {
+				// DX11 parity: load synchronously during initialization when
+				// config_initialization_delay < 0 OR skip_early_includes_load = 0.
 				std::wstring initStatus;
 				bool initWarn = false;
 				bool initErr = false;
-				if (DX12ModRuntimeLoad(Config.Path().c_str(), &initStatus, &initWarn, &initErr, DX12ModLoadReason::Initial)) {
+				const bool loadedNow = DX12ModRuntimeLoad(
+					Config.Path().c_str(), &initStatus, &initWarn, &initErr, DX12ModLoadReason::Initial);
+				if (loadedNow) {
 					DX12ModRefreshRuntimeStateAfterReload();
 					if (!initStatus.empty()) {
 						if (initErr)
@@ -305,9 +344,11 @@ public:
 							DX12OverlayStatusState::SetStatus(initStatus.c_str());
 					}
 					DX12_LOG("DX12ModRuntimeImmediateLoad", "\"status\":\"ok\",\"path\":\"%S\"", Config.Path().c_str());
-				} else {
+				}
+				if (!loadedNow || ShouldScheduleDeferredReload(configInitDelaySeconds)) {
 					DX12ModScheduleInitialLoad(Config.Path().c_str(), configInitDelaySeconds, skipEarlyIncludesLoad);
-					DX12_LOG_WARNING("DX12ModRuntimeImmediateLoad", "\"status\":\"failed_deferred\",\"path\":\"%S\"", Config.Path().c_str());
+					if (!loadedNow)
+						DX12_LOG_WARNING("DX12ModRuntimeImmediateLoad", "\"status\":\"failed_deferred\",\"path\":\"%S\"", Config.Path().c_str());
 				}
 			} else {
 				DX12ModScheduleInitialLoad(Config.Path().c_str(), configInitDelaySeconds, skipEarlyIncludesLoad);
@@ -387,6 +428,7 @@ public:
 		DX12DbgHelpHooks::Shutdown();
 		DXGIHooks::Shutdown();
 		DX12HookRegistry::UnhookAll();
+		DX12CrashReportShutdownStandbyWorker();
 		// Unconditional on the build mode: a non-TIMING build opens no log, but
 		// it still starts the aggregation pump the first time the profiling HUD
 		// is switched on, and that thread has to be joined here. Close() is a

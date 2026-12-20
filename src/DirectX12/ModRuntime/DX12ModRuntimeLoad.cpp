@@ -744,7 +744,7 @@ void DX12ModMaybeRunDeferredInitialLoad()
 
 	const LONG present = DX12RuntimeState::GetPresentCount();
 	const DWORD elapsedMs = GetTickCount() - startTick;
-	if (present <= minPresent || elapsedMs < delayMs) {
+	if (present < minPresent || elapsedMs < delayMs) {
 		InterlockedExchange(&gDeferredInitialModLoadState, 1);
 		return;
 	}
@@ -3815,6 +3815,9 @@ bool DX12ModRuntimeLoad(
 	bool unbufferedLog = false;
 	bool debugLocks = false;
 	bool forceCpuAffinity = false;
+	int waitForDebugger = 0;
+	int legacyCrashHandler = 0;
+	bool crashDumpEnabled = true;
 	if (const auto *logging = iniLoad.document.FindSection(L"Logging")) {
 		if (const auto *entry = logging->FindGlobalSetting(L"unbuffered")) {
 			const auto parsed = Vm::ReadEarlyIniBoolean(entry->value);
@@ -3840,9 +3843,37 @@ bool DX12ModRuntimeLoad(
 			if (!parsed)
 				iniLoad.warnings.push_back(L"Invalid [Logging] force_cpu_affinity: " + entry->value);
 		}
+		if (const auto *entry = logging->FindGlobalSetting(L"waitfordebugger")) {
+			const auto parsed = Vm::ReadEarlyIniInteger(entry->value);
+			waitForDebugger = parsed.value_or(0);
+			if (!parsed)
+				iniLoad.warnings.push_back(L"Invalid [Logging] waitfordebugger: " + entry->value);
+		}
+		if (const auto *entry = logging->FindGlobalSetting(L"crash")) {
+			const auto parsed = Vm::ReadEarlyIniInteger(entry->value);
+			legacyCrashHandler = parsed.value_or(0);
+			if (!parsed)
+				iniLoad.warnings.push_back(L"Invalid [Logging] crash: " + entry->value);
+		}
+		if (const auto *entry = logging->FindGlobalSetting(L"crash_dump")) {
+			const auto parsed = Vm::ReadEarlyIniBoolean(entry->value);
+			crashDumpEnabled = parsed.value_or(true);
+			if (!parsed)
+				iniLoad.warnings.push_back(L"Invalid [Logging] crash_dump: " + entry->value);
+		}
 	}
 	if (forceCpuAffinity)
 		SetProcessAffinityMask(GetCurrentProcess(), 1);
+	if (waitForDebugger > 0)
+		DX12Runtime::HandleWaitForDebugger(waitForDebugger);
+	if (legacyCrashHandler > 0) {
+		DX12CrashReportSetLogQuiesce(&DX12DiagLog::QuiesceForCrash);
+		DX12CrashReportInstallLegacy(legacyCrashHandler);
+	} else if (DX12CrashReportLegacyLevel() != 0) {
+		DX12CrashReportUninstallLegacy();
+		if (crashDumpEnabled && DX12Runtime::Initialized && !DX12Runtime::NativePassthrough)
+			DX12CrashReportInstall();
+	}
 	DX12HotPathState::debugLocks.store(debugLocks, std::memory_order_relaxed);
 	DX12LockOrderChecker::SetEnabled(debugLocks);
 	huntingKeys.ReadForegroundSettings(iniLoad.document, iniLoad.warnings);

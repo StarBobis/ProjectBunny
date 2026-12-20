@@ -14020,6 +14020,303 @@ void TestH746IniParserAndIncludeParity()
 	std::printf("PASS parity-h7-46-ini-parser-and-include-parity\n");
 }
 
+std::atomic<int> gH747WaitForDebuggerCount{ 0 };
+std::atomic<int> gH747WaitForDebuggerLastLevel{ 0 };
+
+void H747RecordWaitForDebugger(int level)
+{
+	gH747WaitForDebuggerLastLevel.store(level, std::memory_order_release);
+	gH747WaitForDebuggerCount.fetch_add(1, std::memory_order_acq_rel);
+}
+
+std::atomic<int> gH747ParentSetCursorCount{ 0 };
+std::atomic<bool> gH747ParentHandleSetCursor{ false };
+
+LRESULT CALLBACK H747ParentWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+	if (msg == WM_SETCURSOR) {
+		gH747ParentSetCursorCount.fetch_add(1, std::memory_order_acq_rel);
+		if (gH747ParentHandleSetCursor.load(std::memory_order_acquire))
+			return TRUE;
+		return FALSE;
+	}
+	return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+void TestH747SystemDeviceLifecycleParity(IDXGIFactory4 *factory, ID3D12Device *device)
+{
+	std::error_code ec;
+	const std::filesystem::path dir =
+		std::filesystem::temp_directory_path() / L"projectbunny_h7_47_lifecycle";
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	// 1. Startup includes + deferred reload scheduling matrix (DX11 IniHandler.cpp:4603 + HackerDXGI.cpp:256)
+	{
+		H7Require(DX12Runtime::ShouldLoadIncludesSynchronouslyAtStartup(std::optional<int>(-1), true),
+			"H7-47 delay=-1, skip=1 loads includes synchronously at startup");
+		H7Require(!DX12Runtime::ShouldScheduleDeferredReload(std::optional<int>(-1)),
+			"H7-47 delay=-1 disables deferred reload");
+
+		H7Require(DX12Runtime::ShouldLoadIncludesSynchronouslyAtStartup(std::optional<int>(0), false),
+			"H7-47 delay=0, skip=0 loads includes synchronously at startup");
+		H7Require(DX12Runtime::ShouldScheduleDeferredReload(std::optional<int>(0)),
+			"H7-47 delay=0 still schedules deferred reload");
+
+		H7Require(!DX12Runtime::ShouldLoadIncludesSynchronouslyAtStartup(std::optional<int>(0), true),
+			"H7-47 delay=0, skip=1 defers includes load");
+		H7Require(DX12Runtime::ShouldLoadIncludesSynchronouslyAtStartup(std::optional<int>(5), false),
+			"H7-47 delay=5, skip=0 loads includes synchronously AND schedules delayed reload");
+		H7Require(DX12Runtime::ShouldScheduleDeferredReload(std::optional<int>(5)),
+			"H7-47 delay=5 schedules deferred reload");
+		H7Require(!DX12Runtime::ShouldLoadIncludesSynchronouslyAtStartup(std::optional<int>(5), true),
+			"H7-47 delay=5, skip=1 defers includes load");
+		H7Require(DX12Runtime::ShouldLoadIncludesSynchronouslyAtStartup(std::nullopt, false),
+			"H7-47 unset delay, skip=0 loads includes synchronously");
+		H7Require(!DX12Runtime::ShouldLoadIncludesSynchronouslyAtStartup(std::nullopt, true),
+			"H7-47 unset delay, skip=1 defers includes load");
+		H7Require(DX12Runtime::ShouldScheduleDeferredReload(std::nullopt),
+			"H7-47 unset delay schedules deferred reload");
+
+		// config_initialization_delay = 0 fires on first Present (even when presentCount == 0)
+		const auto deferredIni = dir / L"deferred_zero.ini";
+		WriteH7TextFile(deferredIni,
+			"[Constants]\n"
+			"global $h747_deferred_loaded = 42\n");
+		ReloadEmptyH7Ini(dir);
+		DX12ModScheduleInitialLoad(deferredIni.c_str(), std::optional<int>(0), true);
+		DX12ModMaybeRunDeferredInitialLoad();
+		MigotoCommandVmUtils::State vm;
+		H7Require(vm.Evaluate(L"$h747_deferred_loaded") == 42.0,
+			"H7-47 DX12ModMaybeRunDeferredInitialLoad ran immediately for delay=0 even at present==0");
+	}
+
+	// 2. Reload re-checks [Logging] waitfordebugger and live installs/uninstalls [Logging] crash
+	{
+		gH747WaitForDebuggerCount.store(0, std::memory_order_release);
+		gH747WaitForDebuggerLastLevel.store(0, std::memory_order_release);
+		DX12Runtime::WaitForDebuggerOverride.store(&H747RecordWaitForDebugger, std::memory_order_release);
+		DX12CrashReportResetLegacyForTests();
+
+		const auto dbgIni = dir / L"reload_logging.ini";
+		WriteH7TextFile(dbgIni,
+			"[Logging]\n"
+			"waitfordebugger = 2\n"
+			"crash = 2\n");
+		LoadH7Ini(dbgIni, "H7-47 reload waitfordebugger=2 and crash=2");
+		H7Require(gH747WaitForDebuggerCount.load(std::memory_order_acquire) == 1 &&
+			gH747WaitForDebuggerLastLevel.load(std::memory_order_acquire) == 2,
+			"H7-47 reload triggered HandleWaitForDebugger(2)");
+		H7Require(DX12CrashReportLegacyLevel() == 2,
+			"H7-47 reload installed legacy crash handler level 2");
+		H7Require(DX12CrashReportHasStandbyWorker(),
+			"H7-47 installing legacy crash handler pre-spawned standby dump worker");
+
+		// Reload with waitfordebugger=0 and crash=0 -> must NOT re-trigger debugger wait and must uninstall legacy crash!
+		WriteH7TextFile(dbgIni,
+			"[Logging]\n"
+			"waitfordebugger = 0\n"
+			"crash = 0\n");
+		LoadH7Ini(dbgIni, "H7-47 reload waitfordebugger=0 and crash=0");
+		H7Require(gH747WaitForDebuggerCount.load(std::memory_order_acquire) == 1,
+			"H7-47 waitfordebugger=0 did not invoke debugger wait");
+		H7Require(DX12CrashReportLegacyLevel() == 0,
+			"H7-47 reload with crash=0 uninstalled legacy crash handler");
+
+		DX12Runtime::WaitForDebuggerOverride.store(nullptr, std::memory_order_release);
+	}
+
+	// 3. Pre-spawned standby crash-dump worker thread executes minidump without CreateThread
+	{
+		DX12CrashReportShutdownStandbyWorker();
+		H7Require(!DX12CrashReportHasStandbyWorker(), "H7-47 standby worker shut down cleanly");
+
+		DX12CrashReportInstall();
+		H7Require(DX12CrashReportHasStandbyWorker(), "H7-47 DX12CrashReportInstall pre-spawned standby worker");
+		const uint64_t beforeCount = DX12CrashReportStandbyDumpCount();
+		wchar_t dumpPath[MAX_PATH] = {};
+		const bool wrote = DX12CrashReportWriteMinidumpToDirectory(dir.c_str(), dumpPath, ARRAYSIZE(dumpPath));
+		H7Require(wrote && dumpPath[0] != L'\0', "H7-47 standby worker wrote minidump");
+		H7Require(DX12CrashReportStandbyDumpCount() == beforeCount + 1,
+			"H7-47 minidump ran on pre-spawned standby worker thread");
+		H7Require(std::filesystem::exists(dumpPath) && std::filesystem::file_size(dumpPath, ec) > 0,
+			"H7-47 minidump file exists and is non-empty");
+
+		DX12CrashReportShutdownStandbyWorker();
+		H7Require(!DX12CrashReportHasStandbyWorker(), "H7-47 standby worker cleaned up after test");
+	}
+
+	// 4. WM_SETCURSOR parent-first forwarding + HTCLIENT class cursor tracking even when hide_cursor=0
+	{
+		const auto cursorIni = dir / L"cursor_hooks.ini";
+		WriteH7TextFile(cursorIni,
+			"[Device]\n"
+			"hide_cursor = 1\n");
+		LoadH7Ini(cursorIni, "H7-47 install mouse hooks");
+		H7Require(DX12DeviceWindowHooks::AreMouseHooksInstalled(), "H7-47 mouse hooks installed");
+
+		// Turn hide_cursor off while keeping mouse hooks installed (matches DX11 when hooks stay active).
+		WriteH7TextFile(cursorIni,
+			"[Device]\n"
+			"hide_cursor = 0\n");
+		LoadH7Ini(cursorIni, "H7-47 disable hide_cursor with hooks active");
+
+		HCURSOR handCursor = LoadCursorW(nullptr, IDC_HAND);
+		HCURSOR crossCursor = LoadCursorW(nullptr, IDC_CROSS);
+		WNDCLASSEXW parentWc{};
+		parentWc.cbSize = sizeof(parentWc);
+		parentWc.lpfnWndProc = H747ParentWndProc;
+		parentWc.hInstance = GetModuleHandleW(nullptr);
+		parentWc.hCursor = handCursor;
+		parentWc.lpszClassName = L"DX12H747ParentCursorWnd";
+		RegisterClassExW(&parentWc);
+
+		WNDCLASSEXW childWc{};
+		childWc.cbSize = sizeof(childWc);
+		childWc.lpfnWndProc = DefWindowProcW;
+		childWc.hInstance = GetModuleHandleW(nullptr);
+		childWc.hCursor = crossCursor;
+		childWc.lpszClassName = L"DX12H747ChildCursorWnd";
+		RegisterClassExW(&childWc);
+
+		HWND parentHwnd = CreateWindowExW(
+			0, parentWc.lpszClassName, L"H747Parent", WS_OVERLAPPEDWINDOW,
+			0, 0, 128, 96, nullptr, nullptr, parentWc.hInstance, nullptr);
+		HWND childHwnd = CreateWindowExW(
+			0, childWc.lpszClassName, L"H747Child", WS_CHILD,
+			0, 0, 64, 48, parentHwnd, nullptr, childWc.hInstance, nullptr);
+		H7Require(parentHwnd != nullptr && childHwnd != nullptr, "H7-47 create parent and child windows");
+
+		// Case A: Parent handles WM_SETCURSOR (returns TRUE) -> child DefWindowProcW returns TRUE and does NOT overwrite cursor!
+		::SetCursor(handCursor);
+		gH747ParentSetCursorCount.store(0, std::memory_order_release);
+		gH747ParentHandleSetCursor.store(true, std::memory_order_release);
+		const LRESULT handledRet = DefWindowProcW(
+			childHwnd, WM_SETCURSOR, reinterpret_cast<WPARAM>(childHwnd), MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+		H7Require(handledRet == TRUE, "H7-47 WM_SETCURSOR forwarded to parent and returned parent's TRUE");
+		H7Require(gH747ParentSetCursorCount.load(std::memory_order_acquire) == 1,
+			"H7-47 parent received WM_SETCURSOR from child DefWindowProcW");
+		H7Require(DX12DeviceWindowHooks::TrackedCursor() == handCursor,
+			"H7-47 child did not override cursor after parent handled WM_SETCURSOR");
+
+		// Case B: Parent declines WM_SETCURSOR (returns FALSE) -> child HTCLIENT routes class cursor through ::SetCursor
+		gH747ParentHandleSetCursor.store(false, std::memory_order_release);
+		const LRESULT clientRet = DefWindowProcW(
+			childHwnd, WM_SETCURSOR, reinterpret_cast<WPARAM>(childHwnd), MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+		H7Require(clientRet == FALSE, "H7-47 HTCLIENT WM_SETCURSOR returns FALSE to match Win32/DX11 DefWindowProc");
+		H7Require(gH747ParentSetCursorCount.load(std::memory_order_acquire) == 2,
+			"H7-47 parent was still consulted before child HTCLIENT handling");
+		H7Require(DX12DeviceWindowHooks::TrackedCursor() == crossCursor,
+			"H7-47 child HTCLIENT class cursor routed through HookedSetCursor even when hide_cursor=0");
+
+		// Case C: Non-client hit test (HTCAPTION) still forwards to parent first!
+		gH747ParentHandleSetCursor.store(true, std::memory_order_release);
+		const LRESULT ncRet = DefWindowProcW(
+			childHwnd, WM_SETCURSOR, reinterpret_cast<WPARAM>(childHwnd), MAKELPARAM(HTCAPTION, WM_MOUSEMOVE));
+		H7Require(ncRet == TRUE && gH747ParentSetCursorCount.load(std::memory_order_acquire) == 3,
+			"H7-47 non-client WM_SETCURSOR also forwards to parent first");
+
+		DestroyWindow(childHwnd);
+		DestroyWindow(parentHwnd);
+		UnregisterClassW(childWc.lpszClassName, childWc.hInstance);
+		UnregisterClassW(parentWc.lpszClassName, parentWc.hInstance);
+	}
+
+	// 5. Upscaling ResizeBuffers failure rolls back upscaling state cleanly (no half-active upscaling)
+	{
+		H7GpuContext ctx(device);
+		ComPtr<IDXGIFactory4> wrappedFactory;
+		{
+			ComPtr<IDXGIFactory4> raw = factory;
+			void *ptr = raw.Detach();
+			H7Require(DX12Wrapper::WrapDXGIFactoryResult(__uuidof(IDXGIFactory4), &ptr), "H7-47 wrap DXGI factory");
+			wrappedFactory.Attach(static_cast<IDXGIFactory4 *>(ptr));
+		}
+
+		WNDCLASSEXW wc{};
+		wc.cbSize = sizeof(wc);
+		wc.lpfnWndProc = DefWindowProcW;
+		wc.hInstance = GetModuleHandleW(nullptr);
+		wc.lpszClassName = L"DX12H747UpscaleWnd";
+		RegisterClassExW(&wc);
+		HWND hwnd = CreateWindowExW(
+			0, wc.lpszClassName, L"H747Upscale", WS_OVERLAPPEDWINDOW,
+			0, 0, 128, 96, nullptr, nullptr, wc.hInstance, nullptr);
+		H7Require(hwnd != nullptr, "H7-47 create upscaling window");
+
+		const auto upIni = dir / L"upscale_rollback.ini";
+		WriteH7TextFile(upIni,
+			"[Device]\n"
+			"width = 128\n"
+			"height = 96\n"
+			"upscaling = 1\n"
+			"upscale_mode = 0\n");
+		LoadH7Ini(upIni, "H7-47 load upscaling ini");
+
+		DXGI_SWAP_CHAIN_DESC1 scDesc{};
+		scDesc.Width = 64;
+		scDesc.Height = 48;
+		scDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		scDesc.SampleDesc.Count = 1;
+		scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+		scDesc.BufferCount = 2;
+		scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+
+		ComPtr<IDXGISwapChain1> sc1;
+		H7CheckHr(wrappedFactory->CreateSwapChainForHwnd(
+			ctx.queue.Get(), hwnd, &scDesc, nullptr, nullptr, &sc1), "H7-47 create upscaling swapchain");
+
+		DXGI_SWAP_CHAIN_DESC1 activeDesc{};
+		H7CheckHr(sc1->GetDesc1(&activeDesc), "H7-47 GetDesc1 before rollback");
+		H7Require(activeDesc.Width == 64 && activeDesc.Height == 48,
+			"H7-47 upscaling active initially (64x48 fake vs 128x96 real)");
+
+		auto *nativeSc = reinterpret_cast<IDXGISwapChain *>(DX12Wrapper::Unwrap(sc1.Get()));
+		DX12RuntimeState::SetActiveSwapChain(nativeSc);
+
+		// Provoke invalid ResizeBuffers (exceeds D3D12 max texture dimension) -> must fail AND roll back upscaling state cleanly!
+		const HRESULT badHr = sc1->ResizeBuffers(2, 100000, 100000, DXGI_FORMAT_R8G8B8A8_UNORM, 0);
+		H7Require(FAILED(badHr), "H7-47 invalid upscaling ResizeBuffers returned failure HRESULT");
+
+		DXGI_SWAP_CHAIN_DESC1 rolledBackDesc{};
+		H7CheckHr(sc1->GetDesc1(&rolledBackDesc), "H7-47 GetDesc1 after rollback");
+		H7Require(rolledBackDesc.Width == 128 && rolledBackDesc.Height == 96,
+			"H7-47 failed upscaling ResizeBuffers rolled back mUpscalingActive so GetDesc1 returns real 128x96 swapchain");
+
+		ComPtr<ID3D12Resource> postRollbackBb0;
+		H7CheckHr(sc1->GetBuffer(0, IID_PPV_ARGS(&postRollbackBb0)), "H7-47 GetBuffer(0) after rollback");
+		H7Require(postRollbackBb0->GetDesc().Width == 128 && postRollbackBb0->GetDesc().Height == 96,
+			"H7-47 GetBuffer(0) after upscaling rollback returns real 128x96 backbuffer");
+		H7Require(!DX12DeviceConfig::IsFakeSwapChainActive(nativeSc),
+			"H7-47 failed upscaling ResizeBuffers cleared FakeSwapChainActive");
+
+		ComPtr<ID3D12Resource> fakeBb;
+		H7Require(!DX12DeviceConfig::AcquireFakeBackBuffer(nativeSc, 0, &fakeBb),
+			"H7-47 no stale fake backbuffers remain registered after rollback");
+		H7Require(DX12RuntimeState::AcquireCurrentBackBuffer(&fakeBb, DX12BackBufferSelect::Fake) &&
+			fakeBb->GetDesc().Width == 128 && fakeBb->GetDesc().Height == 96,
+			"H7-47 f_bb falls back cleanly to real 128x96 backbuffer after rollback");
+		fakeBb.Reset();
+
+		ctx.WaitIdle();
+		ctx.DumpDebugMessages();
+		H7Require(ctx.debugErrorCount == 0, "H7-47 upscaling rollback had 0 D3D12 debug errors");
+
+		postRollbackBb0.Reset();
+		DX12RuntimeState::SetActiveSwapChain(nullptr);
+		DXGIHookRuntime::ForgetSwapChain(nativeSc);
+		sc1.Reset();
+		DestroyWindow(hwnd);
+		UnregisterClassW(wc.lpszClassName, wc.hInstance);
+	}
+
+	ReloadEmptyH7Ini(dir);
+	DX12DeviceConfig::Reset();
+	DX12HotPathState::Update();
+	std::filesystem::remove_all(dir, ec);
+	std::printf("PASS parity-h7-47-system-device-lifecycle-parity\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -14247,6 +14544,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-46-ini-parser-and-include-parity") == 0) {
 		TestH746IniParserAndIncludeParity();
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-47-system-device-lifecycle-parity") == 0) {
+		TestH747SystemDeviceLifecycleParity(factory, device);
 		return true;
 	}
 	return false;
