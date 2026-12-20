@@ -7236,6 +7236,13 @@ float DX12BoundCbvOrUavProperty(ID3D12Device *device, ID3D12GraphicsCommandList 
 				return DX12ViewProperty(ref.texture->resource.Get(), ref.texture->desc.Format, property);
 			}
 			if (!ref.name.empty()) {
+				if (kind == migoto::BoundView::Cbv && property == migoto::ResourceProperty::Offset) {
+					const auto size = DX12ReadNamedResourceProperty(
+						device, list, session, ref.name, {}, migoto::ResourceProperty::ByteSize);
+					if (size && *size >= 0.0f)
+						return 0.0f;
+					return size.value_or(missingValue);
+				}
 				const auto named = DX12ReadNamedResourceProperty(device, list, session, ref.name, {}, property);
 				if (named)
 					return *named;

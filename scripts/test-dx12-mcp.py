@@ -1527,7 +1527,7 @@ def run(client, target, work):
     cb_resources = "\n[ResourceMask]\ntype=Buffer\nstride=4\nfilename=dispatch-mask.buf\n"
     cbv_replay = ("handling=skip\nif cs-cb0->size == 2304 && cs-cb1->offset == 512\n"
                   "cs-cb1=null\nif cs-cb1->size == -2 && cs-cb1->offset == -2\n"
-                  "cs-cb1=ResourceMask\nif cs-cb1->size == -1 && cs-cb1->offset == -1\n"
+                  "cs-cb1=ResourceMask\nif cs-cb1->size == 16 && cs-cb1->offset == 0\n"
                   "draw=from_caller\nendif\nendif\nendif")
     check_dispatch(dispatch_rules.replace("handling=skip", cbv_replay) + cb_resources, masked_output(masks), 1234)
     text_mask = "Case OK!xy:Z0123"
@@ -2875,8 +2875,8 @@ if __name__ == "__main__":
         workload = work / ("analysis_options_workload.exe" if args.analysis_options_only else args.workload.name)
         shutil.copyfile(args.dll, work / "d3d12.dll")
         shutil.copyfile(args.workload, workload)
-        if args.analysis_options_only:
-            # The buffer-dump fixture compiles a cs_6_0 CustomShader in the proxy process.
+        if args.analysis_options_only or not (args.hunting_hud_only or args.submit_wake_only or args.enhanced_frame_rtv_only):
+            # CustomShader compute fixtures compile cs_6_0 in the proxy process.
             dxc = Path(__file__).resolve().parents[1] / "third_party" / "dxc"
             for dependency in ("dxcompiler.dll", "dxil.dll"):
                 shutil.copyfile(dxc / dependency, work / dependency)
@@ -2964,3 +2964,6 @@ if __name__ == "__main__":
                     target.kill()
                 target.wait(timeout=10)
                 client.close()
+                long_set = work / "Set B"
+                if long_set.exists():
+                    shutil.rmtree("\\\\?\\" + str(long_set.resolve()), ignore_errors=True)
