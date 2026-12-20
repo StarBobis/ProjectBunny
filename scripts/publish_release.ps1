@@ -281,6 +281,36 @@ Write-Host "===== Publishing $tag to $releaseRepoUrl =====" -ForegroundColor Cya
 # the version never requires touching this switch.
 $releaseBody = "ProjectBunny $tag - DirectX 11 + DirectX 12, Release x64."
 switch ($tag) {
+    'v1.3.46' {
+        $releaseBody = @'
+## DX12 显存管理、PreSkin 身份隔离与全链路 CPU 热路径优化（PR #28 / #29 / #30）
+
+合并并审核加固 PR #28、PR #29、PR #30 与 DX11 帧分析日志修复，覆盖显存自动回收、PreSkin `vb0` 生产者隔离与全链路录制热路径优化：
+
+- **显存 LRU 自动回收与超大 DDS 保护（PR #28）**：
+  - 按最近使用帧号对可回收静态文件纹理与辅助 GPU 缓存池（持久拷贝缓冲池、纹理副本复用池、PreSkin 输出扩容缓存）执行自动 LRU 回收（1.5 GiB 软上限或 DXGI 预算压力触发），被淘汰的文件纹理在下次绑定时按需透明重载。
+  - 对宽高超过 4096 像素且带完整 mip 链的非数组 `Texture2D` DDS 文件自动跳过超出 4096 像素的顶部 mip 级（如 8K→4K），修复 `TYPELESS` 图像缓冲双重分配问题。
+- **PreSkin `vb0` 生产者身份隔离与命名空间活跃门控（PR #29）**：
+  - 新增 `[TextureOverride*]` 的 `match_preskin_output`，按当前 `vb0` 对应的原生 PreSkin 输出生产者标签精准筛选绘制，并结合同命名空间近期 PreSkin 活跃状态保护绘制段，避免仅靠元数据哈希的 IB 覆盖误匹配到其他角色或场景网格。
+- **Wave 1–12 CPU 热路径优化栈（PR #30）**：
+  - 无锁描述符影子页读取、稀疏 `CopyDescriptors` 批量拷贝、32B `GpuVa` 线程本地缓存与紧凑原生调色板槽位存储。
+  - 零分配命令录制句柄、IA/根表快路径、`FastIniParams` 不可变快照与按键空闲索引优化。
+  - `IndependentDrawCache` 独立绘制缓存、零分配直接绘制批处理、PreSkin 活跃段世代快照与无镜像 DirectDraw 路径。
+- **DX11 修复**：
+  - 隔离辅助立即上下文，防止次级上下文在帧分析期间误截断主 `log.txt`。
+
+## 审核修复与加固
+
+- **显存与生命周期安全**：移除 `QueryProcessLocalVram` 静态 DXGI 适配器缓存避免 `DLL_PROCESS_DETACH` 持加载器锁释放；`IndependentDrawCache` 缓存的贴图视图降级为 `weak_ptr` 并在单次绘制后释放瞬态强引用，防止 TLS 缓存钉死显存阻止 LRU 回收；引入独立 `DX12VramEvictionVersion()` 避免破坏 `DX12PipelineLifetime` 环票据不变量；为持 COM 对象的 TLS 缓存补齐进程退出保护与 `WaitForHeapReaders` 死线程/卸载保护。
+- **正确性与并发修复**：修复 `MigotoCommandVmUtils` 保持 DX11 C++17 兼容并以不可变快照隔离 F10 重载数据竞争；修复 `MigotoKeyBindingUtils` 条件由 `0→1` 翻转时长按按键误触发伪按压边沿及 `cycleConditions` 遗漏问题；修复 `MASK_DISPATCH_WORK` 与 `TryForwardNoopDispatch` 遗漏 `FLAG_DUMP_USAGE` 导致 `dump_usage = 1` 下计算 UAV `ShaderUsage.txt` 漏记问题；修复非紧凑描述符覆盖/拷贝遗留陈旧紧凑槽、PreSkin 扩容标签在非原生重注册时被清零以及若干热路径门控与缓存失效缺口。
+- **文档更新**：同步更新 VitePress 2 使用文档（`match_preskin_output`、超大 DDS 顶层 mip 跳过与自动显存 LRU 回收）。
+
+## 验证
+
+- DX11 Release x64 C++17 全量 CTest **20/20** 通过，DX12 Release x64 C++20 全量 CTest **135/135** 通过（合计 **155/155**，含 WARP + D3D12 Debug Layer 0 报错及新增 VRAM LRU、PreSkin `vb0` 标签传播、独立绘制缓存、按键条件边沿与 `FastIniParams` 重载隔离专项回归），VitePress 2 文档构建通过。
+- 目标游戏与真实硬件显卡下的实机帧率、显存占用与复杂多 Mod 组合尚待目标环境实测验证。
+'@
+    }
     'v1.3.45' {
         $releaseBody = @'
 ## DX12 全子系统与 DX11 语义深度对齐（H1–H5b）
