@@ -88,7 +88,7 @@ void DX12ModStoreCachedPreSkinningUavMatch(
 	const DX12PreSkinDispatchOverride *dispatchOverride = nullptr);
 
 #include "ModState/DX12ModIaReplacement.h"
-inline constexpr size_t kIndependentIndexedDrawRangeWords = 32; // 2048-bit bloom filter
+inline constexpr size_t kIndependentIndexedDrawRangeWords = 128; // 8192-bit 2-hash bloom filter
 inline std::atomic<bool> gHasIndependentIndexedDrawRanges{false};
 inline std::array<std::atomic<UINT64>, kIndependentIndexedDrawRangeWords> gIndependentIndexedDrawRanges{};
 inline UINT DX12IndependentIndexedDrawRangeSlot(UINT first, UINT count)
@@ -97,17 +97,30 @@ inline UINT DX12IndependentIndexedDrawRangeSlot(UINT first, UINT count)
 	hash ^= hash >> 13;
 	return hash & (static_cast<UINT>(kIndependentIndexedDrawRangeWords * 64u) - 1u);
 }
+inline UINT DX12IndependentIndexedDrawRangeSlot2(UINT /*first*/, UINT count)
+{
+	UINT hash = (count * 0xc2b2ae35u) ^ 0x27d4eb2fu;
+	hash ^= hash >> 16;
+	hash *= 0x85ebca6bu;
+	hash ^= hash >> 13;
+	return hash & (static_cast<UINT>(kIndependentIndexedDrawRangeWords * 64u) - 1u);
+}
 inline bool DX12ModMayHaveIndependentIndexedDraw(UINT first, UINT count)
 {
 	if (!gHasIndependentIndexedDrawRanges.load(std::memory_order_relaxed))
 		return false;
-	const UINT slot = DX12IndependentIndexedDrawRangeSlot(first, count);
-	return (gIndependentIndexedDrawRanges[slot >> 6].load(std::memory_order_relaxed) &
-		(UINT64{1} << (slot & 63u))) != 0;
+	const UINT slot1 = DX12IndependentIndexedDrawRangeSlot(first, count);
+	if ((gIndependentIndexedDrawRanges[slot1 >> 6].load(std::memory_order_relaxed) &
+			(UINT64{1} << (slot1 & 63u))) == 0)
+		return false;
+	const UINT slot2 = DX12IndependentIndexedDrawRangeSlot2(first, count);
+	return (gIndependentIndexedDrawRanges[slot2 >> 6].load(std::memory_order_relaxed) &
+		(UINT64{1} << (slot2 & 63u))) != 0;
 }
 bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 	const DX12SimulateContext &runtime, const DrawCallParameters &call,
-	std::optional<DX12ModIaReplacement> &replacement);
+	DX12ModIaReplacement *&replacementOut);
+void DX12ModReleaseIndependentDrawTransientRefs();
 bool DX12ModPrepareAutoCheckDrawReplacement(ID3D12GraphicsCommandList *list,
 	const DX12SimulateContext &runtime, const DrawCallParameters &call,
 	DX12ModIaReplacement *replacement, DX12IaHashState *outIa = nullptr);
@@ -146,7 +159,8 @@ bool DX12ModPrepareDirectDrawGroup(ID3D12GraphicsCommandList *commandList,
 bool DX12ModPrepareDirectDrawRun(ID3D12GraphicsCommandList *commandList,
 	const DX12ModIaReplacement &base, size_t first, size_t count, DX12OrderedDrawBatch &batch);
 bool DX12ModPrepareDirectSinglePatchSet(ID3D12GraphicsCommandList *commandList,
-	const std::vector<DX12ModIaReplacement::DrawSrvTablePatch> &patches, DX12OrderedDrawBatch &batch);
+	const std::vector<DX12ModIaReplacement::DrawSrvTablePatch> &patches, DX12OrderedDrawBatch &batch,
+	ID3D12PipelineState *pipelineOverride = nullptr);
 bool DX12ModPrepareDirectOrderedDraw(ID3D12GraphicsCommandList *commandList,
 	const DX12ModIaReplacement &base, const DX12ModIaReplacement::DrawCall &draw, DX12OrderedDrawBatch &batch);
 bool DX12ModPrepareDeferredSrvBatch(ID3D12GraphicsCommandList *commandList,
@@ -156,6 +170,26 @@ void DX12ModBindOrderedDrawBatch(ID3D12GraphicsCommandList *commandList,
 	const DX12OrderedDrawBatch &batch, size_t drawIndex);
 void DX12ModRestoreOrderedDrawBatch(ID3D12GraphicsCommandList *commandList,
 	const DX12OrderedDrawBatch &batch);
+namespace DX12PerfDiag {
+	inline std::atomic<UINT64> directBatches{0};
+	inline std::atomic<UINT64> directDerivedBatches{0};
+	inline std::atomic<UINT64> directScopedAttempts{0};
+	inline std::atomic<UINT64> directScopedSuccess{0};
+	inline std::atomic<UINT64> legacyOrderedCalls{0};
+	inline std::atomic<UINT64> indepCacheHits{0};
+	inline std::atomic<UINT64> indepCacheStores{0};
+	inline std::atomic<UINT64> indepCacheValidFails{0};
+	inline std::atomic<UINT64> indepCacheRebindFails{0};
+	inline std::atomic<UINT64> indepCacheBlocked{0};
+	inline std::atomic<UINT64> indepCacheOuterSkip{0};
+	inline std::atomic<UINT64> indepCacheLastBlockLine{0};
+	inline std::atomic<UINT64> indepCacheLastSkipMask{0};
+	inline std::atomic<UINT64> variantBuildFailHr{0};
+	inline std::atomic<UINT64> variantBuildFailStage{0};
+	inline std::atomic<UINT64> variantBuildFailReg{0};
+	inline std::atomic<UINT64> variantBuildFailTypeDim{0};
+}
+std::string DX12ModDirectDrawDiagJson(bool reset);
 bool DX12ModHasAnyDirectIaTextureOverrideCandidate(
 	const DX12IaHashState &iaState,
 	const DX12IaHashTargetPlan &targetPlan,
@@ -532,6 +566,7 @@ UINT64 DX12GetBufferContentGenerationForResource(ID3D12Resource *resource);
 void DX12InvalidateBufferContentRange(
 	ID3D12Resource *resource, UINT64 offset, UINT64 size);
 void DX12InvalidateBufferContent(ID3D12Resource *resource);
+bool DX12HasAnyCachedBufferContent();
 bool DX12CacheTextureHash(
 	ID3D12Resource *resource, uint32_t hash, const D3D12_RESOURCE_DESC *desc, const char *source);
 bool DX12TryGetTextureHash(ID3D12Resource *resource, uint32_t *hash);
@@ -673,6 +708,12 @@ bool DX12StaticTextureReplacementAllDescriptorOverridesStatic();
 // read costs a recomputation and never a wrong result.
 inline std::atomic<int> gHasStaticTextureReplacements{0};
 inline std::atomic<int> gHasStaticIaReplacements{0};
+inline std::atomic<bool> gHasAnyPreSkinIaRedirectTargets{false};
+inline std::atomic<UINT64> gPreSkinRedirectMinVa{UINT64_MAX};
+inline std::atomic<UINT64> gPreSkinRedirectMaxVa{0};
+inline std::atomic<UINT64> gPreSkinRedirectPageBloom{0};
+inline std::atomic<bool> gPreSkinRedirectHasUnbounded{false};
+inline std::atomic<UINT32> gPreSkinRedirectBoundsSeq{0};
 inline std::atomic<int> gHasCreationResourceOverrides{0};
 inline std::atomic<int> gHasDenyCpuReadOverrides{0};
 inline std::atomic<int> gHasExpandRegionCopyOverrides{0};
@@ -737,6 +778,8 @@ uint32_t DX12ComputeDescriptorHuntHash(
 UINT64 DX12GetRootSignatureRegistrationGeneration(ID3D12RootSignature *rootSignature);
 bool DX12GetRootSignatureSummary(
 	ID3D12RootSignature *rootSignature, DX12RootSignatureSummary *summary);
+std::shared_ptr<const DX12RootSignatureSummary> DX12GetRootSignatureSummaryShared(
+	ID3D12RootSignature *rootSignature);
 bool DX12GetPsoRootSignature(UINT64 psoIndex, ID3D12RootSignature **rootSignature);
 void DX12GetResourceMetadataSnapshot(
 	std::vector<DX12RootSignatureSummary> *rootSignatures,

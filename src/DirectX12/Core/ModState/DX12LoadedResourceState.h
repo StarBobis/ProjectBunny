@@ -97,7 +97,6 @@ public:
 		if (ref.load(std::memory_order_relaxed) != present)
 			ref.store(present, std::memory_order_relaxed);
 	}
-
 	UINT64 ReadLastUsedPresent() const noexcept
 	{
 		return std::atomic_ref<UINT64>(lastUsedPresent).load(std::memory_order_relaxed);

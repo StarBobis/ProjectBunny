@@ -1756,8 +1756,8 @@ static bool LowerSectionLess(const std::wstring &lhs, const std::wstring &rhs)
 {
 	const size_t shared = lhs.size() < rhs.size() ? lhs.size() : rhs.size();
 	for (size_t index = 0; index < shared; ++index) {
-		const wchar_t left = static_cast<wchar_t>(std::towlower(lhs[index]));
-		const wchar_t right = static_cast<wchar_t>(std::towlower(rhs[index]));
+		const wchar_t left = MigotoIniCommandListUtils::ToLowerChar(lhs[index]);
+		const wchar_t right = MigotoIniCommandListUtils::ToLowerChar(rhs[index]);
 		if (left != right)
 			return left < right;
 	}

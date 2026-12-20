@@ -678,6 +678,22 @@ class DeviceWrapper
 			D3D12_DESCRIPTOR_HEAP_TYPE DescriptorHeapType) override
 		{
 			DX12_PROF_CREATE_SCOPE(DeviceQueryDescriptorWrapper, Original);
+			// Descriptor increments are immutable for the lifetime of a
+			// device, so resolve each heap type through the driver once and
+			// serve every later call from the per-device cache.
+			const UINT typeIndex = static_cast<UINT>(DescriptorHeapType);
+			if (typeIndex < D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES) {
+				const UINT cached = mDescriptorIncrementCache[typeIndex]
+					.load(std::memory_order_relaxed);
+				if (cached)
+					return cached;
+				const UINT increment =
+					mDevice->GetDescriptorHandleIncrementSize(DescriptorHeapType);
+				if (increment)
+					mDescriptorIncrementCache[typeIndex]
+						.store(increment, std::memory_order_relaxed);
+				return increment;
+			}
 			return mDevice->GetDescriptorHandleIncrementSize(DescriptorHeapType);
 		}
 
@@ -728,9 +744,12 @@ class DeviceWrapper
 			D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor) override
 		{
 			ID3D12Resource *resource = nullptr;
+			const ResourceRecord *resourceRecord = nullptr;
 			{
 				DX12_PROF_CREATE_SCOPE(DescriptorSrvWrapper, Prepare);
-				resource = DX12WrapperRuntimeUtils::UnwrapResource(pResource);
+				resourceRecord = ResourceWrapper::TryGetRecord(pResource, &resource);
+				if (!resourceRecord)
+					resource = DX12WrapperRuntimeUtils::UnwrapResource(pResource);
 			}
 			const bool record = DX12StageGates::DescriptorWriteWork(
 				DX12StageGates::Gate::DescriptorSrv, DX12StageGates::Gate::MirrorSrv);
@@ -744,8 +763,8 @@ class DeviceWrapper
 			}
 			if (record || DX12StageGates::Enabled(DX12StageGates::Gate::NativePaletteViews)) {
 				DX12_PROF_CREATE_SCOPE(DescriptorSrvWrapper, Record);
-				DX12ResourceTrackerHookRuntime::RecordCreatedShaderResourceView(
-					mDevice, resource, pDesc, DestDescriptor);
+				DX12RecordCreatedShaderResourceViewFast(
+					mDevice, resource, resourceRecord, pDesc, DestDescriptor);
 			}
 		}
 
@@ -755,13 +774,19 @@ class DeviceWrapper
 			D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor) override
 		{
 			ID3D12Resource *resource = nullptr;
+			const ResourceRecord *resourceRecord = nullptr;
 			ID3D12Resource *counterResource = nullptr;
+			const ResourceRecord *counterRecord = nullptr;
 			D3D12_UNORDERED_ACCESS_VIEW_DESC adjustedDesc = {};
 			const D3D12_UNORDERED_ACCESS_VIEW_DESC *descToUse = pDesc;
 			{
 				DX12_PROF_CREATE_SCOPE(DescriptorUavWrapper, Prepare);
-				resource = DX12WrapperRuntimeUtils::UnwrapResource(pResource);
-				counterResource = DX12WrapperRuntimeUtils::UnwrapResource(pCounterResource);
+				resourceRecord = ResourceWrapper::TryGetRecord(pResource, &resource);
+				if (!resourceRecord)
+					resource = DX12WrapperRuntimeUtils::UnwrapResource(pResource);
+				counterRecord = ResourceWrapper::TryGetRecord(pCounterResource, &counterResource);
+				if (!counterRecord)
+					counterResource = DX12WrapperRuntimeUtils::UnwrapResource(pCounterResource);
 				if (DX12StageGates::Enabled(DX12StageGates::Gate::ModPreskinApply))
 					descToUse = DX12ResourceTrackerHookRuntime::PrepareUavDesc(
 						resource, pDesc, &adjustedDesc, "CreateUnorderedAccessView");
@@ -773,8 +798,8 @@ class DeviceWrapper
 			if (DX12StageGates::DescriptorWriteWork(DX12StageGates::Gate::DescriptorUav, DX12StageGates::Gate::MirrorUav) ||
 				DX12StageGates::Enabled(DX12StageGates::Gate::NativePaletteViews)) {
 				DX12_PROF_CREATE_SCOPE(DescriptorUavWrapper, Record);
-				DX12ResourceTrackerHookRuntime::RecordCreatedUnorderedAccessView(
-					mDevice, resource, counterResource, descToUse, DestDescriptor);
+				DX12RecordCreatedUnorderedAccessViewFast(
+					mDevice, resource, resourceRecord, counterResource, counterRecord, descToUse, DestDescriptor);
 			}
 		}
 
@@ -861,7 +886,7 @@ class DeviceWrapper
 			}
 			const bool palette = DX12ResourceTrackingPolicyUtils::RecordsNativePaletteCopy(DescriptorHeapsType);
 			if (palette || DX12ResourceTrackingPolicyUtils::NeedsDescriptorCopyTracking(DescriptorHeapsType)) {
-				DX12DiagProf::Scope record(palette ? "Create.CopyDescriptorsWrapper.NativePalette" :
+				DX12DiagProf::LazyScope record(palette ? "Create.CopyDescriptorsWrapper.NativePalette" :
 					"Create.CopyDescriptorsWrapper.Record");
 				DX12SubmitWakeTrace::CpuScope trace(palette ? DX12SubmitWakeTrace::CpuStage::PaletteCopy :
 					DX12SubmitWakeTrace::CpuStage::DescriptorCopyRecord);
@@ -892,7 +917,7 @@ class DeviceWrapper
 			if (NumDescriptors &&
 					DestDescriptorRangeStart.ptr != SrcDescriptorRangeStart.ptr &&
 					(palette || DX12ResourceTrackingPolicyUtils::NeedsDescriptorCopyTracking(DescriptorHeapsType, true))) {
-				DX12DiagProf::Scope record(palette ? "Create.CopyDescriptorsSimpleWrapper.NativePalette" :
+				DX12DiagProf::LazyScope record(palette ? "Create.CopyDescriptorsSimpleWrapper.NativePalette" :
 					"Create.CopyDescriptorsSimpleWrapper.Record");
 				DX12SubmitWakeTrace::CpuScope trace(palette ? DX12SubmitWakeTrace::CpuStage::PaletteCopySimple :
 					DX12SubmitWakeTrace::CpuStage::DescriptorCopySimpleRecord);
@@ -2338,6 +2363,7 @@ class DeviceWrapper
 	public:
 		std::atomic<long> mRefCount{1};
 		ID3D12Device *mDevice = nullptr;
+		std::atomic<UINT> mDescriptorIncrementCache[D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES]{};
 	};
 
 	class CompatibilityDeviceWrapper final : public ID3D12CompatibilityDevice, public WrapperBase

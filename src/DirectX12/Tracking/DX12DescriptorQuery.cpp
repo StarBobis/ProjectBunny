@@ -14,10 +14,36 @@
 
 
 static void CompleteDescriptorSummaryResourceInfo(
-	DX12DescriptorSummary *summary, bool resourceLockHeld, UINT64 *generation = nullptr)
+	DX12DescriptorSummary *summary, bool resourceLockHeld, UINT64 *generation = nullptr,
+	bool needCurrentState = true)
 {
 	if (!summary || !summary->resource)
 		return;
+
+	if (!resourceLockHeld && !needCurrentState) {
+		D3D12_RESOURCE_DESC desc{};
+		UINT64 gpuVa = 0;
+		UINT heapType = 0;
+		bool hasHeapType = false;
+		UINT64 gen = 0;
+		if (DX12LookupTrackedResourceFast(
+				summary->resource, &desc, &gpuVa, &heapType, &hasHeapType, &gen)) {
+			if (generation)
+				*generation = gen;
+			if (!summary->hasResourceDesc) {
+				summary->resourceDesc = desc;
+				summary->hasResourceDesc = true;
+				if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+					summary->gpuVirtualAddress == 0)
+					summary->gpuVirtualAddress = gpuVa;
+			}
+			if (!summary->hasResourceHeapType && hasHeapType) {
+				summary->resourceHeapType = heapType;
+				summary->hasResourceHeapType = true;
+			}
+		}
+		return;
+	}
 
 	if (!resourceLockHeld)
 		AcquireSRWLockShared(&gResourceLock);
@@ -199,8 +225,11 @@ static void FillDescriptorSummary(
 // Returns 0 when the record cannot be hashed deterministically (no resource,
 // no view desc, CBV with unresolved buffer info); the draw path then
 // recomputes as before.
-uint32_t DX12ComputeDescriptorHuntHash(
-	ID3D12Device *device, const DescriptorRecord &record, UINT64 *resourceGeneration)
+uint32_t DX12ComputeDescriptorHuntHashWithRecord(
+	ID3D12Device *device,
+	const DescriptorRecord &record,
+	const ResourceRecord *knownResource,
+	UINT64 *resourceGeneration)
 {
 	if (resourceGeneration)
 		*resourceGeneration = 0;
@@ -208,16 +237,43 @@ uint32_t DX12ComputeDescriptorHuntHash(
 		return 0;
 	DX12DescriptorSummary summary = {};
 	FillDescriptorSummary(&summary, record, false, false, false);
-	CompleteDescriptorSummaryResourceInfo(&summary, false, resourceGeneration);
+	if (knownResource) {
+		const UINT64 wrappedGen = std::atomic_ref<UINT64>(
+			const_cast<UINT64 &>(knownResource->identityGeneration))
+			.load(std::memory_order_acquire);
+		if (wrappedGen) {
+			if (resourceGeneration)
+				*resourceGeneration = wrappedGen;
+			if (!summary.hasResourceDesc) {
+				summary.resourceDesc = knownResource->desc;
+				summary.hasResourceDesc = true;
+				if (knownResource->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+					summary.gpuVirtualAddress == 0)
+					summary.gpuVirtualAddress = knownResource->gpuVirtualAddress;
+			}
+			if (!summary.hasResourceHeapType && knownResource->hasHeapType) {
+				summary.resourceHeapType = static_cast<UINT>(knownResource->heapType);
+				summary.hasResourceHeapType = true;
+			}
+			return record.hasDesc ? DX12TextureHashUtils::DescriptorHuntHash(device, summary) : 0;
+		}
+	}
+	CompleteDescriptorSummaryResourceInfo(&summary, false, resourceGeneration, false);
 	if (resourceGeneration && !*resourceGeneration) {
 		// The game can create a view before the worker registers its resource.
 		// Resolve its identity before saving the descriptor or a later capture
 		// cannot distinguish it from another resource at the same address.
 		DX12ResourceCollectQueue::WaitForSubmittedSequence(
 			DX12ResourceCollectQueue::LastSubmittedSequence(), "DescriptorResourceIdentity");
-		CompleteDescriptorSummaryResourceInfo(&summary, false, resourceGeneration);
+		CompleteDescriptorSummaryResourceInfo(&summary, false, resourceGeneration, false);
 	}
 	return record.hasDesc ? DX12TextureHashUtils::DescriptorHuntHash(device, summary) : 0;
+}
+
+uint32_t DX12ComputeDescriptorHuntHash(
+	ID3D12Device *device, const DescriptorRecord &record, UINT64 *resourceGeneration)
+{
+	return DX12ComputeDescriptorHuntHashWithRecord(device, record, nullptr, resourceGeneration);
 }
 
 struct MetadataSnapshotCache
@@ -361,6 +417,23 @@ static void BuildResourceMetadataSnapshot(
 					DX12DescriptorSlotArrayUtils::CopyRecordValueForSlot(
 						&heapDescriptors.back(), value, value.cpuHandle);
 					heapDescriptorHandles.insert(value.cpuHandle);
+				});
+		}
+		if (heap.hasCompactNativePalette.load(std::memory_order_acquire)) {
+			const SIZE_T baseCpu = heap.cpuStart;
+			const UINT stride = heap.increment;
+			heap.compactNativePaletteSlots.ForEachOccupied(
+				[&heapDescriptors, &heapDescriptorHandles, baseCpu, stride](
+					uint32_t slot,
+					const DX12ChunkedDescriptorStore<NativePaletteBufferRecord>::PackedSlot &packed) {
+					const SIZE_T handle = baseCpu + static_cast<SIZE_T>(slot) * stride;
+					if (heapDescriptorHandles.contains(handle))
+						return;
+					DescriptorRecord unpacked;
+					DX12ChunkedDescriptorStore<NativePaletteBufferRecord>::UnpackToDescriptorRecord(
+						packed, handle, &unpacked);
+					heapDescriptors.push_back(std::move(unpacked));
+					heapDescriptorHandles.insert(handle);
 				});
 		}
 		for (UINT slot = 0; slot < heap.occupied.size() && slot < heap.slots.size(); ++slot) {
@@ -646,40 +719,310 @@ bool DX12FindDescriptorSummaryByCpuHandleLight(
 	return false;
 }
 
+namespace {
+struct NativePaletteSlotPod
+{
+	bool valid = false;
+	UINT kindId = 0;
+	SIZE_T cpuHandle = 0;
+	uint32_t descriptorHuntHash = 0;
+	ID3D12Resource *resource = nullptr;
+	UINT64 viewResourceGeneration = 0;
+	ID3D12Resource *counterResource = nullptr;
+	D3D12_RESOURCE_DESC resourceDesc = {};
+	bool hasResourceDesc = false;
+	UINT resourceHeapType = 0;
+	bool hasResourceHeapType = false;
+	UINT64 gpuVirtualAddress = 0;
+	UINT64 resourceOffset = 0;
+	UINT64 viewSize = 0;
+	D3D12_RESOURCE_STATES currentState = D3D12_RESOURCE_STATE_COMMON;
+	bool hasCurrentState = false;
+	bool stateTrackedByBarrier = false;
+	bool hasDesc = false;
+	DX12DescriptorViewPayload payload;
+};
+
+static std::string_view DescriptorKindNameFromId(UINT kindId)
+{
+	switch (kindId) {
+	case DescriptorKind::CBV_ID: return DescriptorKind::CBV;
+	case DescriptorKind::SRV_ID: return DescriptorKind::SRV;
+	case DescriptorKind::UAV_ID: return DescriptorKind::UAV;
+	case DescriptorKind::RTV_ID: return DescriptorKind::RTV;
+	case DescriptorKind::DSV_ID: return DescriptorKind::DSV;
+	case DescriptorKind::Sampler_ID: return DescriptorKind::Sampler;
+	default: return {};
+	}
+}
+
+static void ExtractNativePaletteSlotPod(
+	const DescriptorRecord &src, UINT expectedKindId, NativePaletteSlotPod *out)
+{
+	out->valid = false;
+	if (src.staticReplacement.get() != nullptr)
+		return;
+	const UINT kindId = src.kindId;
+	if (expectedKindId != 0 && kindId != expectedKindId)
+		return;
+	if (!src.resource || !src.viewResourceGeneration)
+		return;
+	out->valid = true;
+	out->kindId = kindId;
+	out->cpuHandle = src.cpuHandle;
+	out->descriptorHuntHash = src.descriptorHuntHash;
+	out->resource = src.resource;
+	out->viewResourceGeneration = src.viewResourceGeneration;
+	out->counterResource = src.counterResource;
+	out->hasResourceDesc = src.hasResourceDesc;
+	if (out->hasResourceDesc)
+		out->resourceDesc = src.resourceDesc;
+	out->resourceHeapType = src.resourceHeapType;
+	out->hasResourceHeapType = src.hasResourceHeapType;
+	out->gpuVirtualAddress = src.gpuVirtualAddress;
+	out->resourceOffset = src.resourceOffset;
+	out->viewSize = src.viewSize;
+	out->currentState = src.currentState;
+	out->hasCurrentState = src.hasCurrentState;
+	out->stateTrackedByBarrier = src.stateTrackedByBarrier;
+	out->hasDesc = src.hasDesc;
+	if (kindId == DescriptorKind::CBV_ID) {
+		out->payload.cbv = src.cbv;
+	} else if (kindId == DescriptorKind::SRV_ID && out->hasDesc) {
+		out->payload.srv = src.srv;
+	} else if (kindId == DescriptorKind::UAV_ID && out->hasDesc) {
+		out->payload.uav = src.uav;
+	} else if (kindId == DescriptorKind::RTV_ID && out->hasDesc) {
+		out->payload.rtv = src.rtv;
+	} else if (kindId == DescriptorKind::DSV_ID && out->hasDesc) {
+		out->payload.dsv = src.dsv;
+	}
+}
+}
+
+bool DX12FindNativePaletteViewInHeap(
+	DescriptorHeapRecord *heapRecord, UINT slot, SIZE_T cpuHandle,
+	UINT expectedKindId, DX12DescriptorSummary *summary)
+{
+	if (!heapRecord || !summary || slot >= heapRecord->desc.NumDescriptors ||
+		!heapRecord->stateLocks || !heapRecord->stateLocks->IsActive())
+		return false;
+
+	NativePaletteSlotPod pod{};
+	bool readOk = false;
+	if (!heapRecord->IsMaterialized() &&
+		!DX12ResourceTrackingPolicyUtils::NeedsSerializedDescriptorAccess() &&
+		DX12DescriptorHeapStateUtils::NeedsSlotIdentity(heapRecord)) {
+		const auto *chunk = heapRecord->chunkedSlots.ChunkForSlot(slot);
+		if (!chunk) {
+			if (!heapRecord->IsMaterialized() &&
+				!heapRecord->hasCompactNativePalette.load(std::memory_order_acquire))
+				return false;
+		} else {
+			const uint32_t off = slot & (DX12ChunkedDescriptorStore<DescriptorRecord>::ChunkSlots - 1);
+			for (UINT attempt = 0; attempt < 4; ++attempt) {
+				DescriptorHeapRecord::StateLocks::SlotIdentity before;
+				if (!heapRecord->stateLocks->ObserveSlotIdentity(slot, &before))
+					break;
+				const bool occupied = chunk->occupied[off] != 0;
+				if (occupied)
+					ExtractNativePaletteSlotPod(chunk->values[off], expectedKindId, &pod);
+				else
+					pod.valid = false;
+				DescriptorHeapRecord::StateLocks::SlotIdentity after;
+				if (heapRecord->stateLocks->ObserveSlotIdentity(slot, &after) &&
+					before.version == after.version) {
+					if (!occupied || !pod.valid) {
+						if (!occupied && heapRecord->hasCompactNativePalette.load(std::memory_order_acquire))
+							break;
+						return false;
+					}
+					readOk = true;
+					break;
+				}
+			}
+			if (!readOk && !heapRecord->hasCompactNativePalette.load(std::memory_order_acquire))
+				return false;
+		}
+	}
+
+	if (!readOk && heapRecord->hasCompactNativePalette.load(std::memory_order_acquire)) {
+		DX12ChunkedDescriptorStore<NativePaletteBufferRecord>::PackedSlot packed{};
+		if (heapRecord->TryReadCompactNativePaletteLockFree(slot, &packed)) {
+			const bool isUav =
+				(packed.flagsAndKind & DX12ChunkedDescriptorStore<NativePaletteBufferRecord>::kFlagIsUav) != 0;
+			const UINT kindId = isUav ? DescriptorKind::UAV_ID : DescriptorKind::SRV_ID;
+			if (expectedKindId == 0 || kindId == expectedKindId) {
+				const bool isRaw =
+					(packed.flagsAndKind & DX12ChunkedDescriptorStore<NativePaletteBufferRecord>::kFlagRaw) != 0;
+				pod.valid = true;
+				pod.kindId = kindId;
+				pod.cpuHandle = cpuHandle;
+				pod.descriptorHuntHash = packed.descriptorHuntHash;
+				pod.resource = packed.resource;
+				pod.viewResourceGeneration = packed.viewResourceGeneration;
+				pod.resourceOffset = packed.resourceOffset;
+				pod.viewSize = packed.viewSize;
+				pod.hasDesc = true;
+				if (isUav) {
+					pod.payload.uav = {};
+					pod.payload.uav.Format = static_cast<DXGI_FORMAT>(packed.viewFormat);
+					pod.payload.uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+					pod.payload.uav.Buffer.FirstElement = packed.firstElement;
+					pod.payload.uav.Buffer.NumElements = packed.numElements;
+					pod.payload.uav.Buffer.StructureByteStride = packed.structureByteStride;
+					pod.payload.uav.Buffer.Flags = isRaw ? D3D12_BUFFER_UAV_FLAG_RAW : D3D12_BUFFER_UAV_FLAG_NONE;
+				} else {
+					pod.payload.srv = {};
+					pod.payload.srv.Format = static_cast<DXGI_FORMAT>(packed.viewFormat);
+					pod.payload.srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+					pod.payload.srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+					pod.payload.srv.Buffer.FirstElement = packed.firstElement;
+					pod.payload.srv.Buffer.NumElements = packed.numElements;
+					pod.payload.srv.Buffer.StructureByteStride = packed.structureByteStride;
+					pod.payload.srv.Buffer.Flags = isRaw ? D3D12_BUFFER_SRV_FLAG_RAW : D3D12_BUFFER_SRV_FLAG_NONE;
+				}
+				readOk = true;
+			}
+		}
+	}
+
+	if (!readOk) {
+		SRWLOCK *lock = heapRecord->stateLocks->LockForSlot(slot);
+		if (!lock)
+			return false;
+		DX12_LOCK_ACQUIRE_SHARED(lock, "Lock.Desc.HeapShared");
+		if (heapRecord->stateLocks->IsActive()) {
+			const auto access = DX12DescriptorSlotArrayUtils::LoadCurrentSlotAccess(*heapRecord, slot, false);
+			if (access.occupied && access.value)
+				ExtractNativePaletteSlotPod(*access.value, expectedKindId, &pod);
+		}
+		ReleaseSRWLockShared(lock);
+		if (!pod.valid)
+			return false;
+	}
+
+	summary->kind = DescriptorKindNameFromId(pod.kindId);
+	summary->cpuHandle = pod.cpuHandle ? pod.cpuHandle : cpuHandle;
+	summary->huntHash = pod.descriptorHuntHash;
+	summary->resource = pod.resource;
+	summary->viewResourceGeneration = pod.viewResourceGeneration;
+	summary->counterResource = pod.counterResource;
+	if (pod.hasResourceDesc)
+		summary->resourceDesc = pod.resourceDesc;
+	else
+		summary->resourceDesc = {};
+	summary->hasResourceDesc = pod.hasResourceDesc;
+	summary->resourceHeapType = pod.resourceHeapType;
+	summary->hasResourceHeapType = pod.hasResourceHeapType;
+	summary->gpuVirtualAddress = pod.gpuVirtualAddress;
+	summary->resourceOffset = pod.resourceOffset;
+	summary->viewSize = pod.viewSize;
+	summary->currentState = static_cast<UINT>(pod.currentState);
+	summary->hasCurrentState = pod.hasCurrentState;
+	summary->stateTrackedByBarrier = pod.stateTrackedByBarrier;
+	summary->hasDesc = pod.hasDesc;
+	summary->hasSrvDesc = false;
+	summary->viewFormat = 0;
+	summary->viewDimension = 0;
+	summary->cbvSize = 0;
+	summary->firstElement = 0;
+	summary->numElements = 0;
+	summary->structureByteStride = 0;
+	summary->bufferViewRaw = false;
+	summary->bufferViewOffset = 0;
+	summary->bufferViewBytes = 0;
+
+	if (!summary->resource)
+		return false;
+	{
+		UINT64 generation = 0;
+		D3D12_RESOURCE_DESC desc{};
+		UINT64 gpuVa = 0;
+		UINT heapType = 0;
+		bool hasHeapType = false;
+		if (!DX12LookupTrackedResourceFast(
+				summary->resource, &desc, &gpuVa, &heapType, &hasHeapType, &generation) ||
+			!generation || generation != pod.viewResourceGeneration) {
+			return false;
+		}
+		if (!summary->hasResourceDesc) {
+			summary->resourceDesc = desc;
+			summary->hasResourceDesc = true;
+			if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && summary->gpuVirtualAddress == 0)
+				summary->gpuVirtualAddress = gpuVa;
+		}
+		if (!summary->hasResourceHeapType && hasHeapType) {
+			summary->resourceHeapType = heapType;
+			summary->hasResourceHeapType = true;
+		}
+	}
+
+	if (pod.kindId == DescriptorKind::CBV_ID) {
+		summary->cbvSize = pod.payload.cbv.SizeInBytes;
+		summary->bufferViewOffset = summary->resourceOffset;
+		summary->bufferViewBytes = summary->viewSize ? summary->viewSize : pod.payload.cbv.SizeInBytes;
+	} else if (pod.kindId == DescriptorKind::SRV_ID && pod.hasDesc) {
+		summary->srvDesc = pod.payload.srv;
+		summary->hasSrvDesc = true;
+		summary->viewFormat = static_cast<UINT>(pod.payload.srv.Format);
+		summary->viewDimension = static_cast<UINT>(pod.payload.srv.ViewDimension);
+		if (pod.payload.srv.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
+			summary->firstElement = pod.payload.srv.Buffer.FirstElement;
+			summary->numElements = pod.payload.srv.Buffer.NumElements;
+			summary->structureByteStride = pod.payload.srv.Buffer.StructureByteStride;
+			summary->bufferViewRaw = (pod.payload.srv.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0;
+			summary->bufferViewOffset = pod.resourceOffset;
+			summary->bufferViewBytes = pod.viewSize;
+			if (summary->bufferViewBytes == 0 &&
+				summary->hasResourceDesc &&
+				summary->resourceDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+				summary->resourceDesc.Width > summary->bufferViewOffset) {
+				summary->bufferViewBytes = summary->resourceDesc.Width - summary->bufferViewOffset;
+				if (summary->viewSize == 0)
+					summary->viewSize = summary->bufferViewBytes;
+			}
+		}
+	} else if (pod.kindId == DescriptorKind::UAV_ID && pod.hasDesc) {
+		summary->viewFormat = static_cast<UINT>(pod.payload.uav.Format);
+		summary->viewDimension = static_cast<UINT>(pod.payload.uav.ViewDimension);
+		if (pod.payload.uav.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
+			summary->firstElement = pod.payload.uav.Buffer.FirstElement;
+			summary->numElements = pod.payload.uav.Buffer.NumElements;
+			summary->structureByteStride = pod.payload.uav.Buffer.StructureByteStride;
+			summary->bufferViewRaw = (pod.payload.uav.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0;
+			summary->bufferViewOffset = pod.resourceOffset;
+			summary->bufferViewBytes = pod.viewSize;
+			if (summary->bufferViewBytes == 0 &&
+				summary->hasResourceDesc &&
+				summary->resourceDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+				summary->resourceDesc.Width > summary->bufferViewOffset) {
+				summary->bufferViewBytes = summary->resourceDesc.Width - summary->bufferViewOffset;
+				if (summary->viewSize == 0)
+					summary->viewSize = summary->bufferViewBytes;
+			}
+		}
+	} else if (pod.kindId == DescriptorKind::RTV_ID && pod.hasDesc) {
+		summary->viewFormat = static_cast<UINT>(pod.payload.rtv.Format);
+		summary->viewDimension = static_cast<UINT>(pod.payload.rtv.ViewDimension);
+	} else if (pod.kindId == DescriptorKind::DSV_ID && pod.hasDesc) {
+		summary->viewFormat = static_cast<UINT>(pod.payload.dsv.Format);
+		summary->viewDimension = static_cast<UINT>(pod.payload.dsv.ViewDimension);
+	}
+	return true;
+}
+
 bool DX12FindNativePaletteView(SIZE_T cpuHandle, DX12DescriptorSummary *summary)
 {
 	if (!DX12StageGates::Enabled(DX12StageGates::Gate::NativePaletteViews))
 		return DX12FindDescriptorSummaryByCpuHandle(cpuHandle, summary);
 	if (!cpuHandle || !summary)
 		return false;
-	DescriptorRecord record;
-	if (!DX12DescriptorHeapShadowUtils::ReadDescriptorFromSlot(
-			cpuHandle, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, &record) || record.staticReplacement)
+	DX12DescriptorHeapShadowUtils::ResolvedHeapSlotRaw rawSlot;
+	if (!DX12DescriptorHeapShadowUtils::ResolveHeapSlotFastRaw(
+			cpuHandle, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, &rawSlot) || !rawSlot.heap)
 		return false;
-	FillDescriptorSummary(summary, record, false, false, false);
-	UINT64 generation = 0;
-	if (!DX12CommandListStateCapture::ShouldTrackResourceStates() && summary->resource) {
-		D3D12_RESOURCE_DESC desc{};
-		UINT64 gpuVa = 0;
-		UINT heapType = 0;
-		bool hasHeapType = false;
-		if (DX12LookupTrackedResourceFast(
-				summary->resource, &desc, &gpuVa, &heapType, &hasHeapType, &generation)) {
-			if (!summary->hasResourceDesc) {
-				summary->resourceDesc = desc;
-				summary->hasResourceDesc = true;
-				if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && summary->gpuVirtualAddress == 0)
-					summary->gpuVirtualAddress = gpuVa;
-			}
-			if (!summary->hasResourceHeapType && hasHeapType) {
-				summary->resourceHeapType = heapType;
-				summary->hasResourceHeapType = true;
-			}
-			return generation && generation == record.viewResourceGeneration;
-		}
-	}
-	CompleteDescriptorSummaryResourceInfo(summary, false, &generation);
-	return generation && generation == record.viewResourceGeneration;
+	return DX12FindNativePaletteViewInHeap(rawSlot.heap, rawSlot.slot, cpuHandle, 0, summary);
 }
 
 bool DX12FindNativeTexture2DSrv(SIZE_T cpuHandle, DX12DescriptorSummary *summary)
@@ -695,24 +1038,6 @@ bool DX12FindNativeTexture2DSrv(SIZE_T cpuHandle, DX12DescriptorSummary *summary
 			summary->resource != nullptr;
 	}
 
-	auto tryReadSlot = [](const DX12DescriptorHeapShadowUtils::ResolvedHeapSlotRaw &slot,
-		NativeTexture2DSrvRecord *outRec) -> bool {
-		if (!slot.heap || !slot.heap->stateLocks || !slot.heap->stateLocks->IsActive() ||
-			!slot.heap->hasNativeTexture2DSrvs.load(std::memory_order_acquire))
-			return false;
-		const auto *chunk = slot.heap->nativeTexture2DSrvs.ChunkForSlot(slot.slot);
-		if (!chunk)
-			return false;
-		const uint32_t off = slot.slot & (DX12ChunkedDescriptorStore<NativeTexture2DSrvRecord>::ChunkSlots - 1);
-		SRWLOCK *lock = slot.heap->stateLocks->LockForSlot(slot.slot);
-		AcquireSRWLockShared(lock);
-		const bool ok = chunk->occupied[off] != 0 && chunk->values[off].resource != nullptr;
-		if (ok)
-			*outRec = chunk->values[off];
-		ReleaseSRWLockShared(lock);
-		return ok;
-	};
-
 	NativeTexture2DSrvRecord rec{};
 	bool found = false;
 	{
@@ -721,7 +1046,7 @@ bool DX12FindNativeTexture2DSrv(SIZE_T cpuHandle, DX12DescriptorSummary *summary
 				cpuHandle, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, &slot) || !slot.heap)
 			return false;
 
-		found = tryReadSlot(slot, &rec);
+		found = slot.heap->TryReadNativeTex2DSrvLockFree(slot.slot, &rec);
 	}
 	if (!found || !rec.resource || !rec.resourceGeneration)
 		return false;

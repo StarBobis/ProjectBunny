@@ -13,7 +13,17 @@ class DX12RecordingCondition
 {
 	using Vm = MigotoCommandVmUtils;
 
-	enum class Input { Literal, Variable, ComputeSucceeded, RenderTargetCount, DeclaresTexture };
+	enum class Input {
+		Literal,
+		Variable,
+		ComputeSucceeded,
+		RenderTargetCount,
+		DeclaresTexture,
+		ShaderFilter,
+		OutputProperty,
+		BoundProperty,
+		ResourceProperty
+	};
 	enum class Compare { Truth, Not, Equal, NotEqual, Less, LessEqual, Greater, GreaterEqual };
 
 	struct Operand
@@ -21,28 +31,52 @@ class DX12RecordingCondition
 		Input input = Input::Literal;
 		float literal = 0;
 		unsigned slot = 0;
+		Vm::SrvStage stage = Vm::SrvStage::Unknown;
+		migoto::BoundView boundView = migoto::BoundView::Srv;
+		migoto::ResourceProperty property = migoto::ResourceProperty::Width;
 		std::wstring name;
 		std::wstring qualifiedName;
+		Vm::CachedGlobalSlot slotCache;
 
-		float Read(const Vm::ExpressionContext &context, bool prepared, bool preparedNamespace) const
+		float Read(const Vm::ExpressionContext &context, bool prepared, bool preparedNamespace, bool &evalOk) const
 		{
 			switch (input) {
 			case Input::Literal: return literal;
 			case Input::Variable:
-				return static_cast<float>(prepared ? Vm::ReadPreparedUserVariable(context, name,
-					preparedNamespace && !qualifiedName.empty() ? &qualifiedName : nullptr) :
+				return static_cast<float>(prepared ? Vm::ReadCachedUserVariable(context, name,
+					preparedNamespace && !qualifiedName.empty() ? &qualifiedName : nullptr, slotCache) :
 					Vm::LookupVariable(context, name));
 			case Input::ComputeSucceeded:
 				return prepared ? static_cast<float>(context.computeDispatchSucceeded) :
 					static_cast<float>(Vm::LookupVariable(context, name));
 			case Input::RenderTargetCount:
-			case Input::DeclaresTexture:
+			case Input::DeclaresTexture: {
 				const bool targets = input == Input::RenderTargetCount;
 				if (!context.pixelSrvProperty)
 					return targets ? -1.f : 0.f;
 				const auto value = context.pixelSrvProperty(context.drawContext, slot, targets ?
 					Vm::PixelSrvProperty::ColorTargetCount : Vm::PixelSrvProperty::DeclaredTexture);
 				return targets && value == (std::numeric_limits<unsigned>::max)() ? -1.f : static_cast<float>(value);
+			}
+			case Input::ShaderFilter:
+				return context.shaderFilter ? context.shaderFilter(context.resourceContext, slot) : 0.0f;
+			case Input::OutputProperty:
+				return context.outputProperty ?
+					context.outputProperty(context.resourceContext, name, property) :
+					(property == migoto::ResourceProperty::BindFlags ? 0.0f : ResourcePropertyResult::RESOURCE_NOT_FOUND);
+			case Input::BoundProperty:
+				return context.boundProperty ?
+					context.boundProperty(context.resourceContext, stage, slot, property, boundView) :
+					(property == migoto::ResourceProperty::BindFlags ? 0.0f : ResourcePropertyResult::RESOURCE_NOT_FOUND);
+			case Input::ResourceProperty:
+				if (name == L"null")
+					return property == migoto::ResourceProperty::BindFlags ? 0.0f : ResourcePropertyResult::RESOURCE_NOT_FOUND;
+				if (context.resourceProperty) {
+					if (const auto value = context.resourceProperty(context.resourceContext, name, context.iniNamespace, property))
+						return *value;
+				}
+				evalOk = false;
+				return 0.0f;
 			}
 			return 0;
 		}
@@ -53,10 +87,12 @@ class DX12RecordingCondition
 		Operand lhs, rhs;
 		Compare compare = Compare::Truth;
 
-		bool Evaluate(const Vm::ExpressionContext &context, bool prepared, bool preparedNamespace) const
+		bool Evaluate(const Vm::ExpressionContext &context, bool prepared, bool preparedNamespace, bool &evalOk) const
 		{
-			const float left = lhs.Read(context, prepared, preparedNamespace);
-			const float right = rhs.Read(context, prepared, preparedNamespace);
+			const float left = lhs.Read(context, prepared, preparedNamespace, evalOk);
+			const float right = rhs.Read(context, prepared, preparedNamespace, evalOk);
+			if (!evalOk)
+				return false;
 			switch (compare) {
 			case Compare::Truth: return Vm::Truthy(left);
 			case Compare::Not: return !Vm::Truthy(left);
@@ -106,13 +142,13 @@ class DX12RecordingCondition
 		ExpressionNode root{};
 
 		bool Evaluate(ExpressionNode node, const Vm::ExpressionContext &context,
-			bool preparedNamespace, bool maySkip) const
+			bool preparedNamespace, bool maySkip, bool &evalOk) const
 		{
 			if (!node.isGroup)
-				return predicates[node.index].Evaluate(context, true, preparedNamespace);
+				return predicates[node.index].Evaluate(context, true, preparedNamespace, evalOk);
 			const auto &group = groups[node.index];
 			return EvaluateChain(group.operands.size(), maySkip ? group.safePrefix : 0, group.isAnd,
-				[&](size_t i) { return Evaluate(group.operands[i], context, preparedNamespace, maySkip); });
+				[&](size_t i) { return Evaluate(group.operands[i], context, preparedNamespace, maySkip, evalOk); });
 		}
 	};
 
@@ -122,6 +158,8 @@ class DX12RecordingCondition
 	std::wstring preparedNamespace;
 	std::vector<Term> terms;
 	std::shared_ptr<const GroupedExpression> grouped;
+	std::vector<std::wstring> namedResources;
+	bool namedPropertiesAreMatchFormats = true;
 	bool isAnd = false;
 	size_t safePrefix = 0;
 
@@ -155,11 +193,70 @@ class DX12RecordingCondition
 				result.slot = result.slot * 10 + (digit - L'0');
 			return result;
 		}
-		if (text.find_first_not_of(L"0123456789.") == text.npos) {
+		if (const auto filterStage = migoto::ShaderFilterStage(text); filterStage != std::wstring_view::npos) {
+			result.input = Input::ShaderFilter;
+			result.slot = static_cast<unsigned>(filterStage);
+			return result;
+		}
+		const std::wstring_view digits = (text.front() == L'-' || text.front() == L'+') ? Trim(text.substr(1)) : text;
+		if (!digits.empty() && digits != L"." && digits.find_first_not_of(L"0123456789.") == digits.npos) {
 			const std::wstring number(text);
 			Vm::ExpressionParser parser(number, {});
 			result.literal = parser.Parse();
 			return parser.ok ? std::optional{result} : std::nullopt;
+		}
+		if (const size_t arrow = text.find(L"->"); arrow != text.npos) {
+			if (text.find(L"->", arrow + 2) != text.npos ||
+				text.find_first_of(L"[]()+*/%&|^~@#$") != text.npos)
+				return {};
+			const auto targetView = Trim(text.substr(0, arrow));
+			const auto memberView = Trim(text.substr(arrow + 2));
+			if (targetView.empty() || memberView.empty() ||
+				targetView.find_first_of(L" \t") != targetView.npos ||
+				memberView.find_first_of(L" \t-") != memberView.npos)
+				return {};
+			const auto prop = Vm::ExpressionParser::ParseResourceProperty(memberView);
+			if (!prop || *prop == migoto::ResourceProperty::MatchFormat ||
+				*prop == migoto::ResourceProperty::SourceStride)
+				return {};
+			const std::wstring target(targetView);
+			if (Vm::ExpressionParser::IsOutputOrSpecialTargetName(target)) {
+				result.input = Input::OutputProperty;
+				result.name = target;
+				result.property = *prop;
+				return result;
+			}
+			if (target.size() > 4 && target[2] == L'-' && target[1] == L's') {
+				const bool cbv = target.compare(3, 2, L"cb") == 0;
+				const bool uav = target[3] == L'u';
+				const bool srv = target[3] == L't';
+				const auto stage = Bunny::ShaderStageFromInitial(target[0]);
+				uint32_t slot = 0;
+				if (stage == Vm::SrvStage::Unknown || (!cbv && !uav && !srv) ||
+					(uav && stage != Vm::SrvStage::Compute && stage != Vm::SrvStage::Pixel) ||
+					!MigotoIniCommandListUtils::ParseUnsignedSuffix(target, cbv ? 5 : 4, &slot) ||
+					slot >= (cbv ? 14u : uav ? 64u : 128u))
+					return {};
+				if (cbv && *prop == migoto::ResourceProperty::Stride) {
+					result.input = Input::Literal;
+					result.literal = ResourcePropertyResult::ConstantBufferStride;
+					return result;
+				}
+				result.input = Input::BoundProperty;
+				result.stage = stage;
+				result.slot = slot;
+				result.boundView = cbv ? migoto::BoundView::Cbv : uav ? migoto::BoundView::Uav : migoto::BoundView::Srv;
+				result.property = *prop;
+				return result;
+			}
+			if (target == L"null" || (target.size() > 8 && target.starts_with(L"resource") &&
+				target.find(L'-') == target.npos)) {
+				result.input = Input::ResourceProperty;
+				result.name = target;
+				result.property = *prop;
+				return result;
+			}
+			return {};
 		}
 		if (text.front() != L'$' || migoto::VariableTokenEnd(text, 1, true) != text.size())
 			return {};
@@ -175,7 +272,14 @@ class DX12RecordingCondition
 		text = Trim(text);
 		for (size_t i = 0; i < text.size(); ++i) {
 			const wchar_t c = text[i];
+			if (c == L'>' && i > 0 && text[i - 1] == L'-')
+				continue;
+			if ((c == L'<' || c == L'>') &&
+				((i + 1 < text.size() && text[i + 1] == c) || (i > 0 && text[i - 1] == c)))
+				return {};
 			const bool equal = i + 1 < text.size() && text[i + 1] == L'=';
+			if ((c == L'=' || c == L'!') && equal && i + 2 < text.size() && text[i + 2] == L'=')
+				return {};
 			Compare op;
 			switch (c) {
 			case L'=': if (!equal) return {}; op = Compare::Equal; break;
@@ -220,12 +324,7 @@ class DX12RecordingCondition
 			chain = syntax.Find(start, true);
 		if (!chain || chain->end > end) {
 			auto term = CompileTerm(segment);
-			// Property lookups can validate declarations or touch native bindings.
-			// Keep grouped expressions with those effects in the shared VM.
-			const auto pure = [](const Operand &operand) {
-				return operand.input == Input::Literal || operand.input == Input::Variable;
-			};
-			if (!term || !pure(term->lhs) || !pure(term->rhs))
+			if (!term)
 				return {};
 			const size_t index = program.predicates.size();
 			program.predicates.push_back(std::move(*term));
@@ -284,31 +383,49 @@ class DX12RecordingCondition
 			terms.clear();
 	}
 
+	bool ValidateDeclaredResources(const Vm::ExpressionContext &context, std::wstring_view iniNamespace) const
+	{
+		for (const auto &resName : namedResources) {
+			if (!context.resourceDeclared ||
+				!context.resourceDeclared(context.resourceContext, resName, iniNamespace, namedPropertiesAreMatchFormats))
+				return false;
+		}
+		return true;
+	}
+
 	bool Evaluate(Vm::State &vm, std::wstring_view iniNamespace, bool preparedKeys) const
 	{
+		const auto context = vm.Context(iniNamespace);
+		if (context.iniEvaluation != Vm::IniEvaluation::Runtime || context.requireDeclaredVariables)
+			return vm.EvaluateBool(expression, iniNamespace);
 		if (terms.empty()) {
 			if (!grouped || DX12RecordingVariants::Enabled(DX12RecordingVariants::Option::InterpretGroupedConditions))
 				return vm.EvaluateBool(expression, iniNamespace);
-			const auto context = vm.Context(iniNamespace);
+			if (!ValidateDeclaredResources(context, iniNamespace))
+				return false;
 			const auto allow = context.initializing ? context.initializing->shortcuts :
 				Vm::runtimeShortcuts.load(std::memory_order_acquire);
-			const bool maySkip = context.iniEvaluation == Vm::IniEvaluation::Runtime &&
-				!context.requireDeclaredVariables && allow && allow();
-			if (context.requireDeclaredVariables)
-				return vm.EvaluateBool(expression, iniNamespace);
-			return grouped->Evaluate(grouped->root, context, iniNamespace == preparedNamespace, maySkip);
+			const bool maySkip = allow && allow();
+			bool evalOk = true;
+			const bool value = grouped->Evaluate(grouped->root, context, iniNamespace == preparedNamespace, maySkip, evalOk);
+			return evalOk ? value : false;
 		}
-		const auto context = vm.Context(iniNamespace);
+		if (!ValidateDeclaredResources(context, iniNamespace))
+			return false;
 		const bool prepared = preparedKeys || DX12RecordingVariants::Enabled(DX12RecordingVariants::Option::PreparedVariables);
 		const bool usePreparedNamespace = prepared && iniNamespace == preparedNamespace;
-		if (terms.size() == 1)
-			return terms.front().Evaluate(context, prepared, usePreparedNamespace);
+		bool evalOk = true;
+		if (terms.size() == 1) {
+			const bool value = terms.front().Evaluate(context, prepared, usePreparedNamespace, evalOk);
+			return evalOk ? value : false;
+		}
 
 		const auto allow = context.initializing ? context.initializing->shortcuts :
 			Vm::runtimeShortcuts.load(std::memory_order_acquire);
 		const size_t prefix = allow && allow() ? safePrefix : 0;
-		return EvaluateChain(terms.size(), prefix, isAnd,
-			[&](size_t i) { return terms[i].Evaluate(context, prepared, usePreparedNamespace); });
+		const bool value = EvaluateChain(terms.size(), prefix, isAnd,
+			[&](size_t i) { return terms[i].Evaluate(context, prepared, usePreparedNamespace, evalOk); });
+		return evalOk ? value : false;
 	}
 
 public:
@@ -335,12 +452,10 @@ public:
 			// Keep the original expression for the general evaluator. The typed
 			// path does not need its leading spaces when finding logical chains.
 			const std::wstring text(Trim(result.expression));
-			// The shared VM validates named declarations before reading properties
-			// and rejects expressions whose property lookup fails.
-			if (text.find(L"->") != text.npos)
-				return result;
 			const auto syntax = Vm::ExpressionParser::AnalyzeSyntax(text);
-			if (syntax->valid) {
+			if (syntax->valid && !syntax->hasPoolOperand && syntax->namedFilters.empty() && syntax->namedPools.empty()) {
+				result.namedResources = syntax->namedResources;
+				result.namedPropertiesAreMatchFormats = syntax->namedPropertiesAreMatchFormats;
 				result.CompileTerms(text, *syntax);
 				if (result.terms.empty() && text.find(L'(') != text.npos) {
 					auto program = std::make_shared<GroupedExpression>();

@@ -27,16 +27,26 @@ public:
 	// never reach the overload already ran it, and direct callers (the
 	// command-list wrapper, the WrapperRuntimeUtils fast paths) leave the flag
 	// false and keep the restore exactly where it was.
+	static __forceinline void RestoreDeferredReplacementsBeforeBindingMutation(
+		ID3D12GraphicsCommandList *commandList, UINT64 hookFlags)
+	{
+		if (DX12HasActivePreSkinReplacement() ||
+			(hookFlags & DX12HotPathState::FLAG_DRAWSRV_PENDING_RESTORE)) [[unlikely]] {
+			if (DX12InternalReplayState::IsActive())
+				return;
+			if (DX12HasActivePreSkinReplacement())
+				DX12ModRestorePreSkinningUavReplacement(commandList);
+			if (hookFlags & DX12HotPathState::FLAG_DRAWSRV_PENDING_RESTORE)
+				DX12ModFlushDrawSrvReplacement(commandList);
+		}
+	}
+
 	static void RestoreDeferredReplacementsBeforeBindingMutation(
 		ID3D12GraphicsCommandList *commandList)
 	{
-		if (DX12InternalReplayState::IsActive())
-			return;
-		if (DX12HasActivePreSkinReplacement())
-			DX12ModRestorePreSkinningUavReplacement(commandList);
-		if (DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed) &
-				DX12HotPathState::FLAG_DRAWSRV_PENDING_RESTORE)
-			DX12ModFlushDrawSrvReplacement(commandList);
+		RestoreDeferredReplacementsBeforeBindingMutation(
+			commandList,
+			DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed));
 	}
 
 	static void ResolveDescriptorHeaps(
@@ -213,15 +223,29 @@ public:
 	{
 		if (DX12InternalReplayState::IsActive())
 			return true;
-		if (!deferredRestoreDone)
-			RestoreDeferredReplacementsBeforeBindingMutation(commandList);
 		const UINT64 flags = DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed);
+		if (!deferredRestoreDone)
+			RestoreDeferredReplacementsBeforeBindingMutation(commandList, flags);
 		const bool needsResidentTable = graphics ?
 			DX12HotPathState::NeedsGraphicsResidentDescriptorState(flags) :
 			DX12HotPathState::NeedsComputeResidentDescriptorState(flags);
 		bool changed = true;
 		if (needsResidentTable) {
-			if (runtimeState) {
+			if (runtimeState && rootParameterIndex < MaxRootParameters) {
+				const unsigned stage = graphics ? 0u : 1u;
+				const UINT64 srvEpoch = DX12HotPathState::srvPropertyEpoch[stage].load(std::memory_order_relaxed);
+				const bool srvObsActive = (srvEpoch & 1u) != 0;
+				RootTableState &table = graphics ?
+					runtimeState->graphicsRootTables[rootParameterIndex] :
+					runtimeState->computeRootTables[rootParameterIndex];
+				if (table.valid && table.baseDescriptor.ptr == baseDescriptor.ptr &&
+					!srvObsActive && !(flags & DX12HotPathState::FLAG_STORE_CBV)) {
+					changed = false;
+				} else {
+					changed = DX12CommandListRuntime::RememberRootDescriptorTable(
+						runtimeState, graphics, rootParameterIndex, baseDescriptor);
+				}
+			} else if (runtimeState) {
 				changed = DX12CommandListRuntime::RememberRootDescriptorTable(
 					runtimeState, graphics, rootParameterIndex, baseDescriptor);
 			} else {
@@ -238,7 +262,7 @@ public:
 			return changed;
 		}
 
-				if (graphics) {
+		if (graphics) {
 			DX12CommandListStateCapture::GraphicsRootDescriptorTable(
 				commandList, runtimeState, rootParameterIndex, baseDescriptor);
 		} else {

@@ -2,6 +2,8 @@
 
 #include <Windows.h>
 
+#include <algorithm>
+#include <cstdint>
 #include <cwctype>
 #include <sstream>
 #include <string>
@@ -66,6 +68,7 @@ public:
 		bool wasDown = false;
 		bool physicalDown = false;
 		bool injectedDown = false;
+		bool deliveredDown = false;
 		migoto::InputDelayState delayState;
 	};
 
@@ -79,8 +82,30 @@ public:
 
 	struct FrameState
 	{
+		struct IdleIndex
+		{
+			const void *bindingsData = nullptr;
+			size_t bindingsCount = 0;
+			uintptr_t frontTriggers = 0;
+			uintptr_t middleTriggers = 0;
+			uintptr_t backTriggers = 0;
+			size_t frontTriggerCount = 0;
+			size_t backTriggerCount = 0;
+			std::uint64_t fastRevision = 0;
+			bool built = false;
+			bool hasUnguardedTrigger = false;
+			bool anyTriggerActive = true;
+			std::vector<int> guardVks;
+		};
+
+		void InvalidateIdleIndex()
+		{
+			idleIndex.built = false;
+		}
+
 		std::map<std::wstring, migoto::OverrideTransitionValue> pending;
 		std::map<std::wstring, migoto::OverrideSavedValue> saves;
+		IdleIndex idleIndex;
 
 		ULONGLONG lastTick = 0;
 
@@ -261,6 +286,7 @@ public:
 			bool haveCondition = false;
 			bool usesWindowSnapshot = false;
 			std::unordered_set<std::wstring> seenVariables;
+			int frameVarMask = 0;
 			for (const IniEntry &entry : section.entries) {
 				if (!entry.hasEquals)
 					continue;
@@ -273,7 +299,7 @@ public:
 					binding.conditionNamespace = entry.iniNamespace;
 					binding.condition = IniDocumentText::ToLower(value);
 					auto validate = [&](std::wstring &condition) {
-						if (!condition.empty() && !MigotoCommandVmUtils::ValidKeyCondition(condition, entry.iniNamespace, usesWindowSnapshot, declaredGlobals)) {
+						if (!condition.empty() && !MigotoCommandVmUtils::ValidKeyCondition(condition, entry.iniNamespace, usesWindowSnapshot, declaredGlobals, &frameVarMask)) {
 							if (warnings)
 								warnings->push_back(section.name + L": invalid condition: " + condition);
 							condition.clear();
@@ -353,7 +379,8 @@ public:
 			auto &triggers = binding.triggers;
 			if (!triggers.empty()) {
 				if (usesWindowSnapshot)
-					MigotoCommandVmUtils::VariableStore::frameVariableReferenced.store(1, std::memory_order_release);
+					MigotoCommandVmUtils::VariableStore::frameVariableReferenced.fetch_or(
+						frameVarMask ? frameVarMask : MigotoCommandVmUtils::kFrameVarAll, std::memory_order_release);
 				// DX11 registers all cycle-back callbacks before forward callbacks.
 				if (binding.type == BindingType::Cycle)
 					std::stable_partition(triggers.begin(), triggers.end(), [](const Trigger &t) { return t.reverse; });
@@ -375,34 +402,170 @@ public:
 		}
 	}
 
+	static bool IsModifierVk(int vk)
+	{
+		return vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL ||
+			vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT ||
+			vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU ||
+			vk == VK_LWIN || vk == VK_RWIN;
+	}
+
+	static std::wstring NormalizeChordSeparators(const std::wstring &text)
+	{
+		std::wstring result;
+		bool space = false;
+		for (const auto c : text) {
+			if (std::iswspace(c)) {
+				space = true;
+				continue;
+			}
+			if (space && !result.empty() && result.back() != L'>' && c != L'>')
+				result += L' ';
+			result += c;
+			space = false;
+		}
+		return result;
+	}
+
+	// Returns a positive keyboard VK that MUST be down for this chord to be active,
+	// preferring a non-modifier VK so held game modifiers do not wake the slow scan.
+	// Returns -1 for pure-gamepad, inverted-only, or empty chords.
+	static int FindGuardVk(const std::wstring &text)
+	{
+		if (text.empty())
+			return -1;
+		int preferred = -1;
+		int fallback = -1;
+		auto accept = [&](const wchar_t *token) -> bool {
+			bool inverted = false;
+			int vk = migoto::ParseKeyboardButton(token, inverted);
+			const wchar_t *name = inverted ? token + 3 : token;
+			if (vk < 0 && !_wcsnicmp(name, L"VK_", 3)) {
+				name += 3;
+				vk = ParseVKey(name);
+			}
+			if (vk < 0 && !_wcsicmp(name, L"esc"))
+				vk = VK_ESCAPE;
+			if (vk >= 0) {
+				if (!inverted) {
+					if (!IsModifierVk(vk) && preferred < 0)
+						preferred = vk;
+					if (fallback < 0)
+						fallback = vk;
+				}
+				return true;
+			}
+			migoto::XInputButtonBinding pad;
+			return pad.Parse(token);
+		};
+		if (!accept(text.c_str())) {
+			preferred = -1;
+			fallback = -1;
+			if (!migoto::VisitInputChord(NormalizeChordSeparators(text).c_str(), accept))
+				return -1;
+		}
+		return preferred >= 0 ? preferred : fallback;
+	}
+
+	static void EnsureIdleIndex(const std::vector<Binding> &bindings, FrameState &state)
+	{
+		auto &idx = state.idleIndex;
+		const uintptr_t frontTriggers = bindings.empty() ? 0 : reinterpret_cast<uintptr_t>(bindings.front().triggers.data());
+		const uintptr_t middleTriggers = bindings.empty() ? 0 : reinterpret_cast<uintptr_t>(bindings[bindings.size() / 2].triggers.data());
+		const uintptr_t backTriggers = bindings.empty() ? 0 : reinterpret_cast<uintptr_t>(bindings.back().triggers.data());
+		const size_t frontTriggerCount = bindings.empty() ? 0 : bindings.front().triggers.size();
+		const size_t backTriggerCount = bindings.empty() ? 0 : bindings.back().triggers.size();
+		const std::uint64_t fastRevision = MigotoCommandVmUtils::VariableStore::fastRevision.load(std::memory_order_acquire);
+		if (idx.built && idx.bindingsData == bindings.data() && idx.bindingsCount == bindings.size() &&
+			idx.frontTriggers == frontTriggers && idx.middleTriggers == middleTriggers &&
+			idx.backTriggers == backTriggers && idx.frontTriggerCount == frontTriggerCount &&
+			idx.backTriggerCount == backTriggerCount && idx.fastRevision == fastRevision)
+			return;
+		idx.bindingsData = bindings.data();
+		idx.bindingsCount = bindings.size();
+		idx.frontTriggers = frontTriggers;
+		idx.middleTriggers = middleTriggers;
+		idx.backTriggers = backTriggers;
+		idx.frontTriggerCount = frontTriggerCount;
+		idx.backTriggerCount = backTriggerCount;
+		idx.fastRevision = fastRevision;
+		idx.built = true;
+		idx.hasUnguardedTrigger = false;
+		idx.anyTriggerActive = false;
+		idx.guardVks.clear();
+		for (const Binding &binding : bindings) {
+			for (const Trigger &trigger : binding.triggers) {
+				if (trigger.wasDown || trigger.physicalDown || trigger.injectedDown || trigger.deliveredDown)
+					idx.anyTriggerActive = true;
+				const int guard = FindGuardVk(trigger.text);
+				if (guard < 0)
+					idx.hasUnguardedTrigger = true;
+				else
+					idx.guardVks.push_back(guard);
+			}
+		}
+		std::sort(idx.guardVks.begin(), idx.guardVks.end());
+		idx.guardVks.erase(std::unique(idx.guardVks.begin(), idx.guardVks.end()), idx.guardVks.end());
+	}
+
 	template <class ReadKey, class Run, class Clock = decltype(&GetTickCount64), class BeforeTransitions = std::nullptr_t>
 	static void ProcessBindings(std::vector<Binding> &bindings, FrameState &state,
 		ReadKey read, const migoto::XInputSnapshot &controllers, Run run, Clock clock = GetTickCount64,
 		migoto::InputDisableScope blocked = migoto::InputDisableScope::NONE, BeforeTransitions beforeTransitions = nullptr,
-		bool optimizeDispatch = true)
+		bool optimizeDispatch = true,
+		const migoto::VirtualKeySnapshot *initialKeyboard = nullptr)
 	{
 		std::vector<const std::wstring *> post;
-		migoto::VirtualKeySnapshot keyboard;
-		auto downKey = [&](int vk) {
-			if (optimizeDispatch)
-				return ReadCombinedKey(keyboard, read, vk);
-			if (read(vk))
-				return true;
-			switch (vk) {
-			case VK_CONTROL: return read(VK_LCONTROL) || read(VK_RCONTROL);
-			case VK_SHIFT: return read(VK_LSHIFT) || read(VK_RSHIFT);
-			case VK_MENU: return read(VK_LMENU) || read(VK_RMENU);
-			default: return false;
+		if (!bindings.empty()) {
+			EnsureIdleIndex(bindings, state);
+			auto &idx = state.idleIndex;
+			migoto::VirtualKeySnapshot keyboard = (optimizeDispatch && initialKeyboard) ? *initialKeyboard : migoto::VirtualKeySnapshot{};
+			auto downKey = [&](int vk) {
+				if (optimizeDispatch)
+					return ReadCombinedKey(keyboard, read, vk);
+				if (read(vk))
+					return true;
+				switch (vk) {
+				case VK_CONTROL: return read(VK_LCONTROL) || read(VK_RCONTROL);
+				case VK_SHIFT: return read(VK_LSHIFT) || read(VK_RSHIFT);
+				case VK_MENU: return read(VK_LMENU) || read(VK_RMENU);
+				default: return false;
+				}
+			};
+			bool skipScan = optimizeDispatch && blocked == migoto::InputDisableScope::NONE &&
+				!idx.hasUnguardedTrigger && !idx.anyTriggerActive;
+			if (skipScan) {
+				for (const int vk : idx.guardVks) {
+					if (downKey(vk)) {
+						skipScan = false;
+						break;
+					}
+				}
 			}
-		};
-		for (Binding &binding : bindings) {
-			if (migoto::InputBindingSuppressed(blocked, binding.inputScope))
-				continue;
-			for (Trigger &trigger : binding.triggers) {
-				trigger.physicalDown = trigger.combination.Active(downKey, controllers);
-				const bool down = trigger.physicalDown || trigger.injectedDown;
-				if (trigger.delayState.EventDue(down, trigger.wasDown, binding.delays, clock))
-					ApplyTrigger(binding, trigger, state, down, run, clock, post);
+			if (!skipScan) {
+				bool stillActive = false;
+				for (Binding &binding : bindings) {
+					if (migoto::InputBindingSuppressed(blocked, binding.inputScope)) {
+						for (const Trigger &trigger : binding.triggers) {
+							if (trigger.wasDown || trigger.physicalDown || trigger.injectedDown || trigger.deliveredDown) {
+								stillActive = true;
+								break;
+							}
+						}
+						continue;
+					}
+					for (Trigger &trigger : binding.triggers) {
+						trigger.physicalDown = trigger.combination.Active(downKey, controllers);
+						const bool down = trigger.physicalDown || trigger.injectedDown;
+						if (trigger.delayState.EventDue(down, trigger.wasDown, binding.delays, clock)) {
+							trigger.deliveredDown = down;
+							ApplyTrigger(binding, trigger, state, down, run, clock, post);
+						}
+						if (down || trigger.wasDown || trigger.deliveredDown)
+							stillActive = true;
+					}
+				}
+				idx.anyTriggerActive = stillActive;
 			}
 		}
 		if constexpr (!std::is_same_v<BeforeTransitions, std::nullptr_t>)
@@ -418,10 +581,12 @@ public:
 	{
 		const bool down = pressed || trigger.physicalDown;
 		trigger.injectedDown = pressed;
+		state.idleIndex.anyTriggerActive = true;
 		// Injection delivers an immediate edge. The next physical poll must
 		// observe that delivery, including when both input sources are held.
 		if (down == trigger.wasDown || !trigger.delayState.EventDue(down, trigger.wasDown, {}, GetTickCount64))
 			return;
+		trigger.deliveredDown = down;
 		std::vector<const std::wstring *> post;
 		ApplyTrigger(binding, trigger, state, down, run, GetTickCount64, post);
 		if (!state.pending.empty())

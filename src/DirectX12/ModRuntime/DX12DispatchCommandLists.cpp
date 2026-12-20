@@ -18,6 +18,7 @@ struct DX12DispatchPrograms {
 	std::unordered_set<std::wstring> proxyDestinations;
 	DX12CustomShaderElementMap shaders;
 	std::shared_ptr<const Bunny::CommandFrameLimits> frameLimits;
+	bool hasComputeRegexes = false;
 };
 
 struct DX12IndirectDrawPlan {
@@ -66,6 +67,7 @@ namespace {
 // Swapped with the shader tables under gModLock. A recording keeps its
 // generation alive through both phases, even if another thread reloads.
 std::shared_ptr<const DX12DispatchPrograms> activePrograms;
+std::atomic<bool> gHasComputeShaderRegexes{false};
 
 bool ExpressionMentionsThis(const std::wstring &expr)
 {
@@ -361,16 +363,79 @@ struct DispatchShaderCall {
 	bool bindingsValid = true;
 };
 
+thread_local std::unique_ptr<DX12CustomComputeSession> tlsPooledComputeSession;
+
+std::unique_ptr<DX12CustomComputeSession> AcquirePooledComputeSession()
+{
+	if (tlsPooledComputeSession)
+		return std::move(tlsPooledComputeSession);
+	return std::make_unique<DX12CustomComputeSession>();
+}
+
+void ReturnPooledComputeSession(std::unique_ptr<DX12CustomComputeSession> session)
+{
+	DX12ReleaseTlsDirectPreSkinBufferResource();
+	if (!session)
+		return;
+	if (!tlsPooledComputeSession) {
+		session->preSkin = nullptr;
+		session->parameters.Reset();
+		session->clearCpuHeap.Reset();
+		session->retained.clear();
+		session->snapshots.clear();
+		session->writtenBuffers.clear();
+		session->writtenTextures.clear();
+		session->parametersWritten = false;
+		tlsPooledComputeSession = std::move(session);
+	}
+}
+
 class DispatchRecording {
 public:
-	DispatchRecording(ID3D12GraphicsCommandList *list, const DX12DispatchCommandPlan &plan) : list(list), plan(plan)
+	DispatchRecording() = default;
+
+	DispatchRecording(ID3D12GraphicsCommandList *list, const DX12DispatchCommandPlan &plan)
 	{
-		if (auto *preSkin = plan.preSkin) {
-			compute = std::make_unique<DX12CustomComputeSession>();
-			compute->preSkin = preSkin;
-			if (!preSkin->paletteName.empty())
-				compute->snapshots.emplace(preSkin->paletteName, preSkin->palette);
+		Bind(list, &plan);
+	}
+
+	~DispatchRecording()
+	{
+		ResetAfterRun();
+	}
+
+	void Bind(ID3D12GraphicsCommandList *cmdList, const DX12DispatchCommandPlan *cmdPlan)
+	{
+		list = cmdList;
+		plan = cmdPlan;
+		shader = nullptr;
+		rawDevice = nullptr;
+		device.Reset();
+		if (plan && plan->preSkin) {
+			compute = AcquirePooledComputeSession();
+			compute->preSkin = plan->preSkin;
+			if (!plan->preSkin->paletteName.empty())
+				compute->snapshots.emplace(plan->preSkin->paletteName, plan->preSkin->palette);
 		}
+	}
+
+	void ResetAfterRun()
+	{
+		std::unique_ptr<DX12CustomComputeSession> pooled =
+			executor ? std::move(executor->mComputeSession) : std::move(compute);
+		const bool hadExecutor = executor != nullptr;
+		executor.reset();
+		compute.reset();
+		ReturnPooledComputeSession(std::move(pooled));
+		if (hadExecutor)
+			dummyReplacement = DX12ModIaReplacement{};
+		computeResources.clear();
+		callerResources.clear();
+		shader = nullptr;
+		list = nullptr;
+		plan = nullptr;
+		rawDevice = nullptr;
+		device.Reset();
 	}
 
 	DX12CommandListExecutor &Executor(const DrawCallParameters &call)
@@ -378,21 +443,38 @@ public:
 		if (!executor) {
 			executor = std::make_unique<DX12CommandListExecutor>(Device(), list, emptyIa, call, &dummyReplacement);
 			executor->mComputeSession = std::move(compute);
+			executor->mComputeResources = std::move(computeResources);
 		}
 		return *executor;
+	}
+
+	DX12DispatchSlotMap &ComputeResources()
+	{
+		return executor ? executor->mComputeResources : computeResources;
+	}
+
+	const DX12DispatchSlotMap &ComputeResources() const
+	{
+		return executor ? executor->mComputeResources : computeResources;
+	}
+
+	bool DispatchCustomShader(const Bunny::DX12CustomShaderElementSpec &spec, const std::array<UINT, 3> &groups,
+		const float *localIniParams, UINT64 generation)
+	{
+		return DX12RunCustomCompute(Device(), list, spec, ComputeResources(), groups, Session(),
+			localIniParams, generation, nullptr);
 	}
 
 	DX12ModIaReplacement dummyReplacement;
 
 	DX12DispatchSlotMap SaveComputeResources() const
 	{
-		return executor ? executor->mComputeResources : DX12DispatchSlotMap{};
+		return ComputeResources();
 	}
 
 	void RestoreComputeResources(DX12DispatchSlotMap saved)
 	{
-		if (executor)
-			executor->mComputeResources = std::move(saved);
+		ComputeResources() = std::move(saved);
 	}
 
 	bool DispatchIndirect(const DX12DispatchSlotMap &slots, UINT64 generation, const std::function<void()> &issueIndirect)
@@ -452,23 +534,23 @@ public:
 			std::wstring regionSrc = copy.source;
 			if (copy.sourcePool) {
 				if (!DX12ResolveGeneralPoolSlotName(*copy.sourcePool, action.iniNamespace, vm,
-						plan.generation, false, false, regionSrc))
+						plan->generation, false, false, regionSrc))
 					return {};
 			}
 			DX12ComputeBufferSnapshot snap;
 			const bool cbvAlign = type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
-			const auto *activeSlots = shader && executor ? &executor->mComputeResources : &callerResources;
-		if (srcTarget.kind == Bunny::CommandListTargetKind::This) {
-			DX12ComputeBufferSnapshot snap;
-			if (Executor(vm.call).CaptureComputeSourceBufferSnapshot(srcTarget, snap) &&
-				snap.resource && snap.byteWidth) {
-				DX12ComputeResourceRef ref;
-				ref.directRegion = std::move(snap);
-				ref.rawView = rawView || ref.directRegion->rawView;
-				return ref;
+			const auto *activeSlots = shader ? &ComputeResources() : &callerResources;
+			if (srcTarget.kind == Bunny::CommandListTargetKind::This) {
+				DX12ComputeBufferSnapshot thisSnap;
+				if (Executor(vm.call).CaptureComputeSourceBufferSnapshot(srcTarget, thisSnap) &&
+					thisSnap.resource && thisSnap.byteWidth) {
+					DX12ComputeResourceRef ref;
+					ref.directRegion = std::move(thisSnap);
+					ref.rawView = rawView || ref.directRegion->rawView;
+					return ref;
+				}
+				return {};
 			}
-			return {};
-		}
 			if (!DX12ResolveBufferRegionRef(Device(), list, regionSrc, srcTarget, *region,
 					cbvAlign, rawView || copy.IsRaw(), Session(), snap, nullptr, nullptr, nullptr,
 					D3D12_RESOURCE_STATE_GENERIC_READ, activeSlots))
@@ -481,7 +563,7 @@ public:
 		if (action.poolReference && action.poolReference->source.rangeEnd.empty()) {
 			std::wstring slotName;
 			if (!DX12ResolveGeneralPoolSlotName(action.poolReference->source, action.iniNamespace, vm,
-					plan.generation, false, false, slotName))
+					plan->generation, false, false, slotName))
 				return {};
 			auto ref = DX12ComputeResourceRef::CaptureSlot(type, slotName, type == D3D12_DESCRIPTOR_RANGE_TYPE_SRV ? Device() : nullptr,
 				list, executor ? executor->mComputeSession.get() : compute.get(), action.preserveSrvOnNull);
@@ -510,7 +592,7 @@ public:
 	std::optional<DX12ComputeResourceRef> CaptureSourceSlotTarget(D3D12_DESCRIPTOR_RANGE_TYPE dstType,
 		const Bunny::CommandListTarget &srcTarget, bool rawView, MigotoCommandVmUtils::State &vm)
 	{
-		const auto *activeSlots = shader && executor ? &executor->mComputeResources : &callerResources;
+		const auto *activeSlots = shader ? &ComputeResources() : &callerResources;
 		if (srcTarget.kind == Bunny::CommandListTargetKind::This) {
 			DX12ComputeBufferSnapshot snap;
 			if (Executor(vm.call).CaptureComputeSourceBufferSnapshot(srcTarget, snap) &&
@@ -563,7 +645,7 @@ public:
 
 	float BoundProperty(MigotoCommandVmUtils::SrvStage stage, UINT slot, migoto::ResourceProperty property, migoto::BoundView view) const
 	{
-		const auto &slots = shader && executor ? executor->mComputeResources : callerResources;
+		const auto &slots = shader ? ComputeResources() : callerResources;
 		if (view != migoto::BoundView::Srv)
 			return DX12BoundCbvOrUavProperty(Device(), list, stage, slot, property, view, slots, CurrentSession());
 		if (stage != MigotoCommandVmUtils::SrvStage::Compute)
@@ -576,45 +658,94 @@ public:
 
 	float TextureFilter(MigotoCommandVmUtils::SrvStage stage, UINT slot, bool candidateOnly)
 	{
-		if (stage != MigotoCommandVmUtils::SrvStage::Compute || shader || !plan.textureRules)
+		if (stage != MigotoCommandVmUtils::SrvStage::Compute || shader || !plan || !plan->textureRules)
 			return candidateOnly ? 0.0f : -0.0f;
 		const Bunny::CommandListTarget target{Bunny::CommandListTargetKind::ShaderResource, stage, slot};
 		const DrawCallParameters call{DrawCall::Dispatch};
-		const DX12TextureFilterQuery query{*plan.textureRules, target, call, candidateOnly};
+		const DX12TextureFilterQuery query{*plan->textureRules, target, call, candidateOnly};
 		const auto found = callerResources.find({D3D12_DESCRIPTOR_RANGE_TYPE_SRV, slot});
 		if (found == callerResources.end())
 			return query.Observed(device.Get(), list);
-		return query.Observed(Device(), list, &found->second, &Session(), plan.generation);
+		return query.Observed(Device(), list, &found->second, &Session(), plan->generation);
 	}
 
 	DX12DispatchSlotMap callerResources;
 	DispatchShaderCall *shader = nullptr;
 
-	ID3D12GraphicsCommandList *list;
+	ID3D12GraphicsCommandList *list = nullptr;
 	const DX12CustomComputeSession *CurrentSession() const
 	{
 		return executor ? executor->mComputeSession.get() : compute.get();
 	}
 	ID3D12Device *Device() const
 	{
-		if (!device)
-			list->GetDevice(IID_PPV_ARGS(&device));
-		return device.Get();
+		if (!rawDevice && list) {
+			if (const auto *st = DX12CommandListRuntime::GetStatePtrFast(list); st && st->device) {
+				rawDevice = st->device;
+			} else {
+				list->GetDevice(IID_PPV_ARGS(&device));
+				rawDevice = device.Get();
+			}
+		}
+		return rawDevice;
 	}
 private:
 	DX12CustomComputeSession &Session()
 	{
 		auto &session = executor ? executor->mComputeSession : compute;
 		if (!session)
-			session = std::make_unique<DX12CustomComputeSession>();
+			session = AcquirePooledComputeSession();
 		return *session;
 	}
 
-	const DX12DispatchCommandPlan &plan;
+	const DX12DispatchCommandPlan *plan = nullptr;
+	mutable ID3D12Device *rawDevice = nullptr;
 	mutable Microsoft::WRL::ComPtr<ID3D12Device> device;
 	std::unique_ptr<DX12CustomComputeSession> compute;
+	DX12DispatchSlotMap computeResources;
 	DX12IaHashState emptyIa;
 	std::unique_ptr<DX12CommandListExecutor> executor;
+};
+
+struct PooledDispatchState {
+	DispatchRecording recording;
+	std::unordered_map<const Bunny::PhasedCommandList *, Bunny::CommandListExecution> frames;
+	bool inUse = false;
+};
+
+struct DispatchStateLease {
+	PooledDispatchState *state = nullptr;
+	std::unique_ptr<PooledDispatchState> fallback;
+	bool pooled = false;
+
+	DispatchStateLease(ID3D12GraphicsCommandList *list, const DX12DispatchCommandPlan &plan)
+	{
+		static thread_local std::unique_ptr<PooledDispatchState> tlsPool;
+		if (!tlsPool)
+			tlsPool = std::make_unique<PooledDispatchState>();
+		if (!tlsPool->inUse) {
+			state = tlsPool.get();
+			state->inUse = true;
+			pooled = true;
+		} else {
+			fallback = std::make_unique<PooledDispatchState>();
+			state = fallback.get();
+		}
+		state->recording.Bind(list, &plan);
+	}
+
+	~DispatchStateLease()
+	{
+		if (state) {
+			state->recording.ResetAfterRun();
+			state->frames.clear();
+			if (pooled)
+				state->inUse = false;
+		}
+	}
+
+	DispatchStateLease(const DispatchStateLease &) = delete;
+	DispatchStateLease &operator=(const DispatchStateLease &) = delete;
 };
 
 void OrderCallerUavs(ID3D12GraphicsCommandList *list)
@@ -667,6 +798,100 @@ void MergeIndirectList(DX12IndirectList &dst, const DX12IndirectList &src)
 	appendShifted(dst.pre, src.pre);
 	appendShifted(dst.post, src.post);
 }
+
+std::shared_ptr<const DX12DirectPreSkinCommandDesc> TryBuildDirectPreSkinCommandDesc(
+	const DX12DispatchPrograms &programs, const std::wstring &rootKey)
+{
+	using Kind = Bunny::CommandListActionKind;
+	if (programs.proxyDestinations.contains(rootKey))
+		return {};
+	const auto rootIt = programs.lists.find(rootKey);
+	if (rootIt == programs.lists.end())
+		return {};
+	std::wstring shaderKey;
+	const auto directShaderIt = programs.shaders.find(rootKey);
+	if (directShaderIt != programs.shaders.end()) {
+		shaderKey = rootKey;
+	} else {
+		const auto &rootBody = rootIt->second;
+		if (!rootBody.post.empty() || rootBody.pre.size() != 1)
+			return {};
+		const auto &runAction = rootBody.pre.front();
+		if (runAction.kind != Kind::Run || runAction.batchDraws ||
+			runAction.phase != Bunny::CommandListActionPhase::Default ||
+			!Bunny::IsCpuCustomShader(runAction.commandList))
+			return {};
+		shaderKey = Bunny::IniDocumentText::ToLower(runAction.commandList);
+		if (programs.proxyDestinations.contains(shaderKey))
+			return {};
+	}
+	const auto specIt = programs.shaders.find(shaderKey);
+	const auto shaderBodyIt = programs.lists.find(shaderKey);
+	if (specIt == programs.shaders.end() || shaderBodyIt == programs.lists.end())
+		return {};
+	if (specIt->second.localComputeIniParams ||
+		Bunny::FindCommandFrameLimit(programs.frameLimits.get(), shaderKey))
+		return {};
+	const auto &shaderBody = shaderBodyIt->second;
+	if (!shaderBody.post.empty() || shaderBody.pre.empty())
+		return {};
+
+	auto desc = std::make_shared<DX12DirectPreSkinCommandDesc>();
+	desc->spec = &specIt->second;
+	bool sawDispatch = false;
+	for (size_t i = 0; i < shaderBody.pre.size(); ++i) {
+		const auto &action = shaderBody.pre[i];
+		if (action.phase != Bunny::CommandListActionPhase::Default)
+			return {};
+		if (action.kind == Kind::SetShaderResource || action.kind == Kind::SetUnorderedAccessView) {
+			if (sawDispatch)
+				return {};
+			if (action.target.stage != Bunny::CommandListShaderStage::Compute ||
+				action.target.IsRange() || action.target.IsDynamicSlot() ||
+				action.bufferRegion || action.poolReference || action.sourceTarget ||
+				action.preserveSrvOnNull ||
+				Bunny::HasCopyOption(action.copyOptions, Bunny::ResourceCopyOptionFlags::NoViewCache) ||
+				action.resource.empty() || !_wcsicmp(action.resource.c_str(), L"null"))
+				return {};
+			auto ref = DX12ComputeResourceRef::Capture(action.resource);
+			if (ref.name.empty())
+				return {};
+			const auto type = action.kind == Kind::SetUnorderedAccessView
+				? D3D12_DESCRIPTOR_RANGE_TYPE_UAV
+				: D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+			const bool rawView = ref.rawView ||
+				Bunny::HasCopyOption(action.copyOptions, Bunny::ResourceCopyOptionFlags::RawView);
+			auto existing = std::find_if(desc->slots.begin(), desc->slots.end(),
+				[type, slot = action.target.slot](const DX12DirectPreSkinSlotDesc &item) {
+					return item.type == type && item.slot == slot;
+				});
+			if (existing != desc->slots.end()) {
+				existing->resourceName = std::move(ref.name);
+				existing->viewName = std::move(ref.view);
+				existing->rawView = rawView;
+			} else {
+				desc->slots.push_back({type, action.target.slot, std::move(ref.name), std::move(ref.view), rawView});
+			}
+			continue;
+		}
+		if (action.kind == Kind::Dispatch) {
+			if (sawDispatch || i + 1 != shaderBody.pre.size() ||
+				action.argCount != 3 || !action.drawExpressions.empty())
+				return {};
+			for (size_t d = 0; d < 3; ++d) {
+				if (action.args[d] == 0 || action.args[d] > D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION)
+					return {};
+				desc->groups[d] = action.args[d];
+			}
+			sawDispatch = true;
+			continue;
+		}
+		return {};
+	}
+	if (!sawDispatch || desc->slots.empty())
+		return {};
+	return desc;
+}
 }
 
 std::shared_ptr<const DX12DispatchPrograms> DX12CompileDispatchPrograms(
@@ -685,10 +910,13 @@ std::shared_ptr<const DX12DispatchPrograms> DX12CompileDispatchPrograms(
 		}
 	}
 	auto graphicRoots = roots;
+	bool anyComputeRegex = false;
 	for (const auto &[name, group] : regexes) {
 		if (std::any_of(group.shaderModels.begin(), group.shaderModels.end(),
-			[](const auto &model) { return model.starts_with("cs_"); }))
+			[](const auto &model) { return model.starts_with("cs_"); })) {
 			roots.push_back(group.section);
+			anyComputeRegex = true;
+		}
 		if (std::ranges::any_of(group.shaderModels, [](const auto &model) { return !model.starts_with("cs_"); }))
 			graphicRoots.push_back(group.section);
 	}
@@ -696,6 +924,7 @@ std::shared_ptr<const DX12DispatchPrograms> DX12CompileDispatchPrograms(
 		if (!extra.empty())
 			roots.push_back(extra);
 	auto programs = std::make_shared<DX12DispatchPrograms>();
+	programs->hasComputeRegexes = anyComputeRegex;
 	programs->frameLimits = std::move(frameLimits);
 	programs->proxyDestinations = Bunny::CollectCommandListProxyGraph(ini).destinations;
 	programs->lists = CompileIndirectLists<decltype(programs->lists)>(ini, std::move(roots), declarations,
@@ -768,6 +997,7 @@ void DX12CollectDispatchBindingProperties(const DX12DispatchPrograms &programs, 
 
 void DX12PublishDispatchProgramsLocked(std::shared_ptr<const DX12DispatchPrograms> programs)
 {
+	gHasComputeShaderRegexes.store(programs && programs->hasComputeRegexes, std::memory_order_release);
 	activePrograms = std::move(programs);
 }
 
@@ -804,6 +1034,47 @@ bool DX12DispatchRegexHasCommandsLocked(const std::wstring &section)
 std::shared_ptr<const DX12DispatchCommandPlan> DX12ModCompileDispatchCommands(
 	ID3D12PipelineState *pipeline, const DX12PsoShaderInfo &shader, bool &unconditionalSkip)
 {
+	const bool hasOverrides =
+		std::atomic_ref<LONG>(*const_cast<LONG *>(&gHasShaderOverrides)).load(std::memory_order_acquire) != 0;
+	const bool hasRegexes =
+		std::atomic_ref<LONG>(*const_cast<LONG *>(&gHasShaderRegexes)).load(std::memory_order_acquire) != 0;
+	const bool hasAutoCheckFast =
+		DX12HotPathState::autoCheckComputeActive.load(std::memory_order_relaxed);
+	if (!hasOverrides && !hasRegexes && !hasAutoCheckFast) {
+		unconditionalSkip = false;
+		return {};
+	}
+	const bool hasComputeRegexes = hasRegexes && gHasComputeShaderRegexes.load(std::memory_order_acquire);
+	if (!hasComputeRegexes && !hasAutoCheckFast) {
+		DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+		const bool noComputeRegexesLocked =
+			!DX12HotPathState::autoCheckComputeActive.load(std::memory_order_acquire) &&
+			(gShaderRegexes.empty() ||
+			 (activePrograms && !activePrograms->hasComputeRegexes));
+		if (noComputeRegexesLocked) {
+			const auto direct = gShaderOverrides.find(shader.cs);
+			unconditionalSkip = direct != gShaderOverrides.end() && direct->second.handlingSkip;
+			if (direct == gShaderOverrides.end() || !activePrograms) {
+				ReleaseSRWLockShared(&gModLock);
+				return {};
+			}
+			DX12DispatchCommandPlan plan{activePrograms, gReloadGeneration};
+			plan.direct = FindRoot(*plan.programs, direct->second.section,
+				&plan.directIndirectScalar, &plan.directIndirectValid);
+			if (plan.direct && unconditionalSkip) {
+				const auto &body = plan.programs->lists.at(*plan.direct);
+				if (body.pre.size() == 1 && body.pre.front().kind == Bunny::CommandListActionKind::HandlingSkip && body.post.empty())
+					plan.direct = nullptr;
+			}
+			if (plan.direct)
+				plan.textureRules = SnapshotCommandExecutionRuntimeShared();
+			ReleaseSRWLockShared(&gModLock);
+			if (!plan.direct)
+				return {};
+			return std::make_shared<const DX12DispatchCommandPlan>(std::move(plan));
+		}
+		ReleaseSRWLockShared(&gModLock);
+	}
 	DX12AcquireShaderOverrideMatchLock(pipeline);
 	DX12DispatchCommandPlan plan{activePrograms, gReloadGeneration};
 	const auto direct = gShaderOverrides.find(shader.cs);
@@ -848,10 +1119,30 @@ bool DX12CommandPhaseCurrent(UINT64 generation)
 {
 	if (generation != DX12ModGetReloadGenerationFast())
 		return false;
-	using Store = MigotoCommandVmUtils::VariableStore;
-	std::lock_guard lock(Store::globalsMutex);
-	return generation == Store::current.poolGeneration;
+	return generation == MigotoCommandVmUtils::VariableStore::poolGenerationAtomic.load(std::memory_order_acquire);
 }
+
+namespace {
+
+struct CachedCustomShaderTarget
+{
+	UINT64 generation = 0;
+	const DX12DispatchPrograms *programs = nullptr;
+	const Bunny::CommandListAction *action = nullptr;
+	const Bunny::DX12CustomShaderElementSpec *spec = nullptr;
+	Bunny::CommandFrameLimit *limit = nullptr;
+};
+
+struct NamedDispatchLookupCacheEntry
+{
+	UINT64 generation = 0;
+	std::weak_ptr<const DX12DispatchPrograms> programs;
+	std::wstring commandListName;
+	const std::wstring *root = nullptr;
+	std::shared_ptr<const DX12DirectPreSkinCommandDesc> directDesc;
+};
+
+} // namespace
 
 static void RunIndirectScalarCommands(UINT64 generation, ID3D12GraphicsCommandList *list, std::optional<DrawDispatchNumbers> numbers,
 	DrawCall type, UINT64 argumentOffset, const std::function<void()> &issueGame, const auto &runPhase)
@@ -972,11 +1263,12 @@ static void RunDispatchCommandsInternal(const DX12DispatchCommandPlan &plan, ID3
 		issueGame(nullptr);
 		return;
 	}
-	DispatchRecording recording(list, plan);
+	DispatchStateLease stateLease(list, plan);
+	auto &recording = stateLease.state->recording;
 	bool preSkinFailed = false;
 	auto &shader = recording.shader;
 	bool computeSucceeded = false;
-	std::unordered_map<const Bunny::PhasedCommandList *, Bunny::CommandListExecution> frames;
+	auto &frames = stateLease.state->frames;
 	const auto frameFor = [&](const Bunny::PhasedCommandList &body) -> Bunny::CommandListExecution & {
 		auto [it, inserted] = frames.try_emplace(&body);
 		if (it->second.running)
@@ -1110,7 +1402,7 @@ static void RunDispatchCommandsInternal(const DX12DispatchCommandPlan &plan, ID3
 					return;
 				const auto slot = std::make_pair(type, slotIndex);
 				if (!plan.programs->shaders.empty())
-					recording.Executor(vm.call).mComputeResources.insert_or_assign(slot, *reference);
+					recording.ComputeResources().insert_or_assign(slot, *reference);
 				if (!shader)
 					callerResources.insert_or_assign(slot, std::move(*reference));
 			};
@@ -1210,11 +1502,16 @@ static void RunDispatchCommandsInternal(const DX12DispatchCommandPlan &plan, ID3
 				break;
 			}
 			if (shader) {
-				DX12ModRestorePreSkinningUavReplacement(list);
-				auto &executor = recording.Executor(vm.call);
-				const bool issued = shader->bindingsValid && (action.kind == Kind::DispatchIndirect ?
-					executor.DispatchCustomShaderAction(shader->spec, action, vm, plan.generation) :
-					executor.DispatchCustomShader(shader->spec, groups, vm.localIniParams, plan.generation));
+				if (!DX12StageGates::Enabled(DX12StageGates::Gate::NativePaletteViews) &&
+					DX12HasActivePreSkinReplacement())
+					DX12ModRestorePreSkinningUavReplacement(list);
+				bool issued = false;
+				if (shader->bindingsValid) {
+					if (action.kind == Kind::DispatchIndirect)
+						issued = recording.Executor(vm.call).DispatchCustomShaderAction(shader->spec, action, vm, plan.generation);
+					else
+						issued = recording.DispatchCustomShader(shader->spec, groups, vm.localIniParams, plan.generation);
+				}
 				shader->issued |= issued;
 				shader->complete &= issued;
 				break;
@@ -1305,12 +1602,22 @@ static void RunDispatchCommandsInternal(const DX12DispatchCommandPlan &plan, ID3
 		bool completed = true;
 		if (Bunny::IsCpuCustomShader(action.commandList)) {
 			computeSucceeded = false;
-			const auto name = Bunny::IniDocumentText::ToLower(action.commandList);
-			const auto spec = plan.programs->shaders.find(name);
-			auto *limit = Bunny::FindCommandFrameLimit(plan.programs->frameLimits.get(), name);
-			if (spec != plan.programs->shaders.end() && (!limit || limit->Enter())) {
+			static constexpr size_t kCustomShaderTargetCacheSlots = 128;
+			static thread_local std::array<CachedCustomShaderTarget, kCustomShaderTargetCacheSlots> targetCache{};
+			const auto actionPtr = reinterpret_cast<uintptr_t>(&action);
+			auto &cached = targetCache[((actionPtr >> 4) ^ (actionPtr >> 13)) & (kCustomShaderTargetCacheSlots - 1)];
+			if (cached.generation != plan.generation || cached.programs != plan.programs.get() || cached.action != &action) {
+				const auto name = Bunny::IniDocumentText::ToLower(action.commandList);
+				const auto specIt = plan.programs->shaders.find(name);
+				cached.generation = plan.generation;
+				cached.programs = plan.programs.get();
+				cached.action = &action;
+				cached.spec = specIt != plan.programs->shaders.end() ? &specIt->second : nullptr;
+				cached.limit = cached.spec ? Bunny::FindCommandFrameLimit(plan.programs->frameLimits.get(), name) : nullptr;
+			}
+			if (cached.spec && (!cached.limit || cached.limit->Enter())) {
 				auto savedComputeResources = recording.SaveComputeResources();
-				DispatchShaderCall child{spec->second};
+				DispatchShaderCall child{*cached.spec};
 				if (child.spec.localComputeIniParams)
 					child.parameters.resize(size_t(Bunny::DX12CustomShaderRegisters::ActiveIniParamsFloat4Count()) * 4u);
 				const auto parent = std::exchange(shader, &child);
@@ -1413,15 +1720,51 @@ bool DX12RunNamedDispatchCommandList(
 	invocation.output = {};
 	if (!commandList || commandListName.empty() || invocation.outputName.empty())
 		return false;
-	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
-	auto programs = generation == gReloadGeneration ? activePrograms : nullptr;
-	ReleaseSRWLockShared(&gModLock);
-	if (!programs)
+
+	static constexpr size_t kNamedDispatchCacheSlots = 64;
+	static thread_local std::array<NamedDispatchLookupCacheEntry, kNamedDispatchCacheSlots> lookupCache{};
+	const size_t slot = std::hash<std::wstring_view>{}(commandListName) & (kNamedDispatchCacheSlots - 1);
+	auto &cached = lookupCache[slot];
+
+	std::shared_ptr<const DX12DispatchPrograms> programs;
+	const std::wstring *root = nullptr;
+	std::shared_ptr<const DX12DirectPreSkinCommandDesc> directDesc;
+	if (cached.generation == generation && cached.commandListName == commandListName) {
+		if (auto locked = cached.programs.lock()) {
+			programs = std::move(locked);
+			root = cached.root;
+			directDesc = cached.directDesc;
+		}
+	}
+	if (!programs) {
+		DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+		programs = generation == gReloadGeneration ? activePrograms : nullptr;
+		ReleaseSRWLockShared(&gModLock);
+		if (!programs)
+			return false;
+		root = FindRoot(*programs, commandListName);
+		directDesc = root ? TryBuildDirectPreSkinCommandDesc(*programs, *root) : nullptr;
+		cached.generation = generation;
+		cached.programs = programs;
+		cached.commandListName = commandListName;
+		cached.root = root;
+		cached.directDesc = directDesc;
+	}
+	if (!root)
 		return false;
+	if (directDesc && DX12CommandPhaseCurrent(generation)) {
+		ID3D12Device *directDevice = invocation.directOutputDevice;
+		if (!directDevice) {
+			if (const auto *st = DX12CommandListRuntime::GetStatePtrFast(commandList); st && st->device)
+				directDevice = static_cast<ID3D12Device *>(DX12Wrapper::Unwrap(st->device));
+		}
+		if (directDevice &&
+			DX12TryRunDirectPreSkinCompute(directDevice, commandList, *directDesc, generation, invocation)) {
+			return invocation.output.resource && generation == DX12ModGetReloadGenerationFast();
+		}
+	}
 	DX12DispatchCommandPlan plan{std::move(programs), generation};
-	plan.direct = FindRoot(*plan.programs, commandListName);
-	if (!plan.direct)
-		return false;
+	plan.direct = root;
 	plan.preSkin = &invocation;
 	const auto noopDispatch = [](ID3D12GraphicsCommandList *, UINT, UINT, UINT) {};
 	const auto noopIssue = [](const DX12BoundDispatch *) {};

@@ -11,6 +11,52 @@
 #include "../Runtime/DX12SubmitWakeTrace.h"
 #include "../Runtime/DX12GpuTimeline.h"
 #include "../Tracking/DX12CommandBufferReadback.h"
+#include <new>
+
+namespace DX12Wrapper
+{
+	void UnwrapResourceBarrierArrayWithMeta(
+		const D3D12_RESOURCE_BARRIER *source,
+		UINT count,
+		std::vector<D3D12_RESOURCE_BARRIER> *storage,
+		const D3D12_RESOURCE_BARRIER **result,
+		DX12BarrierResourceMeta *metaOut,
+		UINT metaCapacity);
+}
+
+// Zero-cost-when-disabled RAII wrapper around DX12DiagProf::Scope.
+// Avoids out-of-line DX12DiagProf::Scope::Scope / ~Scope calls on hot D3D12
+// command-list entry points while preserving full HUD/TIMING/breadcrumb
+// instrumentation whenever DX12DiagProf::Enabled() is true.
+class DX12LazyProfScope
+{
+public:
+	__forceinline explicit DX12LazyProfScope(const char *name) noexcept
+	{
+		if (DX12DiagProf::Enabled()) [[unlikely]] {
+			::new (static_cast<void *>(mStorage)) DX12DiagProf::Scope(name);
+			mActive = true;
+		}
+	}
+
+	__forceinline ~DX12LazyProfScope() noexcept
+	{
+		if (mActive) [[unlikely]]
+			reinterpret_cast<DX12DiagProf::Scope *>(mStorage)->~Scope();
+	}
+
+	DX12LazyProfScope(const DX12LazyProfScope &) = delete;
+	DX12LazyProfScope &operator=(const DX12LazyProfScope &) = delete;
+
+private:
+	alignas(DX12DiagProf::Scope) unsigned char mStorage[sizeof(DX12DiagProf::Scope)];
+	bool mActive = false;
+};
+
+#define DX12_LAZY_PROF_API_SCOPE(api) \
+	DX12LazyProfScope DX12_DIAG_JOIN(_lazyDiagScope_, __LINE__)("Api." #api)
+#define DX12_LAZY_PROF_STAGE_SCOPE(stage) \
+	DX12LazyProfScope DX12_DIAG_JOIN(_lazyDiagScope_, __LINE__)("Stage." #stage)
 
 // Frame-boundary breadcrumb DX12MarkStage is declared in Core/Diag/DX12Diag.h
 // (TIMING: real store; RELEASE: inline no-op).
@@ -318,7 +364,9 @@ public:
 		const D3D12_RESOURCE_BARRIER *source,
 		UINT count,
 		std::vector<D3D12_RESOURCE_BARRIER> *storage,
-		const D3D12_RESOURCE_BARRIER **result)
+		const D3D12_RESOURCE_BARRIER **result,
+		DX12BarrierResourceMeta *metaOut = nullptr,
+		UINT metaCapacity = 0)
 	{
 		if (!result)
 			return;
@@ -329,8 +377,14 @@ public:
 		DX12_PROF_ADD_ITEMS("Rm.BarrierUnwrap", static_cast<LONG64>(count));
 		const unsigned variants = DX12RecordingVariants::Mask();
 		if (variants == 0) {
-			DX12Wrapper::UnwrapResourceBarrierArray(source, count, storage, result);
+			DX12Wrapper::UnwrapResourceBarrierArrayWithMeta(
+				source, count, storage, result, metaOut, metaCapacity);
 			return;
+		}
+		if (metaOut && metaCapacity) {
+			const UINT clearCount = (std::min)(count, metaCapacity);
+			for (UINT i = 0; i < clearCount; ++i)
+				metaOut[i] = {};
 		}
 		const bool reuseProbe = DX12RecordingVariants::UseBarrierBatchProbe(variants);
 		const bool repeatProbe = (variants & static_cast<unsigned>(DX12RecordingVariants::Option::RepeatRecordingWork)) != 0;
@@ -435,7 +489,7 @@ public:
 		std::vector<ID3D12CommandList*> heapUnwrapped;
 		ID3D12CommandList *const *activeCommandLists = commandLists;
 		if (commandLists && numCommandLists) {
-			DX12_PROF_STAGE_SCOPE(QueueSubmitListUnwrap);
+			DX12_LAZY_PROF_STAGE_SCOPE(QueueSubmitListUnwrap);
 			ID3D12CommandList **unwrapped = stackUnwrapped;
 			if (numCommandLists > ARRAYSIZE(stackUnwrapped)) {
 				heapUnwrapped.resize(numCommandLists);
@@ -785,7 +839,7 @@ public:
 		ID3D12CommandList *const *commandLists,
 		DX12CommandListHookSignatures::QueueExecuteCommandLists original)
 	{
-		DX12_PROF_API_SCOPE(ExecuteCommandLists);
+		DX12_LAZY_PROF_API_SCOPE(ExecuteCommandLists);
 		DX12_DIAG_QPC(totalBegin);
 		DX12_DIAG_QPC(unwrapBegin);
 		// Use the stack for up to eight command lists, then fall back to the heap.
@@ -795,7 +849,7 @@ public:
 		const bool trackRendered = DX12RuntimeState::UsesRenderedRecordingClock() && !DX12InternalReplayState::IsActive();
 		bool submittedGraphics = false;
 		if (commandLists && numCommandLists) {
-			DX12_PROF_STAGE_SCOPE(QueueSubmitListUnwrap);
+			DX12_LAZY_PROF_STAGE_SCOPE(QueueSubmitListUnwrap);
 			ID3D12CommandList **dest = stackUnwrapped;
 			if (numCommandLists > 8) {
 				heapUnwrapped.resize(numCommandLists);
@@ -859,7 +913,7 @@ public:
 		DX12CommandListHookSignatures::DrawInstanced original,
 		UINT64 drawFlags)
 	{
-		DX12_PROF_API_SCOPE(DrawInstanced);
+		DX12_LAZY_PROF_API_SCOPE(DrawInstanced);
 		if (!(drawFlags & (DX12HotPathState::MASK_DRAW_WORK |
 				DX12HotPathState::FLAG_PRESENT_REPLACEMENT |
 				DX12HotPathState::FLAG_DRAWSRV_PENDING_RESTORE))) {
@@ -935,7 +989,7 @@ public:
 		DX12CommandListHookSignatures::DrawIndexedInstanced original,
 		UINT64 drawFlags)
 	{
-		DX12_PROF_API_SCOPE(DrawIndexedInstanced);
+		DX12_LAZY_PROF_API_SCOPE(DrawIndexedInstanced);
 		if (original && DX12DrawHookFlow::CanForwardBoundIndexedDraw(
 			runtimeState, drawFlags, indexCountPerInstance, startIndexLocation)) {
 			DX12SubmitWakeTrace::CpuScope pass(DX12SubmitWakeTrace::CpuStage::BoundIndexPassthrough);
@@ -986,7 +1040,7 @@ public:
 		DX12NativeDispatch original)
 	{
 		DX12SimulateContext *runtimeState = nullptr;
-		const UINT64 dispatchFlags = DX12HotPathState::HookWorkFlags;
+		const UINT64 dispatchFlags = DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed);
 		if (dispatchFlags & DX12HotPathState::MASK_DISPATCH_WORK)
 			runtimeState = DX12CommandListRuntime::GetStatePtrFast(commandList);
 		DX12WrapperRuntimeUtils::Dispatch(
@@ -1008,7 +1062,7 @@ public:
 		DX12NativeDispatch original,
 		UINT64 dispatchFlags)
 	{
-		DX12_PROF_API_SCOPE(Dispatch);
+		DX12_LAZY_PROF_API_SCOPE(Dispatch);
 		// The wrapper already evaluated this same mask on its fast path; only
 		// a null original (forward through DirectDispatch) can still take the
 		// no-work branch here, so re-check with the flags it passed down
@@ -1054,7 +1108,7 @@ public:
 		UINT64 countBufferOffset,
 		DX12CommandListHookSignatures::ExecuteIndirect original)
 	{
-		DX12_PROF_API_SCOPE(ExecuteIndirect);
+		DX12_LAZY_PROF_API_SCOPE(ExecuteIndirect);
 		ID3D12Resource *unwrappedArgumentBuffer = UnwrapResource(argumentBuffer);
 		ID3D12Resource *unwrappedCountBuffer = UnwrapResource(countBuffer);
 		ID3D12CommandSignature *unwrappedCommandSignature = UnwrapCommandSignature(commandSignature);
@@ -1273,7 +1327,7 @@ public:
 		UINT64 value,
 		DX12CommandListHookSignatures::QueueSignal original)
 	{
-		DX12_PROF_API_SCOPE(QueueSignal);
+		DX12_LAZY_PROF_API_SCOPE(QueueSignal);
 		ID3D12Fence *unwrappedFence = UnwrapFence(fence);
 		DX12_DIAG_QPC(begin);
 		const auto wakeTrace = DX12SubmitWakeTrace::Begin();
@@ -1293,7 +1347,7 @@ public:
 		UINT64 value,
 		DX12CommandListHookSignatures::QueueWait original)
 	{
-		DX12_PROF_API_SCOPE(QueueWait);
+		DX12_LAZY_PROF_API_SCOPE(QueueWait);
 		ID3D12Fence *unwrappedFence = UnwrapFence(fence);
 		DX12_DIAG_QPC(begin);
 		const auto wakeTrace = DX12SubmitWakeTrace::Begin();
@@ -1315,18 +1369,18 @@ public:
 		ID3D12PipelineState *initialState,
 		DX12CommandListHookSignatures::ResetCommandList original)
 	{
-		DX12_PROF_API_SCOPE(ResetCommandList);
+		DX12_LAZY_PROF_API_SCOPE(ResetCommandList);
 		ID3D12CommandAllocator *unwrappedAllocator = UnwrapCommandAllocator(allocator);
 		ID3D12PipelineState *unwrappedInitialState = UnwrapPipelineState(initialState);
 		HRESULT hr;
 		{
-			DX12_PROF_STAGE_SCOPE(ResetCommandListNative);
+			DX12_LAZY_PROF_STAGE_SCOPE(ResetCommandListNative);
 			hr = original ? original(commandList, unwrappedAllocator, unwrappedInitialState) :
 				commandList->Reset(unwrappedAllocator, unwrappedInitialState);
 		}
 		if (SUCCEEDED(hr)) {
 			{
-				DX12_PROF_STAGE_SCOPE(ResetCommandListRecording);
+				DX12_LAZY_PROF_STAGE_SCOPE(ResetCommandListRecording);
 				DX12ReadbackForgetRecording(commandList);
 				if (runtimeState)
 					DX12CommandListRuntime::Reset(runtimeState, unwrappedInitialState);
@@ -1334,10 +1388,10 @@ public:
 					DX12CommandListRuntime::Reset(commandList, unwrappedInitialState);
 			}
 			{
-				DX12_PROF_STAGE_SCOPE(ResetCommandListLifecycle);
+				DX12_LAZY_PROF_STAGE_SCOPE(ResetCommandListLifecycle);
 				DX12CommandListLifecycle::Reset(commandList, unwrappedInitialState);
 			}
-			DX12_PROF_STAGE_SCOPE(ResetCommandListInitialPipeline);
+			DX12_LAZY_PROF_STAGE_SCOPE(ResetCommandListInitialPipeline);
 			if (!runtimeState)
 				runtimeState = DX12CommandListRuntime::GetStatePtrFast(commandList);
 			if (runtimeState) {
@@ -1355,21 +1409,22 @@ public:
 		DX12SimulateContext &runtimeState,
 		DX12CommandListHookSignatures::CloseCommandList original)
 	{
-		DX12_PROF_API_SCOPE(CloseCommandList);
-		DX12_PROF_STAGE_SCOPE(CloseCommandList);
+		DX12_LAZY_PROF_API_SCOPE(CloseCommandList);
+		DX12_LAZY_PROF_STAGE_SCOPE(CloseCommandList);
 		if (runtimeState.recordingComputeResources) {
-			DX12_PROF_STAGE_SCOPE(CloseFinalizeComputeResources);
+			DX12_LAZY_PROF_STAGE_SCOPE(CloseFinalizeComputeResources);
 			DX12FinishRecordingComputeResources(commandList, *runtimeState.recordingComputeResources);
 		}
 		HRESULT result;
 		{
-			DX12_PROF_STAGE_SCOPE(CloseCommandListNative);
+			DX12_LAZY_PROF_STAGE_SCOPE(CloseCommandListNative);
 			result = original ? original(commandList) : commandList->Close();
 		}
 		if (SUCCEEDED(result)) {
-			DX12_PROF_STAGE_SCOPE(ClosePublishRecordingState);
+			DX12_LAZY_PROF_STAGE_SCOPE(ClosePublishRecordingState);
 			runtimeState.recordingClosed = true;
 			runtimeState.storeCbv.reset();
+			runtimeState.lastRetainedPreSkinHeap = nullptr;
 			// Release retained RTV/DSV COM references (including swap-chain back buffers)
 			// on Close so pooled closed command lists never pin an old flip-model swap
 			// chain to its HWND during DLSS/FSR Frame Generation recreation.
@@ -1395,7 +1450,7 @@ public:
 		ID3D12PipelineState *pipelineState,
 		DX12CommandListHookSignatures::SetPipelineState original)
 	{
-		DX12_PROF_API_SCOPE(SetPipelineState);
+		DX12_LAZY_PROF_API_SCOPE(SetPipelineState);
 		DX12_PROF_STAGE_BEGIN(SetPipelineState);
 		// UnwrapPipelineState / UnwrapRootSignature already resolve through the
 		// wrapper registry's 64-slot TLS cache, which validates its entries
@@ -1423,7 +1478,7 @@ public:
 		const D3D12_RESOURCE_BARRIER *barriers,
 		DX12CommandListHookSignatures::ResourceBarrier original, bool skipReadback)
 	{
-		DX12_PROF_API_SCOPE(ResourceBarrier);
+		DX12_LAZY_PROF_API_SCOPE(ResourceBarrier);
 		DX12_PROF_STAGE_BEGIN(ResourceBarrier);
 		const D3D12_RESOURCE_BARRIER *activeBarriers = barriers;
 		// The fallback owns activeBarriers too: keep it alive through capture
@@ -1431,16 +1486,30 @@ public:
 		std::vector<D3D12_RESOURCE_BARRIER> localBarriers;
 		std::vector<D3D12_RESOURCE_BARRIER> &unwrappedBarriers =
 			runtimeState ? runtimeState->barrierScratch : localBarriers;
+		constexpr UINT kBarrierMetaStackCap = 32;
+		DX12BarrierResourceMeta barrierMetaStack[kBarrierMetaStackCap];
+		const UINT64 barrierFlags = DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed);
+		const bool wantBarrierMeta = runtimeState &&
+			!DX12InternalReplayState::IsActive() &&
+			(barrierFlags & (DX12HotPathState::FLAG_CUSTOM_COMPUTE |
+				DX12HotPathState::FLAG_IA_BUFFER_REGION |
+				DX12HotPathState::FLAG_TEXTURE_CAPTURE)) != 0;
+		const UINT barrierMetaCount = wantBarrierMeta ?
+			(std::min<UINT>)(numBarriers, kBarrierMetaStackCap) : 0u;
 		DX12_PROF_STAGE_BEGIN(BarrierUnwrap);
 		{
 			DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::BarrierUnwrap);
-			UnwrapResourceBarrierArray(barriers, numBarriers, &unwrappedBarriers, &activeBarriers);
+			UnwrapResourceBarrierArray(
+				barriers, numBarriers, &unwrappedBarriers, &activeBarriers,
+				wantBarrierMeta ? barrierMetaStack : nullptr, barrierMetaCount);
 		}
 		DX12_PROF_STAGE_END(BarrierUnwrap);
 		DX12_PROF_STAGE_BEGIN(BarrierCapture);
 		{
 			DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::BarrierCapture);
-			DX12CommandListRuntime::ObserveComputeResourceBarriers(runtimeState, numBarriers, activeBarriers);
+			DX12ObserveComputeResourceBarriersWithMeta(
+				runtimeState, numBarriers, activeBarriers,
+				wantBarrierMeta ? barrierMetaStack : nullptr, barrierMetaCount);
 			DX12CommandListStateFlow::CaptureResourceBarrier(commandList, numBarriers, activeBarriers);
 		}
 		DX12_PROF_STAGE_END(BarrierCapture);
@@ -1662,12 +1731,12 @@ public:
 		const D3D12_INDEX_BUFFER_VIEW *view,
 		DX12CommandListHookSignatures::IaSetIndexBuffer original)
 	{
-		DX12_PROF_API_SCOPE(IASetIndexBuffer);
+		DX12_LAZY_PROF_API_SCOPE(IASetIndexBuffer);
 		// Plan fix A: a game rebind supersedes a live static-template IA
 		// replacement. Restore the snapshotted original views first so slots
 		// this call does not cover do not keep the mod view.
-		if (runtimeState && runtimeState->staticTemplateIaApplied) {
-			DX12_PROF_STAGE_SCOPE(IaBindRestoreStaticTemplate);
+		if (runtimeState && runtimeState->staticTemplateIaApplied) [[unlikely]] {
+			DX12_LAZY_PROF_STAGE_SCOPE(IaBindRestoreStaticTemplate);
 			DX12IaReplacementExecutorCallbacks callbacks;
 			callbacks.setIndexBuffer = DirectSetIndexBuffer;
 			callbacks.setVertexBuffers = DirectSetVertexBuffers;
@@ -1710,10 +1779,155 @@ public:
 	// handful of published target extents, and each is a superset of what
 	// RedirectVertexBufferViews could redirect, so a false answer here means the
 	// walk cannot change a single view.
-	static bool PreSkinRedirectPossible(
+	static __forceinline UINT64 PreSkinRedirectBloomBit(UINT64 page)
+	{
+		return UINT64{1} << ((page * 11400714819323198485ull) >> 58);
+	}
+
+	static __forceinline bool PreSkinRedirectPossible(
 		const D3D12_VERTEX_BUFFER_VIEW *views, UINT count)
 	{
-		return DX12ModMayNeedPreSkinIaRedirectForViews(views, count);
+		if (!gHasAnyPreSkinIaRedirectTargets.load(std::memory_order_relaxed))
+			return false;
+		if (!views || !count)
+			return false;
+		const UINT32 seq1 = gPreSkinRedirectBoundsSeq.load(std::memory_order_acquire);
+		if (seq1 & 1u)
+			return DX12ModMayNeedPreSkinIaRedirectForViews(views, count);
+		if (gPreSkinRedirectHasUnbounded.load(std::memory_order_relaxed))
+			return DX12ModMayNeedPreSkinIaRedirectForViews(views, count);
+		const UINT64 minVa = gPreSkinRedirectMinVa.load(std::memory_order_relaxed);
+		const UINT64 maxVa = gPreSkinRedirectMaxVa.load(std::memory_order_relaxed);
+		const UINT64 bloom = gPreSkinRedirectPageBloom.load(std::memory_order_relaxed);
+		std::atomic_thread_fence(std::memory_order_acquire);
+		const UINT32 seq2 = gPreSkinRedirectBoundsSeq.load(std::memory_order_relaxed);
+		if (seq1 != seq2)
+			return DX12ModMayNeedPreSkinIaRedirectForViews(views, count);
+		if (minVa >= maxVa)
+			return false;
+		const UINT limit = count < D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT
+			? count : D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT;
+		if (bloom == UINT64_MAX) {
+			for (UINT i = 0; i < limit; ++i) {
+				const UINT64 va = views[i].BufferLocation;
+				if (va >= minVa && va < maxVa)
+					return DX12ModMayNeedPreSkinIaRedirectForViews(views, count);
+			}
+		} else {
+			for (UINT i = 0; i < limit; ++i) {
+				const UINT64 va = views[i].BufferLocation;
+				if (va >= minVa && va < maxVa &&
+					(bloom & PreSkinRedirectBloomBit(va >> 12)) != 0)
+					return DX12ModMayNeedPreSkinIaRedirectForViews(views, count);
+			}
+		}
+		return false;
+	}
+
+	// Exact inline mirror of DX12CommandListRuntime::RememberVertexBuffers for
+	// the hot IASetVertexBuffers fast path (avoids cross-TU call per bind).
+	static __forceinline bool RememberVertexBuffersFast(
+		DX12SimulateContext *state,
+		UINT startSlot,
+		UINT count,
+		const D3D12_VERTEX_BUFFER_VIEW *views)
+	{
+		DX12ActiveIaState &ia = state->ia;
+		if (startSlot >= ARRAYSIZE(ia.vertexBuffers) ||
+			count > static_cast<UINT>(ARRAYSIZE(ia.vertexBuffers)) - startSlot)
+			return true;
+		DX12_PROF_COUNT("Rm.RuntimeVertexBufferCalls");
+		DX12_PROF_ADD_ITEMS("Rm.RuntimeVertexBufferSlots", static_cast<LONG64>(count));
+		const UINT64 iaPropEpoch = DX12HotPathState::iaPropertyEpoch.load(std::memory_order_relaxed);
+		bool firstObserved = false;
+		if (iaPropEpoch & 1u) [[unlikely]] {
+			const UINT64 slots = count ? ((UINT64{1} << count) - 1) << startSlot : 0;
+			firstObserved = ia.ObservePropertySlots(iaPropEpoch, slots);
+		}
+		if (count == 1 && views) [[likely]] {
+			const UINT64 va = views->BufferLocation;
+			const UINT size = views->SizeInBytes;
+			const UINT stride = views->StrideInBytes;
+			D3D12_VERTEX_BUFFER_VIEW &dst = ia.vertexBuffers[startSlot];
+			if (ia.hasVertexBuffer[startSlot] &&
+				dst.BufferLocation == va &&
+				dst.SizeInBytes == size &&
+				dst.StrideInBytes == stride) {
+				return firstObserved;
+			}
+			ia.hasVertexBuffer[startSlot] = true;
+			dst.BufferLocation = va;
+			dst.SizeInBytes = size;
+			dst.StrideInBytes = stride;
+			const uint32_t slotBit = 1u << startSlot;
+			if (ia.vbAuxDirtyMask & slotBit) [[unlikely]] {
+				ia.vbAuxDirtyMask &= ~slotBit;
+				ia.vertexBufferHashValid[startSlot] = false;
+				ia.vertexBufferHashes[startSlot] = 0;
+				ia.vertexBufferHashResolveGeneration[startSlot] = 0;
+				if (ia.vertexBufferResolved[startSlot]) {
+					ia.vertexBufferResolved[startSlot] = false;
+					ia.vertexBufferResources[startSlot] = DX12BufferResourceSummary();
+				}
+			}
+			state->iaEpoch++;
+			if (!state->iaEpoch)
+				state->iaEpoch = 1;
+			state->resolvedDraw.plan.dirty = true;
+			++state->resolvedDraw.plan.invalidationSerial;
+			if (!state->resolvedDraw.plan.invalidationSerial)
+				state->resolvedDraw.plan.invalidationSerial = 1;
+			return true;
+		}
+		bool changedAny = false;
+		for (UINT i = 0; i < count; ++i) {
+			const UINT slot = startSlot + i;
+			D3D12_VERTEX_BUFFER_VIEW &dst = ia.vertexBuffers[slot];
+			if (views) {
+				const UINT64 va = views[i].BufferLocation;
+				const UINT size = views[i].SizeInBytes;
+				const UINT stride = views[i].StrideInBytes;
+				if (ia.hasVertexBuffer[slot] &&
+					dst.BufferLocation == va &&
+					dst.SizeInBytes == size &&
+					dst.StrideInBytes == stride) {
+					continue;
+				}
+				ia.hasVertexBuffer[slot] = true;
+				dst.BufferLocation = va;
+				dst.SizeInBytes = size;
+				dst.StrideInBytes = stride;
+			} else {
+				if (!ia.hasVertexBuffer[slot])
+					continue;
+				ia.hasVertexBuffer[slot] = false;
+				dst.BufferLocation = 0;
+				dst.SizeInBytes = 0;
+				dst.StrideInBytes = 0;
+			}
+			const uint32_t slotBit = 1u << slot;
+			if (ia.vbAuxDirtyMask & slotBit) [[unlikely]] {
+				ia.vbAuxDirtyMask &= ~slotBit;
+				ia.vertexBufferHashValid[slot] = false;
+				ia.vertexBufferHashes[slot] = 0;
+				ia.vertexBufferHashResolveGeneration[slot] = 0;
+				if (ia.vertexBufferResolved[slot]) {
+					ia.vertexBufferResolved[slot] = false;
+					ia.vertexBufferResources[slot] = DX12BufferResourceSummary();
+				}
+			}
+			changedAny = true;
+		}
+		if (changedAny) {
+			state->iaEpoch++;
+			if (!state->iaEpoch)
+				state->iaEpoch = 1;
+			state->resolvedDraw.plan.dirty = true;
+			++state->resolvedDraw.plan.invalidationSerial;
+			if (!state->resolvedDraw.plan.invalidationSerial)
+				state->resolvedDraw.plan.invalidationSerial = 1;
+		}
+		return changedAny || firstObserved;
 	}
 
 	static void IASetVertexBuffers(
@@ -1737,12 +1951,12 @@ public:
 		const D3D12_VERTEX_BUFFER_VIEW *views,
 		DX12CommandListHookSignatures::IaSetVertexBuffers original)
 	{
-		DX12_PROF_API_SCOPE(IASetVertexBuffers);
+		DX12_LAZY_PROF_API_SCOPE(IASetVertexBuffers);
 		// Plan fix A: a game rebind supersedes a live static-template IA
 		// replacement. Restore the snapshotted original views first so slots
 		// this call does not cover do not keep the mod view.
-		if (runtimeState && runtimeState->staticTemplateIaApplied) {
-			DX12_PROF_STAGE_SCOPE(IaBindRestoreStaticTemplate);
+		if (runtimeState && runtimeState->staticTemplateIaApplied) [[unlikely]] {
+			DX12_LAZY_PROF_STAGE_SCOPE(IaBindRestoreStaticTemplate);
 			DX12IaReplacementExecutorCallbacks callbacks;
 			callbacks.setIndexBuffer = DirectSetIndexBuffer;
 			callbacks.setVertexBuffers = DirectSetVertexBuffers;
@@ -1756,7 +1970,7 @@ public:
 		bool hasStaticReplacements = false;
 		bool mayRedirectPreSkin = false;
 		{
-			DX12_PROF_STAGE_SCOPE(IaBindRedirectPredicates);
+			DX12_LAZY_PROF_STAGE_SCOPE(IaBindRedirectPredicates);
 			hasStaticReplacements = DX12HasStaticIaReplacements();
 			if (!hasStaticReplacements) {
 				mayRedirectPreSkin =
@@ -1765,16 +1979,35 @@ public:
 		}
 		if (!hasStaticReplacements && !mayRedirectPreSkin) {
 			DX12_PROF_COUNT("Rm.IaBindFastPath");
-			if (startSlot == 0 && count > 0 && runtimeState &&
+			if (runtimeState && startSlot == 0 && count > 0 &&
+				!DX12InternalReplayState::IsActive() &&
 				runtimeState->ia.vb0PreSkinProducerTag != 0) [[unlikely]] {
 				runtimeState->ia.vb0PreSkinProducerTag = 0;
-				DX12CommandListRuntime::BumpIaEpoch(runtimeState);
+				runtimeState->iaEpoch++;
+				if (!runtimeState->iaEpoch)
+					runtimeState->iaEpoch = 1;
+				runtimeState->resolvedDraw.plan.dirty = true;
+				++runtimeState->resolvedDraw.plan.invalidationSerial;
+				if (!runtimeState->resolvedDraw.plan.invalidationSerial)
+					runtimeState->resolvedDraw.plan.invalidationSerial = 1;
 			}
-			bool changed = false;
+			bool changed = true;
 			{
-				DX12_PROF_STAGE_SCOPE(IaBindCapture);
-				changed = DX12CommandListStateFlow::CaptureVertexBuffers(
-					commandList, runtimeState, startSlot, count, views);
+				DX12_LAZY_PROF_STAGE_SCOPE(IaBindCapture);
+				if (runtimeState &&
+					DX12HotPathState::skipBindings.load(std::memory_order_relaxed) &&
+					!DX12InternalReplayState::IsActive()) {
+					DX12_PROF_COUNT("FastForward");
+					const UINT64 flags = DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed);
+					if (DX12HotPathState::HasAnyFlag(flags, DX12HotPathState::FLAG_HUNT_ENABLED))
+						DX12_PROF_COUNT("IaHuntIaUpdate");
+					if (DX12HotPathState::NeedsResidentIaState(flags)) {
+						changed = RememberVertexBuffersFast(runtimeState, startSlot, count, views);
+					}
+				} else {
+					changed = DX12CommandListStateFlow::CaptureVertexBuffers(
+						commandList, runtimeState, startSlot, count, views);
+				}
 			}
 			if (!changed)
 				return;
@@ -1795,7 +2028,7 @@ public:
 		DX12_PROF_STAGE_END(IaBindViewArraysClear);
 		const D3D12_VERTEX_BUFFER_VIEW *activeViews = views;
 		if (hasStaticReplacements) {
-			DX12_PROF_STAGE_SCOPE(IaBindStaticRedirect);
+			DX12_LAZY_PROF_STAGE_SCOPE(IaBindStaticRedirect);
 			if (TryRedirectStaticIaVertexBuffers(
 				    commandList,
 				    runtimeState,
@@ -1811,7 +2044,7 @@ public:
 		}
 		uint64_t vb0PreSkinProducerTag = 0;
 		if (activeViews == views || activeViews == staticRedirectedViews) {
-			DX12_PROF_STAGE_SCOPE(IaBindPreSkinRedirect);
+			DX12_LAZY_PROF_STAGE_SCOPE(IaBindPreSkinRedirect);
 			if (mayRedirectPreSkin) {
 				const D3D12_VERTEX_BUFFER_VIEW *preSkinInput = activeViews;
 				D3D12_VERTEX_BUFFER_VIEW *preSkinOutput = redirectedViews;
@@ -1830,14 +2063,21 @@ public:
 				DX12_PROF_COUNT("Rm.IaPreSkinRedirectGated");
 			}
 		}
-		if (startSlot == 0 && count > 0 && runtimeState &&
+		if (runtimeState && startSlot == 0 && count > 0 &&
+			!DX12InternalReplayState::IsActive() &&
 			runtimeState->ia.vb0PreSkinProducerTag != vb0PreSkinProducerTag) {
 			runtimeState->ia.vb0PreSkinProducerTag = vb0PreSkinProducerTag;
-			DX12CommandListRuntime::BumpIaEpoch(runtimeState);
+			runtimeState->iaEpoch++;
+			if (!runtimeState->iaEpoch)
+				runtimeState->iaEpoch = 1;
+			runtimeState->resolvedDraw.plan.dirty = true;
+			++runtimeState->resolvedDraw.plan.invalidationSerial;
+			if (!runtimeState->resolvedDraw.plan.invalidationSerial)
+				runtimeState->resolvedDraw.plan.invalidationSerial = 1;
 		}
 		bool changed = false;
 		{
-			DX12_PROF_STAGE_SCOPE(IaBindCapture);
+			DX12_LAZY_PROF_STAGE_SCOPE(IaBindCapture);
 			changed = DX12CommandListStateFlow::CaptureVertexBuffers(
 				commandList, runtimeState, startSlot, count, activeViews);
 		}
@@ -1854,7 +2094,7 @@ public:
 		// Probe-only PreSkin still needs the live compute state, but it can use
 		// the lightweight runtime resident path instead of the heavy tracker.
 		return DX12HotPathState::skipAll &&
-			!DX12HotPathState::NeedsPreSkinComputeBinding(DX12HotPathState::HookWorkFlags);
+			!DX12HotPathState::NeedsPreSkinComputeBinding(DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed));
 	}
 
 	static bool ShouldSkipGraphicsBinding()
@@ -1862,6 +2102,119 @@ public:
 		// Graphics root tracking is only needed for heavy capture modes or
 		// descriptor-aware Mod work. Plain shader replacement can forward calls.
 		return DX12HotPathState::skipGraphicsBindings != 0;
+	}
+
+	// Exact inline mirror of DX12CommandListRuntime::RememberRootDescriptorTable
+	// so hot graphics/compute Set*RootDescriptorTable calls never cross TUs.
+	static __forceinline bool RememberRootDescriptorTableFast(
+		DX12SimulateContext *state,
+		bool graphics,
+		UINT rootParameterIndex,
+		D3D12_GPU_DESCRIPTOR_HANDLE baseDescriptor,
+		UINT64 hookFlags)
+	{
+		const unsigned stage = graphics ? 0u : 1u;
+		bool firstObservation = false;
+		const UINT64 srvEpoch = DX12HotPathState::srvPropertyEpoch[stage].load(std::memory_order_relaxed);
+		if (srvEpoch & 1u) [[unlikely]] {
+			auto &obs = state->srvObservations[stage];
+			if (obs.epoch != srvEpoch)
+				obs = {srvEpoch};
+			const UINT64 bit = UINT64{1} << rootParameterIndex;
+			firstObservation = !(obs.roots & bit);
+			obs.roots |= bit;
+		}
+		if (hookFlags & DX12HotPathState::FLAG_STORE_CBV) [[unlikely]] {
+			if (DX12StoreCbv::enabled.load(std::memory_order_relaxed))
+				DX12StoreCbv::Observe(*state, graphics, rootParameterIndex,
+					baseDescriptor.ptr ? DX12StoreCbv::Table : 0);
+		}
+		RootTableState &table = graphics ?
+			state->graphicsRootTables[rootParameterIndex] :
+			state->computeRootTables[rootParameterIndex];
+		if (table.valid && table.baseDescriptor.ptr == baseDescriptor.ptr)
+			return firstObservation;
+		if (!table.valid) {
+			table.valid = true;
+			table.rootParameterIndex = rootParameterIndex;
+			if (graphics) {
+				++state->graphicsRootTableValidCount;
+				state->graphicsRootTableValidMask |= UINT64{1} << rootParameterIndex;
+			} else {
+				++state->computeRootTableValidCount;
+				state->computeRootTableValidMask |= UINT64{1} << rootParameterIndex;
+			}
+		}
+		table.baseDescriptor = baseDescriptor;
+		bool heapResolved = false;
+		if (state->runtimeCbvSrvUavHeapResolved &&
+			state->runtimeCbvSrvUavHeap.heap == state->cbvSrvUavHeap) {
+			const DX12DescriptorHeapSummary &heap = state->runtimeCbvSrvUavHeap;
+			if (heap.increment != 0 && heap.gpuStart != 0 &&
+				baseDescriptor.ptr >= heap.gpuStart) {
+				const UINT64 byteOffset = baseDescriptor.ptr - heap.gpuStart;
+				const UINT64 tableBaseIndex = state->runtimeCbvSrvUavPowerOfTwo ?
+					(byteOffset >> state->runtimeCbvSrvUavIncrementShift) :
+					(byteOffset / heap.increment);
+				if (tableBaseIndex < heap.numDescriptors) {
+					if (!table.runtimeHeapResolved ||
+						table.runtimeHeap != heap.heap ||
+						table.runtimeHeapVersion != heap.version ||
+						table.runtimeHeapGpuStart != heap.gpuStart ||
+						table.runtimeHeapIncrement != heap.increment) [[unlikely]] {
+						table.runtimeHeapResolved = true;
+						table.runtimeHeap = heap.heap;
+						table.runtimeHeapType = heap.type;
+						table.runtimeHeapCpuStart = heap.cpuStart;
+						table.runtimeHeapGpuStart = heap.gpuStart;
+						table.runtimeHeapIncrement = heap.increment;
+						table.runtimeHeapNumDescriptors = heap.numDescriptors;
+						table.runtimeHeapVersion = heap.version;
+					}
+					const UINT64 tableOffset = state->runtimeCbvSrvUavPowerOfTwo ?
+						(tableBaseIndex << state->runtimeCbvSrvUavIncrementShift) :
+						(tableBaseIndex * heap.increment);
+					table.runtimeTableBaseIndex = tableBaseIndex;
+					table.runtimeTableCpuStart =
+						heap.cpuStart + static_cast<SIZE_T>(tableOffset);
+					table.runtimeTableGpuStart = heap.gpuStart + tableOffset;
+					heapResolved = true;
+				}
+			}
+		}
+		if (!heapResolved && table.runtimeHeapResolved) [[unlikely]] {
+			table.runtimeHeapResolved = false;
+			table.runtimeHeap = nullptr;
+			table.runtimeHeapType = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+			table.runtimeHeapCpuStart = 0;
+			table.runtimeHeapGpuStart = 0;
+			table.runtimeHeapIncrement = 0;
+			table.runtimeHeapNumDescriptors = 0;
+			table.runtimeHeapVersion = 0;
+			table.runtimeTableBaseIndex = 0;
+			table.runtimeTableCpuStart = 0;
+			table.runtimeTableGpuStart = 0;
+		}
+		auto bumpSerial = [](UINT64 &serial) {
+			serial = (serial == UINT64_MAX) ? 1u : (serial + 1u);
+		};
+		if (!graphics) {
+			state->computeBindingSerial++;
+			if (!state->computeBindingSerial)
+				state->computeBindingSerial = 1;
+			state->computeRootDirtyMask |= UINT64{1} << rootParameterIndex;
+			if (!state->computeRootUsedMaskValid ||
+				(state->computeRootUsedMask & (UINT64{1} << rootParameterIndex)) != 0) {
+				bumpSerial(state->computeDescriptorQuerySerial);
+				bumpSerial(state->computeDescriptorBindingVersion);
+			}
+			bumpSerial(state->computeRootBindingRevisions[rootParameterIndex]);
+		} else {
+			bumpSerial(state->graphicsDescriptorQuerySerial);
+			bumpSerial(state->graphicsRootBindingRevisions[rootParameterIndex]);
+		}
+		bumpSerial(state->bindingQuerySerial);
+		return true;
 	}
 
 	static void SetComputeRootSignature(
@@ -1880,19 +2233,17 @@ public:
 		ID3D12RootSignature *rootSignature,
 		DX12CommandListHookSignatures::SetRootSignature original)
 	{
-		DX12_PROF_API_SCOPE(SetComputeRootSignature);
+		DX12_LAZY_PROF_API_SCOPE(SetComputeRootSignature);
 		ID3D12RootSignature *unwrapped = UnwrapRootSignature(rootSignature);
-		if (!ShouldSkipComputeBinding()) {
-			const UINT64 hookFlags = DX12HotPathState::HookWorkFlags;
+		const UINT64 hookFlags = DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed);
+		const bool skipCompute = DX12HotPathState::skipAll.load(std::memory_order_relaxed) &&
+			!DX12HotPathState::NeedsPreSkinComputeBinding(hookFlags);
+		if (!skipCompute) {
 			if (runtimeState &&
-				DX12HotPathState::skipBindings &&
+				DX12HotPathState::skipBindings.load(std::memory_order_relaxed) &&
 				!DX12InternalReplayState::IsActive()) {
-				// Fast path mirroring CaptureRootSignature's skip branch without
-				// the shared fast-skip bookkeeping: keep the deferred pre-skin
-				// restore, resident state and binding hash updates, then drop
-				// redundant calls.
 				DX12CommandListComputeBindingFlow::
-					RestoreDeferredReplacementsBeforeBindingMutation(commandList);
+					RestoreDeferredReplacementsBeforeBindingMutation(commandList, hookFlags);
 				bool changed = true;
 				if (DX12HotPathState::NeedsComputeResidentDescriptorState(hookFlags))
 					changed = DX12CommandListRuntime::RememberComputeRootSignature(
@@ -1909,7 +2260,8 @@ public:
 		} else {
 			// Binding capture is skipped, so the deferred-restore guard in the
 			// capture flow does not run (reload race safety net).
-			DX12ModFlushDrawSrvReplacement(commandList);
+			if (hookFlags & DX12HotPathState::FLAG_DRAWSRV_PENDING_RESTORE) [[unlikely]]
+				DX12ModFlushDrawSrvReplacement(commandList);
 		}
 		if (original) original(commandList, unwrapped);
 		else commandList->SetComputeRootSignature(unwrapped);
@@ -1931,24 +2283,22 @@ public:
 		ID3D12RootSignature *rootSignature,
 		DX12CommandListHookSignatures::SetRootSignature original)
 	{
-		DX12_PROF_API_SCOPE(SetGraphicsRootSignature);
+		DX12_LAZY_PROF_API_SCOPE(SetGraphicsRootSignature);
 		ID3D12RootSignature *unwrapped = UnwrapRootSignature(rootSignature);
-		if (ShouldSkipGraphicsBinding()) {
+		const UINT64 hookFlags = DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed);
+		if (DX12HotPathState::skipGraphicsBindings.load(std::memory_order_relaxed)) {
 			// Binding capture is skipped, so the deferred-restore guard in the
 			// capture flow does not run (reload race safety net).
-			DX12ModFlushDrawSrvReplacement(commandList);
+			if (hookFlags & DX12HotPathState::FLAG_DRAWSRV_PENDING_RESTORE) [[unlikely]]
+				DX12ModFlushDrawSrvReplacement(commandList);
 			if (original) original(commandList, unwrapped); else commandList->SetGraphicsRootSignature(unwrapped);
 		}
 		else {
-			const UINT64 hookFlags = DX12HotPathState::HookWorkFlags;
 			if (runtimeState &&
 				!DX12HotPathState::NeedsGraphicsTrackedBindingCapture(hookFlags) &&
 				!DX12InternalReplayState::IsActive()) {
-				// Fast path mirroring CaptureRootSignature's skip branch without
-				// the shared fast-skip bookkeeping: keep the deferred pre-skin
-				// restore and resident state update, then drop redundant calls.
 				DX12CommandListComputeBindingFlow::
-					RestoreDeferredReplacementsBeforeBindingMutation(commandList);
+					RestoreDeferredReplacementsBeforeBindingMutation(commandList, hookFlags);
 				bool changed = true;
 				if (DX12HotPathState::NeedsGraphicsResidentDescriptorState(hookFlags))
 					changed = DX12CommandListRuntime::RememberGraphicsRootSignature(
@@ -1984,19 +2334,33 @@ public:
 		D3D12_GPU_DESCRIPTOR_HANDLE baseDescriptor,
 		DX12CommandListHookSignatures::SetRootDescriptorTable original)
 	{
-		DX12_PROF_API_SCOPE(SetComputeRootDescriptorTable);
-		if (!ShouldSkipComputeBinding()) {
+		DX12_LAZY_PROF_API_SCOPE(SetComputeRootDescriptorTable);
+		const UINT64 hookFlags = DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed);
+		const bool skipCompute = DX12HotPathState::skipAll.load(std::memory_order_relaxed) &&
+			!DX12HotPathState::NeedsPreSkinComputeBinding(hookFlags);
+		if (skipCompute) {
+			if (hookFlags & DX12HotPathState::FLAG_DRAWSRV_PENDING_RESTORE) [[unlikely]]
+				DX12ModFlushDrawSrvReplacement(commandList);
+		} else if (runtimeState &&
+			DX12HotPathState::skipBindings.load(std::memory_order_relaxed) &&
+			!DX12InternalReplayState::IsActive()) {
+			DX12CommandListComputeBindingFlow::RestoreDeferredReplacementsBeforeBindingMutation(
+				commandList, hookFlags);
+			bool changed = true;
+			if (DX12HotPathState::NeedsComputeResidentDescriptorState(hookFlags) &&
+				rootParameterIndex < MaxRootParameters) {
+				changed = RememberRootDescriptorTableFast(
+					runtimeState, false, rootParameterIndex, baseDescriptor, hookFlags);
+			}
+			if (!changed)
+				return;
+		} else {
 			const bool changed = DX12CommandListComputeBindingFlow::CaptureRootDescriptorTable(
 				commandList, runtimeState, rootParameterIndex, baseDescriptor, false);
 			if (!changed)
 				return;
-		} else if (DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed) &
-				DX12HotPathState::FLAG_DRAWSRV_PENDING_RESTORE) {
-			// Same deferred-restore safety net as the graphics path: the
-			// game's handle targets its own heap.
-			DX12ModFlushDrawSrvReplacement(commandList);
 		}
-		if (!runtimeState || runtimeState->isBundle)
+		if (!runtimeState || runtimeState->isBundle) [[unlikely]]
 			DX12ModRewriteBundleRootDescriptorTable(
 				commandList, false, rootParameterIndex, &baseDescriptor);
 		if (original) original(commandList, rootParameterIndex, baseDescriptor);
@@ -2021,33 +2385,52 @@ public:
 		D3D12_GPU_DESCRIPTOR_HANDLE baseDescriptor,
 		DX12CommandListHookSignatures::SetRootDescriptorTable original)
 	{
-		DX12_PROF_API_SCOPE(SetGraphicsRootDescriptorTable);
-		if (ShouldSkipGraphicsBinding()) {
+		DX12_LAZY_PROF_API_SCOPE(SetGraphicsRootDescriptorTable);
+		const UINT64 hookFlags = DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed);
+		if (DX12HotPathState::skipGraphicsBindings.load(std::memory_order_relaxed)) {
 			// Binding capture is skipped, so the deferred-restore guard in the
 			// capture flow does not run. The game's handle targets its own
 			// heap; restore it before forwarding if a patched mirror is still
 			// bound (reload race safety net - the DrawSrv feature normally
 			// keeps graphics binding capture enabled).
-			if (DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed) &
-					DX12HotPathState::FLAG_DRAWSRV_PENDING_RESTORE)
+			if (hookFlags & DX12HotPathState::FLAG_DRAWSRV_PENDING_RESTORE) [[unlikely]]
 				DX12ModFlushDrawSrvReplacement(commandList);
-			if (!runtimeState || runtimeState->isBundle)
+			if (!runtimeState || runtimeState->isBundle) [[unlikely]]
 				DX12ModRewriteBundleRootDescriptorTable(
 					commandList, true, rootParameterIndex, &baseDescriptor);
 			if (original) original(commandList, rootParameterIndex, baseDescriptor);
 			else commandList->SetGraphicsRootDescriptorTable(rootParameterIndex, baseDescriptor);
+			return;
 		}
-		else {
-			const bool changed = DX12CommandListComputeBindingFlow::CaptureRootDescriptorTable(
-				commandList, runtimeState, rootParameterIndex, baseDescriptor, true);
+		if (runtimeState &&
+			!DX12HotPathState::NeedsGraphicsTrackedBindingCapture(hookFlags) &&
+			!DX12InternalReplayState::IsActive()) {
+			DX12CommandListComputeBindingFlow::RestoreDeferredReplacementsBeforeBindingMutation(
+				commandList, hookFlags);
+			bool changed = true;
+			if (DX12HotPathState::NeedsGraphicsResidentDescriptorState(hookFlags) &&
+				rootParameterIndex < MaxRootParameters) {
+				changed = RememberRootDescriptorTableFast(
+					runtimeState, true, rootParameterIndex, baseDescriptor, hookFlags);
+			}
 			if (!changed)
 				return;
-			if (!runtimeState || runtimeState->isBundle)
+			if (runtimeState->isBundle) [[unlikely]]
 				DX12ModRewriteBundleRootDescriptorTable(
 					commandList, true, rootParameterIndex, &baseDescriptor);
 			if (original) original(commandList, rootParameterIndex, baseDescriptor);
 			else commandList->SetGraphicsRootDescriptorTable(rootParameterIndex, baseDescriptor);
+			return;
 		}
+		const bool changed = DX12CommandListComputeBindingFlow::CaptureRootDescriptorTable(
+			commandList, runtimeState, rootParameterIndex, baseDescriptor, true);
+		if (!changed)
+			return;
+		if (!runtimeState || runtimeState->isBundle)
+			DX12ModRewriteBundleRootDescriptorTable(
+				commandList, true, rootParameterIndex, &baseDescriptor);
+		if (original) original(commandList, rootParameterIndex, baseDescriptor);
+		else commandList->SetGraphicsRootDescriptorTable(rootParameterIndex, baseDescriptor);
 	}
 
 	static void IASetPrimitiveTopology(
@@ -2064,7 +2447,7 @@ public:
 		DX12SimulateContext *runtimeState,
 		D3D12_PRIMITIVE_TOPOLOGY topology)
 	{
-		DX12_PROF_API_SCOPE(IASetPrimitiveTopology);
+		DX12_LAZY_PROF_API_SCOPE(IASetPrimitiveTopology);
 		if (DX12HotPathState::skipAll)
 			commandList->IASetPrimitiveTopology(topology);
 		else {

@@ -20,6 +20,79 @@ DX12CommandListRuntimeShard DX12CommandListRuntime::Shards[DX12CommandListRuntim
 volatile UINT64 DX12CommandListRuntime::TrackingGenerationValue = 1;
 thread_local DX12CommandListRuntimeTlsCache DX12CommandListRuntime::Tls;
 
+namespace {
+
+// 256-slot direct-mapped + 1-hot-slot TLS cache for commandList -> DX12SimulateContext*.
+// Keyed by gStatePtrCacheVersion which only bumps on RegisterDirectState /
+// UnregisterDirectState / Unregister (never on Reset or TrackingGenerationValue),
+// so multi-buffered command-list pools (>16 lists per thread) never fall back to
+// AcquireSRWLockShared(&shard.lock) + shard.directStates.find(commandList).
+std::atomic<UINT64> gStatePtrCacheVersion{1};
+
+struct FastStatePtrEntry
+{
+	ID3D12GraphicsCommandList *commandList = nullptr;
+	DX12SimulateContext *state = nullptr;
+	UINT64 version = 0;
+};
+
+struct FastStatePtrTlsCache
+{
+	static constexpr size_t kSlots = 256;
+	static constexpr size_t kMask = kSlots - 1;
+	ID3D12GraphicsCommandList *hotList = nullptr;
+	DX12SimulateContext *hotState = nullptr;
+	UINT64 hotVersion = 0;
+	std::array<FastStatePtrEntry, kSlots> slots{};
+
+	static size_t SlotFor(ID3D12GraphicsCommandList *list) noexcept
+	{
+		const uintptr_t addr = reinterpret_cast<uintptr_t>(list) >> 6;
+		return static_cast<size_t>(addr ^ (addr >> 8)) & kMask;
+	}
+
+	DX12SimulateContext *Find(ID3D12GraphicsCommandList *list, UINT64 ver) noexcept
+	{
+		if (hotList == list && hotVersion == ver)
+			return hotState;
+		const FastStatePtrEntry &e = slots[SlotFor(list)];
+		if (e.commandList == list && e.version == ver) {
+			hotList = list;
+			hotState = e.state;
+			hotVersion = ver;
+			return e.state;
+		}
+		return nullptr;
+	}
+
+	void Insert(ID3D12GraphicsCommandList *list, DX12SimulateContext *state, UINT64 ver) noexcept
+	{
+		hotList = list;
+		hotState = state;
+		hotVersion = ver;
+		slots[SlotFor(list)] = {list, state, ver};
+	}
+
+	void Invalidate(ID3D12GraphicsCommandList *list) noexcept
+	{
+		if (hotList == list) {
+			hotList = nullptr;
+			hotState = nullptr;
+			hotVersion = 0;
+		}
+		FastStatePtrEntry &e = slots[SlotFor(list)];
+		if (e.commandList == list) {
+			e.commandList = nullptr;
+			e.state = nullptr;
+			e.version = 0;
+		}
+	}
+};
+
+thread_local FastStatePtrTlsCache gFastStatePtrTls;
+
+} // namespace
+
 
 void DX12CommandListRuntime::RegisterDirectState(
 	ID3D12GraphicsCommandList *commandList, DX12SimulateContext *state)
@@ -31,6 +104,8 @@ void DX12CommandListRuntime::RegisterDirectState(
 	AcquireSRWLockExclusive(&shard.lock);
 	shard.directStates[commandList] = state;
 	ReleaseSRWLockExclusive(&shard.lock);
+	gStatePtrCacheVersion.fetch_add(1, std::memory_order_release);
+	gFastStatePtrTls.Invalidate(commandList);
 	DX12CommandListRuntime::TlsInvalidateIfMatch(commandList);
 }
 
@@ -51,6 +126,8 @@ void DX12CommandListRuntime::UnregisterDirectState(ID3D12GraphicsCommandList *co
 		shard.directStates.erase(it);
 	}
 	ReleaseSRWLockExclusive(&shard.lock);
+	gStatePtrCacheVersion.fetch_add(1, std::memory_order_release);
+	gFastStatePtrTls.Invalidate(commandList);
 	DX12CommandListRuntime::TlsInvalidateIfMatch(commandList);
 }
 
@@ -60,6 +137,11 @@ IUnknown *DX12CommandListRuntime::GetCommandListIdentity(
 {
 	if (!commandList)
 		return nullptr;
+
+	if (DX12SimulateContext *fastState = DX12CommandListRuntime::GetStatePtrFast(commandList)) {
+		if (IUnknown *identity = fastState->commandListIdentity)
+			return identity;
+	}
 
 	DX12CommandListRuntimeShard &shard = DX12CommandListRuntime::ShardFor(commandList);
 	AcquireSRWLockShared(&shard.lock);
@@ -257,6 +339,14 @@ void DX12CommandListRuntime::GetTrackingCacheFast(
 		out = Tls.tracking;
 		return;
 	}
+	const UINT64 ptrVer = gStatePtrCacheVersion.load(std::memory_order_acquire);
+	if (DX12SimulateContext *fastPtr = gFastStatePtrTls.Find(commandList, ptrVer)) {
+		if (fastPtr->trackingCache.generation != TrackingGenerationValue)
+			DX12CommandListRuntime::RefreshTrackingCache(fastPtr->trackingCache);
+		DX12_PROF_COUNT("Rm.RuntimeLookupTlsHits");
+		out = fastPtr->trackingCache;
+		return;
+	}
 
 	DX12CommandListRuntimeShard &shard = DX12CommandListRuntime::ShardFor(commandList);
 	AcquireSRWLockShared(&shard.lock);
@@ -264,6 +354,8 @@ void DX12CommandListRuntime::GetTrackingCacheFast(
 	ReleaseSRWLockShared(&shard.lock);
 
 	if (Tls.commandList == commandList) {
+		if (gStatePtrCacheVersion.load(std::memory_order_acquire) == ptrVer)
+			gFastStatePtrTls.Insert(commandList, Tls.statePtr, ptrVer);
 		if (Tls.stateIsDirect)
 			DX12_PROF_COUNT("Rm.RuntimeLookupDirectHits");
 		else
@@ -295,8 +387,14 @@ DX12SimulateContext *DX12CommandListRuntime::GetStatePtrFast(
 {
 	if (!commandList)
 		return nullptr;
+	const UINT64 ptrVer = gStatePtrCacheVersion.load(std::memory_order_acquire);
+	if (DX12SimulateContext *fastPtr = gFastStatePtrTls.Find(commandList, ptrVer)) {
+		DX12_PROF_COUNT("Rm.RuntimeLookupTlsHits");
+		return fastPtr;
+	}
 	DX12SimulateContext *state = DX12CommandListRuntime::TlsLookup(commandList);
 	if (state) {
+		gFastStatePtrTls.Insert(commandList, state, ptrVer);
 		DX12_PROF_COUNT("Rm.RuntimeLookupTlsHits");
 		return state;
 	}
@@ -307,6 +405,8 @@ DX12SimulateContext *DX12CommandListRuntime::GetStatePtrFast(
 	ReleaseSRWLockShared(&shard.lock);
 
 	if (Tls.commandList == commandList) {
+		if (gStatePtrCacheVersion.load(std::memory_order_acquire) == ptrVer)
+			gFastStatePtrTls.Insert(commandList, Tls.statePtr, ptrVer);
 		if (Tls.stateIsDirect)
 			DX12_PROF_COUNT("Rm.RuntimeLookupDirectHits");
 		else
@@ -404,6 +504,8 @@ bool DX12CommandListRuntime::Unregister(ID3D12GraphicsCommandList *commandList)
 
 	DX12CommandListRuntime::TlsInvalidateIfMatch(commandList);
 	if (removed) {
+		gStatePtrCacheVersion.fetch_add(1, std::memory_order_release);
+		gFastStatePtrTls.Invalidate(commandList);
 		DX12CommandListRuntime::BumpTrackingGeneration();
 		DX12FrameAnalysis::LogJsonFunc("CommandListRuntimeUnregister",
 			"\"commandList\":\"%p\"",
@@ -435,7 +537,7 @@ static void DX12RuntimeResetStateForRecording(DX12SimulateContext *state)
 	if (!state)
 		return;
 	state->srvObservations[0] = state->srvObservations[1] = {};
-	state->computeBufferStates.clear();
+	state->computeBufferStates.Clear();
 	state->capturedTextureStates.Clear();
 	state->recordingPipelines = nullptr;
 	state->storeCbv.reset();
@@ -485,8 +587,9 @@ static void DX12RuntimeResetStateForRecording(DX12SimulateContext *state)
 	state->computeRootDirtyMask = 0;
 	state->computeRootUsedMask = 0;
 	state->computeRootUsedMaskValid = false;
-	state->graphicsRootBindingRevisions = {};
-	state->computeRootBindingRevisions = {};
+	// graphicsRootBindingRevisions / computeRootBindingRevisions stay monotonic
+	// across Reset like the descriptor serials above; resolvedDescriptorQueries
+	// are invalidated below, so zeroing both 512-byte arrays is unnecessary.
 	state->graphicsRootTableValidCount = 0;
 	state->graphicsRootSignature = nullptr;
 	state->computeRootSignature = nullptr;
@@ -524,6 +627,7 @@ static void DX12RuntimeResetStateForRecording(DX12SimulateContext *state)
 	state->drawDecision.Reset();
 	state->staticTemplateReplacement.reset();
 	state->staticTemplateIaApplied = false;
+	state->lastRetainedPreSkinHeap = nullptr;
 	// staticTemplateSavedIa is deliberately not cleared: its only reader is
 	// guarded by staticTemplateIaApplied, and the next apply overwrites it
 	// before re-arming that marker. Clearing it here built a whole
@@ -531,33 +635,181 @@ static void DX12RuntimeResetStateForRecording(DX12SimulateContext *state)
 	for (DX12ResolvedDescriptorQueryRuntimeState &query :
 			state->resolvedDescriptorQueries)
 		query.valid = false;
-	state->resolvedGraphicsSrvs = DX12ResolvedGraphicsSrvRuntimeState();
+	state->resolvedGraphicsSrvs.valid = false;
+	state->resolvedGraphicsSrvs.bindings.clear();
+}
+
+void DX12TextureTransitions::GrowAll(size_t newCapacity)
+{
+	std::vector<AllEntry> next(newCapacity);
+	const size_t nextMask = newCapacity - 1;
+	for (const AllEntry &slot : mAllSlots) {
+		if (slot.generation != mGeneration)
+			continue;
+		size_t idx = HashAllocation(slot.allocation) & nextMask;
+		while (next[idx].generation == 1)
+			idx = (idx + 1) & nextMask;
+		next[idx] = slot;
+		next[idx].generation = 1;
+	}
+	mAllSlots.swap(next);
+	// Keep both tables sharing mGeneration: stamp surviving sub entries with 1 too.
+	for (SubEntry &slot : mSubSlots)
+		slot.generation = (slot.generation == mGeneration) ? 1u : 0u;
+	mGeneration = 1;
+}
+
+void DX12TextureTransitions::GrowSub(size_t newCapacity)
+{
+	std::vector<SubEntry> next(newCapacity);
+	const size_t nextMask = newCapacity - 1;
+	for (const SubEntry &slot : mSubSlots) {
+		if (slot.generation != mGeneration)
+			continue;
+		size_t idx = HashAllocationSub(slot.allocation, slot.subresource) & nextMask;
+		while (next[idx].generation == 1)
+			idx = (idx + 1) & nextMask;
+		next[idx] = slot;
+		next[idx].generation = 1;
+	}
+	mSubSlots.swap(next);
+	for (AllEntry &slot : mAllSlots)
+		slot.generation = (slot.generation == mGeneration) ? 1u : 0u;
+	mGeneration = 1;
+}
+
+void DX12TextureTransitions::InsertOrAssignAll(
+	UINT64 allocation, D3D12_RESOURCE_STATES state, UINT64 seq)
+{
+	if (mAllSlots.empty())
+		mAllSlots.resize(kInitialAllCapacity);
+	size_t mask = mAllSlots.size() - 1;
+	size_t idx = HashAllocation(allocation) & mask;
+	while (mAllSlots[idx].generation == mGeneration) {
+		if (mAllSlots[idx].allocation == allocation) {
+			mAllSlots[idx].state = state;
+			mAllSlots[idx].seq = seq;
+			return;
+		}
+		idx = (idx + 1) & mask;
+	}
+	if ((mAllCount + 1) * 10 > mAllSlots.size() * 7) {
+		GrowAll(mAllSlots.size() * 2);
+		mask = mAllSlots.size() - 1;
+		idx = HashAllocation(allocation) & mask;
+		while (mAllSlots[idx].generation == mGeneration)
+			idx = (idx + 1) & mask;
+	}
+	mAllSlots[idx].allocation = allocation;
+	mAllSlots[idx].state = state;
+	mAllSlots[idx].seq = seq;
+	mAllSlots[idx].generation = mGeneration;
+	++mAllCount;
+}
+
+void DX12TextureTransitions::InsertOrAssignSub(
+	UINT64 allocation, UINT subresource, D3D12_RESOURCE_STATES state, UINT64 seq)
+{
+	if (mSubSlots.empty())
+		mSubSlots.resize(kInitialSubCapacity);
+	size_t mask = mSubSlots.size() - 1;
+	size_t idx = HashAllocationSub(allocation, subresource) & mask;
+	while (mSubSlots[idx].generation == mGeneration) {
+		if (mSubSlots[idx].allocation == allocation && mSubSlots[idx].subresource == subresource) {
+			mSubSlots[idx].state = state;
+			mSubSlots[idx].seq = seq;
+			return;
+		}
+		idx = (idx + 1) & mask;
+	}
+	if ((mSubCount + 1) * 10 > mSubSlots.size() * 7) {
+		GrowSub(mSubSlots.size() * 2);
+		mask = mSubSlots.size() - 1;
+		idx = HashAllocationSub(allocation, subresource) & mask;
+		while (mSubSlots[idx].generation == mGeneration)
+			idx = (idx + 1) & mask;
+	}
+	mSubSlots[idx].allocation = allocation;
+	mSubSlots[idx].subresource = subresource;
+	mSubSlots[idx].state = state;
+	mSubSlots[idx].seq = seq;
+	mSubSlots[idx].generation = mGeneration;
+	++mSubCount;
+}
+
+const DX12TextureTransitions::AllEntry *DX12TextureTransitions::FindAll(
+	UINT64 allocation) const noexcept
+{
+	if (mAllCount == 0 || mAllSlots.empty())
+		return nullptr;
+	const size_t mask = mAllSlots.size() - 1;
+	size_t idx = HashAllocation(allocation) & mask;
+	while (mAllSlots[idx].generation == mGeneration) {
+		if (mAllSlots[idx].allocation == allocation)
+			return &mAllSlots[idx];
+		idx = (idx + 1) & mask;
+	}
+	return nullptr;
+}
+
+const DX12TextureTransitions::SubEntry *DX12TextureTransitions::FindSub(
+	UINT64 allocation, UINT subresource) const noexcept
+{
+	if (mSubCount == 0 || mSubSlots.empty())
+		return nullptr;
+	const size_t mask = mSubSlots.size() - 1;
+	size_t idx = HashAllocationSub(allocation, subresource) & mask;
+	while (mSubSlots[idx].generation == mGeneration) {
+		if (mSubSlots[idx].allocation == allocation && mSubSlots[idx].subresource == subresource)
+			return &mSubSlots[idx];
+		idx = (idx + 1) & mask;
+	}
+	return nullptr;
 }
 
 void DX12TextureTransitions::Observe(UINT64 allocation, const D3D12_RESOURCE_TRANSITION_BARRIER &transition, bool pending)
 {
 	const auto sub = transition.Subresource;
-	if (sub == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)
-		states.erase(states.lower_bound({allocation, 0}), states.upper_bound({allocation, sub}));
-	if (states.size() >= 8192)
+	if (mAllCount + mSubCount >= 8192)
 		Clear();
 	// COMMON can be promoted by an intervening game command without a barrier.
-	states.insert_or_assign({allocation, sub}, pending ? D3D12_RESOURCE_STATE_COMMON : transition.StateAfter);
+	const D3D12_RESOURCE_STATES value = pending ? D3D12_RESOURCE_STATE_COMMON : transition.StateAfter;
+	const UINT64 seq = ++mSeq;
+	if (sub == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)
+		InsertOrAssignAll(allocation, value, seq);
+	else
+		InsertOrAssignSub(allocation, sub, value, seq);
 }
 
 bool DX12TextureTransitions::Find(UINT64 allocation, UINT subresource, D3D12_RESOURCE_STATES &state) const
 {
-	auto it = states.find({allocation, subresource});
-	if (it == states.end())
-		it = states.find({allocation, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES});
-	if (it == states.end() || it->second == D3D12_RESOURCE_STATE_COMMON)
+	if (mAllCount == 0 && mSubCount == 0)
 		return false;
-	state = it->second;
+	const AllEntry *allEntry = FindAll(allocation);
+	const SubEntry *subEntry = (subresource != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)
+		? FindSub(allocation, subresource) : nullptr;
+	D3D12_RESOURCE_STATES resolved = D3D12_RESOURCE_STATE_COMMON;
+	if (subEntry && allEntry) {
+		resolved = (subEntry->seq > allEntry->seq) ? subEntry->state : allEntry->state;
+	} else if (subEntry) {
+		resolved = subEntry->state;
+	} else if (allEntry) {
+		resolved = allEntry->state;
+	} else {
+		return false;
+	}
+	if (resolved == D3D12_RESOURCE_STATE_COMMON)
+		return false;
+	state = resolved;
 	return true;
 }
 
-void DX12CommandListRuntime::ObserveComputeResourceBarriers(
-	DX12SimulateContext *state, UINT count, const D3D12_RESOURCE_BARRIER *barriers)
+void DX12ObserveComputeResourceBarriersWithMeta(
+	DX12SimulateContext *state,
+	UINT count,
+	const D3D12_RESOURCE_BARRIER *barriers,
+	const DX12BarrierResourceMeta *meta,
+	UINT metaCount)
 {
 	if (!state || !barriers || !count || DX12InternalReplayState::IsActive())
 		return;
@@ -572,7 +824,7 @@ void DX12CommandListRuntime::ObserveComputeResourceBarriers(
 	const UINT64 generation = DX12ModGetReloadGenerationFast();
 	auto &known = state->computeBufferStates;
 	if (state->computeBufferStateGeneration != generation) {
-		known.clear();
+		known.Clear();
 		state->capturedTextureStates.Clear();
 		state->computeBufferStateGeneration = generation;
 	}
@@ -582,7 +834,7 @@ void DX12CommandListRuntime::ObserveComputeResourceBarriers(
 	for (UINT i = 0; i < count; ++i) {
 		const auto &barrier = barriers[i];
 		if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) {
-			known.clear();
+			known.Clear();
 			state->capturedTextureStates.Clear();
 			continue;
 		}
@@ -601,11 +853,22 @@ void DX12CommandListRuntime::ObserveComputeResourceBarriers(
 			(transition.Subresource != 0 && transition.Subresource != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES) ||
 			(!readable && after != D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
 		D3D12_RESOURCE_DIMENSION dimension = D3D12_RESOURCE_DIMENSION_UNKNOWN;
-		const UINT64 resourceGeneration = (relevantBuffer || trackTextures) ?
-			DX12TrackedResourceGeneration(resource, dimension) : 0;
+		UINT64 resourceGeneration = 0;
+		if (meta && i < metaCount) {
+			dimension = meta[i].dimension;
+			resourceGeneration = meta[i].generation;
+		}
+		if (resourceGeneration == 0 && (relevantBuffer || trackTextures)) {
+			// Skip DX12TrackedResourceGeneration when the wrapper already proved
+			// this resource is a non-buffer and texture capture is inactive.
+			if (trackTextures || dimension == D3D12_RESOURCE_DIMENSION_UNKNOWN ||
+				dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+				resourceGeneration = DX12TrackedResourceGeneration(resource, dimension);
+			}
+		}
 		if (!relevantBuffer || !resourceGeneration || dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
-			if (!known.empty())
-				known.erase(resource);
+			if (!known.Empty())
+				known.Erase(resource);
 			if (trackTextures && resourceGeneration && dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
 				state->capturedTextureStates.Observe(resourceGeneration, transition, pending);
 				if (!pending)
@@ -614,11 +877,17 @@ void DX12CommandListRuntime::ObserveComputeResourceBarriers(
 			continue;
 		}
 		if (reinsert)
-			known.erase(resource);
-		if (known.size() >= maxEntries && !known.contains(resource))
-			known.clear();
-		known.insert_or_assign(resource, DX12SimulateContext::ObservedBufferState{resourceGeneration, after});
+			known.Erase(resource);
+		if (known.Size() >= maxEntries && !known.Contains(resource))
+			known.Clear();
+		known.InsertOrAssign(resource, DX12SimulateContext::ObservedBufferState{resourceGeneration, after});
 	}
+}
+
+void DX12CommandListRuntime::ObserveComputeResourceBarriers(
+	DX12SimulateContext *state, UINT count, const D3D12_RESOURCE_BARRIER *barriers)
+{
+	DX12ObserveComputeResourceBarriersWithMeta(state, count, barriers, nullptr, 0);
 }
 
 void DX12CommandListRuntime::Reset(
@@ -671,6 +940,66 @@ void DX12CommandListRuntime::Reset(
 	DX12CommandListRuntime::TlsInvalidateIfMatch(commandList);
 }
 
+static inline void AssignDispatchDecisionFromCache(
+	DX12CompiledDispatchDecision &dst,
+	const DX12CompiledDispatchDecision &src)
+{
+	dst.kind = src.kind;
+	dst.pipelineState = src.pipelineState;
+	dst.reloadGeneration = src.reloadGeneration;
+	dst.computeShaderHash = src.computeShaderHash;
+	if (dst.commands.get() != src.commands.get())
+		dst.commands = src.commands;
+	dst.resolved = src.resolved;
+	dst.hasComputeShader = src.hasComputeShader;
+	dst.hasPreSkinCandidate = src.hasPreSkinCandidate;
+	dst.hasShaderOverrideSkip = src.hasShaderOverrideSkip;
+	dst.hasActiveShaderOverrides = src.hasActiveShaderOverrides;
+	dst.hasActivePreSkinProbe = src.hasActivePreSkinProbe;
+}
+
+static inline void AssignDrawDecisionFromCache(
+	DX12CompiledDrawDecision &dst,
+	const DX12CompiledDrawDecision &src)
+{
+	auto assignShared = [](auto &target, const auto &source) {
+		if (target.get() != source.get())
+			target = source;
+	};
+	dst.kind = src.kind;
+	dst.pipelineState = src.pipelineState;
+	dst.reloadGeneration = src.reloadGeneration;
+	dst.explicitStages = src.explicitStages;
+	dst.resolved = src.resolved;
+	dst.hasActiveShaderOverrides = src.hasActiveShaderOverrides;
+	dst.hasShaderOverrides = src.hasShaderOverrides;
+	dst.hasShaderOverrideSkip = src.hasShaderOverrideSkip;
+	dst.targetPlanResolved = src.targetPlanResolved;
+	dst.targetPlanHasIaTargets = src.targetPlanHasIaTargets;
+	dst.targetPlanHasDescriptorTargets = src.targetPlanHasDescriptorTargets;
+	dst.directTargetPlanResolved = src.directTargetPlanResolved;
+	dst.directTextureChecksOnly = src.directTextureChecksOnly;
+	dst.negativeCacheSafe = src.negativeCacheSafe;
+	dst.shaderOverrideNegativeCacheAllowed = src.shaderOverrideNegativeCacheAllowed;
+	dst.descriptorTargetsStatic = src.descriptorTargetsStatic;
+	dst.staticReplacementReady = src.staticReplacementReady;
+	assignShared(dst.indexedDrawCandidates, src.indexedDrawCandidates);
+	assignShared(dst.boundShaderPlan, src.boundShaderPlan);
+	assignShared(dst.indirectDraw, src.indirectDraw);
+	assignShared(dst.staticReplacementSnapshot, src.staticReplacementSnapshot);
+	if (src.kind != DX12CompiledDrawDecisionKind::NoopNeverMatches) {
+		dst.targetPlan = src.targetPlan;
+		dst.directTargetPlan = src.directTargetPlan;
+		dst.targetDrawMatchUsage = src.targetDrawMatchUsage;
+		dst.directTargetDrawMatchUsage = src.directTargetDrawMatchUsage;
+	} else {
+		dst.targetPlan = {};
+		dst.directTargetPlan = {};
+		dst.targetDrawMatchUsage = {};
+		dst.directTargetDrawMatchUsage = {};
+	}
+}
+
 static void BuildDispatchDecisionInPlace(
 	ID3D12PipelineState *pipelineState,
 	bool hasShaderOverrides,
@@ -685,7 +1014,7 @@ static void BuildDispatchDecisionInPlace(
 			hasShaderOverrides,
 			needsPreSkinProbe)) {
 		DX12_PROF_COUNT("Rm.DispatchDecisionPsoCacheHits");
-		decision = *cached;
+		AssignDispatchDecisionFromCache(decision, *cached);
 		return;
 	}
 
@@ -794,7 +1123,9 @@ static void BuildDrawDecisionInPlace(
 {
 	// Measured as a whole (cache load copy + build + store) so the cost of the
 	// per-PSO decision rebuild is visible in the TIMING log instead of guessed.
-	DX12_PROF_STAGE_SCOPE(DrawDecisionBuild);
+	std::optional<DX12DiagProf::Scope> profScope;
+	if (DX12DiagProf::Enabled())
+		profScope.emplace("Stage.DrawDecisionBuild");
 	const UINT64 reloadGeneration = DX12ModGetReloadGenerationFast();
 	DX12PsoDecisionCacheUtils::ClearIfReloadChanged(reloadGeneration);
 	if (const auto *cached = DX12PsoDecisionCacheUtils::TryLoadDrawPtr(
@@ -803,7 +1134,7 @@ static void BuildDrawDecisionInPlace(
 			hasShaderOverrides,
 			explicitStages)) {
 		DX12_PROF_COUNT("Rm.DrawDecisionPsoCacheHits");
-		decision = *cached;
+		AssignDrawDecisionFromCache(decision, *cached);
 		return;
 	}
 
@@ -990,7 +1321,12 @@ void DX12CommandListRuntime::RememberPipelineState(
 		DX12CommandListRuntime::PrepareBoundIndexVerdict(state);
 	// Defer dispatch decision lookup until Dispatch actually runs on this PSO:
 	// graphics PSOs (~80%+ of SetPipelineState calls) never execute Dispatch.
-	state->dispatchDecision.Reset();
+	if (state->dispatchDecision.resolved) {
+		state->dispatchDecision.resolved = false;
+		state->dispatchDecision.pipelineState = nullptr;
+		if (state->dispatchDecision.commands)
+			state->dispatchDecision.commands.reset();
+	}
 }
 
 void DX12CommandListRuntime::RememberPipelineState(
@@ -1012,30 +1348,73 @@ void DX12CommandListRuntime::RememberPipelineState(
 	ReleaseSRWLockExclusive(&shard.lock);
 }
 
-// Preserve the per-slot pre-skin redirect misses across a command-list reset.
-// Each slot's saved source view and generation determine when its miss can
-// be reused. The remaining IA state is rebuilt.
+// Reset active IA state in place while preserving both the per-slot and
+// view-keyed (preSkinRedirectNegCache) pre-skin redirect negative caches.
+// Large payload arrays (vertexBuffers, vertexBufferResources,
+// vertexBufferStaticOriginalResources, etc.) are gated by validity flags/masks
+// and skipped here instead of constructing/copying a ~14 KB DX12ActiveIaState.
 void DX12CommandListRuntime::RebuildActiveIaStatePreservingRedirectNegatives(
 	DX12ActiveIaState *ia)
 {
 	if (!ia)
 		return;
-	constexpr UINT kIaSlotCount =
-		ARRAYSIZE(ia->preSkinRedirectNegativeValid);
-	bool savedNegativeValid[kIaSlotCount];
-	UINT64 savedNegativeGeneration[kIaSlotCount];
-	D3D12_VERTEX_BUFFER_VIEW savedNegativeSource[kIaSlotCount];
-	for (UINT slot = 0; slot < kIaSlotCount; ++slot) {
-		savedNegativeValid[slot] = ia->preSkinRedirectNegativeValid[slot];
-		savedNegativeGeneration[slot] = ia->preSkinRedirectNegativeGeneration[slot];
-		savedNegativeSource[slot] = ia->preSkinRedirectNegativeSource[slot];
+	ia->propertyEpoch = 0;
+	ia->observedPropertySlots = 0;
+
+	ia->hasIndexBuffer = false;
+	ia->indexBufferExplicit = false;
+	ia->indexBuffer = {};
+	ia->indexBufferHashValid = false;
+	ia->indexBufferHash = 0;
+	ia->indexBufferHashResolveGeneration = 0;
+	ia->indexCandidateReloadGeneration = 0;
+	ia->indexCandidateHash = 0;
+	ia->indexCandidateAbsent = false;
+	if (ia->indexBufferResolved) {
+		ia->indexBufferResolved = false;
+		ia->indexBufferResource = DX12BufferResourceSummary();
 	}
-	*ia = DX12ActiveIaState();
-	for (UINT slot = 0; slot < kIaSlotCount; ++slot) {
-		ia->preSkinRedirectNegativeValid[slot] = savedNegativeValid[slot];
-		ia->preSkinRedirectNegativeGeneration[slot] = savedNegativeGeneration[slot];
-		ia->preSkinRedirectNegativeSource[slot] = savedNegativeSource[slot];
+
+	std::fill_n(ia->hasVertexBuffer, ARRAYSIZE(ia->hasVertexBuffer), false);
+	uint32_t dirtyAux = ia->vbAuxDirtyMask;
+	if (dirtyAux != 0) {
+		ia->vbAuxDirtyMask = 0;
+		while (dirtyAux != 0) {
+			const unsigned slot = static_cast<unsigned>(std::countr_zero(dirtyAux));
+			dirtyAux &= dirtyAux - 1u;
+			ia->vertexBufferHashValid[slot] = false;
+			ia->vertexBufferHashes[slot] = 0;
+			ia->vertexBufferHashResolveGeneration[slot] = 0;
+			if (ia->vertexBufferResolved[slot]) {
+				ia->vertexBufferResolved[slot] = false;
+				ia->vertexBufferResources[slot] = DX12BufferResourceSummary();
+			}
+		}
 	}
+
+	// preSkinRedirectNegativeValid/Generation/Source[32] and
+	// preSkinRedirectNegCache[64] are intentionally preserved across Reset.
+
+	ia->indexBufferStaticReplaced = false;
+	ia->staticIaReloadGeneration = 0;
+	ia->indexBufferStaticOriginalResolved = false;
+	ia->indexBufferStaticContentGeneration = 0;
+	ia->indexBufferStaticResolveEpoch = 0;
+
+	if (ia->vertexBufferStaticReplacedMask != 0) {
+		std::fill_n(ia->vertexBufferStaticReplaced, ARRAYSIZE(ia->vertexBufferStaticReplaced), false);
+		std::fill_n(ia->vertexBufferStaticOriginalResolved, ARRAYSIZE(ia->vertexBufferStaticOriginalResolved), false);
+		ia->vertexBufferStaticReplacedMask = 0;
+	}
+
+	ia->staticReplacedLastCheckedContentGeneration = 0;
+	ia->staticReplacedLastCheckedResolveEpoch = 0;
+	ia->preSkinReplayGeneration = 0;
+	ia->preSkinReplayIaFingerprint = 0;
+	ia->preSkinReplayApplied = false;
+	ia->vb0PreSkinProducerTag = 0;
+	ia->primitiveTopology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+	ia->topologyGeneration = 0;
 }
 
 void DX12CommandListRuntime::ResetIa(DX12SimulateContext *state)
@@ -1100,8 +1479,10 @@ bool DX12CommandListRuntime::RememberIndexBuffer(
 	// Keep Mod-mode resident IA state lightweight: the current view must stay
 	// resident across unrelated PSOs, but GPUVA->resource resolution is only
 	// needed when a later draw actually builds an IA-targeted override key.
-	state->ia.indexBufferResolved = false;
-	state->ia.indexBufferResource = DX12BufferResourceSummary();
+	if (state->ia.indexBufferResolved) {
+		state->ia.indexBufferResolved = false;
+		state->ia.indexBufferResource = DX12BufferResourceSummary();
+	}
 	DX12CommandListRuntime::BumpIaEpoch(state);
 	return true;
 }
@@ -1143,31 +1524,78 @@ bool DX12CommandListRuntime::RememberVertexBuffers(
 	DX12_PROF_ADD_ITEMS("Rm.RuntimeVertexBufferSlots", static_cast<LONG64>(trackedCount));
 	const UINT64 slots = trackedCount ? ((UINT64{1} << trackedCount) - 1) << startSlot : 0;
 	const bool firstObserved = ia.ObservePropertySlots(DX12HotPathState::iaPropertyEpoch.load(std::memory_order_relaxed), slots);
+	if (trackedCount == 1 && views) [[likely]] {
+		const UINT64 va = views->BufferLocation;
+		const UINT size = views->SizeInBytes;
+		const UINT stride = views->StrideInBytes;
+		D3D12_VERTEX_BUFFER_VIEW &dst = ia.vertexBuffers[startSlot];
+		if (ia.hasVertexBuffer[startSlot] &&
+			dst.BufferLocation == va &&
+			dst.SizeInBytes == size &&
+			dst.StrideInBytes == stride) {
+			return firstObserved;
+		}
+		ia.hasVertexBuffer[startSlot] = true;
+		dst.BufferLocation = va;
+		dst.SizeInBytes = size;
+		dst.StrideInBytes = stride;
+		const uint32_t slotBit = 1u << startSlot;
+		if (ia.vbAuxDirtyMask & slotBit) [[unlikely]] {
+			ia.vbAuxDirtyMask &= ~slotBit;
+			ia.vertexBufferHashValid[startSlot] = false;
+			ia.vertexBufferHashes[startSlot] = 0;
+			ia.vertexBufferHashResolveGeneration[startSlot] = 0;
+			// See RememberIndexBuffer: resident Mod state keeps the live view here and
+			// resolves the backing resource lazily only for IA-targeted override work.
+			if (ia.vertexBufferResolved[startSlot]) {
+				ia.vertexBufferResolved[startSlot] = false;
+				ia.vertexBufferResources[startSlot] = DX12BufferResourceSummary();
+			}
+		}
+		DX12CommandListRuntime::BumpIaEpoch(state);
+		return true;
+	}
 	bool changedAny = false;
 	for (UINT i = 0; i < trackedCount; ++i) {
 		const UINT slot = startSlot + i;
-		const D3D12_VERTEX_BUFFER_VIEW *view = views ? &views[i] : nullptr;
-		D3D12_VERTEX_BUFFER_VIEW newView = view ? *view : D3D12_VERTEX_BUFFER_VIEW();
-		const bool newValid = view != nullptr;
-		const bool same =
-			ia.hasVertexBuffer[slot] == newValid &&
-			ia.vertexBuffers[slot].BufferLocation == newView.BufferLocation &&
-			ia.vertexBuffers[slot].SizeInBytes == newView.SizeInBytes &&
-			ia.vertexBuffers[slot].StrideInBytes == newView.StrideInBytes;
-		// Per-slot change counters removed: the call-level
-		// Rm.RuntimeVertexBufferChanged/NoChange pair already records whether the
-		// call changed anything, while these two ran once per bound slot.
-		if (same)
-			continue;
-		ia.hasVertexBuffer[slot] = newValid;
-		ia.vertexBuffers[slot] = newView;
-		ia.vertexBufferHashValid[slot] = false;
-		ia.vertexBufferHashes[slot] = 0;
-		ia.vertexBufferHashResolveGeneration[slot] = 0;
-		// See RememberIndexBuffer: resident Mod state keeps the live view here and
-		// resolves the backing resource lazily only for IA-targeted override work.
-		ia.vertexBufferResolved[slot] = false;
-		ia.vertexBufferResources[slot] = DX12BufferResourceSummary();
+		D3D12_VERTEX_BUFFER_VIEW &dst = ia.vertexBuffers[slot];
+		if (views) {
+			const UINT64 va = views[i].BufferLocation;
+			const UINT size = views[i].SizeInBytes;
+			const UINT stride = views[i].StrideInBytes;
+			// Per-slot change counters removed: the call-level
+			// Rm.RuntimeVertexBufferChanged/NoChange pair already records whether the
+			// call changed anything, while these two ran once per bound slot.
+			if (ia.hasVertexBuffer[slot] &&
+				dst.BufferLocation == va &&
+				dst.SizeInBytes == size &&
+				dst.StrideInBytes == stride)
+				continue;
+			ia.hasVertexBuffer[slot] = true;
+			dst.BufferLocation = va;
+			dst.SizeInBytes = size;
+			dst.StrideInBytes = stride;
+		} else {
+			if (!ia.hasVertexBuffer[slot])
+				continue;
+			ia.hasVertexBuffer[slot] = false;
+			dst.BufferLocation = 0;
+			dst.SizeInBytes = 0;
+			dst.StrideInBytes = 0;
+		}
+		const uint32_t slotBit = 1u << slot;
+		if (ia.vbAuxDirtyMask & slotBit) [[unlikely]] {
+			ia.vbAuxDirtyMask &= ~slotBit;
+			ia.vertexBufferHashValid[slot] = false;
+			ia.vertexBufferHashes[slot] = 0;
+			ia.vertexBufferHashResolveGeneration[slot] = 0;
+			// See RememberIndexBuffer: resident Mod state keeps the live view here and
+			// resolves the backing resource lazily only for IA-targeted override work.
+			if (ia.vertexBufferResolved[slot]) {
+				ia.vertexBufferResolved[slot] = false;
+				ia.vertexBufferResources[slot] = DX12BufferResourceSummary();
+			}
+		}
 		changedAny = true;
 	}
 	if (changedAny)
@@ -1319,6 +1747,7 @@ static bool EnsureResolvedVertexBuffersForTargets(
 			continue;
 		state->ia.vertexBufferResources[slot] = summary;
 		state->ia.vertexBufferResolved[slot] = true;
+		state->ia.vbAuxDirtyMask |= (1u << slot);
 		resolvedAny = true;
 	}
 	return resolvedAny;
@@ -1490,6 +1919,7 @@ uint32_t DX12CommandListRuntime::GetOrBuildCachedVertexViewHash(
 		slot);
 	ia->vertexBufferHashValid[slot] = true;
 	ia->vertexBufferHashResolveGeneration[slot] = resolveGeneration;
+	ia->vbAuxDirtyMask |= (1u << slot);
 	return ia->vertexBufferHashes[slot];
 }
 
@@ -1785,6 +2215,13 @@ static void DX12RuntimeInvalidateHeapSummary(
 		*summary = DX12DescriptorHeapSummary();
 }
 
+struct RuntimeHeapSummaryTlsEntry
+{
+	ID3D12DescriptorHeap *heap = nullptr;
+	UINT64 retireGen = 0;
+	DX12DescriptorHeapSummary summary = {};
+};
+
 static bool DX12RuntimeResolveHeapSummary(
 	ID3D12DescriptorHeap *heap,
 	D3D12_DESCRIPTOR_HEAP_TYPE type,
@@ -1792,11 +2229,29 @@ static bool DX12RuntimeResolveHeapSummary(
 {
 	if (!heap || !summary)
 		return false;
+	static constexpr size_t kHeapSummaryTlsSlots = 16;
+	static thread_local std::array<RuntimeHeapSummaryTlsEntry, kHeapSummaryTlsSlots> tlsCache{};
+	const UINT64 retireGen = gDescriptorHeapRetireGeneration.load(std::memory_order_acquire);
+	const uintptr_t addr = reinterpret_cast<uintptr_t>(heap) >> 5;
+	RuntimeHeapSummaryTlsEntry &slot =
+		tlsCache[static_cast<size_t>(addr ^ (addr >> 7)) & (kHeapSummaryTlsSlots - 1)];
+	if (slot.heap == heap && slot.retireGen == retireGen &&
+		slot.summary.type == static_cast<UINT>(type) &&
+		slot.summary.increment != 0) {
+		*summary = slot.summary;
+		return true;
+	}
 	*summary = DX12DescriptorHeapSummary();
-	return DX12FindDescriptorHeapByPtr(heap, summary) &&
+	const bool ok = DX12FindDescriptorHeapByPtr(heap, summary) &&
 		summary->heap == heap &&
 		summary->type == static_cast<UINT>(type) &&
 		summary->increment != 0;
+	if (ok && gDescriptorHeapRetireGeneration.load(std::memory_order_acquire) == retireGen) {
+		slot.heap = heap;
+		slot.retireGen = retireGen;
+		slot.summary = *summary;
+	}
+	return ok;
 }
 
 static bool DX12RuntimeFillRootTableFromHeap(
@@ -1817,26 +2272,32 @@ static bool DX12RuntimeFillRootTableFromHeap(
 	if (tableBaseIndex >= heap.numDescriptors)
 		return false;
 
-	table->runtimeHeapResolved = true;
-	table->runtimeHeap = heap.heap;
-	table->runtimeHeapType = heap.type;
-	table->runtimeHeapCpuStart = heap.cpuStart;
-	table->runtimeHeapGpuStart = heap.gpuStart;
-	table->runtimeHeapIncrement = heap.increment;
-	table->runtimeHeapNumDescriptors = heap.numDescriptors;
-	table->runtimeHeapVersion = heap.version;
+	if (!table->runtimeHeapResolved ||
+		table->runtimeHeap != heap.heap ||
+		table->runtimeHeapVersion != heap.version ||
+		table->runtimeHeapGpuStart != heap.gpuStart ||
+		table->runtimeHeapIncrement != heap.increment) [[unlikely]] {
+		table->runtimeHeapResolved = true;
+		table->runtimeHeap = heap.heap;
+		table->runtimeHeapType = heap.type;
+		table->runtimeHeapCpuStart = heap.cpuStart;
+		table->runtimeHeapGpuStart = heap.gpuStart;
+		table->runtimeHeapIncrement = heap.increment;
+		table->runtimeHeapNumDescriptors = heap.numDescriptors;
+		table->runtimeHeapVersion = heap.version;
+	}
+	const UINT64 tableOffset = powerOfTwoIncrement ?
+		(tableBaseIndex << incrementShift) : (tableBaseIndex * heap.increment);
 	table->runtimeTableBaseIndex = tableBaseIndex;
-	table->runtimeTableCpuStart =
-		heap.cpuStart + static_cast<SIZE_T>(tableBaseIndex) * heap.increment;
-	table->runtimeTableGpuStart =
-		heap.gpuStart + tableBaseIndex * heap.increment;
+	table->runtimeTableCpuStart = heap.cpuStart + static_cast<SIZE_T>(tableOffset);
+	table->runtimeTableGpuStart = heap.gpuStart + tableOffset;
 	return true;
 }
 
 static void DX12RuntimeInvalidateRootTableResolution(
 	RootTableState *table)
 {
-	if (!table)
+	if (!table || !table->runtimeHeapResolved)
 		return;
 	table->runtimeHeapResolved = false;
 	table->runtimeHeap = nullptr;
@@ -1969,6 +2430,7 @@ void DX12CommandListRuntime::SetDescriptorHeaps(
 
 	state->cbvSrvUavHeap = cbvSrvUavHeap;
 	state->cbvSrvUavHeapHasReservedSlots = cbvSrvUavHeap &&
+		DX12DirectDraw::reserveSlotsAtCreation.load(std::memory_order_relaxed) &&
 		DX12DirectDraw::GetLogicalHeapCount(cbvSrvUavHeap) != 0;
 	state->samplerHeap = samplerHeap;
 	// Cache the heap content version at bind time so the draw hot path never
@@ -1995,6 +2457,8 @@ void DX12CommandListRuntime::SetDescriptorHeaps(
 			cbvSrvUavHeap,
 			D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
 			&state->runtimeCbvSrvUavHeap);
+	if (state->runtimeCbvSrvUavHeapResolved && state->cbvSrvUavHeapVersion)
+		state->runtimeCbvSrvUavHeap.version = state->cbvSrvUavHeapVersion;
 	state->runtimeCbvSrvUavPowerOfTwo = state->runtimeCbvSrvUavHeapResolved &&
 		std::has_single_bit(state->runtimeCbvSrvUavHeap.increment);
 	state->runtimeCbvSrvUavIncrementShift = state->runtimeCbvSrvUavPowerOfTwo ?
@@ -2668,11 +3132,13 @@ void DX12CommandListLifecycle::Reset(
 	DX12ModForgetPreSkinReplacementForCommandList(commandList);
 	DX12ModDropPendingDrawSrvRestore(commandList);
 	DX12ModForgetPendingPreSkinSubmissionsForCommandList(commandList);
-	if (auto *state = DX12CommandListRuntime::GetStatePtrFast(commandList))
+	DX12SimulateContext *state =
+		DX12CommandListRuntime::GetStatePtrFast(commandList);
+	if (state)
 		state->recordingComputeResources.reset();
 	DX12ModForgetBundleMirrorSession(commandList);
 	const DX12CommandListTrackingState tracking =
-		DX12CommandListStateCapture::GetTrackingState(commandList);
+		DX12CommandListRuntime::GetTrackingState(state);
 	if (tracking.trackBindings ||
 	    DX12ModNeedsPreSkinningBindingTracking()) {
 		DX12_DIAG_QPC(begin);
@@ -2692,10 +3158,8 @@ void DX12CommandListLifecycle::Reset(
 	// invalidates IA-keyed caches from the previous recording.
 	if (tracking.trackHuntIa || DX12ModHasActiveShaderOverrides()) {
 		DX12_DIAG_QPC(begin);
-		DX12SimulateContext *fastState =
-			DX12CommandListRuntime::GetStatePtrFast(commandList);
-		if (fastState)
-			DX12CommandListRuntime::BumpIaEpoch(fastState);
+		if (state)
+			DX12CommandListRuntime::BumpIaEpoch(state);
 		DX12_PROF_CPU_STAGE(
 			"CommandListReset",
 			"reset_ia",

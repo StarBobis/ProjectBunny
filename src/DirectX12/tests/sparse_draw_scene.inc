@@ -515,8 +515,8 @@ void TestSparseDrawScene(ID3D12Device *device)
 			"the production fast path proves exactly the nonmatching indexed draws");
 		if (smallPaletteTable) {
 			Require(stats.CSInvocations == selected * 6, "one skin dispatch per matching object");
-			const UINT direct = DX12DirectDraw::auditedBatches.load(std::memory_order_relaxed);
-			const UINT writes = DX12DirectDraw::auditedSlotWrites.load(std::memory_order_relaxed);
+			const UINT direct = DX12DirectDraw::auditedBatches.load(std::memory_order_relaxed) - directBefore;
+			const UINT writes = DX12DirectDraw::auditedSlotWrites.load(std::memory_order_relaxed) - writesBefore;
 			printf("10 targets per frame, %u direct pairs, %u Mod slot writes; 2990 untouched\n", direct, writes);
 			Require(direct == 28 * selected + 1 && writes == 2, "all groups use direct binding and reuse two initialized slots");
 		}

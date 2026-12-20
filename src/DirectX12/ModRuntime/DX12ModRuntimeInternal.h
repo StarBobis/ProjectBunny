@@ -159,6 +159,9 @@ inline std::vector<DX12IaTextureOverrideCandidate> gIaTextureOverrides;
 inline std::unordered_map<uint32_t, std::vector<size_t>> gIaIndexTextureOverrideIndex;
 // Immutable membership snapshot, published under gModLock with the IA index.
 inline std::shared_ptr<const std::vector<uint32_t>> gIndexedDrawCandidates;
+// Bitmask of vertex buffer slots that have at least one non-independent
+// TextureOverride rule (match_indexed_draw == 0). Published under gModLock.
+inline uint32_t gNonIndependentVertexSlotMask = 0;
 inline std::unordered_map<uint32_t, std::vector<size_t>> gIaAnyVertexTextureOverrideIndex;
 inline std::unordered_map<UINT64, std::vector<size_t>> gIaMergedVertexTextureOverrideIndex;
 
@@ -1406,6 +1409,10 @@ void DX12ModRecordGraphicsPipelineState(ID3D12Device *device, ID3D12PipelineStat
 	const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, std::shared_ptr<const DX12GraphicsStreamState> stream);
 HRESULT DX12CreateDerivedGraphicsPipeline(const DX12StoredPso &source,
 	const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc, ID3D12PipelineState **result, Bunny::DX12ExtendedPipelineOverrides overrides = {});
+void DX12AttachDerivedCallerPsoSnapshot(ID3D12PipelineState *pipeline, const DX12StoredPso &source,
+	const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc, Bunny::DX12ExtendedPipelineOverrides overrides = {});
+bool DX12TryCopyDerivedCallerPsoSnapshot(ID3D12PipelineState *pipeline, DX12StoredPso *outStored,
+	Bunny::DX12ExtendedPipelineOverrides *outOverrides);
 
 inline std::unordered_map<ID3D12PipelineState*, DX12StoredPso> gPsoRecords;
 
@@ -1777,7 +1784,10 @@ void BuildDx12CompiledTextureOverridePlans(
 	std::unordered_map<uint32_t, DX12CompiledTextureOverridePlan> *compiledPlans);
 
 DX12InterpretedTextureActionsPlan BuildDx12InterpretedTextureActionsPlan(
-	const std::vector<Bunny::CommandListAction> &actions, bool computeParameters = false);
+	const std::vector<Bunny::CommandListAction> &actions,
+	bool computeParameters = false,
+	const std::unordered_map<std::wstring, bool> *commandListPostRuntimeEffect = nullptr,
+	const std::unordered_set<std::wstring, CaseInsensitiveWStringHash, CaseInsensitiveWStringEqual> *commandListProxyDestinations = nullptr);
 
 void BuildDx12CompiledShaderOverridePlans(
 	const Bunny::ShaderOverrideMap &shaderOverrides,
@@ -2064,7 +2074,7 @@ inline void BindDx12RunTargets(DX12InterpretedTextureActionsPlan &plan,
 		if (action.kind != Bunny::CommandListActionKind::Run)
 			continue;
 		if (!snapshot.commandListProxyDestinations.empty() &&
-			snapshot.commandListProxyDestinations.contains(Bunny::IniDocumentText::ToLower(action.commandList)))
+			snapshot.commandListProxyDestinations.contains(std::wstring_view(action.commandList)))
 			continue;
 		if (plan.runTargets.empty())
 			plan.runTargets.resize(actions.size());
@@ -2099,12 +2109,19 @@ BuildDx12CommandExecutionRuntimeSnapshot(
 	snapshot->autoCheckGraphicsSlots = std::move(autoCheckGraphicsSlots);
 	snapshot->autoCheckComputeSlots = std::move(autoCheckComputeSlots);
 	snapshot->frameLimits = std::move(frameLimits);
-	snapshot->commandListProxyDestinations = std::move(commandListProxyDestinations);
+	snapshot->commandListProxyDestinations.reserve(commandListProxyDestinations.size());
+	for (const auto &dest : commandListProxyDestinations)
+		snapshot->commandListProxyDestinations.insert(dest);
 	snapshot->tracksMatchFormat = std::ranges::any_of(pools, [](const auto &pool) { return pool.second->resource.matchFormat != UINT32_MAX; });
 	snapshot->resourceProperties.reserve(resources.size());
 	for (const auto &[name, config] : resources) {
 		snapshot->tracksMatchFormat |= config.matchFormat != UINT32_MAX;
-		snapshot->resourceProperties.emplace(Bunny::IniDocumentText::ToLower(name),
+		std::wstring lowerName = Bunny::IniDocumentText::ToLower(name);
+		if (config.drawLocalAlias) {
+			snapshot->hasDrawLocalAliases = true;
+			snapshot->drawLocalAliasKeys.insert(lowerName);
+		}
+		snapshot->resourceProperties.emplace(std::move(lowerName),
 			DX12NamedResourcePropertyConfig{name, config.textureWidth, config.textureHeight,
 				config.hasArraySize ? config.arraySize : UINT32_MAX, config.textureMipLevels,
 				config.hasStride ? config.stride : UINT32_MAX, ParseDx12ResourceFormat(config.format),
@@ -2122,7 +2139,9 @@ BuildDx12CommandExecutionRuntimeSnapshot(
 	}
 	for (const auto &[name, config] : snapshot->commandLists) {
 		auto plan = BuildDx12InterpretedTextureActionsPlan(config->actions,
-			Bunny::DX12CustomShaderElementParser::IsCustomShaderSectionName(config->section));
+			Bunny::DX12CustomShaderElementParser::IsCustomShaderSectionName(config->section),
+			&snapshot->commandListPostRuntimeEffect,
+			&snapshot->commandListProxyDestinations);
 		BindDx12RunTargets(plan, config->actions, *snapshot);
 		snapshot->commandListActionPlans.emplace(config.get(), std::move(plan));
 	}
@@ -2285,6 +2304,8 @@ public:
 	// at zero, as DX11's does), later changes at most one interval behind.
 	static void TickAutosave()
 	{
+		if (AutoSaveIntervalSeconds < 0 || !MigotoCommandVmUtils::PersistDirty())
+			return;
 		if (!AutosaveDue(GetTickCount64()))
 			return;
 		if (!TryAcquireSRWLockExclusive(&gModLock))
@@ -2996,6 +3017,9 @@ bool CompileCommandListPlanRecursive(
 void RetireExpiredLoadedResources();
 void DX12EvictIdleTextureCopyReusePool(UINT64 currentPresent, bool underPressure);
 void DX12EvictIdlePersistentCopyBuffers(UINT64 currentPresent);
+void DX12AppendVramDiagJson(std::string &json);
+UINT64 DX12VramEvictionVersion();
+void DX12BumpVramEvictionVersion();
 
 
 DX12IaHashState EmptyIaHashState();

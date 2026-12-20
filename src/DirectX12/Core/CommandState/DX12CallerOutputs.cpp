@@ -25,7 +25,67 @@ struct LightOutputViewRegistry
 	uint64_t nextGen = 1;
 	std::unordered_map<SIZE_T, LightOutputViewEntry> views;
 	std::unordered_map<ID3D12Resource *, uint64_t> watchedResources;
+	// Reverse index: resource -> CPU descriptor handles pointing to it, so
+	// resource destruction erases only its views in O(k) instead of scanning
+	// the entire views map under exclusive lock.
+	std::unordered_map<ID3D12Resource *, std::vector<SIZE_T>> resourceViews;
 };
+
+UINT OutputIncrementForType(ID3D12Device *device, D3D12_DESCRIPTOR_HEAP_TYPE type)
+{
+	if (!device || static_cast<UINT>(type) >= D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES)
+		return 0;
+	// Query the owning device directly (wrapped devices already cache increments
+	// per device) so multi-device / WARP-vs-hardware transitions never cross-contaminate.
+	return device->GetDescriptorHandleIncrementSize(type);
+}
+
+void RemoveReverseViewLocked(LightOutputViewRegistry &reg, ID3D12Resource *resource, SIZE_T handle)
+{
+	if (!resource)
+		return;
+	const auto revIt = reg.resourceViews.find(resource);
+	if (revIt == reg.resourceViews.end())
+		return;
+	auto &handles = revIt->second;
+	for (size_t i = 0; i < handles.size(); ++i) {
+		if (handles[i] == handle) {
+			handles[i] = handles.back();
+			handles.pop_back();
+			break;
+		}
+	}
+	if (handles.empty())
+		reg.resourceViews.erase(revIt);
+}
+
+void SetLightOutputViewLocked(
+	LightOutputViewRegistry &reg, SIZE_T handle, const LightOutputViewEntry &entry)
+{
+	const auto [it, inserted] = reg.views.try_emplace(handle, entry);
+	if (inserted) {
+		if (entry.resource)
+			reg.resourceViews[entry.resource].push_back(handle);
+		return;
+	}
+	ID3D12Resource *oldResource = it->second.resource;
+	it->second = entry;
+	if (oldResource != entry.resource) {
+		RemoveReverseViewLocked(reg, oldResource, handle);
+		if (entry.resource)
+			reg.resourceViews[entry.resource].push_back(handle);
+	}
+}
+
+void EraseLightOutputViewLocked(LightOutputViewRegistry &reg, SIZE_T handle)
+{
+	const auto it = reg.views.find(handle);
+	if (it == reg.views.end())
+		return;
+	ID3D12Resource *oldResource = it->second.resource;
+	reg.views.erase(it);
+	RemoveReverseViewLocked(reg, oldResource, handle);
+}
 
 LightOutputViewRegistry &GetLightOutputRegistry()
 {
@@ -44,14 +104,26 @@ void EraseLightOutputResourceEntriesLocked(
 	} else {
 		reg.watchedResources.erase(resource);
 	}
-	for (auto it = reg.views.begin(); it != reg.views.end();) {
-		if (it->second.resource == resource &&
-			(expectedGen == 0 || it->second.resourceGen == expectedGen)) {
-			it = reg.views.erase(it);
+	const auto revIt = reg.resourceViews.find(resource);
+	if (revIt == reg.resourceViews.end())
+		return;
+	auto &handles = revIt->second;
+	size_t writeIdx = 0;
+	for (size_t i = 0; i < handles.size(); ++i) {
+		const SIZE_T handle = handles[i];
+		const auto vIt = reg.views.find(handle);
+		if (vIt == reg.views.end() || vIt->second.resource != resource)
+			continue;
+		if (expectedGen == 0 || vIt->second.resourceGen == expectedGen) {
+			reg.views.erase(vIt);
 		} else {
-			++it;
+			handles[writeIdx++] = handle;
 		}
 	}
+	if (writeIdx == 0)
+		reg.resourceViews.erase(revIt);
+	else
+		handles.resize(writeIdx);
 }
 
 class LightOutputResourceSentinel final : public IUnknown
@@ -122,7 +194,7 @@ void DX12RecordLightOutputView(ID3D12Resource *resource, DXGI_FORMAT viewFormat,
 	bool attachSentinel = false;
 	AcquireSRWLockExclusive(&reg.lock);
 	if (!resource) {
-		reg.views.erase(dest.ptr);
+		EraseLightOutputViewLocked(reg, dest.ptr);
 	} else {
 		auto [it, inserted] = reg.watchedResources.try_emplace(resource, 0);
 		if (inserted) {
@@ -130,7 +202,7 @@ void DX12RecordLightOutputView(ID3D12Resource *resource, DXGI_FORMAT viewFormat,
 			attachSentinel = true;
 		}
 		resourceGen = it->second;
-		reg.views[dest.ptr] = { resource, resourceGen, viewFormat, isDsv };
+		SetLightOutputViewLocked(reg, dest.ptr, { resource, resourceGen, viewFormat, isDsv });
 	}
 	ReleaseSRWLockExclusive(&reg.lock);
 
@@ -163,28 +235,39 @@ void DX12CopyLightOutputViewsSimple(ID3D12Device *device, UINT count,
 		return;
 	if (type != D3D12_DESCRIPTOR_HEAP_TYPE_RTV && type != D3D12_DESCRIPTOR_HEAP_TYPE_DSV)
 		return;
-	const UINT stride = device->GetDescriptorHandleIncrementSize(type);
+	const UINT stride = OutputIncrementForType(device, type);
 	if (!stride)
 		return;
 	auto &reg = GetLightOutputRegistry();
 	AcquireSRWLockExclusive(&reg.lock);
+	if (reg.views.empty()) {
+		ReleaseSRWLockExclusive(&reg.lock);
+		return;
+	}
 	// Snapshot source slots first so overlapping src/dst ranges never clobber unread entries.
-	std::vector<std::optional<LightOutputViewEntry>> copied;
-	copied.reserve(count);
+	// Use stack storage for <= 32 descriptors (the overwhelming majority of RTV/DSV copies).
+	constexpr UINT kStackCap = 32;
+	std::optional<LightOutputViewEntry> stackCopied[kStackCap];
+	std::vector<std::optional<LightOutputViewEntry>> heapCopied;
+	std::optional<LightOutputViewEntry> *copied = stackCopied;
+	if (count > kStackCap) {
+		heapCopied.resize(count);
+		copied = heapCopied.data();
+	}
 	for (UINT i = 0; i < count; ++i) {
 		const SIZE_T src = srcStart.ptr + SIZE_T(i) * stride;
 		const auto it = reg.views.find(src);
 		if (it != reg.views.end())
-			copied.emplace_back(it->second);
+			copied[i] = it->second;
 		else
-			copied.emplace_back(std::nullopt);
+			copied[i].reset();
 	}
 	for (UINT i = 0; i < count; ++i) {
 		const SIZE_T dst = destStart.ptr + SIZE_T(i) * stride;
 		if (copied[i].has_value())
-			reg.views[dst] = *copied[i];
+			SetLightOutputViewLocked(reg, dst, *copied[i]);
 		else
-			reg.views.erase(dst);
+			EraseLightOutputViewLocked(reg, dst);
 	}
 	ReleaseSRWLockExclusive(&reg.lock);
 }
@@ -198,12 +281,20 @@ void DX12CopyLightOutputViews(ID3D12Device *device,
 		return;
 	if (type != D3D12_DESCRIPTOR_HEAP_TYPE_RTV && type != D3D12_DESCRIPTOR_HEAP_TYPE_DSV)
 		return;
-	const UINT stride = device->GetDescriptorHandleIncrementSize(type);
+	const UINT stride = OutputIncrementForType(device, type);
 	if (!stride)
 		return;
 	auto &reg = GetLightOutputRegistry();
 	AcquireSRWLockExclusive(&reg.lock);
-	std::vector<std::pair<SIZE_T, std::optional<LightOutputViewEntry>>> updates;
+	if (reg.views.empty()) {
+		ReleaseSRWLockExclusive(&reg.lock);
+		return;
+	}
+	constexpr size_t kStackCap = 32;
+	using UpdateItem = std::pair<SIZE_T, std::optional<LightOutputViewEntry>>;
+	UpdateItem stackUpdates[kStackCap];
+	size_t stackCount = 0;
+	std::vector<UpdateItem> heapUpdates;
 	UINT dstRange = 0, dstIdx = 0;
 	UINT srcRange = 0, srcIdx = 0;
 	while (dstRange < numDstRanges && srcRange < numSrcRanges) {
@@ -214,18 +305,31 @@ void DX12CopyLightOutputViews(ID3D12Device *device,
 		const SIZE_T src = srcStarts[srcRange].ptr + SIZE_T(srcIdx) * stride;
 		const SIZE_T dst = dstStarts[dstRange].ptr + SIZE_T(dstIdx) * stride;
 		const auto it = reg.views.find(src);
+		std::optional<LightOutputViewEntry> value;
 		if (it != reg.views.end())
-			updates.emplace_back(dst, it->second);
-		else
-			updates.emplace_back(dst, std::nullopt);
+			value = it->second;
+		if (heapUpdates.empty() && stackCount < kStackCap) {
+			stackUpdates[stackCount++] = { dst, value };
+		} else {
+			if (heapUpdates.empty()) {
+				heapUpdates.reserve(kStackCap * 2);
+				for (size_t i = 0; i < stackCount; ++i)
+					heapUpdates.push_back(stackUpdates[i]);
+			}
+			heapUpdates.emplace_back(dst, value);
+		}
 		++dstIdx;
 		++srcIdx;
 	}
-	for (const auto &[dst, entry] : updates) {
+	const UpdateItem *items = heapUpdates.empty() ? stackUpdates : heapUpdates.data();
+	const size_t itemCount = heapUpdates.empty() ? stackCount : heapUpdates.size();
+	for (size_t i = 0; i < itemCount; ++i) {
+		const SIZE_T dst = items[i].first;
+		const auto &entry = items[i].second;
 		if (entry.has_value())
-			reg.views[dst] = *entry;
+			SetLightOutputViewLocked(reg, dst, *entry);
 		else
-			reg.views.erase(dst);
+			EraseLightOutputViewLocked(reg, dst);
 	}
 	ReleaseSRWLockExclusive(&reg.lock);
 }
@@ -237,10 +341,14 @@ void DX12ForgetLightOutputViewsRange(SIZE_T cpuStart, SIZE_T cpuEnd)
 	auto &reg = GetLightOutputRegistry();
 	AcquireSRWLockExclusive(&reg.lock);
 	for (auto it = reg.views.begin(); it != reg.views.end();) {
-		if (it->first >= cpuStart && it->first < cpuEnd)
+		if (it->first >= cpuStart && it->first < cpuEnd) {
+			const SIZE_T handle = it->first;
+			ID3D12Resource *resource = it->second.resource;
 			it = reg.views.erase(it);
-		else
+			RemoveReverseViewLocked(reg, resource, handle);
+		} else {
 			++it;
+		}
 	}
 	ReleaseSRWLockExclusive(&reg.lock);
 }
@@ -294,28 +402,59 @@ bool DX12CallerOutputs::EnsureHeap(ID3D12Device *device, D3D12_DESCRIPTOR_HEAP_T
 	return SUCCEEDED(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&heap)));
 }
 
-static std::shared_ptr<const DX12OutputMetadata> CaptureOutputMetadata(const DX12OutputViews &views)
+static void ClearOutputMetadataSlots(DX12OutputMetadata &snapshot)
 {
-	auto snapshot = std::make_shared<DX12OutputMetadata>();
-	std::array<SIZE_T, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 1> handles{};
-	for (UINT i = 0; i < views.colorCount; ++i)
-		handles[i] = views.colors[i].ptr;
-	handles.back() = views.depth.ptr;
-	std::array<DX12DescriptorSummary, std::tuple_size_v<DX12OutputMetadata>> descriptions;
-	std::array<uint8_t, std::tuple_size_v<DX12OutputMetadata>> found{};
-	DX12FindDescriptorSummariesByCpuHandle(handles.data(), handles.size(), descriptions.data(), found.data());
-	for (size_t i = 0; i < handles.size(); ++i) {
-		if (!found[i] && handles[i] && DX12LookupLightOutputView(handles[i], &descriptions[i]))
-			found[i] = 1;
-		auto &output = (*snapshot)[i];
-		output.source.ptr = handles[i];
-		auto &desc = descriptions[i];
-		if (!found[i] || desc.kind != (i + 1 == handles.size() ? "DSV" : "RTV"))
+	for (auto &output : snapshot) {
+		output.retainedResource.reset();
+		output.source = {};
+		if (output.tracked) {
+			output.descriptor = DX12DescriptorSummary();
+			output.tracked = false;
+		}
+	}
+}
+
+static void CaptureOutputMetadataInto(const DX12OutputViews &views, DX12OutputMetadata &snapshot)
+{
+	constexpr size_t kTotalSlots = std::tuple_size_v<DX12OutputMetadata>;
+	constexpr size_t kDepthSlot = kTotalSlots - 1;
+	std::array<SIZE_T, kTotalSlots> activeHandles{};
+	std::array<size_t, kTotalSlots> activeSlotIndices{};
+	size_t activeCount = 0;
+	for (UINT i = 0; i < views.colorCount; ++i) {
+		const SIZE_T h = views.colors[i].ptr;
+		if (h) {
+			activeHandles[activeCount] = h;
+			activeSlotIndices[activeCount] = i;
+			++activeCount;
+		}
+	}
+	if (views.depth.ptr) {
+		activeHandles[activeCount] = views.depth.ptr;
+		activeSlotIndices[activeCount] = kDepthSlot;
+		++activeCount;
+	}
+	ClearOutputMetadataSlots(snapshot);
+	if (activeCount == 0)
+		return;
+	std::array<DX12DescriptorSummary, kTotalSlots> descriptions;
+	std::array<uint8_t, kTotalSlots> found{};
+	DX12FindDescriptorSummariesByCpuHandle(
+		activeHandles.data(), activeCount, descriptions.data(), found.data());
+	for (size_t a = 0; a < activeCount; ++a) {
+		const size_t slot = activeSlotIndices[a];
+		const SIZE_T handle = activeHandles[a];
+		if (!found[a] && DX12LookupLightOutputView(handle, &descriptions[a]))
+			found[a] = 1;
+		auto &output = snapshot[slot];
+		output.source.ptr = handle;
+		auto &desc = descriptions[a];
+		if (!found[a] || desc.kind != (slot == kDepthSlot ? "DSV" : "RTV"))
 			continue;
 		if (desc.resource) {
 			if (!DX12RetainResource(desc.resource))
 				continue;
-			output.retainedResource = {desc.resource, DX12ReleaseRetainedResource};
+			output.retainedResource.Attach(desc.resource);
 			if (!desc.hasResourceDesc) {
 				// Swap-chain buffers can enter the RTV table before the resource registry.
 				desc.resourceDesc = desc.resource->GetDesc();
@@ -328,7 +467,6 @@ static std::shared_ptr<const DX12OutputMetadata> CaptureOutputMetadata(const DX1
 		output.descriptor = std::move(desc);
 		output.tracked = true;
 	}
-	return snapshot;
 }
 
 void DX12CallerOutputs::Remember(ID3D12Device *device, UINT count,
@@ -343,14 +481,21 @@ void DX12CallerOutputs::Remember(ID3D12Device *device, UINT count,
 	if (depth)
 		sources.depth = *depth;
 	if (count && (contiguous || generation) && !colorIncrement)
-		colorIncrement = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+		colorIncrement = OutputIncrementForType(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
 	for (UINT i = 0; i < count; ++i) {
 		sources.colors[i].ptr = contiguous ? colors[0].ptr + UINT64{i} * colorIncrement : colors[i].ptr;
 		if (!sources.colors[i].ptr)
 			return;
 	}
-	if (captureMetadata)
-		metadata = CaptureOutputMetadata(sources);
+	if (captureMetadata) {
+		if (!metadataReusable || metadataReusable.use_count() != 1) {
+			metadataReusable = std::make_shared<DX12OutputMetadata>();
+		} else {
+			std::atomic_thread_fence(std::memory_order_acquire);
+		}
+		CaptureOutputMetadataInto(sources, *metadataReusable);
+		metadata = metadataReusable;
+	}
 	if (!generation)
 		return;
 
@@ -383,6 +528,14 @@ void DX12CallerOutputs::Invalidate()
 	saved.colorCount = 0;
 	saved.depth = {};
 	metadata.reset();
+	if (metadataReusable) {
+		if (metadataReusable.use_count() == 1) {
+			std::atomic_thread_fence(std::memory_order_acquire);
+			ClearOutputMetadataSlots(*metadataReusable);
+		} else {
+			metadataReusable.reset();
+		}
+	}
 }
 
 const DX12OutputViews *DX12CallerOutputs::RestorableViews(UINT64 generation) const

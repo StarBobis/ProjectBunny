@@ -400,8 +400,11 @@ public:
 	static bool GetCurrentShaderResourceBindingsByRegister(ID3D12GraphicsCommandList *commandList, bool compute, D3D12_DESCRIPTOR_RANGE_TYPE rangeType, UINT shaderRegister, UINT registerSpace, std::vector<DX12CurrentShaderResourceBinding> *bindings,
 		D3D12_ROOT_SIGNATURE_FLAGS denied = D3D12_ROOT_SIGNATURE_FLAG_NONE, bool requireParsedSignature = false);
 	static bool GetCurrentComputeAll(ID3D12GraphicsCommandList *commandList, std::vector<DX12CurrentComputeUavBinding> *uavs, std::vector<DX12CurrentComputeUavBinding> *srvs, std::vector<DX12CurrentComputeUavBinding> *cbvs, std::vector<DX12CurrentRootConstants> *constants);
+	static bool BuildNativePaletteFastProbeKey(
+		const DX12SimulateContext &runtime, UINT64 srvMask, UINT64 *keyOut, UINT64 *heapVersionOut);
 	static bool CollectNativePaletteBindings(ID3D12GraphicsCommandList *commandList, UINT64 srvMask,
-		std::vector<DX12CurrentComputeUavBinding> &uavs, std::vector<DX12CurrentComputeUavBinding> &srvs);
+		std::vector<DX12CurrentComputeUavBinding> &uavs, std::vector<DX12CurrentComputeUavBinding> &srvs,
+		const DX12SimulateContext *runtimeState = nullptr);
 	static bool CollectPreSkinBindings(
 		ID3D12GraphicsCommandList *commandList,
 		std::vector<DX12CurrentComputeUavBinding> *uavs,

@@ -22,6 +22,11 @@
 #include <optional>
 #include <thread>
 
+bool DX12ModTryCapturePaletteOnlyForRuntime(
+	ID3D12GraphicsCommandList *commandList, uint64_t computeShaderHash,
+	const std::array<UINT, 3> &groups, bool *skipOriginalDispatch,
+	DX12SimulateContext *runtimeState);
+
 class DX12DispatchPreSkinProbe
 {
 public:
@@ -231,6 +236,52 @@ public:
 	inline static thread_local bool sIdentityProbeFailLogged = false;
 
 
+	// Per-PSO noop fast path for the command-list wrapper: mirrors
+	// DX12DrawHookFlow::TryForwardNoopDraw for cached NoComputeShader /
+	// NoPreSkinCandidate decisions when no per-dispatch bookkeeping or deferred
+	// restore is active.
+	template <typename Fn>
+	static bool TryForwardNoopDispatch(
+		DX12SimulateContext *runtimeState,
+		UINT64 dispatchFlags,
+		Fn &&executeOriginal)
+	{
+		if (!runtimeState || runtimeState->boundReplacement)
+			return false;
+		if (dispatchFlags & (DX12HotPathState::FLAG_HUNT_ENABLED |
+				DX12HotPathState::FLAG_FRAME_ANALYSIS_ACTIVE |
+				DX12HotPathState::FLAG_SHADER_DUMP_ACTIVE |
+				DX12HotPathState::FLAG_SHADER_DESCRIPTOR_TRACK |
+				DX12HotPathState::FLAG_LIVE_READBACK |
+				DX12HotPathState::FLAG_AUTO_CHECK_COMPUTE |
+				DX12HotPathState::FLAG_DUMP_USAGE |
+				DX12HotPathState::FLAG_DRAWSRV_PENDING_RESTORE))
+			return false;
+		if (DX12FrameAnalysisState::IsCaptureRequested())
+			return false;
+		if (!DX12StageGates::Enabled(DX12StageGates::Gate::NativePaletteViews) &&
+				DX12HasActivePreSkinReplacement())
+			return false;
+		const DX12CompiledDispatchDecision &decision = runtimeState->dispatchDecision;
+		if (!decision.resolved ||
+				decision.pipelineState != runtimeState->GamePipeline())
+			return false;
+		if (decision.kind != DX12CompiledDispatchDecisionKind::NoComputeShader &&
+				decision.kind != DX12CompiledDispatchDecisionKind::NoPreSkinCandidate)
+			return false;
+		if (decision.reloadGeneration != DX12ModGetReloadGenerationFast())
+			return false;
+		const bool activeShaderOverrides =
+			(dispatchFlags & DX12HotPathState::FLAG_SHADER_OVERRIDES) != 0 &&
+			DX12StageGates::Enabled(DX12StageGates::Gate::ModDispatch);
+		const bool activePreSkinProbe =
+			(dispatchFlags & DX12HotPathState::FLAG_PRE_SKIN_PROBE) != 0;
+		if (!decision.MatchesGlobals(activeShaderOverrides, activePreSkinProbe))
+			return false;
+		executeOriginal();
+		return true;
+	}
+
 	static void ExecuteHook(
 		ID3D12GraphicsCommandList *commandList,
 		UINT threadGroupCountX,
@@ -260,6 +311,21 @@ public:
 			threadGroupCountZ,
 			originalDispatch,
 			flagsWord);
+	}
+
+	static inline void FlushDrawSrvReplacementIfPending(
+		ID3D12GraphicsCommandList *commandList, UINT64 flagsWord)
+	{
+		if (DX12HotPathState::HasAnyFlag(flagsWord, DX12HotPathState::FLAG_DRAWSRV_PENDING_RESTORE))
+			DX12ModFlushDrawSrvReplacement(commandList);
+	}
+
+	static inline void RestorePreSkinningUavReplacementIfActive(
+		ID3D12GraphicsCommandList *commandList)
+	{
+		if (!DX12StageGates::Enabled(DX12StageGates::Gate::NativePaletteViews) &&
+			DX12HasActivePreSkinReplacement())
+			DX12ModRestorePreSkinningUavReplacement(commandList);
 	}
 
 	static void ExecuteHook(
@@ -301,8 +367,8 @@ public:
 			 !((flagsWord & DX12HotPathState::FLAG_FRAME_ANALYSIS_ACTIVE) && DX12FrameAnalysisState::IsCapturing()))) {
 			if (huntEnabled && DX12HuntIsEnabled())
 				DX12HuntRecordDispatch(commandList);
-			DX12ModRestorePreSkinningUavReplacement(commandList);
-			DX12ModFlushDrawSrvReplacement(commandList);
+			RestorePreSkinningUavReplacementIfActive(commandList);
+			FlushDrawSrvReplacementIfPending(commandList, flagsWord);
 			executeRawOriginalDispatch();
 			return;
 		}
@@ -341,8 +407,8 @@ public:
 		// Match DX11's compute path: when dispatch only needs logging/hunting or
 		// capture, stay on the straight-through path and skip PSO policy rebuilds.
 		if (!needsDispatchDecision) {
-			DX12ModRestorePreSkinningUavReplacement(commandList);
-			DX12ModFlushDrawSrvReplacement(commandList);
+			RestorePreSkinningUavReplacementIfActive(commandList);
+			FlushDrawSrvReplacementIfPending(commandList, flagsWord);
 			if (DX12HotPathState::skipBindings && huntEnabled) {
 				DX12_PROF_COUNT("FastForward");
 				DX12HuntRecordDispatch(commandList);
@@ -357,7 +423,7 @@ public:
 				return;
 			}
 
-						if (shouldRecordBindingEvents) {
+			if (shouldRecordBindingEvents) {
 				const DX12CommandListTrackingState tracking =
 					DX12CommandListStateCapture::GetTrackingState(commandList, runtimeState);
 				if (tracking.recordBindingEvents)
@@ -403,8 +469,8 @@ public:
 
 		if (DX12HotPathState::skipBindings && huntEnabled && !needsDispatchWork) {
 			DX12_PROF_COUNT("FastForward");
-			DX12ModRestorePreSkinningUavReplacement(commandList);
-			DX12ModFlushDrawSrvReplacement(commandList);
+			RestorePreSkinningUavReplacementIfActive(commandList);
+			FlushDrawSrvReplacementIfPending(commandList, flagsWord);
 			DX12HuntRecordDispatch(commandList);
 			const auto act = DX12HuntGetDispatchAction(commandList);
 			if (act == DX12HuntDrawAction::Skip)
@@ -417,7 +483,7 @@ public:
 			return;
 		}
 
-				if (shouldRecordBindingEvents) {
+		if (shouldRecordBindingEvents) {
 			const DX12CommandListTrackingState tracking =
 				DX12CommandListStateCapture::GetTrackingState(commandList, runtimeState);
 			if (tracking.recordBindingEvents)
@@ -430,8 +496,8 @@ public:
 			if (act == DX12HuntDrawAction::Skip)
 				return;
 			if (act == DX12HuntDrawAction::Original) {
-				DX12ModRestorePreSkinningUavReplacement(commandList);
-				DX12ModFlushDrawSrvReplacement(commandList);
+				RestorePreSkinningUavReplacementIfActive(commandList);
+				FlushDrawSrvReplacementIfPending(commandList, flagsWord);
 				executeRawOriginalDispatch();
 				return;
 			}
@@ -440,8 +506,8 @@ public:
 			if (needsPreSkinProbe && dispatchDecision->IsPreSkinRejected())
 				DX12_PROF_COUNT("Rm.DispatchDecisionFastRejects");
 			DX12_PROF_COUNT("FastForward");
-			DX12ModRestorePreSkinningUavReplacement(commandList);
-			DX12ModFlushDrawSrvReplacement(commandList);
+			RestorePreSkinningUavReplacementIfActive(commandList);
+			FlushDrawSrvReplacementIfPending(commandList, flagsWord);
 			if (analysisCall &&
 				(DX12AnalysisOptions::CurrentCallOptionsFast() & DX12AnalysisOptions::ClearRt)) {
 				DX12FrameAnalysisClearBoundTargets(commandList, runtimeState, true);
@@ -524,8 +590,9 @@ public:
 		if (!decisionNeedsPreSkinProbe) {
 			if (needsPreSkinProbe && dispatchDecision->IsPreSkinRejected())
 				DX12_PROF_COUNT("Rm.DispatchDecisionFastRejects");
-			DX12ModRestorePreSkinningUavReplacement(commandList);
-			DX12ModFlushDrawSrvReplacement(commandList);
+			RestorePreSkinningUavReplacementIfActive(commandList);
+			FlushDrawSrvReplacementIfPending(
+				commandList, DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed));
 			if (!bound && DX12FrameAnalysisState::IsCapturing() &&
 				(DX12AnalysisOptions::CurrentCallOptionsFast() & DX12AnalysisOptions::ClearRt)) {
 				DX12FrameAnalysisClearBoundTargets(commandList, runtimeState, true);
@@ -536,14 +603,16 @@ public:
 		DX12_PROF_COUNT("Rm.DispatchDecisionPreSkinCandidateDispatches");
 
 		DX12DispatchHookFlowGuard guard(InDispatchHookFlow);
-		DX12ModFlushDrawSrvReplacement(commandList);
+		FlushDrawSrvReplacementIfPending(
+			commandList, DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed));
 		bool skipOriginalDispatch = false;
-		if (DX12ModTryCapturePaletteOnly(commandList, dispatchDecision->computeShaderHash,
-				{threadGroupCountX, threadGroupCountY, threadGroupCountZ}, &skipOriginalDispatch) ||
+		if (DX12ModTryCapturePaletteOnlyForRuntime(commandList, dispatchDecision->computeShaderHash,
+				{threadGroupCountX, threadGroupCountY, threadGroupCountZ}, &skipOriginalDispatch,
+				runtimeState) ||
 			DX12StageGates::Enabled(DX12StageGates::Gate::NativePaletteViews)) {
 			if (!skipOriginalDispatch)
 				issue(threadGroupCountX, threadGroupCountY, threadGroupCountZ);
-			DX12ModRestorePreSkinningUavReplacement(commandList);
+			RestorePreSkinningUavReplacementIfActive(commandList);
 			return;
 		}
 
@@ -629,7 +698,7 @@ public:
 					effectiveState->resolvedCompute.bindingsHeap == effectiveState->cbvSrvUavHeap ? 1 : 0,
 					effectiveState->resolvedCompute.bindingsRootSignature == effectiveState->computeRootSignature ? 1 : 0);
 			}
-			DX12ModRestorePreSkinningUavReplacement(commandList);
+			RestorePreSkinningUavReplacementIfActive(commandList);
 			issue(threadGroupCountX, threadGroupCountY, threadGroupCountZ);
 			return;
 		}
@@ -684,8 +753,9 @@ public:
 				// and run the original dispatch so the scene degrades to the
 				// un-modded result instead of a never-written / partially
 				// written skinning buffer (spherical geometry + broken UVs).
-				DX12ModRestorePreSkinningUavReplacement(commandList);
-				DX12ModFlushDrawSrvReplacement(commandList);
+				RestorePreSkinningUavReplacementIfActive(commandList);
+				FlushDrawSrvReplacementIfPending(
+					commandList, DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed));
 				issue(threadGroupCountX, threadGroupCountY, threadGroupCountZ);
 			}
 			DX12_DIAG_QPC(finishBegin);
@@ -813,10 +883,6 @@ public:
 		probe->bindingIdentityChecked = true;
 		if (!runtimeState) {
 			DX12_PROF_COUNT("Rm.PreSkinIdentityProbeNoState");
-			return false;
-		}
-		if (DX12CommandListRuntime::GetStatePtrFast(commandList) != runtimeState) {
-			DX12_PROF_COUNT("Rm.PreSkinIdentityProbeStateMismatch");
 			return false;
 		}
 		if (!DX12BindingTracker::ValidateRuntimePreSkinBindingState(runtimeState)) {

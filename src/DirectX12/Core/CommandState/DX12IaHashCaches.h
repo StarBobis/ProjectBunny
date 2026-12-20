@@ -972,11 +972,11 @@ public:
 			return reject(MissReason::PipelineState);
 		if (reloadGeneration != currentReloadGeneration)
 			return reject(MissReason::ReloadGeneration);
+		if (preSkinGeneration != currentPreSkinGeneration)
+			return reject(MissReason::PreSkinGeneration);
 		if (compareDescriptorState) {
 			if (graphicsDescriptorQuerySerial != currentGraphicsDescriptorQuerySerial)
 				return reject(MissReason::DescriptorQuerySerial);
-			if (preSkinGeneration != currentPreSkinGeneration)
-				return reject(MissReason::PreSkinGeneration);
 			if (cbvSrvUavHeap != currentHeap)
 				return reject(MissReason::Heap);
 			if (cbvSrvUavHeapVersion != currentHeapVersion)

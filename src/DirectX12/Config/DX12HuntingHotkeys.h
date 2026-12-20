@@ -10,6 +10,7 @@
 #include "DX12FrameInput.h"
 #include <algorithm>
 #include <mutex>
+#include <type_traits>
 #include <vector>
 
 enum class DX12UiActionBits : LONG64
@@ -82,58 +83,59 @@ class DX12HuntingHotkeys
 		const wchar_t *name;
 		const wchar_t *fallback;
 		bool repeatable;
+		bool huntingOnly;
 	};
 
 	using Action = DX12UiActionBits;
 	inline static constexpr BindingSpec specs[] = {
-		{ Action::HuntToggle, L"toggle_hunting", L"no_modifiers no_VK_DECIMAL VK_NUMPAD0", false },
-		{ Action::HuntPreviousPS, L"previous_pixelshader", L"no_modifiers no_VK_DECIMAL VK_NUMPAD1", true },
-		{ Action::HuntNextPS, L"next_pixelshader", L"no_modifiers no_VK_DECIMAL VK_NUMPAD2", true },
-		{ Action::HuntMarkPS, L"mark_pixelshader", L"no_modifiers no_VK_DECIMAL VK_NUMPAD3", false },
-		{ Action::HuntPreviousVS, L"previous_vertexshader", L"no_modifiers no_VK_DECIMAL VK_NUMPAD4", true },
-		{ Action::HuntNextVS, L"next_vertexshader", L"no_modifiers no_VK_DECIMAL VK_NUMPAD5", true },
-		{ Action::HuntMarkVS, L"mark_vertexshader", L"no_modifiers no_VK_DECIMAL VK_NUMPAD6", false },
-		{ Action::HuntPreviousIB, L"previous_indexbuffer", L"no_modifiers no_VK_DECIMAL VK_NUMPAD7", true },
-		{ Action::HuntNextIB, L"next_indexbuffer", L"no_modifiers no_VK_DECIMAL VK_NUMPAD8", true },
-		{ Action::HuntMarkIB, L"mark_indexbuffer", L"no_modifiers no_VK_DECIMAL VK_NUMPAD9", false },
-		{ Action::HuntPreviousVB, L"previous_vertexbuffer", L"no_modifiers no_VK_DECIMAL VK_DIVIDE", true },
-		{ Action::HuntNextVB, L"next_vertexbuffer", L"no_modifiers no_VK_DECIMAL VK_MULTIPLY", true },
-		{ Action::HuntMarkVB, L"mark_vertexbuffer", L"no_modifiers no_VK_DECIMAL VK_SUBTRACT", false },
-		{ Action::HuntPreviousCS, L"previous_computeshader", L"no_modifiers VK_DECIMAL VK_NUMPAD1", true },
-		{ Action::HuntNextCS, L"next_computeshader", L"no_modifiers VK_DECIMAL VK_NUMPAD2", true },
-		{ Action::HuntMarkCS, L"mark_computeshader", L"no_modifiers VK_DECIMAL VK_NUMPAD3", false },
-		{ Action::HuntReset, L"done_hunting", L"no_modifiers no_VK_DECIMAL VK_ADD", false },
-		{ Action::FrameAnalysis, L"analyse_frame", L"no_modifiers no_VK_DECIMAL VK_F8", false },
-		{ Action::ShaderDump, nullptr, L"no_modifiers no_VK_DECIMAL VK_F9", false },
-		{ Action::ProfHudCycle, L"monitor_performance", L"no_modifiers no_VK_DECIMAL VK_F11", false },
-		{ Action::ProfHudFreeze, L"freeze_performance_monitor", L"no_modifiers no_VK_DECIMAL VK_F12", false },
-		{ Action::ModReload, L"reload_config", L"no_modifiers no_VK_DECIMAL VK_F10", false },
-		{ Action::ModsToggle, L"toggle_mods", L"no_modifiers no_VK_DECIMAL VK_F6", false },
-		{ Action::WipeUserConfig, L"wipe_user_config", L"", false },
-		{ Action::Tune1Up, L"tune1_up", L"", true },
-		{ Action::Tune1Down, L"tune1_down", L"", true },
-		{ Action::Tune2Up, L"tune2_up", L"", true },
-		{ Action::Tune2Down, L"tune2_down", L"", true },
-		{ Action::Tune3Up, L"tune3_up", L"", true },
-		{ Action::Tune3Down, L"tune3_down", L"", true },
-		{ Action::Tune4Up, L"tune4_up", L"", true },
-		{ Action::Tune4Down, L"tune4_down", L"", true },
-		{ Action::HuntPreviousGS, L"previous_geometryshader", L"", true },
-		{ Action::HuntNextGS, L"next_geometryshader", L"", true },
-		{ Action::HuntMarkGS, L"mark_geometryshader", L"", false },
-		{ Action::HuntPreviousDS, L"previous_domainshader", L"", true },
-		{ Action::HuntNextDS, L"next_domainshader", L"", true },
-		{ Action::HuntMarkDS, L"mark_domainshader", L"", false },
-		{ Action::HuntPreviousHS, L"previous_hullshader", L"", true },
-		{ Action::HuntNextHS, L"next_hullshader", L"", true },
-		{ Action::HuntMarkHS, L"mark_hullshader", L"", false },
-		{ Action::HuntPreviousRT, L"previous_rendertarget", L"", true },
-		{ Action::HuntNextRT, L"next_rendertarget", L"", true },
-		{ Action::HuntMarkRT, L"mark_rendertarget", L"", false },
-		{ Action::HuntPreviousVBSlot, L"previous_vertexbuffer_slot", L"", true },
-		{ Action::HuntNextVBSlot, L"next_vertexbuffer_slot", L"", true },
-		{ Action::HuntNextMarkingMode, L"next_marking_mode", L"", false },
-		{ Action::ReloadFixes, L"reload_fixes", L"", false },
+		{ Action::HuntToggle, L"toggle_hunting", L"no_modifiers no_VK_DECIMAL VK_NUMPAD0", false, false },
+		{ Action::HuntPreviousPS, L"previous_pixelshader", L"no_modifiers no_VK_DECIMAL VK_NUMPAD1", true, true },
+		{ Action::HuntNextPS, L"next_pixelshader", L"no_modifiers no_VK_DECIMAL VK_NUMPAD2", true, true },
+		{ Action::HuntMarkPS, L"mark_pixelshader", L"no_modifiers no_VK_DECIMAL VK_NUMPAD3", false, true },
+		{ Action::HuntPreviousVS, L"previous_vertexshader", L"no_modifiers no_VK_DECIMAL VK_NUMPAD4", true, true },
+		{ Action::HuntNextVS, L"next_vertexshader", L"no_modifiers no_VK_DECIMAL VK_NUMPAD5", true, true },
+		{ Action::HuntMarkVS, L"mark_vertexshader", L"no_modifiers no_VK_DECIMAL VK_NUMPAD6", false, true },
+		{ Action::HuntPreviousIB, L"previous_indexbuffer", L"no_modifiers no_VK_DECIMAL VK_NUMPAD7", true, true },
+		{ Action::HuntNextIB, L"next_indexbuffer", L"no_modifiers no_VK_DECIMAL VK_NUMPAD8", true, true },
+		{ Action::HuntMarkIB, L"mark_indexbuffer", L"no_modifiers no_VK_DECIMAL VK_NUMPAD9", false, true },
+		{ Action::HuntPreviousVB, L"previous_vertexbuffer", L"no_modifiers no_VK_DECIMAL VK_DIVIDE", true, true },
+		{ Action::HuntNextVB, L"next_vertexbuffer", L"no_modifiers no_VK_DECIMAL VK_MULTIPLY", true, true },
+		{ Action::HuntMarkVB, L"mark_vertexbuffer", L"no_modifiers no_VK_DECIMAL VK_SUBTRACT", false, true },
+		{ Action::HuntPreviousCS, L"previous_computeshader", L"no_modifiers VK_DECIMAL VK_NUMPAD1", true, true },
+		{ Action::HuntNextCS, L"next_computeshader", L"no_modifiers VK_DECIMAL VK_NUMPAD2", true, true },
+		{ Action::HuntMarkCS, L"mark_computeshader", L"no_modifiers VK_DECIMAL VK_NUMPAD3", false, true },
+		{ Action::HuntReset, L"done_hunting", L"no_modifiers no_VK_DECIMAL VK_ADD", false, true },
+		{ Action::FrameAnalysis, L"analyse_frame", L"no_modifiers no_VK_DECIMAL VK_F8", false, false },
+		{ Action::ShaderDump, nullptr, L"no_modifiers no_VK_DECIMAL VK_F9", false, false },
+		{ Action::ProfHudCycle, L"monitor_performance", L"no_modifiers no_VK_DECIMAL VK_F11", false, false },
+		{ Action::ProfHudFreeze, L"freeze_performance_monitor", L"no_modifiers no_VK_DECIMAL VK_F12", false, false },
+		{ Action::ModReload, L"reload_config", L"no_modifiers no_VK_DECIMAL VK_F10", false, false },
+		{ Action::ModsToggle, L"toggle_mods", L"no_modifiers no_VK_DECIMAL VK_F6", false, false },
+		{ Action::WipeUserConfig, L"wipe_user_config", L"", false, false },
+		{ Action::Tune1Up, L"tune1_up", L"", true, true },
+		{ Action::Tune1Down, L"tune1_down", L"", true, true },
+		{ Action::Tune2Up, L"tune2_up", L"", true, true },
+		{ Action::Tune2Down, L"tune2_down", L"", true, true },
+		{ Action::Tune3Up, L"tune3_up", L"", true, true },
+		{ Action::Tune3Down, L"tune3_down", L"", true, true },
+		{ Action::Tune4Up, L"tune4_up", L"", true, true },
+		{ Action::Tune4Down, L"tune4_down", L"", true, true },
+		{ Action::HuntPreviousGS, L"previous_geometryshader", L"", true, true },
+		{ Action::HuntNextGS, L"next_geometryshader", L"", true, true },
+		{ Action::HuntMarkGS, L"mark_geometryshader", L"", false, true },
+		{ Action::HuntPreviousDS, L"previous_domainshader", L"", true, true },
+		{ Action::HuntNextDS, L"next_domainshader", L"", true, true },
+		{ Action::HuntMarkDS, L"mark_domainshader", L"", false, true },
+		{ Action::HuntPreviousHS, L"previous_hullshader", L"", true, true },
+		{ Action::HuntNextHS, L"next_hullshader", L"", true, true },
+		{ Action::HuntMarkHS, L"mark_hullshader", L"", false, true },
+		{ Action::HuntPreviousRT, L"previous_rendertarget", L"", true, true },
+		{ Action::HuntNextRT, L"next_rendertarget", L"", true, true },
+		{ Action::HuntMarkRT, L"mark_rendertarget", L"", false, true },
+		{ Action::HuntPreviousVBSlot, L"previous_vertexbuffer_slot", L"", true, true },
+		{ Action::HuntNextVBSlot, L"next_vertexbuffer_slot", L"", true, true },
+		{ Action::HuntNextMarkingMode, L"next_marking_mode", L"", false, true },
+		{ Action::ReloadFixes, L"reload_fixes", L"", false, false },
 	};
 
 	class Chord
@@ -470,10 +472,22 @@ public:
 		current = std::move(bindings);
 	}
 
+	static bool ConsumePresentSnapshot(migoto::VirtualKeySnapshot &out, LONG presentCount)
+	{
+		auto &slot = PresentSnapshotSlot();
+		if (!slot.valid || presentCount <= 0 || slot.presentCount != presentCount)
+			return false;
+		out = slot.snapshot;
+		slot.valid = false;
+		return true;
+	}
+
 	template <class ReadKey>
 	LONG64 Poll(ReadKey read, ULONGLONG now, std::optional<DX12FrameInput> *sample = nullptr,
 		migoto::InputWindowSource windows = {})
 	{
+		if (sample)
+			PresentSnapshotSlot().valid = false;
 		std::lock_guard lock(mutex);
 		if (!migoto::ForegroundAllowsInput(current.checkWindow, current.additionalTitle, windows)) {
 			if (sample)
@@ -511,7 +525,25 @@ public:
 				actions |= static_cast<LONG64>(pressed ? Action::ShowOriginalDown : Action::ShowOriginalUp);
 			}
 		}
+		// Skip polling hunting-only navigation/mark/tune chords on real Present
+		// Win32 polls when hunting is off (unit-test key lambdas exercise all).
+		bool isPresentWin32Poll = false;
+		if constexpr (std::is_same_v<std::decay_t<ReadKey>, bool (*)(int)>)
+			isPresentWin32Poll = (read == &DX12HuntingHotkeys::KeyDown);
+		const bool huntEnabled = !isPresentWin32Poll || DX12HuntIsEnabled();
+		if (!huntEnabled && wasHuntEnabled) {
+			for (size_t i = 0; i < current.chords.size(); ++i) {
+				if (specs[i].huntingOnly) {
+					current.chords[i].down = false;
+					current.chords[i].waitForRelease = false;
+					current.chords[i].lastTick = 0;
+				}
+			}
+		}
+		wasHuntEnabled = huntEnabled;
 		for (size_t i = 0; i < current.chords.size(); ++i) {
+			if (!huntEnabled && specs[i].huntingOnly)
+				continue;
 			if (current.chords[i].Pressed(down, controllers.snapshot, now, specs[i].repeatable, current.repeatRate))
 				actions |= static_cast<LONG64>(specs[i].action);
 			if (specs[i].action == Action::FrameAnalysis)
@@ -521,6 +553,16 @@ public:
 			actions |= static_cast<LONG64>(Action::ToggleFullScreen);
 		if (current.forceFullScreen.Pressed(down, controllers.snapshot, now, false, std::nullopt))
 			actions |= static_cast<LONG64>(Action::ForceFullScreen);
+		if (sample) {
+			if constexpr (std::is_same_v<std::decay_t<ReadKey>, bool (*)(int)>) {
+				if (read == &DX12HuntingHotkeys::KeyDown) {
+					auto &slot = PresentSnapshotSlot();
+					slot.snapshot = snapshot;
+					slot.presentCount = DX12RuntimeState::GetPresentCount();
+					slot.valid = slot.presentCount > 0;
+				}
+			}
+		}
 		return actions;
 	}
 
@@ -612,6 +654,19 @@ private:
 	}
 	static const wchar_t *Name(const BindingSpec &spec) { return spec.name ? spec.name : L"dump_shaders"; }
 
+	struct ThreadPresentSnapshot
+	{
+		migoto::VirtualKeySnapshot snapshot;
+		LONG presentCount = -1;
+		bool valid = false;
+	};
+
+	static ThreadPresentSnapshot &PresentSnapshotSlot()
+	{
+		static thread_local ThreadPresentSnapshot slot;
+		return slot;
+	}
+
 	std::mutex mutex;
 	Bindings current;
 	UINT64 bindingGeneration = 0;
@@ -619,6 +674,7 @@ private:
 	bool inputEnabled = true;
 	bool toggleDown = false;
 	bool showOriginalDown = false;
+	bool wasHuntEnabled = false;
 	migoto::XInputPoller controllers;
 	migoto::XInputGuideLibrary guide;
 	migoto::XInputReader controllerReader = XInputGetState;

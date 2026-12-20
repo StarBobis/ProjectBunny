@@ -93,6 +93,42 @@ std::shared_ptr<Page> AcquirePage(ID3D12Device *device, UINT64 bytes)
 	return {page.release(), ReturnPage};
 }
 
+std::atomic<size_t> activeTextureCaptureCount{0};
+
+struct ActiveTextureCaptureToken
+{
+	bool active = false;
+	ActiveTextureCaptureToken() = default;
+	explicit ActiveTextureCaptureToken(bool on) : active(on)
+	{
+		if (active)
+			activeTextureCaptureCount.fetch_add(1, std::memory_order_release);
+	}
+	ActiveTextureCaptureToken(const ActiveTextureCaptureToken &) = delete;
+	ActiveTextureCaptureToken &operator=(const ActiveTextureCaptureToken &) = delete;
+	ActiveTextureCaptureToken(ActiveTextureCaptureToken &&other) noexcept : active(other.active)
+	{
+		other.active = false;
+	}
+	ActiveTextureCaptureToken &operator=(ActiveTextureCaptureToken &&other) noexcept
+	{
+		if (this != &other) {
+			Release();
+			active = other.active;
+			other.active = false;
+		}
+		return *this;
+	}
+	void Release() noexcept
+	{
+		if (active) {
+			active = false;
+			activeTextureCaptureCount.fetch_sub(1, std::memory_order_release);
+		}
+	}
+	~ActiveTextureCaptureToken() { Release(); }
+};
+
 struct Capture
 {
 	// The original copy/barrier already names this operand. D3D12 requires
@@ -108,6 +144,7 @@ struct Capture
 	UINT rows = 0;
 	UINT64 rowBytes = 0;
 	bool retryTextureHash = true;
+	ActiveTextureCaptureToken textureCaptureToken;
 	DX12Mcp::LiveCopy live;
 	std::optional<std::weak_ptr<DX12CommandBufferReadback>> command;
 	DXGI_FORMAT sampleFormat = DXGI_FORMAT_UNKNOWN;
@@ -541,6 +578,7 @@ bool CaptureTexture(ID3D12GraphicsCommandList *list, ID3D12Resource *target,
 	dst.PlacedFootprint = capture.footprint;
 	dst.PlacedFootprint.Offset = capture.offset;
 	copy(dst, capture.size);
+	capture.textureCaptureToken = ActiveTextureCaptureToken(true);
 	record->captures.push_back(std::move(capture));
 	return true;
 }
@@ -584,14 +622,31 @@ void DX12ReadbackRecordTextureCopy(ID3D12GraphicsCommandList *list, ID3D12Resour
 	if (DX12HotPathState::trackTextureUpdates.load(std::memory_order_relaxed) != 1 &&
 		DX12HasCachedTextureHash(target))
 		return;
+	const UINT64 workFlags = DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed);
 	constexpr UINT64 captureFlags = DX12HotPathState::FLAG_HUNT_ENABLED |
 		DX12HotPathState::FLAG_FRAME_ANALYSIS_ACTIVE | DX12HotPathState::FLAG_SHADER_DUMP_ACTIVE;
-	if (!DX12StageGates::Enabled(DX12StageGates::Gate::TextureHashEager) &&
-		!(DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed) & captureFlags) && !IsWanted(target)) {
+	constexpr UINT64 eagerWorkFlags = captureFlags |
+		DX12HotPathState::FLAG_TEXTURE_FILTER_HASH | DX12HotPathState::FLAG_SKIN_PROBE |
+		DX12HotPathState::FLAG_SHADER_DESCRIPTOR_TRACK | DX12HotPathState::FLAG_DUMP_USAGE |
+		DX12HotPathState::FLAG_AUTO_CHECK_COMPUTE | DX12HotPathState::FLAG_AUTO_CHECK_GRAPHICS;
+	// Auto-gate eager texture readback: only hash streamed texture uploads eagerly
+	// when an active consumer actually needs pre-populated hashes (static texture
+	// replacements, deny_cpu_read/expand_region_copy, filter_index hash, skin probe,
+	// shader descriptor tracking, dump_usage, or Hunt/FA/Dump). Direct unit-test
+	// calls bypass NeedsTextureHashTracking and preserve explicit Gate::TextureHashEager semantics.
+	const bool eagerNeeded = DX12StageGates::Enabled(DX12StageGates::Gate::TextureHashEager) &&
+		(DX12HasEagerTextureHashOverrides() ||
+		 DX12HotPathState::HasAnyFlag(workFlags, eagerWorkFlags) ||
+		 !DX12HotPathState::NeedsTextureHashTracking(workFlags));
+	if (!eagerNeeded && !(workFlags & captureFlags) && !IsWanted(target)) {
 		// Invalidate in submission order even when no GPU copy is recorded.
 		// A late hash from an older submission must not match the new contents.
+		// Skip deferral completely when no texture hashes are cached and no
+		// texture readbacks are in flight.
 		DX12_PROF_COUNT("Rm.TextureHashUnrequestedCopies");
-		DeferTexture(list, target, false);
+		if (DX12HasAnyCachedTextureHashes() ||
+			activeTextureCaptureCount.load(std::memory_order_acquire) != 0)
+			DeferTexture(list, target, false);
 		return;
 	}
 	if (!location || !location->pResource) {
@@ -798,7 +853,10 @@ static bool RecordReadbackCopy(ID3D12GraphicsCommandList *list, const DX12Mcp::L
 	capture.footprint.Offset = capture.offset;
 	if (allocator)
 		record->liveAllocator = allocator;
-	record->captures.push_back(capture);
+	ID3D12Resource *const dstBuffer = capture.page->buffer.Get();
+	const UINT64 dstOffset = capture.offset;
+	const D3D12_PLACED_SUBRESOURCE_FOOTPRINT dstFootprint = capture.footprint;
+	record->captures.push_back(std::move(capture));
 	bool heapForbidsBarrier = false;
 	D3D12_HEAP_PROPERTIES heapProps{};
 	D3D12_HEAP_FLAGS heapFlags{};
@@ -821,12 +879,12 @@ static bool RecordReadbackCopy(ID3D12GraphicsCommandList *list, const DX12Mcp::L
 		src.pResource = source.resource.Get();
 		src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
 		src.SubresourceIndex = source.subresource;
-		dst.pResource = capture.page->buffer.Get();
+		dst.pResource = dstBuffer;
 		dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-		dst.PlacedFootprint = capture.footprint;
+		dst.PlacedFootprint = dstFootprint;
 		list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
 	} else {
-		list->CopyBufferRegion(capture.page->buffer.Get(), capture.offset, source.resource.Get(), source.offset, source.bytes);
+		list->CopyBufferRegion(dstBuffer, dstOffset, source.resource.Get(), source.offset, source.bytes);
 	}
 	if (transition) {
 		std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);

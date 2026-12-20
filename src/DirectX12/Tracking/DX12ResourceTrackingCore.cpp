@@ -51,17 +51,18 @@ static UINT64 gDescriptorEpoch = 0;
 static UINT64 gDescriptorHistorySession = 0;
 static UINT64 gDescriptorHistoryFirstEpoch = 0;
 
-static constexpr size_t kResourceGenCacheSlots = 512;
+static constexpr size_t kResourceGenCacheSets = 1024;
+static constexpr size_t kResourceGenCacheWays = 2;
 struct alignas(64) ResourceGenEpochSlot
 {
 	std::atomic<UINT64> epoch{1};
 };
-static std::array<ResourceGenEpochSlot, kResourceGenCacheSlots> gResourceGenEpochs;
+static std::array<ResourceGenEpochSlot, kResourceGenCacheSets> gResourceGenEpochs;
 
 static size_t ResourceGenSlot(ID3D12Resource *resource)
 {
 	const uintptr_t addr = reinterpret_cast<uintptr_t>(resource) >> 4;
-	return static_cast<size_t>(addr ^ (addr >> 9) ^ (addr >> 18)) & (kResourceGenCacheSlots - 1);
+	return static_cast<size_t>(addr ^ (addr >> 10) ^ (addr >> 20)) & (kResourceGenCacheSets - 1);
 }
 
 static void BumpResourceGenEpochLocked(ID3D12Resource *resource)
@@ -84,27 +85,41 @@ struct TrackedResourceTlsEntry
 	D3D12_RESOURCE_DIMENSION dimension = D3D12_RESOURCE_DIMENSION_UNKNOWN;
 	bool found = false;
 	bool hasHeapType = false;
+	bool gpuCopyMarked = false;
 	UINT heapType = 0;
 	UINT64 gpuVirtualAddress = 0;
 	D3D12_RESOURCE_DESC desc = {};
 };
 
-static const TrackedResourceTlsEntry &ResolveTrackedResourceTls(ID3D12Resource *resource)
+struct TrackedResourceTlsSet
 {
-	static thread_local std::array<TrackedResourceTlsEntry, kResourceGenCacheSlots> tlsCache{};
-	const size_t slot = ResourceGenSlot(resource);
-	const auto &slotEpoch = gResourceGenEpochs[slot].epoch;
+	TrackedResourceTlsEntry ways[kResourceGenCacheWays]{};
+	uint8_t victim = 0;
+};
+
+static TrackedResourceTlsEntry &ResolveTrackedResourceTls(
+	ID3D12Resource *resource, bool markGpuCopyWritten = false)
+{
+	static thread_local std::array<TrackedResourceTlsSet, kResourceGenCacheSets> tlsCache{};
+	const size_t setIdx = ResourceGenSlot(resource);
+	const auto &slotEpoch = gResourceGenEpochs[setIdx].epoch;
 	const UINT64 epoch = slotEpoch.load(std::memory_order_acquire);
-	TrackedResourceTlsEntry &entry = tlsCache[slot];
-	if (entry.resource == resource && entry.epoch == epoch)
-		return entry;
+	TrackedResourceTlsSet &set = tlsCache[setIdx];
+	if (set.ways[0].resource == resource && set.ways[0].epoch == epoch) {
+		set.victim = 1;
+		return set.ways[0];
+	}
+	if (set.ways[1].resource == resource && set.ways[1].epoch == epoch) {
+		set.victim = 0;
+		return set.ways[1];
+	}
 
 	TrackedResourceTlsEntry fresh{};
 	fresh.resource = resource;
 	AcquireSRWLockShared(&gResourceLock);
 	const auto found = gResourceByPtr.find(resource);
 	if (found != gResourceByPtr.end() && found->second < gResources.size()) {
-		const auto &record = gResources[found->second];
+		auto &record = gResources[found->second];
 		if (record.resource) {
 			fresh.found = true;
 			fresh.generation = record.identityGeneration;
@@ -113,12 +128,31 @@ static const TrackedResourceTlsEntry &ResolveTrackedResourceTls(ID3D12Resource *
 			fresh.gpuVirtualAddress = record.gpuVirtualAddress;
 			fresh.heapType = static_cast<UINT>(record.heapType);
 			fresh.hasHeapType = record.hasHeapType;
+			const bool isDefaultBuffer =
+				record.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+				record.hasHeapType && record.heapType == D3D12_HEAP_TYPE_DEFAULT;
+			if (markGpuCopyWritten && isDefaultBuffer) {
+				std::atomic_ref<uint32_t>(record.gpuCopyWritten).store(1u, std::memory_order_release);
+				fresh.gpuCopyMarked = true;
+			} else if (isDefaultBuffer) {
+				fresh.gpuCopyMarked = std::atomic_ref<uint32_t>(
+					record.gpuCopyWritten).load(std::memory_order_relaxed) != 0;
+			}
 		}
 	}
 	fresh.epoch = slotEpoch.load(std::memory_order_relaxed);
 	ReleaseSRWLockShared(&gResourceLock);
-	entry = fresh;
-	return entry;
+
+	size_t wayIdx;
+	if (!set.ways[0].resource || set.ways[0].epoch != fresh.epoch)
+		wayIdx = 0;
+	else if (!set.ways[1].resource || set.ways[1].epoch != fresh.epoch)
+		wayIdx = 1;
+	else
+		wayIdx = set.victim & 1u;
+	set.victim = static_cast<uint8_t>(wayIdx ^ 1u);
+	set.ways[wayIdx] = fresh;
+	return set.ways[wayIdx];
 }
 
 UINT64 DX12TrackedResourceGeneration(ID3D12Resource *resource, D3D12_RESOURCE_DIMENSION &dimension)
@@ -166,33 +200,44 @@ UINT64 DX12TrackedBufferGeneration(ID3D12Resource *resource)
 	return dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? generation : 0;
 }
 
-// A buffer is registered in every 64KiB shard it spans (capped): views inside
-// a buffer (common for 100KB+ streaming vertex buffers) query their own
-// offset's shard, and a base-only registration made every such query miss the
-// wrapper index and fall through to the slow locked fallbacks.
-static constexpr UINT kMaxGpuVaWrapperShardSpan = 16;
-
-static UINT GpuVaWrapperShardIndex(UINT64 gpuVa)
-{
-	return static_cast<UINT>(
-		(gpuVa >> 16) & (kGpuVaWrapperShardCount - 1));
-}
+// A buffer is registered in every 1 MiB shard it spans (capped at 32 shards =
+// 32 MiB): typical <=1 MiB buffers touch only 1 shard instead of up to 16, and
+// large streaming/staging vertex buffers still resolve through the wrapper
+// index without falling through to gResourceLock.
+static constexpr UINT kMaxGpuVaWrapperShardSpan = 32;
 
 void RegisterGpuVaWrapper(UINT64 gpuVa, void *wrapper, const ResourceRecord *record)
 {
 	if (!gpuVa || !wrapper || !record)
 		return;
-	GpuVaWrapperEntry entry{gpuVa, wrapper, record,
+	UINT64 endVa = 0;
+	if (record->gpuVirtualAddressRealEnd > gpuVa) {
+		endVa = record->gpuVirtualAddressRealEnd;
+	} else if (record->size) {
+		endVa = (record->size <= UINT64_MAX - gpuVa) ? (gpuVa + record->size) : UINT64_MAX;
+	} else {
+		return;
+	}
+	GpuVaWrapperEntry entry{gpuVa, endVa, record,
 		gGpuVaWrapperSerial.fetch_add(1, std::memory_order_relaxed)};
 	UINT shard = GpuVaWrapperShardIndex(gpuVa);
-	const UINT lastShard = record->size ?
-		GpuVaWrapperShardIndex(gpuVa + record->size - 1) :
-		shard;
+	const UINT64 endInclusive = endVa - 1;
+	const UINT lastShard = GpuVaWrapperShardIndex(endInclusive);
 	UINT spanCount = 0;
 	for (;;) {
-		AcquireSRWLockExclusive(&gGpuVaWrapperShards[shard].lock);
-		gGpuVaWrapperShards[shard].wrappers.emplace(gpuVa, entry);
-		ReleaseSRWLockExclusive(&gGpuVaWrapperShards[shard].lock);
+		GpuVaWrapperShard &current = gGpuVaWrapperShards[shard];
+		AcquireSRWLockExclusive(&current.lock);
+		current.wrappers.emplace(entry, wrapper);
+		const UINT64 prevMin = current.minStartVa.load(std::memory_order_relaxed);
+		if (prevMin == 0 || entry.startVa < prevMin)
+			current.minStartVa.store(entry.startVa, std::memory_order_release);
+		const UINT64 prevMax = current.maxEndVa.load(std::memory_order_relaxed);
+		if (entry.endVa > prevMax)
+			current.maxEndVa.store(entry.endVa, std::memory_order_release);
+		current.entryCount.store(
+			static_cast<uint32_t>(current.wrappers.size()),
+			std::memory_order_release);
+		ReleaseSRWLockExclusive(&current.lock);
 		++spanCount;
 		if (shard == lastShard || spanCount >= kMaxGpuVaWrapperShardSpan)
 			break;
@@ -204,19 +249,35 @@ void UnregisterGpuVaWrapper(UINT64 gpuVa, void *wrapper, UINT64 size)
 {
 	if (!gpuVa || !wrapper)
 		return;
+	const UINT64 endVa = size ?
+		((size <= UINT64_MAX - gpuVa) ? (gpuVa + size) : UINT64_MAX) : 0;
 	UINT shard = GpuVaWrapperShardIndex(gpuVa);
+	const UINT64 endInclusive = (size && size - 1 <= UINT64_MAX - gpuVa) ?
+		(gpuVa + size - 1) : gpuVa;
 	const UINT lastShard = size ?
-		GpuVaWrapperShardIndex(gpuVa + size - 1) :
+		GpuVaWrapperShardIndex(endInclusive) :
 		shard;
 	UINT spanCount = 0;
 	for (;;) {
 		GpuVaWrapperShard &current = gGpuVaWrapperShards[shard];
 		AcquireSRWLockExclusive(&current.lock);
-		auto range = current.wrappers.equal_range(gpuVa);
-		for (auto it = range.first; it != range.second; ++it) {
-			if (it->second.wrapper == wrapper) {
-				current.wrappers.erase(it);
-				break;
+		if (current.wrappers.erase(gpuVa, wrapper)) {
+			const uint32_t newCount = static_cast<uint32_t>(current.wrappers.size());
+			if (newCount == 0) {
+				current.entryCount.store(0, std::memory_order_release);
+				current.minStartVa.store(0, std::memory_order_release);
+				current.maxEndVa.store(0, std::memory_order_release);
+			} else {
+				current.entryCount.store(newCount, std::memory_order_release);
+				const UINT64 curMin = current.minStartVa.load(std::memory_order_relaxed);
+				const UINT64 curMax = current.maxEndVa.load(std::memory_order_relaxed);
+				if (gpuVa <= curMin || (endVa && endVa >= curMax)) {
+					UINT64 newMin = 0;
+					UINT64 newMax = 0;
+					current.wrappers.ComputeBounds(&newMin, &newMax);
+					current.minStartVa.store(newMin, std::memory_order_release);
+					current.maxEndVa.store(newMax, std::memory_order_release);
+				}
 			}
 		}
 		ReleaseSRWLockExclusive(&current.lock);
@@ -227,9 +288,9 @@ void UnregisterGpuVaWrapper(UINT64 gpuVa, void *wrapper, UINT64 size)
 	}
 }
 
-// Resolve the GPU virtual address through the shard's ordered wrapper index.
-// Each entry carries a cached ResourceRecord pointer. Misses can fall back to
-// the global GPU virtual address index and resolve cache.
+// Resolve the GPU virtual address through the shard's compact sorted wrapper
+// index.  startVa/endVa are checked inline (32B entries, zero pointer chasing
+// on misses); only matching entries dereference the cached ResourceRecord.
 bool DX12TryResolveFromGpuVaWrapper(
 	UINT64 gpuVirtualAddress, UINT64 size, DX12BufferResourceSummary *summary, ID3D12Resource **retained)
 {
@@ -244,35 +305,57 @@ bool DX12TryResolveFromGpuVaWrapper(
 		return false;
 
 	GpuVaWrapperShard &shard = GpuVaWrapperShardFor(gpuVirtualAddress);
+	if (shard.entryCount.load(std::memory_order_acquire) == 0)
+		return false;
+	const UINT64 minStart = shard.minStartVa.load(std::memory_order_acquire);
+	const UINT64 maxEnd = shard.maxEndVa.load(std::memory_order_acquire);
+	if (minStart == 0 || gpuVirtualAddress < minStart || gpuVirtualAddress >= maxEnd)
+		return false;
+
 	AcquireSRWLockShared(&shard.lock);
-	auto it = shard.wrappers.lower_bound(gpuVirtualAddress);
-
-	if (it != shard.wrappers.begin() &&
-		(it == shard.wrappers.end() || it->first > gpuVirtualAddress))
-		--it;
-
-	const ResourceRecord *best = nullptr;
+	const size_t count = shard.wrappers.size();
+	const GpuVaWrapperEntry *data = shard.wrappers.data();
+	const GpuVaWrapperEntry *bestEntry = nullptr;
 	UINT64 bestSerial = 0;
-	for (; it != shard.wrappers.end() && it->first <= gpuVirtualAddress; ++it) {
-		const ResourceRecord *rec = it->second.record;
-		if (!rec || !rec->resource)
-			continue;
-		if (rec->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
-			continue;
-		const UINT64 begin = rec->gpuVirtualAddress;
-		const UINT64 end = rec->gpuVirtualAddressRealEnd;
-		if (begin == 0 || end <= begin)
-			continue;
-		if (gpuVirtualAddress < begin || gpuVirtualAddress >= end)
-			continue;
-		// VA reuse: a stale entry from a released resource can share the same
-		// VA with the current resource.  The newest registration wins so a
-		// lingering entry can never shadow the live resource.
-		if (it->second.serial >= bestSerial) {
-			best = rec;
-			bestSerial = it->second.serial;
+	if (count > 0) {
+		const size_t ub = shard.wrappers.upper_bound_index(gpuVirtualAddress);
+		if (ub > 0) {
+			if (shard.wrappers.is_disjoint()) {
+				// Common case: non-overlapping buffers sorted by startVa.
+				// Only the immediate predecessor can cover gpuVirtualAddress.
+				const GpuVaWrapperEntry &e = data[ub - 1];
+				if (gpuVirtualAddress < e.endVa && e.record && e.record->resource &&
+					e.record->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+					bestEntry = &e;
+				}
+			} else {
+				const UINT64 maxSpan = shard.wrappers.max_span();
+				const UINT64 minStartCheck =
+					(maxSpan && gpuVirtualAddress > maxSpan) ?
+						(gpuVirtualAddress - maxSpan) : 0;
+				for (size_t i = ub; i > 0; --i) {
+					const GpuVaWrapperEntry &e = data[i - 1];
+					if (e.startVa < minStartCheck)
+						break;
+					if (gpuVirtualAddress >= e.endVa)
+						continue;
+					const ResourceRecord *rec = e.record;
+					if (!rec || !rec->resource ||
+						rec->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+						continue;
+					// VA reuse: a stale entry from a released resource can share
+					// the same VA with the current resource.  The newest
+					// registration wins so a lingering entry can never shadow
+					// the live resource.
+					if (e.serial >= bestSerial) {
+						bestEntry = &e;
+						bestSerial = e.serial;
+					}
+				}
+			}
 		}
 	}
+	const ResourceRecord *best = bestEntry ? bestEntry->record : nullptr;
 
 	if (!best || (retained && !DX12ResourceSnapshotUtils::TryAddRef(best->resource))) {
 		ReleaseSRWLockShared(&shard.lock);
@@ -281,9 +364,16 @@ bool DX12TryResolveFromGpuVaWrapper(
 
 	if (retained)
 		*retained = best->resource;
+	const UINT64 identityGeneration = std::atomic_ref<UINT64>(
+		*const_cast<UINT64*>(&best->identityGeneration)).load(std::memory_order_acquire);
+	DX12ResourcePublishedState *publishedState = identityGeneration ?
+		std::atomic_ref<DX12ResourcePublishedState*>(
+			*const_cast<DX12ResourcePublishedState**>(&best->publishedState))
+			.load(std::memory_order_acquire) :
+		nullptr;
 	summary->resource = best->resource;
-	summary->resourceGeneration = best->identityGeneration;
-	summary->publishedState = best->publishedState;
+	summary->resourceGeneration = publishedState ? identityGeneration : 0;
+	summary->publishedState = publishedState;
 	summary->resourceDesc = best->desc;
 	summary->hasResourceDesc = true;
 	summary->resourceHeapType = best->hasHeapType ?
@@ -306,13 +396,27 @@ void DX12StoreCbv::MarkDefaultBufferGpuWritten(ID3D12Resource *resource)
 {
 	if (!resource)
 		return;
+	// Lock-free TLS fast path: skip gResourceLock for textures, non-DEFAULT
+	// buffers, and already-marked DEFAULT buffers while still recording the
+	// one-time write bit even before DX12StoreCbv::enabled turns on (e.g.
+	// DEFAULT buffers populated prior to an F10 reload that adds `store =`).
+	TrackedResourceTlsEntry &entry = ResolveTrackedResourceTls(resource, true);
+	if (!entry.found ||
+		entry.dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+		!entry.hasHeapType || entry.heapType != D3D12_HEAP_TYPE_DEFAULT ||
+		entry.gpuCopyMarked) {
+		return;
+	}
 	AcquireSRWLockShared(&gResourceLock);
 	const auto found = gResourceByPtr.find(resource);
 	if (found != gResourceByPtr.end() && found->second < gResources.size()) {
 		auto &record = gResources[found->second];
-		if (record.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
-			record.hasHeapType && record.heapType == D3D12_HEAP_TYPE_DEFAULT)
+		if (record.identityGeneration == entry.generation &&
+			record.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+			record.hasHeapType && record.heapType == D3D12_HEAP_TYPE_DEFAULT) {
 			std::atomic_ref<uint32_t>(record.gpuCopyWritten).store(1u, std::memory_order_release);
+			entry.gpuCopyMarked = true;
+		}
 	}
 	ReleaseSRWLockShared(&gResourceLock);
 }
@@ -389,6 +493,7 @@ Microsoft::WRL::ComPtr<ID3D12Resource> DX12StoreCbv::AcquireUpload(
 
 UINT64 gBufferResolveInvalidationEpoch = 0;
 std::atomic<UINT64> gBufferResolveInvalidationEpochAtomic{0};
+std::atomic<UINT64> gBufferResolveDestroyEpochAtomic{0};
 DX12BufferResolveInvalidatedRange gBufferResolveInvalidatedRanges[kDX12BufferResolveInvalidationHistoryCapacity] = {};
 
 // Canonical identity cache: avoids per-call COM QueryInterface overhead.
@@ -532,6 +637,20 @@ bool EnsureDescriptorHeapStorageLocked(DescriptorHeapRecord *record)
 			value.staticReplacement.reset();
 			++denseCount;
 		});
+	if (record->hasCompactNativePalette.load(std::memory_order_acquire)) {
+		using CompactStore = DX12ChunkedDescriptorStore<NativePaletteBufferRecord>;
+		record->compactNativePaletteSlots.ForEachOccupied(
+			[record, &denseCount](uint32_t slot, const CompactStore::PackedSlot &packed) {
+				if (slot >= record->slots.size() || record->occupied[slot])
+					return;
+				const SIZE_T cpuHandle = record->cpuStart +
+					static_cast<SIZE_T>(slot) * static_cast<SIZE_T>(record->increment);
+				CompactStore::UnpackToDescriptorRecord(packed, cpuHandle, &record->slots[slot]);
+				record->occupied[slot] = 1;
+				++denseCount;
+			});
+		record->hasCompactNativePalette.store(false, std::memory_order_release);
+	}
 	DX12DescriptorSlotArrayUtils::SetLiveSlots(
 		record, static_cast<LONG64>(denseCount));
 	// Publish dense readiness before releasing the all-shard lock so any
@@ -681,6 +800,7 @@ std::shared_ptr<DescriptorHeapRecord> InvalidateDescriptorHeapLocked(ID3D12Descr
 
 // Only addresses shared by placed aliases need a list of previous live owners.
 static std::unordered_map<UINT64, std::vector<size_t>> gAliasedBufferResources;
+std::atomic<size_t> gAliasedBufferAddressCount{0};
 
 static void AssignBufferAddressLocked(UINT64 address, size_t index)
 {
@@ -691,6 +811,7 @@ static void AssignBufferAddressLocked(UINT64 address, size_t index)
 	std::erase(aliases, index);
 	aliases.push_back(current->second);
 	current->second = index;
+	gAliasedBufferAddressCount.store(gAliasedBufferResources.size(), std::memory_order_relaxed);
 }
 
 static void RemoveBufferAddressLocked(UINT64 address, size_t index)
@@ -709,8 +830,58 @@ static void RemoveBufferAddressLocked(UINT64 address, size_t index)
 	} else if (aliases != gAliasedBufferResources.end()) {
 		std::erase(aliases->second, index);
 	}
-	if (aliases != gAliasedBufferResources.end() && aliases->second.empty())
+	if (aliases != gAliasedBufferResources.end() && aliases->second.empty()) {
 		gAliasedBufferResources.erase(aliases);
+		gAliasedBufferAddressCount.store(gAliasedBufferResources.size(), std::memory_order_relaxed);
+	}
+}
+
+bool DX12TryResolveAliasedBufferAtAddressLocked(
+	UINT64 beginAddress, UINT64 gpuVirtualAddress, UINT64 size,
+	DX12BufferResourceSummary *summary, UINT64 *resolvedBegin, UINT64 *resolvedEnd)
+{
+	if (!summary || gAliasedBufferResources.empty())
+		return false;
+	const auto aliases = gAliasedBufferResources.find(beginAddress);
+	if (aliases == gAliasedBufferResources.end())
+		return false;
+	for (auto it = aliases->second.rbegin(); it != aliases->second.rend(); ++it) {
+		if (*it >= gResources.size())
+			continue;
+		const ResourceRecord &resource = gResources[*it];
+		if (!resource.resource ||
+			resource.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+			resource.gpuVirtualAddress == 0 ||
+			resource.size == 0)
+			continue;
+		const UINT64 begin = resource.gpuVirtualAddress;
+		const UINT64 realEnd = resource.gpuVirtualAddressRealEnd ?
+			resource.gpuVirtualAddressRealEnd : begin + resource.size;
+		if (gpuVirtualAddress < begin || gpuVirtualAddress >= realEnd)
+			continue;
+		summary->resource = resource.resource;
+		summary->resourceGeneration = resource.identityGeneration;
+		summary->publishedState = resource.publishedState;
+		summary->resourceDesc = resource.desc;
+		summary->hasResourceDesc = true;
+		summary->gpuVirtualAddress = resource.gpuVirtualAddress;
+		summary->resourceOffset = gpuVirtualAddress - begin;
+		const UINT64 available = realEnd - gpuVirtualAddress;
+		summary->viewSize = size < available ? size : available;
+		if (resource.hasHeapType) {
+			summary->resourceHeapType = static_cast<UINT>(resource.heapType);
+			summary->hasResourceHeapType = true;
+		}
+		summary->currentState = static_cast<UINT>(resource.currentState);
+		summary->hasCurrentState = resource.hasCurrentState;
+		summary->stateTrackedByBarrier = resource.stateTrackedByBarrier;
+		if (resolvedBegin)
+			*resolvedBegin = begin;
+		if (resolvedEnd)
+			*resolvedEnd = realEnd;
+		return true;
+	}
+	return false;
 }
 
 void InvalidateResourceLocked(ID3D12Resource *resource)
@@ -775,6 +946,7 @@ void InvalidateResourceLocked(ID3D12Resource *resource)
 	DX12ForgetResourceHashContamination(record.resource);
 	DX12DHashForgetResource(record.resource);
 	DX12ModForgetCreatedResourceBehavior(record.resource);
+	DX12ModForgetPreSkinActiveBaselineForResource(record.resource);
 	// The resource is mid-destruction: drop its wanted-texture pin without a
 	// Release (resourceDying=true; releasing would re-enter the destructor).
 	DX12ReadbackForgetWantedTexture(record.resource, true);
@@ -785,6 +957,7 @@ void InvalidateResourceLocked(ID3D12Resource *resource)
 		DX12ForgetResourceHashContamination(canonical);
 		DX12DHashForgetResource(canonical);
 		DX12ModForgetCreatedResourceBehavior(canonical);
+		DX12ModForgetPreSkinActiveBaselineForResource(canonical);
 	}
 	if (canonical != record.resource)
 		DX12ReadbackForgetWantedTexture(canonical, true);
@@ -945,6 +1118,29 @@ static size_t *FindTrackedResourceIndexLocked(ID3D12Resource *resource)
 	return &found->second;
 }
 
+void DX12LinkWrapperRecordIdentity(ID3D12Resource *resource, ResourceRecord *wrapperRecord)
+{
+	if (!resource || !wrapperRecord)
+		return;
+	ID3D12Resource *canonical = CanonicalResource(resource);
+	AcquireSRWLockShared(&gResourceLock);
+	auto found = gResourceByPtr.find(canonical);
+	if (found == gResourceByPtr.end() && canonical != resource)
+		found = gResourceByPtr.find(resource);
+	if (found != gResourceByPtr.end() && found->second < gResources.size()) {
+		const ResourceRecord &tracked = gResources[found->second];
+		if (tracked.resource && tracked.identityGeneration && tracked.publishedState) {
+			wrapperRecord->heapType = tracked.heapType;
+			wrapperRecord->hasHeapType = tracked.hasHeapType;
+			std::atomic_ref<DX12ResourcePublishedState*>(wrapperRecord->publishedState)
+				.store(tracked.publishedState, std::memory_order_release);
+			std::atomic_ref<UINT64>(wrapperRecord->identityGeneration)
+				.store(tracked.identityGeneration, std::memory_order_release);
+		}
+	}
+	ReleaseSRWLockShared(&gResourceLock);
+}
+
 void RecordResource(
 	ID3D12Resource *resource,
 	const D3D12_RESOURCE_DESC *desc,
@@ -1007,6 +1203,11 @@ void RecordResource(
 	}
 
 	ID3D12Resource *canonical = CanonicalResource(resource);
+	// Acquire any existing wrapper record outside gResourceLock so its COM
+	// reference drops after the lock is released.
+	DX12WrapperResourceRecord wrapper =
+		(bufferResource || record.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) ?
+		DX12AcquireWrapperResourceRecord(resource) : DX12WrapperResourceRecord{};
 	AcquireSRWLockExclusive(&gResourceLock);
 	auto found = gResourceByPtr.find(canonical);
 	ResourceRecord oldRecord = {};
@@ -1018,7 +1219,7 @@ void RecordResource(
 		hadOldRecord = true;
 		const bool sameIdentityRange =
 			DX12BufferResolveCacheUtils::SameBufferRange(existing, record);
-		record.identityGeneration = sameIdentityRange ?
+		record.identityGeneration = (sameIdentityRange && existing.identityGeneration) ?
 			existing.identityGeneration :
 			gResourceIdentityGeneration.fetch_add(
 				1, std::memory_order_relaxed) + 1;
@@ -1083,6 +1284,14 @@ void RecordResource(
 		}
 		record.publishedState->Publish(record);
 	}
+	if (wrapper.record && record.identityGeneration && record.publishedState) {
+		wrapper.record->heapType = record.heapType;
+		wrapper.record->hasHeapType = record.hasHeapType;
+		std::atomic_ref<DX12ResourcePublishedState*>(wrapper.record->publishedState)
+			.store(record.publishedState, std::memory_order_release);
+		std::atomic_ref<UINT64>(wrapper.record->identityGeneration)
+			.store(record.identityGeneration, std::memory_order_release);
+	}
 	// See the release path above: this is the other producer of the global
 	// resolve-epoch bumps that caller-side IA caches key on.
 	const DX12BufferResolveCacheInvalidationStats invalidation =
@@ -1138,9 +1347,11 @@ void CleanupTrackedResources()
 	gResourceAliasesByIndex.clear();
 	gBufferResourceByGpuVa.clear();
 	gAliasedBufferResources.clear();
+	gAliasedBufferAddressCount.store(0, std::memory_order_relaxed);
 	DX12BufferResolveCacheUtils::InvalidateAllLocked("cleanup");
 	ReleaseSRWLockExclusive(&gDescriptorLock);
 	ReleaseSRWLockExclusive(&gResourceLock);
+	DX12DescriptorHeapShadowUtils::WaitForHeapReaders();
 	retired.clear();
 	AcquireSRWLockExclusive(&gCanonicalCacheLock);
 	gCanonicalCache.clear();
@@ -1816,24 +2027,52 @@ UINT64 CurrentDescriptorQuerySerial()
 	return gDescriptorQuerySerial.load(std::memory_order_acquire);
 }
 
+namespace {
+
+struct CachedHeapVersionEntry
+{
+	ID3D12DescriptorHeap *heap = nullptr;
+	std::shared_ptr<const DX12DescriptorHeapVersion> version;
+};
+
+struct TlsRootSigCacheEntry
+{
+	ID3D12RootSignature *ptr = nullptr;
+	UINT64 epoch = 0;
+	std::shared_ptr<const DX12RootSignatureSummary> summary;
+};
+
+} // namespace
+
 UINT64 DX12GetDescriptorHeapVersion(ID3D12DescriptorHeap *heap)
 {
 	if (!heap)
 		return 0;
 
-	// Draws usually reuse the same heap. Only its atomic version is retained,
-	// and destruction marks that token zero before the address can be reused.
-	static thread_local ID3D12DescriptorHeap *cachedHeap;
-	static thread_local std::shared_ptr<const DX12DescriptorHeapVersion> cachedVersion;
-	if (cachedHeap == heap && cachedVersion) {
-		const auto version = cachedVersion->value.load(std::memory_order_acquire);
-		if (version)
-			return version;
+	// Draws reuse a small working set of descriptor heaps (primary 1M CBV/SRV/UAV
+	// heap + sampler heap + temporary ring heaps). Keep 4 TLS entries so temporary
+	// ring heaps do not evict the primary heap. Only the atomic version token is
+	// retained; destruction sets kRetiredBit so load() returns 0 before address reuse.
+	static constexpr size_t kCacheSize = 4;
+	static thread_local std::array<CachedHeapVersionEntry, kCacheSize> cache{};
+	static thread_local size_t nextVictim = 0;
+
+	for (size_t i = 0; i < kCacheSize; ++i) {
+		if (cache[i].heap == heap && cache[i].version) {
+			const auto version = cache[i].version->Read();
+			if (version) {
+				if (i != 0)
+					std::swap(cache[0], cache[i]);
+				return version;
+			}
+			cache[i].heap = nullptr;
+			cache[i].version.reset();
+			break;
+		}
 	}
 
-	cachedHeap = nullptr;
-	cachedVersion.reset();
 	UINT64 version = 0;
+	std::shared_ptr<const DX12DescriptorHeapVersion> token;
 	AcquireSRWLockShared(&gDescriptorLock);
 	std::unordered_map<ID3D12DescriptorHeap*, size_t>::const_iterator found =
 		gDescriptorHeapByPtr.find(heap);
@@ -1841,12 +2080,24 @@ UINT64 DX12GetDescriptorHeapVersion(ID3D12DescriptorHeap *heap)
 		found->second < gDescriptorHeaps.size()) {
 		const DescriptorHeapRecord &record = *gDescriptorHeaps[found->second];
 		if (record.heap == heap && record.stateLocks) {
-			cachedVersion = record.stateLocks->VersionToken();
-			cachedHeap = heap;
-			version = cachedVersion->value.load(std::memory_order_acquire);
+			token = record.stateLocks->VersionToken();
+			version = token->Read();
 		}
 	}
 	ReleaseSRWLockShared(&gDescriptorLock);
+	if (token && version) {
+		size_t slot = kCacheSize;
+		for (size_t i = 0; i < kCacheSize; ++i) {
+			if (!cache[i].heap) {
+				slot = i;
+				break;
+			}
+		}
+		if (slot == kCacheSize)
+			slot = 1 + (nextVictim++ % (kCacheSize - 1));
+		cache[slot].heap = heap;
+		cache[slot].version = std::move(token);
+	}
 	return version;
 }
 
@@ -2048,8 +2299,15 @@ void DX12RecordResourceBarrierImmediate(UINT numBarriers, const D3D12_RESOURCE_B
 				record->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
 				record->ObserveSubresource0(barrier.Flags, barrier.Transition.StateAfter);
 			}
-			if (record->publishedState)
-				record->publishedState->PublishState(*record);
+			DX12ResourcePublishedState *published =
+				std::atomic_ref<DX12ResourcePublishedState*>(record->publishedState)
+					.load(std::memory_order_acquire);
+			if (published) {
+				const UINT64 gen = std::atomic_ref<UINT64>(record->identityGeneration)
+					.load(std::memory_order_relaxed);
+				if (gen && published->identityGeneration.load(std::memory_order_relaxed) == gen)
+					published->PublishState(*record);
+			}
 		};
 		updateState(wrapper);
 		updateState(physical);
@@ -2158,32 +2416,54 @@ UINT64 DX12GetRootSignatureRegistrationGeneration(ID3D12RootSignature *rootSigna
 }
 
 
+std::shared_ptr<const DX12RootSignatureSummary> DX12GetRootSignatureSummaryShared(
+	ID3D12RootSignature *rootSignature)
+{
+	if (!rootSignature)
+		return nullptr;
+
+	static constexpr size_t kCacheSize = 32;
+	static thread_local TlsRootSigCacheEntry tlsCache[kCacheSize];
+
+	const UINT64 epoch = gDX12RootSignatureEpoch.load(std::memory_order_acquire);
+	const size_t slot = ( (reinterpret_cast< uintptr_t >(rootSignature) >> 4) ^ (reinterpret_cast< uintptr_t >(rootSignature) >> 13) ) & (kCacheSize - 1);
+	TlsRootSigCacheEntry &entry = tlsCache[slot];
+	if (entry.ptr == rootSignature && entry.epoch == epoch)
+		return entry.summary;
+
+	AcquireSRWLockShared(&gDescriptorLock);
+	const auto found = gRootSignatureByPtr.find(rootSignature);
+	if (found == gRootSignatureByPtr.end() || found->second >= gRootSignatures.size()) {
+		ReleaseSRWLockShared(&gDescriptorLock);
+		return nullptr;
+	}
+	const RootSignatureRecord &record = gRootSignatures[found->second];
+	auto sharedSummary = std::make_shared<DX12RootSignatureSummary>();
+	sharedSummary->rootSignature = record.rootSignature;
+	sharedSummary->hash = record.hash;
+	sharedSummary->size = record.size;
+	sharedSummary->nodeMask = record.nodeMask;
+	sharedSummary->version = record.version;
+	sharedSummary->registrationGeneration = record.registrationGeneration;
+	sharedSummary->flags = record.flags;
+	sharedSummary->parsed = record.parsed;
+	sharedSummary->parameters = record.parameters;
+	sharedSummary->staticSamplers = record.staticSamplers;
+	ReleaseSRWLockShared(&gDescriptorLock);
+
+	entry.ptr = rootSignature;
+	entry.epoch = epoch;
+	entry.summary = sharedSummary;
+	return sharedSummary;
+}
+
 bool DX12GetRootSignatureSummary(
 	ID3D12RootSignature *rootSignature, DX12RootSignatureSummary *summary)
 {
-	if (!rootSignature || !summary)
+	const auto shared = DX12GetRootSignatureSummaryShared(rootSignature);
+	if (!shared || !summary)
 		return false;
-
-	AcquireSRWLockShared(&gDescriptorLock);
-	std::unordered_map<ID3D12RootSignature*, size_t>::iterator found =
-		gRootSignatureByPtr.find(rootSignature);
-	if (found == gRootSignatureByPtr.end() ||
-		found->second >= gRootSignatures.size()) {
-		ReleaseSRWLockShared(&gDescriptorLock);
-		return false;
-	}
-	const RootSignatureRecord &record = gRootSignatures[found->second];
-	summary->rootSignature = record.rootSignature;
-	summary->hash = record.hash;
-	summary->size = record.size;
-	summary->nodeMask = record.nodeMask;
-	summary->version = record.version;
-	summary->registrationGeneration = record.registrationGeneration;
-	summary->flags = record.flags;
-	summary->parsed = record.parsed;
-	summary->parameters = record.parameters;
-	summary->staticSamplers = record.staticSamplers;
-	ReleaseSRWLockShared(&gDescriptorLock);
+	*summary = *shared;
 	return true;
 }
 

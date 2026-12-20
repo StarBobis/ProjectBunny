@@ -60,8 +60,10 @@ static LONG64 ReadLiveSlots(const DescriptorHeapRecord *heap)
 		if (!HasAnyLiveSlotsFast(heap))
 			return 0;
 		LONG64 count = 0;
-		for (UINT i = 0; i < heap->liveSlotWordCount; ++i)
-			count += static_cast<LONG64>(std::popcount(heap->liveSlotBits[i].load(std::memory_order_relaxed)));
+		const UINT total = heap->liveSlotByteCount;
+		const auto *bytes = heap->liveSlotBits.get();
+		for (UINT i = 0; i < total; ++i)
+			count += (bytes[i].load(std::memory_order_relaxed) != 0) ? 1 : 0;
 		return count;
 	}
 	return std::atomic_ref<LONG64>(*const_cast<LONG64 *>(&heap->liveSlots))
@@ -75,8 +77,11 @@ static void SetLiveSlots(DescriptorHeapRecord *heap, LONG64 value)
 	InterlockedExchange64(&heap->liveSlots, value);
 	if (value == 0) {
 		if (heap->liveSlotBits) {
-			for (UINT i = 0; i < heap->liveSlotWordCount; ++i)
-				heap->liveSlotBits[i].store(0, std::memory_order_release);
+			const UINT total = heap->liveSlotByteCount;
+			auto *bytes = heap->liveSlotBits.get();
+			for (UINT i = 0; i < total; ++i)
+				bytes[i].store(0, std::memory_order_relaxed);
+			std::atomic_thread_fence(std::memory_order_release);
 			std::atomic_ref<LONG>(*const_cast<LONG *>(&heap->hasEverHadLiveSlot))
 				.store(0, std::memory_order_release);
 		}
@@ -88,9 +93,10 @@ static void IncrementLiveSlots(DescriptorHeapRecord *heap, UINT slot = UINT_MAX)
 	if (!heap)
 		return;
 	if (slot != UINT_MAX && heap->liveSlotBits) {
-		const UINT word = slot >> 6;
-		if (word < heap->liveSlotWordCount)
-			heap->liveSlotBits[word].fetch_or(1ull << (slot & 63u), std::memory_order_release);
+		if (slot < heap->liveSlotByteCount &&
+			heap->liveSlotBits[slot].load(std::memory_order_relaxed) == 0) {
+			heap->liveSlotBits[slot].store(1, std::memory_order_release);
+		}
 		auto flag = std::atomic_ref<LONG>(*const_cast<LONG *>(&heap->hasEverHadLiveSlot));
 		if (flag.load(std::memory_order_relaxed) == 0)
 			flag.store(1, std::memory_order_release);
@@ -104,9 +110,10 @@ static void DecrementLiveSlots(DescriptorHeapRecord *heap, UINT slot = UINT_MAX)
 	if (!heap)
 		return;
 	if (slot != UINT_MAX && heap->liveSlotBits) {
-		const UINT word = slot >> 6;
-		if (word < heap->liveSlotWordCount)
-			heap->liveSlotBits[word].fetch_and(~(1ull << (slot & 63u)), std::memory_order_release);
+		if (slot < heap->liveSlotByteCount &&
+			heap->liveSlotBits[slot].load(std::memory_order_relaxed) != 0) {
+			heap->liveSlotBits[slot].store(0, std::memory_order_release);
+		}
 		return;
 	}
 	LONG64 current = ReadLiveSlots(heap);
@@ -119,13 +126,49 @@ static void DecrementLiveSlots(DescriptorHeapRecord *heap, UINT slot = UINT_MAX)
 	}
 }
 
-static void CopyNativePaletteRecordForSlot(DescriptorRecord *dest, const DescriptorRecord &src, SIZE_T destCpuHandle)
+static __declspec(noinline) void CopyDescriptorKindStringSlow(
+	DescriptorRecord *dest, const DescriptorRecord &src)
+{
+	dest->kind = src.kind;
+}
+
+static __forceinline void CopyNativePalettePodForSlot(
+	DescriptorRecord *dest, const DescriptorRecord &src, SIZE_T destCpuHandle)
+{
+	if (src.kindId == DescriptorKind::SRV_ID)
+		dest->srv = src.srv;
+	else
+		dest->uav = src.uav;
+	if (dest->kindId != src.kindId)
+		CopyDescriptorKindStringSlow(dest, src);
+	dest->kindId = src.kindId;
+	dest->valueId = src.valueId;
+	dest->viewResourceGeneration = src.viewResourceGeneration;
+	dest->descriptorHuntHash = src.descriptorHuntHash;
+	dest->cpuHandle = destCpuHandle;
+	dest->resource = src.resource;
+	dest->ownsResource = false;
+	dest->counterResource = src.counterResource;
+	dest->counterResourceGeneration = src.counterResourceGeneration;
+	dest->ownsCounterResource = false;
+	dest->hasResourceDesc = false;
+	dest->hasResourceHeapType = false;
+	dest->gpuVirtualAddress = 0;
+	dest->resourceOffset = src.resourceOffset;
+	dest->viewSize = src.viewSize;
+	dest->hasCurrentState = false;
+	dest->stateTrackedByBarrier = false;
+	dest->hasDesc = src.hasDesc;
+}
+
+static void CopyNativePaletteRecordForSlot(
+	DescriptorRecord *dest, const DescriptorRecord &src, SIZE_T destCpuHandle, bool destOccupied = true)
 {
 	if (!dest)
 		return;
 	// A static replacement owns the physical view, including when this
 	// copy crosses a configuration reload. Keep the full record in that case.
-	if (src.staticReplacement || dest->staticReplacement) {
+	if (src.staticReplacement || (destOccupied && dest->staticReplacement)) {
 		CopyRecordValueForSlot(dest, src, destCpuHandle);
 		return;
 	}
@@ -302,6 +345,24 @@ enum class StoreCurrentSlotResult
 	Invalid
 };
 
+static __declspec(noinline) StoreCurrentSlotResult StoreCurrentRecordWithHistorySlow(
+	DescriptorHeapRecord *heap,
+	UINT slot,
+	const CurrentSlotAccess &access,
+	const DescriptorRecord &source,
+	SIZE_T destCpuHandle)
+{
+	const DX12DescriptorHistoryWrite history(*heap, slot, access.occupied ? access.value : nullptr, &source);
+	if (source.staticReplacement && !heap->hasStaticReplacement.load(std::memory_order_relaxed))
+		heap->hasStaticReplacement.store(true, std::memory_order_release);
+	CopyRecordValueForSlot(access.value, source, destCpuHandle);
+	if (!access.occupied) {
+		*access.occupancy = 1;
+		IncrementLiveSlots(heap, slot);
+	}
+	return StoreCurrentSlotResult::Stored;
+}
+
 static StoreCurrentSlotResult StoreCurrentRecordIfChanged(
 	DescriptorHeapRecord *heap,
 	UINT slot,
@@ -320,7 +381,10 @@ static StoreCurrentSlotResult StoreCurrentRecordIfChanged(
 	if (access.occupied &&
 			SameRecordValueAtSlot(*access.value, source, destCpuHandle))
 		return StoreCurrentSlotResult::Unchanged;
-	const DX12DescriptorHistoryWrite history(*heap, slot, access.occupied ? access.value : nullptr, &source);
+	if (DX12ResourceTrackingPolicyUtils::NeedsFullDescriptorHistory())
+		return StoreCurrentRecordWithHistorySlow(heap, slot, access, source, destCpuHandle);
+	if (source.staticReplacement && !heap->hasStaticReplacement.load(std::memory_order_relaxed))
+		heap->hasStaticReplacement.store(true, std::memory_order_release);
 	CopyRecordValueForSlot(access.value, source, destCpuHandle);
 	if (!access.occupied) {
 		*access.occupancy = 1;
@@ -348,6 +412,44 @@ static bool CanRecreateConstantBufferView(const D3D12_CONSTANT_BUFFER_VIEW_DESC 
 		view.SizeInBytes && view.SizeInBytes <= maxBytes && view.SizeInBytes % alignment == 0;
 }
 
+static __declspec(noinline) CopyCurrentSlotResult CopyChunkedSlotWithHistorySlow(
+	DescriptorHeapRecord *destHeap,
+	UINT destSlot,
+	const CurrentSlotAccess &dest,
+	const DescriptorRecord &srcValue,
+	SIZE_T destCpuHandle,
+	bool nativePaletteOnly)
+{
+	const DX12DescriptorHistoryWrite history(*destHeap, destSlot, dest.occupied ? dest.value : nullptr, &srcValue);
+	if (srcValue.staticReplacement && !destHeap->hasStaticReplacement.load(std::memory_order_relaxed))
+		destHeap->hasStaticReplacement.store(true, std::memory_order_release);
+	if (nativePaletteOnly)
+		CopyNativePaletteRecordForSlot(dest.value, srcValue, destCpuHandle, dest.occupied);
+	else
+		CopyRecordValueForSlot(dest.value, srcValue, destCpuHandle);
+	if (!dest.occupied) {
+		*dest.occupancy = 1;
+		IncrementLiveSlots(destHeap, destSlot);
+	}
+	return CopyCurrentSlotResult::Changed;
+}
+
+static __declspec(noinline) void CopyChunkedSlotSlow(
+	DescriptorHeapRecord *destHeap,
+	DescriptorRecord *destValue,
+	const DescriptorRecord &srcValue,
+	SIZE_T destCpuHandle,
+	bool nativePaletteOnly,
+	bool destOccupied)
+{
+	if (srcValue.staticReplacement && !destHeap->hasStaticReplacement.load(std::memory_order_relaxed))
+		destHeap->hasStaticReplacement.store(true, std::memory_order_release);
+	if (nativePaletteOnly)
+		CopyNativePaletteRecordForSlot(destValue, srcValue, destCpuHandle, destOccupied);
+	else
+		CopyRecordValueForSlot(destValue, srcValue, destCpuHandle);
+}
+
 static CopyCurrentSlotResult CopyChunkedSlotIfChanged(
 	DescriptorHeapRecord *destHeap,
 	UINT destSlot,
@@ -358,13 +460,21 @@ static CopyCurrentSlotResult CopyChunkedSlotIfChanged(
 	UINT64 checkedSourceValueId,
 	bool reusePublishedVersion,
 	bool recordCbvs,
-	bool nativePaletteOnly = false)
+	bool nativePaletteOnly = false,
+	const DX12ChunkedDescriptorStore<DescriptorRecord>::Chunk *knownSrcChunk = nullptr,
+	DX12ChunkedDescriptorStore<DescriptorRecord>::Chunk *knownDstChunk = nullptr,
+	bool *outDeferLiveSet = nullptr,
+	bool *outDeferLiveClear = nullptr)
 {
 	if (publishedValueId)
 		*publishedValueId = 0;
+	if (outDeferLiveSet)
+		*outDeferLiveSet = false;
+	if (outDeferLiveClear)
+		*outDeferLiveClear = false;
 	if (!destHeap || destSlot >= destHeap->desc.NumDescriptors ||
 			srcSlot >= srcHeap.desc.NumDescriptors) {
-		return SourceMissingResult(destHeap, destSlot);
+		return SourceMissingResult(destHeap, destSlot, knownDstChunk, outDeferLiveClear);
 	}
 
 	// Chunk-to-chunk direct copy: when both slots already have storage, copy the record
@@ -373,43 +483,72 @@ static CopyCurrentSlotResult CopyChunkedSlotIfChanged(
 	// (CopyCurrentRecord -> StoreCurrentRecordIfChanged), which paid the full
 	// field copy twice per descriptor. This mirrors RenderDoc's single
 	// dst.CopyFrom(src) per descriptor.
-	const CurrentSlotAccess src = LoadCurrentSlotAccess(srcHeap, srcSlot, true);
+	constexpr uint32_t kChunkMask =
+		DX12ChunkedDescriptorStore<DescriptorRecord>::ChunkSlots - 1;
+	CurrentSlotAccess src;
+	if (knownSrcChunk) {
+		const uint32_t sOff = srcSlot & kChunkMask;
+		src.value = const_cast<DescriptorRecord *>(&knownSrcChunk->values[sOff]);
+		src.occupancy = const_cast<uint8_t *>(&knownSrcChunk->occupied[sOff]);
+		src.occupied = *src.occupancy != 0;
+	} else {
+		src = LoadCurrentSlotAccess(srcHeap, srcSlot, true);
+	}
 	if (!src.occupied || (!recordCbvs && src.value->kindId == DescriptorKind::CBV_ID))
-		return SourceMissingResult(destHeap, destSlot);
+		return SourceMissingResult(destHeap, destSlot, knownDstChunk, outDeferLiveClear);
 	if (publishedValueId)
 		*publishedValueId = src.value->valueId;
 
 	// Every slot write uses the canonical CPU handle. An equal published value
 	// means the destination record already matches without touching its storage.
 	if (reusePublishedVersion && src.value->valueId != checkedSourceValueId && destHeap->stateLocks &&
+			DX12DescriptorHeapStateUtils::NeedsSlotIdentity(destHeap) &&
 			destHeap->stateLocks->PublishedSlotValueEquals(destSlot, src.value->valueId))
 		return CopyCurrentSlotResult::Unchanged;
 
-	const CurrentSlotAccess dest = LoadCurrentSlotAccess(*destHeap, destSlot, true);
+	CurrentSlotAccess dest;
+	if (knownDstChunk) {
+		const uint32_t dOff = destSlot & kChunkMask;
+		dest.value = &knownDstChunk->values[dOff];
+		dest.occupancy = &knownDstChunk->occupied[dOff];
+		dest.occupied = *dest.occupancy != 0;
+	} else {
+		dest = LoadCurrentSlotAccess(*destHeap, destSlot, true);
+	}
 	if (!dest.value)
 		return CopyCurrentSlotResult::LockRequired;
 	if (dest.occupied &&
 			SameRecordValueAtSlot(*dest.value, *src.value, destCpuHandle))
 		return CopyCurrentSlotResult::Unchanged;
-	const DX12DescriptorHistoryWrite history(*destHeap, destSlot, dest.occupied ? dest.value : nullptr, src.value);
-	if (nativePaletteOnly)
-		CopyNativePaletteRecordForSlot(dest.value, *src.value, destCpuHandle);
-	else
-		CopyRecordValueForSlot(dest.value, *src.value, destCpuHandle);
+	if (DX12ResourceTrackingPolicyUtils::NeedsFullDescriptorHistory()) {
+		return CopyChunkedSlotWithHistorySlow(
+			destHeap, destSlot, dest, *src.value, destCpuHandle, nativePaletteOnly);
+	}
+	if (nativePaletteOnly &&
+			!src.value->staticReplacement &&
+			!destHeap->hasStaticReplacement.load(std::memory_order_acquire) &&
+			(src.value->kindId == DescriptorKind::SRV_ID ||
+			 src.value->kindId == DescriptorKind::UAV_ID)) {
+		CopyNativePalettePodForSlot(dest.value, *src.value, destCpuHandle);
+	} else {
+		CopyChunkedSlotSlow(
+			destHeap, dest.value, *src.value, destCpuHandle, nativePaletteOnly, dest.occupied);
+	}
 	if (!dest.occupied) {
 		*dest.occupancy = 1;
-		IncrementLiveSlots(destHeap, destSlot);
+		if (outDeferLiveSet && destHeap->liveSlotBits)
+			*outDeferLiveSet = true;
+		else
+			IncrementLiveSlots(destHeap, destSlot);
 	}
 	return CopyCurrentSlotResult::Changed;
 }
 
-static bool EraseCurrentRecord(DescriptorHeapRecord *heap, UINT slot, bool chunkedOnly = false)
+static __declspec(noinline) bool EraseCurrentRecordSlow(
+	DescriptorHeapRecord *heap,
+	UINT slot,
+	const CurrentSlotAccess &access)
 {
-	if (!heap)
-		return false;
-	const CurrentSlotAccess access = LoadCurrentSlotAccess(*heap, slot, chunkedOnly);
-	if (!access.occupied)
-		return false;
 	const DX12DescriptorHistoryWrite history(*heap, slot, access.value, nullptr);
 	access.value->valueId = 0;
 	access.value->kindId = 0;
@@ -428,11 +567,53 @@ static bool EraseCurrentRecord(DescriptorHeapRecord *heap, UINT slot, bool chunk
 	return true;
 }
 
+static bool EraseCurrentRecord(
+	DescriptorHeapRecord *heap,
+	UINT slot,
+	bool chunkedOnly = false,
+	DX12ChunkedDescriptorStore<DescriptorRecord>::Chunk *knownChunk = nullptr,
+	bool *outDeferLiveClear = nullptr)
+{
+	if (outDeferLiveClear)
+		*outDeferLiveClear = false;
+	if (!heap)
+		return false;
+	CurrentSlotAccess access;
+	if (chunkedOnly && knownChunk) {
+		const uint32_t off =
+			slot & (DX12ChunkedDescriptorStore<DescriptorRecord>::ChunkSlots - 1);
+		access.value = &knownChunk->values[off];
+		access.occupancy = &knownChunk->occupied[off];
+		access.occupied = *access.occupancy != 0;
+	} else {
+		access = LoadCurrentSlotAccess(*heap, slot, chunkedOnly);
+	}
+	if (!access.occupied)
+		return false;
+	// Fast-path erase: when full descriptor history is disabled and this heap
+	// has never stored a staticReplacement shared_ptr, clearing the 1-byte
+	// occupancy flag + live bit is sufficient and avoids 2-3 cold DRAM misses
+	// into the 270 MB DescriptorRecord payload array.
+	if (!DX12ResourceTrackingPolicyUtils::NeedsFullDescriptorHistory() &&
+			!heap->hasStaticReplacement.load(std::memory_order_acquire)) {
+		*access.occupancy = 0;
+		if (outDeferLiveClear && heap->liveSlotBits)
+			*outDeferLiveClear = true;
+		else
+			DecrementLiveSlots(heap, slot);
+		return true;
+	}
+	return EraseCurrentRecordSlow(heap, slot, access);
+}
+
 private:
 static CopyCurrentSlotResult SourceMissingResult(
-	DescriptorHeapRecord *destHeap, UINT destSlot)
+	DescriptorHeapRecord *destHeap,
+	UINT destSlot,
+	DX12ChunkedDescriptorStore<DescriptorRecord>::Chunk *knownDstChunk = nullptr,
+	bool *outDeferLiveClear = nullptr)
 {
-	return EraseCurrentRecord(destHeap, destSlot, true) ?
+	return EraseCurrentRecord(destHeap, destSlot, true, knownDstChunk, outDeferLiveClear) ?
 		CopyCurrentSlotResult::SourceMissingDestinationErased :
 		CopyCurrentSlotResult::SourceMissingDestinationEmpty;
 }

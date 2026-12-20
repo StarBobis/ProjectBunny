@@ -16,7 +16,45 @@
 
 class DX12RecordingBufferSnapshots;
 class DX12RecordingComputeResources;
+class DX12DrawSrvPendingRestore;
 struct DX12TextureView;
+
+struct DX12DrawSrvPendingRestoreDeleter
+{
+	void operator()(DX12DrawSrvPendingRestore *ptr) const noexcept;
+};
+
+class DX12InlinePendingDrawSrvRestoreSlot
+{
+public:
+	DX12InlinePendingDrawSrvRestoreSlot() = default;
+	DX12InlinePendingDrawSrvRestoreSlot(const DX12InlinePendingDrawSrvRestoreSlot &) noexcept {}
+	DX12InlinePendingDrawSrvRestoreSlot &operator=(const DX12InlinePendingDrawSrvRestoreSlot &other) noexcept
+	{
+		if (this != &other) {
+			entry.reset();
+			active = false;
+		}
+		return *this;
+	}
+	DX12InlinePendingDrawSrvRestoreSlot(DX12InlinePendingDrawSrvRestoreSlot &&other) noexcept
+		: entry(std::move(other.entry)), active(other.active)
+	{
+		other.active = false;
+	}
+	DX12InlinePendingDrawSrvRestoreSlot &operator=(DX12InlinePendingDrawSrvRestoreSlot &&other) noexcept
+	{
+		if (this != &other) {
+			entry = std::move(other.entry);
+			active = other.active;
+			other.active = false;
+		}
+		return *this;
+	}
+
+	std::unique_ptr<DX12DrawSrvPendingRestore, DX12DrawSrvPendingRestoreDeleter> entry;
+	bool active = false;
+};
 
 class DX12SimulateContextDrawTemplate
 {
@@ -342,6 +380,173 @@ public:
 		D3D12_RESOURCE_STATES state;
 	};
 
+	// Reusable generation-stamped flat open-addressed hash table for observed
+	// compute buffer barrier states. Lazily allocated on first insert so lists
+	// that never observe compute buffer barriers pay zero heap allocations, and
+	// Clear() is an O(1) generation increment with zero operator new/delete.
+	class ObservedBufferStateTable
+	{
+	public:
+		struct Entry
+		{
+			ID3D12Resource *first = nullptr;
+			ObservedBufferState second = {};
+			UINT32 generation = 0;
+		};
+
+		static constexpr size_t kInitialCapacity = 256;
+
+		void InsertOrAssign(ID3D12Resource *key, const ObservedBufferState &value)
+		{
+			if (!key)
+				return;
+			if (mSlots.empty())
+				mSlots.resize(kInitialCapacity);
+			size_t mask = mSlots.size() - 1;
+			size_t idx = HashKey(key) & mask;
+			while (mSlots[idx].generation == mGeneration) {
+				if (mSlots[idx].first == key) {
+					mSlots[idx].second = value;
+					return;
+				}
+				idx = (idx + 1) & mask;
+			}
+			if ((mCount + 1) * 10 > mSlots.size() * 7) {
+				Grow(mSlots.size() * 2);
+				mask = mSlots.size() - 1;
+				idx = HashKey(key) & mask;
+				while (mSlots[idx].generation == mGeneration)
+					idx = (idx + 1) & mask;
+			}
+			mSlots[idx].first = key;
+			mSlots[idx].second = value;
+			mSlots[idx].generation = mGeneration;
+			++mCount;
+		}
+
+		const ObservedBufferState *Find(ID3D12Resource *key) const noexcept
+		{
+			const Entry *entry = FindEntry(key);
+			return entry ? &entry->second : nullptr;
+		}
+
+		bool Erase(ID3D12Resource *key) noexcept
+		{
+			if (!key || mCount == 0 || mSlots.empty())
+				return false;
+			const size_t mask = mSlots.size() - 1;
+			size_t idx = HashKey(key) & mask;
+			while (mSlots[idx].generation == mGeneration) {
+				if (mSlots[idx].first == key) {
+					size_t hole = idx;
+					size_t cur = (hole + 1) & mask;
+					while (mSlots[cur].generation == mGeneration) {
+						const size_t ideal = HashKey(mSlots[cur].first) & mask;
+						const size_t distCur = (cur - ideal) & mask;
+						const size_t distHole = (hole - ideal) & mask;
+						if (distHole < distCur) {
+							mSlots[hole] = mSlots[cur];
+							hole = cur;
+						}
+						cur = (cur + 1) & mask;
+					}
+					mSlots[hole].generation = 0;
+					--mCount;
+					return true;
+				}
+				idx = (idx + 1) & mask;
+			}
+			return false;
+		}
+
+		void Clear() noexcept
+		{
+			if (mCount == 0)
+				return;
+			mCount = 0;
+			++mGeneration;
+			if (mGeneration == 0) {
+				for (Entry &slot : mSlots)
+					slot.generation = 0;
+				mGeneration = 1;
+			}
+		}
+
+		template <class Fn>
+		void ForEach(Fn &&fn) const
+		{
+			if (mCount == 0)
+				return;
+			for (const Entry &slot : mSlots) {
+				if (slot.generation == mGeneration)
+					fn(slot.first, slot.second);
+			}
+		}
+
+		size_t Size() const noexcept { return mCount; }
+		bool Empty() const noexcept { return mCount == 0; }
+		bool Contains(ID3D12Resource *key) const noexcept { return FindEntry(key) != nullptr; }
+
+		// Lightweight STL-compatible adapters for callers outside CommandState.
+		const Entry *find(ID3D12Resource *key) const noexcept { return FindEntry(key); }
+		static constexpr const Entry *end() noexcept { return nullptr; }
+		size_t size() const noexcept { return mCount; }
+		bool empty() const noexcept { return mCount == 0; }
+		bool contains(ID3D12Resource *key) const noexcept { return FindEntry(key) != nullptr; }
+		void clear() noexcept { Clear(); }
+		bool erase(ID3D12Resource *key) noexcept { return Erase(key); }
+		void insert_or_assign(ID3D12Resource *key, const ObservedBufferState &value)
+		{
+			InsertOrAssign(key, value);
+		}
+
+	private:
+		static size_t HashKey(ID3D12Resource *key) noexcept
+		{
+			UINT64 v = static_cast<UINT64>(reinterpret_cast<uintptr_t>(key));
+			v ^= v >> 33;
+			v *= 0xff51afd7ed558ccdull;
+			v ^= v >> 33;
+			return static_cast<size_t>(v);
+		}
+
+		const Entry *FindEntry(ID3D12Resource *key) const noexcept
+		{
+			if (!key || mCount == 0 || mSlots.empty())
+				return nullptr;
+			const size_t mask = mSlots.size() - 1;
+			size_t idx = HashKey(key) & mask;
+			while (mSlots[idx].generation == mGeneration) {
+				if (mSlots[idx].first == key)
+					return &mSlots[idx];
+				idx = (idx + 1) & mask;
+			}
+			return nullptr;
+		}
+
+		void Grow(size_t newCapacity)
+		{
+			std::vector<Entry> next(newCapacity);
+			const size_t nextMask = newCapacity - 1;
+			for (const Entry &slot : mSlots) {
+				if (slot.generation != mGeneration)
+					continue;
+				size_t idx = HashKey(slot.first) & nextMask;
+				while (next[idx].generation == 1)
+					idx = (idx + 1) & nextMask;
+				next[idx].first = slot.first;
+				next[idx].second = slot.second;
+				next[idx].generation = 1;
+			}
+			mSlots.swap(next);
+			mGeneration = 1;
+		}
+
+		std::vector<Entry> mSlots;
+		size_t mCount = 0;
+		UINT32 mGeneration = 1;
+	};
+
 	ID3D12PipelineState *pipelineState = nullptr;
 	std::array<float, 4> blendFactor{1.f, 1.f, 1.f, 1.f};
 	// A direct wrapper starts at zero. A bundle inherits its parent's value
@@ -428,7 +633,7 @@ public:
 	DX12CallerOutputs callerOutputs;
 	// Reused barrier scratch storage avoids one allocation/free cycle per API call.
 	std::vector<D3D12_RESOURCE_BARRIER> barrierScratch;
-	std::unordered_map<ID3D12Resource *, ObservedBufferState> computeBufferStates;
+	ObservedBufferStateTable computeBufferStates;
 	DX12TextureTransitions capturedTextureStates;
 	UINT64 computeBufferStateGeneration = 0;
 	volatile UINT64 computeBindingSerial = 0;
@@ -549,10 +754,31 @@ public:
 	// per DX12 spec (device -> command list is a parent-child relationship).
 	ID3D12Device *device = nullptr;
 	bool isBundle = false;
+	// Last descriptor heap retained for PreSkin retirement on this command list
+	// recording. Cleared on Reset/ClearState/Close so Track 3 can skip taking
+	// gPreSkinRetireLock on draws 2..N of the same recording.
+	ID3D12DescriptorHeap *lastRetainedPreSkinHeap = nullptr;
 
 	DX12SimulateContextComputeTemplate resolvedCompute;
 	// Resident descriptor-query results, keyed by descriptor-only serials so
 	// unrelated root-constant churn does not invalidate SRV slot lookups.
 	std::array<DX12ResolvedDescriptorQueryRuntimeState, 6> resolvedDescriptorQueries;
 	DX12ResolvedGraphicsSrvRuntimeState resolvedGraphicsSrvs;
+	// Inline per-command-list deferred draw-SRV restore slot. Lazily allocated
+	// on first draw-SRV apply and reused in place across draws and resets to
+	// avoid global shard locks and per-draw 4.6 KB allocations/copies.
+	DX12InlinePendingDrawSrvRestoreSlot pendingDrawSrvRestore;
 };
+
+struct DX12BarrierResourceMeta
+{
+	UINT64 generation = 0;
+	D3D12_RESOURCE_DIMENSION dimension = D3D12_RESOURCE_DIMENSION_UNKNOWN;
+};
+
+void DX12ObserveComputeResourceBarriersWithMeta(
+	DX12SimulateContext *state,
+	UINT count,
+	const D3D12_RESOURCE_BARRIER *barriers,
+	const DX12BarrierResourceMeta *meta,
+	UINT metaCount);

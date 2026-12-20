@@ -36,6 +36,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <new>
 #include <optional>
 
 #if defined(DX12_RELEASE_TIMING)
@@ -520,6 +521,36 @@ public:
 		LONGLONG mStartQpc = 0;
 		Bracket mBracket = Bracket::None;
 		bool mRunning = false;
+	};
+
+	// Zero-cost-when-disabled RAII wrapper around Scope for the hot wrapper
+	// entry points. When Enabled() is true it constructs the exact same Scope
+	// (same bucket, bracket, timing and crash breadcrumb); when profiling is
+	// off the whole object is one Enabled() load + branch, so no out-of-line
+	// Scope ctor/dtor runs on every D3D12 call.
+	class LazyScope
+	{
+	public:
+		__forceinline explicit LazyScope(const char *name) noexcept
+		{
+			if (Enabled()) [[unlikely]] {
+				::new (static_cast<void *>(mStorage)) Scope(name);
+				mActive = true;
+			}
+		}
+
+		__forceinline ~LazyScope() noexcept
+		{
+			if (mActive) [[unlikely]]
+				reinterpret_cast<Scope *>(mStorage)->~Scope();
+		}
+
+		LazyScope(const LazyScope &) = delete;
+		LazyScope &operator=(const LazyScope &) = delete;
+
+	private:
+		alignas(Scope) unsigned char mStorage[sizeof(Scope)];
+		bool mActive = false;
 	};
 
 	// One QPC pair feeding two buckets (the former ApiStage scope kind).
@@ -2393,6 +2424,7 @@ inline UINT DX12DiagProf::BuildRankedRows(
 #define DX12_LOG_WARNING(func, ...)     do { if (DX12DiagLog::CanEmit(migoto::LogVerbosity::WARNING)) DX12DiagLog::Fields(func, __VA_ARGS__); } while (0)
 #define DX12_LOG_DEBUG(func, ...)       do { if (DX12DiagLog::CanEmit(migoto::LogVerbosity::DEBUG)) DX12DiagLog::Fields(func, __VA_ARGS__); } while (0)
 #define DX12_LOG_FLUSH(func, ...)       do { if (DX12DiagLog::CanEmit(migoto::LogVerbosity::INFO)) DX12DiagLog::FieldsFlush(func, __VA_ARGS__); } while (0)
+#define DX12_LOG_FLUSH_DEBUG(func, ...) do { if (DX12DiagLog::CanEmit(migoto::LogVerbosity::DEBUG)) DX12DiagLog::FieldsFlush(func, __VA_ARGS__); } while (0)
 #define DX12_LOG_TEXT(...)              do { if (DX12DiagLog::CanEmit(migoto::LogVerbosity::INFO)) DX12DiagLog::Text(__VA_ARGS__); } while (0)
 #define DX12_LOG_EXECUTE_GAP()          do { if (DX12DiagLog::CanEmit(migoto::LogVerbosity::DEBUG)) DX12DiagLog::LogExecuteGap(); } while (0)
 
@@ -2435,19 +2467,19 @@ inline UINT DX12DiagProf::BuildRankedRows(
 		DX12RuntimeState::IncrementFrameDispatches(); } } while (0)
 
 #define DX12_PROF_STAGE_SCOPE(stage) \
-	DX12DiagProf::Scope DX12_DIAG_JOIN(_diagScope_, __LINE__)("Stage." #stage)
+	DX12DiagProf::LazyScope DX12_DIAG_JOIN(_diagScope_, __LINE__)("Stage." #stage)
 #define DX12_PROF_STAGE_BEGIN(stage) \
 	do { if (DX12DiagProf::Enabled()) DX12DiagProf::Begin("Stage." #stage); } while (0)
 #define DX12_PROF_STAGE_END(stage) \
 	do { if (DX12DiagProf::Enabled()) DX12DiagProf::End("Stage." #stage); } while (0)
 #define DX12_PROF_API_SCOPE(api) \
-	DX12DiagProf::Scope DX12_DIAG_JOIN(_diagScope_, __LINE__)("Api." #api)
+	DX12DiagProf::LazyScope DX12_DIAG_JOIN(_diagScope_, __LINE__)("Api." #api)
 #define DX12_PROF_API_SCOPE_NAMED(var, api) \
 	DX12DiagProf::Scope var("Api." #api)
 #define DX12_PROF_API_STAGE_SCOPE_NAMED(var, api, stage) \
 	DX12DiagProf::ScopePair var("Api." #api, "Stage." #stage)
 #define DX12_PROF_CREATE_SCOPE(api, stage) \
-	DX12DiagProf::Scope DX12_DIAG_JOIN(_diagScope_, __LINE__)( \
+	DX12DiagProf::LazyScope DX12_DIAG_JOIN(_diagScope_, __LINE__)( \
 		"Create." #api "." #stage)
 
 // Declares the timestamp unconditionally (the name must stay in scope) but

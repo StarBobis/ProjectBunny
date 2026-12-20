@@ -352,6 +352,8 @@ bool TextureOverrideMatchCsSatisfied(
 {
 	if (!config.hasCsHash)
 		return true;
+	if (activePreSkinSections.empty())
+		return false;
 	return activePreSkinSections.find(config.section) != activePreSkinSections.end();
 }
 
@@ -527,9 +529,10 @@ bool DX12ModPreparePresentReplacement(
 
 	DX12MarkStage("prepare_present_enter");
 	const LONG present = DX12RuntimeState::GetPresentCount();
+	if (ReadAcquire(&gPresentCommandListExecutedPresent) == present)
+		return false;
 	for (;;) {
-		const LONG observed = InterlockedCompareExchange(
-			&gPresentCommandListExecutedPresent, 0, 0);
+		const LONG observed = ReadAcquire(&gPresentCommandListExecutedPresent);
 		if (observed == present)
 			return false;
 		if (InterlockedCompareExchange(
@@ -537,33 +540,39 @@ bool DX12ModPreparePresentReplacement(
 			break;
 	}
 
-	ID3D12Device *device = AcquireModDevice(commandList);
+	const auto *rtState = DX12CommandListRuntime::GetStatePtrFast(commandList);
+	ID3D12Device *const cachedDev = rtState ? rtState->device : nullptr;
+	ID3D12Device *device = AcquireModDeviceFast(commandList, cachedDev);
 	if (!device) {
 		DX12_LOG_FLUSH("DX12PresentDiag",
 			"event=prepare_skip reason=no_device present=%ld", present);
 		InterlockedCompareExchange(&gPresentCommandListExecutedPresent, present - 1, present);
 		return false;
 	}
+	const auto releaseDevice = [&]() {
+		if (!cachedDev && device)
+			device->Release();
+	};
 
 	DX12MarkStage("prepare_run_named");
 	std::vector<DX12PendingResourceViewRequest> pendingResourceViews;
 	bool changed = RunNamedCommandList(
 		device, commandList, L"Present", replacement, &pendingResourceViews);
 	if (!pendingResourceViews.empty() && !DX12StageGates::Enabled(DX12StageGates::Gate::ModResourceViews)) {
-		device->Release();
+		releaseDevice();
 		return false;
 	}
 	DX12MarkStage("prepare_run_named_done");
 	DX12IaHashState emptyIa = EmptyIaHashState();
 	changed |= ApplyPendingResourceViewsForCommandList(
 		device, commandList, emptyIa, pendingResourceViews, replacement);
-	device->Release();
+	releaseDevice();
 	// Custom element records are work too: a [Present] list that only
 	// records elements (this UI panel mod does exactly that) never marks the
 	// replacement changed, and without them the element replay below would
 	// be gated off entirely.
 	const bool hasWork = changed || !replacement->customElementRecords.empty();
-	DX12_LOG_FLUSH("DX12PresentDiag",
+	DX12_LOG_FLUSH_DEBUG("DX12PresentDiag",
 		"event=prepare_ran present=%ld changed=%d elementRecords=%zu",
 		present, changed ? 1 : 0, replacement->customElementRecords.size());
 	DX12MarkStage("prepare_present_leave");
@@ -995,7 +1004,7 @@ bool DX12ModQueuePresentCustomElements(
 	sPendingPresentOverlay.Reset();
 	sPendingPresentOverlay.records.swap(replacement->customElementRecords);
 	sPendingPresentOverlay.device = device; // adopts the reference
-	DX12_LOG_FLUSH("DX12PresentDiag",
+	DX12_LOG_FLUSH_DEBUG("DX12PresentDiag",
 		"event=overlay_queued records=%zu",
 		sPendingPresentOverlay.records.size());
 	DX12MarkStage("overlay_queue_leave");
@@ -1742,7 +1751,7 @@ bool DX12PresentOverlayCompose(IDXGISwapChain *swapChain,
 		}
 	}
 
-	DX12_LOG_FLUSH("DX12PresentDiag",
+	DX12_LOG_FLUSH_DEBUG("DX12PresentDiag",
 		"event=overlay_submit records=%zu text=%d submitted=%d",
 		records.size(), hasOverlayText ? 1 : 0, submitted ? 1 : 0);
 	DX12MarkStage("overlay_submit_done");
@@ -1758,13 +1767,17 @@ bool DX12PresentOverlayCompose(IDXGISwapChain *swapChain,
 
 bool DX12ModPresentReplacementPendingForCurrentPresent()
 {
-	if (!DX12ModNeedsPresentReplacement())
+	if (gHasPresentRuntimeEffect == 0)
 		return false;
 	const LONG present = DX12RuntimeState::GetPresentCount();
 	// Plain volatile probe: the value is only meaningful to the recording
 	// thread and is published with interlocked ops, so a LOCK CMPXCHG here
 	// (once per Draw while a Present mod is active) buys nothing.
-	return gPresentCommandListExecutedPresent != present;
+	if (gPresentCommandListExecutedPresent == present)
+		return false;
+	return DX12StageGates::Enabled(DX12StageGates::Gate::ModExecute) &&
+		DX12StageGates::Enabled(DX12StageGates::Gate::ModPresent) &&
+		DX12RuntimeState::IsModsMasterEnabled();
 }
 
 
@@ -2006,7 +2019,17 @@ float DX12CommandListExecutor::ReadTargetTextureFilter(std::wstring_view targetN
 	const float unbound = candidateOnly ? 0.0f : -0.0f;
 	if (targetName.empty())
 		return unbound;
-	const std::wstring key = Bunny::IniDocumentText::ToLower(std::wstring(targetName));
+	wchar_t stackLower[64];
+	std::wstring heapLower;
+	std::wstring_view key;
+	if (targetName.size() < 64) {
+		for (size_t i = 0; i < targetName.size(); ++i)
+			stackLower[i] = MigotoCommandVmUtils::LowerAsciiFast(targetName[i]);
+		key = std::wstring_view(stackLower, targetName.size());
+	} else {
+		heapLower = MigotoCommandVmUtils::ToLowerFast(targetName);
+		key = heapLower;
+	}
 	if (key == L"null")
 		return unbound;
 	if (key == L"this") {
@@ -2024,13 +2047,13 @@ float DX12CommandListExecutor::ReadTargetTextureFilter(std::wstring_view targetN
 	if (key.size() > 4 && key[2] == L'-' && key[3] == L't') {
 		const auto stage = Bunny::ShaderStageFromInitial(key[0]);
 		uint32_t slot = 0;
-		if (stage != Bunny::CommandListShaderStage::Unknown && MigotoIniCommandListUtils::ParseUnsignedSuffix(key, 4, &slot))
+		if (stage != Bunny::CommandListShaderStage::Unknown && ParseUnsignedSuffixView(key, 4, &slot))
 			return ReadTextureFilter(stage, slot, candidateOnly);
 	}
 	if (key == L"ib" || (key.size() > 2 && key.starts_with(L"vb"))) {
 		const bool isIb = key == L"ib";
 		uint32_t slot = 0;
-		if (!isIb && (!MigotoIniCommandListUtils::ParseUnsignedSuffix(key, 2, &slot) || slot >= D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT))
+		if (!isIb && (!ParseUnsignedSuffixView(key, 2, &slot) || slot >= D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT))
 			return unbound;
 		bool bound = false;
 		if (isIb) {
@@ -2089,7 +2112,7 @@ float DX12CommandListExecutor::ReadTargetTextureFilter(std::wstring_view targetN
 				L"this", iniNamespace, mVm.call, candidateOnly, &info);
 		}
 		uint32_t slot = 0;
-		if (key.size() >= 2 && key[0] == L'o' && MigotoIniCommandListUtils::ParseUnsignedSuffix(key, 1, &slot) &&
+		if (key.size() >= 2 && key[0] == L'o' && ParseUnsignedSuffixView(key, 1, &slot) &&
 			slot < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT && (out.rtMask & (1u << slot))) {
 			if (!out.rtResources[slot])
 				return unbound;
@@ -2105,7 +2128,7 @@ float DX12CommandListExecutor::ReadTargetTextureFilter(std::wstring_view targetN
 	if (activeSo && key.size() >= 3 && key.starts_with(L"so")) {
 		const auto &so = *activeSo;
 		uint32_t slot = 0;
-		if (MigotoIniCommandListUtils::ParseUnsignedSuffix(key, 2, &slot) &&
+		if (ParseUnsignedSuffixView(key, 2, &slot) &&
 			slot < D3D12_SO_BUFFER_SLOT_COUNT && (so.slotMask & (1u << slot))) {
 			if (!so.resources[slot])
 				return unbound;
@@ -2380,10 +2403,10 @@ bool AppendResourceViewsForCommandList(
 			DX12IaResourceViewSnapshot snapshot;
 			UINT64 byteOffset = 0;
 			const DX12ComputeBufferSnapshot *sessionSnap = nullptr;
-			if (computeSession) {
+			if (computeSession && !computeSession->snapshots.empty()) {
 				const auto stripped = Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(indexResource);
 				const auto resolved = gResourceAliases.HasAny() ? gResourceAliases.Resolve(stripped) : stripped;
-				const auto key = Bunny::IniDocumentText::ToLower(resolved);
+				const auto key = MigotoCommandVmUtils::ToLowerFast(resolved);
 				if (const auto it = computeSession->snapshots.find(key); it != computeSession->snapshots.end() && it->second.resource)
 					sessionSnap = &it->second;
 			}
@@ -2476,10 +2499,10 @@ bool AppendResourceViewsForCommandList(
 					snapshot.stateBefore = written->state;
 					snapshot.transitionToIa = written->state != D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
 					written->state = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
-				} else if (computeSession) {
+				} else if (computeSession && !computeSession->snapshots.empty()) {
 					const auto stripped = Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(item.resource);
 					const auto resolved = gResourceAliases.HasAny() ? gResourceAliases.Resolve(stripped) : stripped;
-					const auto snapKey = Bunny::IniDocumentText::ToLower(resolved);
+					const auto snapKey = MigotoCommandVmUtils::ToLowerFast(resolved);
 					const auto snapIt = computeSession->snapshots.find(snapKey);
 					if (snapIt != computeSession->snapshots.end() && snapIt->second.resource) {
 						const auto &snap = snapIt->second;
@@ -3482,7 +3505,7 @@ bool DX12CommandListExecutor::AssignNamedReference(const Bunny::CommandListActio
 			return true;
 		const bool exists = limited ? available : !nullSource &&
 			(!reference->unlessNull || (list && DX12CustomComputeBufferSnapshotSize(list, name, session)) ||
-			 (session && session->writtenTextures.contains(Bunny::IniDocumentText::ToLower(name))) ||
+			 (session && !session->writtenTextures.empty() && session->writtenTextures.contains(MigotoCommandVmUtils::ToLowerFast(name))) ||
 			 EnsureLoadedResourceForCommandList(device, name));
 		if (!exists) {
 			if (reference->unlessNull || !DX12DrawTextureCaptureUtils::Save(action.resource, {}, current))
@@ -3527,12 +3550,12 @@ bool RunNamedCommandList(
 	if (!device || !commandList || !replacement)
 		return false;
 	if (!CommandListRuntimeEffect(name, true)) {
-		DX12_LOG_FLUSH("DX12PresentDiag",
+		DX12_LOG_FLUSH_DEBUG("DX12PresentDiag",
 			"event=run_named_skip name=%S reason=no_runtime_effect", name.c_str());
 		return false;
 	}
 
-	DX12_LOG_FLUSH("DX12PresentDiag",
+	DX12_LOG_FLUSH_DEBUG("DX12PresentDiag",
 		"event=run_named_enter name=%S", name.c_str());
 	DX12MarkStage("run_named_list");
 	DX12IaHashState emptyIa = EmptyIaHashState();
@@ -3541,13 +3564,15 @@ bool RunNamedCommandList(
 		replacement, pendingResourceViews);
 	executor.RunNamedRootBothPhases(name);
 #if DX12_TIMING_BUILD
-	const MigotoCommandVmUtils::ExpressionContext vmProbeContext;
-	DX12_LOG_FLUSH("DX12PresentDiag",
-		"event=run_named name=%S changed=%d vm_menu=%.3f vm_draw=%.3f vm_ts=%.3f",
-		name.c_str(), executor.Changed() ? 1 : 0,
-		MigotoCommandVmUtils::LookupVariable(vmProbeContext, L"$ssmtui_menu"),
-		MigotoCommandVmUtils::LookupVariable(vmProbeContext, L"$ssmtui_draw"),
-		MigotoCommandVmUtils::LookupVariable(vmProbeContext, L"$ssmtui_ts"));
+	if (DX12DiagLog::DebugEnabled()) {
+		const MigotoCommandVmUtils::ExpressionContext vmProbeContext;
+		DX12_LOG_FLUSH("DX12PresentDiag",
+			"event=run_named name=%S changed=%d vm_menu=%.3f vm_draw=%.3f vm_ts=%.3f",
+			name.c_str(), executor.Changed() ? 1 : 0,
+			MigotoCommandVmUtils::LookupVariable(vmProbeContext, L"$ssmtui_menu"),
+			MigotoCommandVmUtils::LookupVariable(vmProbeContext, L"$ssmtui_draw"),
+			MigotoCommandVmUtils::LookupVariable(vmProbeContext, L"$ssmtui_ts"));
+	}
 #endif
 	return executor.Changed();
 }
@@ -3667,9 +3692,13 @@ void ProcessDx12KeyBindingsForFrame(IDXGISwapChain *swapChain, const std::option
 			};
 			const auto presets = [&] { Bunny::UpdatePresets(gPresets, gKeyFrame, run, clock); };
 			if (input && input->generation == gReloadGeneration) {
+				migoto::VirtualKeySnapshot preSeeded;
+				const bool hasPreSeeded = !sampled &&
+					DX12HuntingHotkeys::ConsumePresentSnapshot(preSeeded, DX12RuntimeState::GetPresentCount());
 				Bunny::MigotoKeyBindingUtils::ProcessBindings(gKeyBindings, gKeyFrame, keyDown, input->controllers,
 					run, clock, input->blocked, presets,
-					DX12HuntingHotkeys::Instance().OptimizeHotkeyDispatch());
+					DX12HuntingHotkeys::Instance().OptimizeHotkeyDispatch(),
+					hasPreSeeded ? &preSeeded : nullptr);
 			} else {
 				// Blocked or pre-reload input cannot deliver edges. Presets and transitions still advance.
 				presets();
@@ -4624,6 +4653,24 @@ bool DX12SnapshotObservedPixelSrv(
 			}
 		}
 		ReleaseDescriptorRecordResources(&record);
+	} else if (DX12StageGates::Enabled(DX12StageGates::Gate::NativePaletteViews)) {
+		DX12DescriptorSummary nativeDesc{};
+		if (binding->descriptor.hasResourceDesc &&
+			binding->descriptor.viewDimension == D3D12_SRV_DIMENSION_TEXTURE2D &&
+			binding->descriptor.resource) {
+			nativeDesc = binding->descriptor;
+		} else {
+			DX12FindNativeTexture2DSrv(binding->descriptor.cpuHandle, &nativeDesc);
+		}
+		if (nativeDesc.resource) {
+			outSnapshot.resource.Attach(
+				DX12AcquireTrackedViewResource(nativeDesc.resource, nativeDesc.viewResourceGeneration));
+			outSnapshot.srvFormat = nativeDesc.viewFormat != 0
+				? static_cast<DXGI_FORMAT>(nativeDesc.viewFormat)
+				: (nativeDesc.hasResourceDesc ? nativeDesc.resourceDesc.Format : DXGI_FORMAT_UNKNOWN);
+			outSnapshot.fallbackState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+			outSnapshot.hasFallbackState = true;
+		}
 	}
 	if (!outSnapshot.resource) {
 		outSnapshot.wasNull = true;

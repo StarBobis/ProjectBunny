@@ -23,7 +23,7 @@ public:
 	// the common interleave sets on the lock-free path: the hot slot is
 	// checked first (two loads), then the history slots are scanned linearly
 	// (cheap compared to the locked fallback).
-	static constexpr size_t kHistorySlotCount = 7;
+	static constexpr size_t kHistorySlotCount = 15;
 
 	class Slot
 	{
@@ -154,8 +154,8 @@ public:
 	static void RememberPipelineState(ID3D12GraphicsCommandList *commandList, ID3D12PipelineState *pipelineState, unsigned explicitStages = 0);
 	static void ResetIa(DX12SimulateContext *state);
 	static void ResetIa(ID3D12GraphicsCommandList *commandList);
-	// Rebuild IA state while preserving the per-slot redirect misses and
-	// their source views and generations.
+	// Reset IA state in place while preserving both the per-slot and
+	// view-keyed pre-skin redirect negative caches across command-list Reset.
 	static void RebuildActiveIaStatePreservingRedirectNegatives(
 		DX12ActiveIaState *ia);
 	static bool RememberIndexBuffer(DX12SimulateContext *state, const D3D12_INDEX_BUFFER_VIEW *view);
