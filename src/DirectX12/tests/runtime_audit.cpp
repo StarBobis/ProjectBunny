@@ -15203,6 +15203,178 @@ static void TestVramEvictionLifecycle(ID3D12Device *device)
 	puts("PASS DX12 VRAM eviction lifecycle");
 }
 
+static void TestPreSkinVb0IdentityGuard()
+{
+	// 1. Explicit match_preskin_output tag guard prevents equal-index-count world
+	//    or other-character meshes (vb0PreSkinProducerTag == 0 or different tag)
+	//    from matching a character's draw override.
+	DX12ModResetPreSkinNamespaceActivity();
+	const uint64_t bodyTag = DX12HashPreSkinResourceTag(L"mods\\charA\\resourcebody_skinnedout");
+	const uint64_t otherTag = DX12HashPreSkinResourceTag(L"mods\\charB\\resourcebody_skinnedout");
+	Require(bodyTag != 0 && otherTag != 0 && bodyTag != otherTag,
+		"distinct PreSkin output resources produce distinct non-zero producer tags");
+
+	Bunny::TextureOverrideConfig bodyDrawCfg;
+	bodyDrawCfg.hasMatchPreSkinOutput = true;
+	bodyDrawCfg.matchPreSkinOutputTag = bodyTag;
+	Require(!DX12ModTextureOverrideMatchesPreSkinIdentity(bodyDrawCfg, 0),
+		"world/unskinned mesh (tag=0) must not match PreSkin-guarded draw override");
+	Require(!DX12ModTextureOverrideMatchesPreSkinIdentity(bodyDrawCfg, otherTag),
+		"other character PreSkin output must not match this draw override");
+	Require(DX12ModTextureOverrideMatchesPreSkinIdentity(bodyDrawCfg, bodyTag),
+		"matching PreSkin vb0 producer tag satisfies draw override guard");
+
+	// 2. Namespace activity window guards non-PreSkin sections (Face/EyeBrows/PureSkip)
+	//    within a character mod namespace so off-screen mods cannot hijack world meshes.
+	Bunny::TextureOverrideConfig faceCfg;
+	faceCfg.matchNamespacePreSkinIndex = 7;
+	Require(!DX12ModTextureOverrideMatchesPreSkinIdentity(faceCfg, 0),
+		"inactive character namespace must not match before its PreSkin runs");
+	DX12ModMarkNamespacePreSkinActive(7, DX12RuntimeState::GetPresentCount());
+	Require(DX12ModTextureOverrideMatchesPreSkinIdentity(faceCfg, 0),
+		"recently active character namespace satisfies PreSkin activity guard");
+
+	// 3. Auto-linkage on load: a namespaced v3 mod with cs_preskin_output_resource=
+	//    ResourceCharBody_SkinnedOut automatically links its draw override referencing
+	//    ResourceCharBody_IB to that producer tag and links non-PreSkin Face to namespace activity.
+	const auto tempDir = std::filesystem::temp_directory_path() / L"pb_preskin_vb0_guard_test";
+	std::filesystem::create_directories(tempDir);
+	const auto rootIniPath = tempDir / L"d3dx.ini";
+	const auto modIniPath = tempDir / L"char_mod.ini";
+	{
+		std::ofstream rootIni(rootIniPath);
+		rootIni << "[Include]\ninclude = char_mod.ini\n";
+		std::ofstream ini(modIniPath);
+		ini << "namespace = TestCharGuard\n"
+			<< "[TextureOverrideBodyPreSkin]\n"
+			<< "hash = 11223344\n"
+			<< "cs_hash = 0123456789abcdef\n"
+			<< "cs_preskin_command_list = CommandListRunPreSkin\n"
+			<< "cs_preskin_output_resource = ResourceCharBody_SkinnedOut\n"
+			<< "[TextureOverrideBodyDraw]\n"
+			<< "hash = 55667788\n"
+			<< "match_first_index = 0\n"
+			<< "ib = ResourceCharBody_IB\n"
+			<< "[TextureOverrideFaceDraw]\n"
+			<< "hash = 99aabbcc\n"
+			<< "ps-t3 = ResourceCharFace\n"
+			<< "[CommandListRunPreSkin]\n"
+			<< "[ResourceCharBody_SkinnedOut]\n"
+			<< "[ResourceCharBody_IB]\n"
+			<< "[ResourceCharFace]\n";
+	}
+	bool warned = false;
+	Require(DX12ModRuntimeLoad(rootIniPath.c_str(), nullptr, &warned), "load namespaced PreSkin guard fixture");
+	std::error_code ec;
+	std::filesystem::remove_all(tempDir, ec);
+
+	const auto preSkinIt = gTextureOverrides.find(0x11223344u);
+	const auto bodyDrawIt = gTextureOverrides.find(0x55667788u);
+	const auto faceDrawIt = gTextureOverrides.find(0x99aabbccu);
+	const Bunny::TextureOverrideConfig *bodyPreSkin =
+		(preSkinIt != gTextureOverrides.end() && !preSkinIt->second.empty()) ? &preSkinIt->second.front() : nullptr;
+	const Bunny::TextureOverrideConfig *bodyDraw =
+		(bodyDrawIt != gTextureOverrides.end() && !bodyDrawIt->second.empty()) ? &bodyDrawIt->second.front() : nullptr;
+	const Bunny::TextureOverrideConfig *faceDraw =
+		(faceDrawIt != gTextureOverrides.end() && !faceDrawIt->second.empty()) ? &faceDrawIt->second.front() : nullptr;
+	Require(bodyPreSkin != nullptr && bodyDraw != nullptr && faceDraw != nullptr,
+		"all three fixture TextureOverride sections loaded");
+	Require(bodyPreSkin->preSkinOutputProducerTag != 0 && bodyPreSkin->preSkinNamespaceIndex >= 0,
+		"PreSkin producer receives non-zero producer tag and valid namespace index");
+	Require(bodyDraw->hasMatchPreSkinOutput &&
+		bodyDraw->matchPreSkinOutputTag == bodyPreSkin->preSkinOutputProducerTag,
+		"draw override referencing ResourceCharBody_IB auto-links to ResourceCharBody_SkinnedOut producer tag");
+	Require(!faceDraw->hasMatchPreSkinOutput &&
+		faceDraw->matchNamespacePreSkinIndex == bodyPreSkin->preSkinNamespaceIndex,
+		"non-PreSkin Face section auto-links to namespace PreSkin activity window");
+	Require(!DX12ModTextureOverrideMatchesPreSkinIdentity(*bodyDraw, 0) &&
+		DX12ModTextureOverrideMatchesPreSkinIdentity(*bodyDraw, bodyPreSkin->preSkinOutputProducerTag),
+		"auto-linked draw override rejects unskinned world draws and accepts matching PreSkin vb0");
+	Require(!DX12ModTextureOverrideMatchesPreSkinIdentity(*faceDraw, 0),
+		"auto-linked Face section rejects draws while namespace PreSkin is inactive");
+	DX12ModMarkNamespacePreSkinActive(bodyPreSkin->preSkinNamespaceIndex, DX12RuntimeState::GetPresentCount());
+	Require(DX12ModTextureOverrideMatchesPreSkinIdentity(*faceDraw, 0),
+		"auto-linked Face section accepts draws once namespace PreSkin runs");
+	puts("PASS DX12 PreSkin VB0 identity and namespace activity guard");
+}
+
+static void TestPreSkinVb0ResizeTagPropagation(ID3D12Device *device)
+{
+	ClearPreSkinOutputResizeCache();
+	DX12ModClearPreSkinOutputResizeMap();
+
+	ComPtr<ID3D12Device> wrappedDevice = device;
+	void *pointer = wrappedDevice.Detach();
+	Require(DX12Wrapper::WrapD3D12DeviceResult(__uuidof(ID3D12Device), &pointer),
+		"wrap device for PreSkin VB0 resize tag propagation test");
+	wrappedDevice.Attach(static_cast<ID3D12Device *>(pointer));
+
+	D3D12_HEAP_PROPERTIES hp{};
+	hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+	D3D12_RESOURCE_DESC bd{};
+	bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+	bd.Width = 4096;
+	bd.Height = 1;
+	bd.DepthOrArraySize = 1;
+	bd.MipLevels = 1;
+	bd.SampleDesc.Count = 1;
+	bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+	bd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+	ComPtr<ID3D12Resource> origBuf;
+	Check(wrappedDevice->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd,
+		D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&origBuf)));
+	ID3D12Resource *rawOrig = DX12WrapperRuntimeUtils::UnwrapResource(origBuf.Get());
+	Require(rawOrig != nullptr, "unwrap tracked PreSkin original buffer");
+
+	ID3D12Resource *resizedUav = nullptr;
+	ID3D12Resource *resizedVertex = nullptr;
+	ID3D12DescriptorHeap *resizedHeap = nullptr;
+	D3D12_CPU_DESCRIPTOR_HANDLE resizedCpu{};
+	bool cacheHit = false;
+	Require(AcquirePreSkinOutputResizeCacheEntry(
+			device, nullptr, rawOrig, 8192, 40, 204, 4096,
+			&resizedUav, &resizedVertex, &resizedHeap, &resizedCpu, &cacheHit, nullptr) &&
+		resizedVertex != nullptr,
+		"create PreSkin output resize cache entry");
+
+	// Warm thread-local cache while producerTag is still 0 (e.g. preload path).
+	DX12PreSkinOutputResizeBinding binding;
+	const UINT64 origVa = rawOrig->GetGPUVirtualAddress();
+	Require(DX12ModResolvePreSkinOutputResizeCacheByGpuVa(nullptr, origVa, &binding) &&
+		binding.producerTag == 0,
+		"initial TLS-warmed resize cache entry has producerTag 0");
+	binding.Clear();
+
+	// Native PreSkin registers a non-zero producerTag; cache TLS must invalidate and expose it.
+	const uint64_t expectedTag = DX12HashPreSkinResourceTag(L"mods\\charA\\resourcebody_skinnedout");
+	DX12ModRegisterPreSkinOutputResize(nullptr, rawOrig, resizedVertex, 4096, 8192, 40, expectedTag);
+	Require(DX12ModResolvePreSkinOutputResizeCacheByGpuVa(nullptr, origVa, &binding) &&
+		binding.producerTag == expectedTag,
+		"registering producerTag bumps cache generation and updates warm TLS resolve");
+	binding.Clear();
+
+	// Generic/preload re-registration with producerTag=0 must preserve the non-zero producerTag.
+	DX12ModRegisterPreSkinOutputResize(nullptr, rawOrig, resizedVertex, 4096, 8192, 40, 0);
+	Require(DX12ModResolvePreSkinOutputResizeByGpuVa(nullptr, origVa, &binding) &&
+		binding.producerTag == expectedTag,
+		"re-registering with producerTag=0 preserves existing non-zero producerTag in map");
+	binding.Clear();
+	Require(DX12ModResolvePreSkinOutputResizeCacheByGpuVa(nullptr, origVa, &binding) &&
+		binding.producerTag == expectedTag,
+		"re-registering with producerTag=0 preserves existing non-zero producerTag in cache");
+	binding.Clear();
+
+	if (resizedUav)
+		resizedUav->Release();
+	if (resizedVertex)
+		resizedVertex->Release();
+	if (resizedHeap)
+		resizedHeap->Release();
+	DX12ModClearPreSkinOutputResizeMap();
+	ClearPreSkinOutputResizeCache();
+	puts("PASS DX12 PreSkin VB0 resize tag propagation");
+}
+
 int main(int argc, char **argv)
 {
 	try {
@@ -15282,6 +15454,10 @@ int main(int argc, char **argv)
 		}
 		if (argc == 2 && !strcmp(argv[1], "--vram-eviction-guards")) {
 			TestVramEvictionAndDdsGuards();
+			return 0;
+		}
+		if (argc == 2 && !strcmp(argv[1], "--preskin-vb0-identity-guard")) {
+			TestPreSkinVb0IdentityGuard();
 			return 0;
 		}
 		if (argc == 3 && !strcmp(argv[1], "--yixuan-hair-config")) {
@@ -15712,6 +15888,8 @@ int main(int argc, char **argv)
 		TestStaticIaBindings(device.Get());
 		TestImmutableUploadAllocator(device.Get());
 		TestVramEvictionLifecycle(device.Get());
+		TestPreSkinVb0IdentityGuard();
+		TestPreSkinVb0ResizeTagPropagation(device.Get());
 		TestNativePaletteUploads(device.Get());
 		TestSkinProbeAndReflection(device.Get());
 		TestPersistentRwTexture2D(device.Get());

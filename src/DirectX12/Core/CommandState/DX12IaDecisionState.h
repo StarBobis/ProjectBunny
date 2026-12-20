@@ -109,6 +109,10 @@ public:
 	bool preSkinReplayApplied = false;
 	D3D12_PRIMITIVE_TOPOLOGY primitiveTopology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
 	UINT64 topologyGeneration = 0;
+	// Producer tag of the PreSkin output currently bound at vb0 (0 if vb0 is
+	// not redirected from a mod PreSkin output). Used to prevent metadata-only
+	// IA index-buffer hashes from colliding with unrelated world/other-character meshes.
+	uint64_t vb0PreSkinProducerTag = 0;
 };
 
 class DX12DrawMatchUsage

@@ -3,6 +3,20 @@
 // Pre-skin output-resize binding state.
 // Split out of Core/DX12ModState.h; include that umbrella header from existing code.
 #include "../DX12CommandFlow.h"
+#include <cstdint>
+#include <string_view>
+
+inline uint64_t DX12HashPreSkinResourceTag(std::wstring_view lowerName) noexcept
+{
+	if (lowerName.empty())
+		return 0;
+	uint64_t h = 14695981039346656037ull;
+	for (wchar_t ch : lowerName) {
+		h ^= static_cast<uint64_t>(ch);
+		h *= 1099511628211ull;
+	}
+	return h ? h : 1ull;
+}
 
 class DX12PreSkinOutputResizeBinding
 {
@@ -30,6 +44,7 @@ public:
 		uavBarrierPending = false;
 		transitionToVertex = false;
 		stateBefore = D3D12_RESOURCE_STATE_COMMON;
+		producerTag = 0;
 	}
 
 	ID3D12Resource *resizedResource = nullptr;
@@ -43,4 +58,5 @@ public:
 	bool uavBarrierPending = false;
 	bool transitionToVertex = false;
 	D3D12_RESOURCE_STATES stateBefore = D3D12_RESOURCE_STATE_COMMON;
+	uint64_t producerTag = 0;
 };

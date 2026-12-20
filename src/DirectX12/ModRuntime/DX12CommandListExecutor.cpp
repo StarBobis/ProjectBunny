@@ -2288,8 +2288,12 @@ bool DX12CommandListExecutor::SlotHasDrawOverride(const DX12CommandExecutionRunt
 			hash = vertex ? vertex->hash : DX12CommandListRuntime::GetOrBuildCachedVertexViewHash(ia, target.slot);
 		}
 	}
+	const uint64_t vb0PreSkinTag = mCurrentIaState.vb0PreSkinProducerTag ?
+		mCurrentIaState.vb0PreSkinProducerTag : (ia ? ia->vb0PreSkinProducerTag : 0);
 	const std::unordered_set<std::wstring> *activePreSkinSections = nullptr;
 	const auto matchCsOk = [&](const Bunny::TextureOverrideConfig &cfg) {
+		if (!DX12ModTextureOverrideMatchesPreSkinIdentity(cfg, vb0PreSkinTag))
+			return false;
 		if (!cfg.hasCsHash)
 			return true;
 		if (!activePreSkinSections)

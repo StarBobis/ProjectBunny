@@ -392,7 +392,8 @@ bool DX12ModResolvePreSkinOutputResizeCacheByGpuVa(
 void DX12ModRegisterPreSkinOutputResize(
 	ID3D12GraphicsCommandList *commandList,
 	ID3D12Resource *originalResource, ID3D12Resource *resizedResource,
-	UINT64 originalByteWidth, UINT64 resizedByteWidth, UINT stride);
+	UINT64 originalByteWidth, UINT64 resizedByteWidth, UINT stride,
+	uint64_t producerTag = 0);
 // Publish the resize mapping before the skinning dispatch executes instead of
 // at restore time. Shadow/draw lists recorded concurrently (or before this
 // dispatch on another list) resolve IA views during recording; if the mapping

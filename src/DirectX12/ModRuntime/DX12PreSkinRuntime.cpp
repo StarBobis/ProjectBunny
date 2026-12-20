@@ -851,6 +851,7 @@ struct TlsPreSkinResizeResolve
 	UINT64 resizedByteWidth = 0;
 	UINT64 sourceOffset = 0;
 	UINT stride = 0;
+	uint64_t producerTag = 0;
 
 	~TlsPreSkinResizeResolve()
 	{
@@ -1438,6 +1439,7 @@ bool DX12ModResolvePreSkinOutputResizeCacheByGpuVa(
 			binding->resizedByteWidth = tls.resizedByteWidth;
 			binding->sourceOffset = tls.sourceOffset;
 			binding->stride = tls.stride;
+			binding->producerTag = tls.producerTag;
 			return true;
 		}
 		// Cached negative: this VA missed while the cache set was unchanged
@@ -1522,6 +1524,7 @@ bool DX12ModResolvePreSkinOutputResizeCacheByGpuVa(
 	binding->uavBarrierPending = false;
 	binding->transitionToVertex = false;
 	binding->stateBefore = D3D12_RESOURCE_STATE_COMMON;
+	binding->producerTag = bestEntry->producerTag;
 	bestEntry->useSerial = ++gPreSkinOutputResizeCacheUseSerial;
 	gPreSkinOutputResizeCacheLastPresent[*bestKey] = DX12RuntimeState::GetPresentCount();
 	TrackPreSkinOutputResizeCacheEntryUse(bestEntry, commandListIdentity);
@@ -1542,6 +1545,7 @@ bool DX12ModResolvePreSkinOutputResizeCacheByGpuVa(
 	tls.resizedByteWidth = binding->resizedByteWidth;
 	tls.sourceOffset = binding->sourceOffset;
 	tls.stride = binding->stride;
+	tls.producerTag = binding->producerTag;
 	return true;
 }
 
@@ -3848,6 +3852,8 @@ struct DX12NativePreSkinDispatchRequest
 	DX12DescriptorSummary paletteDescriptor;
 	bool hasPalette = false;
 	bool handlingSkip = false;
+	uint64_t producerTag = 0;
+	int32_t preSkinNamespaceIndex = -1;
 };
 
 static bool ExecuteNativePreSkinCommandList(
@@ -3923,8 +3929,17 @@ static bool ExecuteNativePreSkinCommandList(
 	DX12RetainRecordedPipelineObject(rawList, listState, sourceOutResource);
 	DX12RetainRecordedPipelineObject(rawList, listState, resizedVertex);
 
+	const uint64_t producerTag = request.producerTag
+		? request.producerTag
+		: DX12HashPreSkinResourceTag(Bunny::IniDocumentText::ToLower(
+			DX12ComputeResourceRef::Capture(request.outputResourceName).name));
+	if (request.preSkinNamespaceIndex >= 0) {
+		DX12ModMarkNamespacePreSkinActive(
+			request.preSkinNamespaceIndex, DX12RuntimeState::GetPresentCount());
+	}
+
 	DX12ModRegisterPreSkinOutputResize(
-		commandList, nativeU0, resizedVertex, originalByteWidth, modByteWidth, modStride);
+		commandList, nativeU0, resizedVertex, originalByteWidth, modByteWidth, modStride, producerTag);
 
 	if (resizedUav)
 		resizedUav->Release();
@@ -3976,6 +3991,8 @@ bool DX12ModTryCapturePaletteOnly(
 			customRequest.outputResourceName = match.config->nativePreSkinOutputResource;
 			customRequest.outputDescriptor = output.descriptor;
 			customRequest.handlingSkip = match.config->handlingSkip;
+			customRequest.producerTag = match.config->preSkinOutputProducerTag;
+			customRequest.preSkinNamespaceIndex = match.config->preSkinNamespaceIndex;
 			if (const auto *palette = FindNativePaletteSrv(srvs, *match.config)) {
 				customRequest.paletteDescriptor = palette->descriptor;
 				customRequest.hasPalette = true;
@@ -6787,7 +6804,8 @@ ID3D12Resource *StorePreSkinOutputResizeEntryLocked(
 void DX12ModRegisterPreSkinOutputResize(
 	ID3D12GraphicsCommandList *commandList,
 	ID3D12Resource *originalResource, ID3D12Resource *resizedResource,
-	UINT64 originalByteWidth, UINT64 resizedByteWidth, UINT stride)
+	UINT64 originalByteWidth, UINT64 resizedByteWidth, UINT stride,
+	uint64_t producerTag)
 {
 	if (!originalResource || !resizedResource)
 		return;
@@ -6809,6 +6827,7 @@ void DX12ModRegisterPreSkinOutputResize(
 	entry.resizedByteWidth = resizedByteWidth;
 	entry.stride = stride;
 	entry.resizedGpuVa = resizedGpuVa;
+	entry.producerTag = producerTag;
 
 	// The fallback map is safe only because the resize cache keeps one stable
 	// replacement for each original output resource. Producer-local entries make
@@ -6836,11 +6855,14 @@ void DX12ModRegisterPreSkinOutputResize(
 		auto globalIt = gPreSkinOutputResizeMap.find(entry.originalGpuVa);
 		if (globalIt != gPreSkinOutputResizeMap.end()) {
 			const DX12PreSkinOutputResizeEntry &old = globalIt->second;
+			if (entry.producerTag == 0 && old.resizedGpuVa == entry.resizedGpuVa && old.producerTag != 0)
+				entry.producerTag = old.producerTag;
 			resizeMappingChanged =
 				old.resizedGpuVa != entry.resizedGpuVa ||
 				old.originalByteWidth != entry.originalByteWidth ||
 				old.resizedByteWidth != entry.resizedByteWidth ||
-				old.stride != entry.stride;
+				old.stride != entry.stride ||
+				old.producerTag != entry.producerTag;
 			if (!resizeMappingChanged && commandListIdentity) {
 				auto localIt =
 					gPreSkinOutputResizeCommandListMaps.find(commandListIdentity);
@@ -6849,12 +6871,25 @@ void DX12ModRegisterPreSkinOutputResize(
 					if (localEntryIt != localIt->second.end()) {
 						const DX12PreSkinOutputResizeEntry &oldLocal =
 							localEntryIt->second;
+						if (entry.producerTag == 0 && oldLocal.resizedGpuVa == entry.resizedGpuVa && oldLocal.producerTag != 0)
+							entry.producerTag = oldLocal.producerTag;
 						resizeMappingChanged =
 							oldLocal.resizedGpuVa != entry.resizedGpuVa ||
 							oldLocal.originalByteWidth != entry.originalByteWidth ||
 							oldLocal.resizedByteWidth != entry.resizedByteWidth ||
-							oldLocal.stride != entry.stride;
+							oldLocal.stride != entry.stride ||
+							oldLocal.producerTag != entry.producerTag;
 					}
+				}
+			}
+		} else if (entry.producerTag == 0 && commandListIdentity) {
+			auto localIt = gPreSkinOutputResizeCommandListMaps.find(commandListIdentity);
+			if (localIt != gPreSkinOutputResizeCommandListMaps.end()) {
+				auto localEntryIt = localIt->second.find(entry.originalGpuVa);
+				if (localEntryIt != localIt->second.end() &&
+					localEntryIt->second.resizedGpuVa == entry.resizedGpuVa &&
+					localEntryIt->second.producerTag != 0) {
+					entry.producerTag = localEntryIt->second.producerTag;
 				}
 			}
 		}
@@ -6869,6 +6904,21 @@ void DX12ModRegisterPreSkinOutputResize(
 	if (resizeMappingChanged)
 		BumpPreSkinOutputResizeGeneration();
 	ReleaseSRWLockExclusive(&gPreSkinOutputResizeLock);
+	if (entry.producerTag != 0) {
+		bool cacheTagChanged = false;
+		DX12_LOCK_ACQUIRE_EXCLUSIVE(&gPreSkinOutputResizeCacheLock, "Lock.outputResizeCacheExclusive");
+		for (auto &item : gPreSkinOutputResizeCache) {
+			if (item.second.originalResource == originalResource &&
+				item.second.vertexResource == resizedResource &&
+				item.second.producerTag != entry.producerTag) {
+				item.second.producerTag = entry.producerTag;
+				cacheTagChanged = true;
+			}
+		}
+		if (cacheTagChanged)
+			BumpPreSkinOutputResizeCacheGeneration();
+		ReleaseSRWLockExclusive(&gPreSkinOutputResizeCacheLock);
+	}
 	if (oldGlobalResource)
 		oldGlobalResource->Release();
 	if (oldCommandListResource)
@@ -6947,6 +6997,7 @@ bool DX12ModResolvePreSkinOutputResizeByGpuVa(
 	binding->uavBarrierPending = false;
 	binding->transitionToVertex = false;
 	binding->stateBefore = D3D12_RESOURCE_STATE_COMMON;
+	binding->producerTag = entry->producerTag;
 	ReleaseSRWLockShared(&gPreSkinOutputResizeLock);
 	DX12ModTrackPreSkinOutputResizeCacheUse(
 		commandList, binding->resizedResource);

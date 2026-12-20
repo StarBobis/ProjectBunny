@@ -2202,6 +2202,7 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 	const DX12TriggeredTextureOverride *selected = nullptr;
 	for (const auto &candidate : found->second) {
 		if ((!selected || candidate.config->matchPriority > selected->config->matchPriority) &&
+			DX12ModTextureOverrideMatchesPreSkinIdentity(*candidate.config, runtime.ia.vb0PreSkinProducerTag) &&
 			TextureOverrideMatchesDrawContext(*candidate.config, 0, call.IndexCount, call.InstanceCount,
 				call.FirstVertex, call.FirstIndex, call.FirstInstance) &&
 			(!TextureOverrideDependsOnActivePreSkin(*candidate.config) ||
@@ -2222,6 +2223,7 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 	ia.hasIndexBuffer = true;
 	ia.indexView = ib;
 	ia.indexHash = hash;
+	ia.vb0PreSkinProducerTag = runtime.ia.vb0PreSkinProducerTag;
 	for (UINT slot = 0; slot < D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT; ++slot) {
 		if (runtime.ia.hasVertexBuffer[slot])
 			ia.vertexBuffers.push_back({slot, 0, runtime.ia.vertexBuffers[slot]});
