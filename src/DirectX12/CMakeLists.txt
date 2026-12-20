@@ -495,6 +495,83 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
 	add_test(NAME dx12_h6f_hunting_fa_overlay_mcp_parity COMMAND dx12_runtime_audit --h6f-hunting-fa-overlay-mcp-parity)
 	add_test(NAME dx12_h7_01_compiled_abort COMMAND dx12_runtime_audit --h7-01-compiled-abort)
 	add_test(NAME dx12_h7_02_compiled_unless_null COMMAND dx12_runtime_audit --h7-02-compiled-unless-null)
+	add_test(NAME dx12_h7_03_standalone_dispatchindirect COMMAND dx12_runtime_audit --h7-03-standalone-dispatchindirect)
+	add_test(NAME dx12_h7_04_direct_slot_to_ia COMMAND dx12_runtime_audit --h7-04-direct-slot-to-ia)
+	add_test(NAME dx12_h7_05_gfx_tex_to_compute_srv COMMAND dx12_runtime_audit --h7-05-gfx-tex-to-compute-srv)
+	add_test(NAME dx12_h7_06_graphics_pixel_uav COMMAND dx12_runtime_audit --h7-06-graphics-pixel-uav)
+	add_test(NAME dx12_h7_07_top_level_this_parity COMMAND dx12_runtime_audit --h7-07-top-level-this-parity)
+	add_test(NAME dx12_h7_08_unbound_source_null_clear COMMAND dx12_runtime_audit --h7-08-unbound-source-null-clear)
+	add_test(NAME dx12_h7_09_namespaced_store COMMAND dx12_runtime_audit --h7-09-namespaced-store)
+	add_test(NAME dx12_h7_10_clear_buffer_slots COMMAND dx12_runtime_audit --h7-10-clear-buffer-slots)
+	add_test(NAME dx12_h7_11_checktextureoverride_special_targets COMMAND dx12_runtime_audit --h7-11-checktextureoverride-special-targets)
+	add_test(NAME dx12_h7_12_dump_options_and_pool_selectslot COMMAND dx12_runtime_audit --h7-12-dump-options-and-pool-selectslot)
+	add_test(NAME dx12_h7_13_local_semantics_and_lastframe COMMAND dx12_runtime_audit --h7-13-local-semantics-and-lastframe)
+	add_test(NAME dx12_h7_14_key_preset_fixes COMMAND dx12_runtime_audit --h7-14-key-preset-fixes)
+	add_test(NAME dx12_h7_15_compute_overrides_and_customshader COMMAND dx12_runtime_audit --h7-15-compute-overrides-and-customshader)
+	add_test(NAME dx12_h7_16_clear_sections_parity COMMAND dx12_runtime_audit --h7-16-clear-sections-parity)
+	add_test(NAME dx12_h7_17_expression_property_edge_parity COMMAND dx12_runtime_audit --h7-17-expression-property-edge-parity)
+	add_test(NAME dx12_h7_18_fuzzy_buffer_ia_and_matchcs COMMAND dx12_runtime_audit --h7-18-fuzzy-buffer-ia-and-matchcs)
+	add_test(NAME dx12_h7_19_vlr_uav_scoping COMMAND dx12_runtime_audit --h7-19-vlr-uav-scoping)
+	add_test(NAME dx12_h7_20_deny_cpu_read_expand_region_f10_and_1d3d COMMAND dx12_runtime_audit --h7-20-deny-cpu-read-expand-region-f10-and-1d3d)
+	add_test(NAME dx12_h7_21_resource_data COMMAND dx12_runtime_audit --h7-21-resource-data)
+	add_test(NAME dx12_h7_22_depth_srv_first COMMAND dx12_runtime_audit --h7-22-depth-srv-first)
+	add_test(NAME dx12_h7_23_cube_copydesc_uavinit COMMAND dx12_runtime_audit --h7-23-cube-copydesc-uavinit)
+	add_test(NAME dx12_h7_24_pool_bindflags_hazards COMMAND dx12_runtime_audit --h7-24-pool-bindflags-hazards)
+	add_test(NAME dx12_h7_25_pool_checktextureoverride COMMAND dx12_runtime_audit --h7-25-pool-checktextureoverride)
+	add_test(NAME dx12_h7_26_uav_bytes_and_tiebreaker COMMAND dx12_runtime_audit --h7-26-uav-bytes-and-tiebreaker)
+	add_test(NAME dx12_h7_27_output_so_checktextureoverride COMMAND dx12_runtime_audit --h7-27-output-so-checktextureoverride)
+	add_test(NAME dx12_h7_28_dhash_cache_reload COMMAND dx12_runtime_audit --h7-28-dhash-cache-reload)
+	add_test(NAME dx12_h7_29_region_hash_reload_modbuf COMMAND dx12_runtime_audit --h7-29-region-hash-reload-modbuf)
+	add_test(NAME dx12_h7_30_match_textures_tie_and_pool_options COMMAND dx12_runtime_audit --h7-30-match-textures-tie-and-pool-options)
+	add_test(NAME dx12_h7_31_hash_and_tracking_fixes COMMAND dx12_runtime_audit --h7-31-hash-and-tracking-fixes)
+	add_test(NAME dx12_h7_32_customshader_state_merge COMMAND dx12_runtime_audit --h7-32-customshader-state-merge)
+	add_test(NAME dx12_h7_33_standalone_inputlayout_and_depth_only COMMAND dx12_runtime_audit --h7-33-standalone-inputlayout-and-depth-only)
+	add_test(NAME dx12_h7_34_present_cbv_mrt_and_capacity COMMAND dx12_runtime_audit --h7-34-present-cbv-mrt-and-capacity)
+	add_test(NAME dx12_h7_35_generalized_customshader_and_mixed_compute COMMAND dx12_runtime_audit --h7-35-generalized-customshader-and-mixed-compute)
+	add_test(NAME dx12_h7_36_inline_custom_draw_parity COMMAND dx12_runtime_audit --h7-36-inline-custom-draw-parity)
+	add_test(NAME dx12_h7_37_dxil_insert_declarations_binding COMMAND dx12_runtime_audit --h7-37-dxil-insert-declarations-binding)
+	add_test(NAME dx12_h7_38_shaderoverride_regex_exports_iniparams_paths COMMAND dx12_runtime_audit --h7-38-shaderoverride-regex-exports-iniparams-paths)
+	add_test(NAME dx12_h7_39_dump_usage_continuous_recording COMMAND dx12_runtime_audit --h7-39-dump-usage-continuous-recording)
+	add_test(NAME dx12_h7_40_rasterizer_disable_scissor_restore_guard COMMAND dx12_runtime_audit --h7-40-rasterizer-disable-scissor-restore-guard)
+	add_test(NAME dx12_h7_41_execute_indirect_this_and_reflection COMMAND dx12_runtime_audit --h7-41-execute-indirect-this-and-reflection)
+	add_test(NAME dx12_h7_42_present_pre_key_preset_order COMMAND dx12_runtime_audit --h7-42-present-pre-key-preset-order)
+	add_test(NAME dx12_h7_43_get_resolution_from_parity COMMAND dx12_runtime_audit --h7-43-get-resolution-from-parity)
+	add_test(NAME dx12_h7_44_loader_process_gate_parity COMMAND dx12_runtime_audit --h7-44-loader-process-gate-parity)
+	add_test(NAME dx12_h7_45_load_library_redirect_parity COMMAND dx12_runtime_audit --h7-45-load-library-redirect-parity)
+	add_test(NAME dx12_h7_46_ini_parser_and_include_parity COMMAND dx12_runtime_audit --h7-46-ini-parser-and-include-parity)
+	add_test(NAME dx12_h7_47_system_device_lifecycle_parity COMMAND dx12_runtime_audit --h7-47-system-device-lifecycle-parity)
+	add_test(NAME dx12_h7_48_debug_locks_and_hooks_log_parity COMMAND dx12_runtime_audit --h7-48-debug-locks-and-hooks-log-parity)
+	add_test(NAME dx12_h7_49_mod_ops_live_counters COMMAND dx12_runtime_audit --h7-49-mod-ops-live-counters)
+	add_test(NAME dx12_h7_50_top_commandlists_all_executors COMMAND dx12_runtime_audit --h7-50-top-commandlists-all-executors)
+	add_test(NAME dx12_h7_51_profiling_plain_export COMMAND dx12_runtime_audit --h7-51-profiling-plain-export)
+	add_test(NAME dx12_h7_52_overlay_cjk_and_notices COMMAND dx12_runtime_audit --h7-52-overlay-cjk-and-notices)
+	add_test(NAME dx12_h7_53_analyse_options_outside_draw_and_post COMMAND dx12_runtime_audit --h7-53-analyse-options-outside-draw-and-post)
+	add_test(NAME dx12_h7_54_fa_clear_rt_and_dump_indirect COMMAND dx12_runtime_audit --h7-54-fa-clear-rt-and-dump-indirect)
+	add_test(NAME dx12_h7_55_hunting_parity_details COMMAND dx12_runtime_audit --h7-55-hunting-parity-details)
+	add_test(NAME dx12_h7_56_mcp_texture_dhash_multislot COMMAND dx12_runtime_audit --h7-56-mcp-texture-dhash-multislot)
+	add_test(NAME dx12_h7_57_mcp_trace_shader_and_chain COMMAND dx12_runtime_audit --h7-57-mcp-trace-shader-and-chain)
+	add_test(NAME dx12_h7_58_mcp_shaders_and_live_arm COMMAND dx12_runtime_audit --h7-58-mcp-shaders-and-live-arm)
+    set_tests_properties(
+        dx12_h7_01_compiled_abort dx12_h7_02_compiled_unless_null dx12_h7_03_standalone_dispatchindirect dx12_h7_04_direct_slot_to_ia
+        dx12_h7_05_gfx_tex_to_compute_srv dx12_h7_06_graphics_pixel_uav dx12_h7_07_top_level_this_parity dx12_h7_08_unbound_source_null_clear
+        dx12_h7_09_namespaced_store dx12_h7_10_clear_buffer_slots dx12_h7_11_checktextureoverride_special_targets dx12_h7_12_dump_options_and_pool_selectslot
+        dx12_h7_13_local_semantics_and_lastframe dx12_h7_14_key_preset_fixes dx12_h7_15_compute_overrides_and_customshader dx12_h7_16_clear_sections_parity
+        dx12_h7_17_expression_property_edge_parity dx12_h7_18_fuzzy_buffer_ia_and_matchcs dx12_h7_19_vlr_uav_scoping dx12_h7_20_deny_cpu_read_expand_region_f10_and_1d3d
+        dx12_h7_21_resource_data dx12_h7_22_depth_srv_first dx12_h7_23_cube_copydesc_uavinit dx12_h7_24_pool_bindflags_hazards
+        dx12_h7_25_pool_checktextureoverride dx12_h7_26_uav_bytes_and_tiebreaker dx12_h7_27_output_so_checktextureoverride dx12_h7_28_dhash_cache_reload
+        dx12_h7_29_region_hash_reload_modbuf dx12_h7_30_match_textures_tie_and_pool_options dx12_h7_31_hash_and_tracking_fixes dx12_h7_32_customshader_state_merge
+        dx12_h7_33_standalone_inputlayout_and_depth_only dx12_h7_34_present_cbv_mrt_and_capacity dx12_h7_35_generalized_customshader_and_mixed_compute dx12_h7_36_inline_custom_draw_parity
+        dx12_h7_37_dxil_insert_declarations_binding dx12_h7_38_shaderoverride_regex_exports_iniparams_paths dx12_h7_39_dump_usage_continuous_recording dx12_h7_40_rasterizer_disable_scissor_restore_guard
+        dx12_h7_41_execute_indirect_this_and_reflection dx12_h7_42_present_pre_key_preset_order dx12_h7_43_get_resolution_from_parity dx12_h7_44_loader_process_gate_parity
+        dx12_h7_45_load_library_redirect_parity dx12_h7_46_ini_parser_and_include_parity dx12_h7_47_system_device_lifecycle_parity dx12_h7_48_debug_locks_and_hooks_log_parity
+        dx12_h7_49_mod_ops_live_counters dx12_h7_50_top_commandlists_all_executors dx12_h7_51_profiling_plain_export dx12_h7_52_overlay_cjk_and_notices
+        dx12_h7_53_analyse_options_outside_draw_and_post dx12_h7_54_fa_clear_rt_and_dump_indirect dx12_h7_55_hunting_parity_details dx12_h7_56_mcp_texture_dhash_multislot
+        dx12_h7_57_mcp_trace_shader_and_chain dx12_h7_58_mcp_shaders_and_live_arm
+        PROPERTIES TIMEOUT 60)
+    set_tests_properties(
+        dx12_runtime_audit dx12_frame_analysis_full_parity dx12_h5a_shaders_analysis_hunting_parity dx12_h6f_hunting_fa_overlay_mcp_parity
+        dx12_h7_12_dump_options_and_pool_selectslot dx12_h7_53_analyse_options_outside_draw_and_post dx12_h7_54_fa_clear_rt_and_dump_indirect
+        PROPERTIES RESOURCE_LOCK dx12_frame_analysis)
     set_tests_properties(dx12_runtime_audit dx12_game_graphics_shaders dx12_static_draw_abort dx12_graphics_preset_signals dx12_gpu_timeline_reload dx12_present_command_lists dx12_gpu_draw_arguments dx12_gpu_indexed_draw_arguments dx12_early_configuration dx12_declared_mod_buffer_arrays
         dx12_gpu_index_gate dx12_gpu_index_gate_typed dx12_legacy_barrier_resources dx12_direct_srv_slot_lifetime
         dx12_named_compute_buffer_views dx12_custom_compute_commands dx12_bound_srv_formats dx12_physical_descriptor_shadow
