@@ -1991,11 +1991,10 @@ public:
 		const bool hasAliases = gResourceAliases.HasAny();
 		std::wstring resolvedIndex;
 		auto resolveIaName = [&](const std::wstring &raw) -> std::wstring {
-			std::wstring cur = raw;
+			std::wstring cur = Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(raw);
 			if (hasLocalAliases && !cur.empty()) {
 				bool wasLocal = false;
-				const auto local = ResolveLocalResourceAlias(
-					Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(cur), &wasLocal);
+				const auto local = ResolveLocalResourceAlias(cur, &wasLocal);
 				if (wasLocal)
 					cur = local;
 			}
@@ -2003,11 +2002,11 @@ public:
 				cur = gResourceAliases.Resolve(cur);
 			return cur;
 		};
-		const std::wstring &effectiveIndex = ((hasLocalAliases || hasAliases) && !indexResource.empty()) ?
+		const std::wstring &effectiveIndex = !indexResource.empty() ?
 			(resolvedIndex = resolveIaName(indexResource)) : indexResource;
 		std::vector<DX12CompiledVertexResourceBinding> resolvedVertices;
 		const std::vector<DX12CompiledVertexResourceBinding> *effectiveVertices = &vertexResources;
-		if ((hasLocalAliases || hasAliases) && !vertexResources.empty()) {
+		if (!vertexResources.empty()) {
 			resolvedVertices = vertexResources;
 			for (auto &binding : resolvedVertices)
 				binding.resource = resolveIaName(binding.resource);
@@ -6835,6 +6834,7 @@ public:
 		observedDynamicCommandState = true;
 
 		std::vector<std::pair<UINT, std::shared_ptr<const DX12TextureView>>> textureSlots;
+		std::vector<std::pair<UINT, std::wstring>> bufferSrvSlots;
 		std::vector<std::pair<UINT, std::wstring>> cbvSlots;
 		std::vector<std::pair<UINT, std::wstring>> uavSlots;
 		std::vector<std::pair<UINT, std::wstring>> vertexBuffers;
@@ -6879,8 +6879,11 @@ public:
 			const std::wstring stripped = Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(resource);
 			const std::wstring resolvedName = ResolveLocalResourceAlias(stripped);
 			if (MigotoIniCommandListUtils::EqualsI(resolvedName, L"null")) {
-				if (!preserveOnNull && existing != textureSlots.end())
-					textureSlots.erase(existing);
+				if (!preserveOnNull) {
+					if (existing != textureSlots.end())
+						textureSlots.erase(existing);
+					setSlotName(bufferSrvSlots, slot, L"null", false);
+				}
 				return;
 			}
 			std::shared_ptr<const DX12TextureView> view;
@@ -6888,9 +6891,24 @@ public:
 			target.kind = Bunny::CommandListTargetKind::ShaderResource;
 			target.stage = Bunny::CommandListShaderStage::Pixel;
 			target.slot = slot;
-			if (!caller || !ReadGraphicsTexture(target, view))
-				view = DX12DdsTextureLoadUtils::LoadDrawTextureView(mDevice, mCommandList, resolvedName);
+			bool boundBuffer = false;
+			if (!caller || !ReadGraphicsTexture(target, view)) {
+				const std::wstring globalResolved = gResourceAliases.HasAny() ? gResourceAliases.Resolve(resolvedName) : resolvedName;
+				const auto namedRes = DX12DrawTextureCaptureUtils::ReadNamedView(
+					mDevice, mCommandList, mComputeSession.get(), globalResolved, view);
+				if (namedRes == DX12NamedTextureResult::OtherResource) {
+					setSlotName(bufferSrvSlots, slot, globalResolved, preserveOnNull);
+					if (existing != textureSlots.end())
+						textureSlots.erase(existing);
+					boundBuffer = true;
+				} else if (!view) {
+					view = DX12DdsTextureLoadUtils::LoadDrawTextureView(mDevice, mCommandList, resolvedName);
+				}
+			}
+			if (boundBuffer)
+				return;
 			if (view) {
+				setSlotName(bufferSrvSlots, slot, L"null", false);
 				if (existing != textureSlots.end())
 					existing->second = view;
 				else
@@ -6935,20 +6953,28 @@ public:
 				break;
 			switch (action.kind) {
 			case Bunny::CommandListActionKind::SetShaderResource:
-				if (action.target.stage == Bunny::CommandListShaderStage::Pixel) {
+				if (Bunny::IsGraphicsShaderStage(action.target.stage)) {
 					const bool setVp = Bunny::HasCopyOption(action.copyOptions, Bunny::ResourceCopyOptionFlags::SetViewport);
 					if (action.poolReference) {
-						std::shared_ptr<const DX12TextureView> single;
-						std::wstring label;
-						if (ReadPoolSingleTextureView(action.poolReference->source, action.iniNamespace, single, &label) && single) {
-							auto existing = std::find_if(textureSlots.begin(), textureSlots.end(),
-								[slot = action.target.slot](const auto &e) { return e.first == slot; });
-							if (existing != textureSlots.end())
-								existing->second = single;
-							else
-								textureSlots.emplace_back(action.target.slot, single);
-						} else if (!action.preserveSrvOnNull) {
-							std::erase_if(textureSlots, [slot = action.target.slot](const auto &e) { return e.first == slot; });
+						std::wstring slotName;
+						if (DX12ResolveGeneralPoolSlotName(action.poolReference->source, action.iniNamespace,
+								mVm, mReloadGeneration, false, false, slotName)) {
+							setTextureSlot(action.target.slot, slotName, false, true, action.preserveSrvOnNull, setVp);
+						} else {
+							std::shared_ptr<const DX12TextureView> single;
+							std::wstring label;
+							if (ReadPoolSingleTextureView(action.poolReference->source, action.iniNamespace, single, &label) && single) {
+								setSlotName(bufferSrvSlots, action.target.slot, L"null", false);
+								auto existing = std::find_if(textureSlots.begin(), textureSlots.end(),
+									[slot = action.target.slot](const auto &e) { return e.first == slot; });
+								if (existing != textureSlots.end())
+									existing->second = single;
+								else
+									textureSlots.emplace_back(action.target.slot, single);
+							} else if (!action.preserveSrvOnNull) {
+								std::erase_if(textureSlots, [slot = action.target.slot](const auto &e) { return e.first == slot; });
+								setSlotName(bufferSrvSlots, action.target.slot, L"null", false);
+							}
 						}
 					} else {
 						setTextureSlot(action.target.slot, action.resource, false, true, action.preserveSrvOnNull, setVp);
@@ -6992,6 +7018,7 @@ public:
 				auto op = std::make_shared<DX12ModIaReplacement::DrawCall::InlineCustomDrawOp>();
 				op->spec = spec;
 				op->textureSlots = textureSlots;
+				op->bufferSrvSlots = bufferSrvSlots;
 				op->cbvSlots = cbvSlots;
 				op->uavSlots = uavSlots;
 				op->vertexBuffers = vertexBuffers;
@@ -7656,11 +7683,20 @@ public:
 					const std::wstring resolvedRes = ResolveLocalResourceAlias(stripped);
 					if (noViewCache && !resolvedRes.empty())
 						DX12InvalidateLoadedResourceViews(resolvedRes);
-					const bool skipNull = action.preserveIaOnNull &&
-						(MigotoIniCommandListUtils::EqualsI(resolvedRes, L"null") ||
-						 !DX12NamedBufferReferenceExists(mDevice, mCommandList, resolvedRes, mComputeSession.get()));
+					const bool isNullRes = MigotoIniCommandListUtils::EqualsI(resolvedRes, L"null");
+					const bool exists = isNullRes || DX12NamedBufferReferenceExists(mDevice, mCommandList, resolvedRes, mComputeSession.get());
+					if (!exists && !resolvedRes.empty()) {
+						static std::mutex sWarnMutex;
+						static std::unordered_set<std::wstring> sWarnedMissingIb;
+						std::lock_guard warnLock(sWarnMutex);
+						if (sWarnedMissingIb.insert(resolvedRes).second) {
+							DX12_LOG("DX12IaBinding", "status=missing_index_buffer,resource=%S,raw=%S",
+								resolvedRes.c_str(), action.resource.c_str());
+						}
+					}
+					const bool skipNull = action.preserveIaOnNull && (isNullRes || !exists);
 					if (!skipNull)
-						AppendResourceViews(action.resource, std::vector<DX12CompiledVertexResourceBinding>());
+						AppendResourceViews(stripped, std::vector<DX12CompiledVertexResourceBinding>());
 				}
 			}
 			break;
@@ -7698,7 +7734,7 @@ public:
 					if (!skipNull) {
 						AppendResourceViews(
 							L"", std::vector<DX12CompiledVertexResourceBinding>{
-								{ vbSlot, action.resource }});
+								{ vbSlot, stripped }});
 					}
 				}
 			}

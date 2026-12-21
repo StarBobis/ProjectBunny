@@ -5318,6 +5318,7 @@ bool DX12ModRuntimeLoad(
 	loadedGeneration = gReloadGeneration;
 	DX12ClearFrameBufferSnapshots();
 	DX12ClearPersistentCopyBuffers();
+	DX12ClearResourceContentGenerations();
 	for (auto &item : gPsoRecords) {
 		gShaderFixIndex.PrepareReload(item.second.previousReplacement, item.second.replacement, sameFixDirectory);
 		item.second.callerPipelines.clear();

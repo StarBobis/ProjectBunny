@@ -14521,6 +14521,527 @@ void TestH748DebugLocksAndHooksLogParity()
 	std::printf("PASS parity-h7-48-debug-locks-and-hooks-log-parity\n");
 }
 
+void WriteH7Rgba2SliceArrayDds(const std::filesystem::path &path,
+	std::array<uint8_t, 4> slice0, std::array<uint8_t, 4> slice1)
+{
+	// DDS_MAGIC (4B) + DDS_HEADER (124B, DX10 FourCC) + DDS_HEADER_DXT10 (20B, arraySize=2) + 2 x 4B 1x1 RGBA8 slices.
+	std::array<uint32_t, 39> words{};
+	words[0] = 0x20534444u;  // "DDS "
+	words[1] = 124u;         // dwSize
+	words[2] = 0x0002100Fu;  // DDSD_CAPS|HEIGHT|WIDTH|PITCH|PIXELFORMAT|MIPMAPCOUNT
+	words[3] = 1u;           // dwHeight
+	words[4] = 1u;           // dwWidth
+	words[5] = 4u;           // dwPitchOrLinearSize
+	words[7] = 1u;           // dwMipMapCount
+	words[19] = 32u;         // ddspf.dwSize
+	words[20] = 0x00000004u; // DDPF_FOURCC
+	words[21] = 0x30315844u; // "DX10"
+	words[27] = 0x00001000u; // DDSCAPS_TEXTURE
+	// DDS_HEADER_DXT10 starts at words[32]:
+	words[32] = static_cast<uint32_t>(DXGI_FORMAT_R8G8B8A8_UNORM);
+	words[33] = 3u;          // D3D10_RESOURCE_DIMENSION_TEXTURE2D
+	words[34] = 0u;          // miscFlag
+	words[35] = 2u;          // arraySize = 2
+	words[36] = 0u;          // miscFlags2
+	words[37] = uint32_t(slice0[0]) | (uint32_t(slice0[1]) << 8) | (uint32_t(slice0[2]) << 16) | (uint32_t(slice0[3]) << 24);
+	words[38] = uint32_t(slice1[0]) | (uint32_t(slice1[1]) << 8) | (uint32_t(slice1[2]) << 16) | (uint32_t(slice1[3]) << 24);
+	std::ofstream out(path, std::ios::binary | std::ios::trunc);
+	out.write(reinterpret_cast<const char *>(words.data()), sizeof(words));
+	H7Require(out.good(), "write H7 2-slice Texture2DArray DDS");
+}
+
+void TestH759NativePrimitivesP1ToP5Parity(IDXGIFactory4 *factory, ID3D12Device *device)
+{
+	H7GpuContext ctx(device);
+	const auto dir = std::filesystem::temp_directory_path() / "pb_dx12_h7_59_native_p1_p5";
+	std::error_code ec;
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+	const auto iniPath = dir / "d3dx.ini";
+
+	WriteH7TextFile(dir / L"fs_vs.hlsl",
+		"float4 main(uint id : SV_VertexID) : SV_Position {\n"
+		"  float2 p[3] = { float2(-1,-1), float2(-1,3), float2(3,-1) };\n"
+		"  return float4(p[id], 0.5, 1.0);\n"
+		"}\n");
+	WriteH7TextFile(dir / L"fill_typed_cs.hlsl",
+		"Texture1D<float4> IniParams : register(t120);\n"
+		"RWBuffer<uint> outBuf : register(u0);\n"
+		"[numthreads(1, 1, 1)]\n"
+		"void main(uint3 dtid : SV_DispatchThreadID) {\n"
+		"  float x = IniParams.Load(int2(0, 0)).x;\n"
+		"  outBuf[0] = (uint)(x * 255.0 + 0.5);\n"
+		"}\n");
+	WriteH7TextFile(dir / L"buf_srv_ps.hlsl",
+		"Buffer<uint> typedBuf : register(t0);\n"
+		"StructuredBuffer<float2> structBuf : register(t1);\n"
+		"ByteAddressBuffer rawBuf : register(t2);\n"
+		"Buffer<float4> unboundBuf : register(t3);\n"
+		"float4 main(float4 pos : SV_Position) : SV_Target0 {\n"
+		"  float r = (float)typedBuf[0] / 255.0;\n"
+		"  float g = structBuf[0].x;\n"
+		"  float b = (float)(rawBuf.Load(0) & 0xFFu) / 255.0;\n"
+		"  float4 extra = (pos.x < -100.0) ? unboundBuf[0] : float4(0, 0, 0, 0);\n"
+		"  return float4(r, g, b, 1.0) + extra;\n"
+		"}\n");
+	WriteH7TextFile(dir / L"quad_vs.hlsl",
+		"float4 main(float2 pos : POSITION) : SV_Position {\n"
+		"  return float4(pos, 0.5, 1.0);\n"
+		"}\n");
+	WriteH7TextFile(dir / L"green_ps.hlsl",
+		"float4 main() : SV_Target0 { return float4(0.0, 1.0, 0.0, 1.0); }\n");
+	WriteH7TextFile(dir / L"present_bake_ps.hlsl",
+		"Texture1D<float4> IniParams : register(t120);\n"
+		"Buffer<uint> typedBuf : register(t28);\n"
+		"float4 main() : SV_Target0 {\n"
+		"  float x88 = IniParams.Load(int2(88, 0)).x;\n"
+		"  float b = (float)typedBuf[0] / 255.0;\n"
+		"  return float4(x88, 0.25, b, 1.0);\n"
+		"}\n");
+	WriteH7TextFile(dir / L"sample_tex0_ps.hlsl",
+		"Texture2D<float4> tex0 : register(t0);\n"
+		"float4 main() : SV_Target0 { return tex0.Load(int3(0, 0, 0)); }\n");
+
+	const auto gameVs = CompileH7Shader(
+		"float4 main(uint id : SV_VertexID) : SV_Position {\n"
+		"  float2 p[3] = { float2(-1,-1), float2(-1,3), float2(3,-1) };\n"
+		"  return float4(p[id], 0.5, 1.0);\n"
+		"}\n", "main", "vs_5_0");
+	const auto gamePs = CompileH7Shader(
+		"float4 main() : SV_Target0 { return float4(0.0, 0.0, 0.0, 1.0); }\n", "main", "ps_5_0");
+	const uint64_t gamePsHash = DX12ModHashShaderBytecode(gamePs->GetBufferPointer(), gamePs->GetBufferSize());
+
+	const auto gameQuadVs = CompileH7Shader(
+		"float4 main(float2 pos : POSITION) : SV_Position {\n"
+		"  return float4(pos, 0.5, 1.0);\n"
+		"}\n", "main", "vs_5_0");
+	const auto gameQuadPs = CompileH7Shader(
+		"float4 main() : SV_Target0 { return float4(0.0, 1.0, 0.0, 1.0); }\n", "main", "ps_5_0");
+	const uint64_t gameQuadPsHash = DX12ModHashShaderBytecode(gameQuadPs->GetBufferPointer(), gameQuadPs->GetBufferSize());
+
+	const auto gameArrPs = CompileH7Shader(
+		"Texture2DArray<float4> arrTex : register(t0);\n"
+		"float4 main() : SV_Target0 { return arrTex.Load(int4(0, 0, 1, 0)); }\n", "main", "ps_5_0");
+	const uint64_t gameArrPsHash = DX12ModHashShaderBytecode(gameArrPs->GetBufferPointer(), gameArrPs->GetBufferSize());
+
+	D3D12_DESCRIPTOR_RANGE srvRange{};
+	srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+	srvRange.NumDescriptors = 1;
+	srvRange.BaseShaderRegister = 0;
+	srvRange.RegisterSpace = 0;
+	srvRange.OffsetInDescriptorsFromTableStart = 0;
+	D3D12_ROOT_PARAMETER rootParam{};
+	rootParam.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	rootParam.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+	rootParam.DescriptorTable = { 1, &srvRange };
+	D3D12_ROOT_SIGNATURE_DESC rsDesc{};
+	rsDesc.NumParameters = 1;
+	rsDesc.pParameters = &rootParam;
+	rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+	ComPtr<ID3DBlob> rsBlob, rsErr;
+	H7CheckHr(D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, &rsErr), "H7-59 ser RS");
+	ComPtr<ID3D12RootSignature> rs;
+	H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(), IID_PPV_ARGS(&rs)), "H7-59 RS");
+
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+	pd.pRootSignature = rs.Get();
+	pd.VS = { gameVs->GetBufferPointer(), gameVs->GetBufferSize() };
+	pd.PS = { gamePs->GetBufferPointer(), gamePs->GetBufferSize() };
+	pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+	pd.SampleMask = UINT_MAX;
+	pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+	pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+	pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+	pd.NumRenderTargets = 1;
+	pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+	pd.SampleDesc.Count = 1;
+	ComPtr<ID3D12PipelineState> psoSingle;
+	H7CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&psoSingle)), "H7-59 psoSingle");
+
+	D3D12_INPUT_ELEMENT_DESC quadElem{ "POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 };
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC pdQuad = pd;
+	pdQuad.InputLayout = { &quadElem, 1 };
+	pdQuad.VS = { gameQuadVs->GetBufferPointer(), gameQuadVs->GetBufferSize() };
+	pdQuad.PS = { gameQuadPs->GetBufferPointer(), gameQuadPs->GetBufferSize() };
+	ComPtr<ID3D12PipelineState> psoQuad;
+	H7CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&pdQuad, IID_PPV_ARGS(&psoQuad)), "H7-59 psoQuad");
+
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC pdArr = pd;
+	pdArr.PS = { gameArrPs->GetBufferPointer(), gameArrPs->GetBufferSize() };
+	ComPtr<ID3D12PipelineState> psoArr;
+	H7CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&pdArr, IID_PPV_ARGS(&psoArr)), "H7-59 psoArr");
+
+	auto rt0 = CreateH7Texture2D(ctx.wrappedDevice.Get(), 4, 4, DXGI_FORMAT_R8G8B8A8_UNORM,
+		D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+	D3D12_DESCRIPTOR_HEAP_DESC rtvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	ComPtr<ID3D12DescriptorHeap> rtvHeap;
+	H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHd, IID_PPV_ARGS(&rtvHeap)), "H7-59 rtvHeap");
+	const D3D12_CPU_DESCRIPTOR_HANDLE rtvH = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+	ctx.wrappedDevice->CreateRenderTargetView(rt0.Get(), nullptr, rtvH);
+
+	auto readRtPx = [&]() {
+		auto rb = CreateH7ReadbackBuffer(ctx.wrappedDevice.Get(), 1024);
+		ctx.Reset();
+		D3D12_RESOURCE_BARRIER b1{};
+		b1.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		b1.Transition = { rt0.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE };
+		ctx.list->ResourceBarrier(1, &b1);
+		D3D12_TEXTURE_COPY_LOCATION src{ rt0.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, { 0 } };
+		D3D12_TEXTURE_COPY_LOCATION dst{ rb.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {} };
+		dst.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, 4, 4, 1, 256 };
+		ctx.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+		std::swap(b1.Transition.StateBefore, b1.Transition.StateAfter);
+		ctx.list->ResourceBarrier(1, &b1);
+		ctx.ExecuteAndWait();
+		std::array<uint8_t, 4> px{};
+		void *p = nullptr;
+		D3D12_RANGE rng{ 0, 1024 };
+		H7CheckHr(rb->Map(0, &rng, &p), "H7-59 map rb");
+		std::memcpy(px.data(), p, 4);
+		D3D12_RANGE empty{ 0, 0 };
+		rb->Unmap(0, &empty);
+		return px;
+	};
+
+	// --- Test 1: P1 (Typed/Structured/Raw Buffer SRV + Null Buffer SRV on graphics PS) + P4 (cache_on_iniparams + clear invalidation) ---
+	{
+		const float structData[2] = { 0.5f, 0.25f };
+		{
+			std::ofstream f(dir / L"struct_buf.bin", std::ios::binary | std::ios::trunc);
+			f.write(reinterpret_cast<const char *>(structData), sizeof(structData));
+		}
+		const uint32_t rawWord = 0x000000C0u; // 192 -> 192/255
+		{
+			std::ofstream f(dir / L"raw_buf.bin", std::ios::binary | std::ios::trunc);
+			f.write(reinterpret_cast<const char *>(reinterpret_cast<const uint8_t *>(&rawWord)), sizeof(rawWord));
+		}
+		std::ostringstream ini;
+		ini << "[Constants]\n"
+			<< "global $doclear = 0\n"
+			<< "[ResourceTypedBuf]\ntype = RWBuffer\nformat = R32_UINT\narray = 4\n"
+			<< "[ResourceStructBuf]\ntype = StructuredBuffer\nstride = 8\nfilename = struct_buf.bin\n"
+			<< "[ResourceRawBuf]\ntype = ByteAddressBuffer\nstride = 4\nfilename = raw_buf.bin\n"
+			<< "[CustomShaderFillTyped]\ncs = fill_typed_cs.hlsl\ncache_on_iniparams = auto\n"
+			<< "cs-u0 = ResourceTypedBuf\ndispatch = 1, 1, 1\n"
+			<< "[CustomShaderInlineBufSrv]\nscope = inline\nvs = fs_vs.hlsl\nps = buf_srv_ps.hlsl\ncull = none\n"
+			<< "ps-t0 = ResourceTypedBuf\nps-t1 = ResourceStructBuf\nps-t2 = ResourceRawBuf\ndraw = 3, 0\n"
+			<< "[ShaderOverrideP1P4]\nhash = " << std::hex << gamePsHash << std::dec << "\n"
+			<< "handling = skip\n"
+			<< "if $doclear == 1\n  clear = ResourceTypedBuf 0\nendif\n"
+			<< "run = CustomShaderFillTyped\n"
+			<< "run = CustomShaderInlineBufSrv\n";
+		WriteH7TextFile(iniPath, ini.str());
+		LoadH7Ini(iniPath, "H7-59 load P1+P4 ini");
+		DX12HotPathState::Update();
+
+		auto runP1P4 = [&](double x0Val, double doClearVal) {
+			MigotoCommandVmUtils::SetGlobal(L"x0", x0Val);
+			MigotoCommandVmUtils::SetGlobal(L"$doclear", doClearVal);
+			const float zero[4] = { 0, 0, 0, 0 };
+			const D3D12_VIEWPORT vp{ 0, 0, 4, 4, 0, 1 };
+			const D3D12_RECT sc{ 0, 0, 4, 4 };
+			ctx.Reset();
+			ctx.list->ClearRenderTargetView(rtvH, zero, 0, nullptr);
+			ctx.list->OMSetRenderTargets(1, &rtvH, FALSE, nullptr);
+			ctx.list->RSSetViewports(1, &vp);
+			ctx.list->RSSetScissorRects(1, &sc);
+			ctx.list->SetGraphicsRootSignature(rs.Get());
+			ctx.list->SetPipelineState(psoSingle.Get());
+			ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+			ctx.list->DrawInstanced(3, 1, 0, 0);
+			ctx.ExecuteAndWait();
+			return readRtPx();
+		};
+
+		const uint64_t hits0 = DX12GetIniParamsBakeCacheHitCount();
+		const auto px1 = runP1P4(0.75, 0.0); // cold miss
+		const uint64_t hits1 = DX12GetIniParamsBakeCacheHitCount();
+		H7Require(hits1 == hits0, "H7-59 P4 cold compute dispatch misses bake cache");
+		H7Require(px1[0] >= 189 && px1[0] <= 193 && px1[1] >= 126 && px1[1] <= 130 &&
+			px1[2] >= 190 && px1[2] <= 194 && px1[3] == 255,
+			"H7-59 P1 graphics PS read Typed Buffer<uint>, StructuredBuffer<float2>, ByteAddressBuffer, and unbound Buffer<float4>");
+
+		const auto px2 = runP1P4(0.75, 0.0); // steady-state hit!
+		const uint64_t hits2 = DX12GetIniParamsBakeCacheHitCount();
+		H7Require(hits2 == hits1 + 1, "H7-59 P4 unchanged IniParams hits compute bake cache");
+		H7Require(px2 == px1, "H7-59 P4 cached output buffer preserved identical pixels");
+
+		const auto px3 = runP1P4(0.25, 0.0); // IniParams x0 changed -> miss!
+		const uint64_t hits3 = DX12GetIniParamsBakeCacheHitCount();
+		H7Require(hits3 == hits2, "H7-59 P4 changed IniParams invalidates compute bake cache");
+		H7Require(px3[0] >= 62 && px3[0] <= 66, "H7-59 P4 recomputed R=64 after x0=0.25 change");
+
+		const auto px4 = runP1P4(0.25, 1.0); // clear = ResourceTypedBuf bumps ContentGeneration -> miss & recompute!
+		const uint64_t hits4 = DX12GetIniParamsBakeCacheHitCount();
+		H7Require(hits4 == hits3, "H7-59 P4 clear = ResourceTypedBuf invalidates bake cache via ContentGeneration");
+		H7Require(px4[0] >= 62 && px4[0] <= 66, "H7-59 P4 recomputed R=64 after clear invalidation");
+	}
+
+	// --- Test 2: P3 (`ib = ref ResourceCustomIb` + `vb0 = ref ResourceCustomVb` with zero resource aliases) ---
+	{
+		const float quadVerts[8] = { -1.f, -1.f, -1.f, 3.f, 3.f, -1.f, 0.f, 0.f };
+		const uint16_t quadIdx[3] = { 0, 1, 2 };
+		{
+			std::ofstream fv(dir / L"quad_vb.bin", std::ios::binary | std::ios::trunc);
+			fv.write(reinterpret_cast<const char *>(quadVerts), sizeof(quadVerts));
+			std::ofstream fi(dir / L"quad_ib.bin", std::ios::binary | std::ios::trunc);
+			fi.write(reinterpret_cast<const char *>(quadIdx), sizeof(quadIdx));
+		}
+		// Game binds degenerate zeroed VB/IB; Mod overrides with `vb0 = ref ResourceModVb` and `ib = ref ResourceModIb` without any aliases.
+		const float zeroVerts[8] = {};
+		const uint16_t zeroIdx[3] = { 0, 0, 0 };
+		auto gameVb = CreateH7UploadBuffer(ctx.wrappedDevice.Get(), sizeof(zeroVerts), zeroVerts);
+		auto gameIb = CreateH7UploadBuffer(ctx.wrappedDevice.Get(), sizeof(zeroIdx), zeroIdx);
+		const D3D12_VERTEX_BUFFER_VIEW gVbv{ gameVb->GetGPUVirtualAddress(), sizeof(zeroVerts), 8 };
+		const D3D12_INDEX_BUFFER_VIEW gIbv{ gameIb->GetGPUVirtualAddress(), sizeof(zeroIdx), DXGI_FORMAT_R16_UINT };
+
+		std::ostringstream ini;
+		ini << "[ResourceModVb]\ntype = Buffer\nstride = 8\nfilename = quad_vb.bin\n"
+			<< "[ResourceModIb]\ntype = Buffer\nformat = DXGI_FORMAT_R16_UINT\nfilename = quad_ib.bin\n"
+			<< "[ShaderOverrideP3RefIa]\nhash = " << std::hex << gameQuadPsHash << std::dec << "\n"
+			<< "vb0 = ref ResourceModVb\n"
+			<< "ib = ref ResourceModIb\n";
+		WriteH7TextFile(iniPath, ini.str());
+		LoadH7Ini(iniPath, "H7-59 load P3 ref IA ini");
+		DX12HotPathState::Update();
+
+		const float zero[4] = { 0, 0, 0, 0 };
+		const D3D12_VIEWPORT vp{ 0, 0, 4, 4, 0, 1 };
+		const D3D12_RECT sc{ 0, 0, 4, 4 };
+		ctx.Reset();
+		ctx.list->ClearRenderTargetView(rtvH, zero, 0, nullptr);
+		ctx.list->OMSetRenderTargets(1, &rtvH, FALSE, nullptr);
+		ctx.list->RSSetViewports(1, &vp);
+		ctx.list->RSSetScissorRects(1, &sc);
+		ctx.list->SetGraphicsRootSignature(rs.Get());
+		ctx.list->SetPipelineState(psoQuad.Get());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->IASetVertexBuffers(0, 1, &gVbv);
+		ctx.list->IASetIndexBuffer(&gIbv);
+		ctx.list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+		ctx.ExecuteAndWait();
+		const auto px = readRtPx();
+		H7Require(px[0] == 0 && px[1] == 255 && px[2] == 0 && px[3] == 255,
+			"H7-59 P3 stripped 'ref ' on ib = ref ResourceModIb and vb0 = ref ResourceModVb without aliases");
+	}
+
+	// --- Test 3: P5 (`Texture2DArray` Direct-Draw SRV replacement via reserved descriptor heap tail slots) ---
+	{
+		const bool prevReserve = DX12DirectDraw::reserveSlotsAtCreation.exchange(true);
+		const uint64_t prevReqGates = DX12StageGates::requested.load(std::memory_order_relaxed);
+		const uint64_t prevEffGates = DX12StageGates::effective.load(std::memory_order_relaxed);
+		DX12DirectDraw::nextHeapReservation.store(DX12DirectDraw::MinimumReservation, std::memory_order_relaxed);
+		Bunny::IniDocument directGates;
+		H7Require(directGates.Parse(
+			L"[DX12Gates]\n"
+			L"descriptor_native_palette_views = 1\n"
+			L"descriptor_logical = 0\n"
+			L"descriptor_mirror = 0\n"
+			L"mod_draw_srv_legacy = 0\n"
+			L"mod_draw_srv_direct = 1\n"),
+			"H7-59 parse NativePaletteViews + DirectDraw gates");
+		DX12StageGates::Configure(directGates, false, true);
+
+		WriteH7Rgba2SliceArrayDds(dir / L"mod_arr.dds", { 255, 0, 0, 255 }, { 0, 255, 0, 255 });
+
+		std::ostringstream ini;
+		ini << "[ResourceModArr]\nfilename = mod_arr.dds\n"
+			<< "[TextureOverrideP5Dummy]\nhash = 11223344\nps-t0 = ResourceModArr\n"
+			<< "[ShaderOverrideP5TexArray]\nhash = " << HexHash64(gameArrPsHash) << "\n"
+			<< "checktextureoverride = ib\n"
+			<< "ps-t0 = ResourceModArr\n";
+		WriteH7TextFile(iniPath, ini.str());
+		LoadH7Ini(iniPath, "H7-59 load P5 Texture2DArray ini");
+		DX12ModRefreshRuntimeStateAfterReload();
+
+		// Create a 2-slice game Texture2DArray where slice 1 is pure blue (0, 0, 255, 255).
+		D3D12_RESOURCE_DESC arrDesc{};
+		arrDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+		arrDesc.Width = 1;
+		arrDesc.Height = 1;
+		arrDesc.DepthOrArraySize = 2;
+		arrDesc.MipLevels = 1;
+		arrDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		arrDesc.SampleDesc.Count = 1;
+		D3D12_HEAP_PROPERTIES defHeap{};
+		defHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
+		ComPtr<ID3D12Resource> gameArrTex;
+		H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&defHeap, D3D12_HEAP_FLAG_NONE, &arrDesc,
+			D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&gameArrTex)), "H7-59 gameArrTex");
+		uint8_t sliceUploadBytes[512]{};
+		sliceUploadBytes[0] = 255; sliceUploadBytes[3] = 255; // slice 0 red
+		sliceUploadBytes[256 + 2] = 255; sliceUploadBytes[256 + 3] = 255; // slice 1 blue
+		auto arrUpload = CreateH7UploadBuffer(ctx.wrappedDevice.Get(), sizeof(sliceUploadBytes), sliceUploadBytes);
+		ctx.Reset();
+		for (UINT slice = 0; slice < 2; ++slice) {
+			D3D12_TEXTURE_COPY_LOCATION dstLoc{ gameArrTex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, { slice } };
+			D3D12_TEXTURE_COPY_LOCATION srcLoc{ arrUpload.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {} };
+			srcLoc.PlacedFootprint.Offset = slice * 256u;
+			srcLoc.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, 1, 1, 1, 256 };
+			ctx.list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+		}
+		D3D12_RESOURCE_BARRIER toPsr{};
+		toPsr.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		toPsr.Transition = { gameArrTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE };
+		ctx.list->ResourceBarrier(1, &toPsr);
+		ctx.ExecuteAndWait();
+
+		D3D12_DESCRIPTOR_HEAP_DESC srvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+		ComPtr<ID3D12DescriptorHeap> srvHeap;
+		H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&srvHd, IID_PPV_ARGS(&srvHeap)), "H7-59 direct-draw srvHeap");
+		D3D12_SHADER_RESOURCE_VIEW_DESC arrSrv{};
+		arrSrv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		arrSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+		arrSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+		arrSrv.Texture2DArray.MipLevels = 1;
+		arrSrv.Texture2DArray.FirstArraySlice = 0;
+		arrSrv.Texture2DArray.ArraySize = 2;
+		ctx.wrappedDevice->CreateShaderResourceView(gameArrTex.Get(), &arrSrv, srvHeap->GetCPUDescriptorHandleForHeapStart());
+
+		const UINT batchesBefore = DX12DirectDraw::auditedBatches.load(std::memory_order_relaxed);
+		const float zero[4] = { 0, 0, 0, 0 };
+		const D3D12_VIEWPORT vp{ 0, 0, 4, 4, 0, 1 };
+		const D3D12_RECT sc{ 0, 0, 4, 4 };
+		ctx.Reset();
+		ctx.list->ClearRenderTargetView(rtvH, zero, 0, nullptr);
+		ctx.list->OMSetRenderTargets(1, &rtvH, FALSE, nullptr);
+		ctx.list->RSSetViewports(1, &vp);
+		ctx.list->RSSetScissorRects(1, &sc);
+		ID3D12DescriptorHeap *heaps[1] = { srvHeap.Get() };
+		ctx.list->SetDescriptorHeaps(1, heaps);
+		ctx.list->SetGraphicsRootSignature(rs.Get());
+		ctx.list->SetGraphicsRootDescriptorTable(0, srvHeap->GetGPUDescriptorHandleForHeapStart());
+		ctx.list->SetPipelineState(psoArr.Get());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.ExecuteAndWait();
+
+		const UINT batchesAfter = DX12DirectDraw::auditedBatches.load(std::memory_order_relaxed);
+		const auto px = readRtPx();
+		DX12DirectDraw::reserveSlotsAtCreation.store(prevReserve);
+		DX12StageGates::requested.store(prevReqGates, std::memory_order_relaxed);
+		DX12StageGates::effective.store(prevEffGates, std::memory_order_relaxed);
+		DX12ModRefreshRuntimeStateAfterReload();
+		H7Require(px[0] == 0 && px[1] == 255 && px[2] == 0 && px[3] == 255,
+			"H7-59 P5 Texture2DArray slice 1 replaced with green (0,255,0,255)");
+		H7Require(batchesAfter > batchesBefore,
+			"H7-59 P5 Texture2DArray took DX12DirectDrawSrv direct-draw fast path");
+	}
+
+	// --- Test 4: P2 + P1 + P4 (`[Present]` BuiltInCommandListUnbindAllRenderTargets + `set_viewport no_view_cache` + `ps-t28` Buffer SRV + `cache_on_iniparams`) ---
+	if (factory) {
+		WNDCLASSW wc{};
+		wc.lpfnWndProc = DefWindowProcW;
+		wc.hInstance = GetModuleHandleW(nullptr);
+		wc.lpszClassName = L"H759PresentWindow";
+		RegisterClassW(&wc);
+		HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"H759", WS_OVERLAPPEDWINDOW,
+			0, 0, 64, 64, nullptr, nullptr, wc.hInstance, nullptr);
+		if (hwnd) {
+			ComPtr<IDXGIFactory4> wf = factory;
+			void *rawFactory = wf.Detach();
+			H7Require(DX12Wrapper::WrapDXGIFactoryResult(__uuidof(IDXGIFactory4), &rawFactory), "H7-59 wrap factory");
+			wf.Attach(static_cast<IDXGIFactory4 *>(rawFactory));
+
+			DXGI_SWAP_CHAIN_DESC1 scDesc{};
+			scDesc.Width = 4;
+			scDesc.Height = 4;
+			scDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+			scDesc.SampleDesc.Count = 1;
+			scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+			scDesc.BufferCount = 2;
+			scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+			ComPtr<IDXGISwapChain1> sc1;
+			const HRESULT scHr = wf->CreateSwapChainForHwnd(ctx.queue.Get(), hwnd, &scDesc, nullptr, nullptr, &sc1);
+			if (SUCCEEDED(scHr) && sc1) {
+				ComPtr<IDXGISwapChain3> sc3;
+				H7CheckHr(sc1.As(&sc3), "H7-59 QI IDXGISwapChain3");
+
+				const uint32_t typedWord = 192u;
+				{
+					std::ofstream f(dir / L"present_typed.bin", std::ios::binary | std::ios::trunc);
+					f.write(reinterpret_cast<const char *>(&typedWord), sizeof(typedWord));
+				}
+				WriteH7TextFile(iniPath,
+					"namespace = H759\\OffscreenMod\n"
+					"[ResourceOffscreenTex]\n"
+					"type = Texture2D\n"
+					"format = R8G8B8A8_UNORM\n"
+					"width = 4\n"
+					"height = 4\n"
+					"bind_flags = render_target shader_resource\n"
+					"[ResourcePresentBuf]\n"
+					"type = Buffer\n"
+					"format = R32_UINT\n"
+					"filename = present_typed.bin\n"
+					"[CustomShaderOffscreenBake]\n"
+					"vs = fs_vs.hlsl\n"
+					"ps = present_bake_ps.hlsl\n"
+					"cull = none\n"
+					"cache_on_iniparams = 88-88\n"
+					"run = BuiltInCommandListUnbindAllRenderTargets\n"
+					"o0 = set_viewport no_view_cache ResourceOffscreenTex\n"
+					"ps-t28 = ResourcePresentBuf\n"
+					"draw = 3, 0\n"
+					"post run = BuiltInCommandListUnbindAllRenderTargets\n"
+					"[CustomShaderBlitToBb]\n"
+					"vs = fs_vs.hlsl\n"
+					"ps = sample_tex0_ps.hlsl\n"
+					"cull = none\n"
+					"o0 = set_viewport no_view_cache bb\n"
+					"ps-t0 = ResourceOffscreenTex\n"
+					"draw = 3, 0\n"
+					"[Present]\n"
+					"post x88 = 0.5\n"
+					"post run = CustomShaderOffscreenBake\n"
+					"post run = CustomShaderBlitToBb\n");
+				LoadH7Ini(iniPath, "H7-59 load Present P2+P1+P4 ini");
+				DX12HotPathState::Update();
+
+				auto presentRead = [&]() {
+					H7CheckHr(sc3->Present(0, 0), "H7-59 Present");
+					const UINT idx = sc3->GetCurrentBackBufferIndex();
+					ComPtr<ID3D12Resource> bb;
+					H7CheckHr(sc3->GetBuffer(idx, IID_PPV_ARGS(&bb)), "H7-59 GetBuffer");
+					return ReadbackH7PixelRgba8(ctx, DX12WrapperRuntimeUtils::UnwrapResource(bb.Get()),
+						D3D12_RESOURCE_STATE_PRESENT);
+				};
+
+				const uint64_t pHits0 = DX12GetIniParamsBakeCacheHitCount();
+				const auto pPx1 = presentRead();
+				const uint64_t pHits1 = DX12GetIniParamsBakeCacheHitCount();
+				H7Require(pHits1 == pHits0, "H7-59 Present Frame 1 cold offscreen bake runs");
+				H7Require(pPx1[0] >= 126 && pPx1[0] <= 130 && pPx1[1] >= 62 && pPx1[1] <= 66 &&
+					pPx1[2] >= 190 && pPx1[2] <= 194 && pPx1[3] == 255,
+					"H7-59 P2+P1 Present BuiltInCommandListUnbindAllRenderTargets + set_viewport no_view_cache + ps-t28 Buffer<uint>");
+
+				const auto pPx2 = presentRead();
+				const uint64_t pHits2 = DX12GetIniParamsBakeCacheHitCount();
+				H7Require(pHits2 == pHits1 + 1, "H7-59 P4 Present Frame 2 hits cache_on_iniparams = 88-88");
+				H7Require(pPx2 == pPx1, "H7-59 P4 Present Frame 2 blitted cached ResourceOffscreenTex cleanly");
+
+				DX12RuntimeState::SetActiveSwapChain(nullptr);
+			} else {
+				H7Require(scHr == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
+					"H7-59 CreateSwapChainForHwnd only skipped if Session 0 lacks DWM");
+			}
+			sc1.Reset();
+			DestroyWindow(hwnd);
+		}
+		UnregisterClassW(wc.lpszClassName, wc.hInstance);
+	}
+
+	ctx.DumpDebugMessages();
+	H7Require(ctx.debugErrorCount == 0, "H7-59 WARP P1-P5 test had 0 D3D12 Debug Layer errors");
+
+	ReloadEmptyH7Ini(dir);
+	DX12HotPathState::Update();
+	std::filesystem::remove_all(dir, ec);
+	std::printf("PASS parity-h7-59-native-primitives-p1-to-p5\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -14756,6 +15277,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-48-debug-locks-and-hooks-log-parity") == 0) {
 		TestH748DebugLocksAndHooksLogParity();
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-59-native-primitives-p1-to-p5") == 0) {
+		TestH759NativePrimitivesP1ToP5Parity(factory, device);
 		return true;
 	}
 	return false;

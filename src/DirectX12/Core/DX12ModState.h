@@ -336,6 +336,7 @@ struct DX12PresentCall {
 	std::wstring indexResource;
 	std::vector<std::pair<UINT, std::wstring>> vertexBuffers;
 	std::vector<std::pair<UINT, std::shared_ptr<const DX12TextureView>>> pixelTextures;
+	std::vector<std::pair<UINT, std::wstring>> bufferSrvSlots;
 	std::vector<std::pair<UINT, std::wstring>> constantBuffers;
 	std::vector<std::pair<UINT, std::wstring>> uavBuffers;
 	std::array<std::wstring, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> renderTargets;

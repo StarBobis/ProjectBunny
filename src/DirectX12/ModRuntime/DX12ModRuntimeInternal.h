@@ -61,8 +61,10 @@
 inline bool DX12IsNamedGraphicsBinding(const Bunny::CommandListAction &action)
 {
 	// Namespace resolution prefixes a bare source with "Resource". Check the
-	// original spelling so a game slot never becomes an owned Mod binding.
-	auto source = Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(action.value);
+	// original spelling (after stripping copy/bind modifiers such as set_viewport,
+	// no_view_cache, ref, copy, unless_null) so a game slot never becomes an owned Mod binding.
+	Bunny::ResourceCopyOptionFlags copyFlags = Bunny::ResourceCopyOptionFlags::None;
+	auto source = Bunny::MigotoCommandListParserText::StripCopyOptions(action.value, copyFlags);
 	if (action.preserveSrvOnNull)
 		Bunny::MigotoCommandListParserText::StripUnlessNull(source);
 	Bunny::CommandListTarget gameSlot;
@@ -71,6 +73,39 @@ inline bool DX12IsNamedGraphicsBinding(const Bunny::CommandListAction &action)
 	const auto name = Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(action.resource);
 	return !_wcsicmp(name.c_str(), L"null") || MigotoIniCommandListUtils::StartsWithI(name, L"Resource");
 }
+
+uint64_t DX12GetResourceContentGeneration(const void *resourceIdentity);
+void DX12BumpResourceContentGeneration(const void *resourceIdentity);
+void DX12ClearResourceContentGenerations();
+
+struct DX12BakeCacheResourceSlot {
+	uint16_t tag = 0;
+	bool isOutput = false;
+	const void *resourceIdentity = nullptr;
+	uint64_t offsetOrExtra = 0;
+};
+
+bool DX12MatchIniParamsBakeCache(
+	const void *deviceIdentity,
+	UINT64 reloadGeneration,
+	const std::wstring &sectionKey,
+	uint64_t workSignature,
+	const std::vector<std::pair<uint16_t, uint16_t>> &paramRanges,
+	const float *iniParams,
+	size_t iniParamsFloatCount,
+	const std::vector<DX12BakeCacheResourceSlot> &slots);
+
+void DX12CommitIniParamsBakeCache(
+	const void *deviceIdentity,
+	UINT64 reloadGeneration,
+	const std::wstring &sectionKey,
+	uint64_t workSignature,
+	const std::vector<std::pair<uint16_t, uint16_t>> &paramRanges,
+	const float *iniParams,
+	size_t iniParamsFloatCount,
+	const std::vector<DX12BakeCacheResourceSlot> &slots);
+
+uint64_t DX12GetIniParamsBakeCacheHitCount();
 
 DXGI_FORMAT ParseDx12ResourceFormat(const std::wstring &format);
 

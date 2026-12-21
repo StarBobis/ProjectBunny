@@ -1480,6 +1480,7 @@ static bool IsRenderStateKey(const std::wstring &value)
 	return MigotoIniCommandListUtils::IsRenderStateKey(value) || value == L"od" ||
 		value == L"compute_ini_params" || value == L"compute_native_inputs" ||
 		value == L"compute_recording_context" || value == L"compute_shared_uavs" ||
+		value == L"cache_on_iniparams" ||
 		value == L"scope" || value == L"alpha" || value == L"mask" || value == L"front" || value == L"fill" ||
 		value == L"sample_mask" || value == L"alpha_to_coverage" || value == L"independent_blend_enable" ||
 		value == L"blend_state_merge" || value == L"depth_stencil_state_merge" ||
@@ -1693,6 +1694,11 @@ inline std::wstring MigotoCommandListParserText::ResolveCommandListReference(
 		return L"";
 
 	if (MigotoCommandListParserText::IsExplicitCommandListSection(ref)) {
+		// Global built-in sections (BuiltInCommandListUnbindAllRenderTargets,
+		// BuiltInCustomShaderDisableScissorClipping, etc.) are always registered
+		// in the root namespace; never inject the caller's INI namespace.
+		if (StartsWithI(ref, L"BuiltInCommandList") || StartsWithI(ref, L"BuiltInCustomShader"))
+			return ref;
 		if (const wchar_t *prefix = IniDocumentText::MigotoSectionPrefix(ref)) {
 			const size_t length = wcslen(prefix);
 			if (ref.size() > length && ref[length] == L'\\')

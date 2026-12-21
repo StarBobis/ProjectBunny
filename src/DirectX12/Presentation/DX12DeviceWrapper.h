@@ -2444,7 +2444,20 @@ class DeviceWrapper
 					DX12ResourceTrackerHookRuntime::RecordCreatedResource(
 						hr, &resourcePtr, pDesc, pHeapProperties, nullptr, InitialResourceState);
 				}
-				DeviceWrapper::TryWrapResource(riid, ppResource);
+				const bool wrapped = DeviceWrapper::TryWrapResource(riid, ppResource);
+				// Windows 11 dxgi.dll (CDXGISwapChainBuffer) stores a weak non-refcounted ID3D12DeviceChild*
+				// pointer to swapchain backbuffers created with pLifetimeTracker (releasing its own COM refs
+				// immediately after CreateSharedResource and relying on ID3D12LifetimeTracker ownership to
+				// keep the buffer alive across CreateSharedHandle / GetBuffer until DestroyOwnedObject).
+				// Mirror that lifetime reference on LifetimeTrackerWrapper so ResourceWrapper never dies early!
+				if (wrapped && pLifetimeTracker) {
+					WrapperBase *trackerBase = WrapperBase::FindByWrapperPointer(pLifetimeTracker);
+					if (!trackerBase && lifetimeTracker)
+						trackerBase = WrapperBase::FindByIdentity(lifetimeTracker);
+					ScopedWrapperReference trackerRef(trackerBase);
+					if (auto *trackerWrapper = dynamic_cast<LifetimeTrackerWrapper*>(trackerBase))
+						trackerWrapper->TrackOwnedWrapper(static_cast<IUnknown*>(*ppResource));
+				}
 			}
 			return hr;
 		}

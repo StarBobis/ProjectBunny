@@ -1210,7 +1210,7 @@ static bool ResolveRecordingBuffer(ID3D12Device *device, ID3D12GraphicsCommandLi
 bool ResolveBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	const ComputeBinding &binding, const DX12ComputeResourceRef &reference,
 	const DX12CustomComputeSession &session, const DX12RecordingBufferSnapshots *recording,
-	ResolvedBinding &resolved, bool recordingWriteOnly = false)
+	ResolvedBinding &resolved, bool recordingWriteOnly = false, bool markPendingWrite = true)
 {
 	if (reference.texture)
 		return false;
@@ -1288,7 +1288,8 @@ bool ResolveBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 		resolved.resource = resource->uavResource;
 		resolved.counter = resource->uavCounterResource;
 		resolved.workingWrite = true;
-		DX12MarkLoadedUavWritePending(list, resource->uavResource);
+		if (markPendingWrite)
+			DX12MarkLoadedUavWritePending(list, resource->uavResource);
 		if (session.preSkin && session.preSkin->outputName == getSnapshotKey())
 			resolved.sharedPreSkinStride = resource->uavStride;
 		const ComputeBufferLayout current{resource->uavFormat, resource->uavStride};
@@ -2000,6 +2001,7 @@ static bool ExecuteUavClearOnResource(ID3D12Device *device, ID3D12GraphicsComman
 		list->ResourceBarrier(1, &after);
 	}
 	saved.Restore(list);
+	DX12BumpResourceContentGeneration(resource);
 	return true;
 }
 
@@ -2150,6 +2152,9 @@ bool DX12ClearNamedComputeBuffer(ID3D12Device *device, ID3D12GraphicsCommandList
 		output.recordingBuffer->state = uavState;
 		output.recordingBuffer->unconditionalWrite = true;
 		session.writtenBuffers.insert_or_assign(output.recordingName, output.recordingBuffer);
+	} else {
+		DX12MarkLoadedUavWritePending(list, resource);
+		DX12BumpResourceContentGeneration(resource);
 	}
 	return true;
 }
@@ -2225,6 +2230,7 @@ static bool ClearDirectResourceTarget(ID3D12Device *device, ID3D12GraphicsComman
 				const auto back = Transition(rawRes, D3D12_RESOURCE_STATE_RENDER_TARGET, afterState);
 				list->ResourceBarrier(1, &back);
 			}
+			DX12BumpResourceContentGeneration(rawRes);
 			return true;
 		}
 	}
@@ -2249,6 +2255,7 @@ static bool ClearDirectResourceTarget(ID3D12Device *device, ID3D12GraphicsComman
 				list->ResourceBarrier(1, &back);
 			}
 			++state->depthWriteVersion;
+			DX12BumpResourceContentGeneration(rawRes);
 			return true;
 		}
 	}
@@ -2330,6 +2337,7 @@ static bool ClearNamedResourceTarget(ID3D12Device *device, ID3D12GraphicsCommand
 				const auto back = Transition(rawRes, D3D12_RESOURCE_STATE_RENDER_TARGET, restoreState);
 				list->ResourceBarrier(1, &back);
 			}
+			DX12BumpResourceContentGeneration(rawRes);
 			return true;
 		}
 	}
@@ -2356,6 +2364,7 @@ static bool ClearNamedResourceTarget(ID3D12Device *device, ID3D12GraphicsCommand
 				const auto back = Transition(rawRes, D3D12_RESOURCE_STATE_DEPTH_WRITE, restoreState);
 				list->ResourceBarrier(1, &back);
 			}
+			DX12BumpResourceContentGeneration(rawRes);
 			return true;
 		}
 	}
@@ -2516,6 +2525,7 @@ bool DX12ClearCommandTarget(ID3D12Device *device, ID3D12GraphicsCommandList *com
 				const auto back = Transition(rawRes, D3D12_RESOURCE_STATE_RENDER_TARGET, restoreState);
 				list->ResourceBarrier(1, &back);
 			}
+			DX12BumpResourceContentGeneration(rawRes);
 			return true;
 		}
 		D3D12_CPU_DESCRIPTOR_HANDLE rtvHandle{};
@@ -2559,6 +2569,7 @@ bool DX12ClearCommandTarget(ID3D12Device *device, ID3D12GraphicsCommandList *com
 				list->ResourceBarrier(1, &back);
 			}
 			++state->depthWriteVersion;
+			DX12BumpResourceContentGeneration(rawRes);
 			return true;
 		}
 		const auto meta = state->callerOutputs.Metadata();
@@ -3180,6 +3191,7 @@ static bool RecordBufferSnapshot(ID3D12Device *device, ID3D12GraphicsCommandList
 			recTrack->copyBufferStates[to] = read;
 		Retain(list, session, input.resource.Get());
 	}
+	DX12BumpResourceContentGeneration(copy.resource.Get());
 	Retain(list, session, copy.resource.Get());
 	if (recording) {
 		recording->buffers.insert_or_assign(key, copy);
@@ -9203,6 +9215,17 @@ public:
 				reads.Add(buffer.copy.view.resource.Get());
 	}
 
+	ID3D12Resource *CanonicalSourceFor(ID3D12Resource *slotResource) const
+	{
+		if (!slotResource)
+			return nullptr;
+		for (const auto &buffer : copies) {
+			if (buffer.buffer.Get() == slotResource && buffer.copy.view.resource)
+				return buffer.copy.view.resource.Get();
+		}
+		return slotResource;
+	}
+
 private:
 	bool PrepareRootView(ID3D12GraphicsCommandList *list, const ComputeBinding &binding,
 		const DX12BufferResourceSummary &allocation, const ComPtr<ID3D12Resource> &resource, ResolvedBinding &slot)
@@ -9298,6 +9321,8 @@ static void PublishComputeWrites(const std::vector<ResolvedBinding> &resolved, D
 	for (const auto &slot : resolved) {
 		if (!slot.workingWrite)
 			continue;
+		if (slot.resource && !slot.recordingBuffer && !slot.recordingTexture)
+			DX12BumpResourceContentGeneration(slot.resource.Get());
 		if (auto *preSkin = session.preSkin) {
 			if (slot.recordingBuffer && slot.recordingName == preSkin->outputName)
 				preSkin->output = unconditional ? slot.recordingBuffer->view : DX12ComputeBufferSnapshot{};
@@ -9735,7 +9760,7 @@ bool DX12RunCustomCompute(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 			continue;
 		const bool bound = binding.type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV ? buffers.PrepareRef(reference, slot) :
 			binding.dimension == D3D_SRV_DIMENSION_BUFFER ?
-			ResolveBuffer(device, list, binding, reference, session, recording.get(), slot) :
+			ResolveBuffer(device, list, binding, reference, session, recording.get(), slot, false, !spec.cacheOnIniParams) :
 			ResolveTexture(device, list, *state, binding, reference, &session, reloadGeneration, capturedReads, slot);
 		if (!bound || (binding.layout.requiresCounter && slot.resource && !slot.counter)) {
 			DX12_LOG("DX12CustomCompute", "status=binding_unavailable,section=%S,kind=%u,slot=%u",
@@ -9747,6 +9772,64 @@ bool DX12RunCustomCompute(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 	}
 	if (reloadGeneration != DX12ModGetReloadGenerationFast() || !buffers.CanCopy(working))
 		return false;
+
+	bool useBakeCache = spec.cacheOnIniParams && !indirect && inherited.empty() && !session.preSkin;
+	uint64_t bakeWorkSig = 0;
+	std::vector<DX12BakeCacheResourceSlot> bakeCacheSlots;
+	std::vector<float> bakeGlobalIniParams;
+	const float *bakeIniParamPtr = localIniParams;
+	size_t bakeIniParamFloatCount = size_t(Bunny::DX12CustomShaderRegisters::ActiveIniParamsFloat4Count()) * 4u;
+	if (useBakeCache) {
+		bool hasPersistentOutput = false;
+		bakeCacheSlots.reserve(program->bindings.size());
+		for (size_t i = 0; i < program->bindings.size(); ++i) {
+			const auto &binding = program->bindings[i];
+			if (binding.parameters)
+				continue;
+			const auto &slot = resolved[i];
+			if (slot.recordingBuffer || slot.recordingTexture) {
+				useBakeCache = false;
+				break;
+			}
+			ID3D12Resource *canonRes = binding.type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV ?
+				buffers.CanonicalSourceFor(slot.resource.Get()) : slot.resource.Get();
+			if (slot.workingWrite && canonRes)
+				hasPersistentOutput = true;
+			bakeCacheSlots.push_back(DX12BakeCacheResourceSlot{
+				static_cast<uint16_t>((static_cast<uint16_t>(binding.type) << 12) | (binding.slot & 0x0FFFu)),
+				slot.workingWrite,
+				canonRes,
+				(uint64_t(slot.firstElement) << 32) | uint64_t(slot.elements ? slot.elements : slot.cbv.SizeInBytes)
+			});
+		}
+		if (!hasPersistentOutput)
+			useBakeCache = false;
+		if (useBakeCache) {
+			bakeWorkSig = (uint64_t(groups[0]) << 32) | (uint64_t(groups[1]) << 16) | uint64_t(groups[2]);
+			if (!bakeIniParamPtr) {
+				std::unordered_map<std::wstring, double> globals;
+				MigotoCommandVmUtils::CopyGlobals(&globals);
+				const UINT slotCount = Bunny::DX12CustomShaderRegisters::RequiredSlotCountForGlobals(globals);
+				bakeGlobalIniParams.assign(size_t(slotCount) * 4u, 0.f);
+				Bunny::DX12CustomShaderRegisters::WriteGlobals(globals, bakeGlobalIniParams);
+				bakeIniParamPtr = bakeGlobalIniParams.data();
+				bakeIniParamFloatCount = bakeGlobalIniParams.size();
+			}
+			if (DX12MatchIniParamsBakeCache(device, reloadGeneration, spec.section, bakeWorkSig,
+					spec.cacheIniParamRanges, bakeIniParamPtr, bakeIniParamFloatCount, bakeCacheSlots)) {
+				DX12_PROF_COUNT("CustomComputeBakeCacheHit");
+				return true;
+			}
+		}
+	}
+	if (spec.cacheOnIniParams) {
+		for (const auto &slot : resolved) {
+			if (slot.workingWrite && slot.resource && !slot.recordingBuffer && !slot.recordingTexture &&
+				slot.resource->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+				DX12MarkLoadedUavWritePending(list, slot.resource.Get());
+			}
+		}
+	}
 	D3D12_CPU_DESCRIPTOR_HANDLE cpu{};
 	D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
 	UINT increment = 0;
@@ -9950,6 +10033,10 @@ bool DX12RunCustomCompute(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 	buffers.WriteBackOutputs(list);
 	saved.Restore(list);
 	PublishComputeWrites(resolved, session, !arguments && !conditional);
+	if (useBakeCache && !arguments && !conditional) {
+		DX12CommitIniParamsBakeCache(device, reloadGeneration, spec.section, bakeWorkSig,
+			spec.cacheIniParamRanges, bakeIniParamPtr, bakeIniParamFloatCount, bakeCacheSlots);
+	}
 	if (tracing)
 		DX12Mcp::Record(DX12Mcp::Operation::Pipeline, list, state->BoundPipeline());
 	Retain(list, session, program->root.Get());

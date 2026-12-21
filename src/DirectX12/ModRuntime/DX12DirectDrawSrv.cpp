@@ -318,13 +318,16 @@ struct SlotKey
 	UINT reg;
 	UINT space;
 	D3D12_SHADER_VISIBILITY layoutOnlyStage;
+	D3D12_SRV_DIMENSION viewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
 	bool operator==(const SlotKey &) const = default;
 };
 
 SlotKey KeyFor(const Patch &patch)
 {
 	const auto &b = patch.binding;
-	return {b.rootParameterIndex, b.rangeIndex, b.descriptorOffset, b.shaderRegister, b.registerSpace, patch.layoutOnlyStage};
+	const D3D12_SRV_DIMENSION dim = patch.textureView ?
+		patch.textureView->desc.ViewDimension : D3D12_SRV_DIMENSION_TEXTURE2D;
+	return {b.rootParameterIndex, b.rangeIndex, b.descriptorOffset, b.shaderRegister, b.registerSpace, patch.layoutOnlyStage, dim};
 }
 
 void StoreDirectDrawTexturePatch(std::shared_ptr<DX12DirectDrawPatchList> &patches,
@@ -448,8 +451,11 @@ FixedRegisterStatus CheckFixedRegisterUsage(const D3D12_GRAPHICS_PIPELINE_STATE_
 			if (!srv || binding.Space != key.space || binding.BindPoint > key.reg ||
 				(binding.BindCount && key.reg - binding.BindPoint >= binding.BindCount))
 				continue;
+			const D3D_SRV_DIMENSION expectedShaderDim =
+				key.viewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY ?
+					D3D_SRV_DIMENSION_TEXTURE2DARRAY : D3D_SRV_DIMENSION_TEXTURE2D;
 			if (binding.BindCount != 1 || (layoutOnly &&
-				(binding.Type != D3D_SIT_TEXTURE || binding.Dimension != D3D_SRV_DIMENSION_TEXTURE2D ||
+				(binding.Type != D3D_SIT_TEXTURE || binding.Dimension != expectedShaderDim ||
 				stage.visibility != key.layoutOnlyStage))) {
 				DX12PerfDiag::variantBuildFailStage.store(
 					(static_cast<UINT64>(stage.visibility) << 16) | static_cast<UINT64>(key.layoutOnlyStage),
@@ -1313,8 +1319,11 @@ bool DX12QueueDirectDrawTexture(ID3D12Device *device, ID3D12GraphicsCommandList 
 		DX12DdsTextureLoadUtils::LoadDrawTextureView(device, list, resourceName, nullptr, true);
 	if (!view)
 		return reject("mod_texture_unavailable");
-	if (view->desc.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D ||
-		(view->resource && view->resource->GetDesc().DepthOrArraySize != 1))
+	const bool supported2d = view->desc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D &&
+		(!view->resource || view->resource->GetDesc().DepthOrArraySize == 1);
+	const bool supported2dArray = view->desc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY &&
+		(!view->resource || view->resource->GetDesc().DepthOrArraySize >= 1);
+	if (!supported2d && !supported2dArray)
 		return reject("mod_texture_layout_unsupported");
 	Patch patch;
 	patch.binding = binding;
@@ -1673,8 +1682,8 @@ bool DX12PrepareDirectDrawBatch(ID3D12Device *device, ID3D12GraphicsCommandList 
 	}
 	if (keys.size() > 1) {
 		std::sort(keys.begin(), keys.end(), [](const auto &a, const auto &b) {
-			return std::tie(a.root, a.range, a.offset, a.reg, a.space, a.layoutOnlyStage) <
-				std::tie(b.root, b.range, b.offset, b.reg, b.space, b.layoutOnlyStage);
+			return std::tie(a.root, a.range, a.offset, a.reg, a.space, a.layoutOnlyStage, a.viewDimension) <
+				std::tie(b.root, b.range, b.offset, b.reg, b.space, b.layoutOnlyStage, b.viewDimension);
 		});
 		keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
 	}

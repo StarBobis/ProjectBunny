@@ -350,6 +350,63 @@ void TestG1D3D11On12Interop(IDXGIFactory4 *factory, ID3D12Device *device)
 				"G1 CompatibilityDevice::ReflectSharedProperties on wrapped resource");
 			GapRequire((reflected.BindFlags & D3D11_BIND_RENDER_TARGET) != 0,
 				"G1 ReflectSharedProperties returned expected D3D11 bind flags");
+
+			// Regression test for Windows 11 dxgi.dll + sl.interposer.dll SwapChain creation crash:
+			// dxgi.dll creates backbuffers via CreateSharedResource(..., pLifetimeTracker, ...) and immediately
+			// converts its pointer to a weak ID3D12DeviceChild* (QueryInterface + Release, then Reset strong ref)
+			// before calling ID3D12Device::CreateSharedHandle(weakChild, ...) and DestroyOwnedObject(weakChild).
+			struct DummyLifetimeOwner final : ID3D12LifetimeOwner {
+				ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
+				ULONG STDMETHODCALLTYPE Release() override { return 1; }
+				HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override {
+					if (!ppv) return E_POINTER;
+					if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12LifetimeOwner)) {
+						*ppv = static_cast<ID3D12LifetimeOwner*>(this);
+						return S_OK;
+					}
+					*ppv = nullptr;
+					return E_NOINTERFACE;
+				}
+				void STDMETHODCALLTYPE LifetimeStateUpdated(D3D12_LIFETIME_STATE) override {}
+			} dummyOwner;
+
+			ComPtr<ID3D12Device5> dev5;
+			if (SUCCEEDED(ctx.wrappedDevice.As(&dev5)) && dev5) {
+				ComPtr<ID3D12LifetimeTracker> tracker;
+				if (SUCCEEDED(dev5->CreateLifetimeTracker(&dummyOwner, IID_PPV_ARGS(&tracker))) && tracker) {
+					GapRequire(DX12Wrapper::Unwrap(tracker.Get()) != tracker.Get(),
+						"G1 CreateLifetimeTracker must return LifetimeTrackerWrapper");
+
+					D3D11_RESOURCE_FLAGS ntFlags11{};
+					ntFlags11.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+					ntFlags11.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+					ComPtr<ID3D12Resource> trackedRes;
+					const HRESULT trackedHr = compatDev->CreateSharedResource(
+						&hp, D3D12_HEAP_FLAG_SHARED, &rd, D3D12_RESOURCE_STATE_COMMON,
+						nullptr, &ntFlags11, D3D12_COMPATIBILITY_SHARED_FLAG_NONE,
+						tracker.Get(), nullptr, IID_PPV_ARGS(&trackedRes));
+					GapCheckHr(trackedHr, "G1 CreateSharedResource with ID3D12LifetimeTracker");
+
+					ID3D12DeviceChild *weakChild = nullptr;
+					GapCheckHr(trackedRes->QueryInterface(IID_PPV_ARGS(&weakChild)),
+						"G1 QI ID3D12DeviceChild on lifetime-tracked shared resource");
+					weakChild->Release(); // DXGI weak-reference drop
+					trackedRes.Reset();   // DXGI local ComPtr drop — ResourceWrapper must remain alive via tracker!
+
+					GapRequire(DX12Wrapper::Unwrap(weakChild) != weakChild,
+						"G1 weak ID3D12DeviceChild* stays registered in DX12Wrapper while owned by LifetimeTracker");
+
+					HANDLE ntHandle = nullptr;
+					GapCheckHr(ctx.wrappedDevice->CreateSharedHandle(
+						weakChild, nullptr, GENERIC_ALL, nullptr, &ntHandle),
+						"G1 CreateSharedHandle on DXGI weak lifetime-tracked resource wrapper");
+					GapRequire(ntHandle != nullptr, "G1 CreateSharedHandle returned valid NT handle");
+					CloseHandle(ntHandle);
+
+					GapCheckHr(tracker->DestroyOwnedObject(weakChild),
+						"G1 LifetimeTracker::DestroyOwnedObject releases weak resource wrapper cleanly");
+				}
+			}
 		}
 	}
 
