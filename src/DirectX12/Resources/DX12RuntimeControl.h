@@ -295,6 +295,8 @@ public:
 			DX12LoadLibraryRedirect::Configure(DX12LoadLibraryRedirect::kDefaultMode, false);
 		if (!NativePassthrough && DX12LoadLibraryRedirect::EffectiveMode() > 1)
 			DX12DbgHelpHooks::Install();
+		if (!NativePassthrough)
+			DXGIHooks::Install();
 		if (!NativePassthrough) {
 			if (legacyCrashHandler != 0) {
 				// DX11 parity: [Logging] crash = 1 / 2 installs the legacy

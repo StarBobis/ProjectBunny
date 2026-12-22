@@ -143,6 +143,8 @@ std::string Status()
 		",\"frame_analysis_path\":" + Quote(frameDir) +
 		",\"shader_fixes_path\":" + Quote(DX12GetShaderFixesDirectory()) +
 		",\"shader_dump_busy\":" + (DX12ShaderDumpIsBusy() ? "true" : "false") +
+		",\"mod_keys_locked\":" + (DX12StageGates::Enabled(DX12StageGates::Gate::ModKeys) ? "false" : "true") +
+		",\"check_foreground_window\":" + (DX12HuntingHotkeys::Instance().ChecksForegroundWindow() ? "true" : "false") +
 		",\"reload_busy\":" + (DX12Input::ReloadInProgress ? "true" : "false") +
 		",\"reload_result\":" + Quote(reload > 0 ? "ok" : reload < 0 ? "failed" : "none") + "}";
 }
@@ -274,6 +276,18 @@ std::string Dispatch(std::string_view request, IDXGISwapChain *swapChain)
 			DX12DiagProf::SetBackgroundTimings(flag != 0);
 		return std::string("{\"background\":") + (DX12DiagProf::BackgroundTimings() ? "true" : "false") +
 			",\"hud\":" + (DX12ProfilingHud::IsEnabled() ? "true" : "false") + "}";
+	}
+	if (command == "MOD_KEYS_LOCK" && (fields.size() == 1 ||
+		(fields.size() == 2 && unsignedArg(1, flag) && flag <= 1))) {
+		if (fields.size() == 2) {
+			const bool enabled = DX12StageGates::SetModKeysEnabled(flag == 0);
+			DX12OverlayStatusState::SetTemporary(
+				enabled ? L"Mod keys unlocked" : L"Mod keys locked", 1500);
+		}
+		const bool modKeysEnabled = DX12StageGates::Enabled(DX12StageGates::Gate::ModKeys);
+		return std::string("{\"locked\":") + (modKeysEnabled ? "false" : "true") +
+			",\"mod_keys_gate\":" + (modKeysEnabled ? "true" : "false") +
+			",\"check_foreground_window\":" + (DX12HuntingHotkeys::Instance().ChecksForegroundWindow() ? "true" : "false") + "}";
 	}
 	if (command == "HOTKEYS" && fields.size() == 2 && unsignedArg(1, offset))
 		return offset ? ModHotkeys(offset) :

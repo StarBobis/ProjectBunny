@@ -531,6 +531,8 @@ uint32_t DX12HashBufferView(
 	UINT64 fallbackSize, UINT stride, UINT format, UINT slot);
 uint32_t DX12HashIaBufferContentView(
 	UINT64 gpuVirtualAddress, UINT64 size, UINT stride, UINT format, UINT slot);
+uint32_t DX12HashIaBufferCanonicalFallback(
+	UINT64 viewSize, UINT stride, UINT format, UINT slot);
 bool DX12CacheBufferContent(ID3D12Resource *resource, const void *data, size_t dataSize);
 bool DX12CacheBufferContentRange(
 	ID3D12Resource *resource, UINT64 resourceOffset, const void *data, size_t dataSize);
@@ -689,6 +691,22 @@ struct DescriptorRecord;
 struct DX12TextureView;
 std::shared_ptr<const DX12TextureView> DX12ResolveStaticTextureReplacementSrv(
 	ID3D12Device *device, uint32_t originalHash, const DescriptorRecord &source);
+bool DX12HasStaticTextureReplacementHash(uint32_t originalHash);
+bool DX12HasDynamicTextureOverrideHashes();
+bool DX12HasAnyTextureOverrideHash(uint32_t originalHash);
+void DX12NotifyStaticTextureHashReady(ID3D12Resource *resource, uint32_t hash);
+void DX12ForgetPendingStaticTextureSrvs(ID3D12Resource *resource);
+void DX12ForgetPendingStripTextureCapture(ID3D12Resource *resource);
+
+namespace DX12StaticTexDiag {
+inline std::atomic<UINT64> totalSrvRecorded{0};
+inline std::atomic<UINT64> readbackAllocBytes{0};
+inline std::atomic<UINT64> notifyHashMatches{0};
+inline std::atomic<UINT64> notifyPendingSrvEntries{0};
+inline std::atomic<UINT64> srvRewritesApplied{0};
+inline std::atomic<UINT64> dynHashMatches{0};
+inline std::atomic<UINT64> pendingStripsActive{0};
+} // namespace DX12StaticTexDiag
 // True when every descriptor-relevant hashed texture override is an
 // unconditional static replacement; gates the draw-path descriptor skip.
 bool DX12StaticTextureReplacementAllDescriptorOverridesStatic();

@@ -203,11 +203,17 @@ public:
 		UINT64 sourceRowPitch,
 		UINT64 sourceRowBytes,
 		UINT64 sourceRowCount,
-		uint32_t *hashOut)
+		uint32_t *hashOut,
+		uint32_t *dataHashOut = nullptr,
+		uint32_t *legacyDataHashOut = nullptr)
 	{
 		if (!hashOut)
 			return false;
 		*hashOut = 0;
+		if (dataHashOut)
+			*dataHashOut = 0;
+		if (legacyDataHashOut)
+			*legacyDataHashOut = 0;
 		if (!base || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D)
 			return false;
 		if (desc.Width > UINT_MAX)
@@ -220,25 +226,55 @@ public:
 		if (sourceRowCount < rowCount || sourceRowBytes < rowBytes || sourceRowPitch < rowBytes)
 			return false;
 
-		uint32_t hash = 0;
+		uint32_t dataHash = 0;
+		uint32_t legacyDataHash = 0;
 		const UINT64 totalBytes = static_cast<UINT64>(rowCount) * rowBytes;
+		const UINT arraySize = desc.DepthOrArraySize ? static_cast<UINT>(desc.DepthOrArraySize) : 1u;
+		const UINT64 legacyLength = static_cast<UINT64>(width) * desc.Height * arraySize;
+		const bool hasLegacyTruncation = legacyLength > 0 && legacyLength < totalBytes;
 		UINT64 byteBudget = totalBytes;
-		if (DX12GetTextureHashVersion() == 0) {
-			const UINT arraySize = desc.DepthOrArraySize ? static_cast<UINT>(desc.DepthOrArraySize) : 1u;
-			const UINT64 legacyLength = static_cast<UINT64>(width) * desc.Height * arraySize;
-			if (legacyLength > 0 && legacyLength < byteBudget)
-				byteBudget = legacyLength;
-		}
+		if (DX12GetTextureHashVersion() == 0 && hasLegacyTruncation)
+			byteBudget = legacyLength;
+		const bool trackLegacySeparately =
+			legacyDataHashOut != nullptr && DX12GetTextureHashVersion() != 0 && hasLegacyTruncation;
 		UINT64 remaining = byteBudget;
+		UINT64 legacyRemaining = legacyLength;
 		for (UINT row = 0; row < rowCount && remaining > 0; ++row) {
 			const uint8_t *src = base + static_cast<size_t>(row) * sourceRowPitch;
 			const size_t chunk = static_cast<size_t>((std::min)(remaining, rowBytes));
-			hash = crc32c_append(hash, src, chunk);
+			if (trackLegacySeparately && legacyRemaining > 0) {
+				const size_t legacyChunk = static_cast<size_t>((std::min)(legacyRemaining, static_cast<UINT64>(chunk)));
+				legacyDataHash = crc32c_append(legacyDataHash, src, legacyChunk);
+				legacyRemaining -= legacyChunk;
+			}
+			dataHash = crc32c_append(dataHash, src, chunk);
 			remaining -= chunk;
 		}
-		hash = Dx11StyleTexture2DDescHash(desc, hash);
+		if (dataHashOut)
+			*dataHashOut = dataHash;
+		if (legacyDataHashOut)
+			*legacyDataHashOut = trackLegacySeparately ? legacyDataHash : dataHash;
+		uint32_t hash = Dx11StyleTexture2DDescHash(desc, dataHash);
 		*hashOut = hash;
 		return true;
+	}
+
+	static uint32_t Dx11StyleTexture2DDescHashWithVariant(
+		const D3D12_RESOURCE_DESC &desc,
+		uint32_t dataHash,
+		DXGI_FORMAT overrideFormat,
+		D3D11_USAGE overrideUsage)
+	{
+		D3D11_TEXTURE2D_DESC dx11Desc = {};
+		if (!FillD3D11Texture2DDesc(desc, &dx11Desc))
+			return 0;
+		dx11Desc.Format = overrideFormat;
+		dx11Desc.Usage = overrideUsage;
+		AdjustForConstResolution(&dx11Desc.Width, &dx11Desc.Height);
+		return crc32c_append(
+			dataHash,
+			reinterpret_cast<const uint8_t*>(&dx11Desc),
+			sizeof(dx11Desc));
 	}
 
 	static bool Texture1DTopMipHashFromRows(
@@ -317,13 +353,19 @@ public:
 		UINT64 sourceSlicePitch,
 		UINT64 sourceRowBytes,
 		UINT64 sourceRowCount,
-		uint32_t *hashOut)
+		uint32_t *hashOut,
+		uint32_t *dataHashOut = nullptr,
+		uint32_t *legacyDataHashOut = nullptr)
 	{
+		if (dataHashOut)
+			*dataHashOut = 0;
+		if (legacyDataHashOut)
+			*legacyDataHashOut = 0;
 		switch (desc.Dimension) {
 		case D3D12_RESOURCE_DIMENSION_TEXTURE1D:
 			return Texture1DTopMipHashFromRows(desc, base, sourceRowBytes, hashOut);
 		case D3D12_RESOURCE_DIMENSION_TEXTURE2D:
-			return Texture2DTopMipHashFromRows(desc, base, sourceRowPitch, sourceRowBytes, sourceRowCount, hashOut);
+			return Texture2DTopMipHashFromRows(desc, base, sourceRowPitch, sourceRowBytes, sourceRowCount, hashOut, dataHashOut, legacyDataHashOut);
 		case D3D12_RESOURCE_DIMENSION_TEXTURE3D:
 			return Texture3DTopMipHashFromSlices(
 				desc, base, sourceRowPitch, sourceSlicePitch, sourceRowBytes, sourceRowCount, hashOut);

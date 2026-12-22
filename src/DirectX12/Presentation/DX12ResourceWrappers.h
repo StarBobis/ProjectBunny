@@ -270,9 +270,42 @@ namespace DX12WrapperDetail
 									const UINT64 slicePitch = SrcDepthPitch ? static_cast<UINT64>(SrcDepthPitch) :
 										rowPitch * rowCount;
 									uint32_t hash = 0;
+									uint32_t dataHash = 0;
+									uint32_t legacyDataHash = 0;
+									const bool wantDx11HashCompat =
+										desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+										(DX12HasStaticTextureReplacements() || DX12HasDynamicTextureOverrideHashes());
 									if (DX12TextureHashUtils::TextureTopMipHashFromLayout(
 										desc, static_cast<const uint8_t *>(pSrcData),
-										rowPitch, slicePitch, rowBytes, rowCount, &hash)) {
+										rowPitch, slicePitch, rowBytes, rowCount, &hash,
+										wantDx11HashCompat ? &dataHash : nullptr,
+										wantDx11HashCompat ? &legacyDataHash : nullptr)) {
+										if (wantDx11HashCompat && !DX12HasAnyTextureOverrideHash(hash)) {
+											const uint32_t dataHashes[2] = { legacyDataHash, dataHash };
+											const DXGI_FORMAT fmts[3] = {
+												desc.Format,
+												DX12TextureHashUtils::MakeSrgbFormat(desc.Format),
+												DX12TextureHashUtils::MakeUnormFormat(desc.Format)
+											};
+											const D3D11_USAGE usages[2] = { D3D11_USAGE_DEFAULT, D3D11_USAGE_IMMUTABLE };
+											bool matched = false;
+											for (uint32_t dh : dataHashes) {
+												if (!dh) continue;
+												for (DXGI_FORMAT f : fmts) {
+													for (D3D11_USAGE u : usages) {
+														const uint32_t vh = DX12TextureHashUtils::Dx11StyleTexture2DDescHashWithVariant(
+															desc, dh, f, u);
+														if (vh && DX12HasAnyTextureOverrideHash(vh)) {
+															hash = vh;
+															matched = true;
+															break;
+														}
+													}
+													if (matched) break;
+												}
+												if (matched) break;
+											}
+										}
 										DX12CacheTextureHash(mResource, hash, &desc, "write_to_subresource");
 									} else {
 										DX12InvalidateTextureHash(mResource);

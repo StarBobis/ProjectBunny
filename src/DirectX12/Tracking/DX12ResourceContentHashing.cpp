@@ -1307,6 +1307,8 @@ bool DX12HasActiveTextureHashConsumer()
 
 static void DX12InvalidateTextureHashUpToGeneration(ID3D12Resource *resource, UINT64 maxGeneration)
 {
+	DX12ForgetPendingStaticTextureSrvs(resource);
+	DX12ForgetPendingStripTextureCapture(resource);
 	if (!resource || !TextureHashRegistryLifetimeGuard::alive.load(std::memory_order_acquire) ||
 		!DX12HasAnyCachedTextureHashes())
 		return;
@@ -1376,6 +1378,7 @@ void DX12SetReadbackPending(ID3D12Resource *resource, bool texture, bool begin)
 	auto &counts = texture ? gPendingGpuTextureWrites : gPendingGpuBufferWrites;
 	AcquireSRWLockExclusive(&lock);
 	bool visibilityChanged = false;
+	uint32_t readyTextureHash = 0;
 	if (begin) {
 		visibilityChanged = counts[resource]++ == 0;
 	} else {
@@ -1383,6 +1386,11 @@ void DX12SetReadbackPending(ID3D12Resource *resource, bool texture, bool begin)
 		if (found != counts.end() && --found->second == 0) {
 			counts.erase(found);
 			visibilityChanged = true;
+			if (texture) {
+				const auto hit = gTextureHashByResource.find(resource);
+				if (hit != gTextureHashByResource.end())
+					readyTextureHash = hit->second.hash;
+			}
 		}
 	}
 	if (visibilityChanged) {
@@ -1397,6 +1405,8 @@ void DX12SetReadbackPending(ID3D12Resource *resource, bool texture, bool begin)
 		}
 	}
 	ReleaseSRWLockExclusive(&lock);
+	if (visibilityChanged && texture && readyTextureHash)
+		DX12NotifyStaticTextureHashReady(resource, readyTextureHash);
 }
 
 static bool TryAttachTextureHashReleaseTracker(
@@ -1437,6 +1447,7 @@ bool DX12CacheTextureHash(
 		contam.origHash = hash;
 	ReleaseSRWLockExclusive(&gTextureHashLock);
 	if (stored) {
+		DX12NotifyStaticTextureHashReady(resource, hash);
 		// Serialize tracker attachment per resource so an older generation's
 		// SetPrivateDataInterface cannot replace a newer tracker and trigger
 		// DX12InvalidateTextureHashUpToGeneration on the newer entry.
@@ -1533,6 +1544,7 @@ UINT64 DX12GetTextureMatchGeneration()
 
 void DX12InvalidateTextureHash(ID3D12Resource *resource)
 {
+	DX12ForgetPendingStripTextureCapture(resource);
 	if (!resource || !DX12HasAnyCachedTextureHashes())
 		return;
 	uint32_t erasedHash = 0;
@@ -2207,6 +2219,44 @@ uint32_t DX12HashIaBufferContentView(
 		s_cacheL2.erase(s_cacheL2.begin());
 	if (s_cacheL3Resolved.size() > MaxL3ResolvedEntries)
 		s_cacheL3Resolved.erase(s_cacheL3Resolved.begin());
+	return hash;
+}
+
+uint32_t DX12HashIaBufferCanonicalFallback(
+	UINT64 viewSize, UINT stride, UINT format, UINT slot)
+{
+	if (!viewSize)
+		return 0;
+	uint32_t hash = 0;
+	const uint32_t tag = MakeTrackerFourCC('D', 'X', 'I', 'A');
+	const D3D12_RESOURCE_DIMENSION dim = D3D12_RESOURCE_DIMENSION_BUFFER;
+	const UINT height = 1;
+	const UINT16 depthOrArraySize = 1;
+	const UINT16 mipLevels = 1;
+	const DXGI_FORMAT resFormat = DXGI_FORMAT_UNKNOWN;
+	const UINT sampleCount = 1;
+	const UINT sampleQuality = 0;
+	const D3D12_TEXTURE_LAYOUT layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+	const D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE;
+	const UINT heapType = 0;
+	const UINT64 resourceOffset = 0;
+	hash = HashBytes(hash, &tag, sizeof(tag));
+	hash = HashBytes(hash, &dim, sizeof(dim));
+	hash = HashBytes(hash, &viewSize, sizeof(viewSize));
+	hash = HashBytes(hash, &height, sizeof(height));
+	hash = HashBytes(hash, &depthOrArraySize, sizeof(depthOrArraySize));
+	hash = HashBytes(hash, &mipLevels, sizeof(mipLevels));
+	hash = HashBytes(hash, &resFormat, sizeof(resFormat));
+	hash = HashBytes(hash, &sampleCount, sizeof(sampleCount));
+	hash = HashBytes(hash, &sampleQuality, sizeof(sampleQuality));
+	hash = HashBytes(hash, &layout, sizeof(layout));
+	hash = HashBytes(hash, &flags, sizeof(flags));
+	hash = HashBytes(hash, &heapType, sizeof(heapType));
+	hash = HashBytes(hash, &resourceOffset, sizeof(resourceOffset));
+	hash = HashBytes(hash, &viewSize, sizeof(viewSize));
+	hash = HashBytes(hash, &stride, sizeof(stride));
+	hash = HashBytes(hash, &format, sizeof(format));
+	hash = HashBytes(hash, &slot, sizeof(slot));
 	return hash;
 }
 

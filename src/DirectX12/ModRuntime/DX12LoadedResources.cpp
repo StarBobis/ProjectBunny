@@ -1765,6 +1765,26 @@ bool DX12DrawTextureCaptureUtils::Save(const std::wstring &name, const std::shar
 	return true;
 }
 
+bool DX12HasStaticTextureReplacementHash(uint32_t originalHash)
+{
+	const auto table = LoadStaticTextureReplacementSnapshot();
+	return table && table->enabled && table->byHash.contains(originalHash);
+}
+
+bool DX12HasDynamicTextureOverrideHashes()
+{
+	const auto *snapshot = LoadCommandExecutionRuntimeSnapshot();
+	return snapshot && !snapshot->textureOverridesByHash.empty();
+}
+
+bool DX12HasAnyTextureOverrideHash(uint32_t originalHash)
+{
+	if (DX12HasStaticTextureReplacementHash(originalHash))
+		return true;
+	const auto *snapshot = LoadCommandExecutionRuntimeSnapshot();
+	return snapshot && snapshot->textureOverridesByHash.contains(originalHash);
+}
+
 std::shared_ptr<const DX12TextureView> DX12ResolveStaticTextureReplacementSrv(
 	ID3D12Device *device, uint32_t originalHash, const DescriptorRecord &source)
 {

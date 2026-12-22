@@ -3302,6 +3302,13 @@ public:
 			static_cast<uint32_t>(target.stage),
 			target.slot
 		};
+		const bool descriptorTarget =
+			target.kind == Bunny::CommandListTargetKind::ConstantBuffer ||
+			target.kind == Bunny::CommandListTargetKind::ShaderResource ||
+			target.kind == Bunny::CommandListTargetKind::UnorderedAccessView;
+		if (descriptorTarget)
+			observedDescriptorTarget = true;
+
 		auto cached = mTargetTextureOverrideCache.find(cacheKey);
 		if (cached != mTargetTextureOverrideCache.end()) {
 			if (matches)
@@ -3309,10 +3316,6 @@ public:
 			return !cached->second.empty();
 		}
 
-		const bool descriptorTarget =
-			target.kind == Bunny::CommandListTargetKind::ConstantBuffer ||
-			target.kind == Bunny::CommandListTargetKind::ShaderResource ||
-			target.kind == Bunny::CommandListTargetKind::UnorderedAccessView;
 		if (descriptorTarget) {
 			auto overridden = mShaderResourceOverrideBindingsByTarget.find(cacheKey);
 			auto descriptorCached = mGraphicsSrvTextureOverrideCache.find(cacheKey);

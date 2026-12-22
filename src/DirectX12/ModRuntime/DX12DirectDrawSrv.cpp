@@ -1821,6 +1821,24 @@ std::string DX12ModDirectDrawDiagJson(bool reset)
 	}
 	json += "]";
 	DX12AppendVramDiagJson(json);
+	{
+		const auto st = LoadStaticTextureReplacementSnapshot();
+		const size_t stCount = st ? st->byHash.size() : 0;
+		const bool stEnabled = st && st->enabled;
+		json += ",\"static_tex\":{";
+		json += "\"gate\":" + std::to_string(DX12HasStaticTextureReplacements() ? 1 : 0);
+		json += ",\"table_enabled\":" + std::to_string(stEnabled ? 1 : 0);
+		json += ",\"table_entries\":" + std::to_string(stCount);
+		json += ",\"cached_hashes\":" + std::to_string(gDX12CachedTextureHashCount.load(std::memory_order_relaxed));
+		json += ",\"srv_recorded\":" + std::to_string(DX12StaticTexDiag::totalSrvRecorded.load(std::memory_order_relaxed));
+		json += ",\"readback_alloc_mb\":" + std::to_string(DX12StaticTexDiag::readbackAllocBytes.load(std::memory_order_relaxed) >> 20);
+		json += ",\"notify_matches\":" + std::to_string(DX12StaticTexDiag::notifyHashMatches.load(std::memory_order_relaxed));
+		json += ",\"notify_pending_srvs\":" + std::to_string(DX12StaticTexDiag::notifyPendingSrvEntries.load(std::memory_order_relaxed));
+		json += ",\"srv_rewrites\":" + std::to_string(DX12StaticTexDiag::srvRewritesApplied.load(std::memory_order_relaxed));
+		json += ",\"dyn_matches\":" + std::to_string(DX12StaticTexDiag::dynHashMatches.load(std::memory_order_relaxed));
+		json += ",\"pending_strips\":" + std::to_string(DX12StaticTexDiag::pendingStripsActive.load(std::memory_order_relaxed));
+		json += "}";
+	}
 	json += "}";
 	return json;
 }

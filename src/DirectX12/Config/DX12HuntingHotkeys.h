@@ -584,6 +584,12 @@ public:
 		return current.optimizeHotkeyDispatch;
 	}
 
+	bool ChecksForegroundWindow()
+	{
+		std::lock_guard lock(mutex);
+		return current.checkWindow;
+	}
+
 	const wchar_t *InputStatus()
 	{
 		std::lock_guard lock(mutex);

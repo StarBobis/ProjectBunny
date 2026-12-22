@@ -794,7 +794,7 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 				GetCurrentThreadId(), device, *swapChain,
 				wrapped ? "wrapped" : (wrappedQueue ? "wrap_failed" : "native_passthrough"),
 				wrapped ? "active" : "unavailable_on_this_swapchain");
-			if (!wrappedQueue) {
+			if (!wrappedQueue && !DXGIHookState::IsNativeSwapChainHookBypassed()) {
 				DX12_LOG_FLUSH("DX12BootstrapWarning",
 					"reason=unwrapped_swapchain_queue,action=load_proxy_before_device_creation,"
 					"note=DLL_loaded_does_not_mean_D3D12_device_intercepted");
@@ -848,7 +848,11 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 				}
 				ApplyDeviceForceDisplayMode(&localDesc.BufferDesc);
 			}
-			HRESULT hr = mFactory->CreateSwapChain(DX12Wrapper::Unwrap(pDevice), activeDesc, ppSwapChain);
+			HRESULT hr = E_FAIL;
+			{
+				DXGIHookState::NativeSwapChainBypassScope bypass;
+				hr = mFactory->CreateSwapChain(DX12Wrapper::Unwrap(pDevice), activeDesc, ppSwapChain);
+			}
 			if (SUCCEEDED(hr)) {
 				WrapCreatedSwapChain(pDevice, __uuidof(IDXGISwapChain), reinterpret_cast<void**>(ppSwapChain));
 				if (ppSwapChain && *ppSwapChain)
@@ -981,9 +985,12 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 					activeFsDesc = &localFsDesc;
 				}
 			}
-			hr = factory2->CreateSwapChainForHwnd(
-				DX12Wrapper::Unwrap(pDevice), hWnd, activeDesc1, activeFsDesc,
-				reinterpret_cast<IDXGIOutput*>(DX12Wrapper::Unwrap(pRestrictToOutput)), ppSwapChain);
+			{
+				DXGIHookState::NativeSwapChainBypassScope bypass;
+				hr = factory2->CreateSwapChainForHwnd(
+					DX12Wrapper::Unwrap(pDevice), hWnd, activeDesc1, activeFsDesc,
+					reinterpret_cast<IDXGIOutput*>(DX12Wrapper::Unwrap(pRestrictToOutput)), ppSwapChain);
+			}
 			DX12MarkStage("swapchain_create_leave");
 			DX12_LOG_FLUSH("DX12SwapChainCreate",
 				"\"event\":\"result\",\"api\":\"CreateSwapChainForHwnd\",\"hwnd\":\"%p\",\"hr\":\"0x%lx\",\"swapchain\":\"%p\"",
@@ -1019,9 +1026,12 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 				if (DX12DeviceConfig::Height() > 0)
 					localDesc1.Height = static_cast<UINT>(DX12DeviceConfig::Height());
 			}
-			hr = factory2->CreateSwapChainForCoreWindow(
-				DX12Wrapper::Unwrap(pDevice), pWindow, activeDesc1,
-				reinterpret_cast<IDXGIOutput*>(DX12Wrapper::Unwrap(pRestrictToOutput)), ppSwapChain);
+			{
+				DXGIHookState::NativeSwapChainBypassScope bypass;
+				hr = factory2->CreateSwapChainForCoreWindow(
+					DX12Wrapper::Unwrap(pDevice), pWindow, activeDesc1,
+					reinterpret_cast<IDXGIOutput*>(DX12Wrapper::Unwrap(pRestrictToOutput)), ppSwapChain);
+			}
 			if (SUCCEEDED(hr))
 				WrapCreatedSwapChain(pDevice, __uuidof(IDXGISwapChain1), reinterpret_cast<void**>(ppSwapChain));
 			factory2->Release();
@@ -1120,9 +1130,12 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 				if (DX12DeviceConfig::Height() > 0)
 					localDesc1.Height = static_cast<UINT>(DX12DeviceConfig::Height());
 			}
-			hr = factory2->CreateSwapChainForComposition(
-				DX12Wrapper::Unwrap(pDevice), activeDesc1,
-				reinterpret_cast<IDXGIOutput*>(DX12Wrapper::Unwrap(pRestrictToOutput)), ppSwapChain);
+			{
+				DXGIHookState::NativeSwapChainBypassScope bypass;
+				hr = factory2->CreateSwapChainForComposition(
+					DX12Wrapper::Unwrap(pDevice), activeDesc1,
+					reinterpret_cast<IDXGIOutput*>(DX12Wrapper::Unwrap(pRestrictToOutput)), ppSwapChain);
+			}
 			if (SUCCEEDED(hr))
 				WrapCreatedSwapChain(pDevice, __uuidof(IDXGISwapChain1), reinterpret_cast<void**>(ppSwapChain));
 			factory2->Release();

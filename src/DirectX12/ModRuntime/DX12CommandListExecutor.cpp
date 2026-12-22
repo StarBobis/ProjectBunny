@@ -776,8 +776,10 @@ void DX12FreezeWatchdog::Report(LONG present, ULONGLONG stalledMs)
 		overlayLock,
 		ProbeSrwLock(&gDescriptorLock),
 		ProbeSrwLock(&DX12WrapperDetail::gWrapperLock));
-	if (stalledMs >= kStackCaptureAfterStallMs &&
-	    InterlockedCompareExchange(&sStacksCaptured, 1, 0) == 0)
+	if ((stalledMs >= kStackCaptureAfterStallMs &&
+	     InterlockedCompareExchange(&sStacksCaptured, 1, 0) == 0) ||
+	    (stalledMs >= 6000 &&
+	     InterlockedCompareExchange(&sStacksCaptured, 2, 1) == 1))
 		CaptureThreadStacks();
 }
 
@@ -4022,9 +4024,13 @@ void DX12ModCaptureFrameKeyboard(std::optional<DX12FrameInput> &input, bool (*re
 void DX12ModProcessIdleFrameKeys(IDXGISwapChain *swapChain, const std::optional<DX12FrameInput> &input)
 {
 	DX12UploadChannelDrainCompleted();
-	if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModKeys) ||
-		!DX12RuntimeState::IsModsMasterEnabled())
+	if (!DX12RuntimeState::IsModsMasterEnabled())
 		return;
+	if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModKeys)) {
+		if (MigotoCommandVmUtils::PersistDirty())
+			DX12UserConfigSave::TickAutosave();
+		return;
+	}
 	if (gHasKeyBindings.load(std::memory_order_acquire) || DX12ModHasPresets())
 		DX12VmFrameVariablesUtils::UpdateForSwapChain(swapChain);
 	else if (!MigotoCommandVmUtils::PersistDirty())
@@ -4035,9 +4041,13 @@ void DX12ModProcessIdleFrameKeys(IDXGISwapChain *swapChain, const std::optional<
 void ProcessDx12KeyBindingsForFrame(IDXGISwapChain *swapChain, const std::optional<DX12FrameInput> &input)
 {
 	DX12UploadChannelDrainCompleted();
-	if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModKeys) ||
-		!DX12RuntimeState::IsModsMasterEnabled())
+	if (!DX12RuntimeState::IsModsMasterEnabled())
 		return;
+	if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModKeys)) {
+		if (MigotoCommandVmUtils::PersistDirty())
+			DX12UserConfigSave::TickAutosave();
+		return;
+	}
 #if DX12_TIMING_BUILD
 	// Register the key diagnostics sink lazily on the first frame so it is
 	// armed after the log file is already open.
