@@ -12,6 +12,8 @@ using Microsoft::WRL::ComPtr;
 using Parts = std::map<UINT32, ComPtr<IDxcBlob>>;
 
 constexpr UINT32 kPartPsv0 = DXC_FOURCC('P', 'S', 'V', '0');
+constexpr UINT32 kPartDebugName = DXC_FOURCC('I', 'L', 'D', 'N');
+constexpr UINT32 kPartDebugInfo = DXC_FOURCC('I', 'L', 'D', 'B');
 constexpr uint32_t kPsvResTypeSrvTyped = 3u;
 constexpr uint32_t kPsvResKindTexture1D = 1u;
 constexpr uint32_t kPsvResKindTypedBuffer = 10u;
@@ -68,7 +70,8 @@ bool ReadParts(IDxcContainerReflection *reflection, IDxcBlob *container, Parts &
 
 bool RegeneratedPart(UINT32 kind)
 {
-	return kind == DXC_PART_DXIL || kind == DXC_PART_REFLECTION_DATA || kind == DXC_PART_SHADER_HASH;
+	return kind == DXC_PART_DXIL || kind == DXC_PART_REFLECTION_DATA || kind == DXC_PART_SHADER_HASH ||
+		kind == kPartDebugName || kind == kPartDebugInfo;
 }
 
 std::string_view MetadataBlock(std::string_view listing)
