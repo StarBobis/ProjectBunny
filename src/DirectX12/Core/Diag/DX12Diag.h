@@ -2422,6 +2422,7 @@ inline UINT DX12DiagProf::BuildRankedRows(
 
 #define DX12_LOG(func, ...)             do { if (DX12DiagLog::CanEmit(migoto::LogVerbosity::INFO)) DX12DiagLog::Fields(func, __VA_ARGS__); } while (0)
 #define DX12_LOG_WARNING(func, ...)     do { if (DX12DiagLog::CanEmit(migoto::LogVerbosity::WARNING)) DX12DiagLog::Fields(func, __VA_ARGS__); } while (0)
+#define DX12_LOG_WARNING_FLUSH(func, ...) do { if (DX12DiagLog::CanEmit(migoto::LogVerbosity::WARNING)) DX12DiagLog::FieldsFlush(func, __VA_ARGS__); } while (0)
 #define DX12_LOG_DEBUG(func, ...)       do { if (DX12DiagLog::CanEmit(migoto::LogVerbosity::DEBUG)) DX12DiagLog::Fields(func, __VA_ARGS__); } while (0)
 #define DX12_LOG_FLUSH(func, ...)       do { if (DX12DiagLog::CanEmit(migoto::LogVerbosity::INFO)) DX12DiagLog::FieldsFlush(func, __VA_ARGS__); } while (0)
 #define DX12_LOG_FLUSH_DEBUG(func, ...) do { if (DX12DiagLog::CanEmit(migoto::LogVerbosity::DEBUG)) DX12DiagLog::FieldsFlush(func, __VA_ARGS__); } while (0)

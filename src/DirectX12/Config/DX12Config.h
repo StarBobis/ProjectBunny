@@ -4154,6 +4154,8 @@ public:
 	std::wstring nativePreSkinOutputResource;
 	uint32_t nativePaletteSrvSlot = 2;
 	uint32_t nativePaletteSrvSpace = 0;
+	uint32_t preSkinMatchCsBoneCount = 0;
+	bool hasPreSkinMatchCsBoneCount = false;
 	// Unconditional replacement resource for "this = X" written at the top
 	// level of the section (fast path). "this =" lines nested inside if/else
 	// never land here: they are branch-dependent, so the parser records them
@@ -4840,6 +4842,14 @@ inline void MigotoTextureOverrideParser::ParseSections(
 			}
 			if (key == L"cs_palette_srv_space") {
 				MigotoTextureOverrideParserText::ParseUInt(entry.value, &config.nativePaletteSrvSpace);
+				continue;
+			}
+			if (key == L"match_cs_bone_count") {
+				uint32_t value = 0;
+				if (MigotoTextureOverrideParserText::ParseUInt(entry.value, &value) && value > 0) {
+					config.preSkinMatchCsBoneCount = value;
+					config.hasPreSkinMatchCsBoneCount = true;
+				}
 				continue;
 			}
 

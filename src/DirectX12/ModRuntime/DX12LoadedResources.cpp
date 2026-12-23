@@ -1082,9 +1082,17 @@ std::atomic<bool> gHasEvictableFileTextures{false};
 std::atomic<UINT64> gLastEvictCheckPresent{0};
 
 constexpr UINT64 kVramEvictCheckIntervalPresents = 60ull;
-constexpr UINT64 kVramEvictNormalIdlePresents = 900ull;
-constexpr UINT64 kVramEvictPressureIdlePresents = 180ull;
-constexpr UINT64 kVramEvictableSoftCapBytes = 1536ull * 1024ull * 1024ull; // 1.5 GiB
+constexpr UINT64 kVramEvictNormalIdleMs = 60000ull; // 60 seconds when not under VRAM pressure
+constexpr UINT64 kVramEvictPressureIdlePresents = 300ull; // 300 frames when under VRAM pressure
+constexpr UINT64 kVramEvictableSoftCapBytes = 2560ull * 1024ull * 1024ull; // 2.5 GiB
+
+std::unordered_map<std::wstring, std::pair<UINT64, UINT64>> gEvictLastActiveState;
+std::atomic<UINT64> gVramEvictTestClockOffsetMs{0};
+
+inline UINT64 CurrentVramEvictTickMs() noexcept
+{
+	return GetTickCount64() + gVramEvictTestClockOffsetMs.load(std::memory_order_relaxed);
+}
 
 std::atomic<UINT64> gVramDiagEvictRuns{0};
 std::atomic<UINT64> gVramDiagEvictTotalCount{0};
@@ -1123,6 +1131,7 @@ struct EvictCandidate {
 	std::wstring key;
 	UINT64 lastUsedPresent = 0;
 	UINT64 idlePresents = 0;
+	UINT64 idleMs = 0;
 	UINT64 estimatedVramBytes = 0;
 };
 
@@ -2247,6 +2256,7 @@ void ReleaseLoadedResourcesLocked()
 	sHasRetiredLoadedResources.store(true, std::memory_order_relaxed);
 	gLoadedResourcesEraseEpoch.fetch_add(1, std::memory_order_release);
 	gHasEvictableFileTextures.store(false, std::memory_order_release);
+	gEvictLastActiveState.clear();
 }
 
 UINT64 DX12VramEvictionVersion()
@@ -2259,9 +2269,14 @@ void DX12BumpVramEvictionVersion()
 	gVramEvictionVersion.fetch_add(1, std::memory_order_release);
 }
 
+void DX12AdvanceVramEvictTestClockMs(UINT64 deltaMs)
+{
+	gVramEvictTestClockOffsetMs.fetch_add(deltaMs, std::memory_order_relaxed);
+}
+
 
 static void EvictIdleLoadedResourcesLocked(
-	UINT64 currentPresent, bool memPressure, UINT64 memBytesToFree, bool *outUnderPressure)
+	UINT64 currentPresent, UINT64 currentTickMs, bool memPressure, UINT64 memBytesToFree, bool *outUnderPressure)
 {
 	// Count <captured> aliases per primaryTextureView and track each alias's latest
 	// usage so we never evict a file texture that is still pinned externally (e.g.,
@@ -2315,11 +2330,19 @@ static void EvictIdleLoadedResourcesLocked(
 			if (staticView.use_count() > 1)
 				externallyPinned = true;
 		}
-		if (externallyPinned)
+		if (externallyPinned) {
+			gEvictLastActiveState[key] = {lastUsed, currentTickMs};
 			continue;
+		}
+		auto activeIt = gEvictLastActiveState.find(key);
+		if (activeIt == gEvictLastActiveState.end() || lastUsed > activeIt->second.first) {
+			gEvictLastActiveState[key] = {lastUsed, currentTickMs};
+			activeIt = gEvictLastActiveState.find(key);
+		}
+		const UINT64 idleMs = currentTickMs >= activeIt->second.second ? (currentTickMs - activeIt->second.second) : 0ull;
 		const UINT64 idlePresents = currentPresent >= lastUsed ? (currentPresent - lastUsed) : 0ull;
-		if (idlePresents >= kVramEvictPressureIdlePresents)
-			candidates.push_back({key, lastUsed, idlePresents, rec.estimatedVramBytes});
+		if (idlePresents >= kVramEvictPressureIdlePresents || idleMs >= kVramEvictNormalIdleMs)
+			candidates.push_back({key, lastUsed, idlePresents, idleMs, rec.estimatedVramBytes});
 	}
 	const bool softCapExceeded = totalEvictableBytes > kVramEvictableSoftCapBytes;
 	const bool underPressure = memPressure || softCapExceeded;
@@ -2340,7 +2363,7 @@ static void EvictIdleLoadedResourcesLocked(
 	const UINT64 softCapExcess = softCapExceeded ? (totalEvictableBytes - kVramEvictableSoftCapBytes) : 0ull;
 	const UINT64 pressureTargetBytes = (std::max)(memBytesToFree, softCapExcess);
 	for (const auto &cand : candidates) {
-		const bool expiredNormal = cand.idlePresents >= kVramEvictNormalIdlePresents;
+		const bool expiredNormal = cand.idleMs >= kVramEvictNormalIdleMs;
 		const bool neededForPressure = underPressure &&
 			cand.idlePresents >= kVramEvictPressureIdlePresents &&
 			((memPressure && memBytesToFree == 0) || evictedBytes < pressureTargetBytes);
@@ -2367,6 +2390,7 @@ static void EvictIdleLoadedResourcesLocked(
 	for (const EvictCandidate *cand : toEvict) {
 		auto node = gLoadedResources.extract(cand->key);
 		if (!node.empty()) {
+			gEvictLastActiveState.erase(cand->key);
 			if (node.mapped().drawSrvTextureResource)
 				evictedFileResources.insert(node.mapped().drawSrvTextureResource);
 			retired.resources->insert(std::move(node));
@@ -2476,7 +2500,7 @@ void RetireExpiredLoadedResources()
 			}
 		}
 		if (TryAcquireSRWLockExclusive(&gModLock)) {
-			EvictIdleLoadedResourcesLocked(currentPresent, memPressure, memBytesToFree, &underPressure);
+			EvictIdleLoadedResourcesLocked(currentPresent, CurrentVramEvictTickMs(), memPressure, memBytesToFree, &underPressure);
 			ReleaseSRWLockExclusive(&gModLock);
 		}
 	}

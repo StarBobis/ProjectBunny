@@ -5454,7 +5454,7 @@ bool DX12ModRuntimeLoad(
 	DX12ConfigureNativePaletteTracking(nativePaletteTracking &&
 		DX12StageGates::Enabled(DX12StageGates::Gate::ModPreskinProbe), gpuPaletteHistory);
 
-	DX12_LOG("DX12ModRuntime",
+	DX12_LOG_WARNING_FLUSH("DX12ModRuntime",
 		"\"status\":\"loaded\",\"path\":\"%S\",\"iniFiles\":%zu,\"errors\":%zu,\"warnings\":%zu,\"shaderOverrides\":%zu,\"shaderRegexes\":%zu,\"textureOverrides\":%zu,\"resources\":%zu,\"commandLists\":%zu,\"activeShaderOverrides\":%s,\"activeTextureOverrides\":%s,\"shaderTriggeredTextureOverrides\":%s,\"descriptorTextureOverrideTriggers\":%s,\"preSkinCandidates\":%s,\"preSkinProbeEnabled\":%s,\"presentRuntimeEffect\":%s,\"shaderFixes\":\"%S\",\"generation\":%llu",
 		configPath ? configPath : L"", iniLoad.loadedFiles.size(), iniLoad.errors.size(), iniLoad.warnings.size(),
 		loadedShaderOverrideCount, loadedShaderRegexCount, loadedTextureOverrideCount, loadedResourceCount, loadedCommandListCount,
@@ -5471,13 +5471,21 @@ bool DX12ModRuntimeLoad(
 		DX12_LOG("DX12ModRuntimeIni",
 			"\"status\":\"loaded\",\"path\":\"%S\"", loadedFile.c_str());
 	}
+	size_t loggedIniErrors = 0;
 	for (const std::wstring &error : iniLoad.errors) {
-		DX12_LOG("DX12ModRuntimeIni",
-			"\"status\":\"error\",\"message\":\"%S\"", error.c_str());
+		if (loggedIniErrors < 20 || DX12DiagLog::CanEmit(migoto::LogVerbosity::INFO)) {
+			DX12_LOG_WARNING_FLUSH("DX12ModRuntimeIni",
+				"\"status\":\"error\",\"message\":\"%S\"", error.c_str());
+		}
+		++loggedIniErrors;
 	}
+	size_t loggedIniWarnings = 0;
 	for (const std::wstring &warning : iniLoad.warnings) {
-		DX12_LOG("DX12ModRuntimeIni",
-			"\"status\":\"warning\",\"message\":\"%S\"", warning.c_str());
+		if (loggedIniWarnings < 20 || DX12DiagLog::CanEmit(migoto::LogVerbosity::INFO)) {
+			DX12_LOG_WARNING_FLUSH("DX12ModRuntimeIni",
+				"\"status\":\"warning\",\"message\":\"%S\"", warning.c_str());
+		}
+		++loggedIniWarnings;
 	}
 	for (const DX12VertexLimitRaiseConfig &vlr : loadedVertexLimitRaiseConfigs) {
 		DX12_LOG("DX12VertexLimitRaiseConfig",

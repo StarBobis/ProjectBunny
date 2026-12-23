@@ -789,13 +789,13 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 			if (wrappedQueue)
 				DX12SwapChainQueues::Bind(static_cast<IDXGISwapChain*>(*swapChain), 0, DX12Wrapper::Unwrap(device));
 			const bool wrapped = wrappedQueue && DX12Wrapper::WrapDXGISwapChainResult(riid, swapChain);
-			DX12_LOG_FLUSH("DX12SwapChainBoundary",
+			DX12_LOG_WARNING_FLUSH("DX12SwapChainBoundary",
 				"threadId=%lu,queue=%p,swapchain=%p,mode=%s,modInterception=%s",
 				GetCurrentThreadId(), device, *swapChain,
 				wrapped ? "wrapped" : (wrappedQueue ? "wrap_failed" : "native_passthrough"),
 				wrapped ? "active" : "unavailable_on_this_swapchain");
 			if (!wrappedQueue && !DXGIHookState::IsNativeSwapChainHookBypassed()) {
-				DX12_LOG_FLUSH("DX12BootstrapWarning",
+				DX12_LOG_WARNING_FLUSH("DX12BootstrapWarning",
 					"reason=unwrapped_swapchain_queue,action=load_proxy_before_device_creation,"
 					"note=DLL_loaded_does_not_mean_D3D12_device_intercepted");
 			}
@@ -992,7 +992,7 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 					reinterpret_cast<IDXGIOutput*>(DX12Wrapper::Unwrap(pRestrictToOutput)), ppSwapChain);
 			}
 			DX12MarkStage("swapchain_create_leave");
-			DX12_LOG_FLUSH("DX12SwapChainCreate",
+			DX12_LOG_WARNING_FLUSH("DX12SwapChainCreate",
 				"\"event\":\"result\",\"api\":\"CreateSwapChainForHwnd\",\"hwnd\":\"%p\",\"hr\":\"0x%lx\",\"swapchain\":\"%p\"",
 				hWnd, hr, SUCCEEDED(hr) && ppSwapChain ? *ppSwapChain : nullptr);
 			if (SUCCEEDED(hr)) {

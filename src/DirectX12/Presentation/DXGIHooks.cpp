@@ -101,7 +101,7 @@ namespace
 			return;
 		DX12SwapChainQueues::Bind(static_cast<IDXGISwapChain*>(*swapChain), 0, unwrappedDevice);
 		const bool wrapped = DX12Wrapper::WrapDXGISwapChainResult(riid, swapChain);
-		DX12_LOG_FLUSH("DX12SwapChainBoundary",
+		DX12_LOG_WARNING_FLUSH("DX12SwapChainBoundary",
 			"threadId=%lu,api=%s,queue=%p,nativeQueue=%p,swapchain=%p,mode=%s,modInterception=%s",
 			GetCurrentThreadId(),
 			apiName ? apiName : "native",
@@ -152,7 +152,7 @@ namespace
 				return;
 			}
 			const DWORD status = DX12HookRegistry::HookFunction(original, target, hook, name);
-			DX12_LOG_FLUSH("DXGINativeFactoryHooks",
+			DX12_LOG_WARNING_FLUSH("DXGINativeFactoryHooks",
 				"event=hook_vtable_slot,name=%s,owner=%s,target=%p,status=0x%lx",
 				name, ownerName, target, static_cast<unsigned long>(status));
 		};
@@ -206,7 +206,7 @@ HRESULT STDMETHODCALLTYPE DXGIHookCallbacks::HookedNativeCreateSwapChain(
 		pDesc ? pDesc->Flags : 0);
 	const HRESULT hr = DXGIHookState::OrigNativeCreateSwapChain(self, unwrappedDevice, pDesc, ppSwapChain);
 	DX12MarkStage("native_swapchain_create_leave");
-	DX12_LOG_FLUSH("DX12SwapChainCreate",
+	DX12_LOG_WARNING_FLUSH("DX12SwapChainCreate",
 		"event=result,api=NativeCreateSwapChain,threadId=%lu,hr=0x%lx,swapchain=%p",
 		GetCurrentThreadId(), static_cast<unsigned long>(hr),
 		(SUCCEEDED(hr) && ppSwapChain) ? *ppSwapChain : nullptr);
@@ -252,7 +252,7 @@ HRESULT STDMETHODCALLTYPE DXGIHookCallbacks::HookedNativeCreateSwapChainForHwnd(
 	const HRESULT hr = DXGIHookState::OrigNativeCreateSwapChainForHwnd(
 		self, unwrappedDevice, hWnd, pDesc, pFullscreenDesc, unwrappedOutput, ppSwapChain);
 	DX12MarkStage("native_swapchain_hwnd_leave");
-	DX12_LOG_FLUSH("DX12SwapChainCreate",
+	DX12_LOG_WARNING_FLUSH("DX12SwapChainCreate",
 		"event=result,api=NativeCreateSwapChainForHwnd,threadId=%lu,hwnd=%p,hr=0x%lx,swapchain=%p",
 		GetCurrentThreadId(), hWnd, static_cast<unsigned long>(hr),
 		(SUCCEEDED(hr) && ppSwapChain) ? *ppSwapChain : nullptr);

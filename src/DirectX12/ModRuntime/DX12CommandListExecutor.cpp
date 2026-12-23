@@ -2111,9 +2111,14 @@ bool DX12PresentOverlayCompose(IDXGISwapChain *swapChain,
 				DX12MarkStage("overlay_channel_submit");
 				DX12UploadChannelWaitOnQueue(queue);
 				submitted = channel->Submit(queue);
-				if (submitted)
+				if (submitted) {
+					ID3D12CommandList *submittedList = commandList;
+					DX12ModNotifyCommandListsSubmitted(queue, 1, &submittedList);
 					for (const auto *command : submittedSignals)
 						command->Run();
+				} else {
+					DX12ModForgetPendingPreSkinSubmissionsForCommandList(commandList);
+				}
 				// Only the text overlay owns a fence, and only its own draw
 				// reads the vertex slot: tag it after the submission that
 				// actually recorded that draw. The tag has to describe the
@@ -2122,6 +2127,7 @@ bool DX12PresentOverlayCompose(IDXGISwapChain *swapChain,
 					DX12NativeOverlayOnSubmitted(swapChain, queue);
 			} else {
 				commandList->Close();
+				DX12ModForgetPendingPreSkinSubmissionsForCommandList(commandList);
 			}
 		}
 	}
@@ -5170,9 +5176,11 @@ bool DX12ImmediatePresentGpuRunner::Flush(bool waitForGpu)
 		submitted = mChannel->Submit(mQueue.Get());
 		if (submitted) {
 			ID3D12CommandList *submittedList = mList;
-			DX12NotifyLoadedUavWritesSubmitted(1, &submittedList);
+			DX12ModNotifyCommandListsSubmitted(mQueue.Get(), 1, &submittedList);
 			if (waitForGpu)
 				mChannel->WaitForLastSubmit();
+		} else {
+			DX12ModForgetPendingPreSkinSubmissionsForCommandList(mList);
 		}
 	}
 	mExecutor.reset();
