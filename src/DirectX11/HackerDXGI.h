@@ -1,6 +1,6 @@
 #pragma once
 
-#include <dxgi1_4.h>
+#include <dxgi1_5.h>
 
 #include "HackerDevice.h"
 #include "HackerContext.h"
@@ -18,7 +18,7 @@ class Overlay;
 void InstallSetWindowPosHook();
 
 // -----------------------------------------------------------------------------
-class HackerSwapChain : public IDXGISwapChain3
+class HackerSwapChain : public IDXGISwapChain4
 {
 protected:
 	IDXGISwapChain1 *mOrigSwapChain1;
@@ -199,6 +199,12 @@ public:
 	HRESULT STDMETHODCALLTYPE SetColorSpace1(DXGI_COLOR_SPACE_TYPE colorSpace) override;
 	HRESULT STDMETHODCALLTYPE ResizeBuffers1(UINT count, UINT width, UINT height, DXGI_FORMAT format,
 		UINT flags, const UINT *nodeMasks, IUnknown *const *queues) override;
+
+	/** IDXGISwapChain4 **/
+	HRESULT STDMETHODCALLTYPE SetHDRMetaData(
+		_In_ DXGI_HDR_METADATA_TYPE Type,
+		_In_ UINT Size,
+		_In_reads_opt_(Size) void *pMetaData) override;
 };
 
 

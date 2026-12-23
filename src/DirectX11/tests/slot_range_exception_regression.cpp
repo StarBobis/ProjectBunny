@@ -18,8 +18,27 @@ class ThrowingRangeContext final : public HackerContext {
     int outer_indent_ = 0;
     bool nested_ = false;
 public:
+    static void ObserveLog(HackerContext* self, const char*, va_list)
+    {
+        auto* ctx = static_cast<ThrowingRangeContext*>(self);
+        if (!ctx->throw_on_) return;
+        if (ctx->state_.extra_indent <= ctx->outer_indent_) {
+            ctx->nested_ = false;
+            return;
+        }
+        if (ctx->nested_) return;
+        ctx->nested_ = true;
+        if (++ctx->nested_elements_ == ctx->throw_on_) {
+            ctx->throw_on_ = 0; // Recovery runs through the same command/context.
+            throw RangeLogFailure();
+        }
+    }
+
     ThrowingRangeContext(ID3D11Device1* device, ID3D11DeviceContext1* context, CommandListState& state)
-        : HackerContext(device, context), state_(state) {}
+        : HackerContext(device, context), state_(state)
+    {
+        mFrameAnalysisLogObserver = &ObserveLog;
+    }
 
     void Arm(unsigned element)
     {
@@ -29,21 +48,6 @@ public:
         nested_ = false;
     }
     unsigned NestedElements() const { return nested_elements_; }
-
-    void FrameAnalysisLog(char*, ...) override
-    {
-        if (!throw_on_) return;
-        if (state_.extra_indent <= outer_indent_) {
-            nested_ = false;
-            return;
-        }
-        if (nested_) return;
-        nested_ = true;
-        if (++nested_elements_ == throw_on_) {
-            throw_on_ = 0; // Recovery runs through the same command/context.
-            throw RangeLogFailure();
-        }
-    }
 };
 
 class ExceptionDevice final : public BatchDevice {

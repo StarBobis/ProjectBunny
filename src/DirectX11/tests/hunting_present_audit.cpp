@@ -152,7 +152,11 @@ static void exercise_versioned_swap_chain()
     require_batch(SUCCEEDED(wrapper.As(&base_identity)) && SUCCEEDED(three.As(&extended_identity)) &&
         base_identity.Get() == extended_identity.Get(), "all wrapped versions share COM identity");
     ComPtr<IDXGISwapChain4> four;
-    require_batch(wrapper.As(&four) == E_NOINTERFACE && !four, "preserve swap chain 4 compatibility policy");
+    ComPtr<IUnknown> four_identity;
+    require_batch(SUCCEEDED(wrapper.As(&four)) && SUCCEEDED(four.As(&four_identity)) &&
+        four_identity.Get() == base_identity.Get(), "swap chain 4 retains wrapper COM identity");
+    four_identity.Reset();
+    four.Reset();
     UINT width = 0, height = 0, support = 0;
     require_batch(SUCCEEDED(two->SetSourceSize(32, 32)) && SUCCEEDED(two->GetSourceSize(&width, &height)) &&
         width == 32 && height == 32, "swap chain 2 forwards source size");

@@ -70,15 +70,16 @@ Bytes png_image(bool srgb = false, bool late_srgb = false, bool profile = false)
 class RangeContext final : public HackerContext {
 public:
     std::string captured;
-    RangeContext(ID3D11Device1* device, ID3D11DeviceContext1* context) : HackerContext(device, context) {}
-    void FrameAnalysisLog(char* format, ...) override
+    static void ObserveLog(HackerContext* self, const char* format, va_list arguments)
     {
         char buffer[4096];
-        va_list arguments;
-        va_start(arguments, format);
         const int length = vsnprintf(buffer, sizeof(buffer), format, arguments);
-        va_end(arguments);
-        if (length > 0) captured.append(buffer, (std::min)(static_cast<size_t>(length), sizeof(buffer) - 1));
+        if (length > 0)
+            static_cast<RangeContext*>(self)->captured.append(buffer, (std::min)(static_cast<size_t>(length), sizeof(buffer) - 1));
+    }
+    RangeContext(ID3D11Device1* device, ID3D11DeviceContext1* context) : HackerContext(device, context)
+    {
+        mFrameAnalysisLogObserver = &ObserveLog;
     }
 };
 

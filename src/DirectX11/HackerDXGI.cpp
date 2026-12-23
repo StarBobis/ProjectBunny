@@ -318,8 +318,6 @@ STDMETHODIMP HackerSwapChain::QueryInterface(REFIID riid, void **ppvObject)
 	if (!ppvObject)
 		return E_POINTER;
 	*ppvObject = nullptr;
-	if (riid == __uuidof(IDXGISwapChain4))
-		return E_NOINTERFACE;
 
 	// The native query also gates versions unavailable on older DXGI runtimes.
 	HRESULT hr = mOrigSwapChain1->QueryInterface(riid, ppvObject);
@@ -329,12 +327,12 @@ STDMETHODIMP HackerSwapChain::QueryInterface(REFIID riid, void **ppvObject)
 	if (riid == __uuidof(IUnknown) || riid == __uuidof(IDXGIObject) ||
 		riid == __uuidof(IDXGIDeviceSubObject) || riid == __uuidof(IDXGISwapChain) ||
 		riid == __uuidof(IDXGISwapChain1) || riid == __uuidof(IDXGISwapChain2) ||
-		riid == __uuidof(IDXGISwapChain3)) {
+		riid == __uuidof(IDXGISwapChain3) || riid == __uuidof(IDXGISwapChain4)) {
 		// Release the exact interface DXGI returned. The caller's reference
 		// belongs to the original object used by our AddRef/Release pair.
 		AddRef();
 		static_cast<IUnknown*>(*ppvObject)->Release();
-		*ppvObject = static_cast<IDXGISwapChain3*>(this);
+		*ppvObject = static_cast<IDXGISwapChain4*>(this);
 		LogInfo("  returning wrapped swap chain %p\n", this);
 	}
 	return hr;
@@ -469,6 +467,9 @@ STDMETHODIMP HackerSwapChain::GetDevice(
 	_Out_  void **ppDevice)
 {
 	LogDebug("HackerSwapChain::GetDevice(%s@%p) called with IID: %s\n", type_name(this), this, NameFromIID(riid).c_str());
+
+	if (mHackerDevice)
+		return mHackerDevice->QueryInterface(riid, ppDevice);
 
 	HRESULT hr = mOrigSwapChain1->GetDevice(riid, ppDevice);
 	LogDebug("  returns result = %x, handle = %p\n", hr, *ppDevice);
@@ -1009,6 +1010,13 @@ HRESULT STDMETHODCALLTYPE HackerSwapChain::ResizeBuffers1(UINT count, UINT width
 {
 	return ForwardSwapChainMethod(mOrigSwapChain1, &IDXGISwapChain3::ResizeBuffers1,
 		count, width, height, format, flags, nodeMasks, queues);
+}
+
+HRESULT STDMETHODCALLTYPE HackerSwapChain::SetHDRMetaData(
+	DXGI_HDR_METADATA_TYPE Type, UINT Size, void *pMetaData)
+{
+	return ForwardSwapChainMethod(mOrigSwapChain1, &IDXGISwapChain4::SetHDRMetaData,
+		Type, Size, pMetaData);
 }
 
 // HackerUpscalingSwapChain, to provide post-process upscaling to arbitrary

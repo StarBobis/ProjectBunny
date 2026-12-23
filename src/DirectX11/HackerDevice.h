@@ -7,7 +7,7 @@ uint64_t ComputeDx11ShaderHash(const void* bytecode, size_t size);
 
 #include <unordered_map>
 
-#include <d3d11_1.h>
+#include <d3d11_4.h>
 #include <INITGUID.h>
 
 #include "HackerContext.h"
@@ -48,12 +48,21 @@ class HackerSwapChain;
 // Hierarchy:
 //  HackerDevice <- ID3D11Device1 <- ID3D11Device <- IUnknown
 
-class HackerDevice : public ID3D11Device1
+class HackerDevice : public ID3D11Device5
 {
 private:
 	ID3D11Device1 *mOrigDevice1;
 	ID3D11Device1 *mRealOrigDevice1;
 	ID3D11DeviceContext1 *mOrigContext1;
+	// Borrowed interfaces sharing lifetime with mRealOrigDevice1; no extra refs.
+	ID3D11Device2 *mExtendedDevice2 = nullptr;
+	ID3D11Device3 *mExtendedDevice3 = nullptr;
+	ID3D11Device4 *mExtendedDevice4 = nullptr;
+	ID3D11Device5 *mExtendedDevice5 = nullptr;
+	HRESULT CreateTexture2DImpl(const D3D11_TEXTURE2D_DESC *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData,
+		ID3D11Texture2D **ppTexture2D, const D3D11_TEXTURE2D_DESC1 *extended_desc);
+	HRESULT CreateTexture3DImpl(const D3D11_TEXTURE3D_DESC *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData,
+		ID3D11Texture3D **ppTexture3D, const D3D11_TEXTURE3D_DESC1 *extended_desc);
 	IUnknown *mUnknown;
 
 	HackerContext *mHackerContext = nullptr;
@@ -519,7 +528,8 @@ public:
 		/* [annotation] */
 		_In_  REFIID returnedInterface,
 		/* [annotation] */
-		_Out_  void **ppResource); 
+		_Out_  void **ppResource);
+	#include "SSMTDeviceExtensions.h"
 };
 
 HackerDevice* lookup_hacker_device(IUnknown *unknown);

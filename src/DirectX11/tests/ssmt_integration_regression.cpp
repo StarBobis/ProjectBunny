@@ -1,10 +1,14 @@
 #include "DLLMainHook.h"
 #include "Globals.h"
+#include "HackerContext.h"
+#include "HackerDevice.h"
+#include "HackerDXGI.h"
 #include "IniHandler.h"
 #include "SSMTBridge.h"
 #include "../common/SSMTPersistentSettings.h"
 
 #include <windows.h>
+#include <wrl/client.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -265,6 +269,197 @@ void test_ssmt_bridge_safe_without_host()
     SSMTBridge::NotifyPresent(nullptr, nullptr, nullptr, 0, 0);
 }
 
+void test_dx11_extended_interop_and_swapchain_getdevice()
+{
+    using Microsoft::WRL::ComPtr;
+
+    wchar_t sysDir[MAX_PATH] = {};
+    check(GetSystemDirectoryW(sysDir, MAX_PATH) != 0, "GetSystemDirectoryW");
+    HMODULE d3d11Mod = LoadLibraryW((fs::path(sysDir) / L"d3d11.dll").c_str());
+    check(d3d11Mod != nullptr, "load system d3d11.dll");
+    auto createDevice = reinterpret_cast<decltype(&D3D11CreateDevice)>(GetProcAddress(d3d11Mod, "D3D11CreateDevice"));
+    check(createDevice != nullptr, "resolve D3D11CreateDevice");
+
+    ComPtr<ID3D11Device> baseDev;
+    ComPtr<ID3D11DeviceContext> baseCtx;
+    check(SUCCEEDED(createDevice(
+        nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
+        D3D11_SDK_VERSION, &baseDev, nullptr, &baseCtx)), "create WARP D3D11 device");
+    ComPtr<ID3D11Device1> nativeDev1;
+    ComPtr<ID3D11DeviceContext1> nativeCtx1;
+    check(SUCCEEDED(baseDev.As(&nativeDev1)) && SUCCEEDED(baseCtx.As(&nativeCtx1)), "QI native Device1/Context1");
+
+    const bool prevPlatformUpdate = G->enable_platform_update;
+    G->enable_platform_update = true;
+
+    nativeDev1->AddRef();
+    nativeCtx1->AddRef();
+    ComPtr<ID3D11Device5> wrappedDev;
+    wrappedDev.Attach(new HackerDevice(nativeDev1.Get(), nativeCtx1.Get()));
+    auto* rawHackerDev = static_cast<HackerDevice*>(wrappedDev.Get());
+    ComPtr<ID3D11DeviceContext4> wrappedCtx;
+    wrappedCtx.Attach(new HackerContext(nativeDev1.Get(), nativeCtx1.Get()));
+    auto* rawHackerCtx = static_cast<HackerContext*>(wrappedCtx.Get());
+    rawHackerCtx->SetHackerDevice(rawHackerDev);
+    rawHackerDev->SetHackerContext(rawHackerCtx);
+
+    // 1. Device2..5 & Context2..4 QI preserve wrapper identity
+    ComPtr<ID3D11Device3> dev3;
+    ComPtr<ID3D11Device5> dev5;
+    check(SUCCEEDED(wrappedDev.As(&dev3)) && SUCCEEDED(wrappedDev.As(&dev5)), "QI ID3D11Device3/5 on HackerDevice");
+    check(static_cast<void*>(dev3.Get()) == static_cast<void*>(rawHackerDev), "ID3D11Device3 returns wrapped HackerDevice");
+    check(static_cast<void*>(dev5.Get()) == static_cast<void*>(rawHackerDev), "ID3D11Device5 returns wrapped HackerDevice");
+
+    ComPtr<ID3D11DeviceContext3> ctx3;
+    ComPtr<ID3D11DeviceContext4> ctx4;
+    check(SUCCEEDED(wrappedCtx.As(&ctx3)) && SUCCEEDED(wrappedCtx.As(&ctx4)), "QI ID3D11DeviceContext3/4 on HackerContext");
+    check(static_cast<void*>(ctx3.Get()) == static_cast<void*>(rawHackerCtx), "ID3D11DeviceContext3 returns wrapped HackerContext");
+
+    // 2. GetImmediateContext2/3 & CreateDeferredContext2/3 return wrapped HackerContext
+    ComPtr<ID3D11DeviceContext2> imm2;
+    ComPtr<ID3D11DeviceContext3> imm3;
+    dev3->GetImmediateContext2(&imm2);
+    dev3->GetImmediateContext3(&imm3);
+    check(imm2.Get() == rawHackerCtx && imm3.Get() == rawHackerCtx, "GetImmediateContext2/3 return wrapped HackerContext");
+
+    ComPtr<ID3D11DeviceContext2> def2;
+    ComPtr<ID3D11DeviceContext3> def3;
+    check(SUCCEEDED(dev3->CreateDeferredContext2(0, &def2)) && SUCCEEDED(dev3->CreateDeferredContext3(0, &def3)),
+        "CreateDeferredContext2/3 succeed");
+    void* hackerProbe2 = nullptr;
+    void* hackerProbe3 = nullptr;
+    check(SUCCEEDED(def2->QueryInterface(IID_HackerContext, &hackerProbe2)) && hackerProbe2 != nullptr,
+        "CreateDeferredContext2 returns wrapped HackerContext");
+    static_cast<IUnknown*>(hackerProbe2)->Release();
+    check(SUCCEEDED(def3->QueryInterface(IID_HackerContext, &hackerProbe3)) && hackerProbe3 != nullptr,
+        "CreateDeferredContext3 returns wrapped HackerContext");
+    static_cast<IUnknown*>(hackerProbe3)->Release();
+
+    // 3. CreateTexture2D1 & CreateTexture3D1 route through HackerDevice resource hash tracking
+    D3D11_TEXTURE2D_DESC1 t2d = {};
+    t2d.Width = 16;
+    t2d.Height = 16;
+    t2d.MipLevels = 1;
+    t2d.ArraySize = 1;
+    t2d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    t2d.SampleDesc.Count = 1;
+    t2d.Usage = D3D11_USAGE_DEFAULT;
+    t2d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    ComPtr<ID3D11Texture2D1> tex2d1;
+    check(SUCCEEDED(dev3->CreateTexture2D1(&t2d, nullptr, &tex2d1)) && tex2d1, "CreateTexture2D1 succeeds");
+    {
+        EnterCriticalSectionPretty(&G->mResourcesLock);
+        const bool tracked = G->mResources.count(tex2d1.Get()) != 0;
+        LeaveCriticalSection(&G->mResourcesLock);
+        check(tracked, "CreateTexture2D1 registers resource hash tracking");
+    }
+
+    D3D11_TEXTURE3D_DESC1 t3d = {};
+    t3d.Width = 4;
+    t3d.Height = 4;
+    t3d.Depth = 4;
+    t3d.MipLevels = 1;
+    t3d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    t3d.Usage = D3D11_USAGE_DEFAULT;
+    t3d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    ComPtr<ID3D11Texture3D1> tex3d1;
+    check(SUCCEEDED(dev3->CreateTexture3D1(&t3d, nullptr, &tex3d1)) && tex3d1, "CreateTexture3D1 succeeds");
+    {
+        EnterCriticalSectionPretty(&G->mResourcesLock);
+        const bool tracked = G->mResources.count(tex3d1.Get()) != 0;
+        LeaveCriticalSection(&G->mResourcesLock);
+        check(tracked, "CreateTexture3D1 registers resource hash tracking");
+    }
+
+    // 4. CreateUnorderedAccessView1 applies override_num_elements offset expansion
+    D3D11_BUFFER_DESC bufDesc = {};
+    bufDesc.ByteWidth = 64 * 4; // 64 uints
+    bufDesc.Usage = D3D11_USAGE_DEFAULT;
+    bufDesc.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+    ComPtr<ID3D11Buffer> uavBuf;
+    check(SUCCEEDED(dev3->CreateBuffer(&bufDesc, nullptr, &uavBuf)) && uavBuf, "CreateBuffer for UAV1");
+    uint32_t bufHash = 0;
+    {
+        EnterCriticalSectionPretty(&G->mResourcesLock);
+        bufHash = G->mResources.at(uavBuf.Get()).hash;
+        LeaveCriticalSection(&G->mResourcesLock);
+    }
+    TextureOverride uavOverride;
+    uavOverride.override_num_elements = 64;
+    {
+        CriticalSectionLockGuard lock(&G->mCriticalSection, __FUNCTION__, __LINE__);
+        G->mTextureOverrideMap[bufHash].push_back(uavOverride);
+    }
+    D3D11_UNORDERED_ACCESS_VIEW_DESC1 uavDesc = {};
+    uavDesc.Format = DXGI_FORMAT_R32_UINT;
+    uavDesc.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+    uavDesc.Buffer.FirstElement = 16;
+    uavDesc.Buffer.NumElements = 8;
+    ComPtr<ID3D11UnorderedAccessView1> uav1;
+    check(SUCCEEDED(dev3->CreateUnorderedAccessView1(uavBuf.Get(), &uavDesc, &uav1)) && uav1, "CreateUnorderedAccessView1 succeeds");
+    D3D11_UNORDERED_ACCESS_VIEW_DESC1 actualUav = {};
+    uav1->GetDesc1(&actualUav);
+    check(actualUav.Buffer.FirstElement == 16 && actualUav.Buffer.NumElements == 48,
+        "CreateUnorderedAccessView1 expands NumElements to total_elements - FirstElement");
+    {
+        CriticalSectionLockGuard lock(&G->mCriticalSection, __FUNCTION__, __LINE__);
+        G->mTextureOverrideMap.erase(bufHash);
+    }
+
+    // 5. HackerSwapChain::GetDevice returns wrapped HackerDevice (not unwrapped native device)
+    ComPtr<IDXGIDevice> dxgiDev;
+    ComPtr<IDXGIAdapter> adapter;
+    ComPtr<IDXGIFactory2> factory;
+    check(SUCCEEDED(nativeDev1.As(&dxgiDev)) && SUCCEEDED(dxgiDev->GetAdapter(&adapter)) &&
+        SUCCEEDED(adapter->GetParent(IID_PPV_ARGS(&factory))), "get DXGI factory2");
+    HWND hwnd = CreateWindowExW(0, L"STATIC", L"SSMTInteropTest", WS_OVERLAPPEDWINDOW,
+        0, 0, 64, 64, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    check(hwnd != nullptr, "create test HWND");
+    DXGI_SWAP_CHAIN_DESC1 scDesc = {};
+    scDesc.Width = 64;
+    scDesc.Height = 64;
+    scDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    scDesc.SampleDesc.Count = 1;
+    scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    scDesc.BufferCount = 2;
+    scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    ComPtr<IDXGISwapChain1> nativeSc;
+    check(SUCCEEDED(factory->CreateSwapChainForHwnd(nativeDev1.Get(), hwnd, &scDesc, nullptr, nullptr, &nativeSc)),
+        "create WARP swap chain");
+    ComPtr<IDXGISwapChain1> wrappedSc;
+    wrappedSc.Attach(new HackerSwapChain(nativeSc.Detach(), rawHackerDev, rawHackerCtx));
+    ComPtr<ID3D11Device> scDevice;
+    check(SUCCEEDED(wrappedSc->GetDevice(IID_PPV_ARGS(&scDevice))) && scDevice.Get() == rawHackerDev,
+        "HackerSwapChain::GetDevice returns wrapped HackerDevice");
+
+    // 6. Platform update disabled rejects Device2..5 / Context2..4 cleanly
+    G->enable_platform_update = false;
+    ComPtr<ID3D11Device3> blockedDev3;
+    ComPtr<ID3D11DeviceContext3> blockedCtx3;
+    check(wrappedDev.As(&blockedDev3) == E_NOINTERFACE && wrappedCtx.As(&blockedCtx3) == E_NOINTERFACE,
+        "enable_platform_update=false rejects extended D3D11 interfaces");
+    G->enable_platform_update = prevPlatformUpdate;
+
+    scDevice.Reset();
+    wrappedSc.Reset();
+    DestroyWindow(hwnd);
+    uav1.Reset();
+    uavBuf.Reset();
+    tex3d1.Reset();
+    tex2d1.Reset();
+    def3.Reset();
+    def2.Reset();
+    imm3.Reset();
+    imm2.Reset();
+    ctx4.Reset();
+    ctx3.Reset();
+    dev5.Reset();
+    dev3.Reset();
+    wrappedCtx.Reset();
+    wrappedDev.Reset();
+    FreeLibrary(d3d11Mod);
+}
+
 } // namespace
 
 void test_dx11_ssmt_integration_regression()
@@ -273,5 +468,6 @@ void test_dx11_ssmt_integration_regression()
     test_ssmt_settings_inplace_merge_backup_and_lock(fixture.dir);
     test_hidden_immutable_root_and_junction(fixture.dir);
     test_ssmt_bridge_safe_without_host();
-    std::puts("PASS: DX11 SSMT integration (backup-merged persistence, cross-process lock, hidden junction root, bridge)");
+    test_dx11_extended_interop_and_swapchain_getdevice();
+    std::puts("PASS: DX11 SSMT integration (backup-merged persistence, cross-process lock, hidden junction root, bridge, D3D11.5/DXGI1.5 interop)");
 }

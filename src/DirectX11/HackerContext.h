@@ -1,6 +1,6 @@
 #pragma once
 
-#include <d3d11_1.h>
+#include <d3d11_4.h>
 #include <INITGUID.h>
 #include <mutex>
 #include <set>
@@ -24,6 +24,7 @@ DEFINE_GUID(IID_HackerContext,
 
 // Self forward reference for the factory interface.
 class HackerContext;
+class FrameAnalysisContext;
 
 HackerContext* HackerContextFactory(ID3D11Device1 *pDevice1, ID3D11DeviceContext1 *pContext1);
 
@@ -135,12 +136,16 @@ struct MappedResourceInfo {
 // Hierarchy:
 //  HackerContext <- ID3D11DeviceContext1 <- ID3D11DeviceContext <- ID3D11DeviceChild <- IUnknown
 
-class HackerContext : public ID3D11DeviceContext1
+class HackerContext : public ID3D11DeviceContext4
 {
 private:
 	ID3D11Device1 *mOrigDevice1;
 	ID3D11DeviceContext1 *mOrigContext1;
 	ID3D11DeviceContext1 *mRealOrigContext1;
+	// Borrowed interfaces sharing lifetime with mRealOrigContext1; no extra refs.
+	ID3D11DeviceContext2 *mExtendedContext2 = nullptr;
+	ID3D11DeviceContext3 *mExtendedContext3 = nullptr;
+	ID3D11DeviceContext4 *mExtendedContext4 = nullptr;
 	HackerDevice *mHackerDevice;
 	std::atomic<uint64_t> draw_override_binding_version{1};
 	std::atomic<DWORD> draw_override_binding_thread{0};
@@ -270,6 +275,11 @@ private:
 	void SetShaderResources(UINT StartSlot, UINT NumViews, ID3D11ShaderResourceView *const *ppShaderResourceViews);
 
 protected:
+	// Third-party wrappers may copy COM vtables up to ID3D11DeviceContext4 only,
+	// dropping custom trailing virtual methods. Dispatch frame analysis via member.
+	FrameAnalysisContext *mFrameAnalysisContext = nullptr;
+	void (*mFrameAnalysisLogObserver)(HackerContext *, const char *, va_list) = nullptr;
+
 	// Allow FrameAnalysisContext access to these as an interim measure
 	// until it has been further decoupled from HackerContext. Be wary of
 	// relying on these - they will be zero in release mode with no
@@ -305,11 +315,11 @@ public:
 	} draw_override_miss;
 
 	// public to allow CommandList access
-	virtual void FrameAnalysisLog(char *fmt, ...) {};
-	virtual void FrameAnalysisTrigger(FrameAnalysisOptions new_options) {};
-	virtual void FrameAnalysisDumpIndexedIndirectArgs(ID3D11Buffer *, UINT) {}
-	virtual void FrameAnalysisDump(ID3D11Resource *resource, FrameAnalysisOptions options,
-		const wchar_t *target, DXGI_FORMAT format, UINT stride, UINT offset) {};
+	void FrameAnalysisLog(char *fmt, ...);
+	void FrameAnalysisTrigger(FrameAnalysisOptions new_options);
+	void FrameAnalysisDumpIndexedIndirectArgs(ID3D11Buffer *buffer, UINT offset);
+	void FrameAnalysisDump(ID3D11Resource *resource, FrameAnalysisOptions options,
+		const wchar_t *target, DXGI_FORMAT format, UINT stride, UINT offset);
 
 	// Borrowed until this context is destroyed. Copy/Map/Unmap and pool access
 	// follow the original context's single-threaded access requirements.
@@ -1396,4 +1406,5 @@ public:
 		/* [annotation] */
 		_In_reads_opt_(NumRects)  const D3D11_RECT *pRects,
 		UINT NumRects);
+	#include "SSMTContextExtensions.h"
 };
