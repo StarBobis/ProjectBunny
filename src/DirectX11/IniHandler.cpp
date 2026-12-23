@@ -4,6 +4,7 @@
 #include "../common/ShaderDirectory.h"
 #include "IniIncludeCondition.h"
 #include "IniSavedSettings.h"
+#include "../common/SSMTPersistentSettings.h"
 #include "IniHandler.h"
 #include "IniExpressionNumbers.h"
 #include "IniHexMask.h"
@@ -5033,8 +5034,6 @@ static bool DetectUnknownPersistentSettings(bool handle_cleanup)
 
 static bool SavePersistentSettingsInternal(bool force, const std::unordered_set<std::wstring>* excluded)
 {
-	FILE *f;
-
 	G->gSettingsSaveTime = G->gTime;
 
 	// Capture owning copies while the old registry still exists, including on
@@ -5049,53 +5048,46 @@ static bool SavePersistentSettingsInternal(bool force, const std::unordered_set<
 		if (!(variable->flags & VariableFlags::LOCKED))
 			values[name] = variable->fval;
 	}
-	for (const auto& variable : command_list_globals)
-		if (variable.second.flags & VariableFlags::LOCKED)
-			values.erase(NormalizeString(variable.first));
+	std::unordered_set<std::wstring> removed_keys;
+	if (excluded)
+		removed_keys = *excluded;
+	for (const auto& variable : command_list_globals) {
+		if (variable.second.flags & VariableFlags::LOCKED) {
+			const std::wstring locked_name = NormalizeString(variable.first);
+			values.erase(locked_name);
+			removed_keys.insert(locked_name);
+		}
+	}
 	CollectUnknownPersistentKeys(values);
 	if (excluded)
 		for (const auto& name : *excluded)
 			values.erase(name);
 	if (!G->user_config_dirty && !force)
 		return true;
-	setlocale(LC_CTYPE, "en_US.UTF-8");
 
-	migoto::StagedFile staged;
-	const auto opened = staged.Open(&f, G->user_config, wfopen_exclusive_ensuring_access);
-	if (opened || !f) {
-		LogWarning("Unable to stage settings in %S\n", G->user_config.c_str());
-		setlocale(LC_CTYPE, G->gDefaultLocale.c_str());
-		return false;
-	}
+	SSMTSettings::Values active;
+	active.reserve(values.size());
+	for (const auto& value : values)
+		active.emplace_back(value.first, value.second);
 
 	LogWarning("Saving user settings to %S\n", G->user_config.c_str());
 
-	fputs("; AUTOMATICALLY GENERATED FILE - DO NOT EDIT\n"
-	      ";\n"
-	      "; 3DMigoto will overwrite this file whenever any persistent settings are\n"
-	      "; altered by hot key or command list. Tag global variables with the \"persist\"\n"
-	      "; keyword to save them in this file. Use the post keyword in the [Constants]\n"
-	      "; command list if you need to do any intialisation after this file is loaded.\n"
-	      ";\n"
-	      "[Constants]\n", f);
-
-	for (const auto& value : values)
-		fprintf_s(f, "%ls = %.9g\n", value.first.c_str(), value.second);
-
-	const bool write_failed = ferror(f) != 0;
-	const int close_result = fclose(f);
-	const bool saved = !write_failed && close_result == 0 &&
-		staged.Replace(G->user_config) == ERROR_SUCCESS;
-	if (saved) {
+	const bool prune_malformed = owns_path && ((G->user_config_dirty & 2) != 0);
+	const auto result = SSMTSettings::Save(
+		G->user_config,
+		active,
+		removed_keys.empty() ? nullptr : &removed_keys,
+		prune_malformed);
+	if (result.success) {
 		G->user_config_dirty = 0;
 		if (owns_path)
 			persistent_preservation.values.swap(values);
 	} else {
-		LogWarning("Unable to finish saving settings in %S\n", G->user_config.c_str());
+		LogWarning("Unable to finish saving settings in %S (error=%lu)\n",
+			G->user_config.c_str(), result.error);
 	}
 
-	setlocale(LC_CTYPE, G->gDefaultLocale.c_str());
-	return saved;
+	return result.success;
 }
 
 bool SavePersistentSettings(bool force)
@@ -5109,9 +5101,9 @@ bool SavePersistentSettings(bool force)
 
 static bool WipeUserConfig()
 {
-	const DWORD error = migoto::RemoveSavedSettingsFile(G->user_config);
-	if (error != ERROR_SUCCESS) {
-		LogInfo("Unable to wipe user settings in %S (error=%lu)\n", G->user_config.c_str(), error);
+	const auto result = SSMTSettings::Reset(G->user_config);
+	if (!result.success) {
+		LogInfo("Unable to wipe user settings in %S (error=%lu)\n", G->user_config.c_str(), result.error);
 		return false;
 	}
 	if (NormalizePersistentConfigPath(G->user_config) == persistent_preservation.owner_path)

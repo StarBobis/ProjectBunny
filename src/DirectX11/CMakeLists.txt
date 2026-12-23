@@ -83,6 +83,8 @@ add_library(DirectX11 SHARED
     ShaderRegex.cpp
     ShaderBindings.cpp
     ShaderBindings.h
+    SSMTBridge.cpp
+    SSMTBridge.h
     d3d11TokenizedProgramFormat.hpp
 
     # 从外部项目编译的源文件 (直接包含编译)
@@ -93,6 +95,8 @@ add_library(DirectX11 SHARED
     ${CMAKE_SOURCE_DIR}/src/common/util.cpp
     ${CMAKE_SOURCE_DIR}/src/common/ShaderRegexMatch.cpp
     ${CMAKE_SOURCE_DIR}/src/common/ShaderRegexAssembly.cpp
+    ${CMAKE_SOURCE_DIR}/src/common/SSMTPersistentSettings.cpp
+    ${CMAKE_SOURCE_DIR}/src/common/SSMTPersistentSettings.h
     ${CMAKE_SOURCE_DIR}/src/D3D_Shaders/Assembler.cpp
     ${CMAKE_SOURCE_DIR}/src/D3D_Shaders/SignatureParser.cpp
     ${CMAKE_SOURCE_DIR}/src/HLSLDecompiler/DecompileHLSL.cpp
@@ -136,6 +140,7 @@ target_link_libraries(DirectX11 PRIVATE
     Shlwapi.lib
     Dbghelp.lib
     Advapi32.lib
+    bcrypt.lib
 )
 
 target_compile_features(DirectX11 PRIVATE cxx_std_17)
@@ -391,6 +396,7 @@ if(BUILD_TESTING)
         tests/profiling_legacy_regression.cpp
         tests/dx11_version_regression.cpp
         tests/dx11_version_fallback_regression.cpp
+        tests/ssmt_integration_regression.cpp
     )
     set_source_files_properties(tests/dx11_version_fallback_regression.cpp PROPERTIES
         OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/DX11Version.cpp")
