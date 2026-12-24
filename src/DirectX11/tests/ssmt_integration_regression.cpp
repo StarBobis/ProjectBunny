@@ -318,6 +318,15 @@ void test_dx11_extended_interop_and_swapchain_getdevice()
 
     // 2. GetImmediateContext2/3 & CreateDeferredContext2/3 return wrapped HackerContext
     ComPtr<ID3D11DeviceContext2> imm2;
+    ComPtr<IUnknown> passThroughDev;
+    ComPtr<IUnknown> passThroughCtx;
+    check(SUCCEEDED(wrappedDev->QueryInterface(IID_GimiPassThroughDevice, &passThroughDev)) && passThroughDev.Get() == nativeDev1.Get(),
+        "IID_GimiPassThroughDevice returns native ID3D11Device1");
+    check(SUCCEEDED(wrappedCtx->QueryInterface(IID_GimiPassThroughContext, &passThroughCtx)) && passThroughCtx.Get() == nativeCtx1.Get(),
+        "IID_GimiPassThroughContext returns native ID3D11DeviceContext1");
+    passThroughCtx.Reset();
+    passThroughDev.Reset();
+
     ComPtr<ID3D11DeviceContext3> imm3;
     dev3->GetImmediateContext2(&imm2);
     dev3->GetImmediateContext3(&imm3);

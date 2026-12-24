@@ -1534,6 +1534,13 @@ HRESULT STDMETHODCALLTYPE HackerDevice::QueryInterface(
 		return S_OK;
 	}
 
+	if (ppvObject && IsEqualIID(riid, IID_GimiPassThroughDevice)) {
+		mOrigDevice1->AddRef();
+		*ppvObject = mOrigDevice1;
+		LogInfo("  return GIMI pass-through device %p for private interop\n", mOrigDevice1);
+		return S_OK;
+	}
+
 	HRESULT hr = mOrigDevice1->QueryInterface(riid, ppvObject);
 	if (FAILED(hr))
 	{

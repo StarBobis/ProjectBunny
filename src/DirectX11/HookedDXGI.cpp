@@ -133,13 +133,69 @@ static HackerDevice* prepare_devices_for_dx12_warning(IUnknown *unknown_device)
 
 #endif
 
+// Some proxy layers create their DXGI swap chain with the original D3D11
+// device rather than the wrapped device returned by D3D11CreateDevice.
+// Register it here so the swap chain can still be wrapped and retain hooks.
+static HackerDevice* wrap_untracked_d3d11_device(IUnknown *unknown_device)
+{
+	ID3D11Device1 *d3d11_device = NULL;
+	ID3D11DeviceContext1 *d3d11_context = NULL;
+	HackerDevice *device_wrap = NULL;
+	HackerContext *context_wrap = NULL;
+
+	if (FAILED(unknown_device->QueryInterface(IID_PPV_ARGS(&d3d11_device))))
+		return NULL;
+
+	d3d11_device->GetImmediateContext1(&d3d11_context);
+	if (!d3d11_context) {
+		LogInfo("Could not obtain ID3D11DeviceContext1 for untracked device %p\n", d3d11_device);
+		d3d11_device->Release();
+		return NULL;
+	}
+
+	device_wrap = new HackerDevice(d3d11_device, d3d11_context);
+	context_wrap = HackerContextFactory(d3d11_device, d3d11_context);
+	if (!context_wrap) {
+		LogInfo("Could not create HackerContext for untracked device %p\n", d3d11_device);
+		return device_wrap;
+	}
+
+	device_wrap->SetHackerContext(context_wrap);
+	context_wrap->SetHackerDevice(device_wrap);
+	if (G->enable_hooks & EnableHooks::DEVICE) {
+		device_wrap->HookDevice();
+		LogInfo("Compatibility: installed device hooks for untracked device %p\n", d3d11_device);
+	}
+	if (G->enable_hooks & EnableHooks::IMMEDIATE_CONTEXT)
+		context_wrap->HookContext();
+	d3d11_device->SetPrivateData(IID_HackerDevice, sizeof(HackerDevice*), &device_wrap);
+	device_wrap->Create3DMigotoResources();
+	context_wrap->Bind3DMigotoResources();
+	if (!G->constants_run)
+		context_wrap->InitIniParams();
+
+	LogInfo("Compatibility: registered untracked ID3D11Device %p as HackerDevice %p\n",
+		d3d11_device, device_wrap);
+	return device_wrap;
+}
+
 // Takes an IUnknown device and finds the corresponding HackerDevice and
 // DirectX device interfaces. The passed in IUnknown may be modified to point
 // to the real DirectX device so ensure that it will be safe to pass to the
 // original CreateSwapChain call.
-static HackerDevice* sort_out_swap_chain_device_mess(IUnknown **device)
+static HackerDevice* sort_out_swap_chain_device_mess(IUnknown **device, bool *was_wrapped)
 {
 	HackerDevice *hackerDevice;
+	if (was_wrapped) {
+		*was_wrapped = false;
+		HackerDevice *existing = nullptr;
+		if (device && *device &&
+			SUCCEEDED((*device)->QueryInterface(IID_HackerDevice,
+				reinterpret_cast<void **>(&existing)))) {
+			*was_wrapped = true;
+			existing->Release();
+		}
+	}
 
 	// pDevice could be one of several different things:
 	// - It could be a HackerDevice, if the game called CreateSwapChain()
@@ -175,16 +231,12 @@ static HackerDevice* sort_out_swap_chain_device_mess(IUnknown **device)
 		analyse_iunknown(*device);
 
 		if (check_interface_supported(*device, IID_ID3D11Device)) {
-			// If we do end up in another situation where we are
-			// seeing a device for the first time (like
-			// CreateDeviceAndSwapChain calling back into us), we
-			// could consider creating our HackerDevice here. But
-			// for now we aren't expecting this to happen, so treat
-			// it as fatal if it does.
-			//
-			// D3D11On12CreateDevice() could possibly lead us here,
-			// depending on how that works.
-			LogInfo("BUG: Unwrapped ID3D11Device!\n");
+			hackerDevice = wrap_untracked_d3d11_device(*device);
+			if (hackerDevice) {
+				*device = hackerDevice->GetPossiblyHookedOrigDevice1();
+				return hackerDevice;
+			}
+			LogInfo("BUG: Unwrapped ID3D11Device could not be wrapped!\n");
 			DoubleBeepExit();
 		}
 
@@ -439,7 +491,8 @@ static void override_factory2_swap_chain(
 void wrap_swap_chain(HackerDevice *hackerDevice,
 		IDXGISwapChain **ppSwapChain,
 		DXGI_SWAP_CHAIN_DESC *overrideSwapChainDesc,
-		DXGI_SWAP_CHAIN_DESC *origSwapChainDesc)
+		DXGI_SWAP_CHAIN_DESC *origSwapChainDesc,
+		bool device_was_wrapped)
 {
 	HackerContext *hackerContext = NULL;
 	HackerSwapChain *swapchainWrap = NULL;
@@ -560,6 +613,8 @@ void wrap_swap_chain(HackerDevice *hackerDevice,
 		}
 	}
 
+	swapchainWrap->RegisterFrameActionOwner(device_was_wrapped);
+
 	// For 3DMigoto's crash handler emergency switch to windowed mode function:
 	if (overrideSwapChainDesc && !overrideSwapChainDesc->Windowed)
 		last_fullscreen_swap_chain = origSwapChain;
@@ -579,7 +634,8 @@ void wrap_swap_chain(HackerDevice *hackerDevice,
 
 static void wrap_factory2_swap_chain(
 		_In_ HackerDevice *hackerDevice,
-		_Out_ IDXGISwapChain1 **ppSwapChain)
+		_Out_ IDXGISwapChain1 **ppSwapChain,
+		bool device_was_wrapped)
 {
 	HackerContext *hackerContext = NULL;
 	HackerSwapChain *hackerSwapChain = NULL;
@@ -593,6 +649,7 @@ static void wrap_factory2_swap_chain(
 
 	// TODO: Upscaling
 	hackerSwapChain = new HackerSwapChain(origSwapChain, hackerDevice, hackerContext);
+	hackerSwapChain->RegisterFrameActionOwner(device_was_wrapped);
 
 	// When creating a new swapchain, we can assume this is the game creating
 	// the most important object, and return the wrapped swapchain to the game
@@ -667,8 +724,17 @@ HRESULT __stdcall Hooked_CreateSwapChainForHwnd(
 
 	// Save window handle so we can translate mouse coordinates to the window:
 	G->hWnd = hWnd;
+	if (G->skip_swapchain_wrap) {
+		LogInfo("  ReShade compatibility: passing CreateSwapChainForHwnd through unwrapped\n");
+		get_tls()->hooking_quirk_protection = true;
+		HRESULT hr = fnOrigCreateSwapChainForHwnd(This, pDevice, hWnd, pDesc,
+			pFullscreenDesc, pRestrictToOutput, ppSwapChain);
+		get_tls()->hooking_quirk_protection = false;
+		return hr;
+	}
 
-	hackerDevice = sort_out_swap_chain_device_mess(&pDevice);
+	bool device_was_wrapped = false;
+	hackerDevice = sort_out_swap_chain_device_mess(&pDevice, &device_was_wrapped);
 
 	// The game may pass in NULL for pFullscreenDesc, but we may still want
 	// to override it. To keep things simpler we always use our own full
@@ -689,7 +755,7 @@ HRESULT __stdcall Hooked_CreateSwapChainForHwnd(
 		goto out_release;
 	}
 
-	wrap_factory2_swap_chain(hackerDevice, ppSwapChain);
+	wrap_factory2_swap_chain(hackerDevice, ppSwapChain, device_was_wrapped);
 
 	LogInfo("->return result %#x\n", hr);
 out_release:
@@ -741,8 +807,16 @@ HRESULT __stdcall Hooked_CreateSwapChainForCoreWindow(
 	LogInfo("  Description1 = %p\n", pDesc);
 
 	// FIXME: Need the hWnd for mouse support
+	if (G->skip_swapchain_wrap) {
+		LogInfo("  ReShade compatibility: passing CreateSwapChainForCoreWindow through unwrapped\n");
+		get_tls()->hooking_quirk_protection = true;
+		HRESULT hr = fnOrigCreateSwapChainForCoreWindow(This, pDevice, pWindow, pDesc, pRestrictToOutput, ppSwapChain);
+		get_tls()->hooking_quirk_protection = false;
+		return hr;
+	}
 
-	hackerDevice = sort_out_swap_chain_device_mess(&pDevice);
+	bool device_was_wrapped = false;
+	hackerDevice = sort_out_swap_chain_device_mess(&pDevice, &device_was_wrapped);
 
 	override_factory2_swap_chain(&pDesc, &descCopy, NULL);
 
@@ -755,7 +829,7 @@ HRESULT __stdcall Hooked_CreateSwapChainForCoreWindow(
 		goto out_release;
 	}
 
-	wrap_factory2_swap_chain(hackerDevice, ppSwapChain);
+	wrap_factory2_swap_chain(hackerDevice, ppSwapChain, device_was_wrapped);
 
 	LogInfo("->return result %#x\n", hr);
 out_release:
@@ -805,8 +879,16 @@ HRESULT __stdcall Hooked_CreateSwapChainForComposition(
 	LogInfo("  Description1 = %p\n", pDesc);
 
 	// FIXME: Need the hWnd for mouse support
+	if (G->skip_swapchain_wrap) {
+		LogInfo("  ReShade compatibility: passing CreateSwapChainForComposition through unwrapped\n");
+		get_tls()->hooking_quirk_protection = true;
+		HRESULT hr = fnOrigCreateSwapChainForComposition(This, pDevice, pDesc, pRestrictToOutput, ppSwapChain);
+		get_tls()->hooking_quirk_protection = false;
+		return hr;
+	}
 
-	hackerDevice = sort_out_swap_chain_device_mess(&pDevice);
+	bool device_was_wrapped = false;
+	hackerDevice = sort_out_swap_chain_device_mess(&pDevice, &device_was_wrapped);
 
 	override_factory2_swap_chain(&pDesc, &descCopy, NULL);
 
@@ -819,7 +901,7 @@ HRESULT __stdcall Hooked_CreateSwapChainForComposition(
 		goto out_release;
 	}
 
-	wrap_factory2_swap_chain(hackerDevice, ppSwapChain);
+	wrap_factory2_swap_chain(hackerDevice, ppSwapChain, device_was_wrapped);
 
 	LogInfo("->return result %#x\n", hr);
 out_release:
@@ -952,10 +1034,19 @@ HRESULT __stdcall Hooked_CreateSwapChain(
 	LogInfo("  SwapChain = %p\n", ppSwapChain);
 	LogInfo("  Description = %p\n", pDesc);
 
+	if (G->skip_swapchain_wrap) {
+		LogInfo("  ReShade compatibility: passing CreateSwapChain through unwrapped\n");
+		get_tls()->hooking_quirk_protection = true;
+		HRESULT hr = fnOrigCreateSwapChain(This, pDevice, pDesc, ppSwapChain);
+		get_tls()->hooking_quirk_protection = false;
+		return hr;
+	}
+
 	HackerDevice *hackerDevice = NULL;
+	bool device_was_wrapped = false;
 	DXGI_SWAP_CHAIN_DESC origSwapChainDesc;
 
-	hackerDevice = sort_out_swap_chain_device_mess(&pDevice);
+	hackerDevice = sort_out_swap_chain_device_mess(&pDevice, &device_was_wrapped);
 
 	override_swap_chain(pDesc, &origSwapChainDesc);
 
@@ -972,7 +1063,7 @@ HRESULT __stdcall Hooked_CreateSwapChain(
 	LogInfo("  CreateSwapChain returned handle = %p\n", retChain);
 	analyse_iunknown(retChain);
 
-	wrap_swap_chain(hackerDevice, ppSwapChain, pDesc, &origSwapChainDesc);
+	wrap_swap_chain(hackerDevice, ppSwapChain, pDesc, &origSwapChainDesc, device_was_wrapped);
 
 	LogInfo("->IDXGIFactory::CreateSwapChain return result %#x\n\n", hr);
 out_release:

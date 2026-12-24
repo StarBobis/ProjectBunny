@@ -1341,6 +1341,13 @@ HRESULT STDMETHODCALLTYPE HackerContext::QueryInterface(
 		return S_OK;
 	}
 
+	if (ppvObject && IsEqualIID(riid, IID_GimiPassThroughContext)) {
+		mOrigContext1->AddRef();
+		*ppvObject = mOrigContext1;
+		LogInfo("  return GIMI pass-through context %p for private interop\n", mOrigContext1);
+		return S_OK;
+	}
+
 	HRESULT hr = mOrigContext1->QueryInterface(riid, ppvObject);
 	if (FAILED(hr))
 	{
