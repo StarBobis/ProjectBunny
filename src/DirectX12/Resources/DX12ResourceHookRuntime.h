@@ -60,7 +60,8 @@ public:
 		const D3D12_SHADER_RESOURCE_VIEW_DESC *desc,
 		D3D12_CPU_DESCRIPTOR_HANDLE destDescriptor);
 	static bool TryWriteStaticShaderResourceView(ID3D12Device *device, ID3D12Resource *resource,
-		const D3D12_SHADER_RESOURCE_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE destDescriptor);
+		const D3D12_SHADER_RESOURCE_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE destDescriptor,
+		uint32_t knownTextureHash = 0);
 	static void RecordCreatedUnorderedAccessView(
 		ID3D12Device *device,
 		ID3D12Resource *resource,

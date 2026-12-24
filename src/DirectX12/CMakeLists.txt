@@ -551,6 +551,7 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
 	add_test(NAME dx12_h7_56_mcp_texture_dhash_multislot COMMAND dx12_runtime_audit --h7-56-mcp-texture-dhash-multislot)
 	add_test(NAME dx12_h7_57_mcp_trace_shader_and_chain COMMAND dx12_runtime_audit --h7-57-mcp-trace-shader-and-chain)
 	add_test(NAME dx12_h7_58_mcp_shaders_and_live_arm COMMAND dx12_runtime_audit --h7-58-mcp-shaders-and-live-arm)
+	add_test(NAME dx12_h7_59_native_primitives_p1_to_p5 COMMAND dx12_runtime_audit --h7-59-native-primitives-p1-to-p5)
     set_tests_properties(
         dx12_h7_01_compiled_abort dx12_h7_02_compiled_unless_null dx12_h7_03_standalone_dispatchindirect dx12_h7_04_direct_slot_to_ia
         dx12_h7_05_gfx_tex_to_compute_srv dx12_h7_06_graphics_pixel_uav dx12_h7_07_top_level_this_parity dx12_h7_08_unbound_source_null_clear
@@ -566,10 +567,10 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
         dx12_h7_45_load_library_redirect_parity dx12_h7_46_ini_parser_and_include_parity dx12_h7_47_system_device_lifecycle_parity dx12_h7_48_debug_locks_and_hooks_log_parity
         dx12_h7_49_mod_ops_live_counters dx12_h7_50_top_commandlists_all_executors dx12_h7_51_profiling_plain_export dx12_h7_52_overlay_cjk_and_notices
         dx12_h7_53_analyse_options_outside_draw_and_post dx12_h7_54_fa_clear_rt_and_dump_indirect dx12_h7_55_hunting_parity_details dx12_h7_56_mcp_texture_dhash_multislot
-        dx12_h7_57_mcp_trace_shader_and_chain dx12_h7_58_mcp_shaders_and_live_arm
+        dx12_h7_57_mcp_trace_shader_and_chain dx12_h7_58_mcp_shaders_and_live_arm dx12_h7_59_native_primitives_p1_to_p5
         PROPERTIES TIMEOUT 60)
     set_tests_properties(
-        dx12_runtime_audit dx12_frame_analysis_full_parity dx12_h5a_shaders_analysis_hunting_parity dx12_h6f_hunting_fa_overlay_mcp_parity
+        dx12_runtime_audit dx12_custom_compute_commands dx12_frame_analysis_full_parity dx12_h5a_shaders_analysis_hunting_parity dx12_h6f_hunting_fa_overlay_mcp_parity
         dx12_h7_12_dump_options_and_pool_selectslot dx12_h7_53_analyse_options_outside_draw_and_post dx12_h7_54_fa_clear_rt_and_dump_indirect
         PROPERTIES RESOURCE_LOCK dx12_frame_analysis)
     set_tests_properties(dx12_runtime_audit dx12_game_graphics_shaders dx12_static_draw_abort dx12_graphics_preset_signals dx12_gpu_timeline_reload dx12_present_command_lists dx12_gpu_draw_arguments dx12_gpu_indexed_draw_arguments dx12_early_configuration dx12_declared_mod_buffer_arrays

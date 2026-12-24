@@ -475,6 +475,7 @@ public:
 			key == L"blend_state_merge" || key == L"depth_stencil_state_merge" ||
 			key == L"sampler" || key == L"flags" || key == L"so_decl" || key == L"stream_output" ||
 			key == L"so_stride" || key == L"so_rasterized_stream" ||
+			key == L"cache_on_iniparams" ||
 			key == L"od" || (key.size() == 2 && key[0] == L'o' && key[1] >= L'0' && key[1] <= L'7') ||
 			key.starts_with(L"blend_factor[");
 	}

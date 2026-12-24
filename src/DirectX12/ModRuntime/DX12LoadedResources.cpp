@@ -10,6 +10,262 @@
 #include <mutex>
 #include <unordered_set>
 
+namespace {
+SRWLOCK gResourceContentGenLock = SRWLOCK_INIT;
+uint64_t gNextResourceContentGen = 1;
+std::atomic<size_t> gResourceContentGenCount{0};
+std::unordered_map<const void *, uint64_t> gResourceContentGenerations;
+
+struct IniParamsBakeCacheSlotState {
+	uint16_t tag = 0;
+	bool isOutput = false;
+	const void *resourceKey = nullptr;
+	uint64_t offsetOrExtra = 0;
+	uint64_t contentGen = 0;
+
+	bool operator==(const IniParamsBakeCacheSlotState &other) const
+	{
+		return tag == other.tag && isOutput == other.isOutput &&
+			resourceKey == other.resourceKey && offsetOrExtra == other.offsetOrExtra &&
+			contentGen == other.contentGen;
+	}
+};
+
+struct IniParamsBakeCacheEntry {
+	UINT64 reloadGeneration = 0;
+	uint64_t workSignature = 0;
+	std::vector<uint32_t> iniParamBits;
+	std::vector<IniParamsBakeCacheSlotState> slots;
+};
+
+struct IniParamsBakeCacheKey {
+	const void *deviceKey = nullptr;
+	std::wstring sectionKey;
+
+	bool operator==(const IniParamsBakeCacheKey &other) const
+	{
+		return deviceKey == other.deviceKey && sectionKey == other.sectionKey;
+	}
+};
+
+struct IniParamsBakeCacheKeyHash {
+	size_t operator()(const IniParamsBakeCacheKey &k) const noexcept
+	{
+		const size_t h1 = std::hash<const void *>{}(k.deviceKey);
+		const size_t h2 = std::hash<std::wstring>{}(k.sectionKey);
+		return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
+	}
+};
+
+std::unordered_map<IniParamsBakeCacheKey, IniParamsBakeCacheEntry, IniParamsBakeCacheKeyHash> gIniParamsBakeCache;
+std::atomic<uint64_t> gIniParamsBakeCacheHits{0};
+
+const void *CanonicalResourceIdentity(const void *resourceIdentity)
+{
+	if (!resourceIdentity)
+		return nullptr;
+	auto *unk = static_cast<IUnknown *>(const_cast<void *>(resourceIdentity));
+	const void *unwrapped = DX12Wrapper::Unwrap(unk);
+	return unwrapped ? unwrapped : resourceIdentity;
+}
+
+void ExtractIniParamBits(
+	const std::vector<std::pair<uint16_t, uint16_t>> &paramRanges,
+	const float *iniParams,
+	size_t iniParamsFloatCount,
+	std::vector<uint32_t> &outBits)
+{
+	outBits.clear();
+	if (!iniParams || iniParamsFloatCount == 0) {
+		if (!paramRanges.empty()) {
+			for (const auto &[lo, hi] : paramRanges) {
+				if (lo <= hi)
+					outBits.resize(outBits.size() + size_t(hi - lo + 1u) * 4u, 0u);
+			}
+		}
+		return;
+	}
+	auto readWord = [&](size_t floatIndex) -> uint32_t {
+		if (floatIndex >= iniParamsFloatCount)
+			return 0u;
+		uint32_t bits = 0;
+		std::memcpy(&bits, &iniParams[floatIndex], sizeof(uint32_t));
+		return bits;
+	};
+	if (!paramRanges.empty()) {
+		for (const auto &[lo, hi] : paramRanges) {
+			for (uint32_t reg = lo; reg <= hi; ++reg) {
+				const size_t base = size_t(reg) * 4u;
+				outBits.push_back(readWord(base + 0u));
+				outBits.push_back(readWord(base + 1u));
+				outBits.push_back(readWord(base + 2u));
+				outBits.push_back(readWord(base + 3u));
+			}
+		}
+		return;
+	}
+	// Auto mode: capture all non-zero trailing prefix words so expanding ActiveIniParamsFloat4Count
+	// with zero-filled tail registers does not cause spurious cache misses.
+	size_t effectiveCount = iniParamsFloatCount;
+	while (effectiveCount > 0 && readWord(effectiveCount - 1u) == 0u)
+		--effectiveCount;
+	outBits.resize(effectiveCount);
+	for (size_t i = 0; i < effectiveCount; ++i)
+		outBits[i] = readWord(i);
+}
+} // namespace
+
+uint64_t DX12GetResourceContentGeneration(const void *resourceIdentity)
+{
+	const void *key = CanonicalResourceIdentity(resourceIdentity);
+	if (!key)
+		return 0;
+	AcquireSRWLockShared(&gResourceContentGenLock);
+	const auto it = gResourceContentGenerations.find(key);
+	const uint64_t gen = it != gResourceContentGenerations.end() ? it->second : 0;
+	ReleaseSRWLockShared(&gResourceContentGenLock);
+	return gen;
+}
+
+void DX12BumpResourceContentGeneration(const void *resourceIdentity)
+{
+	const void *key = CanonicalResourceIdentity(resourceIdentity);
+	if (!key)
+		return;
+	AcquireSRWLockExclusive(&gResourceContentGenLock);
+	gResourceContentGenerations[key] = ++gNextResourceContentGen;
+	gResourceContentGenCount.store(gResourceContentGenerations.size(), std::memory_order_release);
+	ReleaseSRWLockExclusive(&gResourceContentGenLock);
+}
+
+void DX12ForgetResourceContentGeneration(const void *resourceIdentity)
+{
+	if (!resourceIdentity || !gResourceContentGenCount.load(std::memory_order_acquire))
+		return;
+	const void *key = CanonicalResourceIdentity(resourceIdentity);
+	if (!key)
+		return;
+	AcquireSRWLockExclusive(&gResourceContentGenLock);
+	gResourceContentGenerations.erase(key);
+	if (!gIniParamsBakeCache.empty()) {
+		for (auto it = gIniParamsBakeCache.begin(); it != gIniParamsBakeCache.end();) {
+			const auto &slots = it->second.slots;
+			const bool referencesKey = std::any_of(slots.begin(), slots.end(),
+				[key](const IniParamsBakeCacheSlotState &s) { return s.resourceKey == key; });
+			if (referencesKey)
+				it = gIniParamsBakeCache.erase(it);
+			else
+				++it;
+		}
+	}
+	gResourceContentGenCount.store(gResourceContentGenerations.size(), std::memory_order_release);
+	ReleaseSRWLockExclusive(&gResourceContentGenLock);
+}
+
+void DX12ClearResourceContentGenerations()
+{
+	AcquireSRWLockExclusive(&gResourceContentGenLock);
+	gResourceContentGenerations.clear();
+	gIniParamsBakeCache.clear();
+	gResourceContentGenCount.store(0, std::memory_order_release);
+	gIniParamsBakeCacheHits.store(0, std::memory_order_relaxed);
+	ReleaseSRWLockExclusive(&gResourceContentGenLock);
+}
+
+bool DX12MatchIniParamsBakeCache(
+	const void *deviceIdentity,
+	UINT64 reloadGeneration,
+	const std::wstring &sectionKey,
+	uint64_t workSignature,
+	const std::vector<std::pair<uint16_t, uint16_t>> &paramRanges,
+	const float *iniParams,
+	size_t iniParamsFloatCount,
+	const std::vector<DX12BakeCacheResourceSlot> &slots)
+{
+	const void *devKey = CanonicalResourceIdentity(deviceIdentity);
+	if (!devKey || sectionKey.empty() || slots.empty())
+		return false;
+	std::vector<uint32_t> currentBits;
+	ExtractIniParamBits(paramRanges, iniParams, iniParamsFloatCount, currentBits);
+	std::vector<const void *> canonicalSlotKeys(slots.size(), nullptr);
+	for (size_t i = 0; i < slots.size(); ++i)
+		canonicalSlotKeys[i] = CanonicalResourceIdentity(slots[i].resourceIdentity);
+
+	AcquireSRWLockShared(&gResourceContentGenLock);
+	const auto it = gIniParamsBakeCache.find(IniParamsBakeCacheKey{ devKey, sectionKey });
+	bool matched = false;
+	if (it != gIniParamsBakeCache.end()) {
+		const auto &entry = it->second;
+		if (entry.reloadGeneration == reloadGeneration &&
+			entry.workSignature == workSignature &&
+			entry.slots.size() == slots.size() &&
+			entry.iniParamBits == currentBits) {
+			matched = true;
+			for (size_t i = 0; i < slots.size(); ++i) {
+				const void *rk = canonicalSlotKeys[i];
+				const auto genIt = rk ? gResourceContentGenerations.find(rk) : gResourceContentGenerations.end();
+				const uint64_t curGen = genIt != gResourceContentGenerations.end() ? genIt->second : 0;
+				const IniParamsBakeCacheSlotState curState{
+					slots[i].tag, slots[i].isOutput, rk, slots[i].offsetOrExtra, curGen
+				};
+				if (!(entry.slots[i] == curState)) {
+					matched = false;
+					break;
+				}
+			}
+		}
+	}
+	ReleaseSRWLockShared(&gResourceContentGenLock);
+	if (matched)
+		gIniParamsBakeCacheHits.fetch_add(1, std::memory_order_relaxed);
+	return matched;
+}
+
+void DX12CommitIniParamsBakeCache(
+	const void *deviceIdentity,
+	UINT64 reloadGeneration,
+	const std::wstring &sectionKey,
+	uint64_t workSignature,
+	const std::vector<std::pair<uint16_t, uint16_t>> &paramRanges,
+	const float *iniParams,
+	size_t iniParamsFloatCount,
+	const std::vector<DX12BakeCacheResourceSlot> &slots)
+{
+	const void *devKey = CanonicalResourceIdentity(deviceIdentity);
+	if (!devKey || sectionKey.empty() || slots.empty())
+		return;
+	IniParamsBakeCacheEntry entry;
+	entry.reloadGeneration = reloadGeneration;
+	entry.workSignature = workSignature;
+	ExtractIniParamBits(paramRanges, iniParams, iniParamsFloatCount, entry.iniParamBits);
+	entry.slots.resize(slots.size());
+	for (size_t i = 0; i < slots.size(); ++i) {
+		entry.slots[i].tag = slots[i].tag;
+		entry.slots[i].isOutput = slots[i].isOutput;
+		entry.slots[i].resourceKey = CanonicalResourceIdentity(slots[i].resourceIdentity);
+		entry.slots[i].offsetOrExtra = slots[i].offsetOrExtra;
+	}
+	AcquireSRWLockExclusive(&gResourceContentGenLock);
+	for (auto &s : entry.slots) {
+		if (!s.resourceKey) {
+			s.contentGen = 0;
+			continue;
+		}
+		auto [genIt, inserted] = gResourceContentGenerations.try_emplace(s.resourceKey, 0ull);
+		if (inserted || genIt->second == 0)
+			genIt->second = ++gNextResourceContentGen;
+		s.contentGen = genIt->second;
+	}
+	gIniParamsBakeCache[IniParamsBakeCacheKey{ devKey, sectionKey }] = std::move(entry);
+	gResourceContentGenCount.store(gResourceContentGenerations.size(), std::memory_order_release);
+	ReleaseSRWLockExclusive(&gResourceContentGenLock);
+}
+
+uint64_t DX12GetIniParamsBakeCacheHitCount()
+{
+	return gIniParamsBakeCacheHits.load(std::memory_order_relaxed);
+}
+
 
 // Exported upload-channel state for the ExecuteCommandLists wrapper: the game
 // queue waits on the upload fence (GPU-side) before its next submit instead
@@ -769,6 +1025,14 @@ void DX12InvalidateLoadedResourceViews(const std::wstring &name)
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
 	if (const auto it = gLoadedResources.find(resolved); it != gLoadedResources.end()) {
 		auto &res = it->second;
+		if (res.resource)
+			DX12BumpResourceContentGeneration(res.resource);
+		if (res.uavResource)
+			DX12BumpResourceContentGeneration(res.uavResource);
+		if (res.srvResource)
+			DX12BumpResourceContentGeneration(res.srvResource);
+		if (res.primaryTextureView && res.primaryTextureView->resource)
+			DX12BumpResourceContentGeneration(res.primaryTextureView->resource.Get());
 		if (res.srvHeap) {
 			RetirePreSkinDescriptorHeap(res.srvHeap);
 			res.srvHeap = nullptr;
@@ -853,9 +1117,17 @@ std::atomic<bool> gHasEvictableFileTextures{false};
 std::atomic<UINT64> gLastEvictCheckPresent{0};
 
 constexpr UINT64 kVramEvictCheckIntervalPresents = 60ull;
-constexpr UINT64 kVramEvictNormalIdlePresents = 900ull;
-constexpr UINT64 kVramEvictPressureIdlePresents = 180ull;
-constexpr UINT64 kVramEvictableSoftCapBytes = 1536ull * 1024ull * 1024ull; // 1.5 GiB
+constexpr UINT64 kVramEvictNormalIdleMs = 60000ull; // 60 seconds when not under VRAM pressure
+constexpr UINT64 kVramEvictPressureIdlePresents = 300ull; // 300 frames when under VRAM pressure
+constexpr UINT64 kVramEvictableSoftCapBytes = 2560ull * 1024ull * 1024ull; // 2.5 GiB
+
+std::unordered_map<std::wstring, std::pair<UINT64, UINT64>> gEvictLastActiveState;
+std::atomic<UINT64> gVramEvictTestClockOffsetMs{0};
+
+inline UINT64 CurrentVramEvictTickMs() noexcept
+{
+	return GetTickCount64() + gVramEvictTestClockOffsetMs.load(std::memory_order_relaxed);
+}
 
 std::atomic<UINT64> gVramDiagEvictRuns{0};
 std::atomic<UINT64> gVramDiagEvictTotalCount{0};
@@ -894,6 +1166,7 @@ struct EvictCandidate {
 	std::wstring key;
 	UINT64 lastUsedPresent = 0;
 	UINT64 idlePresents = 0;
+	UINT64 idleMs = 0;
 	UINT64 estimatedVramBytes = 0;
 };
 
@@ -943,11 +1216,22 @@ DX12LoadedResource *DX12DdsTextureLoadUtils::EnsureResidentTexture(ID3D12Device 
 	const bool isPersistentRw = cfgPreCheck != gModResources.end() && IsPersistentRwTextureConfig(cfgPreCheck->second);
 	const bool looksLikeTexture = cfgPreCheck != gModResources.end() &&
 		DX12DdsTextureLoadUtils::ResourceConfigLooksLikeTexture(cfgPreCheck->second);
+	const bool explicitNonTexture = cfgPreCheck != gModResources.end() && !isPersistentRw && !looksLikeTexture;
 	ReleaseSRWLockShared(&gModLock);
 	if (isPersistentRw)
 		return EnsurePersistentRwTexture(device, name, view);
-	if (allowBuffer && !looksLikeTexture)
-		EnsureLoadedResourceForCommandList(device, name);
+	if (explicitNonTexture) {
+		if (!allowBuffer || !EnsureLoadedResourceForCommandList(device, name))
+			return nullptr;
+		DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+		const auto bufIt = gLoadedResources.find(name);
+		DX12LoadedResource *bufRec = (bufIt != gLoadedResources.end() && !bufIt->second.failed && bufIt->second.resource)
+			? &bufIt->second : nullptr;
+		if (bufRec)
+			bufRec->TouchLastUsedPresent(curPresent);
+		ReleaseSRWLockShared(&gModLock);
+		return bufRec;
+	}
 
 	DX12LoadedResource staged;
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
@@ -1482,6 +1766,7 @@ bool DX12DrawTextureCaptureUtils::Save(const std::wstring &name, const std::shar
 	DX12CapturedTextureRange range;
 	if (view.Format == DXGI_FORMAT_UNKNOWN || !range.Set(physical, view, pinned->gameAllocation))
 		return false;
+	DX12BumpResourceContentGeneration(pinned->resource.Get());
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
 	if (generation != gReloadGeneration) {
 		ReleaseSRWLockExclusive(&gModLock);
@@ -1522,6 +1807,26 @@ bool DX12DrawTextureCaptureUtils::Save(const std::wstring &name, const std::shar
 		name.c_str(), pinned->resource.Get(), static_cast<UINT>(view.Format), static_cast<UINT>(physical.Width),
 		physical.Height, physical.MipLevels);
 	return true;
+}
+
+bool DX12HasStaticTextureReplacementHash(uint32_t originalHash)
+{
+	const auto table = LoadStaticTextureReplacementSnapshot();
+	return table && table->enabled && table->byHash.contains(originalHash);
+}
+
+bool DX12HasDynamicTextureOverrideHashes()
+{
+	const auto *snapshot = LoadCommandExecutionRuntimeSnapshot();
+	return snapshot && !snapshot->textureOverridesByHash.empty();
+}
+
+bool DX12HasAnyTextureOverrideHash(uint32_t originalHash)
+{
+	if (DX12HasStaticTextureReplacementHash(originalHash))
+		return true;
+	const auto *snapshot = LoadCommandExecutionRuntimeSnapshot();
+	return snapshot && snapshot->textureOverridesByHash.contains(originalHash);
 }
 
 std::shared_ptr<const DX12TextureView> DX12ResolveStaticTextureReplacementSrv(
@@ -1986,6 +2291,7 @@ void ReleaseLoadedResourcesLocked()
 	sHasRetiredLoadedResources.store(true, std::memory_order_relaxed);
 	gLoadedResourcesEraseEpoch.fetch_add(1, std::memory_order_release);
 	gHasEvictableFileTextures.store(false, std::memory_order_release);
+	gEvictLastActiveState.clear();
 }
 
 UINT64 DX12VramEvictionVersion()
@@ -1998,9 +2304,14 @@ void DX12BumpVramEvictionVersion()
 	gVramEvictionVersion.fetch_add(1, std::memory_order_release);
 }
 
+void DX12AdvanceVramEvictTestClockMs(UINT64 deltaMs)
+{
+	gVramEvictTestClockOffsetMs.fetch_add(deltaMs, std::memory_order_relaxed);
+}
+
 
 static void EvictIdleLoadedResourcesLocked(
-	UINT64 currentPresent, bool memPressure, UINT64 memBytesToFree, bool *outUnderPressure)
+	UINT64 currentPresent, UINT64 currentTickMs, bool memPressure, UINT64 memBytesToFree, bool *outUnderPressure)
 {
 	// Count <captured> aliases per primaryTextureView and track each alias's latest
 	// usage so we never evict a file texture that is still pinned externally (e.g.,
@@ -2054,11 +2365,19 @@ static void EvictIdleLoadedResourcesLocked(
 			if (staticView.use_count() > 1)
 				externallyPinned = true;
 		}
-		if (externallyPinned)
+		if (externallyPinned) {
+			gEvictLastActiveState[key] = {lastUsed, currentTickMs};
 			continue;
+		}
+		auto activeIt = gEvictLastActiveState.find(key);
+		if (activeIt == gEvictLastActiveState.end() || lastUsed > activeIt->second.first) {
+			gEvictLastActiveState[key] = {lastUsed, currentTickMs};
+			activeIt = gEvictLastActiveState.find(key);
+		}
+		const UINT64 idleMs = currentTickMs >= activeIt->second.second ? (currentTickMs - activeIt->second.second) : 0ull;
 		const UINT64 idlePresents = currentPresent >= lastUsed ? (currentPresent - lastUsed) : 0ull;
-		if (idlePresents >= kVramEvictPressureIdlePresents)
-			candidates.push_back({key, lastUsed, idlePresents, rec.estimatedVramBytes});
+		if (idlePresents >= kVramEvictPressureIdlePresents || idleMs >= kVramEvictNormalIdleMs)
+			candidates.push_back({key, lastUsed, idlePresents, idleMs, rec.estimatedVramBytes});
 	}
 	const bool softCapExceeded = totalEvictableBytes > kVramEvictableSoftCapBytes;
 	const bool underPressure = memPressure || softCapExceeded;
@@ -2079,7 +2398,7 @@ static void EvictIdleLoadedResourcesLocked(
 	const UINT64 softCapExcess = softCapExceeded ? (totalEvictableBytes - kVramEvictableSoftCapBytes) : 0ull;
 	const UINT64 pressureTargetBytes = (std::max)(memBytesToFree, softCapExcess);
 	for (const auto &cand : candidates) {
-		const bool expiredNormal = cand.idlePresents >= kVramEvictNormalIdlePresents;
+		const bool expiredNormal = cand.idleMs >= kVramEvictNormalIdleMs;
 		const bool neededForPressure = underPressure &&
 			cand.idlePresents >= kVramEvictPressureIdlePresents &&
 			((memPressure && memBytesToFree == 0) || evictedBytes < pressureTargetBytes);
@@ -2106,8 +2425,13 @@ static void EvictIdleLoadedResourcesLocked(
 	for (const EvictCandidate *cand : toEvict) {
 		auto node = gLoadedResources.extract(cand->key);
 		if (!node.empty()) {
-			if (node.mapped().drawSrvTextureResource)
+			gEvictLastActiveState.erase(cand->key);
+			if (node.mapped().drawSrvTextureResource) {
 				evictedFileResources.insert(node.mapped().drawSrvTextureResource);
+				DX12ForgetResourceContentGeneration(node.mapped().drawSrvTextureResource);
+			}
+			if (node.mapped().primaryTextureView && node.mapped().primaryTextureView->resource)
+				DX12ForgetResourceContentGeneration(node.mapped().primaryTextureView->resource.Get());
 			retired.resources->insert(std::move(node));
 			++evictedCount;
 		}
@@ -2215,7 +2539,7 @@ void RetireExpiredLoadedResources()
 			}
 		}
 		if (TryAcquireSRWLockExclusive(&gModLock)) {
-			EvictIdleLoadedResourcesLocked(currentPresent, memPressure, memBytesToFree, &underPressure);
+			EvictIdleLoadedResourcesLocked(currentPresent, CurrentVramEvictTickMs(), memPressure, memBytesToFree, &underPressure);
 			ReleaseSRWLockExclusive(&gModLock);
 		}
 	}

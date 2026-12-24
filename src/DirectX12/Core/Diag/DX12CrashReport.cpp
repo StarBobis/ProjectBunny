@@ -55,8 +55,17 @@ namespace
 	std::atomic<bool> gStandbyWorkerStop{ false };
 	volatile LONG gStandbyWorkerBusy = 0;
 	std::atomic<uint64_t> gStandbyDumpCount{ 0 };
+	std::atomic<DWORD> gStandbyWorkerThreadId{ 0 };
 	struct CrashDumpWorkerParams;
 	CrashDumpWorkerParams *gStandbyDumpParams = nullptr;
+	struct CrashReportWorkerRequest
+	{
+		EXCEPTION_POINTERS *exception = nullptr;
+		DWORD faultingThreadId = 0;
+	};
+	CrashReportWorkerRequest gStandbyReportRequest = {};
+	std::atomic<bool> gStandbyReportPending{ false };
+	void WriteReport(EXCEPTION_POINTERS *exception, DWORD faultingThreadId);
 
 	struct CrashDumpWorkerParams
 	{
@@ -384,7 +393,8 @@ namespace
 		unsigned reported = 0;
 		if (Thread32First(snapshot, &entry)) {
 			do {
-				if (entry.th32OwnerProcessID != processId || entry.th32ThreadID == selfId)
+				if (entry.th32OwnerProcessID != processId || entry.th32ThreadID == selfId ||
+					entry.th32ThreadID == faultingThreadId)
 					continue;
 				if (reported >= kMaxThreads)
 					break;
@@ -521,18 +531,26 @@ namespace
 
 	DWORD WINAPI StandbyCrashWorkerThreadProc(LPVOID)
 	{
+		gStandbyWorkerThreadId.store(GetCurrentThreadId(), std::memory_order_release);
 		for (;;) {
 			if (WaitForSingleObject(gStandbyRequestEvent, INFINITE) != WAIT_OBJECT_0)
 				break;
 			if (gStandbyWorkerStop.load(std::memory_order_acquire))
 				break;
-			CrashDumpWorkerParams *params = gStandbyDumpParams;
-			gStandbyDumpParams = nullptr;
-			if (params)
-				WriteDumpDirect(params);
+			if (gStandbyReportPending.exchange(false, std::memory_order_acq_rel)) {
+				const CrashReportWorkerRequest req = gStandbyReportRequest;
+				gStandbyReportRequest = {};
+				WriteReport(req.exception, req.faultingThreadId);
+			} else {
+				CrashDumpWorkerParams *params = gStandbyDumpParams;
+				gStandbyDumpParams = nullptr;
+				if (params)
+					WriteDumpDirect(params);
+			}
 			if (gStandbyDoneEvent)
 				SetEvent(gStandbyDoneEvent);
 		}
+		gStandbyWorkerThreadId.store(0, std::memory_order_release);
 		gStandbyWorkerReady.store(false, std::memory_order_release);
 		return 0;
 	}
@@ -566,6 +584,15 @@ namespace
 	{
 		if (!params)
 			return false;
+		// When WriteReport itself was offloaded onto the standby worker thread
+		// (e.g. stack overflow on the faulting thread), we are already on the
+		// clean worker stack and must write the dump directly without re-waiting.
+		const DWORD standbyTid = gStandbyWorkerThreadId.load(std::memory_order_acquire);
+		if (standbyTid != 0 && GetCurrentThreadId() == standbyTid) {
+			WriteDumpDirect(params);
+			gStandbyDumpCount.fetch_add(1, std::memory_order_relaxed);
+			return params->succeeded;
+		}
 		if (gStandbyWorkerReady.load(std::memory_order_acquire) &&
 			gStandbyRequestEvent && gStandbyDoneEvent &&
 			InterlockedCompareExchange(&gStandbyWorkerBusy, 1, 0) == 0) {
@@ -603,7 +630,7 @@ namespace
 		WriteDumpOnWorkerThread(&params);
 	}
 
-	void WriteReport(EXCEPTION_POINTERS *exception)
+	void WriteReport(EXCEPTION_POINTERS *exception, DWORD faultingThreadId)
 	{
 		DX12McpMonitor::Emit(DX12McpMonitor::Kind::Failure, "unhandled_exception",
 			exception && exception->ExceptionRecord ? exception->ExceptionRecord->ExceptionCode : 0);
@@ -637,9 +664,11 @@ namespace
 				_O_WRONLY | _O_APPEND | _O_CREAT | _O_BINARY, _SH_DENYNO,
 				_S_IREAD | _S_IWRITE) != 0)
 			gLogFd = -1;
-		const DWORD threadId = GetCurrentThreadId();
-		Report("DX12Crash", "event=detected,version=%s,threadId=%lu,mode=%s",
-			MigotoDx12FileVersionString(), threadId, appendToLog ? "log" : "separate_file");
+		const DWORD threadId = faultingThreadId ? faultingThreadId : GetCurrentThreadId();
+		const bool offloaded = (threadId != GetCurrentThreadId());
+		Report("DX12Crash", "event=detected,version=%s,threadId=%lu,mode=%s,offloaded=%s",
+			MigotoDx12FileVersionString(), threadId, appendToLog ? "log" : "separate_file",
+			offloaded ? "true" : "false");
 
 		unsigned recordIndex = 0;
 		for (EXCEPTION_RECORD *record = exception ? exception->ExceptionRecord : nullptr;
@@ -692,8 +721,19 @@ namespace
 
 		const HANDLE process = GetCurrentProcess();
 		LoadUnwindTables(process, directory);
-		if (exception && exception->ContextRecord)
-			ReportStack(process, GetCurrentThread(), context, threadId);
+		if (exception && exception->ContextRecord) {
+			HANDLE walkThread = GetCurrentThread();
+			HANDLE openedFaultingThread = nullptr;
+			if (offloaded) {
+				openedFaultingThread = OpenThread(
+					THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, threadId);
+				if (openedFaultingThread)
+					walkThread = openedFaultingThread;
+			}
+			ReportStack(process, walkThread, context, threadId);
+			if (openedFaultingThread)
+				CloseHandle(openedFaultingThread);
+		}
 		ReportThreadContexts(threadId);
 		ReportBreadcrumbs(threadId);
 
@@ -708,10 +748,45 @@ namespace
 		gLogFd = -1;
 	}
 
+	bool ShouldOffloadReportToStandbyWorker(const EXCEPTION_POINTERS *exception) noexcept
+	{
+		if (exception && exception->ExceptionRecord &&
+			exception->ExceptionRecord->ExceptionCode == EXCEPTION_STACK_OVERFLOW)
+			return true;
+		ULONG_PTR lowLimit = 0;
+		ULONG_PTR highLimit = 0;
+		GetCurrentThreadStackLimits(&lowLimit, &highLimit);
+		const ULONG_PTR currentSp = reinterpret_cast<ULONG_PTR>(&lowLimit);
+		return lowLimit != 0 && currentSp > lowLimit && (currentSp - lowLimit) < 32768;
+	}
+
 	LONG WINAPI DX12CrashFilter(EXCEPTION_POINTERS *exception)
 	{
-		if (InterlockedCompareExchange(&gReportStarted, 1, 0) == 0)
-			WriteReport(exception);
+		if (InterlockedCompareExchange(&gReportStarted, 1, 0) == 0) {
+			const DWORD faultingThreadId = GetCurrentThreadId();
+			bool dispatched = false;
+			// On stack overflow (0xc00000fd) or low remaining stack (<32 KiB),
+			// running WriteReport on the faulting thread faults inside CRT
+			// formatting (vsnwprintf_s) before any log or dump reaches disk.
+			// Offload the entire report to the pre-spawned standby worker stack.
+			if (ShouldOffloadReportToStandbyWorker(exception) &&
+				gStandbyWorkerReady.load(std::memory_order_acquire) &&
+				gStandbyRequestEvent && gStandbyDoneEvent &&
+				faultingThreadId != gStandbyWorkerThreadId.load(std::memory_order_acquire) &&
+				InterlockedCompareExchange(&gStandbyWorkerBusy, 1, 0) == 0) {
+				ResetEvent(gStandbyDoneEvent);
+				gStandbyReportRequest.exception = exception;
+				gStandbyReportRequest.faultingThreadId = faultingThreadId;
+				gStandbyReportPending.store(true, std::memory_order_release);
+				SetEvent(gStandbyRequestEvent);
+				const DWORD wait = WaitForSingleObject(gStandbyDoneEvent, 20000);
+				if (wait == WAIT_OBJECT_0)
+					InterlockedExchange(&gStandbyWorkerBusy, 0);
+				dispatched = true;
+			}
+			if (!dispatched)
+				WriteReport(exception, faultingThreadId);
+		}
 		// The game's own crash handler (if any) was installed before us: it
 		// still decides what happens to the process.
 		if (gPreviousFilter)

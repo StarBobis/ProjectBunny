@@ -655,7 +655,7 @@ public:
 
 		static volatile LONG firstPresentLog = 0;
 		if (InterlockedCompareExchange(&firstPresentLog, 1, 0) == 0)
-			DX12_LOG_FLUSH("DX12PresentFirst",
+			DX12_LOG_WARNING_FLUSH("DX12PresentFirst",
 				"\"api\":\"%s\",\"stage\":\"wrapper_enter\",\"swapchain\":\"%p\",\"sync\":%u,\"flags\":\"0x%x\",\"skipAll\":%ld",
 				api, swapChain, syncInterval, flags, DX12HotPathState::skipAll.load());
 
@@ -688,7 +688,7 @@ public:
 			if (FAILED(skipHr)) {
 				ID3D12Device *failedDevice = nullptr;
 				if (SUCCEEDED(swapChain->GetDevice(IID_PPV_ARGS(&failedDevice))) && failedDevice) {
-					DX12_LOG_FLUSH("DX12PresentDiag",
+					DX12_LOG_WARNING_FLUSH("DX12PresentDiag",
 						"event=present_failed api=%s skipAll=1 hr=0x%lx removedReason=0x%lx",
 						api, static_cast<unsigned long>(skipHr),
 						static_cast<unsigned long>(failedDevice->GetDeviceRemovedReason()));
@@ -741,7 +741,7 @@ public:
 		if (FAILED(hr)) {
 			ID3D12Device *failedDevice = nullptr;
 			if (SUCCEEDED(swapChain->GetDevice(IID_PPV_ARGS(&failedDevice))) && failedDevice) {
-				DX12_LOG_FLUSH("DX12PresentDiag",
+				DX12_LOG_WARNING_FLUSH("DX12PresentDiag",
 					"event=present_failed api=%s skipAll=0 hr=0x%lx removedReason=0x%lx",
 					api, static_cast<unsigned long>(hr),
 					static_cast<unsigned long>(failedDevice->GetDeviceRemovedReason()));

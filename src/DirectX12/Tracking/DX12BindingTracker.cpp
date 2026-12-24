@@ -1247,7 +1247,20 @@ public:
 							cpuHandles.data(), cpuHandles.size(),
 							descriptors.data(), found.data(),
 							completeDescriptorResourceInfo);
+						const bool nativePaletteViews =
+							DX12StageGates::Enabled(DX12StageGates::Gate::NativePaletteViews);
+						const bool tryNativeTex2DSrv =
+							rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV && nativePaletteViews;
+						const bool tryNativeCbv =
+							rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_CBV && nativePaletteViews;
 						for (UINT offset = 0; offset < cpuHandles.size(); ++offset) {
+							if (!found[offset] && tryNativeTex2DSrv) {
+								found[offset] = DX12FindNativeTexture2DSrv(
+									cpuHandles[offset], &descriptors[offset]) ? 1 : 0;
+							} else if (!found[offset] && tryNativeCbv) {
+								found[offset] = DX12FindNativeCbv(
+									cpuHandles[offset], &descriptors[offset]) ? 1 : 0;
+							}
 							if (!found[offset] || descriptors[offset].kind != descriptorKind)
 								continue;
 							DX12CurrentComputeUavBinding binding;
@@ -1282,9 +1295,16 @@ public:
 						const SIZE_T cpuHandle =
 							heap.cpuStart + static_cast<SIZE_T>(descriptorIndex) * heap.increment;
 						DX12DescriptorSummary descriptor = {};
-						const bool foundDescriptor = completeDescriptorResourceInfo ?
+						bool foundDescriptor = completeDescriptorResourceInfo ?
 							DX12FindDescriptorSummaryByCpuHandle(cpuHandle, &descriptor) :
 							DX12FindDescriptorSummaryByCpuHandleLight(cpuHandle, &descriptor);
+						if (!foundDescriptor &&
+							DX12StageGates::Enabled(DX12StageGates::Gate::NativePaletteViews)) {
+							if (rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV)
+								foundDescriptor = DX12FindNativeTexture2DSrv(cpuHandle, &descriptor);
+							else if (rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_CBV)
+								foundDescriptor = DX12FindNativeCbv(cpuHandle, &descriptor);
+						}
 						if (foundDescriptor && descriptor.kind == descriptorKind) {
 							DX12CurrentComputeUavBinding binding;
 							binding.rootParameterIndex = root;
@@ -1402,9 +1422,11 @@ public:
 						DX12FindDescriptorSummaryByCpuHandle(cpuHandle, &descriptor) :
 						DX12FindDescriptorSummaryByCpuHandleLight(cpuHandle, &descriptor);
 					if (!foundDescriptor &&
-						rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV &&
 						DX12StageGates::Enabled(DX12StageGates::Gate::NativePaletteViews)) {
-						foundDescriptor = DX12FindNativeTexture2DSrv(cpuHandle, &descriptor);
+						if (rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV)
+							foundDescriptor = DX12FindNativeTexture2DSrv(cpuHandle, &descriptor);
+						else if (rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_CBV)
+							foundDescriptor = DX12FindNativeCbv(cpuHandle, &descriptor);
 					}
 					if (!foundDescriptor || descriptor.kind != descriptorKind)
 						continue;
@@ -4311,9 +4333,11 @@ bool DX12BindingTracker::GetCurrentShaderResourceBindingsByRegister(
 								DX12FindDescriptorSummaryByCpuHandle(cpuHandle, &descriptor) :
 								DX12FindDescriptorSummaryByCpuHandleLight(cpuHandle, &descriptor);
 							if (!foundDescriptor &&
-								rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV &&
 								DX12StageGates::Enabled(DX12StageGates::Gate::NativePaletteViews)) {
-								foundDescriptor = DX12FindNativeTexture2DSrv(cpuHandle, &descriptor);
+								if (rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV)
+									foundDescriptor = DX12FindNativeTexture2DSrv(cpuHandle, &descriptor);
+								else if (rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_CBV)
+									foundDescriptor = DX12FindNativeCbv(cpuHandle, &descriptor);
 							}
 							if (!foundDescriptor || descriptor.kind != descriptorKind)
 								continue;

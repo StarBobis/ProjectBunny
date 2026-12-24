@@ -501,6 +501,7 @@ public:
 		{
 			Bunny::DX12CustomShaderElementSpec spec;
 			std::vector<std::pair<UINT, std::shared_ptr<const DX12TextureView>>> textureSlots;
+			std::vector<std::pair<UINT, std::wstring>> bufferSrvSlots;
 			std::vector<std::pair<UINT, std::wstring>> cbvSlots;
 			std::vector<std::pair<UINT, std::wstring>> uavSlots;
 			std::vector<std::pair<UINT, std::wstring>> vertexBuffers;
@@ -688,6 +689,7 @@ public:
 		UINT64 generation = 0;
 		std::vector<float> iniParams; // kIniParamsFloat4Count * 4 floats
 		std::vector<std::pair<UINT, std::shared_ptr<const DX12TextureView>>> textureSlots;
+		std::vector<std::pair<UINT, std::wstring>> bufferSrvSlots;
 		std::vector<std::pair<UINT, std::wstring>> cbvSlots;
 		std::vector<std::pair<UINT, std::wstring>> uavSlots;
 		std::shared_ptr<const OutputOverrideState> outputOverride;

@@ -780,6 +780,12 @@ std::shared_ptr<DescriptorHeapRecord> InvalidateDescriptorHeapLocked(ID3D12Descr
 			record.cpuStart,
 			record.cpuStart + SIZE_T(record.desc.NumDescriptors) * record.increment);
 	}
+	if (record.desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
+		!record.gpuStart && record.cpuStart && record.desc.NumDescriptors && record.increment) {
+		DX12ForgetPendingStaticTextureSrvRange(
+			record.cpuStart,
+			record.cpuStart + SIZE_T(record.desc.NumDescriptors) * record.increment);
+	}
 	const auto cpu = gDescriptorHeapByCpuStart.find(record.cpuStart);
 	if (cpu != gDescriptorHeapByCpuStart.end() && cpu->second == heapIndex)
 		gDescriptorHeapByCpuStart.erase(cpu);
@@ -897,10 +903,12 @@ void InvalidateResourceLocked(ID3D12Resource *resource)
 		DX12InvalidateTextureHash(resource);
 		DX12ForgetResourceHashContamination(resource);
 		DX12DHashForgetResource(resource);
+		DX12ForgetResourceContentGeneration(resource);
 		if (canonical != resource) {
 			DX12InvalidateTextureHash(canonical);
 			DX12ForgetResourceHashContamination(canonical);
 			DX12DHashForgetResource(canonical);
+			DX12ForgetResourceContentGeneration(canonical);
 		}
 		return;
 	}
@@ -952,6 +960,7 @@ void InvalidateResourceLocked(ID3D12Resource *resource)
 	DX12ReadbackForgetWantedTexture(record.resource, true);
 	DX12InvalidateBufferContent(record.resource);
 	DX12ForgetLightOutputViewsResource(record.resource);
+	DX12ForgetResourceContentGeneration(record.resource);
 	if (canonical != record.resource) {
 		DX12InvalidateTextureHash(canonical);
 		DX12ForgetResourceHashContamination(canonical);
@@ -964,6 +973,7 @@ void InvalidateResourceLocked(ID3D12Resource *resource)
 	if (canonical != record.resource) {
 		DX12InvalidateBufferContent(canonical);
 		DX12ForgetLightOutputViewsResource(canonical);
+		DX12ForgetResourceContentGeneration(canonical);
 	}
 	record = ResourceRecord();
 	gFreeResourceSlots.push_back(index);
@@ -1351,6 +1361,9 @@ void CleanupTrackedResources()
 	DX12BufferResolveCacheUtils::InvalidateAllLocked("cleanup");
 	ReleaseSRWLockExclusive(&gDescriptorLock);
 	ReleaseSRWLockExclusive(&gResourceLock);
+	DX12ClearPendingStaticTextureSrvs();
+	DX12ClearPendingStripTextureCaptures();
+	DX12ClearResourceContentGenerations();
 	DX12DescriptorHeapShadowUtils::WaitForHeapReaders();
 	retired.clear();
 	AcquireSRWLockExclusive(&gCanonicalCacheLock);

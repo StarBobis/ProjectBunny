@@ -402,12 +402,46 @@ class DX12CustomShaderPipelineCache
 public:
 	using IniTextureSlots = std::bitset<DX12CustomShaderPipelineAssembler::kTableRegisterCount>;
 
+	struct ReflectedBufferSrvSlot {
+		uint8_t slot = 0;
+		uint8_t kind = 0;          // 1 = Typed, 2 = Structured, 3 = Raw
+		uint8_t returnType = 0;    // D3D_RESOURCE_RETURN_TYPE
+		uint8_t numComponents = 1; // 1..4
+		uint32_t stride = 0;
+	};
+
+	static DXGI_FORMAT FallbackTypedBufferFormat(uint8_t returnType, uint8_t numComponents)
+	{
+		const uint8_t comps = numComponents < 1 ? 1 : (numComponents > 4 ? 4 : numComponents);
+		switch (returnType) {
+		case D3D_RETURN_TYPE_UINT:
+			return comps == 1 ? DXGI_FORMAT_R32_UINT :
+				comps == 2 ? DXGI_FORMAT_R32G32_UINT :
+				comps == 3 ? DXGI_FORMAT_R32G32B32_UINT : DXGI_FORMAT_R32G32B32A32_UINT;
+		case D3D_RETURN_TYPE_SINT:
+			return comps == 1 ? DXGI_FORMAT_R32_SINT :
+				comps == 2 ? DXGI_FORMAT_R32G32_SINT :
+				comps == 3 ? DXGI_FORMAT_R32G32B32_SINT : DXGI_FORMAT_R32G32B32A32_SINT;
+		case D3D_RETURN_TYPE_UNORM:
+			return comps == 1 ? DXGI_FORMAT_R8_UNORM :
+				comps == 2 ? DXGI_FORMAT_R8G8_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
+		case D3D_RETURN_TYPE_SNORM:
+			return comps == 1 ? DXGI_FORMAT_R8_SNORM :
+				comps == 2 ? DXGI_FORMAT_R8G8_SNORM : DXGI_FORMAT_R8G8B8A8_SNORM;
+		default:
+			return comps == 1 ? DXGI_FORMAT_R32_FLOAT :
+				comps == 2 ? DXGI_FORMAT_R32G32_FLOAT :
+				comps == 3 ? DXGI_FORMAT_R32G32B32_FLOAT : DXGI_FORMAT_R32G32B32A32_FLOAT;
+		}
+	}
+
 	struct Pipeline {
 		ID3D12PipelineState *state = nullptr;
 		ID3D12RootSignature *rootSignature = nullptr;
 		bool ownsRootSignature = false;
 		DX12StandaloneRootLayout rootLayout;
 		IniTextureSlots floatTextures1D;
+		std::vector<ReflectedBufferSrvSlot> bufferSrvs;
 	};
 
 	struct PipelineKey
@@ -537,10 +571,12 @@ public:
 			layout.allowInputLayout = true;
 		}
 		IniTextureSlots floatTextures1D;
+		std::vector<ReflectedBufferSrvSlot> bufferSrvs;
 		for (size_t s = 0; s < 5; ++s) {
 			if (!stages[s])
 				continue;
 			CollectFloatTextures1D(stages[s], spec.iniParamsRegister, floatTextures1D);
+			CollectBufferSrvs(stages[s], bufferSrvs);
 			ReflectStageBindings(stages[s], layout, needsRootConstants);
 		}
 		layout.cbvBaseOffset = DX12CustomShaderPipelineAssembler::kTableRegisterCount;
@@ -627,7 +663,7 @@ public:
 				activeRoot->Release();
 			return {};
 		}
-		Pipeline entry{ pipeline, activeRoot, ownsRoot, std::move(layout), floatTextures1D };
+		Pipeline entry{ pipeline, activeRoot, ownsRoot, std::move(layout), floatTextures1D, std::move(bufferSrvs) };
 		set->pipelines.emplace(std::move(key), entry);
 		return entry;
 	}
@@ -682,6 +718,46 @@ private:
 			const UINT count = (std::min)(binding.BindCount, static_cast<UINT>(slots.size()) - binding.BindPoint);
 			for (UINT item = 0; item < count; ++item)
 				slots.set(binding.BindPoint + item);
+		}
+	}
+
+	static void CollectBufferSrvs(const DX12CustomShaderBytecode &shader, std::vector<ReflectedBufferSrvSlot> &out)
+	{
+		Microsoft::WRL::ComPtr<ID3D12ShaderReflection> reflection;
+		D3D12_SHADER_DESC desc{};
+		if (FAILED(DX12CustomShaderCompile::Reflect(shader.data, shader.size, &reflection)) ||
+			FAILED(reflection->GetDesc(&desc)))
+			return;
+		constexpr UINT kMaxSlots = DX12CustomShaderPipelineAssembler::kTableRegisterCount;
+		for (UINT i = 0; i < desc.BoundResources; ++i) {
+			D3D12_SHADER_INPUT_BIND_DESC b{};
+			if (FAILED(reflection->GetResourceBindingDesc(i, &b)) || b.Space != 0 || b.BindPoint >= kMaxSlots)
+				continue;
+			uint8_t kind = 0;
+			uint32_t stride = 0;
+			uint8_t retType = static_cast<uint8_t>(b.ReturnType);
+			uint8_t comps = static_cast<uint8_t>(((b.uFlags >> 2) & 0x3u) + 1u);
+			if (b.Type == D3D_SIT_BYTEADDRESS) {
+				kind = 3;
+				stride = 4;
+			} else if (b.Type == D3D_SIT_STRUCTURED) {
+				kind = 2;
+				stride = b.NumSamples ? b.NumSamples : 4u;
+			} else if (b.Type == D3D_SIT_TEXTURE &&
+				(b.Dimension == D3D_SRV_DIMENSION_BUFFER || b.Dimension == D3D_SRV_DIMENSION_BUFFEREX)) {
+				kind = 1;
+			} else {
+				continue;
+			}
+			const UINT count = b.BindCount ? (std::min)(b.BindCount, kMaxSlots - b.BindPoint) : 1u;
+			for (UINT item = 0; item < count; ++item) {
+				const uint8_t reg = static_cast<uint8_t>(b.BindPoint + item);
+				const auto existing = std::find_if(out.begin(), out.end(),
+					[reg](const ReflectedBufferSrvSlot &e) { return e.slot == reg; });
+				if (existing == out.end()) {
+					out.push_back(ReflectedBufferSrvSlot{ reg, kind, retType, comps, stride });
+				}
+			}
 		}
 	}
 

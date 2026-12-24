@@ -20,7 +20,7 @@ namespace
 {
 using Microsoft::WRL::ComPtr;
 constexpr UINT64 MaxCapture = 64ull << 20;
-constexpr UINT64 PageBudget = 256ull << 20;
+constexpr UINT64 PageBudget = 512ull << 20;
 constexpr UINT64 PageAlignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
 
 struct Page
@@ -41,6 +41,8 @@ std::mutex pageLock;
 std::vector<std::unique_ptr<Page>> sparePages;
 UINT64 allocatedBytes = 0;
 
+size_t ReclaimOrphanedPendingStrips(bool forceAll);
+
 void ReturnPage(Page *page)
 {
 	std::lock_guard lock(pageLock);
@@ -51,25 +53,47 @@ std::shared_ptr<Page> AcquirePage(ID3D12Device *device, UINT64 bytes)
 {
 	const UINT64 capacity = (bytes + PageAlignment - 1) & ~(PageAlignment - 1);
 	std::unique_ptr<Page> page;
-	{
-		std::lock_guard lock(pageLock);
-		auto best = sparePages.end();
-		for (auto it = sparePages.begin(); it != sparePages.end(); ++it) {
-			if ((*it)->device.Get() == device && (*it)->capacity >= capacity &&
-				(best == sparePages.end() || (*it)->capacity < (*best)->capacity))
-				best = it;
-		}
-		if (best != sparePages.end()) {
-			page = std::move(*best);
-			sparePages.erase(best);
-		} else {
+	for (int attempt = 0; attempt < 3; ++attempt) {
+		bool needHarvest = false;
+		bool tryReclaimStrips = false;
+		{
+			std::lock_guard lock(pageLock);
+			auto best = sparePages.end();
+			for (auto it = sparePages.begin(); it != sparePages.end(); ++it) {
+				if ((*it)->device.Get() == device && (*it)->capacity >= capacity &&
+					(best == sparePages.end() || (*it)->capacity < (*best)->capacity))
+					best = it;
+			}
+			if (best != sparePages.end()) {
+				page = std::move(*best);
+				sparePages.erase(best);
+				break;
+			}
 			while (allocatedBytes + capacity > PageBudget && !sparePages.empty()) {
 				allocatedBytes -= sparePages.back()->capacity;
 				sparePages.pop_back();
 			}
-			if (allocatedBytes + capacity > PageBudget)
+			if (allocatedBytes + capacity <= PageBudget) {
+				allocatedBytes += capacity;
+				DX12StaticTexDiag::readbackAllocBytes.store(allocatedBytes, std::memory_order_relaxed);
+				break;
+			}
+			needHarvest = attempt < 2 && DX12ReadbackAwaitingPublication();
+			tryReclaimStrips = attempt < 2;
+			if (!needHarvest && !tryReclaimStrips) {
+				DX12StaticTexDiag::readbackAllocBytes.store(allocatedBytes, std::memory_order_relaxed);
 				return {};
-			allocatedBytes += capacity;
+			}
+		}
+		bool reclaimedAny = false;
+		if (tryReclaimStrips)
+			reclaimedAny = ReclaimOrphanedPendingStrips(attempt == 1) > 0;
+		if (needHarvest)
+			DX12ReadbackPublishReady();
+		if (!needHarvest && !reclaimedAny && attempt == 1) {
+			std::lock_guard lock(pageLock);
+			DX12StaticTexDiag::readbackAllocBytes.store(allocatedBytes, std::memory_order_relaxed);
+			return {};
 		}
 	}
 	if (!page) {
@@ -87,6 +111,7 @@ std::shared_ptr<Page> AcquirePage(ID3D12Device *device, UINT64 bytes)
 			&desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&page->buffer)))) {
 			std::lock_guard lock(pageLock);
 			allocatedBytes -= capacity;
+			DX12StaticTexDiag::readbackAllocBytes.store(allocatedBytes, std::memory_order_relaxed);
 			return {};
 		}
 	}
@@ -144,6 +169,7 @@ struct Capture
 	UINT rows = 0;
 	UINT64 rowBytes = 0;
 	bool retryTextureHash = true;
+	bool isStripKeepAlive = false;
 	ActiveTextureCaptureToken textureCaptureToken;
 	DX12Mcp::LiveCopy live;
 	std::optional<std::weak_ptr<DX12CommandBufferReadback>> command;
@@ -346,6 +372,8 @@ void Publish(const SubmittedRecording &submitted)
 	if (submitted.recording->execution != submitted.execution)
 		return;
 	for (const Capture &capture : submitted.recording->captures) {
+		if (capture.isStripKeepAlive)
+			continue;
 		if (capture.command) {
 			PublishCommand(capture);
 			continue;
@@ -381,10 +409,26 @@ void Publish(const SubmittedRecording &submitted)
 				capture.sampleFormat, footprint.Width, footprint.Height, footprint.RowPitch);
 		} else if (capture.rows) {
 			uint32_t hash = 0;
+			uint32_t dataHash = 0;
+			uint32_t legacyDataHash = 0;
+			const bool wantDx11HashCompat =
+				capture.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+				(DX12HasStaticTextureReplacements() || DX12HasDynamicTextureOverrideHashes());
 			const UINT64 slicePitch = static_cast<UINT64>(capture.footprint.Footprint.RowPitch) * capture.rows;
 			if (DX12TextureHashUtils::TextureTopMipHashFromLayout(capture.desc,
-				bytes, capture.footprint.Footprint.RowPitch, slicePitch, capture.rowBytes, capture.rows, &hash))
+				bytes, capture.footprint.Footprint.RowPitch, slicePitch, capture.rowBytes, capture.rows, &hash,
+				wantDx11HashCompat ? &dataHash : nullptr,
+				wantDx11HashCompat ? &legacyDataHash : nullptr)) {
+				if (wantDx11HashCompat) {
+					hash = DX12TextureHashUtils::ResolveDx11StyleTexture2DHashVariant(
+						capture.desc, hash, dataHash, legacyDataHash, DX12HasAnyTextureOverrideHash);
+				}
+				if (wantDx11HashCompat && DX12HasDynamicTextureOverrideHashes() &&
+					!DX12HasStaticTextureReplacementHash(hash) && DX12HasAnyTextureOverrideHash(hash)) {
+					DX12StaticTexDiag::dynHashMatches.fetch_add(1, std::memory_order_relaxed);
+				}
 				DX12CacheTextureHash(capture.target, hash, &capture.desc, "async_readback");
+			}
 		} else {
 			if (!DX12CacheBufferContentRange(capture.target, capture.targetOffset,
 				bytes, static_cast<size_t>(capture.size)))
@@ -495,8 +539,12 @@ void DX12MarkTextureHashWanted(ID3D12Resource *texture)
 	wantedCount.store(wanted.size(), std::memory_order_release);
 }
 
-void DX12ReadbackForgetWantedTexture(ID3D12Resource *resource, bool)
+void DX12ReadbackForgetWantedTexture(ID3D12Resource *resource, bool resourceDying)
 {
+	if (resourceDying && resource) {
+		DX12ForgetPendingStaticTextureSrvs(resource);
+		DX12ForgetPendingStripTextureCapture(resource);
+	}
 	if (!wantedCount.load(std::memory_order_acquire))
 		return;
 	std::lock_guard lock(wantedLock);
@@ -577,7 +625,12 @@ bool CaptureTexture(ID3D12GraphicsCommandList *list, ID3D12Resource *target,
 	dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
 	dst.PlacedFootprint = capture.footprint;
 	dst.PlacedFootprint.Offset = capture.offset;
-	copy(dst, capture.size);
+	if constexpr (std::is_same_v<std::invoke_result_t<Copy, const D3D12_TEXTURE_COPY_LOCATION &, UINT64>, bool>) {
+		if (!copy(dst, capture.size))
+			return false;
+	} else {
+		copy(dst, capture.size);
+	}
 	capture.textureCaptureToken = ActiveTextureCaptureToken(true);
 	record->captures.push_back(std::move(capture));
 	return true;
@@ -600,6 +653,99 @@ void DeferTexture(ID3D12GraphicsCommandList *list, ID3D12Resource *target, bool 
 	GetRecording(list)->captures.push_back(std::move(dirty));
 }
 
+struct PendingStripCapture {
+	std::shared_ptr<Page> page;
+	D3D12_RESOURCE_DESC desc{};
+	D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+	D3D12_COMMAND_LIST_TYPE listType = D3D12_COMMAND_LIST_TYPE_DIRECT;
+	UINT totalRows = 0;
+	UINT64 rowBytes = 0;
+	UINT64 totalSize = 0;
+	UINT nextY = 0;
+	ULONGLONG startedTick = 0;
+};
+
+struct PendingStripState {
+	std::atomic<bool> alive{true};
+	std::atomic<size_t> count{0};
+	std::mutex lock;
+	std::unordered_map<ID3D12Resource*, PendingStripCapture> byResource;
+
+	~PendingStripState()
+	{
+		alive.store(false, std::memory_order_release);
+		count.store(0, std::memory_order_release);
+	}
+};
+
+PendingStripState gPendingStrips;
+
+size_t ReclaimOrphanedPendingStrips(bool forceAll)
+{
+	if (!gPendingStrips.alive.load(std::memory_order_acquire) ||
+		!gPendingStrips.count.load(std::memory_order_acquire))
+		return 0;
+	std::vector<std::shared_ptr<Page>> releasedPages;
+	{
+		std::lock_guard sLock(gPendingStrips.lock);
+		if (!gPendingStrips.alive.load(std::memory_order_relaxed))
+			return 0;
+		const ULONGLONG now = GetTickCount64();
+		for (auto it = gPendingStrips.byResource.begin(); it != gPendingStrips.byResource.end();) {
+			if (forceAll || (now >= it->second.startedTick && now - it->second.startedTick > 500)) {
+				if (it->second.page)
+					releasedPages.push_back(std::move(it->second.page));
+				it = gPendingStrips.byResource.erase(it);
+			} else {
+				++it;
+			}
+		}
+		gPendingStrips.count.store(gPendingStrips.byResource.size(), std::memory_order_release);
+		DX12StaticTexDiag::pendingStripsActive.store(gPendingStrips.byResource.size(), std::memory_order_relaxed);
+	}
+	return releasedPages.size();
+}
+
+bool CopyUploadRowsToReadbackBuffer(
+	ID3D12GraphicsCommandList *list,
+	ID3D12Resource *dstBuffer,
+	UINT64 dstCapacity,
+	UINT64 dstBaseOffset,
+	UINT dstRowStart,
+	UINT dstPitch,
+	ID3D12Resource *srcBuffer,
+	UINT64 srcStartOffset,
+	UINT srcPitch,
+	UINT stripRows,
+	UINT64 rowBytes)
+{
+	if (!list || !dstBuffer || !srcBuffer || !stripRows || !rowBytes || srcPitch < rowBytes || dstPitch < rowBytes)
+		return false;
+	const auto srcBufDesc = srcBuffer->GetDesc();
+	if (srcBufDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+		return false;
+	const UINT64 srcNeeded = static_cast<UINT64>(stripRows - 1) * srcPitch + rowBytes;
+	const UINT64 dstFirstByte = dstBaseOffset + static_cast<UINT64>(dstRowStart) * dstPitch;
+	const UINT64 dstNeeded = static_cast<UINT64>(stripRows - 1) * dstPitch + rowBytes;
+	if (srcStartOffset > srcBufDesc.Width || srcNeeded > srcBufDesc.Width - srcStartOffset)
+		return false;
+	if (dstFirstByte > dstCapacity || dstNeeded > dstCapacity - dstFirstByte)
+		return false;
+	if (srcPitch == dstPitch) {
+		list->CopyBufferRegion(dstBuffer, dstFirstByte, srcBuffer, srcStartOffset, dstNeeded);
+		return true;
+	}
+	for (UINT r = 0; r < stripRows; ++r) {
+		list->CopyBufferRegion(
+			dstBuffer,
+			dstFirstByte + static_cast<UINT64>(r) * dstPitch,
+			srcBuffer,
+			srcStartOffset + static_cast<UINT64>(r) * srcPitch,
+			rowBytes);
+	}
+	return true;
+}
+
 D3D12_TEXTURE_COPY_LOCATION TopMip(ID3D12Resource *resource)
 {
 	D3D12_TEXTURE_COPY_LOCATION location = {};
@@ -607,6 +753,31 @@ D3D12_TEXTURE_COPY_LOCATION TopMip(ID3D12Resource *resource)
 	location.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
 	return location;
 }
+}
+
+void DX12ForgetPendingStripTextureCapture(ID3D12Resource *resource)
+{
+	if (!resource || !gPendingStrips.alive.load(std::memory_order_acquire) ||
+		!gPendingStrips.count.load(std::memory_order_acquire))
+		return;
+	std::shared_ptr<Page> droppedPage;
+	{
+		std::lock_guard lock(gPendingStrips.lock);
+		if (!gPendingStrips.alive.load(std::memory_order_relaxed))
+			return;
+		const auto it = gPendingStrips.byResource.find(resource);
+		if (it != gPendingStrips.byResource.end()) {
+			droppedPage = std::move(it->second.page);
+			gPendingStrips.byResource.erase(it);
+			gPendingStrips.count.store(gPendingStrips.byResource.size(), std::memory_order_release);
+			DX12StaticTexDiag::pendingStripsActive.store(gPendingStrips.byResource.size(), std::memory_order_relaxed);
+		}
+	}
+}
+
+void DX12ClearPendingStripTextureCaptures()
+{
+	ReclaimOrphanedPendingStrips(true);
 }
 
 void DX12ReadbackRecordTextureCopy(ID3D12GraphicsCommandList *list, ID3D12Resource *target,
@@ -625,19 +796,39 @@ void DX12ReadbackRecordTextureCopy(ID3D12GraphicsCommandList *list, ID3D12Resour
 	const UINT64 workFlags = DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed);
 	constexpr UINT64 captureFlags = DX12HotPathState::FLAG_HUNT_ENABLED |
 		DX12HotPathState::FLAG_FRAME_ANALYSIS_ACTIVE | DX12HotPathState::FLAG_SHADER_DUMP_ACTIVE;
-	constexpr UINT64 eagerWorkFlags = captureFlags |
+	constexpr UINT64 unfilteredEagerFlags = captureFlags |
 		DX12HotPathState::FLAG_TEXTURE_FILTER_HASH | DX12HotPathState::FLAG_SKIN_PROBE |
 		DX12HotPathState::FLAG_SHADER_DESCRIPTOR_TRACK | DX12HotPathState::FLAG_DUMP_USAGE |
 		DX12HotPathState::FLAG_AUTO_CHECK_COMPUTE | DX12HotPathState::FLAG_AUTO_CHECK_GRAPHICS;
-	// Auto-gate eager texture readback: only hash streamed texture uploads eagerly
-	// when an active consumer actually needs pre-populated hashes (static texture
-	// replacements, deny_cpu_read/expand_region_copy, filter_index hash, skin probe,
-	// shader descriptor tracking, dump_usage, or Hunt/FA/Dump). Direct unit-test
-	// calls bypass NeedsTextureHashTracking and preserve explicit Gate::TextureHashEager semantics.
+	constexpr D3D12_RESOURCE_FLAGS kDynamicGpuWriteFlags =
+		D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+		D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+		D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+	const bool isStaticTextureAsset =
+		(desc.Flags & kDynamicGpuWriteFlags) == 0 &&
+		desc.Width <= 4096 && desc.Height <= 4096;
+	const bool normalOrHdrBc =
+		desc.Format == DXGI_FORMAT_BC4_TYPELESS || desc.Format == DXGI_FORMAT_BC4_UNORM || desc.Format == DXGI_FORMAT_BC4_SNORM ||
+		desc.Format == DXGI_FORMAT_BC5_TYPELESS || desc.Format == DXGI_FORMAT_BC5_UNORM || desc.Format == DXGI_FORMAT_BC5_SNORM ||
+		desc.Format == DXGI_FORMAT_BC6H_TYPELESS || desc.Format == DXGI_FORMAT_BC6H_UF16 || desc.Format == DXGI_FORMAT_BC6H_SF16;
+	const bool isEligibleStrip2dAsset = isStaticTextureAsset && !normalOrHdrBc;
+	// Auto-gate eager texture readback: unfiltered consumers (capture/hunt/FA/dump,
+	// deny_cpu_read/expand_region_copy, filter_index hash, skin probe, shader
+	// descriptor tracking, auto_check, or direct unit-test calls) hash all textures;
+	// static/dynamic texture overrides hash <=4K immutable/default texture assets
+	// (including BC4/BC5/BC6H normal/mask maps) while restricting multi-strip
+	// streaming ring-buffer accumulation to non-normal/non-HDR <=4K 2D assets.
+	const bool unfilteredEagerConsumer =
+		DX12HasDenyCpuReadOverrides() ||
+		DX12HasExpandRegionCopyOverrides() ||
+		DX12HotPathState::HasAnyFlag(workFlags, unfilteredEagerFlags) ||
+		!DX12HotPathState::NeedsTextureHashTracking(workFlags);
+	const bool filtered2dOverrideConsumer =
+		isStaticTextureAsset &&
+		(DX12HasStaticTextureReplacements() ||
+		 DX12HasDynamicTextureOverrideHashes());
 	const bool eagerNeeded = DX12StageGates::Enabled(DX12StageGates::Gate::TextureHashEager) &&
-		(DX12HasEagerTextureHashOverrides() ||
-		 DX12HotPathState::HasAnyFlag(workFlags, eagerWorkFlags) ||
-		 !DX12HotPathState::NeedsTextureHashTracking(workFlags));
+		(unfilteredEagerConsumer || filtered2dOverrideConsumer);
 	if (!eagerNeeded && !(workFlags & captureFlags) && !IsWanted(target)) {
 		// Invalidate in submission order even when no GPU copy is recorded.
 		// A late hash from an older submission must not match the new contents.
@@ -692,9 +883,168 @@ void DX12ReadbackRecordTextureCopy(ID3D12GraphicsCommandList *list, ID3D12Resour
 					source.pResource, source.PlacedFootprint.Offset, size);
 			else
 				list->CopyTextureRegion(&dst, 0, 0, 0, &source, box);
-		}))
+		})) {
 			return;
+		}
 	}
+
+	// Support boxed or multi-strip PLACED_FOOTPRINT uploads for immutable/static 2D assets
+	// (e.g. Unity AsyncUploadManager ring-buffer slices on D3D12_COMMAND_LIST_TYPE_COPY where
+	// no transition barrier follows). Exclude RT/DS/UAV, BC4/BC5/BC6H, and >4K scene textures,
+	// bound concurrent incomplete strip buffers to <=8 / 500ms TTL so sub-box atlas updates never
+	// hoard readback pages, and retain every in-flight page until its queue fence completes.
+	if (buffer && (DX12HasStaticTextureReplacements() || DX12HasDynamicTextureOverrideHashes()) &&
+		desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+		isStaticTextureAsset &&
+		!x && !z && width == desc.Width && depth == 1 && height > 0 && y + height <= expectedHeight) {
+		const bool bc = DX12TextureHashUtils::IsBlockCompressedFormat(desc.Format);
+		const UINT blockW = bc ? 4u : 1u;
+		const UINT blockH = bc ? 4u : 1u;
+		const uint32_t bpp = DX12TextureHashUtils::BitsPerPixel(desc.Format);
+		const UINT64 unitBytes = bc ? (bpp == 4 ? 8ull : 16ull) : (bpp / 8ull);
+		const UINT boxLeft = box ? box->left : 0u;
+		const UINT boxTop = box ? box->top : 0u;
+		const UINT boxFront = box ? box->front : 0u;
+		const bool aligned = unitBytes > 0 &&
+			(y % blockH) == 0 &&
+			((height % blockH) == 0 || (y + height == expectedHeight)) &&
+			(boxLeft % blockW) == 0 &&
+			(boxTop % blockH) == 0;
+		if (aligned) {
+			const UINT srcPitch = source.PlacedFootprint.Footprint.RowPitch;
+			const UINT srcSliceRows = DX12TextureHashUtils::Texture2DTopMipRowCount(
+				desc.Format, source.PlacedFootprint.Footprint.Height);
+			const UINT64 srcStartRow = static_cast<UINT64>(boxFront) * srcSliceRows + (boxTop / blockH);
+			const UINT64 srcColBytes = static_cast<UINT64>(boxLeft / blockW) * unitBytes;
+			const UINT64 srcStartOffset = source.PlacedFootprint.Offset + srcStartRow * srcPitch + srcColBytes;
+			const UINT dstRowStart = y / blockH;
+			const UINT stripRows = DX12TextureHashUtils::Texture2DTopMipRowCount(desc.Format, height);
+
+			// Single full-frame boxed upload (y == 0 && height == expectedHeight)
+			if (y == 0 && height == expectedHeight) {
+				if (CaptureTexture(list, target, desc, 0, [&](const auto &dst, UINT64 size) -> bool {
+					return CopyUploadRowsToReadbackBuffer(
+						list, dst.pResource, dst.PlacedFootprint.Offset + size,
+						dst.PlacedFootprint.Offset, 0,
+						dst.PlacedFootprint.Footprint.RowPitch,
+						source.pResource, srcStartOffset, srcPitch,
+						stripRows, DX12TextureHashUtils::Texture2DTopMipRowBytes(desc.Format, static_cast<UINT>(desc.Width)));
+				})) {
+					return;
+				}
+			} else if (isEligibleStrip2dAsset) {
+				// Multi-strip streaming upload across one or more command lists on the same queue type
+				auto record = GetRecording(list);
+				const D3D12_COMMAND_LIST_TYPE listType = list->GetType();
+				if (record && record->device && gPendingStrips.alive.load(std::memory_order_acquire)) {
+					if (y == 0) {
+						ReclaimOrphanedPendingStrips(false);
+						PendingStripCapture state{};
+						state.desc = desc;
+						state.listType = listType;
+						state.startedTick = GetTickCount64();
+						record->device->GetCopyableFootprints(
+							&state.desc, 0, 1, 0, &state.footprint, &state.totalRows, &state.rowBytes, &state.totalSize);
+						if (state.totalSize > 0 && state.totalSize <= MaxCapture)
+							state.page = AcquirePage(record->device.Get(), state.totalSize);
+						std::shared_ptr<Page> evictedPage;
+						if (state.page) {
+							std::unique_lock sLock(gPendingStrips.lock);
+							if (CopyUploadRowsToReadbackBuffer(
+									list, state.page->buffer.Get(), state.page->capacity, 0, 0,
+									state.footprint.Footprint.RowPitch,
+									source.pResource, srcStartOffset, srcPitch,
+									stripRows, state.rowBytes)) {
+								auto existingIt = gPendingStrips.byResource.find(target);
+								if (existingIt != gPendingStrips.byResource.end()) {
+									evictedPage = std::move(existingIt->second.page);
+									gPendingStrips.byResource.erase(existingIt);
+								} else if (gPendingStrips.byResource.size() >= 8) {
+									auto oldest = gPendingStrips.byResource.begin();
+									for (auto it = gPendingStrips.byResource.begin(); it != gPendingStrips.byResource.end(); ++it) {
+										if (it->second.startedTick < oldest->second.startedTick)
+											oldest = it;
+									}
+									evictedPage = std::move(oldest->second.page);
+									gPendingStrips.byResource.erase(oldest);
+								}
+								auto keepPage = state.page;
+								state.nextY = height;
+								gPendingStrips.byResource.emplace(target, std::move(state));
+								gPendingStrips.count.store(gPendingStrips.byResource.size(), std::memory_order_release);
+								DX12StaticTexDiag::pendingStripsActive.store(gPendingStrips.byResource.size(), std::memory_order_relaxed);
+								sLock.unlock();
+								evictedPage.reset();
+								Capture keepAlive{};
+								keepAlive.target = target;
+								keepAlive.page = std::move(keepPage);
+								keepAlive.rows = 1;
+								keepAlive.isStripKeepAlive = true;
+								record->captures.push_back(std::move(keepAlive));
+								return;
+							}
+							auto oldIt = gPendingStrips.byResource.find(target);
+							if (oldIt != gPendingStrips.byResource.end()) {
+								evictedPage = std::move(oldIt->second.page);
+								gPendingStrips.byResource.erase(oldIt);
+								gPendingStrips.count.store(gPendingStrips.byResource.size(), std::memory_order_release);
+								DX12StaticTexDiag::pendingStripsActive.store(gPendingStrips.byResource.size(), std::memory_order_relaxed);
+							}
+						}
+						evictedPage.reset();
+					} else {
+						std::shared_ptr<Page> evictedPage;
+						std::unique_lock sLock(gPendingStrips.lock);
+						auto it = gPendingStrips.byResource.find(target);
+						if (it != gPendingStrips.byResource.end() && it->second.listType == listType &&
+							it->second.nextY == y && it->second.page) {
+							if (CopyUploadRowsToReadbackBuffer(
+									list, it->second.page->buffer.Get(), it->second.page->capacity, 0, dstRowStart,
+									it->second.footprint.Footprint.RowPitch,
+									source.pResource, srcStartOffset, srcPitch,
+									stripRows, it->second.rowBytes)) {
+								it->second.nextY = y + height;
+								if (it->second.nextY == expectedHeight) {
+									Capture capture{};
+									capture.target = target;
+									capture.desc = it->second.desc;
+									capture.footprint = it->second.footprint;
+									capture.rows = it->second.totalRows;
+									capture.rowBytes = it->second.rowBytes;
+									capture.size = it->second.totalSize;
+									capture.page = std::move(it->second.page);
+									capture.offset = 0;
+									capture.textureCaptureToken = ActiveTextureCaptureToken(true);
+									gPendingStrips.byResource.erase(it);
+									gPendingStrips.count.store(gPendingStrips.byResource.size(), std::memory_order_release);
+									DX12StaticTexDiag::pendingStripsActive.store(gPendingStrips.byResource.size(), std::memory_order_relaxed);
+									sLock.unlock();
+									record->captures.push_back(std::move(capture));
+									return;
+								}
+								auto keepPage = it->second.page;
+								sLock.unlock();
+								Capture keepAlive{};
+								keepAlive.target = target;
+								keepAlive.page = std::move(keepPage);
+								keepAlive.rows = 1;
+								keepAlive.isStripKeepAlive = true;
+								record->captures.push_back(std::move(keepAlive));
+								return;
+							}
+							evictedPage = std::move(it->second.page);
+							gPendingStrips.byResource.erase(it);
+							gPendingStrips.count.store(gPendingStrips.byResource.size(), std::memory_order_release);
+							DX12StaticTexDiag::pendingStripsActive.store(gPendingStrips.byResource.size(), std::memory_order_relaxed);
+						}
+						sLock.unlock();
+						evictedPage.reset();
+					}
+				}
+			}
+		}
+	}
+
 	DeferTexture(list, target);
 }
 

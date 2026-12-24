@@ -429,6 +429,47 @@ namespace DX12WrapperDetail
 				this, tracker);
 		}
 
+		~LifetimeTrackerWrapper() override
+		{
+			ReleaseAllOwnedWrappers();
+		}
+
+		void TrackOwnedWrapper(IUnknown *wrappedObject)
+		{
+			if (!wrappedObject)
+				return;
+			IUnknown *unwrapped = DX12Wrapper::Unwrap(wrappedObject);
+			if (!unwrapped || unwrapped == wrappedObject)
+				return;
+			IUnknown *identity = GetIdentity(unwrapped);
+			IUnknown *key = identity ? identity : unwrapped;
+			Microsoft::WRL::ComPtr<IUnknown> previous;
+			{
+				std::lock_guard<std::mutex> lock(mOwnedWrappersMutex);
+				auto &slot = mOwnedWrappers[key];
+				previous = std::move(slot);
+				slot = wrappedObject;
+			}
+			previous.Reset();
+			if (identity)
+				identity->Release();
+		}
+
+		void ReleaseAllOwnedWrappers()
+		{
+			std::vector<Microsoft::WRL::ComPtr<IUnknown>> toRelease;
+			{
+				std::lock_guard<std::mutex> lock(mOwnedWrappersMutex);
+				if (mOwnedWrappers.empty())
+					return;
+				toRelease.reserve(mOwnedWrappers.size());
+				for (auto &kv : mOwnedWrappers)
+					toRelease.push_back(std::move(kv.second));
+				mOwnedWrappers.clear();
+			}
+			toRelease.clear();
+		}
+
 		void *GetLifetimeTrackerWrapperInterface(REFIID riid)
 		{
 			if (IsEqualIID(riid, __uuidof(IUnknown)) || IsEqualIID(riid, __uuidof(ID3D12LifetimeTracker)))
@@ -499,13 +540,37 @@ namespace DX12WrapperDetail
 
 		HRESULT STDMETHODCALLTYPE DestroyOwnedObject(ID3D12DeviceChild *pObject) override
 		{
-			return mTracker->DestroyOwnedObject(
-				reinterpret_cast<ID3D12DeviceChild*>(DX12Wrapper::Unwrap(pObject)));
+			ID3D12DeviceChild *nativeChild =
+				reinterpret_cast<ID3D12DeviceChild*>(DX12Wrapper::Unwrap(pObject));
+			IUnknown *identity = nativeChild ? GetIdentity(nativeChild) : nullptr;
+			IUnknown *key = identity ? identity : static_cast<IUnknown*>(nativeChild);
+			const HRESULT hr = mTracker->DestroyOwnedObject(nativeChild);
+			if (SUCCEEDED(hr)) {
+				if (!nativeChild) {
+					ReleaseAllOwnedWrappers();
+				} else if (key) {
+					Microsoft::WRL::ComPtr<IUnknown> releasedWrapper;
+					{
+						std::lock_guard<std::mutex> lock(mOwnedWrappersMutex);
+						auto it = mOwnedWrappers.find(key);
+						if (it != mOwnedWrappers.end()) {
+							releasedWrapper = std::move(it->second);
+							mOwnedWrappers.erase(it);
+						}
+					}
+					releasedWrapper.Reset();
+				}
+			}
+			if (identity)
+				identity->Release();
+			return hr;
 		}
 
 	public:
 		std::atomic<long> mRefCount{1};
 		ID3D12LifetimeTracker *mTracker = nullptr;
+		std::mutex mOwnedWrappersMutex;
+		std::unordered_map<IUnknown*, Microsoft::WRL::ComPtr<IUnknown>> mOwnedWrappers;
 	};
 
 	class ProtectedResourceSessionWrapper final : public ID3D12ProtectedResourceSession1, public WrapperBase

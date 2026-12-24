@@ -317,8 +317,11 @@ public:
 			return;
 		}
 		if (!shaderInfo.hasCS) {
-			if (debug)
-				DX12_LOG_TEXT("DX12ExecuteIndirectRuntime: PSO is not compute\n");
+			if (debug) {
+				static std::atomic<unsigned> sNonComputeLogs{0};
+				if (sNonComputeLogs.fetch_add(1, std::memory_order_relaxed) < 5)
+					DX12_LOG_TEXT("DX12ExecuteIndirectRuntime: PSO is not compute\n");
+			}
 			return;
 		}
 

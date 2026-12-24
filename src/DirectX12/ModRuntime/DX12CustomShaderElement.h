@@ -221,6 +221,8 @@ public:
 	bool inlineGraphics = false;
 	bool deferToRenderPassEnd = false;
 	bool localComputeIniParams = false;
+	bool cacheOnIniParams = false;
+	std::vector<std::pair<uint16_t, uint16_t>> cacheIniParamRanges;
 	int iniParamsRegister = migoto::DefaultIniParamsRegister;
 	unsigned blendFactorMask = 0;
 	std::array<float, 4> blendFactor{1.f, 1.f, 1.f, 1.f};
@@ -500,6 +502,7 @@ public:
 			anyMergeExplicit || out->compileFlags.has_value() ||
 			out->allWriteMask.has_value() || out->rtBlendOverrideMask != 0 ||
 			out->hasSamplerOverride || out->HasStreamOutputConfig() ||
+			out->cacheOnIniParams ||
 			out->depthEnable.has_value() || out->stencilEnable.has_value();
 	}
 
@@ -962,6 +965,47 @@ private:
 		if (k == L"compute_ini_params") {
 			out->localComputeIniParams = !_wcsicmp(out->stateLines.back().second.c_str(), L"local");
 			return out->localComputeIniParams;
+		}
+		if (k == L"cache_on_iniparams") {
+			const auto rawVal = MigotoIniCommandListUtils::ToLower(
+				MigotoIniCommandListUtils::Trim(out->stateLines.back().second));
+			out->cacheOnIniParams = false;
+			out->cacheIniParamRanges.clear();
+			if (rawVal.empty() || rawVal == L"0" || rawVal == L"false" || rawVal == L"off" || rawVal == L"disable")
+				return false;
+			if (rawVal == L"auto" || rawVal == L"all" || rawVal == L"1" || rawVal == L"true" || rawVal == L"on") {
+				out->cacheOnIniParams = true;
+				return true;
+			}
+			// Optional comma/space-separated register ranges, e.g. "88-115" or "0-3, 88-115".
+			std::wstring normalized = rawVal;
+			for (wchar_t &ch : normalized) {
+				if (ch == L',' || ch == L';')
+					ch = L' ';
+			}
+			for (const auto &tok : SplitTokens(normalized)) {
+				const size_t dash = tok.find(L'-');
+				const std::wstring loStr = dash == std::wstring::npos ? tok : tok.substr(0, dash);
+				const std::wstring hiStr = dash == std::wstring::npos ? loStr : tok.substr(dash + 1);
+				if (loStr.empty() || hiStr.empty() || !iswdigit(loStr[0]) || !iswdigit(hiStr[0])) {
+					out->cacheIniParamRanges.clear();
+					return false;
+				}
+				wchar_t *endA = nullptr;
+				wchar_t *endB = nullptr;
+				const unsigned long lo = std::wcstoul(loStr.c_str(), &endA, 10);
+				const unsigned long hi = std::wcstoul(hiStr.c_str(), &endB, 10);
+				if (!endA || *endA != L'\0' || !endB || *endB != L'\0') {
+					out->cacheIniParamRanges.clear();
+					return false;
+				}
+				if (lo <= hi && hi < 4096ul) {
+					out->cacheIniParamRanges.emplace_back(
+						static_cast<uint16_t>(lo), static_cast<uint16_t>(hi));
+				}
+			}
+			out->cacheOnIniParams = !out->cacheIniParamRanges.empty();
+			return out->cacheOnIniParams;
 		}
 		if (k == L"compute_native_inputs" || k == L"compute_recording_context" || k == L"compute_shared_uavs")
 			return !out->stateLines.back().second.empty();

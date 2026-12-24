@@ -1991,11 +1991,10 @@ public:
 		const bool hasAliases = gResourceAliases.HasAny();
 		std::wstring resolvedIndex;
 		auto resolveIaName = [&](const std::wstring &raw) -> std::wstring {
-			std::wstring cur = raw;
+			std::wstring cur = Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(raw);
 			if (hasLocalAliases && !cur.empty()) {
 				bool wasLocal = false;
-				const auto local = ResolveLocalResourceAlias(
-					Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(cur), &wasLocal);
+				const auto local = ResolveLocalResourceAlias(cur, &wasLocal);
 				if (wasLocal)
 					cur = local;
 			}
@@ -2003,11 +2002,11 @@ public:
 				cur = gResourceAliases.Resolve(cur);
 			return cur;
 		};
-		const std::wstring &effectiveIndex = ((hasLocalAliases || hasAliases) && !indexResource.empty()) ?
+		const std::wstring &effectiveIndex = !indexResource.empty() ?
 			(resolvedIndex = resolveIaName(indexResource)) : indexResource;
 		std::vector<DX12CompiledVertexResourceBinding> resolvedVertices;
 		const std::vector<DX12CompiledVertexResourceBinding> *effectiveVertices = &vertexResources;
-		if ((hasLocalAliases || hasAliases) && !vertexResources.empty()) {
+		if (!vertexResources.empty()) {
 			resolvedVertices = vertexResources;
 			for (auto &binding : resolvedVertices)
 				binding.resource = resolveIaName(binding.resource);
@@ -2205,53 +2204,91 @@ public:
 			return false;
 		Microsoft::WRL::ComPtr<ID3D12Resource> backing = snap.resource;
 		UINT64 cbOffset = snap.resourceOffset;
-		if (cbOffset + alignedSize > desc.Width) {
-			// Tail-pad into an upload buffer when the source buffer is shorter than the 256B-aligned CBV window.
-			D3D12_HEAP_PROPERTIES upProps{ D3D12_HEAP_TYPE_UPLOAD };
-			upProps.CreationNodeMask = upProps.VisibleNodeMask = 1;
-			D3D12_RESOURCE_DESC upDesc{};
-			upDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-			upDesc.Width = alignedSize;
-			upDesc.Height = 1;
-			upDesc.DepthOrArraySize = 1;
-			upDesc.MipLevels = 1;
-			upDesc.SampleDesc.Count = 1;
-			upDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-			Microsoft::WRL::ComPtr<ID3D12Resource> padded;
-			if (FAILED(mDevice->CreateCommittedResource(&upProps, D3D12_HEAP_FLAG_NONE, &upDesc,
-					D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&padded))))
-				return false;
-			void *dst = nullptr;
-			const D3D12_RANGE noRead{ 0, 0 };
-			if (FAILED(padded->Map(0, &noRead, &dst)) || !dst)
-				return false;
-			std::memset(dst, 0, alignedSize);
+		D3D12_HEAP_PROPERTIES srcHeapProps{};
+		const bool isUploadHeap =
+			SUCCEEDED(snap.resource->GetHeapProperties(&srcHeapProps, nullptr)) &&
+			srcHeapProps.Type == D3D12_HEAP_TYPE_UPLOAD;
+		const bool needsTailPad = cbOffset + alignedSize > desc.Width;
+		const bool needsStateCopy = !snap.immutableUpload && !isUploadHeap &&
+			(snap.readState & D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER) == 0;
+		if (needsTailPad || needsStateCopy) {
 			const UINT copyBytes = static_cast<UINT>((std::min)(snap.byteWidth, desc.Width - snap.resourceOffset));
-			if (snap.immutableUpload) {
-				if (!DX12ReadImmutableBufferBytes(snap, snap.resourceOffset, copyBytes, dst)) {
-					padded->Unmap(0, nullptr);
-					// Large DEFAULT-heap static buffer sliced at the tail: copy on GPU.
-					D3D12_HEAP_PROPERTIES defProps{ D3D12_HEAP_TYPE_DEFAULT };
-					defProps.CreationNodeMask = defProps.VisibleNodeMask = 1;
-					Microsoft::WRL::ComPtr<ID3D12Resource> defPadded;
-					if (FAILED(mDevice->CreateCommittedResource(&defProps, D3D12_HEAP_FLAG_NONE, &upDesc,
-							D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&defPadded))))
-						return false;
-					auto *nativeList = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(mCommandList));
-					DX12InternalReplayScope replay;
-					nativeList->CopyBufferRegion(defPadded.Get(), 0,
-						DX12WrapperRuntimeUtils::UnwrapResource(snap.resource.Get()), snap.resourceOffset, copyBytes);
-					D3D12_RESOURCE_BARRIER toCbv{};
-					toCbv.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-					toCbv.Transition = { defPadded.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-						D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER };
-					nativeList->ResourceBarrier(1, &toCbv);
-					padded = std::move(defPadded);
-				} else {
-					padded->Unmap(0, nullptr);
-				}
-			} else {
+			bool copiedCpu = false;
+			Microsoft::WRL::ComPtr<ID3D12Resource> padded;
+			if (snap.immutableUpload && needsTailPad) {
+				// Tail-pad into an upload buffer when the static source buffer is shorter than the 256B-aligned CBV window.
+				D3D12_HEAP_PROPERTIES upProps{ D3D12_HEAP_TYPE_UPLOAD };
+				upProps.CreationNodeMask = upProps.VisibleNodeMask = 1;
+				D3D12_RESOURCE_DESC upDesc{};
+				upDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+				upDesc.Width = alignedSize;
+				upDesc.Height = 1;
+				upDesc.DepthOrArraySize = 1;
+				upDesc.MipLevels = 1;
+				upDesc.SampleDesc.Count = 1;
+				upDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+				if (FAILED(mDevice->CreateCommittedResource(&upProps, D3D12_HEAP_FLAG_NONE, &upDesc,
+						D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&padded))))
+					return false;
+				void *dst = nullptr;
+				const D3D12_RANGE noRead{ 0, 0 };
+				if (FAILED(padded->Map(0, &noRead, &dst)) || !dst)
+					return false;
+				std::memset(dst, 0, alignedSize);
+				copiedCpu = DX12ReadImmutableBufferBytes(snap, snap.resourceOffset, copyBytes, dst);
 				padded->Unmap(0, nullptr);
+			}
+			if (!copiedCpu) {
+				// GPU-written (UAV / compute snapshot) or DEFAULT-heap buffer needing CBV state / 256B alignment:
+				// copy on GPU into a dedicated 256B-aligned DEFAULT CBV buffer and restore source state.
+				auto *nativeList = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(mCommandList));
+				auto *st = nativeList ? DX12CommandListRuntime::GetStatePtrFast(nativeList) : nullptr;
+				if (!nativeList || (st && st->inRenderPass))
+					return false;
+				D3D12_HEAP_PROPERTIES defProps{ D3D12_HEAP_TYPE_DEFAULT };
+				defProps.CreationNodeMask = defProps.VisibleNodeMask = 1;
+				D3D12_RESOURCE_DESC defDesc{};
+				defDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+				defDesc.Width = alignedSize;
+				defDesc.Height = 1;
+				defDesc.DepthOrArraySize = 1;
+				defDesc.MipLevels = 1;
+				defDesc.SampleDesc.Count = 1;
+				defDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+				Microsoft::WRL::ComPtr<ID3D12Resource> defPadded;
+				if (FAILED(mDevice->CreateCommittedResource(&defProps, D3D12_HEAP_FLAG_NONE, &defDesc,
+						D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&defPadded))))
+					return false;
+				ID3D12Resource *srcRaw = DX12WrapperRuntimeUtils::UnwrapResource(snap.resource.Get());
+				const D3D12_RESOURCE_STATES srcState = (snap.immutableUpload || isUploadHeap)
+					? D3D12_RESOURCE_STATE_GENERIC_READ
+					: snap.readState;
+				const bool transitionSrc = !isUploadHeap && (srcState & D3D12_RESOURCE_STATE_COPY_SOURCE) == 0;
+				DX12InternalReplayScope replay;
+				if (transitionSrc) {
+					D3D12_RESOURCE_BARRIER toCopy{};
+					toCopy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+					toCopy.Transition = { srcRaw, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+						srcState, D3D12_RESOURCE_STATE_COPY_SOURCE };
+					nativeList->ResourceBarrier(1, &toCopy);
+				}
+				if (copyBytes > 0)
+					nativeList->CopyBufferRegion(defPadded.Get(), 0, srcRaw, snap.resourceOffset, copyBytes);
+				D3D12_RESOURCE_BARRIER afterBarriers[2]{};
+				UINT afterCount = 0;
+				afterBarriers[afterCount].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+				afterBarriers[afterCount].Transition = { defPadded.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+					D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER };
+				++afterCount;
+				if (transitionSrc) {
+					afterBarriers[afterCount].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+					afterBarriers[afterCount].Transition = { srcRaw, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+						D3D12_RESOURCE_STATE_COPY_SOURCE, srcState };
+					++afterCount;
+				}
+				nativeList->ResourceBarrier(afterCount, afterBarriers);
+				DX12RetainRecordedPipelineObject(nativeList, st, snap.resource.Get());
+				padded = std::move(defPadded);
 			}
 			backing = std::move(padded);
 			cbOffset = 0;
@@ -2697,7 +2734,17 @@ public:
 			if (!MigotoIniCommandListUtils::EqualsI(ref.name, L"null")) {
 				DX12ComputeBufferSnapshot snap;
 				bool haveSnap = false;
-				if (mComputeSession && !mComputeSession->snapshots.empty()) {
+				if (mComputeSession) {
+					if (const auto *written = DX12FindWrittenComputeBuffer(mComputeSession.get(), ref.name);
+						written && written->view.resource) {
+						snap = written->view;
+						snap.readState = written->state;
+						snap.immutableUpload = false;
+						snap.immutableCpuBytes = nullptr;
+						haveSnap = true;
+					}
+				}
+				if (!haveSnap && mComputeSession && !mComputeSession->snapshots.empty()) {
 					const auto key = MigotoCommandVmUtils::ToLowerFast(ref.name);
 					if (const auto it = mComputeSession->snapshots.find(key); it != mComputeSession->snapshots.end() && it->second.resource) {
 						snap = it->second;
@@ -2708,6 +2755,7 @@ public:
 					if (const auto loaded = EnsureLoadedResourceForPreSkin(mDevice, ref.name); loaded && loaded->resource) {
 						snap.resource = loaded->uavResource ? loaded->uavResource : loaded->resource;
 						snap.byteWidth = loaded->uavResource ? loaded->uavByteWidth : loaded->byteWidth;
+						snap.readState = loaded->uavResource ? loaded->uavState : D3D12_RESOURCE_STATE_GENERIC_READ;
 						snap.immutableUpload = loaded->uavResource == nullptr;
 						snap.immutableCpuBytes = loaded->uavResource ? nullptr : loaded->immutableCpuBytes;
 						haveSnap = true;
@@ -3303,6 +3351,13 @@ public:
 			static_cast<uint32_t>(target.stage),
 			target.slot
 		};
+		const bool descriptorTarget =
+			target.kind == Bunny::CommandListTargetKind::ConstantBuffer ||
+			target.kind == Bunny::CommandListTargetKind::ShaderResource ||
+			target.kind == Bunny::CommandListTargetKind::UnorderedAccessView;
+		if (descriptorTarget)
+			observedDescriptorTarget = true;
+
 		auto cached = mTargetTextureOverrideCache.find(cacheKey);
 		if (cached != mTargetTextureOverrideCache.end()) {
 			if (matches)
@@ -3310,10 +3365,6 @@ public:
 			return !cached->second.empty();
 		}
 
-		const bool descriptorTarget =
-			target.kind == Bunny::CommandListTargetKind::ConstantBuffer ||
-			target.kind == Bunny::CommandListTargetKind::ShaderResource ||
-			target.kind == Bunny::CommandListTargetKind::UnorderedAccessView;
 		if (descriptorTarget) {
 			auto overridden = mShaderResourceOverrideBindingsByTarget.find(cacheKey);
 			auto descriptorCached = mGraphicsSrvTextureOverrideCache.find(cacheKey);
@@ -6672,9 +6723,10 @@ public:
 		auto source = Bunny::MigotoCommandListParserText::StripCopyOptions(value, bufCopyFlags);
 		const bool isCopyDesc = Bunny::HasCopyOption(bufCopyFlags, Bunny::ResourceCopyOptionFlags::CopyDesc);
 		const bool explicitCopy = Bunny::HasCopyOption(bufCopyFlags, Bunny::ResourceCopyOptionFlags::Copy) || isCopyDesc;
+		const bool explicitRef = Bunny::HasCopyOption(bufCopyFlags, Bunny::ResourceCopyOptionFlags::Reference);
 		const bool keepOnFailure = Bunny::HasCopyOption(bufCopyFlags, Bunny::ResourceCopyOptionFlags::UnlessNull);
 		const bool noViewCache = Bunny::HasCopyOption(bufCopyFlags, Bunny::ResourceCopyOptionFlags::NoViewCache);
-		if (explicitCopy || MigotoIniCommandListUtils::StartsWithI(source, L"Resource")) {
+		if (explicitCopy || explicitRef || MigotoIniCommandListUtils::StartsWithI(source, L"Resource")) {
 			const auto name = Bunny::IniDocumentText::Trim(action.resource);
 			constexpr std::wstring_view recordingPrefix = L"recording ";
 			const bool recording = MigotoIniCommandListUtils::StartsWithI(source, L"recording ");
@@ -6835,6 +6887,7 @@ public:
 		observedDynamicCommandState = true;
 
 		std::vector<std::pair<UINT, std::shared_ptr<const DX12TextureView>>> textureSlots;
+		std::vector<std::pair<UINT, std::wstring>> bufferSrvSlots;
 		std::vector<std::pair<UINT, std::wstring>> cbvSlots;
 		std::vector<std::pair<UINT, std::wstring>> uavSlots;
 		std::vector<std::pair<UINT, std::wstring>> vertexBuffers;
@@ -6879,8 +6932,11 @@ public:
 			const std::wstring stripped = Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(resource);
 			const std::wstring resolvedName = ResolveLocalResourceAlias(stripped);
 			if (MigotoIniCommandListUtils::EqualsI(resolvedName, L"null")) {
-				if (!preserveOnNull && existing != textureSlots.end())
-					textureSlots.erase(existing);
+				if (!preserveOnNull) {
+					if (existing != textureSlots.end())
+						textureSlots.erase(existing);
+					setSlotName(bufferSrvSlots, slot, L"null", false);
+				}
 				return;
 			}
 			std::shared_ptr<const DX12TextureView> view;
@@ -6888,9 +6944,24 @@ public:
 			target.kind = Bunny::CommandListTargetKind::ShaderResource;
 			target.stage = Bunny::CommandListShaderStage::Pixel;
 			target.slot = slot;
-			if (!caller || !ReadGraphicsTexture(target, view))
-				view = DX12DdsTextureLoadUtils::LoadDrawTextureView(mDevice, mCommandList, resolvedName);
+			bool boundBuffer = false;
+			if (!caller || !ReadGraphicsTexture(target, view)) {
+				const std::wstring globalResolved = gResourceAliases.HasAny() ? gResourceAliases.Resolve(resolvedName) : resolvedName;
+				const auto namedRes = DX12DrawTextureCaptureUtils::ReadNamedView(
+					mDevice, mCommandList, mComputeSession.get(), globalResolved, view);
+				if (namedRes == DX12NamedTextureResult::OtherResource) {
+					setSlotName(bufferSrvSlots, slot, globalResolved, preserveOnNull);
+					if (existing != textureSlots.end())
+						textureSlots.erase(existing);
+					boundBuffer = true;
+				} else if (!view) {
+					view = DX12DdsTextureLoadUtils::LoadDrawTextureView(mDevice, mCommandList, resolvedName);
+				}
+			}
+			if (boundBuffer)
+				return;
 			if (view) {
+				setSlotName(bufferSrvSlots, slot, L"null", false);
 				if (existing != textureSlots.end())
 					existing->second = view;
 				else
@@ -6935,20 +7006,28 @@ public:
 				break;
 			switch (action.kind) {
 			case Bunny::CommandListActionKind::SetShaderResource:
-				if (action.target.stage == Bunny::CommandListShaderStage::Pixel) {
+				if (Bunny::IsGraphicsShaderStage(action.target.stage)) {
 					const bool setVp = Bunny::HasCopyOption(action.copyOptions, Bunny::ResourceCopyOptionFlags::SetViewport);
 					if (action.poolReference) {
-						std::shared_ptr<const DX12TextureView> single;
-						std::wstring label;
-						if (ReadPoolSingleTextureView(action.poolReference->source, action.iniNamespace, single, &label) && single) {
-							auto existing = std::find_if(textureSlots.begin(), textureSlots.end(),
-								[slot = action.target.slot](const auto &e) { return e.first == slot; });
-							if (existing != textureSlots.end())
-								existing->second = single;
-							else
-								textureSlots.emplace_back(action.target.slot, single);
-						} else if (!action.preserveSrvOnNull) {
-							std::erase_if(textureSlots, [slot = action.target.slot](const auto &e) { return e.first == slot; });
+						std::wstring slotName;
+						if (DX12ResolveGeneralPoolSlotName(action.poolReference->source, action.iniNamespace,
+								mVm, mReloadGeneration, false, false, slotName)) {
+							setTextureSlot(action.target.slot, slotName, false, true, action.preserveSrvOnNull, setVp);
+						} else {
+							std::shared_ptr<const DX12TextureView> single;
+							std::wstring label;
+							if (ReadPoolSingleTextureView(action.poolReference->source, action.iniNamespace, single, &label) && single) {
+								setSlotName(bufferSrvSlots, action.target.slot, L"null", false);
+								auto existing = std::find_if(textureSlots.begin(), textureSlots.end(),
+									[slot = action.target.slot](const auto &e) { return e.first == slot; });
+								if (existing != textureSlots.end())
+									existing->second = single;
+								else
+									textureSlots.emplace_back(action.target.slot, single);
+							} else if (!action.preserveSrvOnNull) {
+								std::erase_if(textureSlots, [slot = action.target.slot](const auto &e) { return e.first == slot; });
+								setSlotName(bufferSrvSlots, action.target.slot, L"null", false);
+							}
 						}
 					} else {
 						setTextureSlot(action.target.slot, action.resource, false, true, action.preserveSrvOnNull, setVp);
@@ -6992,6 +7071,7 @@ public:
 				auto op = std::make_shared<DX12ModIaReplacement::DrawCall::InlineCustomDrawOp>();
 				op->spec = spec;
 				op->textureSlots = textureSlots;
+				op->bufferSrvSlots = bufferSrvSlots;
 				op->cbvSlots = cbvSlots;
 				op->uavSlots = uavSlots;
 				op->vertexBuffers = vertexBuffers;
@@ -7656,11 +7736,20 @@ public:
 					const std::wstring resolvedRes = ResolveLocalResourceAlias(stripped);
 					if (noViewCache && !resolvedRes.empty())
 						DX12InvalidateLoadedResourceViews(resolvedRes);
-					const bool skipNull = action.preserveIaOnNull &&
-						(MigotoIniCommandListUtils::EqualsI(resolvedRes, L"null") ||
-						 !DX12NamedBufferReferenceExists(mDevice, mCommandList, resolvedRes, mComputeSession.get()));
+					const bool isNullRes = MigotoIniCommandListUtils::EqualsI(resolvedRes, L"null");
+					const bool exists = isNullRes || DX12NamedBufferReferenceExists(mDevice, mCommandList, resolvedRes, mComputeSession.get());
+					if (!exists && !resolvedRes.empty()) {
+						static std::mutex sWarnMutex;
+						static std::unordered_set<std::wstring> sWarnedMissingIb;
+						std::lock_guard warnLock(sWarnMutex);
+						if (sWarnedMissingIb.insert(resolvedRes).second) {
+							DX12_LOG("DX12IaBinding", "status=missing_index_buffer,resource=%S,raw=%S",
+								resolvedRes.c_str(), action.resource.c_str());
+						}
+					}
+					const bool skipNull = action.preserveIaOnNull && (isNullRes || !exists);
 					if (!skipNull)
-						AppendResourceViews(action.resource, std::vector<DX12CompiledVertexResourceBinding>());
+						AppendResourceViews(stripped, std::vector<DX12CompiledVertexResourceBinding>());
 				}
 			}
 			break;
@@ -7698,7 +7787,7 @@ public:
 					if (!skipNull) {
 						AppendResourceViews(
 							L"", std::vector<DX12CompiledVertexResourceBinding>{
-								{ vbSlot, action.resource }});
+								{ vbSlot, stripped }});
 					}
 				}
 			}

@@ -204,4 +204,19 @@ void Configure(const Ini &ini, bool huntingHudOnly, bool reload = false)
 	requested.store(chosen, std::memory_order_relaxed);
 	effective.store(active, std::memory_order_relaxed);
 }
+
+inline bool SetModKeysEnabled(bool enabled)
+{
+	const uint64_t bit = Bit(Gate::ModKeys);
+	uint64_t req = requested.load(std::memory_order_relaxed);
+	while (!requested.compare_exchange_weak(req, enabled ? (req | bit) : (req & ~bit), std::memory_order_relaxed)) {}
+
+	uint64_t eff = effective.load(std::memory_order_relaxed);
+	while (true) {
+		const bool canEnable = enabled && ((eff & Bit(Gate::ModExecute)) != 0);
+		const uint64_t next = canEnable ? (eff | bit) : (eff & ~bit);
+		if (effective.compare_exchange_weak(eff, next, std::memory_order_acq_rel, std::memory_order_relaxed))
+			return (next & bit) != 0;
+	}
+}
 }

@@ -4750,6 +4750,16 @@ static bool FindMatchCsTextureOverrideImplLocked(
 			if (!anyMatchingUav)
 				return false;
 		}
+		if (config->hasPreSkinMatchCsBoneCount && config->preSkinMatchCsBoneCount > 0) {
+			const auto *palette = FindNativePaletteSrv(srvs, *config);
+			if (!palette)
+				return false;
+			const UINT64 paletteBytes = DescriptorViewSize(palette->descriptor);
+			const UINT64 paletteStride = palette->descriptor.structureByteStride;
+			const UINT64 actualBones = (paletteStride > 0) ? (paletteBytes / paletteStride) : 0;
+			if (actualBones != config->preSkinMatchCsBoneCount)
+				return false;
+		}
 		return matchCachedSrvHashes(*config);
 	};
 	auto emitMatch = [&](size_t index) -> bool {

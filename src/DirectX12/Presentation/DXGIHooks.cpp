@@ -6,6 +6,7 @@
 #include "DX12Runtime.h"
 #include "DX12Resources.h"
 #include "DX12Presentation.h"
+#include "DX12SwapChainQueues.h"
 #include <algorithm>
 #include <atomic>
 #include <mutex>
@@ -56,6 +57,273 @@ HRESULT WINAPI DXGIHookCallbacks::HookedCreateDXGIFactory2(UINT flags, REFIID ri
 	return hr;
 }
 
+namespace
+{
+	constexpr size_t kIdxgiFactorySlotCreateSwapChain = 10;
+	constexpr size_t kIdxgiFactory2SlotCreateSwapChainForHwnd = 15;
+	constexpr size_t kIdxgiFactory2SlotCreateSwapChainForCoreWindow = 16;
+	constexpr size_t kIdxgiFactory2SlotCreateSwapChainForComposition = 24;
+
+	bool IsAllowedSwapChainHookModule(void *address, HMODULE dxgiModule, const char **matchedNameOut) noexcept
+	{
+		if (matchedNameOut)
+			*matchedNameOut = "unknown";
+		if (!address)
+			return false;
+		HMODULE actualModule = nullptr;
+		if (!GetModuleHandleExW(
+			GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+			reinterpret_cast<LPCWSTR>(address), &actualModule) || !actualModule)
+			return false;
+		if (dxgiModule && actualModule == dxgiModule) {
+			if (matchedNameOut)
+				*matchedNameOut = "dxgi.dll";
+			return true;
+		}
+		HMODULE slInterposer = GetModuleHandleW(L"sl.interposer.dll");
+		if (slInterposer && actualModule == slInterposer) {
+			if (matchedNameOut)
+				*matchedNameOut = "sl.interposer.dll";
+			return true;
+		}
+		return false;
+	}
+
+	void WrapSwapChainFromNativeFactoryHook(
+		const char *apiName,
+		IUnknown *originalDevice,
+		IUnknown *unwrappedDevice,
+		bool wasWrappedQueue,
+		REFIID riid,
+		void **swapChain)
+	{
+		if (!wasWrappedQueue || !swapChain || !*swapChain)
+			return;
+		DX12SwapChainQueues::Bind(static_cast<IDXGISwapChain*>(*swapChain), 0, unwrappedDevice);
+		const bool wrapped = DX12Wrapper::WrapDXGISwapChainResult(riid, swapChain);
+		DX12_LOG_WARNING_FLUSH("DX12SwapChainBoundary",
+			"threadId=%lu,api=%s,queue=%p,nativeQueue=%p,swapchain=%p,mode=%s,modInterception=%s",
+			GetCurrentThreadId(),
+			apiName ? apiName : "native",
+			originalDevice,
+			unwrappedDevice,
+			*swapChain,
+			wrapped ? "wrapped_native_factory_hook" : "wrap_failed_native_factory_hook",
+			wrapped ? "active" : "unavailable_on_this_swapchain");
+	}
+
+	void InstallNativeFactorySwapChainHooks(HMODULE dxgi)
+	{
+		if (!dxgi)
+			return;
+
+		IDXGIFactory2 *tempFactory2 = nullptr;
+		HRESULT hr = E_FAIL;
+		if (DXGIHookState::OrigCreateDXGIFactory2) {
+			hr = DXGIHookState::OrigCreateDXGIFactory2(0, IID_PPV_ARGS(&tempFactory2));
+		}
+		if ((FAILED(hr) || !tempFactory2) && DXGIHookState::OrigCreateDXGIFactory1) {
+			IDXGIFactory1 *tempFactory1 = nullptr;
+			hr = DXGIHookState::OrigCreateDXGIFactory1(IID_PPV_ARGS(&tempFactory1));
+			if (SUCCEEDED(hr) && tempFactory1) {
+				hr = tempFactory1->QueryInterface(IID_PPV_ARGS(&tempFactory2));
+				tempFactory1->Release();
+			}
+		}
+		if (FAILED(hr) || !tempFactory2) {
+			DX12_LOG_WARNING("DXGINativeFactoryHooks", "event=temp_factory_failed,hr=0x%lx", static_cast<unsigned long>(hr));
+			return;
+		}
+
+		void **vtable = *reinterpret_cast<void***>(tempFactory2);
+		void *fnCreateSwapChain = vtable ? vtable[kIdxgiFactorySlotCreateSwapChain] : nullptr;
+		void *fnCreateSwapChainForHwnd = vtable ? vtable[kIdxgiFactory2SlotCreateSwapChainForHwnd] : nullptr;
+		void *fnCreateSwapChainForCoreWindow = vtable ? vtable[kIdxgiFactory2SlotCreateSwapChainForCoreWindow] : nullptr;
+		void *fnCreateSwapChainForComposition = vtable ? vtable[kIdxgiFactory2SlotCreateSwapChainForComposition] : nullptr;
+		tempFactory2->Release();
+
+		auto hookSlotIfAllowed = [dxgi](void *target, void **original, void *hook, const char *name) {
+			if (!target)
+				return;
+			const char *ownerName = "unknown";
+			if (!IsAllowedSwapChainHookModule(target, dxgi, &ownerName)) {
+				DX12_LOG_WARNING("DXGINativeFactoryHooks",
+					"event=skip_foreign_vtable_slot,name=%s,target=%p", name, target);
+				return;
+			}
+			const DWORD status = DX12HookRegistry::HookFunction(original, target, hook, name);
+			DX12_LOG_WARNING_FLUSH("DXGINativeFactoryHooks",
+				"event=hook_vtable_slot,name=%s,owner=%s,target=%p,status=0x%lx",
+				name, ownerName, target, static_cast<unsigned long>(status));
+		};
+
+		hookSlotIfAllowed(
+			fnCreateSwapChain,
+			reinterpret_cast<void**>(&DXGIHookState::OrigNativeCreateSwapChain),
+			reinterpret_cast<void*>(&DXGIHookCallbacks::HookedNativeCreateSwapChain),
+			"IDXGIFactory::CreateSwapChain");
+		hookSlotIfAllowed(
+			fnCreateSwapChainForHwnd,
+			reinterpret_cast<void**>(&DXGIHookState::OrigNativeCreateSwapChainForHwnd),
+			reinterpret_cast<void*>(&DXGIHookCallbacks::HookedNativeCreateSwapChainForHwnd),
+			"IDXGIFactory2::CreateSwapChainForHwnd");
+		hookSlotIfAllowed(
+			fnCreateSwapChainForCoreWindow,
+			reinterpret_cast<void**>(&DXGIHookState::OrigNativeCreateSwapChainForCoreWindow),
+			reinterpret_cast<void*>(&DXGIHookCallbacks::HookedNativeCreateSwapChainForCoreWindow),
+			"IDXGIFactory2::CreateSwapChainForCoreWindow");
+		hookSlotIfAllowed(
+			fnCreateSwapChainForComposition,
+			reinterpret_cast<void**>(&DXGIHookState::OrigNativeCreateSwapChainForComposition),
+			reinterpret_cast<void*>(&DXGIHookCallbacks::HookedNativeCreateSwapChainForComposition),
+			"IDXGIFactory2::CreateSwapChainForComposition");
+	}
+}
+
+HRESULT STDMETHODCALLTYPE DXGIHookCallbacks::HookedNativeCreateSwapChain(
+	IDXGIFactory *self, IUnknown *pDevice, DXGI_SWAP_CHAIN_DESC *pDesc, IDXGISwapChain **ppSwapChain)
+{
+	if (!DXGIHookState::OrigNativeCreateSwapChain)
+		return DXGI_ERROR_INVALID_CALL;
+	if (DXGIHookState::IsNativeSwapChainHookBypassed() || DX12Runtime::NativePassthrough)
+		return DXGIHookState::OrigNativeCreateSwapChain(self, pDevice, pDesc, ppSwapChain);
+
+	IUnknown *unwrappedDevice = DX12Wrapper::Unwrap(pDevice);
+	const bool wasWrappedQueue = (pDevice && unwrappedDevice != pDevice);
+	if (!wasWrappedQueue)
+		return DXGIHookState::OrigNativeCreateSwapChain(self, pDevice, pDesc, ppSwapChain);
+
+	DXGIHookState::NativeSwapChainBypassScope bypass;
+	DX12MarkStage("native_swapchain_create_enter");
+	DX12_LOG_FLUSH("DX12SwapChainCreate",
+		"api=NativeCreateSwapChain,threadId=%lu,factory=%p,queue=%p,nativeQueue=%p,hwnd=%p,width=%u,height=%u,format=%u,buffers=%u,flags=0x%x",
+		GetCurrentThreadId(), self, pDevice, unwrappedDevice,
+		pDesc ? pDesc->OutputWindow : nullptr,
+		pDesc ? pDesc->BufferDesc.Width : 0,
+		pDesc ? pDesc->BufferDesc.Height : 0,
+		pDesc ? static_cast<unsigned>(pDesc->BufferDesc.Format) : 0,
+		pDesc ? pDesc->BufferCount : 0,
+		pDesc ? pDesc->Flags : 0);
+	const HRESULT hr = DXGIHookState::OrigNativeCreateSwapChain(self, unwrappedDevice, pDesc, ppSwapChain);
+	DX12MarkStage("native_swapchain_create_leave");
+	DX12_LOG_WARNING_FLUSH("DX12SwapChainCreate",
+		"event=result,api=NativeCreateSwapChain,threadId=%lu,hr=0x%lx,swapchain=%p",
+		GetCurrentThreadId(), static_cast<unsigned long>(hr),
+		(SUCCEEDED(hr) && ppSwapChain) ? *ppSwapChain : nullptr);
+	if (SUCCEEDED(hr)) {
+		WrapSwapChainFromNativeFactoryHook(
+			"NativeCreateSwapChain", pDevice, unwrappedDevice, wasWrappedQueue,
+			__uuidof(IDXGISwapChain), reinterpret_cast<void**>(ppSwapChain));
+	}
+	return hr;
+}
+
+HRESULT STDMETHODCALLTYPE DXGIHookCallbacks::HookedNativeCreateSwapChainForHwnd(
+	IDXGIFactory2 *self, IUnknown *pDevice, HWND hWnd, const DXGI_SWAP_CHAIN_DESC1 *pDesc,
+	const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *pFullscreenDesc,
+	IDXGIOutput *pRestrictToOutput, IDXGISwapChain1 **ppSwapChain)
+{
+	if (!DXGIHookState::OrigNativeCreateSwapChainForHwnd)
+		return DXGI_ERROR_INVALID_CALL;
+	if (DXGIHookState::IsNativeSwapChainHookBypassed() || DX12Runtime::NativePassthrough) {
+		return DXGIHookState::OrigNativeCreateSwapChainForHwnd(
+			self, pDevice, hWnd, pDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
+	}
+
+	IUnknown *unwrappedDevice = DX12Wrapper::Unwrap(pDevice);
+	const bool wasWrappedQueue = (pDevice && unwrappedDevice != pDevice);
+	if (!wasWrappedQueue) {
+		return DXGIHookState::OrigNativeCreateSwapChainForHwnd(
+			self, pDevice, hWnd, pDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
+	}
+
+	DXGIHookState::NativeSwapChainBypassScope bypass;
+	DX12MarkStage("native_swapchain_hwnd_enter");
+	DX12_LOG_FLUSH("DX12SwapChainCreate",
+		"api=NativeCreateSwapChainForHwnd,threadId=%lu,factory=%p,queue=%p,nativeQueue=%p,hwnd=%p,width=%u,height=%u,format=%u,buffers=%u,flags=0x%x,swapEffect=%u",
+		GetCurrentThreadId(), self, pDevice, unwrappedDevice, hWnd,
+		pDesc ? pDesc->Width : 0,
+		pDesc ? pDesc->Height : 0,
+		pDesc ? static_cast<unsigned>(pDesc->Format) : 0,
+		pDesc ? pDesc->BufferCount : 0,
+		pDesc ? pDesc->Flags : 0,
+		pDesc ? static_cast<unsigned>(pDesc->SwapEffect) : 0);
+	IDXGIOutput *unwrappedOutput = reinterpret_cast<IDXGIOutput*>(DX12Wrapper::Unwrap(pRestrictToOutput));
+	const HRESULT hr = DXGIHookState::OrigNativeCreateSwapChainForHwnd(
+		self, unwrappedDevice, hWnd, pDesc, pFullscreenDesc, unwrappedOutput, ppSwapChain);
+	DX12MarkStage("native_swapchain_hwnd_leave");
+	DX12_LOG_WARNING_FLUSH("DX12SwapChainCreate",
+		"event=result,api=NativeCreateSwapChainForHwnd,threadId=%lu,hwnd=%p,hr=0x%lx,swapchain=%p",
+		GetCurrentThreadId(), hWnd, static_cast<unsigned long>(hr),
+		(SUCCEEDED(hr) && ppSwapChain) ? *ppSwapChain : nullptr);
+	if (SUCCEEDED(hr)) {
+		WrapSwapChainFromNativeFactoryHook(
+			"NativeCreateSwapChainForHwnd", pDevice, unwrappedDevice, wasWrappedQueue,
+			__uuidof(IDXGISwapChain1), reinterpret_cast<void**>(ppSwapChain));
+	}
+	return hr;
+}
+
+HRESULT STDMETHODCALLTYPE DXGIHookCallbacks::HookedNativeCreateSwapChainForCoreWindow(
+	IDXGIFactory2 *self, IUnknown *pDevice, IUnknown *pWindow, const DXGI_SWAP_CHAIN_DESC1 *pDesc,
+	IDXGIOutput *pRestrictToOutput, IDXGISwapChain1 **ppSwapChain)
+{
+	if (!DXGIHookState::OrigNativeCreateSwapChainForCoreWindow)
+		return DXGI_ERROR_INVALID_CALL;
+	if (DXGIHookState::IsNativeSwapChainHookBypassed() || DX12Runtime::NativePassthrough) {
+		return DXGIHookState::OrigNativeCreateSwapChainForCoreWindow(
+			self, pDevice, pWindow, pDesc, pRestrictToOutput, ppSwapChain);
+	}
+
+	IUnknown *unwrappedDevice = DX12Wrapper::Unwrap(pDevice);
+	const bool wasWrappedQueue = (pDevice && unwrappedDevice != pDevice);
+	if (!wasWrappedQueue) {
+		return DXGIHookState::OrigNativeCreateSwapChainForCoreWindow(
+			self, pDevice, pWindow, pDesc, pRestrictToOutput, ppSwapChain);
+	}
+
+	DXGIHookState::NativeSwapChainBypassScope bypass;
+	IDXGIOutput *unwrappedOutput = reinterpret_cast<IDXGIOutput*>(DX12Wrapper::Unwrap(pRestrictToOutput));
+	const HRESULT hr = DXGIHookState::OrigNativeCreateSwapChainForCoreWindow(
+		self, unwrappedDevice, pWindow, pDesc, unwrappedOutput, ppSwapChain);
+	if (SUCCEEDED(hr)) {
+		WrapSwapChainFromNativeFactoryHook(
+			"NativeCreateSwapChainForCoreWindow", pDevice, unwrappedDevice, wasWrappedQueue,
+			__uuidof(IDXGISwapChain1), reinterpret_cast<void**>(ppSwapChain));
+	}
+	return hr;
+}
+
+HRESULT STDMETHODCALLTYPE DXGIHookCallbacks::HookedNativeCreateSwapChainForComposition(
+	IDXGIFactory2 *self, IUnknown *pDevice, const DXGI_SWAP_CHAIN_DESC1 *pDesc,
+	IDXGIOutput *pRestrictToOutput, IDXGISwapChain1 **ppSwapChain)
+{
+	if (!DXGIHookState::OrigNativeCreateSwapChainForComposition)
+		return DXGI_ERROR_INVALID_CALL;
+	if (DXGIHookState::IsNativeSwapChainHookBypassed() || DX12Runtime::NativePassthrough) {
+		return DXGIHookState::OrigNativeCreateSwapChainForComposition(
+			self, pDevice, pDesc, pRestrictToOutput, ppSwapChain);
+	}
+
+	IUnknown *unwrappedDevice = DX12Wrapper::Unwrap(pDevice);
+	const bool wasWrappedQueue = (pDevice && unwrappedDevice != pDevice);
+	if (!wasWrappedQueue) {
+		return DXGIHookState::OrigNativeCreateSwapChainForComposition(
+			self, pDevice, pDesc, pRestrictToOutput, ppSwapChain);
+	}
+
+	DXGIHookState::NativeSwapChainBypassScope bypass;
+	IDXGIOutput *unwrappedOutput = reinterpret_cast<IDXGIOutput*>(DX12Wrapper::Unwrap(pRestrictToOutput));
+	const HRESULT hr = DXGIHookState::OrigNativeCreateSwapChainForComposition(
+		self, unwrappedDevice, pDesc, unwrappedOutput, ppSwapChain);
+	if (SUCCEEDED(hr)) {
+		WrapSwapChainFromNativeFactoryHook(
+			"NativeCreateSwapChainForComposition", pDevice, unwrappedDevice, wasWrappedQueue,
+			__uuidof(IDXGISwapChain1), reinterpret_cast<void**>(ppSwapChain));
+	}
+	return hr;
+}
+
 void DXGIHooks::Install()
 {
 	AcquireSRWLockExclusive(&DXGIHookState::HookLock);
@@ -83,6 +351,7 @@ void DXGIHooks::Install()
 		reinterpret_cast<void**>(&DXGIHookState::OrigCreateDXGIFactory1), DXGIHookCallbacks::HookedCreateDXGIFactory1);
 	DX12HookManager::InstallExportHook(dxgi, "CreateDXGIFactory2",
 		reinterpret_cast<void**>(&DXGIHookState::OrigCreateDXGIFactory2), DXGIHookCallbacks::HookedCreateDXGIFactory2);
+	InstallNativeFactorySwapChainHooks(dxgi);
 }
 
 void DXGIHooks::Shutdown()

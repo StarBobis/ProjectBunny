@@ -287,14 +287,8 @@ public:
 			DX12DiagLog::ApplyVerbosity(startupVerbosity);
 		else
 			DX12DiagLog::ConfigureFromIni(nullptr);
-		if (!NativePassthrough && ConfigLoaded && ShouldOpenHooksLog(Config.Ini()))
-			DX12HooksLog::OpenForModule(module);
-		if (ConfigLoaded)
-			DX12LoadLibraryRedirect::ConfigureFromDocument(Config.Ini(), module);
-		else
-			DX12LoadLibraryRedirect::Configure(DX12LoadLibraryRedirect::kDefaultMode, false);
-		if (!NativePassthrough && DX12LoadLibraryRedirect::EffectiveMode() > 1)
-			DX12DbgHelpHooks::Install();
+		// Install crash reporting as early as possible (before LoadLibrary/DbgHelp/DXGI hooks
+		// and mod config loading) so startup faults still emit a stack trace and minidump.
 		if (!NativePassthrough) {
 			if (legacyCrashHandler != 0) {
 				// DX11 parity: [Logging] crash = 1 / 2 installs the legacy
@@ -307,6 +301,25 @@ public:
 				DX12CrashReportSetLogQuiesce(&DX12DiagLog::QuiesceForCrash);
 			}
 		}
+		DX12_LOG_WARNING_FLUSH("DX12Lifecycle",
+			"event=init,version=%s,verbosity=%d,configLoaded=%d,nativePassthrough=%d,huntingHudOnly=%d,reserveSlots=%d,nativePalette=%d",
+			MigotoDx12FileVersionString(),
+			static_cast<int>(DX12DiagLog::GetVerbosity()),
+			ConfigLoaded ? 1 : 0,
+			NativePassthrough ? 1 : 0,
+			huntingHudOnly ? 1 : 0,
+			reserveDirectSRV ? 1 : 0,
+			DX12StageGates::Enabled(DX12StageGates::Gate::NativePaletteViews) ? 1 : 0);
+		if (!NativePassthrough && ConfigLoaded && ShouldOpenHooksLog(Config.Ini()))
+			DX12HooksLog::OpenForModule(module);
+		if (ConfigLoaded)
+			DX12LoadLibraryRedirect::ConfigureFromDocument(Config.Ini(), module);
+		else
+			DX12LoadLibraryRedirect::Configure(DX12LoadLibraryRedirect::kDefaultMode, false);
+		if (!NativePassthrough && DX12LoadLibraryRedirect::EffectiveMode() > 1)
+			DX12DbgHelpHooks::Install();
+		if (!NativePassthrough)
+			DXGIHooks::Install();
 		if (NativePassthrough) {
 			DX12_LOG_FLUSH("DX12NativePassthrough", "\"mode\":\"native\",\"config\":\"%S\"", Config.Path().c_str());
 			return;
@@ -432,6 +445,7 @@ public:
 
 	static void Shutdown()
 	{
+		DX12_LOG_WARNING_FLUSH("DX12Lifecycle", "event=shutdown,presents=%ld", DX12RuntimeState::GetPresentCount());
 		DX12_LOG_TEXT("*** 3DMigoto DX12 runtime shutting down ***\n");
 		if (NativePassthrough) {
 			DX12DiagLog::Close();

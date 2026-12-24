@@ -1167,6 +1167,7 @@ bool ReplacementIsStaticTemplateCandidate(
 {
 	if (executor.observedDescriptorTarget ||
 	    executor.observedDynamicCommandState ||
+	    !executor.mCheckedTextureOverrideSlots.empty() ||
 	    replacement.useOriginalPipeline ||
 	    replacement.hasPerDrawIaOverride ||
 	    !replacement.uavIaBarriers.empty() ||
@@ -2477,6 +2478,27 @@ void DX12ModReleaseIndependentDrawTransientRefs()
 		gTlsIndependentOutput->ResetForDraw();
 }
 
+struct IndependentDrawFallbackDiagKey
+{
+	UINT64 gen = 0;
+	UINT first = 0;
+	UINT count = 0;
+	uint32_t actualHash = 0;
+	bool operator==(const IndependentDrawFallbackDiagKey &o) const
+	{
+		return gen == o.gen && first == o.first && count == o.count && actualHash == o.actualHash;
+	}
+};
+
+struct IndependentDrawFallbackDiagKeyHasher
+{
+	size_t operator()(const IndependentDrawFallbackDiagKey &k) const noexcept
+	{
+		return static_cast<size_t>(k.gen ^ (static_cast<UINT64>(k.first) << 17) ^
+			(static_cast<UINT64>(k.count) << 33) ^ k.actualHash);
+	}
+};
+
 bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 	const DX12SimulateContext &runtime, const DrawCallParameters &call,
 	DX12ModIaReplacement *&replacementOut, bool *matchedIndependentNoEffectOut)
@@ -2501,9 +2523,44 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 	const auto &ib = runtime.ia.indexBuffer;
 	auto &mutableIa = const_cast<DX12ActiveIaState &>(runtime.ia);
 	const auto hash = DX12CommandListRuntime::GetOrBuildCachedIndexViewHash(&mutableIa);
-	const auto found = range->second.find(hash);
-	if (found == range->second.end())
-		return false;
+	auto found = range->second.find(hash);
+	if (found == range->second.end()) {
+		const uint32_t canonicalHash = DX12HashIaBufferCanonicalFallback(
+			ib.SizeInBytes, 0, static_cast<UINT>(ib.Format), 0);
+		if (canonicalHash && canonicalHash != hash)
+			found = range->second.find(canonicalHash);
+		if (DX12DiagLog::DebugEnabled() || found != range->second.end()) {
+			static std::mutex sDiagMutex;
+			static std::unordered_set<IndependentDrawFallbackDiagKey, IndependentDrawFallbackDiagKeyHasher> sDiagLogged;
+			bool shouldLog = false;
+			{
+				std::lock_guard<std::mutex> lock(sDiagMutex);
+				if (sDiagLogged.size() < 64) {
+					shouldLog = sDiagLogged.insert(
+						IndependentDrawFallbackDiagKey{generation, call.FirstIndex, call.IndexCount, hash}).second;
+				}
+			}
+			if (shouldLog) {
+				DX12BufferResourceSummary dbgSummary = {};
+				const bool resolved = DX12ResolveBufferResourceByGpuVa(ib.BufferLocation, ib.SizeInBytes, &dbgSummary);
+				const uint32_t firstExpected = range->second.empty() ? 0u : range->second.begin()->first;
+				DX12_LOG_FLUSH("DX12IndependentDrawHashFallback",
+					"matchedFallback=%d,first=%u,count=%u,actualHash=0x%08x,canonicalHash=0x%08x,expectedHash=0x%08x,"
+					"resolved=%d,width=%llu,flags=0x%x,heapType=%u,offset=%llu,ibSize=%u,ibFmt=%u",
+					found != range->second.end() ? 1 : 0,
+					call.FirstIndex, call.IndexCount, hash, canonicalHash, firstExpected,
+					resolved ? 1 : 0,
+					resolved && dbgSummary.hasResourceDesc ? static_cast<unsigned long long>(dbgSummary.resourceDesc.Width) : 0ULL,
+					resolved && dbgSummary.hasResourceDesc ? static_cast<unsigned>(dbgSummary.resourceDesc.Flags) : 0U,
+					resolved ? dbgSummary.resourceHeapType : 0U,
+					resolved ? static_cast<unsigned long long>(dbgSummary.resourceOffset) : 0ULL,
+					ib.SizeInBytes,
+					static_cast<unsigned>(ib.Format));
+			}
+		}
+		if (found == range->second.end())
+			return false;
+	}
 	auto isActivePreSkinSectionFast = [&](uint32_t sectionId, const Bunny::TextureOverrideConfig &cfg) -> bool {
 		if (!cfg.hasCsHash)
 			return true;
@@ -3046,6 +3103,7 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 	tlsOutput.ResetForDraw();
 	auto &output = tlsOutput;
 
+	const uint32_t matchedHash = found->first;
 	DX12CommandListExecutor executor(device, list, tlsIa, call, &output);
 	if (fastTable && fastRevision != 0)
 		executor.EnableIndependentCacheDepRecording();
@@ -3053,13 +3111,49 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 	match.config = selected->config;
 	match.preRuntimeEffect = selected->preRuntimeEffect;
 	match.postRuntimeEffect = selected->postRuntimeEffect;
-	match.matchedHash = hash;
+	match.matchedHash = matchedHash;
 	match.resourceHash = hash;
 	executor.RunTextureOverride(match, 0, false);
 	executor.PrepareOriginalDraw();
 	output.geometryOnSrvFailure = true;
 	const bool reloadMatches = DX12ModGetReloadGenerationFast() == generation;
 	const bool hasEffect = reloadMatches && (executor.Changed() || ReplacementHasAnyEffect(output));
+	if (hasEffect) {
+		// When an independent `match_type = indexed_draw` character replacement handles the draw,
+		// DX12DrawHookFlow returns early before ShaderOverride `CheckTextureOverride = ib` runs.
+		// Execute any matching passive companion sections in `textureOverridesByHash[matchedHash]`
+		// (e.g. dynamic UI character-presence probes setting `$menu = 1`) so their global writes
+		// execute and are captured into `entry.writtenGlobals` for lock-free cache-hit replay.
+		if (const auto hashBucket = snapshot->textureOverridesByHash.find(matchedHash);
+			hashBucket != snapshot->textureOverridesByHash.end()) {
+			for (const auto &extra : hashBucket->second) {
+				if (!extra.config || extra.config == selected->config)
+					continue;
+				if (extra.config->handlingSkip || !extra.config->indexBufferResource.empty() ||
+					!extra.config->vertexBufferResources.empty() || !extra.config->drawReplaceThisResource.empty())
+					continue;
+				if (!DX12ModTextureOverrideMatchesPreSkinIdentity(*extra.config, runtime.ia.vb0PreSkinProducerTag))
+					continue;
+				if (extra.config->hasMatchVb1Hash &&
+					(!runtime.ia.hasVertexBuffer[1] ||
+					 DX12CommandListRuntime::GetOrBuildCachedVertexViewHash(&mutableIa, 1) != extra.config->matchVb1Hash))
+					continue;
+				if (!TextureOverrideMatchesDrawContext(*extra.config, 0, call.IndexCount, call.InstanceCount,
+						call.FirstVertex, call.FirstIndex, call.FirstInstance))
+					continue;
+				if (TextureOverrideDependsOnActivePreSkin(*extra.config) &&
+					!isActivePreSkinSectionFast(extra.sectionId, *extra.config))
+					continue;
+				DX12TextureOverrideMatch extraMatch;
+				extraMatch.config = extra.config;
+				extraMatch.preRuntimeEffect = extra.preRuntimeEffect;
+				extraMatch.postRuntimeEffect = extra.postRuntimeEffect;
+				extraMatch.matchedHash = matchedHash;
+				extraMatch.resourceHash = hash;
+				executor.RunTextureOverride(extraMatch, 0, false);
+			}
+		}
+	}
 
 	if (reloadMatches && fastTable && fastRevision != 0 &&
 		DX12PipelineRetirementVersion() == retirementVersion &&
@@ -3700,7 +3794,10 @@ bool DX12ModPrepareShaderOverrideReplacement(
 	if (!deviceFromCache)
 		device->Release();
 
-	if (ReplacementIsStaticTemplateCandidate(
+	if (!skipDirectDescriptorTargets &&
+		!decision.targetPlanHasDescriptorTargets &&
+		!decision.targetPlanHasIaTargets &&
+		ReplacementIsStaticTemplateCandidate(
 			executor,
 			pendingResourceViews,
 			*replacement)) {

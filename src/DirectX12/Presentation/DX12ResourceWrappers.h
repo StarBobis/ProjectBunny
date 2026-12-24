@@ -270,9 +270,20 @@ namespace DX12WrapperDetail
 									const UINT64 slicePitch = SrcDepthPitch ? static_cast<UINT64>(SrcDepthPitch) :
 										rowPitch * rowCount;
 									uint32_t hash = 0;
+									uint32_t dataHash = 0;
+									uint32_t legacyDataHash = 0;
+									const bool wantDx11HashCompat =
+										desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+										(DX12HasStaticTextureReplacements() || DX12HasDynamicTextureOverrideHashes());
 									if (DX12TextureHashUtils::TextureTopMipHashFromLayout(
 										desc, static_cast<const uint8_t *>(pSrcData),
-										rowPitch, slicePitch, rowBytes, rowCount, &hash)) {
+										rowPitch, slicePitch, rowBytes, rowCount, &hash,
+										wantDx11HashCompat ? &dataHash : nullptr,
+										wantDx11HashCompat ? &legacyDataHash : nullptr)) {
+										if (wantDx11HashCompat) {
+											hash = DX12TextureHashUtils::ResolveDx11StyleTexture2DHashVariant(
+												desc, hash, dataHash, legacyDataHash, DX12HasAnyTextureOverrideHash);
+										}
 										DX12CacheTextureHash(mResource, hash, &desc, "write_to_subresource");
 									} else {
 										DX12InvalidateTextureHash(mResource);

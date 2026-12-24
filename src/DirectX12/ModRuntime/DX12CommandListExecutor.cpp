@@ -776,8 +776,10 @@ void DX12FreezeWatchdog::Report(LONG present, ULONGLONG stalledMs)
 		overlayLock,
 		ProbeSrwLock(&gDescriptorLock),
 		ProbeSrwLock(&DX12WrapperDetail::gWrapperLock));
-	if (stalledMs >= kStackCaptureAfterStallMs &&
-	    InterlockedCompareExchange(&sStacksCaptured, 1, 0) == 0)
+	if ((stalledMs >= kStackCaptureAfterStallMs &&
+	     InterlockedCompareExchange(&sStacksCaptured, 1, 0) == 0) ||
+	    (stalledMs >= 6000 &&
+	     InterlockedCompareExchange(&sStacksCaptured, 2, 1) == 1))
 		CaptureThreadStacks();
 }
 
@@ -1092,6 +1094,233 @@ void DX12ModRetirePresentResources()
 	RetireExpiredLoadedResources();
 }
 
+namespace {
+
+struct ResolvedGraphicsBufferRead {
+	Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+	UINT64 byteOffset = 0;
+	UINT64 byteWidth = 0;
+	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+	D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_GENERIC_READ;
+	bool isUpload = false;
+};
+
+bool ResolveGraphicsNamedBufferForRead(
+	ID3D12Device *device,
+	ID3D12GraphicsCommandList *commandList,
+	Bunny::DX12PresentOverlayChannel *channel,
+	const std::wstring &rawName,
+	ResolvedGraphicsBufferRead &out)
+{
+	out = {};
+	if (!device || rawName.empty() || !_wcsicmp(rawName.c_str(), L"null"))
+		return false;
+	DX12ComputeBufferSnapshot snap{};
+	if (DX12LookupNamedBufferSnapshot(device, commandList, rawName, nullptr, snap) && snap.resource) {
+		out.resource = snap.resource;
+		out.byteOffset = snap.resourceOffset;
+		const UINT64 totalW = snap.resource->GetDesc().Width;
+		out.byteWidth = snap.byteWidth ? snap.byteWidth : (totalW > snap.resourceOffset ? totalW - snap.resourceOffset : 0);
+		out.format = snap.format;
+		out.state = (snap.immutableUpload || snap.immutableCpuBytes) ? D3D12_RESOURCE_STATE_GENERIC_READ : snap.readState;
+		out.isUpload = snap.immutableUpload;
+	} else if (const auto loaded = EnsureLoadedResourceForPreSkin(device, rawName)) {
+		if (loaded->uavResource && loaded->uavByteWidth) {
+			out.resource = loaded->uavResource;
+			out.byteWidth = loaded->uavByteWidth;
+			out.format = loaded->uavFormat != DXGI_FORMAT_UNKNOWN ? loaded->uavFormat : loaded->format;
+			out.state = loaded->uavState != D3D12_RESOURCE_STATE_COPY_DEST ?
+				loaded->uavState : D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+		} else if (loaded->srvResource && loaded->srvByteWidth) {
+			out.resource = loaded->srvResource;
+			out.byteWidth = loaded->srvByteWidth;
+			out.format = loaded->format;
+			out.state = D3D12_RESOURCE_STATE_GENERIC_READ;
+		} else if (loaded->resource && loaded->byteWidth) {
+			out.resource = loaded->resource;
+			out.byteWidth = loaded->byteWidth;
+			out.format = loaded->format;
+			out.state = D3D12_RESOURCE_STATE_GENERIC_READ;
+		}
+	}
+	if (!out.resource && channel) {
+		const auto &input = channel->ResolveInputBuffer(rawName);
+		if (input.resource) {
+			out.resource = input.resource;
+			out.byteWidth = input.resource->GetDesc().Width;
+			out.format = input.index.Format;
+			out.state = D3D12_RESOURCE_STATE_GENERIC_READ;
+		}
+	}
+	if (!out.resource || !out.byteWidth)
+		return false;
+	D3D12_HEAP_PROPERTIES hp{};
+	if (SUCCEEDED(out.resource->GetHeapProperties(&hp, nullptr)) && hp.Type == D3D12_HEAP_TYPE_UPLOAD)
+		out.isUpload = true;
+	return true;
+}
+
+bool IsTypedBufferFormatCompatibleWithReturnType(DXGI_FORMAT fmt, uint8_t returnType)
+{
+	if (fmt == DXGI_FORMAT_UNKNOWN || migoto::DxgiFormatSize(fmt) == 0)
+		return false;
+	switch (fmt) {
+	case DXGI_FORMAT_R32G32B32A32_TYPELESS:
+	case DXGI_FORMAT_R32G32B32_TYPELESS:
+	case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+	case DXGI_FORMAT_R32G32_TYPELESS:
+	case DXGI_FORMAT_R32G8X24_TYPELESS:
+	case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+	case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+	case DXGI_FORMAT_R16G16_TYPELESS:
+	case DXGI_FORMAT_R32_TYPELESS:
+	case DXGI_FORMAT_R24G8_TYPELESS:
+	case DXGI_FORMAT_R8G8_TYPELESS:
+	case DXGI_FORMAT_R16_TYPELESS:
+	case DXGI_FORMAT_R8_TYPELESS:
+		return false;
+	case DXGI_FORMAT_R32G32B32A32_UINT:
+	case DXGI_FORMAT_R32G32B32_UINT:
+	case DXGI_FORMAT_R16G16B16A16_UINT:
+	case DXGI_FORMAT_R32G32_UINT:
+	case DXGI_FORMAT_R10G10B10A2_UINT:
+	case DXGI_FORMAT_R8G8B8A8_UINT:
+	case DXGI_FORMAT_R16G16_UINT:
+	case DXGI_FORMAT_R32_UINT:
+	case DXGI_FORMAT_R8G8_UINT:
+	case DXGI_FORMAT_R16_UINT:
+	case DXGI_FORMAT_R8_UINT:
+		return returnType == D3D_RETURN_TYPE_UINT;
+	case DXGI_FORMAT_R32G32B32A32_SINT:
+	case DXGI_FORMAT_R32G32B32_SINT:
+	case DXGI_FORMAT_R16G16B16A16_SINT:
+	case DXGI_FORMAT_R32G32_SINT:
+	case DXGI_FORMAT_R8G8B8A8_SINT:
+	case DXGI_FORMAT_R16G16_SINT:
+	case DXGI_FORMAT_R32_SINT:
+	case DXGI_FORMAT_R8G8_SINT:
+	case DXGI_FORMAT_R16_SINT:
+	case DXGI_FORMAT_R8_SINT:
+		return returnType == D3D_RETURN_TYPE_SINT;
+	default:
+		return returnType != D3D_RETURN_TYPE_UINT && returnType != D3D_RETURN_TYPE_SINT;
+	}
+}
+
+D3D12_SHADER_RESOURCE_VIEW_DESC MakeGraphicsBufferSrvDesc(
+	const Bunny::DX12CustomShaderPipelineCache::ReflectedBufferSrvSlot &reflected,
+	DXGI_FORMAT resourceFormat,
+	UINT64 byteOffset,
+	UINT64 byteWidth,
+	bool isNull)
+{
+	D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
+	desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+	if (reflected.kind == 3) { // Raw ByteAddressBuffer
+		desc.Format = DXGI_FORMAT_R32_TYPELESS;
+		desc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+		if (!isNull) {
+			desc.Buffer.FirstElement = byteOffset / 4u;
+			desc.Buffer.NumElements = static_cast<UINT>((std::min)(byteWidth / 4u, UINT64{UINT_MAX}));
+		}
+	} else if (reflected.kind == 2) { // StructuredBuffer<T>
+		const UINT stride = reflected.stride ? reflected.stride : 4u;
+		desc.Format = DXGI_FORMAT_UNKNOWN;
+		desc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_NONE;
+		desc.Buffer.StructureByteStride = stride;
+		if (!isNull && stride > 0) {
+			desc.Buffer.FirstElement = byteOffset / stride;
+			desc.Buffer.NumElements = static_cast<UINT>((std::min)(byteWidth / stride, UINT64{UINT_MAX}));
+		}
+	} else { // Typed Buffer<T>
+		const DXGI_FORMAT fmt = (!isNull && IsTypedBufferFormatCompatibleWithReturnType(resourceFormat, reflected.returnType)) ?
+			resourceFormat :
+			Bunny::DX12CustomShaderPipelineCache::FallbackTypedBufferFormat(reflected.returnType, reflected.numComponents);
+		const UINT elemSize = (std::max)(1u, migoto::DxgiFormatSize(fmt));
+		desc.Format = fmt;
+		desc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_NONE;
+		if (!isNull) {
+			desc.Buffer.FirstElement = byteOffset / elemSize;
+			desc.Buffer.NumElements = static_cast<UINT>((std::min)(byteWidth / elemSize, UINT64{UINT_MAX}));
+		}
+	}
+	return desc;
+}
+
+void WriteGraphicsBufferSrvs(
+	ID3D12Device *device,
+	ID3D12GraphicsCommandList *commandList,
+	Bunny::DX12PresentOverlayChannel *channel,
+	D3D12_CPU_DESCRIPTOR_HANDLE tableBaseCpu,
+	UINT descriptorIncrement,
+	const std::vector<Bunny::DX12CustomShaderPipelineCache::ReflectedBufferSrvSlot> &reflectedSlots,
+	const std::vector<std::pair<UINT, std::wstring>> &boundBufferSrvs,
+	const std::vector<ID3D12Resource *> &activeUavOutputs,
+	bool allowTransitions,
+	std::vector<D3D12_RESOURCE_BARRIER> &enterBarriers,
+	std::vector<D3D12_RESOURCE_BARRIER> &exitBarriers,
+	const std::function<void(ID3D12Resource *)> &retainResource)
+{
+	if (reflectedSlots.empty())
+		return;
+	constexpr UINT kMaxSlots = Bunny::DX12CustomShaderPipelineAssembler::kTableRegisterCount;
+	// 1. Initialize every shader-declared buffer SRV register with a matching null BUFFER SRV
+	//    so unbound buffer registers never retain a default TEXTURE2D descriptor.
+	for (const auto &refSlot : reflectedSlots) {
+		if (refSlot.slot >= kMaxSlots)
+			continue;
+		const D3D12_SHADER_RESOURCE_VIEW_DESC nullSrv = MakeGraphicsBufferSrvDesc(
+			refSlot, DXGI_FORMAT_UNKNOWN, 0, 0, true);
+		D3D12_CPU_DESCRIPTOR_HANDLE dst{ tableBaseCpu.ptr + SIZE_T(refSlot.slot) * descriptorIncrement };
+		device->CreateShaderResourceView(nullptr, &nullSrv, dst);
+	}
+	if (boundBufferSrvs.empty())
+		return;
+
+	constexpr D3D12_RESOURCE_STATES kSrvRead =
+		D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+	std::vector<ID3D12Resource *> transitioned;
+	for (const auto &[slot, name] : boundBufferSrvs) {
+		if (slot >= kMaxSlots || name.empty())
+			continue;
+		const auto refIt = std::find_if(reflectedSlots.begin(), reflectedSlots.end(),
+			[slot](const auto &e) { return e.slot == slot; });
+		if (refIt == reflectedSlots.end())
+			continue;
+		ResolvedGraphicsBufferRead resolved{};
+		if (!ResolveGraphicsNamedBufferForRead(device, commandList, channel, name, resolved))
+			continue;
+		const D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = MakeGraphicsBufferSrvDesc(
+			*refIt, resolved.format, resolved.byteOffset, resolved.byteWidth, false);
+		if (srvDesc.Buffer.NumElements == 0)
+			continue;
+		D3D12_CPU_DESCRIPTOR_HANDLE dst{ tableBaseCpu.ptr + SIZE_T(slot) * descriptorIncrement };
+		device->CreateShaderResourceView(resolved.resource.Get(), &srvDesc, dst);
+		if (retainResource)
+			retainResource(resolved.resource.Get());
+
+		if (allowTransitions && !resolved.isUpload && resolved.state != D3D12_RESOURCE_STATE_COMMON &&
+			(resolved.state & kSrvRead) != kSrvRead) {
+			ID3D12Resource *rawRes = DX12WrapperRuntimeUtils::UnwrapResource(resolved.resource.Get());
+			const bool alsoBoundAsUav = std::any_of(activeUavOutputs.begin(), activeUavOutputs.end(),
+				[rawRes](ID3D12Resource *u) { return DX12WrapperRuntimeUtils::UnwrapResource(u) == rawRes; });
+			if (rawRes && !alsoBoundAsUav &&
+				std::find(transitioned.begin(), transitioned.end(), rawRes) == transitioned.end()) {
+				transitioned.push_back(rawRes);
+				D3D12_RESOURCE_BARRIER b{};
+				b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+				b.Transition = { rawRes, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, resolved.state, kSrvRead };
+				enterBarriers.push_back(b);
+				std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+				exitBarriers.push_back(b);
+			}
+		}
+	}
+}
+
+} // namespace
+
 // Replays the queued [Present] custom elements into an already-open list. The
 // caller owns the back-buffer barrier, the descriptor-heap state and the
 // submission, so every overlay source in a frame shares one list.
@@ -1203,6 +1432,132 @@ bool DX12ModRecordPresentOverlay(
 			}
 		}
 
+		const UINT64 presentReloadGen = DX12ModGetReloadGenerationFast();
+		bool usePresentBakeCache = spec.cacheOnIniParams && !indirect.signature &&
+			((record.outputOverride && record.outputOverride->Any()) ||
+			 (record.streamOutputOverride && record.streamOutputOverride->Any()));
+		uint64_t presentBakeWorkSig = 0;
+		std::vector<DX12BakeCacheResourceSlot> presentBakeSlots;
+		if (usePresentBakeCache) {
+			bool hasPersistentTarget = false;
+			if (record.outputOverride && record.outputOverride->Any()) {
+				const auto &ov = *record.outputOverride;
+				for (UINT s = 0; s < 8; ++s) {
+					if (!(ov.rtMask & (1u << s)) || !ov.rtResources[s])
+						continue;
+					if (ov.rtRestoreStates[s] == D3D12_RESOURCE_STATE_PRESENT) {
+						usePresentBakeCache = false;
+						break;
+					}
+					hasPersistentTarget = true;
+					presentBakeSlots.push_back(DX12BakeCacheResourceSlot{
+						static_cast<uint16_t>(0x1000u | s), true, ov.rtResources[s].Get(), static_cast<uint64_t>(ov.rtFormats[s])
+					});
+				}
+				if (usePresentBakeCache && ov.hasDepth && ov.dsvResource) {
+					hasPersistentTarget = true;
+					presentBakeSlots.push_back(DX12BakeCacheResourceSlot{
+						0x1008u, true, ov.dsvResource.Get(), static_cast<uint64_t>(ov.dsvFormat)
+					});
+				}
+			}
+			if (usePresentBakeCache && record.streamOutputOverride && record.streamOutputOverride->Any()) {
+				const auto &so = *record.streamOutputOverride;
+				for (UINT s = 0; s < D3D12_SO_BUFFER_SLOT_COUNT; ++s) {
+					if ((so.slotMask & (1u << s)) && so.resources[s]) {
+						hasPersistentTarget = true;
+						presentBakeSlots.push_back(DX12BakeCacheResourceSlot{
+							static_cast<uint16_t>(0x1100u | s), true, so.resources[s].Get(), so.views[s].SizeInBytes
+						});
+					}
+				}
+			}
+			if (!hasPersistentTarget)
+				usePresentBakeCache = false;
+			if (usePresentBakeCache) {
+				for (const auto &[slot, name] : record.uavSlots) {
+					if (slot >= 8 || name.empty())
+						continue;
+					const auto loaded = EnsureLoadedResourceForPreSkin(device, name);
+					if (loaded && EnsureResourceUavLocked(device, commandList, loaded.Get(), loaded->stride, 0, true,
+							nullptr, loaded->format, loaded->allowRawBuffer) && loaded->uavResource) {
+						presentBakeSlots.push_back(DX12BakeCacheResourceSlot{
+							static_cast<uint16_t>(0x2000u | slot), true, loaded->uavResource, loaded->uavByteWidth
+						});
+					}
+				}
+				for (const auto &[slot, view] : record.textureSlots) {
+					if (view && view->resource) {
+						presentBakeSlots.push_back(DX12BakeCacheResourceSlot{
+							static_cast<uint16_t>(0x3000u | (slot & 0x0FFFu)), false, view->resource.Get(),
+							static_cast<uint64_t>(view->desc.Format)
+						});
+					}
+				}
+				for (const auto &[slot, name] : record.bufferSrvSlots) {
+					ResolvedGraphicsBufferRead resBuf{};
+					if (ResolveGraphicsNamedBufferForRead(device, commandList, &channel, name, resBuf)) {
+						presentBakeSlots.push_back(DX12BakeCacheResourceSlot{
+							static_cast<uint16_t>(0x3800u | (slot & 0x07FFu)), false, resBuf.resource.Get(),
+							(resBuf.byteOffset << 32) ^ resBuf.byteWidth
+						});
+					}
+				}
+				for (const auto &[slot, name] : record.cbvSlots) {
+					ResolvedGraphicsBufferRead resBuf{};
+					if (ResolveGraphicsNamedBufferForRead(device, commandList, &channel, name, resBuf)) {
+						presentBakeSlots.push_back(DX12BakeCacheResourceSlot{
+							static_cast<uint16_t>(0x4000u | (slot & 0x0FFFu)), false, resBuf.resource.Get(),
+							(resBuf.byteOffset << 32) ^ resBuf.byteWidth
+						});
+					}
+				}
+				for (const auto &[slot, name] : record.vertexBuffers) {
+					ResolvedGraphicsBufferRead resBuf{};
+					if (ResolveGraphicsNamedBufferForRead(device, commandList, &channel, name, resBuf)) {
+						presentBakeSlots.push_back(DX12BakeCacheResourceSlot{
+							static_cast<uint16_t>(0x5000u | (slot & 0x0FFFu)), false, resBuf.resource.Get(),
+							(resBuf.byteOffset << 32) ^ resBuf.byteWidth
+						});
+					}
+				}
+				if (!record.indexResource.empty()) {
+					ResolvedGraphicsBufferRead resBuf{};
+					if (ResolveGraphicsNamedBufferForRead(device, commandList, &channel, record.indexResource, resBuf)) {
+						presentBakeSlots.push_back(DX12BakeCacheResourceSlot{
+							0x5FFFu, false, resBuf.resource.Get(), (resBuf.byteOffset << 32) ^ resBuf.byteWidth
+						});
+					}
+				}
+				auto mixBake = [](uint64_t &h, uint64_t v) {
+					h ^= v;
+					h *= 1099511628211ull;
+				};
+				presentBakeWorkSig = 14695981039346656037ull;
+				mixBake(presentBakeWorkSig, count);
+				mixBake(presentBakeWorkSig, record.drawInstanceCount);
+				mixBake(presentBakeWorkSig, record.drawStart);
+				mixBake(presentBakeWorkSig, static_cast<uint64_t>(record.baseVertex));
+				mixBake(presentBakeWorkSig, record.drawFirstInstance);
+				mixBake(presentBakeWorkSig, indexView.BufferLocation ? 1ull : 0ull);
+				mixBake(presentBakeWorkSig, numRenderTargets);
+				mixBake(presentBakeWorkSig, spec.blendFactorMask);
+				mixBake(presentBakeWorkSig, spec.stencilRef.value_or(0u));
+				if (spec.blendFactorMask) {
+					for (float bf : spec.blendFactor) {
+						uint32_t bits = 0;
+						std::memcpy(&bits, &bf, sizeof(bits));
+						mixBake(presentBakeWorkSig, bits);
+					}
+				}
+				if (DX12MatchIniParamsBakeCache(device, presentReloadGen, spec.section, presentBakeWorkSig,
+						spec.cacheIniParamRanges, record.iniParams.data(), record.iniParams.size(), presentBakeSlots)) {
+					DX12_PROF_COUNT("PresentOverlayBakeCacheHit");
+					continue;
+				}
+			}
+		}
+
 		// Per-element table region + ini-params upload region (shared ordinal).
 		UINT elementIndex = 0;
 		if (!tableHeap->AcquireElementRegion(&elementIndex)) {
@@ -1238,10 +1593,12 @@ bool DX12ModRecordPresentOverlay(
 		D3D12_GPU_DESCRIPTOR_HANDLE boundTableGpu{};
 		ID3D12RootSignature *activeRoot = pipeline.rootSignature ? pipeline.rootSignature : rootSignature;
 		std::vector<D3D12_RESOURCE_BARRIER> enterBarriers, exitBarriers;
+		std::vector<ID3D12Resource *> presentUavWritten;
 
 		const bool inFixedHeap =
 			elementIndex < Bunny::DX12CustomShaderRegisters::kMaxCustomElementsPerFrame;
 		const bool useDynamicHeap = !inFixedHeap ||
+			!pipeline.bufferSrvs.empty() ||
 			(pipeline.rootLayout.extended &&
 			 pipeline.rootLayout.totalDescriptors > Bunny::DX12CustomShaderPipelineAssembler::kTableRegisterCount);
 		if (useDynamicHeap) {
@@ -1416,9 +1773,18 @@ bool DX12ModRecordPresentOverlay(
 						D3D12_CPU_DESCRIPTOR_HANDLE dst{ extCpu.ptr + SIZE_T(pipeline.rootLayout.uavBaseOffset + slot) * extInc };
 						device->CopyDescriptorsSimple(1, dst, loaded->uavCpu, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 						channel.RetainTexture(loaded->uavResource);
+						presentUavWritten.push_back(loaded->uavResource);
 					}
 				}
 			}
+			WriteGraphicsBufferSrvs(
+				device, commandList, &channel, extCpu, extInc,
+				pipeline.bufferSrvs, record.bufferSrvSlots, presentUavWritten, true,
+				enterBarriers, exitBarriers,
+				[&](ID3D12Resource *res) {
+					if (res)
+						channel.RetainTexture(res);
+				});
 			for (const auto &extra : pipeline.rootLayout.extraRanges) {
 				for (UINT i = 0; i < extra.count; ++i) {
 					D3D12_CPU_DESCRIPTOR_HANDLE dst{ extCpu.ptr + SIZE_T(extra.tableOffset + i) * extInc };
@@ -1581,14 +1947,40 @@ bool DX12ModRecordPresentOverlay(
 		}
 		if (!exitBarriers.empty())
 			commandList->ResourceBarrier(static_cast<UINT>(exitBarriers.size()), exitBarriers.data());
+		if (record.outputOverride && record.outputOverride->Any()) {
+			const auto &ov = *record.outputOverride;
+			for (UINT s = 0; s < 8; ++s) {
+				if ((ov.rtMask & (1u << s)) && ov.rtResources[s] &&
+					ov.rtRestoreStates[s] != D3D12_RESOURCE_STATE_PRESENT) {
+					DX12BumpResourceContentGeneration(ov.rtResources[s].Get());
+				}
+			}
+			if (ov.hasDepth && ov.dsvResource)
+				DX12BumpResourceContentGeneration(ov.dsvResource.Get());
+		}
+		if (record.streamOutputOverride && record.streamOutputOverride->Any()) {
+			const auto &so = *record.streamOutputOverride;
+			for (UINT s = 0; s < D3D12_SO_BUFFER_SLOT_COUNT; ++s) {
+				if ((so.slotMask & (1u << s)) && so.resources[s])
+					DX12BumpResourceContentGeneration(so.resources[s].Get());
+			}
+		}
+		for (ID3D12Resource *uavRes : presentUavWritten)
+			DX12BumpResourceContentGeneration(uavRes);
+		if (usePresentBakeCache) {
+			DX12CommitIniParamsBakeCache(device, presentReloadGen, spec.section, presentBakeWorkSig,
+				spec.cacheIniParamRanges, record.iniParams.data(), record.iniParams.size(), presentBakeSlots);
+		}
 		anyDrawn = true;
 		if (indirect.hasWork)
 			for (const auto &command : record.presetCommands)
 				submittedSignals.push_back(command.get());
+		const DXGI_FORMAT loggedFormat = (record.outputOverride && record.outputOverride->Any() && numRenderTargets > 0)
+			? rtvFormats[0] : backBufferFormat;
 		DX12_LOG_FLUSH("DX12CustomShaderDiag",
 			"event=element_drawn section=%S w=%u h=%u format=%d textures=%zu",
-			spec.section.c_str(), backBufferWidth, backBufferHeight,
-			static_cast<int>(backBufferFormat), record.textureSlots.size());
+			spec.section.c_str(), vpW, vpH,
+			static_cast<int>(loggedFormat), record.textureSlots.size());
 	}
 	return anyDrawn;
 }
@@ -1736,9 +2128,14 @@ bool DX12PresentOverlayCompose(IDXGISwapChain *swapChain,
 				DX12MarkStage("overlay_channel_submit");
 				DX12UploadChannelWaitOnQueue(queue);
 				submitted = channel->Submit(queue);
-				if (submitted)
+				if (submitted) {
+					ID3D12CommandList *submittedList = commandList;
+					DX12ModNotifyCommandListsSubmitted(queue, 1, &submittedList);
 					for (const auto *command : submittedSignals)
 						command->Run();
+				} else {
+					DX12ModForgetPendingPreSkinSubmissionsForCommandList(commandList);
+				}
 				// Only the text overlay owns a fence, and only its own draw
 				// reads the vertex slot: tag it after the submission that
 				// actually recorded that draw. The tag has to describe the
@@ -1747,6 +2144,7 @@ bool DX12PresentOverlayCompose(IDXGISwapChain *swapChain,
 					DX12NativeOverlayOnSubmitted(swapChain, queue);
 			} else {
 				commandList->Close();
+				DX12ModForgetPendingPreSkinSubmissionsForCommandList(commandList);
 			}
 		}
 	}
@@ -3649,9 +4047,13 @@ void DX12ModCaptureFrameKeyboard(std::optional<DX12FrameInput> &input, bool (*re
 void DX12ModProcessIdleFrameKeys(IDXGISwapChain *swapChain, const std::optional<DX12FrameInput> &input)
 {
 	DX12UploadChannelDrainCompleted();
-	if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModKeys) ||
-		!DX12RuntimeState::IsModsMasterEnabled())
+	if (!DX12RuntimeState::IsModsMasterEnabled())
 		return;
+	if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModKeys)) {
+		if (MigotoCommandVmUtils::PersistDirty())
+			DX12UserConfigSave::TickAutosave();
+		return;
+	}
 	if (gHasKeyBindings.load(std::memory_order_acquire) || DX12ModHasPresets())
 		DX12VmFrameVariablesUtils::UpdateForSwapChain(swapChain);
 	else if (!MigotoCommandVmUtils::PersistDirty())
@@ -3662,9 +4064,13 @@ void DX12ModProcessIdleFrameKeys(IDXGISwapChain *swapChain, const std::optional<
 void ProcessDx12KeyBindingsForFrame(IDXGISwapChain *swapChain, const std::optional<DX12FrameInput> &input)
 {
 	DX12UploadChannelDrainCompleted();
-	if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModKeys) ||
-		!DX12RuntimeState::IsModsMasterEnabled())
+	if (!DX12RuntimeState::IsModsMasterEnabled())
 		return;
+	if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModKeys)) {
+		if (MigotoCommandVmUtils::PersistDirty())
+			DX12UserConfigSave::TickAutosave();
+		return;
+	}
 #if DX12_TIMING_BUILD
 	// Register the key diagnostics sink lazily on the first frame so it is
 	// armed after the log file is already open.
@@ -4204,8 +4610,19 @@ bool DX12ModExecuteInlineCustomDraw(
 	DX12RetainRecordedPipelineObject(commandList, state, pipeline.state);
 	DX12RetainRecordedPipelineObject(commandList, state, rootSignature);
 
-	// Optional IA bindings (ib / vbN) for indexed or vertex-buffered inline draws.
+	// Optional IA bindings (ib / vbN) and Buffer SRVs for inline draws.
+	std::vector<D3D12_RESOURCE_BARRIER> srvEnterBarriers;
 	std::vector<D3D12_RESOURCE_BARRIER> iaExitBarriers;
+	WriteGraphicsBufferSrvs(
+		device.Get(), commandList, nullptr, visibleCpu, increment,
+		pipeline.bufferSrvs, op.bufferSrvSlots, uavResourcesWritten, !inRenderPass,
+		srvEnterBarriers, iaExitBarriers,
+		[&](ID3D12Resource *res) {
+			if (res)
+				DX12RetainRecordedPipelineObject(commandList, state, res);
+		});
+	if (!srvEnterBarriers.empty())
+		commandList->ResourceBarrier(static_cast<UINT>(srvEnterBarriers.size()), srvEnterBarriers.data());
 	bool restoreIb = false;
 	UINT32 restoreVbMask = 0;
 	auto resolveInlineIaBuffer = [&](const std::wstring &name, bool isIndex,
@@ -4365,6 +4782,8 @@ bool DX12ModExecuteInlineCustomDraw(
 		}
 		commandList->ResourceBarrier(static_cast<UINT>(uavBarriers.size()), uavBarriers.data());
 	}
+	for (ID3D12Resource *uavRes : uavResourcesWritten)
+		DX12BumpResourceContentGeneration(uavRes);
 	if (!iaExitBarriers.empty())
 		commandList->ResourceBarrier(static_cast<UINT>(iaExitBarriers.size()), iaExitBarriers.data());
 
@@ -4774,9 +5193,11 @@ bool DX12ImmediatePresentGpuRunner::Flush(bool waitForGpu)
 		submitted = mChannel->Submit(mQueue.Get());
 		if (submitted) {
 			ID3D12CommandList *submittedList = mList;
-			DX12NotifyLoadedUavWritesSubmitted(1, &submittedList);
+			DX12ModNotifyCommandListsSubmitted(mQueue.Get(), 1, &submittedList);
 			if (waitForGpu)
 				mChannel->WaitForLastSubmit();
+		} else {
+			DX12ModForgetPendingPreSkinSubmissionsForCommandList(mList);
 		}
 	}
 	mExecutor.reset();

@@ -230,7 +230,7 @@ extern "C" HRESULT WINAPI D3D12CreateDevice(
 	void *nativeDevice = SUCCEEDED(hr) && device ? *device : nullptr;
 	const bool wrapped = SUCCEEDED(hr) && !DX12Runtime::NativePassthrough &&
 		DX12Wrapper::WrapD3D12DeviceResult(riid, device);
-	DX12_LOG_FLUSH("D3D12CreateDevice",
+	DX12_LOG_WARNING_FLUSH("D3D12CreateDevice",
 		"event=leave,threadId=%lu,hr=0x%lx,native=%p,returned=%p,wrapped=%s",
 		GetCurrentThreadId(), hr, nativeDevice, SUCCEEDED(hr) && device ? *device : nullptr,
 		wrapped ? "true" : "false");

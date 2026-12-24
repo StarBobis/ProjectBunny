@@ -353,7 +353,11 @@ static void StoreNativeTexture2DSrvSlotRaw(
 {
 	if (!slot.heap || !slot.heap->stateLocks || !slot.heap->stateLocks->IsActive())
 		return;
-	if (!resource || (desc && desc->ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D)) {
+	if (!resource || (desc &&
+		((desc->ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D &&
+		  desc->ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2DARRAY) ||
+		 (desc->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY &&
+		  desc->Texture2DArray.FirstArraySlice != 0)))) {
 		ClearNativeTexture2DSrvSlotRaw(slot.heap, slot.slot);
 		return;
 	}
@@ -384,6 +388,24 @@ static void StoreNativeTexture2DSrvSlotRaw(
 		using TexStore = DX12ChunkedDescriptorStore<NativeTexture2DSrvRecord>;
 		const uint32_t off = slot.slot & (TexStore::ChunkSlots - 1);
 		const auto packed = TexStore::PackFromDesc(resource, gen, resDesc, desc);
+		TexStore::WritePackedSlot(chunk->slots[off], packed);
+		slot.heap->SetNativeTex2DSrvBit(slot.slot);
+		if (!slot.heap->hasNativeTexture2DSrvs.load(std::memory_order_relaxed))
+			slot.heap->hasNativeTexture2DSrvs.store(true, std::memory_order_release);
+	}
+}
+
+static void StoreNativeCbvSlotRaw(
+	const DX12DescriptorHeapShadowUtils::ResolvedHeapSlotRaw &slot,
+	const D3D12_CONSTANT_BUFFER_VIEW_DESC &desc)
+{
+	if (!slot.heap || !slot.heap->stateLocks || !slot.heap->stateLocks->IsActive())
+		return;
+	auto *chunk = slot.heap->nativeTexture2DSrvs.EnsureChunkForSlot(slot.slot);
+	if (chunk) {
+		using TexStore = DX12ChunkedDescriptorStore<NativeTexture2DSrvRecord>;
+		const uint32_t off = slot.slot & (TexStore::ChunkSlots - 1);
+		const auto packed = TexStore::PackFromCbvDesc(desc);
 		TexStore::WritePackedSlot(chunk->slots[off], packed);
 		slot.heap->SetNativeTex2DSrvBit(slot.slot);
 		if (!slot.heap->hasNativeTexture2DSrvs.load(std::memory_order_relaxed))
@@ -616,6 +638,7 @@ static void RecordConstantBufferView(ID3D12Device *device, const D3D12_CONSTANT_
 {
 	using namespace DX12SubmitWakeTrace;
 	DescriptorPart<Detail> whole(sample, CpuStage::CbvDetail, true);
+	DX12ForgetPendingStaticTextureSrvSlot(dest.ptr);
 	// Single relaxed read of DX12StageGates::effective for the whole hot path.
 	const uint64_t gates = DX12StageGates::effective.load(std::memory_order_relaxed);
 	const bool mirror = (gates & DX12StageGates::Bit(Gate::MirrorCbv)) != 0;
@@ -644,21 +667,27 @@ static void RecordConstantBufferView(ID3D12Device *device, const D3D12_CONSTANT_
 	}
 	if (nativePalette && resolved && rawSlot.heap) {
 		DescriptorHeapRecord *const heap = rawSlot.heap;
-		bool needTexClear = false;
-		if (heap->hasNativeTexture2DSrvs.load(std::memory_order_acquire)) {
-			const auto *texBytes = heap->nativeTex2DSrvBits.load(std::memory_order_acquire);
-			const UINT texCount = texBytes ? heap->nativeTex2DSrvByteCount.load(std::memory_order_relaxed) : 0;
-			needTexClear = texBytes && rawSlot.slot < texCount &&
-				texBytes[rawSlot.slot].load(std::memory_order_acquire) != 0;
-		}
 		bool needPaletteClear = false;
 		if (DX12DescriptorSlotArrayUtils::HasAnyLiveSlotsFast(heap)) {
 			needPaletteClear = !heap->liveSlotBits ||
 				(rawSlot.slot < heap->liveSlotByteCount &&
 				 heap->liveSlotBits[rawSlot.slot].load(std::memory_order_acquire) != 0);
 		}
-		if (needTexClear || needPaletteClear) [[unlikely]]
-			ForgetOverwrittenNativePaletteSlotRaw(dest, rawSlot, !needTexClear);
+		if (desc && desc->BufferLocation != 0 && desc->SizeInBytes != 0) [[likely]] {
+			StoreNativeCbvSlotRaw(rawSlot, *desc);
+			if (needPaletteClear) [[unlikely]]
+				ForgetOverwrittenNativePaletteSlotRaw(dest, rawSlot, true);
+		} else {
+			bool needTexClear = false;
+			if (heap->hasNativeTexture2DSrvs.load(std::memory_order_acquire)) {
+				const auto *texBytes = heap->nativeTex2DSrvBits.load(std::memory_order_acquire);
+				const UINT texCount = texBytes ? heap->nativeTex2DSrvByteCount.load(std::memory_order_relaxed) : 0;
+				needTexClear = texBytes && rawSlot.slot < texCount &&
+					texBytes[rawSlot.slot].load(std::memory_order_acquire) != 0;
+			}
+			if (needTexClear || needPaletteClear) [[unlikely]]
+				ForgetOverwrittenNativePaletteSlotRaw(dest, rawSlot, !needTexClear);
+		}
 	}
 }
 
@@ -761,6 +790,7 @@ void DX12ResourceTrackerHookRuntime::RecordCreatedConstantBufferView(ID3D12Devic
 void DX12ResourceTrackerHookRuntime::RecordCreatedSamplerFeedbackView(
 	ID3D12Device8 *device, ID3D12Resource *target, ID3D12Resource *feedback, D3D12_CPU_DESCRIPTOR_HANDLE dest)
 {
+	DX12ForgetPendingStaticTextureSrvSlot(dest.ptr);
 	WriteReadableView(dest, Gate::MirrorFeedback,
 		[&](auto cpu) { device->CreateSamplerFeedbackUnorderedAccessView(target, feedback, cpu); });
 	if (!Enabled(Gate::DescriptorFeedback)) {
@@ -803,6 +833,292 @@ static DescriptorRecord DescribeCreatedSrv(
 	return record;
 }
 
+namespace {
+struct PendingStaticTextureSrvEntry {
+	ID3D12Device *device = nullptr;
+	D3D12_CPU_DESCRIPTOR_HANDLE dest{};
+	bool hasDesc = false;
+	D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
+};
+
+struct PendingStaticTextureSrvState {
+	std::atomic<bool> alive{true};
+	std::atomic<size_t> count{0};
+	SRWLOCK lock = SRWLOCK_INIT;
+	std::unordered_map<ID3D12Resource*, std::vector<PendingStaticTextureSrvEntry>> byResource;
+	std::unordered_map<SIZE_T, ID3D12Resource*> ownerByDest;
+
+	~PendingStaticTextureSrvState()
+	{
+		alive.store(false, std::memory_order_release);
+		count.store(0, std::memory_order_release);
+	}
+};
+
+PendingStaticTextureSrvState gPendingStaticTextureSrv;
+
+struct PropagatedPendingStaticTextureSrv {
+	ID3D12Device *device = nullptr;
+	ID3D12Resource *resource = nullptr;
+	bool hasDesc = false;
+	D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
+	D3D12_CPU_DESCRIPTOR_HANDLE dest{};
+};
+
+void ErasePendingStaticTextureSrvSlotLocked(SIZE_T destPtr)
+{
+	const auto ownerIt = gPendingStaticTextureSrv.ownerByDest.find(destPtr);
+	if (ownerIt == gPendingStaticTextureSrv.ownerByDest.end())
+		return;
+	const auto resIt = gPendingStaticTextureSrv.byResource.find(ownerIt->second);
+	if (resIt != gPendingStaticTextureSrv.byResource.end()) {
+		auto &vec = resIt->second;
+		vec.erase(std::remove_if(vec.begin(), vec.end(),
+			[destPtr](const PendingStaticTextureSrvEntry &e) { return e.dest.ptr == destPtr; }),
+			vec.end());
+		if (vec.empty())
+			gPendingStaticTextureSrv.byResource.erase(resIt);
+	}
+	gPendingStaticTextureSrv.ownerByDest.erase(ownerIt);
+	gPendingStaticTextureSrv.count.store(gPendingStaticTextureSrv.byResource.size(), std::memory_order_release);
+}
+
+void RecordPendingStaticTextureSrv(
+	ID3D12Device *device,
+	ID3D12Resource *resource,
+	const D3D12_SHADER_RESOURCE_VIEW_DESC *desc,
+	D3D12_CPU_DESCRIPTOR_HANDLE destDescriptor)
+{
+	if (!device || !resource || !destDescriptor.ptr || !DX12HasStaticTextureReplacements() ||
+		!gPendingStaticTextureSrv.alive.load(std::memory_order_acquire))
+		return;
+	AcquireSRWLockExclusive(&gPendingStaticTextureSrv.lock);
+	const auto prevOwnerIt = gPendingStaticTextureSrv.ownerByDest.find(destDescriptor.ptr);
+	if (prevOwnerIt != gPendingStaticTextureSrv.ownerByDest.end() && prevOwnerIt->second != resource)
+		ErasePendingStaticTextureSrvSlotLocked(destDescriptor.ptr);
+	gPendingStaticTextureSrv.ownerByDest[destDescriptor.ptr] = resource;
+	auto &entries = gPendingStaticTextureSrv.byResource[resource];
+	bool updated = false;
+	for (auto &entry : entries) {
+		if (entry.dest.ptr == destDescriptor.ptr) {
+			entry.device = device;
+			entry.hasDesc = desc != nullptr;
+			if (desc)
+				entry.desc = *desc;
+			updated = true;
+			break;
+		}
+	}
+	if (!updated && entries.size() < 16) {
+		PendingStaticTextureSrvEntry entry{};
+		entry.device = device;
+		entry.dest = destDescriptor;
+		entry.hasDesc = desc != nullptr;
+		if (desc)
+			entry.desc = *desc;
+		entries.push_back(entry);
+		DX12StaticTexDiag::totalSrvRecorded.fetch_add(1, std::memory_order_relaxed);
+	}
+	gPendingStaticTextureSrv.count.store(gPendingStaticTextureSrv.byResource.size(), std::memory_order_release);
+	ReleaseSRWLockExclusive(&gPendingStaticTextureSrv.lock);
+}
+
+void PropagatePendingStaticTextureSrvCopySimple(
+	UINT numDescriptors,
+	D3D12_CPU_DESCRIPTOR_HANDLE destStart,
+	D3D12_CPU_DESCRIPTOR_HANDLE srcStart,
+	UINT increment)
+{
+	if (!numDescriptors || !increment || !DX12HasStaticTextureReplacements() ||
+		!gPendingStaticTextureSrv.alive.load(std::memory_order_acquire) ||
+		!gPendingStaticTextureSrv.count.load(std::memory_order_acquire))
+		return;
+	DX12DescriptorHeapShadowUtils::ResolvedHeapSlotRaw destRaw{};
+	const bool destIsCpuStaging =
+		DX12DescriptorHeapShadowUtils::ResolveHeapSlotFastRaw(
+			destStart.ptr, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, &destRaw) &&
+		destRaw.heap && !destRaw.heap->gpuStart;
+	std::vector<PropagatedPendingStaticTextureSrv> toRecord;
+	std::vector<SIZE_T> toErase;
+	AcquireSRWLockShared(&gPendingStaticTextureSrv.lock);
+	if (!gPendingStaticTextureSrv.ownerByDest.empty()) {
+		for (UINT i = 0; i < numDescriptors; ++i) {
+			const SIZE_T srcPtr = srcStart.ptr + static_cast<SIZE_T>(i) * increment;
+			const SIZE_T dstPtr = destStart.ptr + static_cast<SIZE_T>(i) * increment;
+			const auto ownerIt = destIsCpuStaging
+				? gPendingStaticTextureSrv.ownerByDest.find(srcPtr)
+				: gPendingStaticTextureSrv.ownerByDest.end();
+			if (ownerIt == gPendingStaticTextureSrv.ownerByDest.end()) {
+				if (gPendingStaticTextureSrv.ownerByDest.contains(dstPtr))
+					toErase.push_back(dstPtr);
+				continue;
+			}
+			const auto resIt = gPendingStaticTextureSrv.byResource.find(ownerIt->second);
+			if (resIt == gPendingStaticTextureSrv.byResource.end()) {
+				if (gPendingStaticTextureSrv.ownerByDest.contains(dstPtr))
+					toErase.push_back(dstPtr);
+				continue;
+			}
+			bool foundEntry = false;
+			for (const auto &e : resIt->second) {
+				if (e.dest.ptr == srcPtr) {
+					toRecord.push_back({e.device, ownerIt->second, e.hasDesc, e.desc, {dstPtr}});
+					foundEntry = true;
+					break;
+				}
+			}
+			if (!foundEntry && gPendingStaticTextureSrv.ownerByDest.contains(dstPtr))
+				toErase.push_back(dstPtr);
+		}
+	}
+	ReleaseSRWLockShared(&gPendingStaticTextureSrv.lock);
+	if (!toErase.empty()) {
+		AcquireSRWLockExclusive(&gPendingStaticTextureSrv.lock);
+		if (gPendingStaticTextureSrv.alive.load(std::memory_order_relaxed)) {
+			for (SIZE_T ptr : toErase)
+				ErasePendingStaticTextureSrvSlotLocked(ptr);
+		}
+		ReleaseSRWLockExclusive(&gPendingStaticTextureSrv.lock);
+	}
+	for (const auto &p : toRecord)
+		RecordPendingStaticTextureSrv(p.device, p.resource, p.hasDesc ? &p.desc : nullptr, p.dest);
+}
+
+void PropagatePendingStaticTextureSrvCopyRanges(
+	UINT numDestDescriptorRanges,
+	const D3D12_CPU_DESCRIPTOR_HANDLE *destDescriptorRangeStarts,
+	const UINT *destDescriptorRangeSizes,
+	UINT numSrcDescriptorRanges,
+	const D3D12_CPU_DESCRIPTOR_HANDLE *srcDescriptorRangeStarts,
+	const UINT *srcDescriptorRangeSizes,
+	UINT increment)
+{
+	if (!increment || !destDescriptorRangeStarts || !srcDescriptorRangeStarts ||
+		!DX12HasStaticTextureReplacements() ||
+		!gPendingStaticTextureSrv.alive.load(std::memory_order_acquire) ||
+		!gPendingStaticTextureSrv.count.load(std::memory_order_acquire))
+		return;
+	UINT destRange = 0, srcRange = 0, destOffset = 0, srcOffset = 0;
+	while (destRange < numDestDescriptorRanges && srcRange < numSrcDescriptorRanges) {
+		const UINT dSize = destDescriptorRangeSizes ? destDescriptorRangeSizes[destRange] : 1u;
+		const UINT sSize = srcDescriptorRangeSizes ? srcDescriptorRangeSizes[srcRange] : 1u;
+		if (!dSize) { ++destRange; continue; }
+		if (!sSize) { ++srcRange; continue; }
+		const UINT count = (std::min)(dSize - destOffset, sSize - srcOffset);
+		D3D12_CPU_DESCRIPTOR_HANDLE dStart{ destDescriptorRangeStarts[destRange].ptr + static_cast<SIZE_T>(destOffset) * increment };
+		D3D12_CPU_DESCRIPTOR_HANDLE sStart{ srcDescriptorRangeStarts[srcRange].ptr + static_cast<SIZE_T>(srcOffset) * increment };
+		if (dStart.ptr != sStart.ptr)
+			PropagatePendingStaticTextureSrvCopySimple(count, dStart, sStart, increment);
+		destOffset += count;
+		srcOffset += count;
+		if (destOffset == dSize) { ++destRange; destOffset = 0; }
+		if (srcOffset == sSize) { ++srcRange; srcOffset = 0; }
+	}
+}
+} // namespace
+
+void DX12ForgetPendingStaticTextureSrvSlot(SIZE_T destPtr)
+{
+	if (!destPtr || !gPendingStaticTextureSrv.alive.load(std::memory_order_acquire) ||
+		!gPendingStaticTextureSrv.count.load(std::memory_order_acquire))
+		return;
+	AcquireSRWLockExclusive(&gPendingStaticTextureSrv.lock);
+	if (gPendingStaticTextureSrv.alive.load(std::memory_order_relaxed))
+		ErasePendingStaticTextureSrvSlotLocked(destPtr);
+	ReleaseSRWLockExclusive(&gPendingStaticTextureSrv.lock);
+}
+
+void DX12ForgetPendingStaticTextureSrvRange(SIZE_T cpuStart, SIZE_T cpuEnd)
+{
+	if (!cpuStart || cpuEnd <= cpuStart || !gPendingStaticTextureSrv.alive.load(std::memory_order_acquire) ||
+		!gPendingStaticTextureSrv.count.load(std::memory_order_acquire))
+		return;
+	AcquireSRWLockExclusive(&gPendingStaticTextureSrv.lock);
+	if (gPendingStaticTextureSrv.alive.load(std::memory_order_relaxed)) {
+		std::vector<SIZE_T> toRemove;
+		for (const auto &[destPtr, owner] : gPendingStaticTextureSrv.ownerByDest) {
+			if (destPtr >= cpuStart && destPtr < cpuEnd)
+				toRemove.push_back(destPtr);
+		}
+		for (SIZE_T ptr : toRemove)
+			ErasePendingStaticTextureSrvSlotLocked(ptr);
+	}
+	ReleaseSRWLockExclusive(&gPendingStaticTextureSrv.lock);
+}
+
+void DX12ClearPendingStaticTextureSrvs()
+{
+	if (!gPendingStaticTextureSrv.alive.load(std::memory_order_acquire))
+		return;
+	AcquireSRWLockExclusive(&gPendingStaticTextureSrv.lock);
+	if (gPendingStaticTextureSrv.alive.load(std::memory_order_relaxed)) {
+		gPendingStaticTextureSrv.byResource.clear();
+		gPendingStaticTextureSrv.ownerByDest.clear();
+		gPendingStaticTextureSrv.count.store(0, std::memory_order_release);
+	}
+	ReleaseSRWLockExclusive(&gPendingStaticTextureSrv.lock);
+}
+
+void DX12ForgetPendingStaticTextureSrvs(ID3D12Resource *resource)
+{
+	if (!resource || !gPendingStaticTextureSrv.alive.load(std::memory_order_acquire) ||
+		!gPendingStaticTextureSrv.count.load(std::memory_order_acquire))
+		return;
+	AcquireSRWLockExclusive(&gPendingStaticTextureSrv.lock);
+	if (gPendingStaticTextureSrv.alive.load(std::memory_order_relaxed)) {
+		const auto it = gPendingStaticTextureSrv.byResource.find(resource);
+		if (it != gPendingStaticTextureSrv.byResource.end()) {
+			for (const auto &entry : it->second) {
+				const auto ownerIt = gPendingStaticTextureSrv.ownerByDest.find(entry.dest.ptr);
+				if (ownerIt != gPendingStaticTextureSrv.ownerByDest.end() && ownerIt->second == resource)
+					gPendingStaticTextureSrv.ownerByDest.erase(ownerIt);
+			}
+			gPendingStaticTextureSrv.byResource.erase(it);
+			gPendingStaticTextureSrv.count.store(gPendingStaticTextureSrv.byResource.size(), std::memory_order_release);
+		}
+	}
+	ReleaseSRWLockExclusive(&gPendingStaticTextureSrv.lock);
+}
+
+void DX12NotifyStaticTextureHashReady(ID3D12Resource *resource, uint32_t hash)
+{
+	if (!resource || !hash || !DX12HasStaticTextureReplacements() || !DX12HasStaticTextureReplacementHash(hash) ||
+		!gPendingStaticTextureSrv.alive.load(std::memory_order_acquire) ||
+		!gPendingStaticTextureSrv.count.load(std::memory_order_acquire))
+		return;
+	DX12StaticTexDiag::notifyHashMatches.fetch_add(1, std::memory_order_relaxed);
+	std::vector<PendingStaticTextureSrvEntry> entries;
+	AcquireSRWLockShared(&gPendingStaticTextureSrv.lock);
+	const auto it = gPendingStaticTextureSrv.byResource.find(resource);
+	if (it != gPendingStaticTextureSrv.byResource.end())
+		entries = it->second;
+	ReleaseSRWLockShared(&gPendingStaticTextureSrv.lock);
+	DX12StaticTexDiag::notifyPendingSrvEntries.fetch_add(entries.size(), std::memory_order_relaxed);
+	for (const auto &entry : entries) {
+		DX12DescriptorHeapShadowUtils::ResolvedHeapSlot resolvedSlot{};
+		if (!DX12DescriptorHeapShadowUtils::ResolveHeapSlotFast(
+				entry.dest.ptr, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, &resolvedSlot) ||
+			!resolvedSlot.heap || resolvedSlot.heap->gpuStart ||
+			!resolvedSlot.heap->stateLocks || !resolvedSlot.heap->stateLocks->IsActive()) {
+			DX12ForgetPendingStaticTextureSrvSlot(entry.dest.ptr);
+			continue;
+		}
+		bool stillOwned = false;
+		AcquireSRWLockShared(&gPendingStaticTextureSrv.lock);
+		if (gPendingStaticTextureSrv.alive.load(std::memory_order_relaxed)) {
+			const auto ownerIt = gPendingStaticTextureSrv.ownerByDest.find(entry.dest.ptr);
+			stillOwned = (ownerIt != gPendingStaticTextureSrv.ownerByDest.end() && ownerIt->second == resource);
+		}
+		ReleaseSRWLockShared(&gPendingStaticTextureSrv.lock);
+		if (!stillOwned)
+			continue;
+		if (DX12ResourceTrackerHookRuntime::TryWriteStaticShaderResourceView(
+				entry.device, resource, entry.hasDesc ? &entry.desc : nullptr, entry.dest, hash)) {
+			DX12ForgetPendingStaticTextureSrvSlot(entry.dest.ptr);
+		}
+	}
+}
+
 void DX12RecordCreatedShaderResourceViewFast(
 	ID3D12Device *device,
 	ID3D12Resource *resource,
@@ -822,14 +1138,22 @@ void DX12RecordCreatedShaderResourceViewFast(
 			if (resolved) {
 				ForgetOverwrittenNativePaletteSlotRaw(destDescriptor, rawSlot, true);
 				StoreNativeTexture2DSrvSlotRaw(rawSlot, resource, resourceRecord, desc);
+				if (resource && DX12HasStaticTextureReplacements() && rawSlot.heap && !rawSlot.heap->gpuStart)
+					RecordPendingStaticTextureSrv(device, resource, desc, destDescriptor);
+				else
+					DX12ForgetPendingStaticTextureSrvSlot(destDescriptor.ptr);
+			} else {
+				DX12ForgetPendingStaticTextureSrvSlot(destDescriptor.ptr);
 			}
 			return;
 		}
+		DX12ForgetPendingStaticTextureSrvSlot(destDescriptor.ptr);
 		RecordNativePaletteSlotRaw(
 			DescribeCreatedSrv(device, resource, resourceRecord, desc, destDescriptor, true),
 			resolved ? &rawSlot : nullptr);
 		return;
 	}
+	DX12ForgetPendingStaticTextureSrvSlot(destDescriptor.ptr);
 	WriteReadableView(destDescriptor, Gate::MirrorSrv,
 		[&](auto cpu) { device->CreateShaderResourceView(resource, desc, cpu); });
 	if (Enabled(Gate::DescriptorSrv))
@@ -860,12 +1184,12 @@ static UINT64 StaticReplacementDescriptorValueId(
 
 bool DX12ResourceTrackerHookRuntime::TryWriteStaticShaderResourceView(ID3D12Device *device,
 	ID3D12Resource *resource, const D3D12_SHADER_RESOURCE_VIEW_DESC *desc,
-	D3D12_CPU_DESCRIPTOR_HANDLE destDescriptor)
+	D3D12_CPU_DESCRIPTOR_HANDLE destDescriptor, uint32_t knownTextureHash)
 {
 	if (!resource || !destDescriptor.ptr || !DX12HasStaticTextureReplacements())
 		return false;
-	uint32_t textureHash = 0;
-	if (!DX12TryGetTextureHash(resource, &textureHash))
+	uint32_t textureHash = knownTextureHash;
+	if (!textureHash && !DX12TryGetTextureHash(resource, &textureHash))
 		return false;
 
 	auto record = DescribeCreatedSrv(device, resource, nullptr, desc, destDescriptor);
@@ -878,6 +1202,7 @@ bool DX12ResourceTrackerHookRuntime::TryWriteStaticShaderResourceView(ID3D12Devi
 	};
 	WriteReadableView(destDescriptor, Gate::MirrorSrv, write);
 	write(destDescriptor);
+	DX12StaticTexDiag::srvRewritesApplied.fetch_add(1, std::memory_order_relaxed);
 	DX12_LOG("DX12StaticTextureReplacement",
 		"stage=applied,resource=%p,hash=%08x,dest=%llu,replacement=%p",
 		record.resource, textureHash, static_cast<unsigned long long>(destDescriptor.ptr), physical.resource.Get());
@@ -900,6 +1225,7 @@ void DX12RecordCreatedUnorderedAccessViewFast(
 	const D3D12_UNORDERED_ACCESS_VIEW_DESC *desc,
 	D3D12_CPU_DESCRIPTOR_HANDLE destDescriptor)
 {
+	DX12ForgetPendingStaticTextureSrvSlot(destDescriptor.ptr);
 	auto resolveCounterGen = [&](ID3D12Resource *counter, const ResourceRecord *rec) -> UINT64 {
 		if (!counter)
 			return 0;
@@ -2507,6 +2833,15 @@ void DX12ResourceTrackerHookRuntime::RecordCopiedDescriptors(
 	const UINT *srcDescriptorRangeSizes,
 	D3D12_DESCRIPTOR_HEAP_TYPE descriptorHeapsType)
 {
+	if (descriptorHeapsType == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
+		gPendingStaticTextureSrv.count.load(std::memory_order_acquire) != 0) {
+		UINT inc = DX12DescriptorHeapShadowUtils::CachedIncrementForType(descriptorHeapsType);
+		if (!inc && device)
+			inc = device->GetDescriptorHandleIncrementSize(descriptorHeapsType);
+		PropagatePendingStaticTextureSrvCopyRanges(
+			numDestDescriptorRanges, destDescriptorRangeStarts, destDescriptorRangeSizes,
+			numSrcDescriptorRanges, srcDescriptorRangeStarts, srcDescriptorRangeSizes, inc);
+	}
 	const auto sample = DX12SubmitWakeTrace::BeginDescriptorSample();
 	const bool counters = DX12DiagProf::Enabled();
 	if (sample.traceId && counters)
@@ -2536,6 +2871,10 @@ void DX12ResourceTrackerHookRuntime::RecordCopiedDescriptorsSimple(
 {
 	if (!increment || !numDescriptors || destDescriptorRangeStart.ptr == srcDescriptorRangeStart.ptr)
 		return;
+	if (descriptorHeapsType == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && Enabled(Gate::NativePaletteViews)) {
+		PropagatePendingStaticTextureSrvCopySimple(
+			numDescriptors, destDescriptorRangeStart, srcDescriptorRangeStart, increment);
+	}
 	const bool nativePaletteOnly = DX12ResourceTrackingPolicyUtils::RecordsNativePaletteCopy(descriptorHeapsType);
 	const bool recordLogical = nativePaletteOnly ||
 		DX12ResourceTrackingPolicyUtils::RecordsLogicalCopy(descriptorHeapsType, true);
