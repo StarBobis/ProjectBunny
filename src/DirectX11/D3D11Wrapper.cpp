@@ -1073,7 +1073,7 @@ HRESULT WINAPI D3D11CreateDeviceAndSwapChain(
 #endif
 
 	HackerDevice *deviceWrap = wrap_d3d11_device_and_context(ppDevice, ppImmediateContext);
-	wrap_swap_chain(deviceWrap, ppSwapChain, pSwapChainDesc, &origSwapChainDesc);
+	wrap_swap_chain(deviceWrap, ppSwapChain, pSwapChainDesc, &origSwapChainDesc, true);
 	Dx11Diagnostics::Phase("d3d11_swap_chain_ready");
 
 	LogInfo("->D3D11CreateDeviceAndSwapChain result = %x\n", ret);

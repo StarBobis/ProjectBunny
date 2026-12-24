@@ -77,7 +77,16 @@ public:
         G->gWipeUserConfig = wipe; G->gReloadConfigPending = pending; G->gConfigInitialized = initialized;
         G->gSettingsSaveTime = save_time; G->iniParamsReserved = reserved;
         std::setlocale(LC_CTYPE, locale.c_str());
-        if (owns_settings) DeleteFileW(settings.c_str());
+        if (owns_settings) {
+            DeleteFileW(settings.c_str());
+            const std::wstring prefix = settings.filename().wstring() + L".ssmt-";
+            std::error_code ec;
+            for (const auto& entry : std::filesystem::directory_iterator(settings.parent_path(), ec)) {
+                const std::wstring name = entry.path().filename().wstring();
+                if (name.rfind(prefix, 0) == 0)
+                    DeleteFileW(entry.path().c_str());
+            }
+        }
         if (owns_config) DeleteFileW(config.c_str());
     }
 };
@@ -137,13 +146,21 @@ DWORD WINAPI write_during_save(void* argument)
 }
 
 using MoveSettings = BOOL (WINAPI*)(LPCWSTR, LPCWSTR, DWORD);
+using ReplaceSettings = BOOL (WINAPI*)(LPCWSTR, LPCWSTR, LPCWSTR, DWORD, LPVOID, LPVOID);
 MoveSettings original_move = nullptr;
+ReplaceSettings original_replace = nullptr;
 SnapshotWriter* observed_writer = nullptr;
 const wchar_t* observed_settings = nullptr;
 bool move_observed = false;
-BOOL WINAPI observe_settings_commit(LPCWSTR source, LPCWSTR destination, DWORD flags)
+bool matches_observed_settings(LPCWSTR destination)
 {
-    if (observed_writer && destination && !_wcsicmp(destination, observed_settings)) {
+    if (!destination || !observed_settings) return false;
+    if (wcsncmp(destination, L"\\\\?\\", 4) == 0) destination += 4;
+    return _wcsicmp(destination, observed_settings) == 0;
+}
+void trigger_observed_writer(LPCWSTR destination)
+{
+    if (observed_writer && matches_observed_settings(destination)) {
         auto* writer = observed_writer;
         observed_writer = nullptr; // Observe only the first real save transaction.
         move_observed = true;
@@ -151,25 +168,41 @@ BOOL WINAPI observe_settings_commit(LPCWSTR source, LPCWSTR destination, DWORD f
         if (!thread || WaitForSingleObject(thread, 5000) != WAIT_OBJECT_0) std::_Exit(EXIT_FAILURE);
         CloseHandle(thread);
     }
+}
+BOOL WINAPI observe_settings_commit(LPCWSTR source, LPCWSTR destination, DWORD flags)
+{
+    trigger_observed_writer(destination);
     return original_move(source, destination, flags);
 }
+BOOL WINAPI observe_settings_replace(LPCWSTR replaced, LPCWSTR replacement, LPCWSTR backup, DWORD flags, LPVOID exclude, LPVOID reserved)
+{
+    trigger_observed_writer(replaced);
+    return original_replace(replaced, replacement, backup, flags, exclude, reserved);
+}
 class SettingsCommitObserver {
-    SIZE_T hook = 0;
+    SIZE_T move_hook = 0;
+    SIZE_T replace_hook = 0;
 public:
     SettingsCommitObserver(SnapshotWriter& writer, const std::wstring& destination)
     {
         observed_writer = &writer; observed_settings = destination.c_str(); move_observed = false;
-        const DWORD error = cHookMgr.Hook(&hook, reinterpret_cast<void**>(&original_move),
+        const DWORD move_err = cHookMgr.Hook(&move_hook, reinterpret_cast<void**>(&original_move),
             reinterpret_cast<void*>(&MoveFileExW), reinterpret_cast<void*>(&observe_settings_commit));
-        if (error != ERROR_SUCCESS) {
+        const DWORD replace_err = move_err == ERROR_SUCCESS
+            ? cHookMgr.Hook(&replace_hook, reinterpret_cast<void**>(&original_replace),
+                reinterpret_cast<void*>(&ReplaceFileW), reinterpret_cast<void*>(&observe_settings_replace))
+            : move_err;
+        if (replace_err != ERROR_SUCCESS) {
             Restore(); throw std::runtime_error("install temporary settings I/O observer");
         }
     }
     void Restore() noexcept
     {
         observed_writer = nullptr; observed_settings = nullptr;
-        if (hook && cHookMgr.Unhook(hook) != ERROR_SUCCESS) std::_Exit(EXIT_FAILURE);
-        hook = 0; original_move = nullptr;
+        if (replace_hook && cHookMgr.Unhook(replace_hook) != ERROR_SUCCESS) std::_Exit(EXIT_FAILURE);
+        if (move_hook && cHookMgr.Unhook(move_hook) != ERROR_SUCCESS) std::_Exit(EXIT_FAILURE);
+        replace_hook = 0; original_replace = nullptr;
+        move_hook = 0; original_move = nullptr;
     }
     ~SettingsCommitObserver() { Restore(); }
 };

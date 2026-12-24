@@ -943,6 +943,7 @@ void test_dx11_file_append_regression();
 void test_dx11_resource_metadata_v2_regression();
 void test_dx11_ini_parser_v2_regression();
 void test_dx11_persist_settings_v2_regression();
+void test_dx11_ssmt_integration_regression();
 
 void test_dx11_slot_batch_regression();
 void test_dx11_pool_range_flags_regression();
@@ -1185,6 +1186,7 @@ int main(int argc, char** argv)
     test_dx11_resource_metadata_v2_regression();
     test_dx11_ini_parser_v2_regression();
     test_dx11_persist_settings_v2_regression();
+    test_dx11_ssmt_integration_regression();
     test_dx11_initialization_gate_regression();
     test_dx11_parser_optimization_regression();
     test_dx11_input_scope_regression();

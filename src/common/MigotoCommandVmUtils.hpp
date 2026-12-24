@@ -3770,7 +3770,10 @@ public:
 		if (wiping) {
 			// The generation check also protects ownership. Serialize the delete
 			// and swap with autosave so the discarded values cannot be resurrected.
-			result.fileError = migoto::RemoveSavedSettingsFile(live.savePath);
+			const auto resetBackend = persistResetBackend.load(std::memory_order_acquire);
+			result.fileError = resetBackend
+				? resetBackend(live.savePath)
+				: migoto::RemoveSavedSettingsFile(live.savePath);
 			if (result.fileError != ERROR_SUCCESS) {
 				result.status = SettingsPublishStatus::WipeFailed;
 				return result;
@@ -3780,15 +3783,18 @@ public:
 			result.unknown = snapshot.size();
 			const auto action = migoto::CompareUnknownSettings(policy == UnknownSettingsPolicy::ClearUnchanged,
 				snapshot, globals.saveOwner == live.saveOwner ? &live.confirmedUnknowns : nullptr);
+			std::unordered_set<std::wstring> removedUnknowns;
 			if (action == migoto::UnknownSettingsAction::Remove) {
-				for (const auto &[name, bits] : snapshot)
+				for (const auto &[name, bits] : snapshot) {
+					removedUnknowns.insert(name);
 					globals.savedUnknowns.erase(name);
+				}
 				result.removed = snapshot.size();
 				snapshot.clear();
 			}
 			result.cleanupArmed = policy == UnknownSettingsPolicy::ClearUnchanged && !snapshot.empty();
 			if (action != migoto::UnknownSettingsAction::Keep &&
-				!WriteSettingsFile(globals, globals.savePath, true)) {
+				!WriteSettingsFile(globals, globals.savePath, true, removedUnknowns.empty() ? nullptr : &removedUnknowns)) {
 				result.status = SettingsPublishStatus::SaveFailed;
 				result.removed = 0;
 				return result;
@@ -3886,11 +3892,26 @@ public:
 	// to d3d12_log.txt. Without one (tests, early startup) the failure still
 	// goes to stderr instead of being silent.
 	using PersistFailureSink = void (*)(const char *stage, const wchar_t *path, int error);
+	using PersistSaveBackend = bool (*)(
+		const std::wstring &path,
+		const std::vector<std::pair<std::wstring, float>> &values,
+		const std::unordered_set<std::wstring> *excluded,
+		bool pruneUnlistedConstants,
+		DWORD *outError);
+	using PersistResetBackend = DWORD (*)(const std::wstring &path);
 	inline static std::atomic<PersistFailureSink> persistFailureSink{nullptr};
+	inline static std::atomic<PersistSaveBackend> persistSaveBackend{nullptr};
+	inline static std::atomic<PersistResetBackend> persistResetBackend{nullptr};
 
 	static void SetPersistFailureSink(PersistFailureSink sink)
 	{
 		persistFailureSink = sink;
+	}
+
+	static void SetPersistBackends(PersistSaveBackend saveBackend, PersistResetBackend resetBackend)
+	{
+		persistSaveBackend.store(saveBackend, std::memory_order_release);
+		persistResetBackend.store(resetBackend, std::memory_order_release);
 	}
 
 	static void ReportPersistFailure(const char *stage, const std::wstring &path, int error)
@@ -3945,8 +3966,38 @@ public:
 		return true;
 	}
 
-	static bool WriteSettingsFile(const GlobalVariables &globals, const std::wstring &path, bool includeUnknowns)
+	static bool WriteSettingsFile(
+		const GlobalVariables &globals,
+		const std::wstring &path,
+		bool includeUnknowns,
+		const std::unordered_set<std::wstring> *excluded = nullptr)
 	{
+		if (const auto saveBackend = persistSaveBackend.load(std::memory_order_acquire)) {
+			std::vector<std::pair<std::wstring, float>> values;
+			values.reserve(globals.persistentNames.size() + (includeUnknowns ? globals.savedUnknowns.size() : 0));
+			for (const auto &name : globals.persistentNames)
+				values.emplace_back(name, static_cast<float>(globals.values.at(name)));
+			if (includeUnknowns) {
+				for (const auto &[name, value] : globals.savedUnknowns)
+					values.emplace_back(name, static_cast<float>(value));
+			}
+			std::unordered_set<std::wstring> combinedExcluded;
+			if (excluded)
+				combinedExcluded = *excluded;
+			for (const auto &lockedName : globals.locked)
+				combinedExcluded.insert(lockedName);
+			const bool ownsPath = !globals.saveOwner.empty() &&
+				globals.saveOwner == migoto::NormalizePersistentConfigPath(path);
+			const bool pruneUnlistedConstants = ownsPath && (includeUnknowns || globals.savedUnknowns.empty());
+			DWORD error = ERROR_SUCCESS;
+			if (!saveBackend(path, values, combinedExcluded.empty() ? nullptr : &combinedExcluded,
+				pruneUnlistedConstants, &error)) {
+				ReportPersistFailure("ssmt_save", path, static_cast<int>(error));
+				return false;
+			}
+			return true;
+		}
+
 		migoto::StagedFile staged;
 		FILE *file = nullptr;
 		const int opened = staged.Open(&file, path, [](FILE **out, const wchar_t *candidate, const wchar_t *) {

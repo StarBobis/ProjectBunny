@@ -7,7 +7,7 @@ uint64_t ComputeDx11ShaderHash(const void* bytecode, size_t size);
 
 #include <unordered_map>
 
-#include <d3d11_1.h>
+#include <d3d11_4.h>
 #include <INITGUID.h>
 
 #include "HackerContext.h"
@@ -16,6 +16,12 @@ uint64_t ComputeDx11ShaderHash(const void* bytecode, size_t size);
 // {83FFD841-A5C9-46F4-8109-BC259558FEF4}
 DEFINE_GUID(IID_HackerDevice,
 0x83ffd841, 0xa5c9, 0x46f4, 0x81, 0x9, 0xbc, 0x25, 0x95, 0x58, 0xfe, 0xf4);
+
+// Private interop contract for components that need the original D3D11
+// device without bypassing 3DMigoto for normal game rendering.
+// {DB17DC9A-5A5A-4AC7-A4CE-EF41F7C51D5C}
+DEFINE_GUID(IID_GimiPassThroughDevice,
+0xdb17dc9a, 0x5a5a, 0x4ac7, 0xa4, 0xce, 0xef, 0x41, 0xf7, 0xc5, 0x1d, 0x5c);
 
 // Forward declaration to allow circular reference between HackerContext and HackerDevice. 
 // We need this to allow each to reference the other as needed.
@@ -48,12 +54,21 @@ class HackerSwapChain;
 // Hierarchy:
 //  HackerDevice <- ID3D11Device1 <- ID3D11Device <- IUnknown
 
-class HackerDevice : public ID3D11Device1
+class HackerDevice : public ID3D11Device5
 {
 private:
 	ID3D11Device1 *mOrigDevice1;
 	ID3D11Device1 *mRealOrigDevice1;
 	ID3D11DeviceContext1 *mOrigContext1;
+	// Borrowed interfaces sharing lifetime with mRealOrigDevice1; no extra refs.
+	ID3D11Device2 *mExtendedDevice2 = nullptr;
+	ID3D11Device3 *mExtendedDevice3 = nullptr;
+	ID3D11Device4 *mExtendedDevice4 = nullptr;
+	ID3D11Device5 *mExtendedDevice5 = nullptr;
+	HRESULT CreateTexture2DImpl(const D3D11_TEXTURE2D_DESC *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData,
+		ID3D11Texture2D **ppTexture2D, const D3D11_TEXTURE2D_DESC1 *extended_desc);
+	HRESULT CreateTexture3DImpl(const D3D11_TEXTURE3D_DESC *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData,
+		ID3D11Texture3D **ppTexture3D, const D3D11_TEXTURE3D_DESC1 *extended_desc);
 	IUnknown *mUnknown;
 
 	HackerContext *mHackerContext = nullptr;
@@ -128,6 +143,7 @@ public:
 	ID3D11ShaderResourceView *mZBufferResourceView;
 	ID3D11Texture1D *mIniTexture;
 	ID3D11ShaderResourceView *mIniResourceView;
+	uint64_t mIniParamsGeneration = 0;
 
 	HackerDevice(ID3D11Device1 *pDevice1, ID3D11DeviceContext1 *pContext1);
 
@@ -519,7 +535,8 @@ public:
 		/* [annotation] */
 		_In_  REFIID returnedInterface,
 		/* [annotation] */
-		_Out_  void **ppResource); 
+		_Out_  void **ppResource);
+	#include "SSMTDeviceExtensions.h"
 };
 
 HackerDevice* lookup_hacker_device(IUnknown *unknown);

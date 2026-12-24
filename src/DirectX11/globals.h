@@ -351,6 +351,7 @@ struct Globals
 	bool enable_check_interface;
 	int enable_create_device;
 	bool enable_platform_update;
+	bool skip_swapchain_wrap;
 
 	int GAME_INTERNAL_WIDTH; // this variable stores the resolution width provided by the game (required for the upscaling feature)
 	int GAME_INTERNAL_HEIGHT; // this variable stores the resolution height provided by the game (required for the upscaling feature)
@@ -413,6 +414,8 @@ struct Globals
 	std::vector<DirectX::XMFLOAT4> iniParams;
 	int iniParamsReserved;
 	int IniParamsReg;
+	// Multi-device IniParams generation counter for lazy cross-device sync.
+	std::atomic<uint64_t> iniParamsGeneration{1};
 
 	ResolutionInfo mResolutionInfo;
 	CommandList present_command_list;
@@ -657,6 +660,7 @@ struct Globals
 		gTuneStep(0.001f),
 
 		iniParamsReserved(0),
+		IniParamsReg(-1),
 
 		constants_run(false),
 		frame_no(0),
@@ -690,6 +694,7 @@ struct Globals
 		enable_check_interface(false),
 		enable_create_device(0),
 		enable_platform_update(false),
+		skip_swapchain_wrap(false),
 		gInitialized(false),
 		bIntendedTargetExe(false),
 		gReloadConfigPending(false),

@@ -69,6 +69,275 @@
 #include "profiling.h"
 #include "McpAgent.h"
 #include "User32Hooks.h"
+#include "SSMTBridge.h"
+#include <atomic>
+#include <mutex>
+#include <vector>
+
+namespace {
+using ReShadeCreateEffectRuntimeFn = bool (*)(uint32_t api, void *opaque_device,
+	void *opaque_command_queue, void *opaque_swapchain, const char *config_path,
+	void **out_runtime);
+using ReShadeDestroyEffectRuntimeFn = void (*)(void *runtime);
+using ReShadeUpdateAndPresentEffectRuntimeFn = void (*)(void *runtime);
+
+constexpr uint32_t kReShadeD3D11Api = 0xb000;
+constexpr GUID kReShadeSwapChainColorSpaceKey =
+	{ 0x18b57e4, 0x1493, 0x4953, { 0xad, 0xf2, 0xde, 0x6d, 0x99, 0xcc, 0x5, 0xe5 } };
+
+static std::wstring GetEnvironmentValue(const wchar_t *name)
+{
+	const DWORD required = GetEnvironmentVariableW(name, nullptr, 0);
+	if (required == 0)
+		return std::wstring();
+	std::vector<wchar_t> value(required);
+	const DWORD copied = GetEnvironmentVariableW(name, value.data(), required);
+	if (copied == 0 || copied >= required)
+		return std::wstring();
+	return std::wstring(value.data(), copied);
+}
+
+static bool HostedReShadeEnabled()
+{
+	static const bool enabled =
+		GetEnvironmentVariableW(L"GIMI_HOSTED_RESHADE_DLL", nullptr, 0) > 1 &&
+		GetEnvironmentVariableW(L"GIMI_HOSTED_RESHADE_CONFIG", nullptr, 0) > 1;
+	return enabled;
+}
+
+static std::string HostedReShadeToUtf8(const std::wstring &value)
+{
+	if (value.empty())
+		return std::string();
+	const int required = WideCharToMultiByte(CP_UTF8, 0, value.c_str(), -1,
+		nullptr, 0, nullptr, nullptr);
+	if (required <= 1)
+		return std::string();
+	std::string result(static_cast<size_t>(required), '\0');
+	WideCharToMultiByte(CP_UTF8, 0, value.c_str(), -1, &result[0], required,
+		nullptr, nullptr);
+	result.resize(static_cast<size_t>(required - 1));
+	return result;
+}
+
+class GimiHostedReShadeRuntime
+{
+public:
+	void Present(IDXGISwapChain1 *swap_chain, HackerContext *hacker_context)
+	{
+		if (swap_chain == nullptr || hacker_context == nullptr)
+			return;
+		std::lock_guard<std::mutex> lock(mMutex);
+		if (mSwapChain != nullptr && mSwapChain != swap_chain)
+			ResetLocked();
+		mSwapChain = swap_chain;
+		if (mRuntime == nullptr && !mInitializationFailed)
+			InitializeLocked(swap_chain, hacker_context);
+		if (mRuntime != nullptr && mUpdateAndPresent != nullptr)
+			mUpdateAndPresent(mRuntime);
+	}
+
+	void Reset()
+	{
+		std::lock_guard<std::mutex> lock(mMutex);
+		ResetLocked();
+	}
+
+	void ResetIfSwapChain(IDXGISwapChain1 *swap_chain)
+	{
+		if (!swap_chain)
+			return;
+		std::lock_guard<std::mutex> lock(mMutex);
+		if (mSwapChain == swap_chain)
+			ResetLocked();
+	}
+
+private:
+	void InitializeLocked(IDXGISwapChain1 *swap_chain, HackerContext *hacker_context)
+	{
+		std::wstring dll_path = GetEnvironmentValue(L"GIMI_HOSTED_RESHADE_DLL");
+		std::wstring config_path = GetEnvironmentValue(L"GIMI_HOSTED_RESHADE_CONFIG");
+		if (dll_path.empty() || config_path.empty()) {
+			mInitializationFailed = true;
+			return;
+		}
+		SetEnvironmentVariableW(L"RESHADE_DISABLE_GRAPHICS_HOOK", L"1");
+		if (mModule == nullptr)
+			mModule = LoadLibraryW(dll_path.c_str());
+		if (mModule == nullptr) {
+			mInitializationFailed = true;
+			LogInfo("GIMI hosted ReShade failed to load %s (error %lu)\n",
+				HostedReShadeToUtf8(dll_path).c_str(), GetLastError());
+			return;
+		}
+		const auto create = reinterpret_cast<ReShadeCreateEffectRuntimeFn>(
+			GetProcAddress(mModule, "ReShadeCreateEffectRuntime"));
+		mDestroy = reinterpret_cast<ReShadeDestroyEffectRuntimeFn>(
+			GetProcAddress(mModule, "ReShadeDestroyEffectRuntime"));
+		mUpdateAndPresent = reinterpret_cast<ReShadeUpdateAndPresentEffectRuntimeFn>(
+			GetProcAddress(mModule, "ReShadeUpdateAndPresentEffectRuntime"));
+		if (create == nullptr || mDestroy == nullptr || mUpdateAndPresent == nullptr) {
+			mInitializationFailed = true;
+			LogInfo("GIMI hosted ReShade exports are unavailable in %s\n",
+				HostedReShadeToUtf8(dll_path).c_str());
+			return;
+		}
+		ID3D11Device *device = nullptr;
+		const HRESULT device_hr = swap_chain->GetDevice(IID_PPV_ARGS(&device));
+		if (FAILED(device_hr) || device == nullptr) {
+			mInitializationFailed = true;
+			LogInfo("GIMI hosted ReShade could not get the swap-chain device: %x\n", device_hr);
+			return;
+		}
+		ID3D11DeviceContext1 *context = hacker_context->GetPassThroughOrigContext1();
+		DXGI_SWAP_CHAIN_DESC swap_desc = {};
+		if (SUCCEEDED(swap_chain->GetDesc(&swap_desc)) &&
+			swap_desc.BufferDesc.Format == DXGI_FORMAT_R10G10B10A2_UNORM) {
+			const DXGI_COLOR_SPACE_TYPE color_space =
+				DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+			const HRESULT color_space_hr = swap_chain->SetPrivateData(
+				kReShadeSwapChainColorSpaceKey, sizeof(color_space), &color_space);
+			LogInfo("GIMI hosted ReShade HDR10/PQ metadata %s (%x)\n",
+				SUCCEEDED(color_space_hr) ? "installed" : "failed", color_space_hr);
+		}
+		std::string utf8_config = HostedReShadeToUtf8(config_path);
+		const bool created = create(kReShadeD3D11Api, device, context, swap_chain,
+			utf8_config.c_str(), &mRuntime);
+		device->Release();
+		if (!created || mRuntime == nullptr) {
+			mRuntime = nullptr;
+			mInitializationFailed = true;
+			LogInfo("GIMI hosted ReShade runtime initialization failed for %s\n",
+				utf8_config.c_str());
+			return;
+		}
+		LogInfo("GIMI hosted ReShade runtime initialized on final Present path\n");
+	}
+
+	void ResetLocked()
+	{
+		if (mRuntime != nullptr && mDestroy != nullptr)
+			mDestroy(mRuntime);
+		mRuntime = nullptr;
+		mSwapChain = nullptr;
+		mInitializationFailed = false;
+	}
+
+	std::mutex mMutex;
+	HMODULE mModule = nullptr;
+	IDXGISwapChain1 *mSwapChain = nullptr;
+	void *mRuntime = nullptr;
+	ReShadeDestroyEffectRuntimeFn mDestroy = nullptr;
+	ReShadeUpdateAndPresentEffectRuntimeFn mUpdateAndPresent = nullptr;
+	bool mInitializationFailed = false;
+};
+
+GimiHostedReShadeRuntime gGimiHostedReShadeRuntime;
+
+std::mutex gFrameActionOwnerMutex;
+std::weak_ptr<SSMTFrameActionGroup> gFrameActionGroup;
+}
+
+struct SSMTFrameActionTarget
+{
+	HackerDevice *device;
+	HackerContext *context;
+	bool wrapped;
+	bool registered = true; // Protected by gFrameActionOwnerMutex.
+	std::atomic<bool> has_presented{false};
+
+	SSMTFrameActionTarget(HackerDevice *device, HackerContext *context, bool wrapped)
+		: device(device), context(context), wrapped(wrapped)
+	{
+		if (device)
+			device->AddRef();
+		if (context)
+			context->AddRef();
+	}
+	~SSMTFrameActionTarget()
+	{
+		if (context)
+			context->Release();
+		if (device)
+			device->Release();
+	}
+};
+
+struct SSMTFrameActionGroup
+{
+	std::vector<std::weak_ptr<SSMTFrameActionTarget>> targets;
+	std::shared_ptr<SSMTFrameActionTarget> selected;
+	std::atomic<bool> rendering_owner{false};
+
+	std::shared_ptr<SSMTFrameActionTarget> Acquire(
+		const std::shared_ptr<SSMTFrameActionTarget> &candidate, bool has_commands)
+	{
+		auto current = std::atomic_load_explicit(&selected, std::memory_order_acquire);
+		if (!rendering_owner.load(std::memory_order_acquire)) {
+			std::lock_guard<std::mutex> lock(gFrameActionOwnerMutex);
+			if (!rendering_owner.load(std::memory_order_relaxed)) {
+				auto active = has_commands ? candidate : nullptr;
+				for (const auto &entry : targets) {
+					if (active)
+						break;
+					auto live = entry.lock();
+					if (live && live->registered && live->context->HasFrameCommands())
+						active = live;
+				}
+				if (active && active->registered) {
+					std::atomic_store_explicit(&selected, active, std::memory_order_release);
+					rendering_owner.store(true, std::memory_order_release);
+					LogInfo("SSMT frame actions: rendering device %p, context %p owns global Present commands\n",
+						active->device, active->context);
+				}
+			}
+			return std::atomic_load_explicit(&selected, std::memory_order_acquire);
+		}
+		return current;
+	}
+
+	void Register(const std::shared_ptr<SSMTFrameActionTarget> &target)
+	{
+		for (auto it = targets.begin(); it != targets.end();) {
+			if (it->expired())
+				it = targets.erase(it);
+			else
+				++it;
+		}
+		targets.push_back(target);
+		auto previous = std::atomic_load_explicit(&selected, std::memory_order_relaxed);
+		if (!rendering_owner.load(std::memory_order_relaxed) &&
+			(!previous || (!previous->wrapped && target->wrapped)))
+			std::atomic_store_explicit(&selected, target, std::memory_order_release);
+	}
+
+	void Unregister(const std::shared_ptr<SSMTFrameActionTarget> &target)
+	{
+		std::shared_ptr<SSMTFrameActionTarget> dropped;
+		{
+			std::lock_guard<std::mutex> lock(gFrameActionOwnerMutex);
+			target->registered = false;
+			auto previous = std::atomic_load_explicit(&selected, std::memory_order_relaxed);
+			if (previous != target)
+				return;
+			std::shared_ptr<SSMTFrameActionTarget> replacement;
+			for (auto it = targets.begin(); it != targets.end();) {
+				auto live = it->lock();
+				if (!live || !live->registered) {
+					it = targets.erase(it);
+					continue;
+				}
+				if (!replacement || live->wrapped)
+					replacement = live;
+				++it;
+			}
+			dropped = std::move(previous);
+			std::atomic_store_explicit(&selected, replacement, std::memory_order_release);
+			rendering_owner.store(false, std::memory_order_release);
+		}
+		dropped.reset();
+	}
+};
 #include <mutex>
 #include <wrl/client.h>
 
@@ -177,6 +446,30 @@ HackerSwapChain::HackerSwapChain(IDXGISwapChain1 *pSwapChain, HackerDevice *pDev
 
 HackerSwapChain::~HackerSwapChain() = default;
 
+void HackerSwapChain::RegisterFrameActionOwner(bool device_was_wrapped)
+{
+	if (!mHackerDevice || !mHackerContext)
+		return;
+	if (mFrameActionGroup && mFrameActionTarget)
+		mFrameActionGroup->Unregister(mFrameActionTarget);
+	mFrameActionTarget = std::make_shared<SSMTFrameActionTarget>(
+		mHackerDevice, mHackerContext, device_was_wrapped);
+	std::lock_guard<std::mutex> lock(gFrameActionOwnerMutex);
+	mFrameActionGroup = gFrameActionGroup.lock();
+	if (!mFrameActionGroup) {
+		mFrameActionGroup = std::make_shared<SSMTFrameActionGroup>();
+		gFrameActionGroup = mFrameActionGroup;
+	}
+	mFrameActionGroup->Register(mFrameActionTarget);
+}
+
+void HackerSwapChain::DrawFrameOverlay()
+{
+	if (mOverlay && !G->suppress_overlay)
+		mOverlay->DrawOverlay();
+	G->suppress_overlay = false;
+}
+
 IDXGISwapChain1* HackerSwapChain::GetOrigSwapChain1()
 {
 	LogDebug("HackerSwapChain::GetOrigSwapChain returns %p\n", mOrigSwapChain1);
@@ -187,8 +480,14 @@ IDXGISwapChain1* HackerSwapChain::GetOrigSwapChain1()
 // Called at each DXGI::Present() to give us reliable time to execute user
 // input and hunting commands.
 
-void HackerSwapChain::RunFrameActions()
+static void RunFrameActions(HackerDevice *mHackerDevice, HackerContext *mHackerContext,
+	HackerDevice *presentDevice = nullptr, HackerContext *presentContext = nullptr)
 {
+	if (!presentDevice)
+		presentDevice = mHackerDevice;
+	if (!presentContext)
+		presentContext = mHackerContext;
+
 	Dx11Diagnostics::OnPresent(G->frame_no);
 	LogDebug("Running frame actions.  Device: %p\n", mHackerDevice);
 
@@ -235,7 +534,7 @@ void HackerSwapChain::RunFrameActions()
 
 	CurrentTransition.UpdatePresets(mHackerDevice);
 	CurrentTransition.UpdateTransitions(mHackerDevice);
-	Dx11Mcp::OnPresent(mHackerDevice, mHackerContext);
+	Dx11Mcp::OnPresent(presentDevice, presentContext);
 
 	// The config file is not safe to reload from within the input handler
 	// since it needs to change the key bindings, so it sets this flag
@@ -260,13 +559,7 @@ void HackerSwapChain::RunFrameActions()
 		}
 	}
 
-	// Draw the on-screen overlay text with hunting and informational
-	// messages, before final Present. We now do this after the shader and
-	// config reloads, so if they have any notices we will see them this
-	// frame (just in case we crash next frame or something).
-	if (mOverlay && !G->suppress_overlay)
-		mOverlay->DrawOverlay();
-	G->suppress_overlay = false;
+	// Overlay drawing is performed per-swapchain via HackerSwapChain::DrawFrameOverlay().
 
 	// This must happen on the same side of the config and shader reloads
 	// to ensure the config reload can't clear messages from the shader
@@ -276,7 +569,10 @@ void HackerSwapChain::RunFrameActions()
 	G->frame_no++;
 	// Other immediate contexts may still hold a snapshot from the previous frame.
 	InvalidateTextureMatchSnapshots();
-	mHackerContext->ResetCallCounters();
+	if (mHackerContext)
+		mHackerContext->ResetCallCounters();
+	if (presentContext && presentContext != mHackerContext)
+		presentContext->ResetCallCounters();
 	SeedExpressionRandom(G->frame_no, static_cast<uint32_t>(G->gSystemTickCount));
 
 	// When not hunting most keybindings won't have been registered, but
@@ -317,8 +613,6 @@ STDMETHODIMP HackerSwapChain::QueryInterface(REFIID riid, void **ppvObject)
 	if (!ppvObject)
 		return E_POINTER;
 	*ppvObject = nullptr;
-	if (riid == __uuidof(IDXGISwapChain4))
-		return E_NOINTERFACE;
 
 	// The native query also gates versions unavailable on older DXGI runtimes.
 	HRESULT hr = mOrigSwapChain1->QueryInterface(riid, ppvObject);
@@ -328,12 +622,12 @@ STDMETHODIMP HackerSwapChain::QueryInterface(REFIID riid, void **ppvObject)
 	if (riid == __uuidof(IUnknown) || riid == __uuidof(IDXGIObject) ||
 		riid == __uuidof(IDXGIDeviceSubObject) || riid == __uuidof(IDXGISwapChain) ||
 		riid == __uuidof(IDXGISwapChain1) || riid == __uuidof(IDXGISwapChain2) ||
-		riid == __uuidof(IDXGISwapChain3)) {
+		riid == __uuidof(IDXGISwapChain3) || riid == __uuidof(IDXGISwapChain4)) {
 		// Release the exact interface DXGI returned. The caller's reference
 		// belongs to the original object used by our AddRef/Release pair.
 		AddRef();
 		static_cast<IUnknown*>(*ppvObject)->Release();
-		*ppvObject = static_cast<IDXGISwapChain3*>(this);
+		*ppvObject = static_cast<IDXGISwapChain4*>(this);
 		LogInfo("  returning wrapped swap chain %p\n", this);
 	}
 	return hr;
@@ -353,6 +647,12 @@ STDMETHODIMP_(ULONG) HackerSwapChain::Release(THIS)
 
 	if (ulRef <= 0)
 	{
+		if (HostedReShadeEnabled())
+			gGimiHostedReShadeRuntime.ResetIfSwapChain(mOrigSwapChain1);
+
+		if (mFrameActionGroup && mFrameActionTarget)
+			mFrameActionGroup->Unregister(mFrameActionTarget);
+
 		if (mHackerDevice) {
 			if (mHackerDevice->GetHackerSwapChain() == this) {
 				LogInfo("  Clearing mHackerDevice->mHackerSwapChain\n");
@@ -469,6 +769,9 @@ STDMETHODIMP HackerSwapChain::GetDevice(
 {
 	LogDebug("HackerSwapChain::GetDevice(%s@%p) called with IID: %s\n", type_name(this), this, NameFromIID(riid).c_str());
 
+	if (mHackerDevice)
+		return mHackerDevice->QueryInterface(riid, ppDevice);
+
 	HRESULT hr = mOrigSwapChain1->GetDevice(riid, ppDevice);
 	LogDebug("  returns result = %x, handle = %p\n", hr, *ppDevice);
 	return hr;
@@ -484,6 +787,8 @@ STDMETHODIMP HackerSwapChain::Present(THIS_
 {
 	Profiling::State profiling_state = {0};
 	bool profiling = false;
+	std::shared_ptr<SSMTFrameActionTarget> frame_target;
+	bool run_global_actions = true;
 
 	LogDebug("HackerSwapChain::Present(%s@%p) called with\n", type_name(this), this);
 	LogDebug("  SyncInterval = %d\n", SyncInterval);
@@ -524,7 +829,33 @@ STDMETHODIMP HackerSwapChain::Present(THIS_
 
 		// Every presented frame, we want to take some CPU time to run our actions,
 		// which enables hunting, and snapshots, and aiming overrides and other inputs
-		RunFrameActions();
+		if (mFrameActionTarget)
+			mFrameActionTarget->has_presented.store(true, std::memory_order_release);
+		frame_target = mFrameActionGroup
+			? mFrameActionGroup->Acquire(mFrameActionTarget, mHackerContext ? mHackerContext->HasFrameCommands() : false)
+			: nullptr;
+		run_global_actions = !frame_target ||
+			frame_target == mFrameActionTarget ||
+			!frame_target->has_presented.load(std::memory_order_acquire);
+		if (run_global_actions) {
+			HackerDevice *action_device = frame_target ? frame_target->device : mHackerDevice;
+			HackerContext *action_context = frame_target ? frame_target->context : mHackerContext;
+			RunFrameActions(action_device, action_context, mHackerDevice, mHackerContext);
+		} else {
+			Dx11Mcp::OnPresent(mHackerDevice, mHackerContext);
+			if (mHackerContext)
+				mHackerContext->ResetCallCounters();
+		}
+		DrawFrameOverlay();
+
+		SSMTBridge::NotifyPresent(
+			mHackerDevice,
+			mHackerContext,
+			this,
+			SyncInterval,
+			Flags);
+		if (HostedReShadeEnabled())
+			gGimiHostedReShadeRuntime.Present(mOrigSwapChain1, mHackerContext);
 
 		if (profiling)
 			Profiling::end(&profiling_state, &Profiling::present_overhead);
@@ -543,7 +874,11 @@ STDMETHODIMP HackerSwapChain::Present(THIS_
 		// Run the post present command list now, which can be used to restore
 		// state changed in the pre-present command list, or to perform some
 		// action at the start of a frame:
-		RunCommandList(mHackerDevice, mHackerContext, &G->post_present_command_list, NULL, true);
+		if (run_global_actions) {
+			HackerDevice *post_device = frame_target ? frame_target->device : mHackerDevice;
+			HackerContext *post_context = frame_target ? frame_target->context : mHackerContext;
+			RunCommandList(post_device, post_context, &G->post_present_command_list, NULL, true);
+		}
 
 		if (profiling)
 			Profiling::end(&profiling_state, &Profiling::present_overhead);
@@ -654,6 +989,9 @@ STDMETHODIMP HackerSwapChain::ResizeBuffers(THIS_
 	/* [in] */ UINT SwapChainFlags)
 {
 	LogInfo("HackerSwapChain::ResizeBuffers(%s@%p) called\n", type_name(this), this);
+
+	if (HostedReShadeEnabled())
+		gGimiHostedReShadeRuntime.Reset();
 
 	if (G->mResolutionInfo.from == GetResolutionFrom::SWAP_CHAIN)
 	{
@@ -814,6 +1152,8 @@ STDMETHODIMP HackerSwapChain::Present1(THIS_
 	Profiling::State profiling_state = {0};
 	gLogDebug = true;
 	bool profiling = false;
+	std::shared_ptr<SSMTFrameActionTarget> frame_target;
+	bool run_global_actions = true;
 
 	LogDebug("HackerSwapChain::Present1(%s@%p) called\n", type_name(this), this);
 	LogDebug("  SyncInterval = %d\n", SyncInterval);
@@ -827,7 +1167,33 @@ STDMETHODIMP HackerSwapChain::Present1(THIS_
 
 		// Every presented frame, we want to take some CPU time to run our actions,
 		// which enables hunting, and snapshots, and aiming overrides and other inputs
-		RunFrameActions();
+		if (mFrameActionTarget)
+			mFrameActionTarget->has_presented.store(true, std::memory_order_release);
+		frame_target = mFrameActionGroup
+			? mFrameActionGroup->Acquire(mFrameActionTarget, mHackerContext ? mHackerContext->HasFrameCommands() : false)
+			: nullptr;
+		run_global_actions = !frame_target ||
+			frame_target == mFrameActionTarget ||
+			!frame_target->has_presented.load(std::memory_order_acquire);
+		if (run_global_actions) {
+			HackerDevice *action_device = frame_target ? frame_target->device : mHackerDevice;
+			HackerContext *action_context = frame_target ? frame_target->context : mHackerContext;
+			RunFrameActions(action_device, action_context, mHackerDevice, mHackerContext);
+		} else {
+			Dx11Mcp::OnPresent(mHackerDevice, mHackerContext);
+			if (mHackerContext)
+				mHackerContext->ResetCallCounters();
+		}
+		DrawFrameOverlay();
+
+		SSMTBridge::NotifyPresent(
+			mHackerDevice,
+			mHackerContext,
+			this,
+			SyncInterval,
+			PresentFlags);
+		if (HostedReShadeEnabled())
+			gGimiHostedReShadeRuntime.Present(mOrigSwapChain1, mHackerContext);
 
 		if (profiling)
 			Profiling::end(&profiling_state, &Profiling::present_overhead);
@@ -846,7 +1212,11 @@ STDMETHODIMP HackerSwapChain::Present1(THIS_
 		// Run the post present command list now, which can be used to restore
 		// state changed in the pre-present command list, or to perform some
 		// action at the start of a frame:
-		RunCommandList(mHackerDevice, mHackerContext, &G->post_present_command_list, NULL, true);
+		if (run_global_actions) {
+			HackerDevice *post_device = frame_target ? frame_target->device : mHackerDevice;
+			HackerContext *post_context = frame_target ? frame_target->context : mHackerContext;
+			RunCommandList(post_device, post_context, &G->post_present_command_list, NULL, true);
+		}
 
 		if (profiling)
 			Profiling::end(&profiling_state, &Profiling::present_overhead);
@@ -992,8 +1362,17 @@ HRESULT STDMETHODCALLTYPE HackerSwapChain::SetColorSpace1(DXGI_COLOR_SPACE_TYPE 
 HRESULT STDMETHODCALLTYPE HackerSwapChain::ResizeBuffers1(UINT count, UINT width, UINT height, DXGI_FORMAT format,
 	UINT flags, const UINT *nodeMasks, IUnknown *const *queues)
 {
+	if (HostedReShadeEnabled())
+		gGimiHostedReShadeRuntime.Reset();
 	return ForwardSwapChainMethod(mOrigSwapChain1, &IDXGISwapChain3::ResizeBuffers1,
 		count, width, height, format, flags, nodeMasks, queues);
+}
+
+HRESULT STDMETHODCALLTYPE HackerSwapChain::SetHDRMetaData(
+	DXGI_HDR_METADATA_TYPE Type, UINT Size, void *pMetaData)
+{
+	return ForwardSwapChainMethod(mOrigSwapChain1, &IDXGISwapChain4::SetHDRMetaData,
+		Type, Size, pMetaData);
 }
 
 // HackerUpscalingSwapChain, to provide post-process upscaling to arbitrary

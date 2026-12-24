@@ -4,6 +4,7 @@
 #include "../common/ShaderDirectory.h"
 #include "IniIncludeCondition.h"
 #include "IniSavedSettings.h"
+#include "../common/SSMTPersistentSettings.h"
 #include "IniHandler.h"
 #include "IniExpressionNumbers.h"
 #include "IniHexMask.h"
@@ -34,6 +35,7 @@
 #include "Override.h"
 #include "Hunting.h"
 #include "ShaderRegex.h"
+#include "SSMTOverlayText.h"
 #include "ShaderRegexAssembly.h"
 #include "cursor.h"
 #include "bounded_path_format.h"
@@ -4628,6 +4630,7 @@ void LoadConfigFile()
 	G->enable_check_interface = GetIniBool(L"System", L"allow_check_interface", false, NULL);
 	G->enable_create_device = GetIniInt(L"System", L"allow_create_device", 0, NULL);
 	G->enable_platform_update = GetIniBool(L"System", L"allow_platform_update", false, NULL);
+	G->skip_swapchain_wrap = GetIniBool(L"System", L"skip_swapchain_wrap", false, NULL);
 	// TODO: Enable this by default if wider testing goes well:
 	G->check_foreground_window = GetIniBool(L"System", L"check_foreground_window", false, NULL);
 
@@ -4843,6 +4846,12 @@ void LoadConfigFile()
 
 	// [Hunting]
 	ParseHuntingSection();
+	wchar_t overlay_language[32];
+	GetIniStringAndLog(L"Hunting", L"overlay_language", L"auto", overlay_language, _countof(overlay_language));
+	if (!SSMTOverlayText::Configure(overlay_language)) {
+		SSMTOverlayText::Configure(L"auto");
+		LogWarningW(L"Unknown overlay_language=%ls, using auto\n", overlay_language);
+	}
 
 	// Must be done prior to parsing any command list sections, as every
 	// section registered in this set will be a candidate for optimisation:
@@ -5033,8 +5042,6 @@ static bool DetectUnknownPersistentSettings(bool handle_cleanup)
 
 static bool SavePersistentSettingsInternal(bool force, const std::unordered_set<std::wstring>* excluded)
 {
-	FILE *f;
-
 	G->gSettingsSaveTime = G->gTime;
 
 	// Capture owning copies while the old registry still exists, including on
@@ -5049,53 +5056,46 @@ static bool SavePersistentSettingsInternal(bool force, const std::unordered_set<
 		if (!(variable->flags & VariableFlags::LOCKED))
 			values[name] = variable->fval;
 	}
-	for (const auto& variable : command_list_globals)
-		if (variable.second.flags & VariableFlags::LOCKED)
-			values.erase(NormalizeString(variable.first));
+	std::unordered_set<std::wstring> removed_keys;
+	if (excluded)
+		removed_keys = *excluded;
+	for (const auto& variable : command_list_globals) {
+		if (variable.second.flags & VariableFlags::LOCKED) {
+			const std::wstring locked_name = NormalizeString(variable.first);
+			values.erase(locked_name);
+			removed_keys.insert(locked_name);
+		}
+	}
 	CollectUnknownPersistentKeys(values);
 	if (excluded)
 		for (const auto& name : *excluded)
 			values.erase(name);
 	if (!G->user_config_dirty && !force)
 		return true;
-	setlocale(LC_CTYPE, "en_US.UTF-8");
 
-	migoto::StagedFile staged;
-	const auto opened = staged.Open(&f, G->user_config, wfopen_exclusive_ensuring_access);
-	if (opened || !f) {
-		LogWarning("Unable to stage settings in %S\n", G->user_config.c_str());
-		setlocale(LC_CTYPE, G->gDefaultLocale.c_str());
-		return false;
-	}
+	SSMTSettings::Values active;
+	active.reserve(values.size());
+	for (const auto& value : values)
+		active.emplace_back(value.first, value.second);
 
 	LogWarning("Saving user settings to %S\n", G->user_config.c_str());
 
-	fputs("; AUTOMATICALLY GENERATED FILE - DO NOT EDIT\n"
-	      ";\n"
-	      "; 3DMigoto will overwrite this file whenever any persistent settings are\n"
-	      "; altered by hot key or command list. Tag global variables with the \"persist\"\n"
-	      "; keyword to save them in this file. Use the post keyword in the [Constants]\n"
-	      "; command list if you need to do any intialisation after this file is loaded.\n"
-	      ";\n"
-	      "[Constants]\n", f);
-
-	for (const auto& value : values)
-		fprintf_s(f, "%ls = %.9g\n", value.first.c_str(), value.second);
-
-	const bool write_failed = ferror(f) != 0;
-	const int close_result = fclose(f);
-	const bool saved = !write_failed && close_result == 0 &&
-		staged.Replace(G->user_config) == ERROR_SUCCESS;
-	if (saved) {
+	const bool prune_malformed = owns_path && ((G->user_config_dirty & 2) != 0);
+	const auto result = SSMTSettings::Save(
+		G->user_config,
+		active,
+		removed_keys.empty() ? nullptr : &removed_keys,
+		prune_malformed);
+	if (result.success) {
 		G->user_config_dirty = 0;
 		if (owns_path)
 			persistent_preservation.values.swap(values);
 	} else {
-		LogWarning("Unable to finish saving settings in %S\n", G->user_config.c_str());
+		LogWarning("Unable to finish saving settings in %S (error=%lu)\n",
+			G->user_config.c_str(), result.error);
 	}
 
-	setlocale(LC_CTYPE, G->gDefaultLocale.c_str());
-	return saved;
+	return result.success;
 }
 
 bool SavePersistentSettings(bool force)
@@ -5109,9 +5109,9 @@ bool SavePersistentSettings(bool force)
 
 static bool WipeUserConfig()
 {
-	const DWORD error = migoto::RemoveSavedSettingsFile(G->user_config);
-	if (error != ERROR_SUCCESS) {
-		LogInfo("Unable to wipe user settings in %S (error=%lu)\n", G->user_config.c_str(), error);
+	const auto result = SSMTSettings::Reset(G->user_config);
+	if (!result.success) {
+		LogInfo("Unable to wipe user settings in %S (error=%lu)\n", G->user_config.c_str(), result.error);
 		return false;
 	}
 	if (NormalizePersistentConfigPath(G->user_config) == persistent_preservation.owner_path)
@@ -5190,28 +5190,21 @@ void ReloadConfig(HackerDevice *device)
 		optimise_command_lists(device);
 
 		MarkAllShadersDeferredUnprocessed();
-	}
+		G->iniParamsGeneration.fetch_add(1, std::memory_order_release);
 
-	// Execute the [Constants] command list in the immediate context to
-	// initialise iniParams and perform any other custom initialisation the
-	// user may have defined:
-	if (mHackerContext) {
-		if (G->iniParams.size() != G->iniParamsReserved) {
-			LogInfo("  Resizing IniParams from %Ii to %d\n", G->iniParams.size(), G->iniParamsReserved);
+		// Keep IniParams resize + [Constants] init inside the reload lock so
+		// other devices wait before copying initialized parameters.
+		if (mHackerContext) {
+			if (G->iniParams.size() != G->iniParamsReserved) {
+				LogInfo("  Resizing IniParams from %Ii to %d\n", G->iniParams.size(), G->iniParamsReserved);
+			}
 			device->CreateIniParamResources();
 			mHackerContext->Bind3DMigotoResources();
-		}
 
-		mHackerContext->InitIniParams();
-	} else {
-		// We used to use GetImmediateContext here, which would ensure
-		// that the HackerContext had been created if it didn't exist
-		// for some reason, but that doesn't work in the case of
-		// hooking. I'm not positive we actually needed that (and if we
-		// did the [Present] command list would also be broken), so
-		// rather than continue to use it, issue a warning if the
-		// HackerContext doesn't exist.
-		LogOverlay(LOG_DIRE, "BUG: No HackerContext at ReloadConfig - please report this\n");
+			mHackerContext->InitIniParams();
+		} else {
+			LogOverlay(LOG_DIRE, "BUG: No HackerContext at ReloadConfig - please report this\n");
+		}
 	}
 	EnterCriticalSectionPretty(&G->mCriticalSection);
 	const bool settings_handled = DetectUnknownPersistentSettings(true);

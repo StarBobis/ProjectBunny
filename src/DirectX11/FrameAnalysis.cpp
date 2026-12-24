@@ -183,6 +183,7 @@ FrameAnalysisContext::FrameAnalysisContext(ID3D11Device1 *pDevice, ID3D11DeviceC
 	frame_analysis_log_session(0),
 	secondary_context_session(0)
 {
+	mFrameAnalysisContext = this;
 	analyse_options = FrameAnalysisOptions::INVALID;
 	oneshot_analyse_options = FrameAnalysisOptions::INVALID;
 	oneshot_valid = false;

@@ -253,6 +253,12 @@ HackerDevice::HackerDevice(ID3D11Device1 *pDevice1, ID3D11DeviceContext1 *pConte
 	mOrigDevice1 = pDevice1;
 	mRealOrigDevice1 = pDevice1;
 	mOrigContext1 = pContext1;
+	if (pDevice1) {
+		if (SUCCEEDED(pDevice1->QueryInterface(IID_PPV_ARGS(&mExtendedDevice2)))) mExtendedDevice2->Release();
+		if (SUCCEEDED(pDevice1->QueryInterface(IID_PPV_ARGS(&mExtendedDevice3)))) mExtendedDevice3->Release();
+		if (SUCCEEDED(pDevice1->QueryInterface(IID_PPV_ARGS(&mExtendedDevice4)))) mExtendedDevice4->Release();
+		if (SUCCEEDED(pDevice1->QueryInterface(IID_PPV_ARGS(&mExtendedDevice5)))) mExtendedDevice5->Release();
+	}
 	// Must be done after mOrigDevice1 is set:
 	mUnknown = register_hacker_device(this);
 }
@@ -274,6 +280,10 @@ long HackerDevice::ReleaseZBufferResourceView()
 
 HRESULT HackerDevice::CreateIniParamResources()
 {
+	mIniParamsGeneration = G->iniParamsGeneration.load(std::memory_order_acquire);
+	LogInfo("SSMT IniParams: device %p synchronising generation %llu (%d parameters)\n",
+		this, (unsigned long long)mIniParamsGeneration, G->iniParamsReserved);
+
 	// No longer making this conditional. We are pretty well dependent on
 	// the ini params these days and not creating this view might cause
 	// issues with config reload.
@@ -1497,6 +1507,23 @@ HRESULT STDMETHODCALLTYPE HackerDevice::QueryInterface(
 	/* [iid_is][out] */ _COM_Outptr_ void __RPC_FAR *__RPC_FAR *ppvObject)
 {
 	LogDebug("HackerDevice::QueryInterface(%s@%p) called with IID: %s\n", type_name(this), this, NameFromIID(riid).c_str());
+	if (!ppvObject)
+		return E_POINTER;
+	if (!G->enable_platform_update && (riid == __uuidof(ID3D11Device1) ||
+		riid == __uuidof(ID3D11Device2) || riid == __uuidof(ID3D11Device3) ||
+		riid == __uuidof(ID3D11Device4) || riid == __uuidof(ID3D11Device5))) {
+		*ppvObject = nullptr;
+		return E_NOINTERFACE;
+	}
+	if (!(G->enable_hooks & EnableHooks::DEVICE) && (riid == __uuidof(IUnknown) ||
+		(riid == __uuidof(ID3D11Device2) && mExtendedDevice2) ||
+		(riid == __uuidof(ID3D11Device3) && mExtendedDevice3) ||
+		(riid == __uuidof(ID3D11Device4) && mExtendedDevice4) ||
+		(riid == __uuidof(ID3D11Device5) && mExtendedDevice5))) {
+		AddRef();
+		*ppvObject = static_cast<ID3D11Device5*>(this);
+		return S_OK;
+	}
 
 	if (ppvObject && IsEqualIID(riid, IID_HackerDevice)) {
 		// This is a special case - only 3DMigoto itself should know
@@ -1504,6 +1531,13 @@ HRESULT STDMETHODCALLTYPE HackerDevice::QueryInterface(
 		// There's no need to call through to DX for this one.
 		AddRef();
 		*ppvObject = this;
+		return S_OK;
+	}
+
+	if (ppvObject && IsEqualIID(riid, IID_GimiPassThroughDevice)) {
+		mOrigDevice1->AddRef();
+		*ppvObject = mOrigDevice1;
+		LogInfo("  return GIMI pass-through device %p for private interop\n", mOrigDevice1);
 		return S_OK;
 	}
 
@@ -1570,6 +1604,28 @@ HRESULT STDMETHODCALLTYPE HackerDevice::QueryInterface(
 // These are the boilerplate routines that are necessary to pass through any calls to these
 // to Direct3D.  Since Direct3D does not have proper objects, we can't rely on super class calls.
 
+template <typename DescType>
+static void override_buffer_uav_desc(ID3D11Resource *resource, DescType *desc)
+{
+	if (!resource || !desc || desc->ViewDimension != D3D11_UAV_DIMENSION_BUFFER)
+		return;
+
+	UINT total_elements = 0;
+	{
+		CriticalSectionLockGuard override_lifetime(&G->mCriticalSection, __FUNCTION__, __LINE__);
+		TextureOverrideMatches matches;
+		find_texture_overrides_for_resource(resource, &matches, NULL);
+		for (const auto* texture_override : matches) {
+			if (texture_override->override_num_elements > 0)
+				total_elements = (std::max)(total_elements, static_cast<UINT>(texture_override->override_num_elements));
+		}
+	}
+	if (total_elements > desc->Buffer.FirstElement &&
+		total_elements - desc->Buffer.FirstElement > desc->Buffer.NumElements) {
+		desc->Buffer.NumElements = total_elements - desc->Buffer.FirstElement;
+	}
+}
+
 STDMETHODIMP HackerDevice::CreateUnorderedAccessView(THIS_
 	/* [annotation] */
 	__in  ID3D11Resource *pResource,
@@ -1578,24 +1634,11 @@ STDMETHODIMP HackerDevice::CreateUnorderedAccessView(THIS_
 	/* [annotation] */
 	__out_opt  ID3D11UnorderedAccessView **ppUAView)
 {
-	if (pDesc && pDesc->ViewDimension == D3D11_UAV_DIMENSION_BUFFER) {
-        UINT total_elements = 0;
-        {
-            CriticalSectionLockGuard override_lifetime(&G->mCriticalSection, __FUNCTION__, __LINE__);
-            TextureOverrideMatches matches;
-            find_texture_overrides_for_resource(pResource, &matches, NULL);
-            for (const auto* texture_override : matches) {
-                if (texture_override->override_num_elements > 0)
-                    total_elements = (std::max)(total_elements, static_cast<UINT>(texture_override->override_num_elements));
-            }
-        }
-        if (total_elements > pDesc->Buffer.FirstElement &&
-            total_elements - pDesc->Buffer.FirstElement > pDesc->Buffer.NumElements) {
-            D3D11_UNORDERED_ACCESS_VIEW_DESC adjusted = *pDesc;
-            adjusted.Buffer.NumElements = total_elements - pDesc->Buffer.FirstElement;
-            return mOrigDevice1->CreateUnorderedAccessView(pResource, &adjusted, ppUAView);
-        }
-    }
+	if (pDesc) {
+		D3D11_UNORDERED_ACCESS_VIEW_DESC adjusted = *pDesc;
+		override_buffer_uav_desc(pResource, &adjusted);
+		return mOrigDevice1->CreateUnorderedAccessView(pResource, &adjusted, ppUAView);
+	}
 
 	return mOrigDevice1->CreateUnorderedAccessView(pResource, pDesc, ppUAView);
 }
@@ -2190,6 +2233,13 @@ STDMETHODIMP HackerDevice::CreateTexture2D(THIS_
 	/* [annotation] */
 	__out_opt  ID3D11Texture2D **ppTexture2D)
 {
+	return CreateTexture2DImpl(pDesc, pInitialData, ppTexture2D, nullptr);
+}
+
+HRESULT HackerDevice::CreateTexture2DImpl(const D3D11_TEXTURE2D_DESC *pDesc,
+	const D3D11_SUBRESOURCE_DATA *pInitialData, ID3D11Texture2D **ppTexture2D,
+	const D3D11_TEXTURE2D_DESC1 *extended_desc)
+{
 	D3D11_TEXTURE2D_DESC newDesc;
 	const D3D11_TEXTURE2D_DESC *pNewDesc = NULL;
 
@@ -2244,7 +2294,17 @@ STDMETHODIMP HackerDevice::CreateTexture2D(THIS_
 
 	// Actual creation:
 	LockResourceCreationMode();
-	HRESULT hr = mOrigDevice1->CreateTexture2D(pNewDesc, pInitialData, ppTexture2D);
+	HRESULT hr;
+	if (extended_desc) {
+		D3D11_TEXTURE2D_DESC1 desc1 = *extended_desc;
+		static_assert(offsetof(D3D11_TEXTURE2D_DESC1, TextureLayout) == sizeof(D3D11_TEXTURE2D_DESC), "Texture2D descriptor prefix");
+		memcpy(&desc1, pNewDesc, sizeof(*pNewDesc));
+		ID3D11Texture2D1 *texture = nullptr;
+		hr = mExtendedDevice3->CreateTexture2D1(&desc1, pInitialData, ppTexture2D ? &texture : nullptr);
+		if (ppTexture2D) *ppTexture2D = texture;
+	} else {
+		hr = mOrigDevice1->CreateTexture2D(pNewDesc, pInitialData, ppTexture2D);
+	}
 	UnlockResourceCreationMode();
 	log_resource_override_failure(hr, hash, pDesc, pNewDesc);
 
@@ -2288,6 +2348,13 @@ STDMETHODIMP HackerDevice::CreateTexture3D(THIS_
 	/* [annotation] */
 	__out_opt  ID3D11Texture3D **ppTexture3D)
 {
+	return CreateTexture3DImpl(pDesc, pInitialData, ppTexture3D, nullptr);
+}
+
+HRESULT HackerDevice::CreateTexture3DImpl(const D3D11_TEXTURE3D_DESC *pDesc,
+	const D3D11_SUBRESOURCE_DATA *pInitialData, ID3D11Texture3D **ppTexture3D,
+	const D3D11_TEXTURE3D_DESC1 *extended_desc)
+{
 	D3D11_TEXTURE3D_DESC newDesc;
 	const D3D11_TEXTURE3D_DESC *pNewDesc = NULL;
 
@@ -2327,7 +2394,17 @@ STDMETHODIMP HackerDevice::CreateTexture3D(THIS_
 	}
 
 	LockResourceCreationMode();
-	HRESULT hr = mOrigDevice1->CreateTexture3D(pNewDesc, pInitialData, ppTexture3D);
+	HRESULT hr;
+	if (extended_desc) {
+		D3D11_TEXTURE3D_DESC1 desc1 = *extended_desc;
+		static_assert(offsetof(D3D11_TEXTURE3D_DESC1, TextureLayout) == sizeof(D3D11_TEXTURE3D_DESC), "Texture3D descriptor prefix");
+		memcpy(&desc1, pNewDesc, sizeof(*pNewDesc));
+		ID3D11Texture3D1 *texture = nullptr;
+		hr = mExtendedDevice3->CreateTexture3D1(&desc1, pInitialData, ppTexture3D ? &texture : nullptr);
+		if (ppTexture3D) *ppTexture3D = texture;
+	} else {
+		hr = mOrigDevice1->CreateTexture3D(pNewDesc, pInitialData, ppTexture3D);
+	}
 	UnlockResourceCreationMode();
 	log_resource_override_failure(hr, hash, pDesc, pNewDesc);
 
@@ -3033,4 +3110,6 @@ STDMETHODIMP HackerDevice::OpenSharedResourceByName(
 {
 	return mOrigDevice1->OpenSharedResourceByName(lpName, dwDesiredAccess, returnedInterface, ppResource);
 }
+
+#include "SSMTDeviceExtensions.inl"
 

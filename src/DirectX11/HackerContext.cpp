@@ -69,11 +69,58 @@ HackerContext* HackerContextFactory(ID3D11Device1 *pDevice1, ID3D11DeviceContext
 	return new HackerContext(pDevice1, pContext1);
 }
 
+void HackerContext::FrameAnalysisLog(char *fmt, ...)
+{
+	if (!mFrameAnalysisLogObserver && !mFrameAnalysisContext)
+		return;
+	va_list ap;
+	va_start(ap, fmt);
+	if (mFrameAnalysisLogObserver) {
+		va_list observer_ap;
+		va_copy(observer_ap, ap);
+		try {
+			mFrameAnalysisLogObserver(this, fmt, observer_ap);
+		} catch (...) {
+			va_end(observer_ap);
+			va_end(ap);
+			throw;
+		}
+		va_end(observer_ap);
+	}
+	if (mFrameAnalysisContext)
+		mFrameAnalysisContext->vFrameAnalysisLog(fmt, ap);
+	va_end(ap);
+}
+
+void HackerContext::FrameAnalysisTrigger(FrameAnalysisOptions new_options)
+{
+	if (mFrameAnalysisContext)
+		mFrameAnalysisContext->FrameAnalysisTrigger(new_options);
+}
+
+void HackerContext::FrameAnalysisDumpIndexedIndirectArgs(ID3D11Buffer *buffer, UINT offset)
+{
+	if (mFrameAnalysisContext)
+		mFrameAnalysisContext->FrameAnalysisDumpIndexedIndirectArgs(buffer, offset);
+}
+
+void HackerContext::FrameAnalysisDump(ID3D11Resource *resource, FrameAnalysisOptions options,
+	const wchar_t *target, DXGI_FORMAT format, UINT stride, UINT offset)
+{
+	if (mFrameAnalysisContext)
+		mFrameAnalysisContext->FrameAnalysisDump(resource, options, target, format, stride, offset);
+}
+
 HackerContext::HackerContext(ID3D11Device1 *pDevice1, ID3D11DeviceContext1 *pContext1)
 {
 	mOrigDevice1 = pDevice1;
 	mOrigContext1 = pContext1;
 	mRealOrigContext1 = pContext1;
+	if (pContext1) {
+		if (SUCCEEDED(pContext1->QueryInterface(IID_PPV_ARGS(&mExtendedContext2)))) mExtendedContext2->Release();
+		if (SUCCEEDED(pContext1->QueryInterface(IID_PPV_ARGS(&mExtendedContext3)))) mExtendedContext3->Release();
+		if (SUCCEEDED(pContext1->QueryInterface(IID_PPV_ARGS(&mExtendedContext4)))) mExtendedContext4->Release();
+	}
 	mHackerDevice = NULL;
 
 	memset(mCurrentVertexBuffers, 0, sizeof(mCurrentVertexBuffers));
@@ -927,6 +974,7 @@ void HackerContext::BeforeDraw(DrawContext &data)
 {
 	SlotCacheRunScope cache_scope(mOrigContext1, &data.slot_cache);
 	AdvanceTextureMatchCall();
+	MarkFrameCommands();
 	draw_number++;
 
 	if (!G->auto_check_texture_slots.empty()) {
@@ -1103,6 +1151,7 @@ void HackerContext::BeforeDraw(DrawContext &data)
 	if (!G->fix_enabled)
 		goto out_profile;
 
+	EnsureIniParams();
 	DeferredShaderReplacementBeforeDraw();
 
 	// Override settings?
@@ -1266,6 +1315,22 @@ HRESULT STDMETHODCALLTYPE HackerContext::QueryInterface(
 	/* [iid_is][out] */ _COM_Outptr_ void __RPC_FAR *__RPC_FAR *ppvObject)
 {
 	LogDebug("HackerContext::QueryInterface(%s@%p) called with IID: %s\n", type_name(this), this, NameFromIID(riid).c_str());
+	if (!ppvObject)
+		return E_POINTER;
+	if (!G->enable_platform_update && (riid == __uuidof(ID3D11DeviceContext1) ||
+		riid == __uuidof(ID3D11DeviceContext2) || riid == __uuidof(ID3D11DeviceContext3) ||
+		riid == __uuidof(ID3D11DeviceContext4))) {
+		*ppvObject = nullptr;
+		return E_NOINTERFACE;
+	}
+	if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D11DeviceChild) ||
+		(riid == __uuidof(ID3D11DeviceContext2) && mExtendedContext2) ||
+		(riid == __uuidof(ID3D11DeviceContext3) && mExtendedContext3) ||
+		(riid == __uuidof(ID3D11DeviceContext4) && mExtendedContext4)) {
+		AddRef();
+		*ppvObject = static_cast<ID3D11DeviceContext4*>(this);
+		return S_OK;
+	}
 
 	if (ppvObject && IsEqualIID(riid, IID_HackerContext)) {
 		// This is a special case - only 3DMigoto itself should know
@@ -1273,6 +1338,13 @@ HRESULT STDMETHODCALLTYPE HackerContext::QueryInterface(
 		// There's no need to call through to DX for this one.
 		AddRef();
 		*ppvObject = this;
+		return S_OK;
+	}
+
+	if (ppvObject && IsEqualIID(riid, IID_GimiPassThroughContext)) {
+		mOrigContext1->AddRef();
+		*ppvObject = mOrigContext1;
+		LogInfo("  return GIMI pass-through context %p for private interop\n", mOrigContext1);
 		return S_OK;
 	}
 
@@ -1929,6 +2001,7 @@ bool HackerContext::BeforeDispatch(DispatchContext *context)
 {
 	SlotCacheRunScope cache_scope(mOrigContext1, &context->slot_cache);
 	AdvanceTextureMatchCall();
+	MarkFrameCommands();
 	dispatch_number++;
 
 	if (!G->auto_check_texture_slots.empty()) {
@@ -1950,6 +2023,7 @@ bool HackerContext::BeforeDispatch(DispatchContext *context)
 	if (!G->fix_enabled)
 		return true;
 
+	EnsureIniParams();
 	DeferredShaderReplacementBeforeDispatch();
 
 	// Override settings?
@@ -2418,6 +2492,8 @@ STDMETHODIMP_(void) HackerContext::ExecuteCommandList(THIS_
 		if (Dx11Mcp::Provenance::Armed.load(std::memory_order_relaxed))
 			Dx11Mcp::Provenance::Execute(this, pCommandList);
 		mOrigContext1->ExecuteCommandList(pCommandList, RestoreContextState);
+		MarkFrameCommands();
+		command_list_number++;
 		if (!RestoreContextState && pCommandList)
 			ResetTrackedShaders();
         mTextureUploads.Execute(mOrigContext1, pCommandList);
@@ -3185,6 +3261,13 @@ void HackerContext::BindResources()
 		return;
 	}
 
+	// Clear a slot we previously bound if IniParams were removed or moved to another register.
+	ID3D11ShaderResourceView *nullSrv = nullptr;
+	if (mBoundIniParamsReg >= 0 &&
+		(!mHackerDevice->mIniResourceView || mBoundIniParamsReg != G->IniParamsReg)) {
+		(mOrigContext1->*OrigSetShaderResources)(mBoundIniParamsReg, 1, &nullSrv);
+	}
+
 	// Set constants from ini file if they exist
 	if (mHackerDevice->mIniResourceView && G->IniParamsReg >= 0) {
 		LogDebug("  adding ini constants as texture to shader resources in slot %i.\n", G->IniParamsReg);
@@ -3195,24 +3278,48 @@ void HackerContext::BindResources()
 
 void HackerContext::Bind3DMigotoResources()
 {
-	InvalidateDrawOverrideBindings();
-	// Third generation of binding the stereo resources. We used to do this
-	// in the SetShader calls, but that was problematic in certain games
-	// like Akiba's Trip that would unbind all resources between then and
-	// the following draw call. We then did this in the draw/dispatch
-	// calls, which was very succesful, but cost a few percent CPU time
-	// which can add up to a significant drop in framerate in CPU bound
-	// games.
-	//
-	// Our new strategy is to bind them when the context is created, then
-	// make sure that they stay bound in the SetShaderResource() calls. We
-	// do this after the SetHackerDevice call because we need mHackerDevice
-	BindResources<&ID3D11DeviceContext::VSSetShaderResources>();
-	BindResources<&ID3D11DeviceContext::HSSetShaderResources>();
-	BindResources<&ID3D11DeviceContext::DSSetShaderResources>();
-	BindResources<&ID3D11DeviceContext::GSSetShaderResources>();
-	BindResources<&ID3D11DeviceContext::PSSetShaderResources>();
-	BindResources<&ID3D11DeviceContext::CSSetShaderResources>();
+	const bool willBind = mHackerDevice && mHackerDevice->mIniResourceView && G->IniParamsReg >= 0;
+	const bool willUnbind = mBoundIniParamsReg >= 0 && (!willBind || mBoundIniParamsReg != G->IniParamsReg);
+	if (willBind || willUnbind) {
+		InvalidateDrawOverrideBindings();
+		// Third generation of binding the stereo resources. We used to do this
+		// in the SetShader calls, but that was problematic in certain games
+		// like Akiba's Trip that would unbind all resources between then and
+		// the following draw call. We then did this in the draw/dispatch
+		// calls, which was very succesful, but cost a few percent CPU time
+		// which can add up to a significant drop in framerate in CPU bound
+		// games.
+		//
+		// Our new strategy is to bind them when the context is created, then
+		// make sure that they stay bound in the SetShaderResource() calls. We
+		// do this after the SetHackerDevice call because we need mHackerDevice
+		BindResources<&ID3D11DeviceContext::VSSetShaderResources>();
+		BindResources<&ID3D11DeviceContext::HSSetShaderResources>();
+		BindResources<&ID3D11DeviceContext::DSSetShaderResources>();
+		BindResources<&ID3D11DeviceContext::GSSetShaderResources>();
+		BindResources<&ID3D11DeviceContext::PSSetShaderResources>();
+		BindResources<&ID3D11DeviceContext::CSSetShaderResources>();
+	}
+	if (mHackerDevice) {
+		mBoundIniParamsGeneration = mHackerDevice->mIniParamsGeneration;
+		mBoundIniParamsReg = willBind ? G->IniParamsReg : -1;
+	}
+}
+
+void HackerContext::EnsureIniParams()
+{
+	if (!mHackerDevice)
+		return;
+	const uint64_t currentGen = G->iniParamsGeneration.load(std::memory_order_acquire);
+	if (mBoundIniParamsGeneration == currentGen)
+		return;
+
+	CriticalSectionGuard(&G->mCriticalSection);
+	const uint64_t lockedGen = G->iniParamsGeneration.load(std::memory_order_acquire);
+	if (mHackerDevice->mIniParamsGeneration != lockedGen)
+		mHackerDevice->CreateIniParamResources();
+	if (mBoundIniParamsGeneration != mHackerDevice->mIniParamsGeneration)
+		Bind3DMigotoResources();
 }
 
 void HackerContext::InitIniParams()
@@ -4102,6 +4209,7 @@ void STDMETHODCALLTYPE HackerContext::SwapDeviceContextState(
 	// If a game or overlay creates separate context state objects we won't
 	// have had a chance to bind the 3DMigoto resources when it was
 	// first created, so do so now:
+	mBoundIniParamsReg = -1;
 	Bind3DMigotoResources();
 }
 
@@ -4139,3 +4247,5 @@ void STDMETHODCALLTYPE HackerContext::DiscardView1(
 	if (Dx11Mcp::Provenance::Armed.load(std::memory_order_relaxed))
 		Dx11Mcp::Provenance::ViewWrite(this, pResourceView, pRects, NumRects, "DiscardView1", true);
 }
+
+#include "SSMTContextExtensions.inl"

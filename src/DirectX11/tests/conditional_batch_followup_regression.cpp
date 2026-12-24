@@ -333,16 +333,20 @@ public:
 class ConditionalThrowContext final : public HackerContext {
     unsigned calls = 0, throw_on = 0;
 public:
-    ConditionalThrowContext(ID3D11Device1* device, ID3D11DeviceContext1* context) : HackerContext(device, context) {}
-    void Arm(unsigned target) { calls = 0; throw_on = target; }
-    unsigned Calls() const { return calls; }
-    void FrameAnalysisLog(char*, ...) override
+    static void ObserveLog(HackerContext* self, const char*, va_list)
     {
-        if (++calls == throw_on) {
-            throw_on = 0;
+        auto* ctx = static_cast<ConditionalThrowContext*>(self);
+        if (++ctx->calls == ctx->throw_on) {
+            ctx->throw_on = 0;
             throw ConditionalLogFailure();
         }
     }
+    ConditionalThrowContext(ID3D11Device1* device, ID3D11DeviceContext1* context) : HackerContext(device, context)
+    {
+        mFrameAnalysisLogObserver = &ObserveLog;
+    }
+    void Arm(unsigned target) { calls = 0; throw_on = target; }
+    unsigned Calls() const { return calls; }
 };
 
 class ConditionalExceptionDevice : public BatchDevice {

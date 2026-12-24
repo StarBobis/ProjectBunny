@@ -89,6 +89,20 @@ std::filesystem::path CreateAuditFixtureDirectory(const wchar_t *prefix, const c
 	return directory;
 }
 
+void RemoveSettingsWithSsmtArtifacts(const std::filesystem::path &settingsPath)
+{
+	std::error_code ec;
+	std::filesystem::remove(settingsPath, ec);
+	const std::wstring prefix = settingsPath.filename().wstring() + L".ssmt-";
+	const auto parent = settingsPath.parent_path();
+	if (parent.empty())
+		return;
+	for (const auto &entry : std::filesystem::directory_iterator(parent, ec)) {
+		if (entry.path().filename().wstring().rfind(prefix, 0) == 0)
+			std::filesystem::remove(entry.path(), ec);
+	}
+}
+
 void TestFileConditions()
 {
 	using Vm = MigotoCommandVmUtils;
@@ -175,7 +189,8 @@ void TestFileConditions()
 		Require(bytes == invalidUser, "failed guarded reload preserves the user settings file byte for byte");
 	}
 	Require(GetExpressionRandomSampleCount() == samples, "file guard parsing, reload and recovery never sample random");
-	for (const auto &path : {saved, sibling, child, gated, root})
+	RemoveSettingsWithSsmtArtifacts(saved);
+	for (const auto &path : {sibling, child, gated, root})
 		std::filesystem::remove(path);
 	std::filesystem::remove(mods);
 	std::filesystem::remove(dir);
@@ -483,7 +498,8 @@ void TestLockedVariables()
 	vm.Assign(L"$variant", L"13", L"Mod A");
 	Require(vm.Evaluate(L"$variant", L"Mod A") == 13 && Vm::PersistDirty(), "reloaded declaration is writable");
 	Vm::ClearGlobals();
-	for (const auto *file : {L"main.ini", L"a.ini", L"b.ini", L"c.ini", L"d.ini", L"saved.ini"})
+	RemoveSettingsWithSsmtArtifacts(user);
+	for (const auto *file : {L"main.ini", L"a.ini", L"b.ini", L"c.ini", L"d.ini"})
 		std::filesystem::remove(dir / file);
 	std::filesystem::remove(dir);
 }
@@ -608,7 +624,7 @@ void TestConstantsAbort()
 				"unreached orphan in the user config survives a subsequent save");
 		}
 	}
-	std::filesystem::remove(settings);
+	RemoveSettingsWithSsmtArtifacts(settings);
 	std::filesystem::remove(root);
 	std::filesystem::remove(dir);
 	Vm::ClearGlobals();
@@ -693,7 +709,9 @@ void TestInactiveUserSettings()
 	DX12ModSavePersistStateOnExit();
 	Require(DX12ModRuntimeReload() && vm.Evaluate(L"$active") == 22,
 		"clean exit and reload preserve externally edited user_config");
-	for (const auto &path : {mod, settings, second, root})
+	RemoveSettingsWithSsmtArtifacts(settings);
+	RemoveSettingsWithSsmtArtifacts(second);
+	for (const auto &path : {mod, root})
 		std::filesystem::remove(path);
 	std::filesystem::remove(dir);
 	Vm::ClearGlobals();
@@ -1171,7 +1189,7 @@ void TestEarlyConfig()
 		"foreground and Hunting repeat rate use their expected random samples");
 
 	std::filesystem::remove(include);
-	std::filesystem::remove(saved);
+	RemoveSettingsWithSsmtArtifacts(saved);
 	std::filesystem::remove(root);
 	std::filesystem::remove(dir);
 }
@@ -2215,8 +2233,9 @@ void TestWipeUserConfig()
 	Require(DX12ModRuntimeLoad(root.c_str()), "load config with an overlapping save path");
 	const auto mainBytes = bytes(root);
 	Require(!wipe() && bytes(root) == mainBytes, "wipe cannot delete root configuration");
-	for (const auto &file : {second, root})
-		std::filesystem::remove(file);
+	RemoveSettingsWithSsmtArtifacts(first);
+	RemoveSettingsWithSsmtArtifacts(second);
+	std::filesystem::remove(root);
 	std::filesystem::remove(dir);
 	Vm::ClearGlobals();
 }
@@ -2327,8 +2346,9 @@ void TestUnknownSettingsCleanup()
 		&config.document, dirtyRevision);
 	Require(unsavedAtRead.status == MigotoCommandVmUtils::SettingsPublishStatus::ChangedDuringLoad &&
 		vm.Evaluate(L"$active") == 42, "a save during the read also invalidates a previously dirty snapshot");
-	for (const auto &file : {root, first, second})
-		std::filesystem::remove(file);
+	RemoveSettingsWithSsmtArtifacts(first);
+	RemoveSettingsWithSsmtArtifacts(second);
+	std::filesystem::remove(root);
 	std::filesystem::remove(dir);
 	MigotoCommandVmUtils::ClearGlobals();
 }
