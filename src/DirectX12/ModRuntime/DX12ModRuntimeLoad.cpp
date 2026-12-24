@@ -4359,6 +4359,7 @@ bool DX12ModRuntimeLoad(
 		const auto recordAlias = [&](const Bunny::PreparedResourceReference &ref) {
 			stagedAliases.push_back(ref);
 		};
+		DX12UserConfigSave::EnsureSsmtBackend();
 		settings = Bunny::DX12ConstantsVmUtils::Initialize(iniLoad.document, iniLoad.userConfigPath,
 			confirmUnknowns ? &iniLoad.document : nullptr, reload, shortcuts,
 			confirmUnknowns ? cleanup : Vm::UnknownSettingsPolicy::Observe, huntingMode, parseDeclaredSections, &resources,

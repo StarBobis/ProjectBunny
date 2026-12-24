@@ -1,6 +1,7 @@
 #pragma once
 
-#include <dxgi1_4.h>
+#include <dxgi1_5.h>
+#include <memory>
 
 #include "HackerDevice.h"
 #include "HackerContext.h"
@@ -13,15 +14,19 @@
 class HackerDevice;
 class HackerContext;
 class Overlay;
+struct SSMTFrameActionTarget;
+struct SSMTFrameActionGroup;
 
 
 void InstallSetWindowPosHook();
 
 // -----------------------------------------------------------------------------
-class HackerSwapChain : public IDXGISwapChain3
+class HackerSwapChain : public IDXGISwapChain4
 {
 protected:
 	IDXGISwapChain1 *mOrigSwapChain1;
+	std::shared_ptr<SSMTFrameActionGroup> mFrameActionGroup;
+	std::shared_ptr<SSMTFrameActionTarget> mFrameActionTarget;
 	HackerDevice *mHackerDevice;
 	HackerContext *mHackerContext;
 
@@ -30,7 +35,8 @@ public:
 	virtual ~HackerSwapChain();
 	
 	IDXGISwapChain1* GetOrigSwapChain1();
-	void RunFrameActions();
+	void DrawFrameOverlay();
+	void RegisterFrameActionOwner(bool device_was_wrapped);
 	Overlay *mOverlay;
 
 
@@ -199,6 +205,12 @@ public:
 	HRESULT STDMETHODCALLTYPE SetColorSpace1(DXGI_COLOR_SPACE_TYPE colorSpace) override;
 	HRESULT STDMETHODCALLTYPE ResizeBuffers1(UINT count, UINT width, UINT height, DXGI_FORMAT format,
 		UINT flags, const UINT *nodeMasks, IUnknown *const *queues) override;
+
+	/** IDXGISwapChain4 **/
+	HRESULT STDMETHODCALLTYPE SetHDRMetaData(
+		_In_ DXGI_HDR_METADATA_TYPE Type,
+		_In_ UINT Size,
+		_In_reads_opt_(Size) void *pMetaData) override;
 };
 
 

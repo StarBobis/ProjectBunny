@@ -244,6 +244,8 @@ add_library(DirectX12 SHARED
     ${CMAKE_SOURCE_DIR}/src/common/ini_parser_lite.cpp
     ${CMAKE_SOURCE_DIR}/src/common/ExpressionFunctions.cpp
     ${CMAKE_SOURCE_DIR}/src/common/FrameRate.cpp
+    ${CMAKE_SOURCE_DIR}/src/common/SSMTPersistentSettings.cpp
+    ${CMAKE_SOURCE_DIR}/src/common/SSMTPersistentSettings.h
 
     DirectX12.rc
 )

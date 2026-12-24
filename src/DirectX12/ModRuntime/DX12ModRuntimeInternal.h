@@ -32,6 +32,7 @@
 #include "MigotoCommandVmUtils.hpp"
 #include "DX12Presets.h"
 #include "DX12ConstantsVmUtils.h"
+#include "SSMTPersistentSettings.h"
 #include "DX12ConfigLoader.h"
 #include "DX12CustomShaderElement.h"
 #include "DX12CustomShaderElementState.h"
@@ -2287,9 +2288,33 @@ public:
 			stage ? stage : "", error, path ? path : L"");
 	}
 
-	static bool SavePending(const char *reason)
+	static bool SaveWithSsmt(
+		const std::wstring &path,
+		const std::vector<std::pair<std::wstring, float>> &values,
+		const std::unordered_set<std::wstring> *excluded,
+		DWORD *outError)
+	{
+		const auto result = SSMTSettings::Save(path, values, excluded);
+		if (outError)
+			*outError = result.error;
+		return result.success;
+	}
+
+	static DWORD ResetWithSsmt(const std::wstring &path)
+	{
+		const auto result = SSMTSettings::Reset(path);
+		return result.success ? ERROR_SUCCESS : result.error;
+	}
+
+	static void EnsureSsmtBackend()
 	{
 		MigotoCommandVmUtils::SetPersistFailureSink(&LogFailure);
+		MigotoCommandVmUtils::SetPersistBackends(&SaveWithSsmt, &ResetWithSsmt);
+	}
+
+	static bool SavePending(const char *reason)
+	{
+		EnsureSsmtBackend();
 		std::wstring savedPath;
 		if (!MigotoCommandVmUtils::SaveCurrentIfDirty(savedPath))
 			return false;

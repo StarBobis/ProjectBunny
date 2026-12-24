@@ -14,10 +14,14 @@ static void recovery_check(bool value, const char* message)
 class ProxyRecoveryLogContext : public HackerContext {
 public:
     unsigned metadata_copies = 0;
-    ProxyRecoveryLogContext() : HackerContext(nullptr, nullptr) {}
-    void FrameAnalysisLog(char* format, ...) override
+    static void ObserveLog(HackerContext* self, const char* format, va_list)
     {
-        if (std::strstr(format, "copying pool metadata")) ++metadata_copies;
+        if (format && std::strstr(format, "copying pool metadata"))
+            ++static_cast<ProxyRecoveryLogContext*>(self)->metadata_copies;
+    }
+    ProxyRecoveryLogContext() : HackerContext(nullptr, nullptr)
+    {
+        mFrameAnalysisLogObserver = &ObserveLog;
     }
 };
 

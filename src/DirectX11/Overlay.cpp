@@ -2,6 +2,7 @@
 // including creating and using the DirectXTK code.
 
 #include "Overlay.h"
+#include "SSMTOverlayText.h"
 
 #include <DirectXColors.h>
 //#include <StrSafe.h>
@@ -738,7 +739,8 @@ void Overlay::DrawNotices(float *y)
 				continue;
 			}
 
-			visible.emplace_back(level, notice->message);
+			const bool use_chinese = SSMTOverlayText::UseChinese();
+			visible.emplace_back(level, (use_chinese && !notice->chinese.empty()) ? notice->chinese : notice->message);
 
 			has_notice = true;
 			notice++;
@@ -817,12 +819,12 @@ void Overlay::DrawProfiling(float y, std::wstring& visible, bool wrap, bool summ
 	mFontProfiling->DrawString(mSpriteBatch.get(), visible.c_str(), Vector2(0, y), DirectX::Colors::Goldenrod, wrap);
 }
 
-static void CreateInfoString(wchar_t* info)
+static void CreateInfoString(wchar_t* info, bool chinese)
 {
 	const wchar_t* marking_mode;
 	marking_mode = lookup_enum_name(MarkingModeNames, G->marking_mode);
 
-	swprintf_s(info, maxstring, L"Shader Hunting Mode (marking: %ls)", marking_mode);
+	swprintf_s(info, maxstring, SSMTOverlayText::HuntingFormat(chinese), marking_mode);
 }
 
 void Overlay::DrawOverlay(void)
@@ -884,7 +886,7 @@ void Overlay::DrawOverlay(void)
 				DrawShaderInfoLines(&y);
 
 				// Bottom of screen
-				CreateInfoString(osdString);
+				CreateInfoString(osdString, SSMTOverlayText::UseChinese());
 				strSize = mFont->MeasureString(osdString);
 				const float bottomY = (std::max)(y, float(mResolution.y) - strSize.y - 10);
 				if (bottomY < mResolution.y) {
@@ -915,8 +917,9 @@ fail_restore:
 		Profiling::end(&profiling_state, &Profiling::overlay_overhead);
 }
 
-OverlayNotice::OverlayNotice(std::wstring message) :
-	message(message),
+OverlayNotice::OverlayNotice(std::wstring message, std::wstring chinese) :
+	message(std::move(message)),
+	chinese(std::move(chinese)),
 	timestamp(0)
 {
 }
@@ -951,13 +954,12 @@ std::vector<std::wstring> GetOverlayNoticeMessages(LogLevel level)
     return messages;
 }
 
-void LogOverlayW(LogLevel level, wchar_t *fmt, ...)
+void LogOverlayW(LogLevel level, const wchar_t *fmt, ...)
 {
     const bool show_overlay_message = level == LOG_INFO || G->gShowWarnings;
     if (!show_overlay_message && !Dx11LogEnabled(LogVerbosity::WARNING))
         return;
 
-	std::wstring msg;
 	va_list ap;
 
 	va_start(ap, fmt);
@@ -967,12 +969,11 @@ void LogOverlayW(LogLevel level, wchar_t *fmt, ...)
     va_end(file_args);
     if (!show_overlay_message) { va_end(ap); return; }
 
-	// Preserve the bounded printf interface; GDI handles visual wrapping.
-	msg = FormatOverlayText(fmt, ap);
+	auto message = SSMTOverlayText::Format(fmt, ap);
 
 	EnterCriticalSectionPretty(&notices.lock);
 
-	notices.notices[level].emplace_back(msg);
+	notices.notices[level].emplace_back(std::move(message.english), std::move(message.chinese));
 	has_notice = true;
 
 	LeaveCriticalSection(&notices.lock);
@@ -985,13 +986,12 @@ void LogOverlayW(LogLevel level, wchar_t *fmt, ...)
 // to LogOverlayW, because that would reverse the meaning of %s and %S in the
 // format string. Instead we do our own vLogInfo and _vsnprintf_s to handle the
 // format string correctly and convert the result to a wide string.
-void LogOverlay(LogLevel level, char *fmt, ...)
+void LogOverlay(LogLevel level, const char *fmt, ...)
 {
     const bool show_overlay_message = level == LOG_INFO || G->gShowWarnings;
     if (!show_overlay_message && !Dx11LogEnabled(LogVerbosity::WARNING))
         return;
 
-	std::wstring wmsg;
 	va_list ap;
 
 	va_start(ap, fmt);
@@ -1002,12 +1002,11 @@ void LogOverlay(LogLevel level, char *fmt, ...)
     if (!show_overlay_message) { va_end(ap); return; }
 
 	if (!log_levels[level].hide_in_release || G->hunting) {
-		// Format under a private UTF-8 locale, independent of game thread locale.
-		wmsg = FormatOverlayText(fmt, ap);
+		auto message = SSMTOverlayText::Format(fmt, ap);
 
 		EnterCriticalSectionPretty(&notices.lock);
 
-		notices.notices[level].emplace_back(wmsg);
+		notices.notices[level].emplace_back(std::move(message.english), std::move(message.chinese));
 		has_notice = true;
 
 		LeaveCriticalSection(&notices.lock);
