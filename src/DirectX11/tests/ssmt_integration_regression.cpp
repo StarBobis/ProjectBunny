@@ -5,6 +5,7 @@
 #include "HackerDXGI.h"
 #include "IniHandler.h"
 #include "SSMTBridge.h"
+#include "SSMTOverlayText.h"
 #include "../common/SSMTPersistentSettings.h"
 
 #include <windows.h>
@@ -556,5 +557,10 @@ void test_dx11_ssmt_integration_regression()
     test_ssmt_bridge_safe_without_host();
     test_dx11_extended_interop_and_swapchain_getdevice();
     test_dx11_multi_device_iniparams_and_frame_commands();
+    check(SSMTOverlayText::Configure(L"zh-CN") && SSMTOverlayText::UseChinese(), "overlay_language=zh-CN enables Chinese");
+    check(SSMTOverlayText::Configure(L"en") && !SSMTOverlayText::UseChinese(), "overlay_language=en disables Chinese");
+    check(SSMTOverlayText::Configure(L"auto", MAKELANGID(LANG_CHINESE, SUBLANG_CHINESE_SIMPLIFIED)) && SSMTOverlayText::UseChinese(), "overlay_language=auto follows zh-CN UI");
+    check(!SSMTOverlayText::Configure(L"invalid-lang"), "unknown overlay_language returns false");
+    SSMTOverlayText::Configure(L"auto");
     std::puts("PASS: DX11 SSMT integration (backup-merged persistence, cross-process lock, hidden junction root, bridge, D3D11.5/DXGI1.5 interop, multi-device IniParams & frame commands)");
 }

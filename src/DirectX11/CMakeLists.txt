@@ -85,6 +85,8 @@ add_library(DirectX11 SHARED
     ShaderBindings.h
     SSMTBridge.cpp
     SSMTBridge.h
+    SSMTOverlayText.cpp
+    SSMTOverlayText.h
     d3d11TokenizedProgramFormat.hpp
 
     # 从外部项目编译的源文件 (直接包含编译)

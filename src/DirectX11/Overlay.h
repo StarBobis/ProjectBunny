@@ -31,9 +31,10 @@ enum LogLevel {
 class OverlayNotice {
 public:
 	std::wstring message;
+	std::wstring chinese;
 	DWORD timestamp;
 
-	OverlayNotice(std::wstring message);
+	OverlayNotice(std::wstring message, std::wstring chinese = {});
 };
 
 class Overlay
@@ -123,5 +124,5 @@ public:
 void ClearNotices();
 // Read-only snapshot under the same lock used by warning producers.
 std::vector<std::wstring> GetOverlayNoticeMessages(LogLevel level);
-void LogOverlayW(LogLevel level, wchar_t *fmt, ...);
-void LogOverlay(LogLevel level, char *fmt, ...);
+void LogOverlayW(LogLevel level, const wchar_t *fmt, ...);
+void LogOverlay(LogLevel level, const char *fmt, ...);
