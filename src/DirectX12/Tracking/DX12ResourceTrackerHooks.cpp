@@ -353,7 +353,9 @@ static void StoreNativeTexture2DSrvSlotRaw(
 {
 	if (!slot.heap || !slot.heap->stateLocks || !slot.heap->stateLocks->IsActive())
 		return;
-	if (!resource || (desc && desc->ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D)) {
+	if (!resource || (desc &&
+		desc->ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D &&
+		desc->ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2DARRAY)) {
 		ClearNativeTexture2DSrvSlotRaw(slot.heap, slot.slot);
 		return;
 	}
@@ -384,6 +386,24 @@ static void StoreNativeTexture2DSrvSlotRaw(
 		using TexStore = DX12ChunkedDescriptorStore<NativeTexture2DSrvRecord>;
 		const uint32_t off = slot.slot & (TexStore::ChunkSlots - 1);
 		const auto packed = TexStore::PackFromDesc(resource, gen, resDesc, desc);
+		TexStore::WritePackedSlot(chunk->slots[off], packed);
+		slot.heap->SetNativeTex2DSrvBit(slot.slot);
+		if (!slot.heap->hasNativeTexture2DSrvs.load(std::memory_order_relaxed))
+			slot.heap->hasNativeTexture2DSrvs.store(true, std::memory_order_release);
+	}
+}
+
+static void StoreNativeCbvSlotRaw(
+	const DX12DescriptorHeapShadowUtils::ResolvedHeapSlotRaw &slot,
+	const D3D12_CONSTANT_BUFFER_VIEW_DESC &desc)
+{
+	if (!slot.heap || !slot.heap->stateLocks || !slot.heap->stateLocks->IsActive())
+		return;
+	auto *chunk = slot.heap->nativeTexture2DSrvs.EnsureChunkForSlot(slot.slot);
+	if (chunk) {
+		using TexStore = DX12ChunkedDescriptorStore<NativeTexture2DSrvRecord>;
+		const uint32_t off = slot.slot & (TexStore::ChunkSlots - 1);
+		const auto packed = TexStore::PackFromCbvDesc(desc);
 		TexStore::WritePackedSlot(chunk->slots[off], packed);
 		slot.heap->SetNativeTex2DSrvBit(slot.slot);
 		if (!slot.heap->hasNativeTexture2DSrvs.load(std::memory_order_relaxed))
@@ -644,21 +664,27 @@ static void RecordConstantBufferView(ID3D12Device *device, const D3D12_CONSTANT_
 	}
 	if (nativePalette && resolved && rawSlot.heap) {
 		DescriptorHeapRecord *const heap = rawSlot.heap;
-		bool needTexClear = false;
-		if (heap->hasNativeTexture2DSrvs.load(std::memory_order_acquire)) {
-			const auto *texBytes = heap->nativeTex2DSrvBits.load(std::memory_order_acquire);
-			const UINT texCount = texBytes ? heap->nativeTex2DSrvByteCount.load(std::memory_order_relaxed) : 0;
-			needTexClear = texBytes && rawSlot.slot < texCount &&
-				texBytes[rawSlot.slot].load(std::memory_order_acquire) != 0;
-		}
 		bool needPaletteClear = false;
 		if (DX12DescriptorSlotArrayUtils::HasAnyLiveSlotsFast(heap)) {
 			needPaletteClear = !heap->liveSlotBits ||
 				(rawSlot.slot < heap->liveSlotByteCount &&
 				 heap->liveSlotBits[rawSlot.slot].load(std::memory_order_acquire) != 0);
 		}
-		if (needTexClear || needPaletteClear) [[unlikely]]
-			ForgetOverwrittenNativePaletteSlotRaw(dest, rawSlot, !needTexClear);
+		if (desc && desc->BufferLocation != 0 && desc->SizeInBytes != 0) [[likely]] {
+			StoreNativeCbvSlotRaw(rawSlot, *desc);
+			if (needPaletteClear) [[unlikely]]
+				ForgetOverwrittenNativePaletteSlotRaw(dest, rawSlot, true);
+		} else {
+			bool needTexClear = false;
+			if (heap->hasNativeTexture2DSrvs.load(std::memory_order_acquire)) {
+				const auto *texBytes = heap->nativeTex2DSrvBits.load(std::memory_order_acquire);
+				const UINT texCount = texBytes ? heap->nativeTex2DSrvByteCount.load(std::memory_order_relaxed) : 0;
+				needTexClear = texBytes && rawSlot.slot < texCount &&
+					texBytes[rawSlot.slot].load(std::memory_order_acquire) != 0;
+			}
+			if (needTexClear || needPaletteClear) [[unlikely]]
+				ForgetOverwrittenNativePaletteSlotRaw(dest, rawSlot, !needTexClear);
+		}
 	}
 }
 

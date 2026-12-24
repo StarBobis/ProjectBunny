@@ -1034,7 +1034,8 @@ bool DX12FindNativeTexture2DSrv(SIZE_T cpuHandle, DX12DescriptorSummary *summary
 		if (!DX12FindDescriptorSummaryByCpuHandle(cpuHandle, summary))
 			return false;
 		return summary->kind == DescriptorKind::SRV &&
-			summary->viewDimension == D3D12_SRV_DIMENSION_TEXTURE2D &&
+			(summary->viewDimension == D3D12_SRV_DIMENSION_TEXTURE2D ||
+			 summary->viewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY) &&
 			summary->resource != nullptr;
 	}
 
@@ -1072,13 +1073,66 @@ bool DX12FindNativeTexture2DSrv(SIZE_T cpuHandle, DX12DescriptorSummary *summary
 	summary->hasResourceHeapType = hasHeapType;
 	summary->hasDesc = true;
 	summary->hasSrvDesc = true;
-	summary->viewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+	const D3D12_SRV_DIMENSION viewDim = rec.isTex2DArray
+		? D3D12_SRV_DIMENSION_TEXTURE2DARRAY
+		: D3D12_SRV_DIMENSION_TEXTURE2D;
+	summary->viewDimension = viewDim;
 	summary->viewFormat = static_cast<UINT>(rec.viewFormat != DXGI_FORMAT_UNKNOWN ? rec.viewFormat : resDesc.Format);
 	summary->srvDesc.Format = static_cast<DXGI_FORMAT>(summary->viewFormat);
-	summary->srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+	summary->srvDesc.ViewDimension = viewDim;
 	summary->srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-	summary->srvDesc.Texture2D.MostDetailedMip = rec.mostDetailedMip;
-	summary->srvDesc.Texture2D.MipLevels = rec.mipLevels ? rec.mipLevels : resDesc.MipLevels;
+	const UINT resolvedMipLevels = (rec.mipLevels && rec.mipLevels != 0xFFFFu)
+		? rec.mipLevels
+		: resDesc.MipLevels;
+	if (rec.isTex2DArray) {
+		summary->srvDesc.Texture2DArray.MostDetailedMip = rec.mostDetailedMip;
+		summary->srvDesc.Texture2DArray.MipLevels = resolvedMipLevels;
+		summary->srvDesc.Texture2DArray.FirstArraySlice = 0;
+		summary->srvDesc.Texture2DArray.ArraySize = rec.arraySize ? rec.arraySize : resDesc.DepthOrArraySize;
+		summary->srvDesc.Texture2DArray.PlaneSlice = 0;
+		summary->srvDesc.Texture2DArray.ResourceMinLODClamp = 0.0f;
+	} else {
+		summary->srvDesc.Texture2D.MostDetailedMip = rec.mostDetailedMip;
+		summary->srvDesc.Texture2D.MipLevels = resolvedMipLevels;
+	}
+	return true;
+}
+
+bool DX12FindNativeCbv(SIZE_T cpuHandle, DX12DescriptorSummary *summary)
+{
+	if (!cpuHandle || !summary)
+		return false;
+	*summary = {};
+	if (!DX12StageGates::Enabled(DX12StageGates::Gate::NativePaletteViews)) {
+		if (!DX12FindDescriptorSummaryByCpuHandle(cpuHandle, summary))
+			return false;
+		return summary->kind == DescriptorKind::CBV;
+	}
+
+	NativeCbvRecord rec{};
+	bool found = false;
+	{
+		DX12DescriptorHeapShadowUtils::ResolvedHeapSlotRaw slot;
+		if (!DX12DescriptorHeapShadowUtils::ResolveHeapSlotFastRaw(
+				cpuHandle, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, &slot) || !slot.heap)
+			return false;
+
+		found = slot.heap->TryReadNativeCbvLockFree(slot.slot, &rec);
+	}
+	if (!found || !rec.bufferLocation || !rec.sizeInBytes)
+		return false;
+
+	summary->kind = DescriptorKind::CBV;
+	summary->cpuHandle = cpuHandle;
+	summary->gpuVirtualAddress = rec.bufferLocation;
+	summary->viewSize = rec.sizeInBytes;
+	summary->cbvSize = rec.sizeInBytes;
+	summary->bufferViewBytes = rec.sizeInBytes;
+	summary->hasDesc = true;
+	CompleteDescriptorSummaryBufferGpuVaInfo(
+		summary, rec.bufferLocation, rec.sizeInBytes, false);
+	summary->bufferViewOffset = summary->resourceOffset;
+	summary->bufferViewBytes = summary->viewSize ? summary->viewSize : rec.sizeInBytes;
 	return true;
 }
 

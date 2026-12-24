@@ -192,6 +192,13 @@ struct NativeTexture2DSrvRecord
 	UINT8 resMipLevels = 0;
 	D3D12_RESOURCE_FLAGS resFlags = D3D12_RESOURCE_FLAG_NONE;
 	bool hasResourceDims = false;
+	bool isTex2DArray = false;
+};
+
+struct NativeCbvRecord
+{
+	D3D12_GPU_VIRTUAL_ADDRESS bufferLocation = 0;
+	UINT sizeInBytes = 0;
 };
 
 template <>
@@ -215,6 +222,8 @@ public:
 	static constexpr uint8_t kFlagAllowDS = 1u << 3;
 	static constexpr uint8_t kFlagAllowUA = 1u << 4;
 	static constexpr uint8_t kFlagDenySR = 1u << 5;
+	static constexpr uint8_t kFlagIsTex2DArray = 1u << 6;
+	static constexpr uint8_t kFlagIsCbv = 1u << 7;
 	static constexpr D3D12_RESOURCE_FLAGS kPackableResFlags =
 		D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
 		D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
@@ -264,12 +273,21 @@ public:
 	{
 		const DXGI_FORMAT resolvedViewFormat =
 			(desc && desc->Format != DXGI_FORMAT_UNKNOWN) ? desc->Format : resDesc.Format;
-		const UINT rawMostDetailedMip = desc ? desc->Texture2D.MostDetailedMip : 0u;
-		const UINT rawMipLevels = desc ? desc->Texture2D.MipLevels : resDesc.MipLevels;
+		const bool isTex2DArray = desc
+			? (desc->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY)
+			: (resDesc.DepthOrArraySize > 1u);
+		const UINT rawMostDetailedMip = !desc ? 0u :
+			(isTex2DArray ? desc->Texture2DArray.MostDetailedMip : desc->Texture2D.MostDetailedMip);
+		const UINT rawMipLevels = !desc ? resDesc.MipLevels :
+			(isTex2DArray ? desc->Texture2DArray.MipLevels : desc->Texture2D.MipLevels);
+		const UINT rawArraySize = (desc && isTex2DArray &&
+			desc->Texture2DArray.ArraySize && desc->Texture2DArray.ArraySize != UINT_MAX)
+			? desc->Texture2DArray.ArraySize
+			: resDesc.DepthOrArraySize;
 		const bool dimsPackable =
 			resDesc.Width <= 65534ull &&
 			resDesc.Height <= 65534u &&
-			resDesc.DepthOrArraySize <= 65534u &&
+			rawArraySize <= 65534u &&
 			resDesc.MipLevels <= 255u &&
 			rawMostDetailedMip <= 255u &&
 			(rawMipLevels <= 254u || rawMipLevels == UINT_MAX) &&
@@ -283,8 +301,8 @@ public:
 		packed.height = resDesc.Height <= 65534u ? static_cast<UINT16>(resDesc.Height) : 0xFFFFu;
 		packed.viewFormat = static_cast<UINT>(resolvedViewFormat) <= 65534u
 			? static_cast<UINT16>(resolvedViewFormat) : 0xFFFFu;
-		packed.arraySize = resDesc.DepthOrArraySize <= 65534u
-			? static_cast<UINT16>(resDesc.DepthOrArraySize) : 0xFFFFu;
+		packed.arraySize = rawArraySize <= 65534u
+			? static_cast<UINT16>(rawArraySize) : 0xFFFFu;
 		packed.mostDetailedMip = rawMostDetailedMip <= 255u
 			? static_cast<UINT8>(rawMostDetailedMip) : 0xFFu;
 		packed.mipLevels = rawMipLevels <= 254u
@@ -292,6 +310,8 @@ public:
 		packed.resMipLevels = resDesc.MipLevels <= 255u
 			? static_cast<UINT8>(resDesc.MipLevels) : 0xFFu;
 		uint8_t flags = kFlagOccupied;
+		if (isTex2DArray)
+			flags |= kFlagIsTex2DArray;
 		if (dimsPackable) {
 			flags |= kFlagHasResourceDims;
 			if (resDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
@@ -304,6 +324,18 @@ public:
 				flags |= kFlagDenySR;
 		}
 		packed.flagsAndOccupied = flags;
+		return packed;
+	}
+
+	static __forceinline PackedSlot PackFromCbvDesc(
+		const D3D12_CONSTANT_BUFFER_VIEW_DESC &desc)
+	{
+		PackedSlot packed{};
+		packed.resource = nullptr;
+		packed.resourceGeneration = desc.BufferLocation;
+		packed.width = static_cast<UINT16>(desc.SizeInBytes & 0xFFFFu);
+		packed.height = static_cast<UINT16>((desc.SizeInBytes >> 16) & 0xFFFFu);
+		packed.flagsAndOccupied = kFlagOccupied | kFlagIsCbv;
 		return packed;
 	}
 
@@ -364,7 +396,9 @@ public:
 			std::atomic_thread_fence(std::memory_order_acquire);
 			const uint32_t s2 = slot.seq.load(std::memory_order_relaxed);
 			if (s1 == s2) {
-				if (!(flags & kFlagOccupied) || !tmp.resource)
+				if (!(flags & kFlagOccupied))
+					return false;
+				if (!(flags & kFlagIsCbv) && !tmp.resource)
 					return false;
 				*outPacked = tmp;
 				return true;
@@ -380,12 +414,15 @@ public:
 		PackedSlot packed{};
 		if (!ReadSlotPackedLockFree(slot, &packed))
 			return false;
+		if (packed.flagsAndOccupied & kFlagIsCbv)
+			return false;
 		outRec->resource = packed.resource;
 		outRec->resourceGeneration = packed.resourceGeneration;
 		outRec->viewFormat = (packed.viewFormat == 0xFFFFu)
 			? DXGI_FORMAT_UNKNOWN : static_cast<DXGI_FORMAT>(packed.viewFormat);
 		outRec->mostDetailedMip = packed.mostDetailedMip;
 		outRec->mipLevels = (packed.mipLevels == 0xFFu) ? 0xFFFFu : packed.mipLevels;
+		outRec->isTex2DArray = (packed.flagsAndOccupied & kFlagIsTex2DArray) != 0;
 		const bool hasDims = (packed.flagsAndOccupied & kFlagHasResourceDims) != 0;
 		outRec->hasResourceDims = hasDims;
 		if (hasDims) {
@@ -406,11 +443,24 @@ public:
 		} else {
 			outRec->width = 0;
 			outRec->height = 0;
-			outRec->arraySize = 0;
+			outRec->arraySize = (packed.arraySize == 0xFFFFu) ? 0u : packed.arraySize;
 			outRec->resMipLevels = 0;
 			outRec->resFlags = D3D12_RESOURCE_FLAG_NONE;
 		}
 		return true;
+	}
+
+	static __forceinline bool ReadCbvSlotLockFree(const Slot &slot, NativeCbvRecord *outRec)
+	{
+		PackedSlot packed{};
+		if (!ReadSlotPackedLockFree(slot, &packed))
+			return false;
+		if (!(packed.flagsAndOccupied & kFlagIsCbv))
+			return false;
+		outRec->bufferLocation = packed.resourceGeneration;
+		outRec->sizeInBytes = static_cast<UINT>(packed.width) |
+			(static_cast<UINT>(packed.height) << 16);
+		return outRec->bufferLocation != 0 && outRec->sizeInBytes != 0;
 	}
 
 	DX12ChunkedDescriptorStore() = default;
@@ -1095,6 +1145,22 @@ struct DescriptorHeapRecord
 		if (!HasNativeTex2DSrvBit(slot))
 			return false;
 		return TryReadNativeTex2DSrvLockFreeUnchecked(slot, outRec);
+	}
+
+	bool TryReadNativeCbvLockFree(UINT slot, NativeCbvRecord *outRec) const
+	{
+		if (!outRec || !stateLocks || !stateLocks->IsActive() ||
+			!hasNativeTexture2DSrvs.load(std::memory_order_acquire))
+			return false;
+		if (!HasNativeTex2DSrvBit(slot))
+			return false;
+		const auto *chunk = nativeTexture2DSrvs.ChunkForSlot(slot);
+		if (!chunk)
+			return false;
+		const uint32_t off =
+			slot & (DX12ChunkedDescriptorStore<NativeTexture2DSrvRecord>::ChunkSlots - 1);
+		return DX12ChunkedDescriptorStore<NativeTexture2DSrvRecord>::ReadCbvSlotLockFree(
+			chunk->slots[off], outRec);
 	}
 
 	DX12ChunkedDescriptorStore<NativePaletteBufferRecord>::Chunk *EnsureCompactNativePaletteChunk(UINT slot)

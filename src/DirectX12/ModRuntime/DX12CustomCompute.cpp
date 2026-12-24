@@ -9676,7 +9676,7 @@ bool DX12RunCustomCompute(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 	auto *list = static_cast<ID3D12GraphicsCommandList *>(
 		DX12WrapperRuntimeUtils::UnwrapCommandList(commandList));
 	auto *state = DX12CommandListRuntime::GetStatePtrFast(list);
-	if (!state || !state->independentComputeAllowed || state->unknownIndirectRoots ||
+	if (!state || state->inRenderPass || !state->independentComputeAllowed || state->unknownIndirectRoots ||
 		(list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT && list->GetType() != D3D12_COMMAND_LIST_TYPE_COMPUTE)) {
 		DX12_LOG("DX12CustomCompute", "status=recording_state_unavailable,section=%S", spec.section.c_str());
 		return false;

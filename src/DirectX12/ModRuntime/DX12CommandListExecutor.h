@@ -2204,53 +2204,87 @@ public:
 			return false;
 		Microsoft::WRL::ComPtr<ID3D12Resource> backing = snap.resource;
 		UINT64 cbOffset = snap.resourceOffset;
-		if (cbOffset + alignedSize > desc.Width) {
-			// Tail-pad into an upload buffer when the source buffer is shorter than the 256B-aligned CBV window.
-			D3D12_HEAP_PROPERTIES upProps{ D3D12_HEAP_TYPE_UPLOAD };
-			upProps.CreationNodeMask = upProps.VisibleNodeMask = 1;
-			D3D12_RESOURCE_DESC upDesc{};
-			upDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-			upDesc.Width = alignedSize;
-			upDesc.Height = 1;
-			upDesc.DepthOrArraySize = 1;
-			upDesc.MipLevels = 1;
-			upDesc.SampleDesc.Count = 1;
-			upDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-			Microsoft::WRL::ComPtr<ID3D12Resource> padded;
-			if (FAILED(mDevice->CreateCommittedResource(&upProps, D3D12_HEAP_FLAG_NONE, &upDesc,
-					D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&padded))))
-				return false;
-			void *dst = nullptr;
-			const D3D12_RANGE noRead{ 0, 0 };
-			if (FAILED(padded->Map(0, &noRead, &dst)) || !dst)
-				return false;
-			std::memset(dst, 0, alignedSize);
+		const bool needsTailPad = cbOffset + alignedSize > desc.Width;
+		const bool needsStateCopy = !snap.immutableUpload &&
+			(snap.readState & D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER) == 0;
+		if (needsTailPad || needsStateCopy) {
 			const UINT copyBytes = static_cast<UINT>((std::min)(snap.byteWidth, desc.Width - snap.resourceOffset));
-			if (snap.immutableUpload) {
-				if (!DX12ReadImmutableBufferBytes(snap, snap.resourceOffset, copyBytes, dst)) {
-					padded->Unmap(0, nullptr);
-					// Large DEFAULT-heap static buffer sliced at the tail: copy on GPU.
-					D3D12_HEAP_PROPERTIES defProps{ D3D12_HEAP_TYPE_DEFAULT };
-					defProps.CreationNodeMask = defProps.VisibleNodeMask = 1;
-					Microsoft::WRL::ComPtr<ID3D12Resource> defPadded;
-					if (FAILED(mDevice->CreateCommittedResource(&defProps, D3D12_HEAP_FLAG_NONE, &upDesc,
-							D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&defPadded))))
-						return false;
-					auto *nativeList = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(mCommandList));
-					DX12InternalReplayScope replay;
-					nativeList->CopyBufferRegion(defPadded.Get(), 0,
-						DX12WrapperRuntimeUtils::UnwrapResource(snap.resource.Get()), snap.resourceOffset, copyBytes);
-					D3D12_RESOURCE_BARRIER toCbv{};
-					toCbv.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-					toCbv.Transition = { defPadded.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-						D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER };
-					nativeList->ResourceBarrier(1, &toCbv);
-					padded = std::move(defPadded);
-				} else {
-					padded->Unmap(0, nullptr);
-				}
-			} else {
+			bool copiedCpu = false;
+			Microsoft::WRL::ComPtr<ID3D12Resource> padded;
+			if (snap.immutableUpload && needsTailPad) {
+				// Tail-pad into an upload buffer when the static source buffer is shorter than the 256B-aligned CBV window.
+				D3D12_HEAP_PROPERTIES upProps{ D3D12_HEAP_TYPE_UPLOAD };
+				upProps.CreationNodeMask = upProps.VisibleNodeMask = 1;
+				D3D12_RESOURCE_DESC upDesc{};
+				upDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+				upDesc.Width = alignedSize;
+				upDesc.Height = 1;
+				upDesc.DepthOrArraySize = 1;
+				upDesc.MipLevels = 1;
+				upDesc.SampleDesc.Count = 1;
+				upDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+				if (FAILED(mDevice->CreateCommittedResource(&upProps, D3D12_HEAP_FLAG_NONE, &upDesc,
+						D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&padded))))
+					return false;
+				void *dst = nullptr;
+				const D3D12_RANGE noRead{ 0, 0 };
+				if (FAILED(padded->Map(0, &noRead, &dst)) || !dst)
+					return false;
+				std::memset(dst, 0, alignedSize);
+				copiedCpu = DX12ReadImmutableBufferBytes(snap, snap.resourceOffset, copyBytes, dst);
 				padded->Unmap(0, nullptr);
+			}
+			if (!copiedCpu) {
+				// GPU-written (UAV / compute snapshot) or DEFAULT-heap buffer needing CBV state / 256B alignment:
+				// copy on GPU into a dedicated 256B-aligned DEFAULT CBV buffer and restore source state.
+				auto *nativeList = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(mCommandList));
+				auto *st = nativeList ? DX12CommandListRuntime::GetStatePtrFast(nativeList) : nullptr;
+				if (!nativeList || (st && st->inRenderPass))
+					return false;
+				D3D12_HEAP_PROPERTIES defProps{ D3D12_HEAP_TYPE_DEFAULT };
+				defProps.CreationNodeMask = defProps.VisibleNodeMask = 1;
+				D3D12_RESOURCE_DESC defDesc{};
+				defDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+				defDesc.Width = alignedSize;
+				defDesc.Height = 1;
+				defDesc.DepthOrArraySize = 1;
+				defDesc.MipLevels = 1;
+				defDesc.SampleDesc.Count = 1;
+				defDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+				Microsoft::WRL::ComPtr<ID3D12Resource> defPadded;
+				if (FAILED(mDevice->CreateCommittedResource(&defProps, D3D12_HEAP_FLAG_NONE, &defDesc,
+						D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&defPadded))))
+					return false;
+				ID3D12Resource *srcRaw = DX12WrapperRuntimeUtils::UnwrapResource(snap.resource.Get());
+				const D3D12_RESOURCE_STATES srcState = snap.immutableUpload
+					? D3D12_RESOURCE_STATE_GENERIC_READ
+					: snap.readState;
+				const bool transitionSrc = (srcState & D3D12_RESOURCE_STATE_COPY_SOURCE) == 0;
+				DX12InternalReplayScope replay;
+				if (transitionSrc) {
+					D3D12_RESOURCE_BARRIER toCopy{};
+					toCopy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+					toCopy.Transition = { srcRaw, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+						srcState, D3D12_RESOURCE_STATE_COPY_SOURCE };
+					nativeList->ResourceBarrier(1, &toCopy);
+				}
+				if (copyBytes > 0)
+					nativeList->CopyBufferRegion(defPadded.Get(), 0, srcRaw, snap.resourceOffset, copyBytes);
+				D3D12_RESOURCE_BARRIER afterBarriers[2]{};
+				UINT afterCount = 0;
+				afterBarriers[afterCount].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+				afterBarriers[afterCount].Transition = { defPadded.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+					D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER };
+				++afterCount;
+				if (transitionSrc) {
+					afterBarriers[afterCount].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+					afterBarriers[afterCount].Transition = { srcRaw, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+						D3D12_RESOURCE_STATE_COPY_SOURCE, srcState };
+					++afterCount;
+				}
+				nativeList->ResourceBarrier(afterCount, afterBarriers);
+				DX12RetainRecordedPipelineObject(nativeList, st, snap.resource.Get());
+				padded = std::move(defPadded);
 			}
 			backing = std::move(padded);
 			cbOffset = 0;
@@ -2696,7 +2730,17 @@ public:
 			if (!MigotoIniCommandListUtils::EqualsI(ref.name, L"null")) {
 				DX12ComputeBufferSnapshot snap;
 				bool haveSnap = false;
-				if (mComputeSession && !mComputeSession->snapshots.empty()) {
+				if (mComputeSession) {
+					if (const auto *written = DX12FindWrittenComputeBuffer(mComputeSession.get(), ref.name);
+						written && written->view.resource) {
+						snap = written->view;
+						snap.readState = written->state;
+						snap.immutableUpload = false;
+						snap.immutableCpuBytes = nullptr;
+						haveSnap = true;
+					}
+				}
+				if (!haveSnap && mComputeSession && !mComputeSession->snapshots.empty()) {
 					const auto key = MigotoCommandVmUtils::ToLowerFast(ref.name);
 					if (const auto it = mComputeSession->snapshots.find(key); it != mComputeSession->snapshots.end() && it->second.resource) {
 						snap = it->second;
@@ -2707,6 +2751,7 @@ public:
 					if (const auto loaded = EnsureLoadedResourceForPreSkin(mDevice, ref.name); loaded && loaded->resource) {
 						snap.resource = loaded->uavResource ? loaded->uavResource : loaded->resource;
 						snap.byteWidth = loaded->uavResource ? loaded->uavByteWidth : loaded->byteWidth;
+						snap.readState = loaded->uavResource ? loaded->uavState : D3D12_RESOURCE_STATE_GENERIC_READ;
 						snap.immutableUpload = loaded->uavResource == nullptr;
 						snap.immutableCpuBytes = loaded->uavResource ? nullptr : loaded->immutableCpuBytes;
 						haveSnap = true;
@@ -6674,9 +6719,10 @@ public:
 		auto source = Bunny::MigotoCommandListParserText::StripCopyOptions(value, bufCopyFlags);
 		const bool isCopyDesc = Bunny::HasCopyOption(bufCopyFlags, Bunny::ResourceCopyOptionFlags::CopyDesc);
 		const bool explicitCopy = Bunny::HasCopyOption(bufCopyFlags, Bunny::ResourceCopyOptionFlags::Copy) || isCopyDesc;
+		const bool explicitRef = Bunny::HasCopyOption(bufCopyFlags, Bunny::ResourceCopyOptionFlags::Reference);
 		const bool keepOnFailure = Bunny::HasCopyOption(bufCopyFlags, Bunny::ResourceCopyOptionFlags::UnlessNull);
 		const bool noViewCache = Bunny::HasCopyOption(bufCopyFlags, Bunny::ResourceCopyOptionFlags::NoViewCache);
-		if (explicitCopy || MigotoIniCommandListUtils::StartsWithI(source, L"Resource")) {
+		if (explicitCopy || explicitRef || MigotoIniCommandListUtils::StartsWithI(source, L"Resource")) {
 			const auto name = Bunny::IniDocumentText::Trim(action.resource);
 			constexpr std::wstring_view recordingPrefix = L"recording ";
 			const bool recording = MigotoIniCommandListUtils::StartsWithI(source, L"recording ");

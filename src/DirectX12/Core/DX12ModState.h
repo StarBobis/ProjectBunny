@@ -820,6 +820,7 @@ bool DX12FindDescriptorSummaryByCpuHandle(
 	SIZE_T cpuHandle, DX12DescriptorSummary *summary);
 bool DX12FindNativePaletteView(SIZE_T cpuHandle, DX12DescriptorSummary *summary);
 bool DX12FindNativeTexture2DSrv(SIZE_T cpuHandle, DX12DescriptorSummary *summary);
+bool DX12FindNativeCbv(SIZE_T cpuHandle, DX12DescriptorSummary *summary);
 bool DX12FindDescriptorSummaryByCpuHandleLight(
 	SIZE_T cpuHandle, DX12DescriptorSummary *summary);
 void DX12FindDescriptorSummariesByCpuHandle(
