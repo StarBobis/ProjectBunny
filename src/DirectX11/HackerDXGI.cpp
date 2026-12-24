@@ -70,6 +70,98 @@
 #include "McpAgent.h"
 #include "User32Hooks.h"
 #include "SSMTBridge.h"
+#include <atomic>
+#include <mutex>
+#include <vector>
+
+namespace {
+std::mutex gFrameActionOwnerMutex;
+std::weak_ptr<SSMTFrameActionGroup> gFrameActionGroup;
+}
+
+struct SSMTFrameActionTarget
+{
+	HackerDevice *device;
+	HackerContext *context;
+	bool wrapped;
+	bool registered = true; // Protected by gFrameActionOwnerMutex.
+
+	SSMTFrameActionTarget(HackerDevice *device, HackerContext *context, bool wrapped)
+		: device(device), context(context), wrapped(wrapped)
+	{
+		device->AddRef();
+		context->AddRef();
+	}
+	~SSMTFrameActionTarget()
+	{
+		context->Release();
+		device->Release();
+	}
+};
+
+struct SSMTFrameActionGroup
+{
+	std::vector<std::weak_ptr<SSMTFrameActionTarget>> targets;
+	std::shared_ptr<SSMTFrameActionTarget> selected;
+	std::atomic<bool> rendering_owner{false};
+
+	std::shared_ptr<SSMTFrameActionTarget> Acquire(
+		const std::shared_ptr<SSMTFrameActionTarget> &candidate, bool has_commands)
+	{
+		auto current = std::atomic_load_explicit(&selected, std::memory_order_acquire);
+		if (!rendering_owner.load(std::memory_order_acquire)) {
+			std::lock_guard<std::mutex> lock(gFrameActionOwnerMutex);
+			if (!rendering_owner.load(std::memory_order_relaxed)) {
+				auto active = has_commands ? candidate : nullptr;
+				for (const auto &entry : targets) {
+					if (active)
+						break;
+					auto live = entry.lock();
+					if (live && live->registered && live->context->HasFrameCommands())
+						active = live;
+				}
+				if (active && active->registered) {
+					std::atomic_store_explicit(&selected, active, std::memory_order_release);
+					rendering_owner.store(true, std::memory_order_release);
+					LogInfo("SSMT frame actions: rendering device %p, context %p owns global Present commands\n",
+						active->device, active->context);
+				}
+			}
+			return std::atomic_load_explicit(&selected, std::memory_order_acquire);
+		}
+		return current;
+	}
+
+	void Register(const std::shared_ptr<SSMTFrameActionTarget> &target)
+	{
+		targets.push_back(target);
+		auto previous = std::atomic_load_explicit(&selected, std::memory_order_relaxed);
+		if (!rendering_owner.load(std::memory_order_relaxed) && (target->wrapped || !previous))
+			std::atomic_store_explicit(&selected, target, std::memory_order_release);
+	}
+
+	void Unregister(const std::shared_ptr<SSMTFrameActionTarget> &target)
+	{
+		std::lock_guard<std::mutex> lock(gFrameActionOwnerMutex);
+		target->registered = false;
+		auto previous = std::atomic_load_explicit(&selected, std::memory_order_relaxed);
+		if (previous != target)
+			return;
+		std::shared_ptr<SSMTFrameActionTarget> replacement;
+		for (auto it = targets.begin(); it != targets.end();) {
+			auto live = it->lock();
+			if (!live || !live->registered) {
+				it = targets.erase(it);
+				continue;
+			}
+			if (!replacement || live->wrapped)
+				replacement = live;
+			++it;
+		}
+		std::atomic_store_explicit(&selected, replacement, std::memory_order_release);
+		rendering_owner.store(false, std::memory_order_release);
+	}
+};
 #include <mutex>
 #include <wrl/client.h>
 
@@ -164,6 +256,7 @@ HackerSwapChain::HackerSwapChain(IDXGISwapChain1 *pSwapChain, HackerDevice *pDev
 	}
 
 	mHackerDevice->SetHackerSwapChain(this);
+	RegisterFrameActionOwner(true);
 
 	try {
 		// Create Overlay class that will be responsible for drawing any text
@@ -178,6 +271,28 @@ HackerSwapChain::HackerSwapChain(IDXGISwapChain1 *pSwapChain, HackerDevice *pDev
 
 HackerSwapChain::~HackerSwapChain() = default;
 
+void HackerSwapChain::RegisterFrameActionOwner(bool device_was_wrapped)
+{
+	if (!mHackerDevice || !mHackerContext)
+		return;
+	mFrameActionTarget = std::make_shared<SSMTFrameActionTarget>(
+		mHackerDevice, mHackerContext, device_was_wrapped);
+	std::lock_guard<std::mutex> lock(gFrameActionOwnerMutex);
+	mFrameActionGroup = gFrameActionGroup.lock();
+	if (!mFrameActionGroup) {
+		mFrameActionGroup = std::make_shared<SSMTFrameActionGroup>();
+		gFrameActionGroup = mFrameActionGroup;
+	}
+	mFrameActionGroup->Register(mFrameActionTarget);
+}
+
+void HackerSwapChain::DrawFrameOverlay()
+{
+	if (mOverlay && !G->suppress_overlay)
+		mOverlay->DrawOverlay();
+	G->suppress_overlay = false;
+}
+
 IDXGISwapChain1* HackerSwapChain::GetOrigSwapChain1()
 {
 	LogDebug("HackerSwapChain::GetOrigSwapChain returns %p\n", mOrigSwapChain1);
@@ -188,7 +303,7 @@ IDXGISwapChain1* HackerSwapChain::GetOrigSwapChain1()
 // Called at each DXGI::Present() to give us reliable time to execute user
 // input and hunting commands.
 
-void HackerSwapChain::RunFrameActions()
+static void RunFrameActions(HackerDevice *mHackerDevice, HackerContext *mHackerContext)
 {
 	Dx11Diagnostics::OnPresent(G->frame_no);
 	LogDebug("Running frame actions.  Device: %p\n", mHackerDevice);
@@ -261,13 +376,7 @@ void HackerSwapChain::RunFrameActions()
 		}
 	}
 
-	// Draw the on-screen overlay text with hunting and informational
-	// messages, before final Present. We now do this after the shader and
-	// config reloads, so if they have any notices we will see them this
-	// frame (just in case we crash next frame or something).
-	if (mOverlay && !G->suppress_overlay)
-		mOverlay->DrawOverlay();
-	G->suppress_overlay = false;
+	// Overlay drawing is performed per-swapchain via HackerSwapChain::DrawFrameOverlay().
 
 	// This must happen on the same side of the config and shader reloads
 	// to ensure the config reload can't clear messages from the shader
@@ -352,6 +461,9 @@ STDMETHODIMP_(ULONG) HackerSwapChain::Release(THIS)
 
 	if (ulRef <= 0)
 	{
+		if (mFrameActionGroup && mFrameActionTarget)
+			mFrameActionGroup->Unregister(mFrameActionTarget);
+
 		if (mHackerDevice) {
 			if (mHackerDevice->GetHackerSwapChain() == this) {
 				LogInfo("  Clearing mHackerDevice->mHackerSwapChain\n");
@@ -486,6 +598,7 @@ STDMETHODIMP HackerSwapChain::Present(THIS_
 {
 	Profiling::State profiling_state = {0};
 	bool profiling = false;
+	std::shared_ptr<SSMTFrameActionTarget> frame_target;
 
 	LogDebug("HackerSwapChain::Present(%s@%p) called with\n", type_name(this), this);
 	LogDebug("  SyncInterval = %d\n", SyncInterval);
@@ -526,7 +639,13 @@ STDMETHODIMP HackerSwapChain::Present(THIS_
 
 		// Every presented frame, we want to take some CPU time to run our actions,
 		// which enables hunting, and snapshots, and aiming overrides and other inputs
-		RunFrameActions();
+		frame_target = mFrameActionGroup
+			? mFrameActionGroup->Acquire(mFrameActionTarget, mHackerContext->HasFrameCommands())
+			: nullptr;
+		HackerDevice *action_device = frame_target ? frame_target->device : mHackerDevice;
+		HackerContext *action_context = frame_target ? frame_target->context : mHackerContext;
+		RunFrameActions(action_device, action_context);
+		DrawFrameOverlay();
 
 		SSMTBridge::NotifyPresent(
 			mHackerDevice,
@@ -552,7 +671,9 @@ STDMETHODIMP HackerSwapChain::Present(THIS_
 		// Run the post present command list now, which can be used to restore
 		// state changed in the pre-present command list, or to perform some
 		// action at the start of a frame:
-		RunCommandList(mHackerDevice, mHackerContext, &G->post_present_command_list, NULL, true);
+		HackerDevice *post_device = frame_target ? frame_target->device : mHackerDevice;
+		HackerContext *post_context = frame_target ? frame_target->context : mHackerContext;
+		RunCommandList(post_device, post_context, &G->post_present_command_list, NULL, true);
 
 		if (profiling)
 			Profiling::end(&profiling_state, &Profiling::present_overhead);
@@ -823,6 +944,7 @@ STDMETHODIMP HackerSwapChain::Present1(THIS_
 	Profiling::State profiling_state = {0};
 	gLogDebug = true;
 	bool profiling = false;
+	std::shared_ptr<SSMTFrameActionTarget> frame_target;
 
 	LogDebug("HackerSwapChain::Present1(%s@%p) called\n", type_name(this), this);
 	LogDebug("  SyncInterval = %d\n", SyncInterval);
@@ -836,7 +958,13 @@ STDMETHODIMP HackerSwapChain::Present1(THIS_
 
 		// Every presented frame, we want to take some CPU time to run our actions,
 		// which enables hunting, and snapshots, and aiming overrides and other inputs
-		RunFrameActions();
+		frame_target = mFrameActionGroup
+			? mFrameActionGroup->Acquire(mFrameActionTarget, mHackerContext->HasFrameCommands())
+			: nullptr;
+		HackerDevice *action_device = frame_target ? frame_target->device : mHackerDevice;
+		HackerContext *action_context = frame_target ? frame_target->context : mHackerContext;
+		RunFrameActions(action_device, action_context);
+		DrawFrameOverlay();
 
 		SSMTBridge::NotifyPresent(
 			mHackerDevice,
@@ -862,7 +990,9 @@ STDMETHODIMP HackerSwapChain::Present1(THIS_
 		// Run the post present command list now, which can be used to restore
 		// state changed in the pre-present command list, or to perform some
 		// action at the start of a frame:
-		RunCommandList(mHackerDevice, mHackerContext, &G->post_present_command_list, NULL, true);
+		HackerDevice *post_device = frame_target ? frame_target->device : mHackerDevice;
+		HackerContext *post_context = frame_target ? frame_target->context : mHackerContext;
+		RunCommandList(post_device, post_context, &G->post_present_command_list, NULL, true);
 
 		if (profiling)
 			Profiling::end(&profiling_state, &Profiling::present_overhead);

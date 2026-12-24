@@ -2,6 +2,7 @@
 
 #include <d3d11_4.h>
 #include <INITGUID.h>
+#include <atomic>
 #include <mutex>
 #include <set>
 #include <wrl/client.h>
@@ -147,6 +148,7 @@ private:
 	ID3D11DeviceContext3 *mExtendedContext3 = nullptr;
 	ID3D11DeviceContext4 *mExtendedContext4 = nullptr;
 	HackerDevice *mHackerDevice;
+	uint64_t mBoundIniParamsGeneration = 0;
 	std::atomic<uint64_t> draw_override_binding_version{1};
 	std::atomic<DWORD> draw_override_binding_thread{0};
 	std::atomic<bool> draw_override_tracking_lost{false};
@@ -188,6 +190,12 @@ private:
     TextureUploadTracker mTextureUploads;
 	unsigned draw_number = 0;
 	unsigned dispatch_number = 0;
+	unsigned command_list_number = 0;
+	std::atomic<bool> mHasFrameCommands{false};
+	void MarkFrameCommands() {
+		if (!mHasFrameCommands.load(std::memory_order_relaxed))
+			mHasFrameCommands.store(true, std::memory_order_release);
+	}
 	FlatHashMap<UINT, ID3D11Buffer*> mReadbackBuffers{64};
 
 	// These private methods are utility routines for HackerContext.
@@ -300,6 +308,7 @@ public:
 	HackerDevice* GetHackerDevice();
 	void Bind3DMigotoResources();
 	void InitIniParams();
+	void EnsureIniParams();
 	ID3D11DeviceContext1* GetPossiblyHookedOrigContext1();
 	ID3D11DeviceContext1* GetPassThroughOrigContext1();
 	void HookContext();
@@ -325,7 +334,12 @@ public:
 	// follow the original context's single-threaded access requirements.
 	unsigned GetDrawNumber() const { return draw_number; }
 	unsigned GetDispatchNumber() const { return dispatch_number; }
-	void ResetCallCounters() { draw_number = 0; dispatch_number = 0; AdvanceTextureMatchCall(); }
+	bool HasFrameCommands() const { return mHasFrameCommands.load(std::memory_order_acquire); }
+	void ResetCallCounters() {
+		draw_number = 0; dispatch_number = 0; command_list_number = 0;
+		mHasFrameCommands.store(false, std::memory_order_release);
+		AdvanceTextureMatchCall();
+	}
     uint64_t GetTextureMatchCall() const { return textureMatchCall; }
     void AdvanceTextureMatchCall() { textureOverrideCache.Clear(); ++textureMatchCall; }
     TextureOverrideCache& GetTextureOverrideCache() { return textureOverrideCache; }

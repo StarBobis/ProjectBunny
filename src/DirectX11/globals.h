@@ -413,6 +413,8 @@ struct Globals
 	std::vector<DirectX::XMFLOAT4> iniParams;
 	int iniParamsReserved;
 	int IniParamsReg;
+	// Multi-device IniParams generation counter for lazy cross-device sync.
+	uint64_t iniParamsGeneration = 1;
 
 	ResolutionInfo mResolutionInfo;
 	CommandList present_command_list;

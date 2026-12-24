@@ -1,6 +1,7 @@
 #pragma once
 
 #include <dxgi1_5.h>
+#include <memory>
 
 #include "HackerDevice.h"
 #include "HackerContext.h"
@@ -13,6 +14,8 @@
 class HackerDevice;
 class HackerContext;
 class Overlay;
+struct SSMTFrameActionTarget;
+struct SSMTFrameActionGroup;
 
 
 void InstallSetWindowPosHook();
@@ -22,6 +25,8 @@ class HackerSwapChain : public IDXGISwapChain4
 {
 protected:
 	IDXGISwapChain1 *mOrigSwapChain1;
+	std::shared_ptr<SSMTFrameActionGroup> mFrameActionGroup;
+	std::shared_ptr<SSMTFrameActionTarget> mFrameActionTarget;
 	HackerDevice *mHackerDevice;
 	HackerContext *mHackerContext;
 
@@ -30,7 +35,8 @@ public:
 	virtual ~HackerSwapChain();
 	
 	IDXGISwapChain1* GetOrigSwapChain1();
-	void RunFrameActions();
+	void DrawFrameOverlay();
+	void RegisterFrameActionOwner(bool device_was_wrapped);
 	Overlay *mOverlay;
 
 

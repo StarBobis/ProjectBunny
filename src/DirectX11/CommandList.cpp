@@ -405,6 +405,8 @@ static void RunCommandListComplete(HackerDevice *mHackerDevice,
 	if (resolved->commands.empty() && G->ModRuntimeOptimizationsEnabled())
 		return;
 
+	if (mHackerContext)
+		mHackerContext->EnsureIniParams();
 	CommandListState state;
 	state.mHackerDevice = mHackerDevice;
 	state.mHackerContext = mHackerContext;

@@ -460,6 +460,92 @@ void test_dx11_extended_interop_and_swapchain_getdevice()
     FreeLibrary(d3d11Mod);
 }
 
+void test_dx11_multi_device_iniparams_and_frame_commands()
+{
+    using Microsoft::WRL::ComPtr;
+    HMODULE d3d11Mod = LoadLibraryW(L"d3d11.dll");
+    check(d3d11Mod != nullptr, "load system d3d11.dll for multi-device test");
+    auto createDevice = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(
+        GetProcAddress(d3d11Mod, "D3D11CreateDevice"));
+    check(createDevice != nullptr, "resolve D3D11CreateDevice for multi-device test");
+
+    auto makeWarpPair = [&](ComPtr<ID3D11Device1>& outNativeDev, ComPtr<ID3D11DeviceContext1>& outNativeCtx,
+                            ComPtr<ID3D11Device>& outWrappedDev, ComPtr<ID3D11DeviceContext>& outWrappedCtx,
+                            HackerDevice*& outHackerDev, HackerContext*& outHackerCtx) {
+        ComPtr<ID3D11Device> rawDev;
+        ComPtr<ID3D11DeviceContext> rawCtx;
+        D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+        HRESULT hr = createDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
+            D3D11_SDK_VERSION, &rawDev, &fl, &rawCtx);
+        check(SUCCEEDED(hr) && rawDev && rawCtx, "create WARP device for multi-device test");
+        check(SUCCEEDED(rawDev.As(&outNativeDev)) && SUCCEEDED(rawCtx.As(&outNativeCtx)),
+            "query ID3D11Device1/Context1 for multi-device test");
+        outHackerDev = new HackerDevice(outNativeDev.Get(), outNativeCtx.Get());
+        outHackerCtx = new HackerContext(outNativeDev.Get(), outNativeCtx.Get());
+        outHackerDev->SetHackerContext(outHackerCtx);
+        outHackerCtx->SetHackerDevice(outHackerDev);
+        outWrappedDev.Attach(outHackerDev);
+        outWrappedCtx.Attach(outHackerCtx);
+    };
+
+    ComPtr<ID3D11Device1> nativeDevA, nativeDevB;
+    ComPtr<ID3D11DeviceContext1> nativeCtxA, nativeCtxB;
+    ComPtr<ID3D11Device> wrappedDevA, wrappedDevB;
+    ComPtr<ID3D11DeviceContext> wrappedCtxA, wrappedCtxB;
+    HackerDevice *devA = nullptr, *devB = nullptr;
+    HackerContext *ctxA = nullptr, *ctxB = nullptr;
+    makeWarpPair(nativeDevA, nativeCtxA, wrappedDevA, wrappedCtxA, devA, ctxA);
+    makeWarpPair(nativeDevB, nativeCtxB, wrappedDevB, wrappedCtxB, devB, ctxB);
+
+    const auto prevIniParams = G->iniParams;
+    const int prevReserved = G->iniParamsReserved;
+    const int prevReg = G->IniParamsReg;
+    const uint64_t prevGen = G->iniParamsGeneration;
+
+    G->IniParamsReg = 120;
+    G->iniParamsReserved = 4;
+    G->iniParams.assign(4, DirectX::XMFLOAT4(1.0f, 2.0f, 3.0f, 4.0f));
+    ++G->iniParamsGeneration;
+
+    // Simulate reload completing on device A only
+    devA->CreateIniParamResources();
+    ctxA->Bind3DMigotoResources();
+    check(devA->mIniParamsGeneration == G->iniParamsGeneration && devA->mIniResourceView != nullptr,
+        "device A synchronized IniParams generation");
+    check(devB->mIniParamsGeneration != G->iniParamsGeneration && devB->mIniResourceView == nullptr,
+        "device B initially has stale IniParams generation");
+
+    // Lazy sync on device B context
+    ctxB->EnsureIniParams();
+    check(devB->mIniParamsGeneration == G->iniParamsGeneration && devB->mIniResourceView != nullptr,
+        "EnsureIniParams lazily creates IniParams resources on secondary device");
+    ComPtr<ID3D11ShaderResourceView> boundSrv;
+    nativeCtxB->PSGetShaderResources(G->IniParamsReg, 1, &boundSrv);
+    check(boundSrv.Get() == devB->mIniResourceView,
+        "EnsureIniParams binds secondary device IniParams SRV to pipeline");
+
+    // Frame command tracking for multi-swapchain ownership
+    ctxB->ResetCallCounters();
+    check(!ctxB->HasFrameCommands(), "HasFrameCommands starts false after reset");
+    ctxB->Draw(3, 0);
+    check(ctxB->HasFrameCommands(), "HasFrameCommands becomes true after Draw");
+    ctxB->ResetCallCounters();
+    check(!ctxB->HasFrameCommands(), "HasFrameCommands resets to false");
+
+    // Restore globals cleanly
+    G->iniParams = prevIniParams;
+    G->iniParamsReserved = prevReserved;
+    G->IniParamsReg = prevReg;
+    G->iniParamsGeneration = prevGen;
+
+    boundSrv.Reset();
+    wrappedCtxB.Reset();
+    wrappedDevB.Reset();
+    wrappedCtxA.Reset();
+    wrappedDevA.Reset();
+    FreeLibrary(d3d11Mod);
+}
+
 } // namespace
 
 void test_dx11_ssmt_integration_regression()
@@ -469,5 +555,6 @@ void test_dx11_ssmt_integration_regression()
     test_hidden_immutable_root_and_junction(fixture.dir);
     test_ssmt_bridge_safe_without_host();
     test_dx11_extended_interop_and_swapchain_getdevice();
-    std::puts("PASS: DX11 SSMT integration (backup-merged persistence, cross-process lock, hidden junction root, bridge, D3D11.5/DXGI1.5 interop)");
+    test_dx11_multi_device_iniparams_and_frame_commands();
+    std::puts("PASS: DX11 SSMT integration (backup-merged persistence, cross-process lock, hidden junction root, bridge, D3D11.5/DXGI1.5 interop, multi-device IniParams & frame commands)");
 }

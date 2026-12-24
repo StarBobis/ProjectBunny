@@ -974,6 +974,7 @@ void HackerContext::BeforeDraw(DrawContext &data)
 {
 	SlotCacheRunScope cache_scope(mOrigContext1, &data.slot_cache);
 	AdvanceTextureMatchCall();
+	MarkFrameCommands();
 	draw_number++;
 
 	if (!G->auto_check_texture_slots.empty()) {
@@ -1150,6 +1151,7 @@ void HackerContext::BeforeDraw(DrawContext &data)
 	if (!G->fix_enabled)
 		goto out_profile;
 
+	EnsureIniParams();
 	DeferredShaderReplacementBeforeDraw();
 
 	// Override settings?
@@ -1992,6 +1994,7 @@ bool HackerContext::BeforeDispatch(DispatchContext *context)
 {
 	SlotCacheRunScope cache_scope(mOrigContext1, &context->slot_cache);
 	AdvanceTextureMatchCall();
+	MarkFrameCommands();
 	dispatch_number++;
 
 	if (!G->auto_check_texture_slots.empty()) {
@@ -2013,6 +2016,7 @@ bool HackerContext::BeforeDispatch(DispatchContext *context)
 	if (!G->fix_enabled)
 		return true;
 
+	EnsureIniParams();
 	DeferredShaderReplacementBeforeDispatch();
 
 	// Override settings?
@@ -2481,6 +2485,8 @@ STDMETHODIMP_(void) HackerContext::ExecuteCommandList(THIS_
 		if (Dx11Mcp::Provenance::Armed.load(std::memory_order_relaxed))
 			Dx11Mcp::Provenance::Execute(this, pCommandList);
 		mOrigContext1->ExecuteCommandList(pCommandList, RestoreContextState);
+		MarkFrameCommands();
+		command_list_number++;
 		if (!RestoreContextState && pCommandList)
 			ResetTrackedShaders();
         mTextureUploads.Execute(mOrigContext1, pCommandList);
@@ -3249,7 +3255,7 @@ void HackerContext::BindResources()
 	}
 
 	// Set constants from ini file if they exist
-	if (mHackerDevice->mIniResourceView && G->IniParamsReg >= 0) {
+	if (G->IniParamsReg >= 0) {
 		LogDebug("  adding ini constants as texture to shader resources in slot %i.\n", G->IniParamsReg);
 
 		(mOrigContext1->*OrigSetShaderResources)(G->IniParamsReg, 1, &mHackerDevice->mIniResourceView);
@@ -3276,6 +3282,20 @@ void HackerContext::Bind3DMigotoResources()
 	BindResources<&ID3D11DeviceContext::GSSetShaderResources>();
 	BindResources<&ID3D11DeviceContext::PSSetShaderResources>();
 	BindResources<&ID3D11DeviceContext::CSSetShaderResources>();
+	if (mHackerDevice)
+		mBoundIniParamsGeneration = mHackerDevice->mIniParamsGeneration;
+}
+
+void HackerContext::EnsureIniParams()
+{
+	if (!mHackerDevice || mBoundIniParamsGeneration == G->iniParamsGeneration)
+		return;
+
+	CriticalSectionGuard(&G->mCriticalSection);
+	if (mHackerDevice->mIniParamsGeneration != G->iniParamsGeneration)
+		mHackerDevice->CreateIniParamResources();
+	if (mBoundIniParamsGeneration != mHackerDevice->mIniParamsGeneration)
+		Bind3DMigotoResources();
 }
 
 void HackerContext::InitIniParams()
