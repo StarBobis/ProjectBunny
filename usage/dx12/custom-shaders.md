@@ -47,6 +47,7 @@ draw = 3, 0
 | `scope` | `caller`（沿用调用者 VS/输入布局/根签名）或 `inline`（在当前游戏命令列表上内联执行自定义全屏/合成或索引绘制，完整支持 `IniParams`、CBV/UAV、多 RTV+DSV、`stencil_ref`、`DrawIndexedInstanced` 与 `rasterizer_disable_scissor`，并自动恢复调用者状态） |
 | `defer` | 设为 `end_render_pass` 时将绘制延迟至当前渲染通道结束前刷出（兼容 `OMSetRenderTargets` 与原生 `BeginRenderPass`/`EndRenderPass` 通道） |
 | `root_const[0]`–`root_const[3]` | 为 `scope = inline` 着色器 `cbuffer : register(b0)` 传递最多 4 个运行时浮点根常量（同 `root_const0`–`root_const3`） |
+| `cache_on_iniparams` | 对自定义计算或独立 Present 烘焙通道启用基于 `IniParams` 与输入资源内容世代的结果缓存：填 `1`/`on`/`auto`/`all` 监视全部非零 `IniParams` 前缀，或填逗号/空格分隔的寄存器区间（如 `88-115`、`0-3, 88-115`）；命中且输入与派发/绘制签名未变化时跳过重复 GPU 烘焙 |
 | `alpha_to_coverage` | 多重采样目标使用像素着色器输出的 alpha 生成采样覆盖掩码。支持 `on`、`off` 及加载时求值的布尔表达式 |
 | `sample_mask` | 用十六进制掩码指定可写的采样，`0x` 前缀可省略。例如在 4× MSAA 下，`A` 开放采样 1 和 3，`12` 只开放采样 1 |
 | `fill` | `solid`、`wireframe`，也接受 `D3D11_FILL_SOLID`、`D3D11_FILL_WIREFRAME` |

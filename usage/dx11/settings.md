@@ -31,12 +31,13 @@ XXMI Launcher 不采用模板中所有传统 Loader 参数；用启动器自己�
 | `additional_foreground_window` | 启用前台检查时额外允许接收热键的完整窗口标题（区分大小写） |
 | `mcp_enabled` | 默认 `0`；设为 `1` 开启本机 DX11 MCP 接口（见[MCP 自动化与定点抓取](./mcp)） |
 | `hook` | 原生接口钩子策略 |
-| `allow_check_interface/allow_create_device/allow_platform_update` | 接口与设备兼容开关 |
+| `allow_check_interface/allow_create_device/allow_platform_update` | 接口与设备兼容开关；开启 `allow_platform_update` 时完整包装 `ID3D11Device2`–`5`、`ID3D11DeviceContext2`–`4` 与 `IDXGISwapChain2`–`4`，并支持多设备 `IniParams` 惰性同步 |
+| `skip_swapchain_wrap` | 默认 `0`；设为 `1` 时对 DXGI 交换链创建自动解包底层设备并透传原始交换链，用于兼容外部 ReShade/合成代理层 |
 | `settings_auto_save_interval` | 持久值自动保存间隔，秒 |
 | `clear_unknown_settings` | 清理未知持久设置 |
 | `force_detect_color_space` | PNG 额外 sRGB 元数据检测 |
 
-初始化和 hook 设置需按游戏适配要求调整，通常需要重启。不要一次修改多个兼容开关来试错。
+初始化和 hook 设置需按游戏适配要求调整，通常需要重启。不要一次修改多个兼容开关来试错。若需通过宿主在最终 Present 路径托管 ReShade（无需 ReShade 再次挂载图形钩子），可由启动器设置环境变量 `GIMI_HOSTED_RESHADE_DLL` 与 `GIMI_HOSTED_RESHADE_CONFIG`。
 
 ## Device
 

@@ -281,6 +281,33 @@ Write-Host "===== Publishing $tag to $releaseRepoUrl =====" -ForegroundColor Cya
 # the version never requires touching this switch.
 $releaseBody = "ProjectBunny $tag - DirectX 11 + DirectX 12, Release x64."
 switch ($tag) {
+    'v1.3.47' {
+        $releaseBody = @'
+## DX12 Native 2.0 原语与 2D UI 贴图包支持 + DX11/DX12 SSMT4 全栈集成（PR #31 / #32）
+
+审核、修复并合并 PR #31 与 PR #32，覆盖 DX12 Native 2.0 烘焙缓存 / 图形缓冲与 `Texture2DArray` 替换 / 2D UI 延迟贴图重写 / Win11 交换链兼容 / 挂钟显存 LRU，以及 DX11/DX12 的 SSMT4 管理器集成与扩展 D3D11.5/DXGI1.5 包装：
+
+- **DX12 Native 2.0 原语、2D UI 与显存管理（PR #31）**：
+  - 新增 `[CustomShader*]` 的 `cache_on_iniparams` 烘焙结果缓存（支持 `auto`/`1` 及寄存器区间如 `88-115`，结合资源内容世代跳过未变化的重复计算/Present 烘焙）。
+  - 新增 `[TextureOverride*]` 的 `match_cs_bone_count` 按骨骼数量筛选 PreSkin 派发；图形直绑与命令执行补齐 `Buffer`/`StructuredBuffer`/`ByteAddressBuffer` SRV 与 `Texture2DArray`（切片 0）替换，并支持非镜像模式下的 `Texture2DArray`/CBV 快照追踪。
+  - 新增异步静态贴图哈希完成后的延迟 CPU SRV 描述符补写与多条带读回，改善 2D UI 贴图包命中；补齐 Win11 交换链代理兼容与主线程无阻塞崩溃转储卸载。
+  - 显存 LRU 回收升级为挂钟 60 秒常态空闲淘汰与 2.5 GiB 软上限（显存压力下维持 300 帧阈值），新增 MCP 管道命令 `MOD_KEYS_LOCK` 用于实时锁定/解锁 Mod 按键。
+- **SSMT4 支持与 DX11 现代接口扩展（PR #32）**：
+  - DX11 与 DX12 统一接入跨进程加锁（`Local\SSMT.UserSettings.v1.<sha256>`）、原地合并且写入 `.ssmt-backup-<sha256>` 备份的持久化引擎（`SSMTPersistentSettings`），并静态导出 `SSMT_ModLibraryCapabilitiesV1` 能力声明与 `SSMTBridge` PluginHost 桥接。
+  - DX11 补齐 `ID3D11Device2`–`5`、`ID3D11DeviceContext2`–`4`、`IDXGISwapChain2`–`4` 包装、`HackerSwapChain::GetDevice` 包装返回、vtable 安全帧分析、未跟踪设备懒包装、`[System] skip_swapchain_wrap`、私有直通互操作 IID、多设备 `IniParams` 惰性同步、多交换链帧动作归属、托管 ReShade（`GIMI_HOSTED_RESHADE_DLL` / `GIMI_HOSTED_RESHADE_CONFIG`）及 `[Hunting] overlay_language`（`auto`/`zh-CN`/`en`）叠字本地化。
+
+## 审核修复与加固
+
+- **PR #31 修复**：修复 `DeviceWrapper::CreateConstantBufferView` 在开启 `NativePaletteViews` 且关闭镜像时遗漏 `RecordCreatedConstantBufferView` 导致 CBV 槽位被丢弃的问题；钳位 `Texture2DArray` `MipLevels == UINT_MAX` 并跳过 `FirstArraySlice > 0` 错误切片打包；补齐延迟静态贴图 SRV 条目在槽位覆写/拷贝/描述符堆销毁与清理时的全路径失效及活动堆校验；修复 `CaptureTexture` 拷贝失败时推入未初始化条目的问题并将条带页析构移出锁外；引入单调资源内容世代与销毁/LRU 淘汰清理消除烘焙缓存 ABA 误命中与内存泄漏，完善烘焙签名字段并保护 `UPLOAD` 堆 CBV 覆盖状态转换与非法 `cache_on_iniparams` 区间拒绝；消除 `DX12CrashReport` 竞态与函数内局部 `struct` 定义；注册 `dx12_h7_59_native_primitives_p1_to_p5` 及 `dx12_custom_compute_commands` 资源锁。
+- **PR #32 修复**：修复 `SSMTOverlayText` 中 `> Cleared %u unknown user settings from %ls\n` 中文译文 `%ls`/`%u` 占位符倒置导致的解引用崩溃（并加空格式保护、4096 宽字符缓冲与自动占位符校验回归）；将 `G->iniParamsGeneration` 改为原子计数，初始化 `Globals::IniParamsReg = -1` 并追踪 `HackerContext::mBoundIniParamsReg`，防止无 `IniParams` 时覆写游戏 `t0` 等无关槽位；修复多交换链 `SSMTFrameActionGroup` 注册抢占与跨线程误调其他已呈现交换链上下文的问题，确保 `Dx11Mcp::OnPresent` 始终归属当前呈现交换链；修复托管 ReShade 在 `ResizeBuffers` 时重复 `LoadLibraryW` 泄漏与交换链释放清理；修复 `skip_swapchain_wrap` 4 条路径未解包 `HackerDevice`、以及 `CreateDeferredContext2/3` 空指针验证与 `DEFERRED_CONTEXTS` 钩子遗漏；优化 `SSMTPersistentSettings::Save` 在内容无变化时先比对再跳过冗余备份，并为 DX12 持久化后端透传 `pruneUnlistedConstants`；修复集成回归测试中 `makeWarpPair` 缺少 `AddRef()` 导致的 COM 双重释放崩溃。
+- **文档更新**：同步更新 VitePress 2 使用文档（DX12 `cache_on_iniparams`、`match_cs_bone_count`、图形缓冲与 `Texture2DArray` 直绑、挂钟 LRU 60s/2.5 GiB、`MOD_KEYS_LOCK`，及 DX11 `overlay_language`、`skip_swapchain_wrap`、D3D11.5/DXGI1.5 与 SSMT4 加锁备份持久化）。
+
+## 验证
+
+- DX11 Release x64 C++17 与 DX12 Release x64 C++20 全量构建通过；全套 CTest **156/156** 通过（DX11 **20/20** + DX12 **136/136**，含 WARP + D3D12 Debug Layer 0 报错及全部新增 Native 2.0 与 SSMT 回归），DX11 上游检查无新增提交，VitePress 2 文档构建通过。
+- 目标游戏与真实硬件显卡/外接 ReShade/SSMT4 宿主下的实机兼容性、帧率与多 Mod 组合尚待目标环境实测验证。
+'@
+    }
     'v1.3.46' {
         $releaseBody = @'
 ## DX12 显存管理、PreSkin 身份隔离与全链路 CPU 热路径优化（PR #28 / #29 / #30）

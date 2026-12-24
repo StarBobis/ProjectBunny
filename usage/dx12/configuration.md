@@ -112,7 +112,7 @@ additional_foreground_window = My Controller
 | --- | --- | --- |
 | `proxy_d3d12` | 空（默认 `System32\d3d12.dll`，需重启） | 自定义代理链下游 `d3d12` DLL 路径（支持相对 DLL 目录、绝对路径或按 `SearchPathW` 系统搜索），带自加载递归保护并在失败时自动回退至 `System32\d3d12.dll` |
 | `load_library_redirect` | `2`（启用 `proxy_d3d12` 时自动为 `0`） | 拦截 `LoadLibraryExW` 对 `System32\d3d12.dll` 绝对路径的加载并重定向到本机代理 `d3d12.dll`（`0` 关闭、`1` 延迟启用、`2` 启动即安装；支持 `SUPPRESS_3DMIGOTO_REDIRECT` 单次线程级抑制与 `original_d3d12.dll` 绕过） |
-| `clear_unknown_settings` | `1`（模板显式设为 `0`） | `0` 保留未加载 Mod 的已保存变量；`1` 在连续两次显式重载观察到相同未知项后清理 |
+| `clear_unknown_settings` | `1`（模板显式设为 `0`） | `0` 保留未加载 Mod 的已保存变量；`1` 在连续两次显式重载观察到相同未知项后清理。用户设置写回采用与 DX11 共用的 SSMT 跨进程加锁原地合并与 `.ssmt-backup-<sha256>` 内容寻址备份机制 |
 | `settings_auto_save_interval` | `60` | 持久设置自动保存间隔（秒）；负值禁用周期自动保存（正常退出经 `atexit` 安全刷盘，不在 `DLL_PROCESS_DETACH` 持加载器锁执行文件 I/O） |
 | `screen_width` / `screen_height` | 自动探测（无效范围回退 `1920`/`1080`） | 窗口/后备缓冲尺寸无效时的 `window_width`/`window_height` 回退值（有效范围 `640..15360` / `480..8640`） |
 | `dll_initialization_delay` | `0`（需重启） | 启动初始化延迟毫秒数 |

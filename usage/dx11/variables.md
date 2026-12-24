@@ -36,7 +36,7 @@ y1 = 0.5
 
 ## 保存、恢复与清理
 
-`persist` 值写入 `[Include] user_config`，默认 `d3dx_user.ini`。重载、自动保存等安全时机会保存设置。
+`persist` 值写入 `[Include] user_config`，默认 `d3dx_user.ini`。重载、自动保存等安全时机会保存设置。写回采用 SSMT4 兼容的跨进程命名互斥锁（`Local\SSMT.UserSettings.v1.<sha256>`）与原地合并机制：仅更新 `[Constants]` 中活跃持久键，保留注释、其他节、UTF-8 BOM 与换行风格，并在修改或重置前写入内容寻址备份 `*.ssmt-backup-<sha256>`；DLL 同时静态导出 `SSMT_ModLibraryCapabilitiesV1` 供外部管理器无执行探测能力位。
 
 ```ini
 [System]

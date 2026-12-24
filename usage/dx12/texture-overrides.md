@@ -41,7 +41,7 @@ drawindexed = 300, 0, 0
 
 数值匹配支持比较形式。资源 Hash 匹配范围过宽时，先加 draw 条件，不用碰运气的目录排序解决。
 
-使用 `match_indexed_draw` 时，需指定非零 `hash`、精确的 `match_first_index` 和非零的 `match_index_count`。可以额外限制实例数。若只需要替换贴图（例如仅写 `ps-tN = Resource...`），无需写 `handling = skip` 或显式 `drawindexed`，运行时会直接在保留原始绘制的前提下应用贴图 SRV 替换。着色器资源布局可用于选择贴图绑法。配合 `gpu_draw_gate` 时，贴图直绑准备失败会沿用游戏贴图，几何仍由 GPU 判定。
+使用 `match_indexed_draw` 时，需指定非零 `hash`、精确的 `match_first_index` 和非零的 `match_index_count`。可以额外限制实例数。若只需要替换贴图（例如仅写 `ps-tN = Resource...`），无需写 `handling = skip` 或显式 `drawindexed`，运行时会直接在保留原始绘制的前提下应用贴图、二维纹理数组（`Texture2DArray` 起始切片 0）或图形缓冲区 SRV（`Buffer` / `StructuredBuffer` / `ByteAddressBuffer`）替换；对异步读回完成后才出哈希的静态贴图（如 2D UI 贴图包），运行时会在哈希就绪后自动补写对应的 CPU SRV 描述符。着色器资源布局可用于选择贴图绑法。配合 `gpu_draw_gate` 时，贴图直绑准备失败会沿用游戏贴图，几何仍由 GPU 判定。
 
 ### 在命令列表中查询匹配
 
@@ -121,6 +121,7 @@ GPU 蒙皮相关路径还接受：
 | --- | --- |
 | `cs_hash` | 限定计算着色器 |
 | `match_cs_tN_hash` 或 `match_srvN_hash` | 计算输入资源 Hash |
+| `match_cs_bone_count` | 按原生骨骼调色板 SRV 元素的骨骼数量筛选 PreSkin 派发（支持数值比较表达式） |
 | `cs-tN` 或 `srvN` | 对应计算输入资源 |
 | `match_uav_bytes` | 计算输出匹配相关字段 |
 | `original_vertex_count_offset` | 顶点数在 CBV 内的字节偏移，多个偏移用逗号分隔 |

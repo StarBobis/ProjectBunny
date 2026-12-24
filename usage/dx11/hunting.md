@@ -9,9 +9,10 @@ Hunting 用于查找影响目标画面的着色器或缓冲区。以下按键以
 ```ini
 [Hunting]
 hunting = 2
+overlay_language = auto
 ```
 
-按 F10，再按**小键盘 0**打开定位面板。`hunting = 0` 时无法用此键开启；`1` 为直接启用，`2` 为待命。
+按 F10，再按**小键盘 0**打开定位面板。`hunting = 0` 时无法用此键开启；`1` 为直接启用，`2` 为待命。`overlay_language` 控制 Hunting 与状态提示叠字语言：支持 `auto`（默认，跟随系统界面语言）、`zh-CN`（中文）与 `en`（英文）。
 
 ## 查找目标
 
