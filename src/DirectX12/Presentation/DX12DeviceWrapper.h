@@ -283,6 +283,7 @@ class DeviceWrapper
 			RegisterWrapperPointer(static_cast<ID3D12Device12*>(this));
 			RegisterWrapperPointer(static_cast<ID3D12Device13*>(this));
 			RegisterWrapperPointer(static_cast<ID3D12Device14*>(this));
+			AttachSelfSentinel(static_cast<ID3D12Object*>(device));
 			DX12_LOG("DX12Wrapper",
 				"kind=device,stage=create,wrapper=%p,object=%p",
 				this, device);
@@ -406,6 +407,14 @@ class DeviceWrapper
 			if (!ppvObject)
 				return E_POINTER;
 			*ppvObject = nullptr;
+
+			if (IsEqualIID(riid, IID_GimiPassThroughDevice) || IsEqualIID(riid, IID_DX12PassThroughObject)) {
+				if (!mDevice)
+					return E_NOINTERFACE;
+				mDevice->AddRef();
+				*ppvObject = mDevice;
+				return S_OK;
+			}
 
 			if (IsEqualIID(riid, __uuidof(IUnknown)) || IsD3D12DeviceIid(riid) || IsEqualIID(riid, __uuidof(ID3D12Object))) {
 				if (!IsEqualIID(riid, __uuidof(IUnknown)) && !DoesObjectSupportIid(mDevice, riid))

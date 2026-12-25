@@ -807,6 +807,11 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 
 		HRESULT STDMETHODCALLTYPE CreateSwapChain(IUnknown *pDevice, DXGI_SWAP_CHAIN_DESC *pDesc, IDXGISwapChain **ppSwapChain) override
 		{
+			if (DX12DeviceConfig::SkipSwapChainWrap()) {
+				DX12_LOG("DX12SwapChainCreate", "api=CreateSwapChain,mode=skip_swapchain_wrap");
+				DXGIHookState::NativeSwapChainBypassScope bypass;
+				return mFactory->CreateSwapChain(DX12Wrapper::Unwrap(pDevice), pDesc, ppSwapChain);
+			}
 			DXGI_SWAP_CHAIN_DESC localDesc{};
 			DXGI_SWAP_CHAIN_DESC *activeDesc = pDesc;
 			bool upscalingRequested = false;
@@ -923,6 +928,18 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 				pDesc ? pDesc->SampleDesc.Count : 0,
 				pDesc ? pDesc->Flags : 0,
 				pDesc ? static_cast<unsigned>(pDesc->SwapEffect) : 0);
+			if (DX12DeviceConfig::SkipSwapChainWrap()) {
+				DX12_LOG("DX12SwapChainCreate", "api=CreateSwapChainForHwnd,mode=skip_swapchain_wrap");
+				HRESULT skipHr = E_FAIL;
+				{
+					DXGIHookState::NativeSwapChainBypassScope bypass;
+					skipHr = factory2->CreateSwapChainForHwnd(
+						DX12Wrapper::Unwrap(pDevice), hWnd, pDesc, pFullscreenDesc,
+						reinterpret_cast<IDXGIOutput*>(DX12Wrapper::Unwrap(pRestrictToOutput)), ppSwapChain);
+				}
+				factory2->Release();
+				return skipHr;
+			}
 			DXGI_SWAP_CHAIN_DESC1 localDesc1{};
 			const DXGI_SWAP_CHAIN_DESC1 *activeDesc1 = pDesc;
 			DXGI_SWAP_CHAIN_FULLSCREEN_DESC localFsDesc{};
@@ -1015,6 +1032,17 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 			HRESULT hr = QueryFactory2(&factory2);
 			if (FAILED(hr))
 				return hr;
+			if (DX12DeviceConfig::SkipSwapChainWrap()) {
+				DX12_LOG("DX12SwapChainCreate", "api=CreateSwapChainForCoreWindow,mode=skip_swapchain_wrap");
+				{
+					DXGIHookState::NativeSwapChainBypassScope bypass;
+					hr = factory2->CreateSwapChainForCoreWindow(
+						DX12Wrapper::Unwrap(pDevice), pWindow, pDesc,
+						reinterpret_cast<IDXGIOutput*>(DX12Wrapper::Unwrap(pRestrictToOutput)), ppSwapChain);
+				}
+				factory2->Release();
+				return hr;
+			}
 			DXGI_SWAP_CHAIN_DESC1 localDesc1{};
 			const DXGI_SWAP_CHAIN_DESC1 *activeDesc1 = pDesc;
 			if (pDesc) {
@@ -1119,6 +1147,17 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 			HRESULT hr = QueryFactory2(&factory2);
 			if (FAILED(hr))
 				return hr;
+			if (DX12DeviceConfig::SkipSwapChainWrap()) {
+				DX12_LOG("DX12SwapChainCreate", "api=CreateSwapChainForComposition,mode=skip_swapchain_wrap");
+				{
+					DXGIHookState::NativeSwapChainBypassScope bypass;
+					hr = factory2->CreateSwapChainForComposition(
+						DX12Wrapper::Unwrap(pDevice), pDesc,
+						reinterpret_cast<IDXGIOutput*>(DX12Wrapper::Unwrap(pRestrictToOutput)), ppSwapChain);
+				}
+				factory2->Release();
+				return hr;
+			}
 			DXGI_SWAP_CHAIN_DESC1 localDesc1{};
 			const DXGI_SWAP_CHAIN_DESC1 *activeDesc1 = pDesc;
 			if (pDesc) {
@@ -1252,6 +1291,7 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 			RegisterWrapperPointer(static_cast<IDXGISwapChain2*>(this));
 			RegisterWrapperPointer(static_cast<IDXGISwapChain3*>(this));
 			RegisterWrapperPointer(static_cast<IDXGISwapChain4*>(this));
+			AttachSelfSentinel(static_cast<IDXGIObject*>(swapChain));
 			DX12_LOG("DX12Wrapper",
 				"kind=swapchain,stage=create,wrapper=%p,object=%p",
 				this, swapChain);
@@ -1259,6 +1299,7 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 
 		~SwapChainWrapper()
 		{
+			DX12HostedReShadeRuntime::Instance().ResetIfSwapChain(mSwapChain);
 			// Release fake upscaling backbuffers before tearing down the swapchain.
 			ReleaseFakeBackBuffers();
 			// The overlay caches a native QI reference and back buffers. Release
@@ -1358,6 +1399,14 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 			if (!ppvObject)
 				return E_POINTER;
 			*ppvObject = nullptr;
+
+			if (IsEqualIID(riid, IID_DX12PassThroughObject)) {
+				if (!mSwapChain)
+					return E_NOINTERFACE;
+				mSwapChain->AddRef();
+				*ppvObject = mSwapChain;
+				return S_OK;
+			}
 
 			if (IsEqualIID(riid, __uuidof(IUnknown)) || IsSupportedWrapperIid(mSwapChain, riid, IsDxgiSwapChainWrapperIid)) {
 				*ppvObject = GetSwapChainWrapperInterface(riid);
@@ -1478,6 +1527,7 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 		HRESULT STDMETHODCALLTYPE ResizeBuffers(
 			UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT NewFormat, UINT SwapChainFlags) override
 		{
+			DX12HostedReShadeRuntime::Instance().ResetIfSwapChain(mSwapChain);
 			const UINT effectiveW = Width > 0 ? Width : mGameWidth;
 			const UINT effectiveH = Height > 0 ? Height : mGameHeight;
 			if (effectiveW > 0 && effectiveH > 0)
@@ -1817,8 +1867,10 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 			// pointer and the buffer indices survive the resize, so the cached
 			// back-buffer view must be dropped or the next overlay draw binds a
 			// descriptor of a destroyed buffer.
-			if (!DX12InternalReplayState::IsActive())
+			if (!DX12InternalReplayState::IsActive()) {
+				DX12HostedReShadeRuntime::Instance().ResetIfSwapChain(mSwapChain);
 				DX12NativeOverlayInvalidate(mSwapChain);
+			}
 			const UINT effectiveW = Width > 0 ? Width : mGameWidth;
 			const UINT effectiveH = Height > 0 ? Height : mGameHeight;
 			if (effectiveW > 0 && effectiveH > 0)

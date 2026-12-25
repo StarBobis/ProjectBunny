@@ -6,6 +6,7 @@
 #include "IniVariableNames.h"
 #include "DxgiFormatNames.h"
 #include "IniResourceData.h"
+#include "DirectX11/SSMTOverlayText.h"
 #include "DX12ModRuntimeInternal.h"
 #include "../Proxy/DX12LoadLibraryRedirect.h"
 #include "DX12PoolResources.h"
@@ -3923,6 +3924,7 @@ bool DX12ModRuntimeLoad(
 	int autoSaveInterval = 60;
 	int fallbackScreenWidth = 0;
 	int fallbackScreenHeight = 0;
+	bool skipSwapChainWrap = false;
 	if (const auto *system = iniLoad.document.FindSection(L"System")) {
 		if (const auto *entry = system->FindGlobalSetting(L"settings_auto_save_interval")) {
 			const auto parsed = Vm::ReadEarlyIniInteger(entry->value);
@@ -3952,6 +3954,13 @@ bool DX12ModRuntimeLoad(
 		if (const auto *entry = system->FindGlobalSetting(L"load_library_redirect")) {
 			if (!Vm::ReadEarlyIniInteger(entry->value))
 				iniLoad.warnings.push_back(L"Invalid [System] load_library_redirect: " + entry->value);
+		}
+		if (const auto *entry = system->FindGlobalSetting(L"skip_swapchain_wrap")) {
+			const auto parsed = Vm::ReadEarlyIniBoolean(entry->value);
+			if (parsed)
+				skipSwapChainWrap = *parsed;
+			else
+				iniLoad.warnings.push_back(L"Invalid [System] skip_swapchain_wrap: " + entry->value);
 		}
 	}
 	const auto resourceColorSpace = Bunny::MigotoResourceParser::ReadDefaultColorSpace(iniLoad.document, iniLoad.warnings);
@@ -4029,6 +4038,7 @@ bool DX12ModRuntimeLoad(
 	}
 	DX12HotPathState::trackRegionHashes.store(trackRegionHashes, std::memory_order_relaxed);
 	huntingKeys.ReadHuntingSettings(iniLoad.document, iniLoad.warnings);
+	const std::wstring overlayLanguage = huntingKeys.overlayLanguage;
 	huntingKeys.ReadDeviceSettings(iniLoad.document, iniLoad.warnings);
 	const auto configuredHunting = huntingKeys.configuredMode;
 	const bool hasIniErrors = !iniLoad.errors.empty();
@@ -5431,6 +5441,11 @@ bool DX12ModRuntimeLoad(
 		DX12HooksLog::Close();
 	}
 	DX12DeviceConfig::Apply(deviceSettings);
+	DX12DeviceConfig::SetSkipSwapChainWrap(skipSwapChainWrap);
+	if (!SSMTOverlayText::Configure(overlayLanguage.c_str())) {
+		SSMTOverlayText::Configure(L"auto");
+		iniLoad.warnings.push_back(L"WARNING: Unknown option: overlay_language=" + overlayLanguage);
+	}
 	DX12DeviceConfig::SetExplicitBbFlipUsed(hasExplicitUpscalingBbFlip);
 	DX12DeviceConfig::ResetBbIsUpscalingBbForFrame();
 	DX12DeviceWindowHooks::ApplyForCurrentConfig();

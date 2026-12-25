@@ -1542,10 +1542,12 @@ float4 PSMain(PSIn input) : SV_TARGET
 		float maxWidth = 0.0f;
 		size_t totalLines = 0;
 		for (size_t i = 0; i < notices.size(); ++i) {
+			const std::wstring displayText =
+				DX12OverlayStatusState::LocalizeNoticeForDisplay(notices[i].text.c_str());
 			if (allowWrap) {
-				WrapNoticeText(notices[i].text, maxNoticeW, notices[i].monospace, wrappedByNotice[i], maxWidth);
+				WrapNoticeText(displayText, maxNoticeW, notices[i].monospace, wrappedByNotice[i], maxWidth);
 			} else {
-				for (const wchar_t *line = notices[i].text.c_str(); line && *line;) {
+				for (const wchar_t *line = displayText.c_str(); line && *line;) {
 					const wchar_t *end = wcschr(line, L'\n');
 					const size_t len = end ? static_cast<size_t>(end - line) : wcslen(line);
 					const float w = MeasureLineWidth(line, len, notices[i].monospace);
@@ -1778,6 +1780,7 @@ float4 PSMain(PSIn input) : SV_TARGET
 	{
 		UINT64 key = HashText(text);
 		key = Mix(key, hunting ? 1u : 0u);
+		key = Mix(key, SSMTOverlayText::UseChinese() ? 1u : 0u);
 		if (hunting)
 			key = Mix(key, static_cast<UINT64>(DX12HuntGetMarkingMode()) + 1u);
 		key = Mix(key, static_cast<UINT64>(notices.size()));
@@ -1810,14 +1813,23 @@ float4 PSMain(PSIn input) : SV_TARGET
 			y = EmitLinesCentered(text, y, kHuntGreen, true);
 			if (!notices.empty())
 				y = EmitNoticeStack(notices, y + kLineGap);
-			wchar_t huntBanner[128];
-			swprintf_s(huntBanner, L"Shader Hunting Mode (DX12) | Mode: %ls",
-				DX12HuntMarkingModeName(DX12HuntGetMarkingMode()));
+			wchar_t huntBanner[160];
+			const bool zh = SSMTOverlayText::UseChinese();
+			if (zh) {
+				swprintf_s(huntBanner, L"着色器 Hunting 模式（DX12 | 标记方式：%ls）",
+					DX12HuntMarkingModeName(DX12HuntGetMarkingMode()));
+			} else {
+				swprintf_s(huntBanner, L"Shader Hunting Mode (DX12) | Mode: %ls",
+					DX12HuntMarkingModeName(DX12HuntGetMarkingMode()));
+			}
 			EmitLineCentered(huntBanner,
 				mBackH - 2.0f * (mCellH + kLineGap) - kTextMarginY, kHuntGreen, true);
 			EmitLineCentered(
-				L"Num0 off | 1/2 4/5 7/8 / * prev/next PS VS IB VB | 3 6 9 - copy hash | "
-				L".+1/2/3 CS | Num+ done | F8 frame F9 shaders F10 reload | F11 profiling",
+				zh
+					? L"Num0 开关 | 1/2 4/5 7/8 / * 切换 PS/VS/IB/VB | 3 6 9 - 复制哈希 | "
+					  L".+1/2/3 CS | Num+ 清除 | F8 帧分析 F9 导出 F10 重载 | F11 性能"
+					: L"Num0 off | 1/2 4/5 7/8 / * prev/next PS VS IB VB | 3 6 9 - copy hash | "
+					  L".+1/2/3 CS | Num+ done | F8 frame F9 shaders F10 reload | F11 profiling",
 				mBackH - (mCellH + kLineGap) - kTextMarginY, kHuntDim, true);
 		} else if (!notices.empty()) {
 			if (y > kTextMarginY)

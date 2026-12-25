@@ -4,9 +4,11 @@
 #include "DX12Runtime.h"
 #include "DX12Resources.h"
 #include "DX12Presentation.h"
+#include "DirectX11/SSMTOverlayText.h"
 #include "ModRuntime/DX12CustomShaderDevice.h"
 #include "ModRuntime/DX12DerivedRootSignature.h"
 #include "ModRuntime/DX12ModRuntimeInternal.h"
+#include "Presentation/DX12WrapperCore.h"
 
 #include <d3dcompiler.h>
 #include <wrl/client.h>
@@ -103,17 +105,22 @@ public:
 		H8CheckHr(list->Reset(allocator.Get(), nullptr), "reset list");
 	}
 
-	void ExecuteAndWait()
+	void WaitIdle()
 	{
-		H8CheckHr(list->Close(), "close list");
-		ID3D12CommandList *lists[] = { list.Get() };
-		queue->ExecuteCommandLists(1, lists);
 		const UINT64 target = ++fenceValue;
 		H8CheckHr(queue->Signal(fence.Get(), target), "signal fence");
 		if (fence->GetCompletedValue() < target) {
 			H8CheckHr(fence->SetEventOnCompletion(target, fenceEvent), "set fence event");
 			H8Require(WaitForSingleObject(fenceEvent, 15000) == WAIT_OBJECT_0, "wait fence");
 		}
+	}
+
+	void ExecuteAndWait()
+	{
+		H8CheckHr(list->Close(), "close list");
+		ID3D12CommandList *lists[] = { list.Get() };
+		queue->ExecuteCommandLists(1, lists);
+		WaitIdle();
 	}
 
 	void DumpDebugMessages() const
@@ -574,12 +581,337 @@ void TestH801CriticalMemoryLockCrashHudParity(IDXGIFactory4 *factory, ID3D12Devi
 	std::printf("PASS parity-h8-01-critical-memory-lock-crash-hud\n");
 }
 
+struct H8ReShadeMockState
+{
+	int createCount = 0;
+	int presentCount = 0;
+	int destroyCount = 0;
+	uint32_t lastApi = 0;
+	void *lastDevice = nullptr;
+	void *lastQueue = nullptr;
+	void *lastSwapChain = nullptr;
+	std::string lastConfig;
+	int dummyHandle = 0x5253;
+};
+
+H8ReShadeMockState gH8ReShadeMock;
+
+bool H8MockReShadeCreate(uint32_t api, void *opaqueDevice, void *opaqueQueue,
+	void *opaqueSwapChain, const char *configPath, void **outRuntime)
+{
+	++gH8ReShadeMock.createCount;
+	gH8ReShadeMock.lastApi = api;
+	gH8ReShadeMock.lastDevice = opaqueDevice;
+	gH8ReShadeMock.lastQueue = opaqueQueue;
+	gH8ReShadeMock.lastSwapChain = opaqueSwapChain;
+	gH8ReShadeMock.lastConfig = configPath ? configPath : "";
+	if (outRuntime)
+		*outRuntime = &gH8ReShadeMock.dummyHandle;
+	return true;
+}
+
+void H8MockReShadeDestroy(void *runtime)
+{
+	if (runtime == &gH8ReShadeMock.dummyHandle)
+		++gH8ReShadeMock.destroyCount;
+}
+
+void H8MockReShadeUpdateAndPresent(void *runtime)
+{
+	if (runtime == &gH8ReShadeMock.dummyHandle)
+		++gH8ReShadeMock.presentCount;
+}
+
+class H8IdentityBreakingDeviceProxy final : public ID3D12Object
+{
+public:
+	explicit H8IdentityBreakingDeviceProxy(ID3D12Object *target)
+		: mTarget(target)
+	{
+		if (mTarget)
+			mTarget->AddRef();
+	}
+
+	~H8IdentityBreakingDeviceProxy()
+	{
+		if (mTarget)
+			mTarget->Release();
+	}
+
+	HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppvObject) override
+	{
+		if (!ppvObject)
+			return E_POINTER;
+		if (IsEqualIID(riid, __uuidof(IUnknown)) || IsEqualIID(riid, __uuidof(ID3D12Object))) {
+			*ppvObject = static_cast<ID3D12Object *>(this);
+			AddRef();
+			return S_OK;
+		}
+		*ppvObject = nullptr;
+		return E_NOINTERFACE;
+	}
+
+	ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(++mRefs); }
+	ULONG STDMETHODCALLTYPE Release() override
+	{
+		const ULONG r = static_cast<ULONG>(--mRefs);
+		if (r == 0)
+			delete this;
+		return r;
+	}
+
+	HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID guid, UINT *pDataSize, void *pData) override
+	{
+		return mTarget ? mTarget->GetPrivateData(guid, pDataSize, pData) : E_FAIL;
+	}
+	HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID guid, UINT DataSize, const void *pData) override
+	{
+		return mTarget ? mTarget->SetPrivateData(guid, DataSize, pData) : E_FAIL;
+	}
+	HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID guid, const IUnknown *pData) override
+	{
+		return mTarget ? mTarget->SetPrivateDataInterface(guid, pData) : E_FAIL;
+	}
+	HRESULT STDMETHODCALLTYPE SetName(LPCWSTR Name) override
+	{
+		return mTarget ? mTarget->SetName(Name) : E_FAIL;
+	}
+
+private:
+	std::atomic<long> mRefs{ 1 };
+	ID3D12Object *mTarget = nullptr;
+};
+
+void TestH802SsmtOverlayLanguageReshadeSwapChainParity(IDXGIFactory4 *factory, ID3D12Device *device)
+{
+	std::error_code ec;
+	const auto dir = std::filesystem::temp_directory_path() / L"projectbunny_h8_02_ssmt_parity";
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	// 1. [Hunting] overlay_language + SSMTOverlayText localization
+	{
+		H8Require(SSMTOverlayText::ValidateTranslationFormatSpecifiers(),
+			"H8-02 SSMTOverlayText format specifier table valid");
+
+		const auto zhIni = dir / L"lang_zh.ini";
+		WriteH8TextFile(zhIni, "[Hunting]\nhunting = 0\noverlay_language = zh-CN\n");
+		LoadH8Ini(zhIni, "H8-02 load overlay_language=zh-CN");
+		H8Require(SSMTOverlayText::UseChinese(), "H8-02 overlay_language=zh-CN enables Chinese overlay even when hunting=0");
+		H8Require(DX12OverlayStatusState::LocalizeNoticeForDisplay(L"MODS: ON") == L"Mod \x5DF2\x5F00\x542F",
+			"H8-02 DX12 overlay notice localized to Chinese when overlay_language=zh-CN");
+
+		const auto enIni = dir / L"lang_en.ini";
+		WriteH8TextFile(enIni, "[Hunting]\noverlay_language = en\n");
+		LoadH8Ini(enIni, "H8-02 load overlay_language=en");
+		H8Require(!SSMTOverlayText::UseChinese(), "H8-02 overlay_language=en switches overlay back to English");
+		H8Require(DX12OverlayStatusState::LocalizeNoticeForDisplay(L"MODS: ON") == L"MODS: ON",
+			"H8-02 DX12 overlay notice remains English when overlay_language=en");
+
+		const auto badIni = dir / L"lang_bad.ini";
+		WriteH8TextFile(badIni, "[Hunting]\noverlay_language = invalid_lang\n");
+		bool hadWarnings = false;
+		H8Require(DX12ModRuntimeLoad(badIni.c_str(), nullptr, &hadWarnings, nullptr, DX12ModLoadReason::UserReload),
+			"H8-02 invalid overlay_language still loads INI");
+		H8Require(hadWarnings, "H8-02 invalid overlay_language emits warning");
+		SSMTOverlayText::Configure(L"en");
+		DX12OverlayStatusState::ClearNotices();
+	}
+
+	// 2. Private Pass-Through Interop IIDs & COM-Identity-Violation GetPrivateData Recovery
+	{
+		H8GpuContext ctx(device);
+		ID3D12Device *passDev = nullptr;
+		H8CheckHr(ctx.wrappedDevice->QueryInterface(IID_GimiPassThroughDevice, reinterpret_cast<void **>(&passDev)),
+			"H8-02 QI IID_GimiPassThroughDevice on device wrapper");
+		H8Require(passDev == ctx.nativeDevice.Get(),
+			"H8-02 IID_GimiPassThroughDevice returns native ID3D12Device*");
+		passDev->Release();
+
+		ID3D12Device *passDev2 = nullptr;
+		H8CheckHr(ctx.wrappedDevice->QueryInterface(IID_DX12PassThroughObject, reinterpret_cast<void **>(&passDev2)),
+			"H8-02 QI IID_DX12PassThroughObject on device wrapper");
+		H8Require(passDev2 == ctx.nativeDevice.Get(),
+			"H8-02 IID_DX12PassThroughObject returns native ID3D12Device*");
+		passDev2->Release();
+
+		ID3D12CommandQueue *passQueue = nullptr;
+		H8CheckHr(ctx.queue->QueryInterface(IID_GimiPassThroughContext, reinterpret_cast<void **>(&passQueue)),
+			"H8-02 QI IID_GimiPassThroughContext on queue wrapper");
+		H8Require(passQueue == static_cast<ID3D12CommandQueue *>(DX12Wrapper::Unwrap(ctx.queue.Get())),
+			"H8-02 IID_GimiPassThroughContext returns native ID3D12CommandQueue*");
+		passQueue->Release();
+
+		// Simulate a third-party layer that breaks COM identity while forwarding GetPrivateData.
+		ComPtr<H8IdentityBreakingDeviceProxy> proxy;
+		proxy.Attach(new H8IdentityBreakingDeviceProxy(ctx.nativeDevice.Get()));
+		DX12WrapperDetail::WrapperBase *recovered =
+			DX12WrapperDetail::WrapperBase::FindByIdentity(proxy.Get());
+		H8Require(recovered != nullptr && recovered->GetObject() == ctx.nativeDevice.Get(),
+			"H8-02 FindByIdentity recovers D3D12DeviceWrapper via IID_DX12WrapperSelfSentinel on identity break");
+		if (recovered)
+			recovered->ReleaseLookupReference();
+	}
+
+	// 3. [System] skip_swapchain_wrap + Hosted ReShade + Dynamic Multi-SwapChain Owner Election
+	{
+		const auto skipIni = dir / L"skip_sc.ini";
+		WriteH8TextFile(skipIni, "[System]\nskip_swapchain_wrap = 1\n");
+		LoadH8Ini(skipIni, "H8-02 load skip_swapchain_wrap=1");
+		H8Require(DX12DeviceConfig::SkipSwapChainWrap(), "H8-02 SkipSwapChainWrap enabled by INI");
+
+		if (factory) {
+			H8GpuContext ctx(device);
+			// Create a second idle queue to test dynamic multi-swapchain owner election.
+			D3D12_COMMAND_QUEUE_DESC qd{};
+			qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+			ComPtr<ID3D12CommandQueue> idleQueue;
+			H8CheckHr(ctx.wrappedDevice->CreateCommandQueue(&qd, IID_PPV_ARGS(&idleQueue)),
+				"H8-02 create idle queue");
+
+			ComPtr<IDXGIFactory4> rawFac = factory;
+			void *facPtr = rawFac.Detach();
+			H8Require(DX12Wrapper::WrapDXGIFactoryResult(__uuidof(IDXGIFactory4), &facPtr), "H8-02 wrap factory");
+			ComPtr<IDXGIFactory4> wrappedFactory;
+			wrappedFactory.Attach(static_cast<IDXGIFactory4 *>(facPtr));
+
+			HWND hwnd1 = CreateWindowExW(0, L"STATIC", L"H802_1", WS_OVERLAPPEDWINDOW,
+				0, 0, 64, 64, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+			HWND hwnd2 = CreateWindowExW(0, L"STATIC", L"H802_2", WS_OVERLAPPEDWINDOW,
+				0, 0, 64, 64, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+
+			DXGI_SWAP_CHAIN_DESC1 scDesc{};
+			scDesc.Width = 64;
+			scDesc.Height = 64;
+			scDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+			scDesc.SampleDesc.Count = 1;
+			scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+			scDesc.BufferCount = 2;
+			scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+
+			// 3a. With skip_swapchain_wrap = 1, created swapchain must NOT be wrapped.
+			ComPtr<IDXGISwapChain1> skippedSc;
+			if (hwnd1 && SUCCEEDED(wrappedFactory->CreateSwapChainForHwnd(
+					idleQueue.Get(), hwnd1, &scDesc, nullptr, nullptr, &skippedSc)) && skippedSc) {
+				H8Require(DX12Wrapper::Unwrap(skippedSc.Get()) == skippedSc.Get(),
+					"H8-02 skip_swapchain_wrap=1 returned unwrapped native swapchain");
+				skippedSc.Reset();
+			}
+
+			// 3b. With skip_swapchain_wrap = 0, test wrapped swapchains, pass-through QI,
+			// dynamic multi-swapchain promotion, and Hosted ReShade lifecycle.
+			const auto wrapIni = dir / L"wrap_sc.ini";
+			WriteH8TextFile(wrapIni, "[System]\nskip_swapchain_wrap = 0\n");
+			LoadH8Ini(wrapIni, "H8-02 load skip_swapchain_wrap=0");
+			H8Require(!DX12DeviceConfig::SkipSwapChainWrap(), "H8-02 SkipSwapChainWrap disabled");
+
+			ComPtr<IDXGISwapChain1> idleSc;
+			ComPtr<IDXGISwapChain1> renderSc;
+			if (hwnd1 && hwnd2 &&
+				SUCCEEDED(wrappedFactory->CreateSwapChainForHwnd(
+					idleQueue.Get(), hwnd1, &scDesc, nullptr, nullptr, &idleSc)) && idleSc &&
+				SUCCEEDED(wrappedFactory->CreateSwapChainForHwnd(
+					ctx.queue.Get(), hwnd2, &scDesc, nullptr, nullptr, &renderSc)) && renderSc) {
+				H8Require(DX12Wrapper::Unwrap(idleSc.Get()) != idleSc.Get(),
+					"H8-02 skip_swapchain_wrap=0 wrapped idle swapchain");
+				IDXGISwapChain *passSc = nullptr;
+				H8CheckHr(renderSc->QueryInterface(IID_DX12PassThroughObject, reinterpret_cast<void **>(&passSc)),
+					"H8-02 QI IID_DX12PassThroughObject on swapchain wrapper");
+				H8Require(passSc == static_cast<IDXGISwapChain *>(DX12Wrapper::Unwrap(renderSc.Get())),
+					"H8-02 SwapChain pass-through QI returns native IDXGISwapChain*");
+				passSc->Release();
+
+				IDXGISwapChain *nativeIdleSc = static_cast<IDXGISwapChain *>(DX12Wrapper::Unwrap(idleSc.Get()));
+				IDXGISwapChain *nativeRenderSc = static_cast<IDXGISwapChain *>(DX12Wrapper::Unwrap(renderSc.Get()));
+
+				// Reset primary owner before multi-swapchain election test.
+				DXGIHookRuntime::ForgetSwapChain(nativeIdleSc);
+				DXGIHookRuntime::ForgetSwapChain(nativeRenderSc);
+				DXGIHookRuntime::ForgetQueue(static_cast<ID3D12CommandQueue *>(DX12Wrapper::Unwrap(idleQueue.Get())));
+				DXGIHookRuntime::ForgetQueue(static_cast<ID3D12CommandQueue *>(DX12Wrapper::Unwrap(ctx.queue.Get())));
+
+				// Idle/splash swapchain presents first (no GPU commands on idleQueue) -> tentative owner.
+				H8Require(DXGIHookRuntime::IsPrimarySwapChain("H802Test", nativeIdleSc),
+					"H8-02 idle swapchain tentatively selected when no rendering swapchain exists");
+
+				// Now renderQueue executes a command list -> renderSc MUST be dynamically promoted!
+				ctx.Reset();
+				ctx.ExecuteAndWait();
+				H8Require(DXGIHookRuntime::IsPrimarySwapChain("H802Test", nativeRenderSc),
+					"H8-02 rendering swapchain dynamically promoted over idle/splash swapchain");
+				H8Require(!DXGIHookRuntime::IsPrimarySwapChain("H802Test", nativeIdleSc),
+					"H8-02 idle swapchain demoted to secondary once rendering owner elected");
+
+				// Hosted ReShade lifecycle on Present -> ResizeBuffers -> Present -> Release:
+				gH8ReShadeMock = H8ReShadeMockState{};
+				DX12HostedReShadeRuntime::TestHooks hooks{};
+				hooks.create = &H8MockReShadeCreate;
+				hooks.destroy = &H8MockReShadeDestroy;
+				hooks.updateAndPresent = &H8MockReShadeUpdateAndPresent;
+				hooks.configPath = "C:\\ssmt\\ReShade.ini";
+				DX12HostedReShadeRuntime::SetTestHooks(&hooks);
+
+				H8CheckHr(renderSc->Present(0, 0), "H8-02 Present 1 with Hosted ReShade");
+				IUnknown *expectedDevId = nullptr;
+				IUnknown *actualDevId = nullptr;
+				if (ctx.nativeDevice)
+					ctx.nativeDevice->QueryInterface(IID_PPV_ARGS(&expectedDevId));
+				if (gH8ReShadeMock.lastDevice)
+					static_cast<IUnknown *>(gH8ReShadeMock.lastDevice)->QueryInterface(IID_PPV_ARGS(&actualDevId));
+				const bool sameDevice = (expectedDevId != nullptr && expectedDevId == actualDevId) ||
+					gH8ReShadeMock.lastDevice == ctx.nativeDevice.Get();
+				if (expectedDevId) expectedDevId->Release();
+				if (actualDevId) actualDevId->Release();
+				H8Require(gH8ReShadeMock.createCount == 1 && gH8ReShadeMock.presentCount == 1 &&
+					gH8ReShadeMock.lastApi == DX12HostedReShadeRuntime::kReShadeD3D12Api &&
+					sameDevice &&
+					gH8ReShadeMock.lastQueue == DX12Wrapper::Unwrap(ctx.queue.Get()) &&
+					gH8ReShadeMock.lastSwapChain == nativeRenderSc &&
+					gH8ReShadeMock.lastConfig == "C:\\ssmt\\ReShade.ini",
+					"H8-02 Hosted ReShade created with D3D12 API (0xc000), native device/queue/swapchain, and presented");
+
+				ctx.WaitIdle();
+				H8CheckHr(renderSc->ResizeBuffers(2, 64, 64, DXGI_FORMAT_R8G8B8A8_UNORM, 0),
+					"H8-02 ResizeBuffers resets Hosted ReShade");
+				H8Require(gH8ReShadeMock.destroyCount == 1,
+					"H8-02 ResizeBuffers cleanly destroyed Hosted ReShade runtime");
+
+				H8CheckHr(renderSc->Present(0, 0), "H8-02 Present 2 re-initializes Hosted ReShade");
+				H8Require(gH8ReShadeMock.createCount == 2 && gH8ReShadeMock.presentCount == 2,
+					"H8-02 Hosted ReShade recreated cleanly after ResizeBuffers");
+
+				ctx.WaitIdle();
+				renderSc.Reset();
+				H8Require(gH8ReShadeMock.destroyCount == 2,
+					"H8-02 SwapChain destruction cleanly destroyed Hosted ReShade runtime");
+				DX12HostedReShadeRuntime::SetTestHooks(nullptr);
+				idleSc.Reset();
+			}
+
+			if (hwnd1) DestroyWindow(hwnd1);
+			if (hwnd2) DestroyWindow(hwnd2);
+			ctx.DumpDebugMessages();
+			H8Require(ctx.debugErrorCount == 0, "H8-02 WARP swapchain & ReShade test had 0 D3D12 Debug Layer errors");
+		}
+	}
+
+	const auto emptyIni = dir / L"empty.ini";
+	WriteH8TextFile(emptyIni, "[Constants]\n");
+	LoadH8Ini(emptyIni, "H8-02 reload empty ini");
+	std::filesystem::remove_all(dir, ec);
+	std::printf("PASS parity-h8-02-ssmt-overlay-language-reshade-swapchain\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH8AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
 {
 	if (argc == 2 && std::strcmp(argv[1], "--h8-01-critical-memory-lock-crash-hud") == 0) {
 		TestH801CriticalMemoryLockCrashHudParity(factory, device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h8-02-ssmt-overlay-language-reshade-swapchain") == 0) {
+		TestH802SsmtOverlayLanguageReshadeSwapChainParity(factory, device);
 		return true;
 	}
 	return false;

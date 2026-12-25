@@ -6,6 +6,7 @@
 #pragma once
 
 #include "Presentation/DX12WrapperNamespace.h"
+#include "Presentation/DX12HostedReShade.h"
 #include "Presentation/DXGIHookRuntime.h"
 #include "Presentation/DX12WrapperRuntimeUtils.h"
 #include "Presentation/DXGIHookState.h"

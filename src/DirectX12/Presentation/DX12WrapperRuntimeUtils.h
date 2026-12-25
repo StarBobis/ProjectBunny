@@ -5,6 +5,7 @@
 #include "../Config/DX12ShaderDirectory.h"
 #include "../Core/DX12RecordingVariants.h"
 
+#include "DX12HostedReShade.h"
 #include "DXGIHookRuntime.h"
 #include "../Core/Models/DX12PipelineStream.h"
 #include "../ModRuntime/DX12CustomCompute.h"
@@ -679,6 +680,7 @@ public:
 				DX12PresentOverlayCompose(swapChain);
 			if (presentCall.settlePresetsAfterOverlay)
 				DX12ModProcessIdleFrameKeys(swapChain, input);
+			DX12HostedReShadeRuntime::Instance().Present(swapChain);
 			DX12_PROF_ADD_US("Present.prof_hud_skip", DX12_DIAG_ELAPSED_US(sliceBegin));
 			DX12_DIAG_QPC_RESET(sliceBegin);
 			DX12_PROF_PAUSE(_profile_timer);
@@ -730,6 +732,7 @@ public:
 			DX12PresentOverlayCompose(swapChain);
 		if (presentCall.settlePresetsAfterOverlay)
 			DX12ModProcessIdleFrameKeys(swapChain, input);
+		DX12HostedReShadeRuntime::Instance().Present(swapChain);
 		DX12_PROF_ADD_US("Present.overlay_text", DX12_DIAG_ELAPSED_US(sliceBegin));
 		DX12_DIAG_QPC(presentBegin);
 		DX12_PROF_PAUSE(_profile_timer);

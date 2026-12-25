@@ -74,6 +74,7 @@ public:
 	static void Reset()
 	{
 		Apply(DX12DeviceSettings{});
+		sSkipSwapChainWrap.store(false, std::memory_order_release);
 		ClearRuntimeState();
 	}
 
@@ -112,6 +113,8 @@ public:
 	static int UpscaleMode() { return sUpscaleMode.load(std::memory_order_acquire); }
 	static bool CursorUpscalingBypass() { return sCursorUpscalingBypass.load(std::memory_order_acquire); }
 	static bool HasFilterRefreshRates() { return sHasFilterRefreshRates.load(std::memory_order_acquire); }
+	static bool SkipSwapChainWrap() { return sSkipSwapChainWrap.load(std::memory_order_acquire); }
+	static void SetSkipSwapChainWrap(bool skip) { sSkipSwapChainWrap.store(skip, std::memory_order_release); }
 
 	static bool NeedsOutputModeHook()
 	{
@@ -387,6 +390,7 @@ private:
 	inline static std::atomic<int> sUpscaling{ 0 };
 	inline static std::atomic<int> sUpscaleMode{ 0 };
 	inline static std::atomic<bool> sCursorUpscalingBypass{ true };
+	inline static std::atomic<bool> sSkipSwapChainWrap{ false };
 	inline static std::atomic<bool> sHasFilterRefreshRates{ false };
 	inline static SRWLOCK sFilterLock = SRWLOCK_INIT;
 	inline static std::array<int, 10> sFilterRefreshRates = {};

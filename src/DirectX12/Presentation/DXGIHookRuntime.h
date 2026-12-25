@@ -3,12 +3,20 @@
 #pragma once
 
 #include "DX12WrapperNamespace.h"
+#include "DX12SwapChainQueues.h"
+
+#include <unordered_set>
 
 class DXGIHookRuntime
 {
 public:
 	inline static SRWLOCK PrimarySwapChainLock = SRWLOCK_INIT;
 	inline static IUnknown *PrimarySwapChainIdentity = nullptr;
+	// True once the selected primary swapchain belongs to a queue/device that
+	// has actually executed GPU command lists. An idle/splash swapchain that
+	// presents first can be promoted past once a real rendering swapchain arrives.
+	inline static bool PrimaryHasRenderingOwner = false;
+	inline static std::unordered_set<IUnknown*> ActiveCommandQueues;
 	// The native swap-chain pointer is stable across Present calls. This avoids
 	// a QueryInterface(IUnknown) on the DX12 Present hot path; identity probing
 	// remains available for aliases and newly-created swap chains.
@@ -24,6 +32,63 @@ public:
 			return reinterpret_cast<IUnknown*>(swapChain);
 		identity->Release();
 		return identity;
+	}
+
+	static IUnknown *GetQueueIdentity(ID3D12CommandQueue *queue)
+	{
+		if (!queue)
+			return nullptr;
+		IUnknown *identity = nullptr;
+		if (FAILED(queue->QueryInterface(IID_PPV_ARGS(&identity))) || !identity)
+			return reinterpret_cast<IUnknown*>(queue);
+		identity->Release();
+		return identity;
+	}
+
+	static void MarkQueueHasFrameCommands(ID3D12CommandQueue *queue)
+	{
+		if (!queue)
+			return;
+		IUnknown *id = GetQueueIdentity(queue);
+		if (!id)
+			return;
+		AcquireSRWLockShared(&PrimarySwapChainLock);
+		const bool alreadyTracked = ActiveCommandQueues.find(id) != ActiveCommandQueues.end();
+		ReleaseSRWLockShared(&PrimarySwapChainLock);
+		if (alreadyTracked)
+			return;
+		AcquireSRWLockExclusive(&PrimarySwapChainLock);
+		ActiveCommandQueues.insert(id);
+		ReleaseSRWLockExclusive(&PrimarySwapChainLock);
+	}
+
+	static void ForgetQueue(ID3D12CommandQueue *queue)
+	{
+		if (!queue)
+			return;
+		IUnknown *id = GetQueueIdentity(queue);
+		if (!id)
+			return;
+		AcquireSRWLockExclusive(&PrimarySwapChainLock);
+		ActiveCommandQueues.erase(id);
+		ReleaseSRWLockExclusive(&PrimarySwapChainLock);
+	}
+
+	static bool SwapChainHasFrameCommands(IDXGISwapChain *swapChain)
+	{
+		if (!swapChain)
+			return false;
+		ID3D12CommandQueue *queue = DX12SwapChainQueues::Acquire(swapChain);
+		if (!queue)
+			return false;
+		IUnknown *id = GetQueueIdentity(queue);
+		queue->Release();
+		if (!id)
+			return false;
+		AcquireSRWLockShared(&PrimarySwapChainLock);
+		const bool active = ActiveCommandQueues.find(id) != ActiveCommandQueues.end();
+		ReleaseSRWLockShared(&PrimarySwapChainLock);
+		return active;
 	}
 
 	static void UpdateTextureMatchResolution(IDXGISwapChain *swapChain)
@@ -45,21 +110,45 @@ public:
 	{
 		if (!swapChain)
 			return false;
-		if (PrimarySwapChainObject.load(std::memory_order_acquire) == swapChain)
+		if (PrimarySwapChainObject.load(std::memory_order_acquire) == swapChain) {
+			if (!PrimaryHasRenderingOwner && SwapChainHasFrameCommands(swapChain)) {
+				AcquireSRWLockExclusive(&PrimarySwapChainLock);
+				if (PrimarySwapChainObject.load(std::memory_order_relaxed) == swapChain)
+					PrimaryHasRenderingOwner = true;
+				ReleaseSRWLockExclusive(&PrimarySwapChainLock);
+			}
 			return true;
+		}
 		IUnknown *identity = GetSwapChainIdentity(swapChain);
 		if (!identity)
 			return false;
+		const bool hasCommands = SwapChainHasFrameCommands(swapChain);
 
 		bool primary = false;
 		bool selected = false;
+		bool promoted = false;
 		IUnknown *primaryIdentity = nullptr;
 		AcquireSRWLockExclusive(&PrimarySwapChainLock);
 		if (!PrimarySwapChainIdentity) {
 			PrimarySwapChainIdentity = identity;
+			PrimaryHasRenderingOwner = hasCommands;
 			PrimarySwapChainObject.store(swapChain, std::memory_order_release);
 			DX12RuntimeState::SetActiveSwapChain(swapChain);
 			selected = true;
+		} else if (PrimarySwapChainIdentity == identity) {
+			if (hasCommands)
+				PrimaryHasRenderingOwner = true;
+			PrimarySwapChainObject.store(swapChain, std::memory_order_release);
+		} else if (!PrimaryHasRenderingOwner && hasCommands) {
+			// DX11 SSMTFrameActionGroup parity: promote the first swapchain
+			// whose queue/device actually issues GPU rendering commands over an
+			// earlier idle/splash/launcher swapchain.
+			PrimarySwapChainIdentity = identity;
+			PrimaryHasRenderingOwner = true;
+			PrimarySwapChainObject.store(swapChain, std::memory_order_release);
+			DX12RuntimeState::SetActiveSwapChain(swapChain);
+			selected = true;
+			promoted = true;
 		}
 		primary = PrimarySwapChainIdentity == identity;
 		primaryIdentity = PrimarySwapChainIdentity;
@@ -69,8 +158,9 @@ public:
 			UpdateTextureMatchResolution(swapChain);
 			InterlockedExchange(&SecondarySwapChainLogged, 0);
 			DX12_LOG_FLUSH("DX12PrimarySwapChain",
-				"\"event\":\"select\",\"api\":\"%s\",\"swapchain\":\"%p\",\"identity\":\"%p\"",
-				api ? api : "", swapChain, identity);
+				"\"event\":\"%s\",\"api\":\"%s\",\"swapchain\":\"%p\",\"identity\":\"%p\",\"renderingOwner\":%s",
+				promoted ? "promote" : "select",
+				api ? api : "", swapChain, identity, hasCommands ? "true" : "false");
 		} else if (!primary &&
 			InterlockedCompareExchange(&SecondarySwapChainLogged, 1, 0) == 0) {
 			DX12_LOG_FLUSH("DX12PrimarySwapChain",
@@ -88,6 +178,7 @@ public:
 		if (PrimarySwapChainIdentity == identity) {
 			PrimarySwapChainObject.store(nullptr, std::memory_order_release);
 			PrimarySwapChainIdentity = nullptr;
+			PrimaryHasRenderingOwner = false;
 			DX12RuntimeState::ClearActiveSwapChain(swapChain);
 			DX12SetTextureMatchResolution(0, 0);
 			forgotten = true;

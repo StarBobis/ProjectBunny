@@ -284,6 +284,7 @@ public:
 		uint32_t markingActions = DX12HuntMarkingAction::Default;
 		std::optional<float> monitorPerformanceInterval;
 		bool optimizeHotkeyDispatch = true;
+		std::wstring overlayLanguage = L"auto";
 
 		static std::optional<DX12HuntMarkingMode> ParseMarkingMode(const std::wstring &raw)
 		{
@@ -323,6 +324,11 @@ public:
 		{
 			std::wstring text;
 			const auto *hunting = ini.FindSection(L"Hunting");
+			if (const auto *lang = hunting ? hunting->FindGlobalSetting(L"overlay_language") : nullptr) {
+				const std::wstring trimmed = Bunny::IniDocumentText::Trim(lang->value);
+				if (!trimmed.empty())
+					overlayLanguage = trimmed;
+			}
 			if (const auto *interval = hunting ? hunting->FindGlobalSetting(L"monitor_performance_interval") : nullptr) {
 				wchar_t *end = nullptr;
 				const float parsed = std::wcstof(interval->value.c_str(), &end);

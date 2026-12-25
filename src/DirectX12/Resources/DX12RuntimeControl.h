@@ -263,6 +263,9 @@ public:
 			Config.Ini().GetGlobalInt(L"Logging", L"crash", &legacyCrashHandler);
 			Config.Ini().GetGlobalInt(L"System", L"dll_initialization_delay", &dllInitDelayMs);
 			Config.Ini().GetGlobalBool(L"System", L"skip_early_includes_load", &skipEarlyIncludesLoad);
+			bool skipSwapChainWrap = false;
+			if (Config.Ini().GetGlobalBool(L"System", L"skip_swapchain_wrap", &skipSwapChainWrap))
+				DX12DeviceConfig::SetSkipSwapChainWrap(skipSwapChainWrap);
 			int parsedConfigDelay = 0;
 			if (Config.Ini().GetGlobalInt(L"System", L"config_initialization_delay", &parsedConfigDelay))
 				configInitDelaySeconds = parsedConfigDelay;

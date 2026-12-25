@@ -14,10 +14,30 @@
 #include <atomic>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <d3d12sdklayers.h>
 #include <d3d12compatibility.h>
 #include <intrin.h>
+
+// Private pass-through interop IIDs (matching DX11 HackerDevice.h / HackerContext.h
+// plus a generic DX12 pass-through IID) so internal/plugin components can obtain
+// the unwrapped native object without disabling game rendering interception.
+// {DB17DC9A-5A5A-4AC7-A4CE-EF41F7C51D5C}
+inline constexpr GUID IID_GimiPassThroughDevice =
+	{ 0xdb17dc9a, 0x5a5a, 0x4ac7, { 0xa4, 0xce, 0xef, 0x41, 0xf7, 0xc5, 0x1d, 0x5c } };
+// {91ACFD68-5A6F-45EA-B8D0-71ACC32151B7}
+inline constexpr GUID IID_GimiPassThroughContext =
+	{ 0x91acfd68, 0x5a6f, 0x45ea, { 0xb8, 0xd0, 0x71, 0xac, 0xc3, 0x21, 0x51, 0xb7 } };
+// {9B5A3C42-1E8F-4A7B-8D2C-6F1A9E3B5C12}
+inline constexpr GUID IID_DX12PassThroughObject =
+	{ 0x9b5a3c42, 0x1e8f, 0x4a7b, { 0x8d, 0x2c, 0x6f, 0x1a, 0x9e, 0x3b, 0x5c, 0x12 } };
+// Private data sentinel stored on native ID3D12Object / IDXGIObject instances so
+// FindByIdentity can recover our wrapper even if a third-party layer (such as
+// ReShade) breaks COM IUnknown identity while forwarding GetPrivateData.
+// {8A492B31-0D7E-496A-9C1B-5E098D2A4B12}
+inline constexpr GUID IID_DX12WrapperSelfSentinel =
+	{ 0x8a492b31, 0x0d7e, 0x496a, { 0x9c, 0x1b, 0x5e, 0x09, 0x8d, 0x2a, 0x4b, 0x12 } };
 
 namespace DX12WrapperDetail
 {
@@ -28,6 +48,7 @@ namespace DX12WrapperDetail
 	inline std::atomic<UINT64> gWrapperRegistryGeneration{1};
 	inline std::unordered_map<IUnknown*, WrapperBase*> gIdentityMap;
 	inline std::unordered_map<IUnknown*, WrapperBase*> gWrapperMap;
+	inline std::unordered_set<WrapperBase*> gLiveWrappers;
 	inline constexpr UINT kWrapperPointerSlots = 512;
 	struct alignas(64) WrapperPointerEpoch
 	{
@@ -581,14 +602,54 @@ namespace DX12WrapperDetail
 			mIdentity = registerIdentity ? GetIdentity(object) : nullptr;
 
 			AcquireSRWLockExclusive(&gWrapperLock);
+			gLiveWrappers.insert(this);
 			if (mIdentity)
 				gIdentityMap[mIdentity] = this;
 			ReleaseSRWLockExclusive(&gWrapperLock);
 		}
 
+		void AttachSelfSentinel(ID3D12Object *nativeObject)
+		{
+			if (!nativeObject)
+				return;
+			WrapperBase *self = this;
+			if (SUCCEEDED(nativeObject->SetPrivateData(IID_DX12WrapperSelfSentinel, sizeof(self), &self)))
+				mHasD3D12Sentinel = true;
+		}
+
+		void AttachSelfSentinel(IDXGIObject *nativeObject)
+		{
+			if (!nativeObject)
+				return;
+			WrapperBase *self = this;
+			if (SUCCEEDED(nativeObject->SetPrivateData(IID_DX12WrapperSelfSentinel, sizeof(self), &self)))
+				mHasDxgiSentinel = true;
+		}
+
+		void DetachSelfSentinel()
+		{
+			if (mHasD3D12Sentinel && mObject) {
+				ID3D12Object *d3dObj = nullptr;
+				if (SUCCEEDED(mObject->QueryInterface(IID_PPV_ARGS(&d3dObj))) && d3dObj) {
+					d3dObj->SetPrivateData(IID_DX12WrapperSelfSentinel, 0, nullptr);
+					d3dObj->Release();
+				}
+				mHasD3D12Sentinel = false;
+			}
+			if (mHasDxgiSentinel && mObject) {
+				IDXGIObject *dxgiObj = nullptr;
+				if (SUCCEEDED(mObject->QueryInterface(IID_PPV_ARGS(&dxgiObj))) && dxgiObj) {
+					dxgiObj->SetPrivateData(IID_DX12WrapperSelfSentinel, 0, nullptr);
+					dxgiObj->Release();
+				}
+				mHasDxgiSentinel = false;
+			}
+		}
+
 		virtual ~WrapperBase()
 		{
 			DX12_PROF_CREATE_SCOPE(WrapperLifetime, Record);
+			DetachSelfSentinel();
 			if (!mRegistryEntriesRemoved) {
 				AcquireSRWLockExclusive(&gWrapperLock);
 				RemoveRegistryEntriesLocked();
@@ -635,6 +696,7 @@ namespace DX12WrapperDetail
 					removed = true;
 				}
 			}
+			gLiveWrappers.erase(this);
 			if (removed)
 				gWrapperRegistryGeneration.fetch_add(1, std::memory_order_release);
 			mRegistryEntriesRemoved = true;
@@ -735,6 +797,39 @@ namespace DX12WrapperDetail
 				wrapper = nullptr;
 			ReleaseSRWLockShared(&gWrapperLock);
 			identity->Release();
+			if (wrapper)
+				return wrapper;
+
+			// Fallback for third-party layers (e.g. ReShade) that wrap a native
+			// object and break COM IUnknown identity while forwarding GetPrivateData.
+			WrapperBase *recovered = nullptr;
+			ID3D12Object *d3dObj = nullptr;
+			if (SUCCEEDED(object->QueryInterface(IID_PPV_ARGS(&d3dObj))) && d3dObj) {
+				UINT size = sizeof(recovered);
+				if (FAILED(d3dObj->GetPrivateData(IID_DX12WrapperSelfSentinel, &size, &recovered)) ||
+					size != sizeof(recovered))
+					recovered = nullptr;
+				d3dObj->Release();
+			}
+			if (!recovered) {
+				IDXGIObject *dxgiObj = nullptr;
+				if (SUCCEEDED(object->QueryInterface(IID_PPV_ARGS(&dxgiObj))) && dxgiObj) {
+					UINT size = sizeof(recovered);
+					if (FAILED(dxgiObj->GetPrivateData(IID_DX12WrapperSelfSentinel, &size, &recovered)) ||
+						size != sizeof(recovered))
+						recovered = nullptr;
+					dxgiObj->Release();
+				}
+			}
+			if (!recovered)
+				return nullptr;
+
+			AcquireSRWLockShared(&gWrapperLock);
+			if (gLiveWrappers.find(recovered) != gLiveWrappers.end() &&
+				recovered->RetainForLookupLocked()) {
+				wrapper = recovered;
+			}
+			ReleaseSRWLockShared(&gWrapperLock);
 			return wrapper;
 		}
 
@@ -801,6 +896,8 @@ namespace DX12WrapperDetail
 		IUnknown *mIdentity = nullptr;
 		std::vector<IUnknown*> mWrapperPointers;
 		bool mRegistryEntriesRemoved = false;
+		bool mHasD3D12Sentinel = false;
+		bool mHasDxgiSentinel = false;
 	};
 
 	class ScopedWrapperReference

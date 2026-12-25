@@ -4,6 +4,7 @@
 #pragma once
 
 #include "DX12VmFrameVariablesUtils.h"
+#include "DirectX11/SSMTOverlayText.h"
 
 #include <array>
 #include <atomic>
@@ -111,6 +112,44 @@ public:
 		case DX12OverlayNoticeSeverity::Info:
 		default:                                          return 2000;
 		}
+	}
+
+	static std::wstring LocalizeNoticeForDisplay(const wchar_t *english)
+	{
+		if (!english || !english[0])
+			return {};
+		if (!SSMTOverlayText::UseChinese())
+			return english;
+		const std::wstring_view sv(english);
+		if (sv == L"MODS: ON")
+			return L"Mod 已开启";
+		if (sv == L"MODS: OFF")
+			return L"Mod 已关闭";
+		if (sv == L"Forced fullscreen enabled (next mode switch)")
+			return L"已启用强制全屏（下次模式切换生效）";
+		if (sv == L"Forced fullscreen disabled")
+			return L"已关闭强制全屏";
+		if (sv == L"force_full_screen_on_key failed: no active swap chain")
+			return L"force_full_screen_on_key：找不到活动交换链";
+		if (sv == L"Enable Hunting before Frame Dump")
+			return L"请先开启 Hunting 模式再进行帧分析";
+		if (sv == L"Frame analysis aborted")
+			return L"帧分析已中止";
+		if (sv.starts_with(L"Frame analysis saved to "))
+			return L"帧分析已保存到 " + std::wstring(sv.substr(24));
+		if (sv.starts_with(L"Reloaded config"))
+			return L"配置已重载" + std::wstring(sv.substr(15));
+		if (sv.starts_with(L"Copied "))
+			return L"已复制 " + std::wstring(sv.substr(7));
+		if (sv.starts_with(L"Marked "))
+			return L"已标记 " + std::wstring(sv.substr(7));
+		if (sv.starts_with(L"> successfully reloaded shaders from ShaderFixes"))
+			return L"> 已从 ShaderFixes 重载着色器";
+		if (sv.starts_with(L"> FAILED to reload shaders from ShaderFixes"))
+			return L"> 从 ShaderFixes 重载着色器失败";
+		if (sv.starts_with(L"WARNING: Unknown option: "))
+			return L"警告：未知选项：" + std::wstring(sv.substr(25));
+		return std::wstring(english);
 	}
 
 	static void PostNoticeLocked(

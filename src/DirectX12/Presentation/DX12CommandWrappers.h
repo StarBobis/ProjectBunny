@@ -25,10 +25,17 @@ namespace DX12WrapperDetail
 			RegisterWrapperPointer(static_cast<ID3D12DeviceChild*>(this));
 			RegisterWrapperPointer(static_cast<ID3D12Pageable*>(this));
 			RegisterWrapperPointer(static_cast<ID3D12CommandQueue*>(this));
+			AttachSelfSentinel(static_cast<ID3D12Object*>(queue));
 			DX12CommandQueueState::Set(queue);
 			DX12_LOG("DX12Wrapper",
 				"kind=command_queue,stage=create,wrapper=%p,object=%p,type=%d",
 				this, queue, static_cast<int>(mDesc.Type));
+		}
+
+		~CommandQueueWrapper() override
+		{
+			if (mQueue)
+				DXGIHookRuntime::ForgetQueue(mQueue);
 		}
 
 		void *GetCommandQueueWrapperInterface(REFIID riid)
@@ -54,6 +61,14 @@ namespace DX12WrapperDetail
 			if (!ppvObject)
 				return E_POINTER;
 			*ppvObject = nullptr;
+
+			if (IsEqualIID(riid, IID_GimiPassThroughContext) || IsEqualIID(riid, IID_DX12PassThroughObject)) {
+				if (!mQueue)
+					return E_NOINTERFACE;
+				mQueue->AddRef();
+				*ppvObject = mQueue;
+				return S_OK;
+			}
 
 			if (IsEqualIID(riid, __uuidof(IUnknown)) || IsSupportedWrapperIid(mQueue, riid, IsD3D12CommandQueueWrapperIid)) {
 				*ppvObject = GetCommandQueueWrapperInterface(riid);
@@ -139,6 +154,8 @@ namespace DX12WrapperDetail
 				mLayoutQueue.Observe();
 			DX12CollectRetiredPipelines();
 			if (IsDirectQueue()) {
+				if (NumCommandLists > 0)
+					DXGIHookRuntime::MarkQueueHasFrameCommands(mQueue);
 				DX12WrapperRuntimeUtils::ExecuteCommandLists(
 					mQueue, NumCommandLists, ppCommandLists, nullptr);
 				return;

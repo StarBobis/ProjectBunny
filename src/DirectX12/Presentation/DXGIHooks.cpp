@@ -192,6 +192,10 @@ HRESULT STDMETHODCALLTYPE DXGIHookCallbacks::HookedNativeCreateSwapChain(
 	const bool wasWrappedQueue = (pDevice && unwrappedDevice != pDevice);
 	if (!wasWrappedQueue)
 		return DXGIHookState::OrigNativeCreateSwapChain(self, pDevice, pDesc, ppSwapChain);
+	if (DX12DeviceConfig::SkipSwapChainWrap()) {
+		DXGIHookState::NativeSwapChainBypassScope bypass;
+		return DXGIHookState::OrigNativeCreateSwapChain(self, unwrappedDevice, pDesc, ppSwapChain);
+	}
 
 	DXGIHookState::NativeSwapChainBypassScope bypass;
 	DX12MarkStage("native_swapchain_create_enter");
@@ -235,6 +239,12 @@ HRESULT STDMETHODCALLTYPE DXGIHookCallbacks::HookedNativeCreateSwapChainForHwnd(
 	if (!wasWrappedQueue) {
 		return DXGIHookState::OrigNativeCreateSwapChainForHwnd(
 			self, pDevice, hWnd, pDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
+	}
+	if (DX12DeviceConfig::SkipSwapChainWrap()) {
+		DXGIHookState::NativeSwapChainBypassScope bypass;
+		IDXGIOutput *unwrappedOut = reinterpret_cast<IDXGIOutput*>(DX12Wrapper::Unwrap(pRestrictToOutput));
+		return DXGIHookState::OrigNativeCreateSwapChainForHwnd(
+			self, unwrappedDevice, hWnd, pDesc, pFullscreenDesc, unwrappedOut, ppSwapChain);
 	}
 
 	DXGIHookState::NativeSwapChainBypassScope bypass;
@@ -281,6 +291,12 @@ HRESULT STDMETHODCALLTYPE DXGIHookCallbacks::HookedNativeCreateSwapChainForCoreW
 		return DXGIHookState::OrigNativeCreateSwapChainForCoreWindow(
 			self, pDevice, pWindow, pDesc, pRestrictToOutput, ppSwapChain);
 	}
+	if (DX12DeviceConfig::SkipSwapChainWrap()) {
+		DXGIHookState::NativeSwapChainBypassScope bypass;
+		IDXGIOutput *unwrappedOut = reinterpret_cast<IDXGIOutput*>(DX12Wrapper::Unwrap(pRestrictToOutput));
+		return DXGIHookState::OrigNativeCreateSwapChainForCoreWindow(
+			self, unwrappedDevice, pWindow, pDesc, unwrappedOut, ppSwapChain);
+	}
 
 	DXGIHookState::NativeSwapChainBypassScope bypass;
 	IDXGIOutput *unwrappedOutput = reinterpret_cast<IDXGIOutput*>(DX12Wrapper::Unwrap(pRestrictToOutput));
@@ -310,6 +326,12 @@ HRESULT STDMETHODCALLTYPE DXGIHookCallbacks::HookedNativeCreateSwapChainForCompo
 	if (!wasWrappedQueue) {
 		return DXGIHookState::OrigNativeCreateSwapChainForComposition(
 			self, pDevice, pDesc, pRestrictToOutput, ppSwapChain);
+	}
+	if (DX12DeviceConfig::SkipSwapChainWrap()) {
+		DXGIHookState::NativeSwapChainBypassScope bypass;
+		IDXGIOutput *unwrappedOut = reinterpret_cast<IDXGIOutput*>(DX12Wrapper::Unwrap(pRestrictToOutput));
+		return DXGIHookState::OrigNativeCreateSwapChainForComposition(
+			self, unwrappedDevice, pDesc, unwrappedOut, ppSwapChain);
 	}
 
 	DXGIHookState::NativeSwapChainBypassScope bypass;
