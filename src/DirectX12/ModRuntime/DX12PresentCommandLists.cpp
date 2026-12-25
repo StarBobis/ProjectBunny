@@ -1152,9 +1152,6 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 	}
 	if (post && !program.hasPost)
 		return false;
-	const auto globalNumbers = DX12CommandListRuntime::GetGlobalCallNumbers();
-	for (auto &[listName, body] : program.lists)
-		body.vm.callNumbers = globalNumbers;
 	std::vector<DX12ModIaReplacement::CustomElementRecord> records;
 	const Bunny::DX12CustomShaderElementSpec *shader = nullptr;
 	std::vector<std::shared_ptr<const Bunny::PresetCommand>> *elementSignals = nullptr;

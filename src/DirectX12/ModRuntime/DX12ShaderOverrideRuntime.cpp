@@ -4347,7 +4347,8 @@ bool DX12CommandListExecutor::PrepareGameShader(const Bunny::DX12CustomShaderEle
 	const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(mCommandList);
 	if (!runtime || !runtime->pipelineState || !mDevice)
 		return true;
-	if (spec.hasTopology && runtime->ia.primitiveTopology == D3D_PRIMITIVE_TOPOLOGY_UNDEFINED)
+	if (spec.hasTopology && (runtime->ia.primitiveTopology == D3D_PRIMITIVE_TOPOLOGY_UNDEFINED ||
+		runtime->ia.topologyGeneration != mReloadGeneration))
 		return true;
 	const auto resolved = DX12ResolveCallerGraphicsPipelineFull(runtime->pipelineState, runtime->boundReplacement.get(),
 		{ &spec }, mActiveLayout, nullptr, mReloadGeneration);

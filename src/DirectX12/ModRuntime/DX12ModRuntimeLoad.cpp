@@ -4614,8 +4614,7 @@ bool DX12ModRuntimeLoad(
 		settings = Bunny::DX12ConstantsVmUtils::Initialize(iniLoad.document, iniLoad.userConfigPath,
 			confirmUnknowns ? &iniLoad.document : nullptr, reload, shortcuts,
 			confirmUnknowns ? cleanup : Vm::UnknownSettingsPolicy::Observe, huntingMode, parseDeclaredSections, &resources,
-			&stagedProxies, &texturePools, &resourceFilters, recordAlias, &frameLimits,
-			DX12CommandListRuntime::GetGlobalCallNumbers());
+			&stagedProxies, &texturePools, &resourceFilters, recordAlias, &frameLimits);
 	} else {
 		Vm::GlobalVariables empty;
 		parseDeclaredSections(empty);

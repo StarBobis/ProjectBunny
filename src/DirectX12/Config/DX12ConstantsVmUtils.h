@@ -140,8 +140,7 @@ public:
 		DX12CommandListProxyStore *stagedProxies = nullptr, FileTexturePoolMap *stagedPools = nullptr,
 		ResourceFilterMap *stagedFilters = nullptr,
 		const std::function<void(const PreparedResourceReference &)> &onResourceAlias = {},
-		const std::shared_ptr<const CommandFrameLimits> *stagedLimits = nullptr,
-		std::optional<DrawDispatchNumbers> initialCallNumbers = std::nullopt)
+		const std::shared_ptr<const CommandFrameLimits> *stagedLimits = nullptr)
 	{
 		Vm::GlobalVariables globals;
 		globals.shortcuts = shortcuts;
@@ -157,7 +156,6 @@ public:
 			for (auto &[name, body] : lists) {
 				body.vm.initializing = &globals;
 				body.vm.huntingMode = huntingMode;
-				body.vm.callNumbers = initialCallNumbers.value_or(DrawDispatchNumbers{});
 				if (resources || stagedFilters || stagedPools) {
 					body.vm.resourceContext = &evalContext;
 					body.vm.drawContext = &evalContext;

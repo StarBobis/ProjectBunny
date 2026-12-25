@@ -1352,11 +1352,6 @@ void TestH804ExpressionsConstantsKeysPresetsParity(IDXGIFactory4 *factory, ID3D1
 			"$draw_n = draw_number\n"
 			"$disp_n = dispatch_number\n");
 
-		// Ensure at least one draw/dispatch has been observed on global counters
-		DX12CommandListRuntime::IncrementGlobalDrawCount();
-		DX12CommandListRuntime::IncrementGlobalDispatchCount();
-		const auto expectedNums = DX12CommandListRuntime::GetGlobalCallNumbers();
-
 		LoadH8Ini(poolIni, "H8-04 load constants_pool.ini");
 		H8Require(Vm::LookupVariable({}, L"$pool_id") != 0.0,
 			"H8-04 [Constants] @PoolPersist resolved non-zero pool identity");
@@ -1367,23 +1362,21 @@ void TestH804ExpressionsConstantsKeysPresetsParity(IDXGIFactory4 *factory, ID3D1
 		const float psUnbound = static_cast<float>(Vm::LookupVariable({}, L"$ps_unbound"));
 		H8Require(psUnbound == 0.0f && std::signbit(psUnbound),
 			"H8-04 bare shader filter ps without context returns -0.0f");
-		H8Require(Vm::LookupVariable({}, L"$draw_n") == static_cast<double>(expectedNums.draw) &&
-			Vm::LookupVariable({}, L"$disp_n") == static_cast<double>(expectedNums.dispatch),
-			"H8-04 [Constants] draw_number/dispatch_number return live finite counts instead of NaN");
+		H8Require(std::isnan(Vm::LookupVariable({}, L"$draw_n")) &&
+			std::isnan(Vm::LookupVariable({}, L"$disp_n")),
+			"H8-04 [Constants] draw_number/dispatch_number return NaN outside a game command-list recording context");
 		H8Require(Vm::PersistDirty(),
 			"H8-04 [Constants] post $PoolPersist[0] = 7 marked PersistDirty()");
 		std::wstring savedUserCfgPath;
 		H8Require(Vm::SaveCurrentIfDirty(savedUserCfgPath) && !Vm::PersistDirty(),
 			"H8-04 SaveCurrentIfDirty flushed persistent pool variable and cleared PersistDirty()");
 
-		// Run [Present] after bumping draw/dispatch counters and verify live counts!
-		DX12CommandListRuntime::IncrementGlobalDrawCount();
-		const auto afterNums = DX12CommandListRuntime::GetGlobalCallNumbers();
+		// Run [Present] and confirm per-list counters stay NaN outside a game command-list recording context
 		DX12PresentCall presCall{};
 		DX12ModRunPresentPhase(nullptr, presCall, false);
-		H8Require(Vm::LookupVariable({}, L"$draw_n") == static_cast<double>(afterNums.draw) &&
-			Vm::LookupVariable({}, L"$disp_n") == static_cast<double>(afterNums.dispatch),
-			"H8-04 [Present] draw_number/dispatch_number return live finite counts");
+		H8Require(std::isnan(Vm::LookupVariable({}, L"$draw_n")) &&
+			std::isnan(Vm::LookupVariable({}, L"$disp_n")),
+			"H8-04 [Present] draw_number/dispatch_number return NaN outside a game command-list recording context");
 
 		// Reload with active swapchain -> [Constants] sees real live window_width!
 		if (factory && device) {
@@ -2380,7 +2373,8 @@ void TestH807ShadersCustomShaderRegexDecompilerParity(IDXGIFactory4 *, ID3D12Dev
 		std::snprintf(hexPs, sizeof(hexPs), "%016llx", static_cast<unsigned long long>(gamePsHash));
 		std::snprintf(hexVb, sizeof(hexVb), "%08x", vbHash);
 
-		// (a) PrepareGameShader with topology=trianglelist AFTER F10 reload without re-calling IASetPrimitiveTopology
+		// (a) PrepareGameShader with topology=triangle_list rejects stale pre-F10 topology until re-bound,
+		//     and runs cleanly once IASetPrimitiveTopology is observed in the active reload generation!
 		const auto topoIni = dir / L"topo_h807.ini";
 		WriteH8TextFile(topoIni,
 			"[ShaderOverrideTopo]\n"
@@ -2388,6 +2382,7 @@ void TestH807ShadersCustomShaderRegexDecompilerParity(IDXGIFactory4 *, ID3D12Dev
 			"handling = skip\n"
 			"run = CustomShaderTopoGreen\n"
 			"[CustomShaderTopoGreen]\n"
+			"vs = h807_inline_vs.hlsl\n"
 			"ps = h807_inline_ps_green.hlsl\n"
 			"topology = triangle_list\n"
 			"draw = 3, 0\n");
@@ -2404,16 +2399,29 @@ void TestH807ShadersCustomShaderRegexDecompilerParity(IDXGIFactory4 *, ID3D12Dev
 		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 		ctx.list->IASetVertexBuffers(0, 1, &vbv);
 		ctx.list->SetPipelineState(pso.Get());
-		// Simulate F10 reload while command list already has topology bound from previous generation!
+		// Simulate F10 reload while command list already has topology bound from previous generation:
+		// PrepareGameShader must conservatively skip stale topology until topology is re-set!
 		LoadH8Ini(topoIni, "H8-07 F10 reload topo ini while topology already bound");
 		ctx.list->DrawInstanced(3, 1, 0, 0);
 		ctx.ExecuteAndWait();
+		const auto pxTopoStale = readCenterRgba();
+		H8Require(pxTopoStale[0] == 0 && pxTopoStale[1] == 0 && pxTopoStale[2] == 0,
+			"H8-07 PrepareGameShader skipped stale pre-F10 topology until re-bound");
+
+		ctx.Reset();
+		ctx.list->ClearRenderTargetView(rtvH, clearClr, 0, nullptr);
+		ctx.list->OMSetRenderTargets(1, &rtvH, FALSE, nullptr);
+		ctx.list->RSSetViewports(1, &vp);
+		ctx.list->RSSetScissorRects(1, &sc);
+		ctx.list->SetGraphicsRootSignature(rs.Get());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->IASetVertexBuffers(0, 1, &vbv);
+		ctx.list->SetPipelineState(pso.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.ExecuteAndWait();
 		const auto pxTopo = readCenterRgba();
-		if (!(pxTopo[0] == 0 && pxTopo[1] == 255 && pxTopo[2] == 0)) {
-			std::fprintf(stderr, "H8-07 pxTopo = (%u,%u,%u,%u)\n", pxTopo[0], pxTopo[1], pxTopo[2], pxTopo[3]);
-		}
 		H8Require(pxTopo[0] == 0 && pxTopo[1] == 255 && pxTopo[2] == 0,
-			"H8-07 PrepareGameShader with topology=triangle_list ran after F10 reload without re-setting topology");
+			"H8-07 PrepareGameShader with topology=triangle_list rendered green once topology is bound in current generation");
 
 		// (b) Inline [CustomShader*] inside [TextureOverride*] with draw = from_caller AND draw = auto
 		const auto inlineIni = dir / L"inline_h807.ini";

@@ -67,11 +67,9 @@ class DX12KeyVmContextScope
 public:
 	DX12KeyVmContextScope(Bunny::CpuCommandLists &lists, DX12KeyEvalContext *ctx) : mLists(lists)
 	{
-		const auto numbers = DX12CommandListRuntime::GetGlobalCallNumbers();
 		for (auto &[name, list] : mLists) {
 			list.vm.resourceContext = ctx;
 			list.vm.drawContext = ctx;
-			list.vm.callNumbers = numbers;
 		}
 	}
 

@@ -789,7 +789,6 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			UINT StartVertexLocation, UINT StartInstanceLocation) override
 		{
 			++mRuntimeState.callNumbers->draw;
-			DX12CommandListRuntime::IncrementGlobalDrawCount();
 			if (VertexCountPerInstance && InstanceCount)
 				MarkRenderedGraphicsWork();
 			RestoreReloadedIaBindings();
@@ -851,7 +850,6 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		INT BaseVertexLocation, UINT StartInstanceLocation) override
 	{
 			++mRuntimeState.callNumbers->draw;
-			DX12CommandListRuntime::IncrementGlobalDrawCount();
 			if (IndexCountPerInstance && InstanceCount)
 				MarkRenderedGraphicsWork();
 		RestoreReloadedIaBindings();
@@ -918,7 +916,6 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 	void STDMETHODCALLTYPE Dispatch(UINT ThreadGroupCountX, UINT ThreadGroupCountY, UINT ThreadGroupCountZ) override
 	{
 		++mRuntimeState.callNumbers->dispatch;
-		DX12CommandListRuntime::IncrementGlobalDispatchCount();
 		const auto gpu = MarkGpu(DX12GpuTimeline::Kind::Dispatch, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
 		DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::Dispatch);
 		if (DX12Mcp::Tracing.load(std::memory_order_relaxed))
@@ -2169,10 +2166,8 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			const bool draw = type == DrawCall::DrawInstancedIndirect || type == DrawCall::DrawIndexedInstancedIndirect;
 			if (draw) {
 				++mRuntimeState.callNumbers->draw;
-				DX12CommandListRuntime::IncrementGlobalDrawCount();
 			} else if (type == DrawCall::DispatchIndirect) {
 				++mRuntimeState.callNumbers->dispatch;
-				DX12CommandListRuntime::IncrementGlobalDispatchCount();
 			}
 			if (MaxCommandCount && !mRuntimeState.recordedGraphicsWork && DX12RuntimeState::UsesRenderedRecordingClock() &&
 				(draw || terminal == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH))
