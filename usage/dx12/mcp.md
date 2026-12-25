@@ -87,11 +87,11 @@ hunting = 2
 
 ## 定点 GPU 采集
 
-`dx12_live_capture` 在下一次匹配的应用 `draw`（同时匹配 `DrawInstanced` 与 `DrawIndexedInstanced`）、`draw_indexed`、`dispatch` 或 `execute_indirect` 周围录制 GPU 复制（底层 `LIVE_ARM` 支持 `source=game|mod`、着色器/IB 哈希匹配与 `COMMON` 状态资源直接安全读回）。可以选择 `ib`、`vb`、`cbv`、`srv`、`uav`、`so`（Stream Output 目标缓冲）或 `indirect`（`ExecuteIndirect` 参数缓冲），指定槽位/寄存器、space、字节范围，以及 before、after 或 both。也可以用着色器 hash、命令列表地址、元素数量和匹配序号缩小范围。对于 DrawIndexed 的 IB，`indexed_range: true` 先缩到本次 draw 消耗的索引范围。`ib`、`vb`、`so` 与 `indirect` 在关闭逻辑描述符追踪时同样可用。
+`dx12_live_capture` 在下一次匹配的应用 `draw`（同时匹配 `DrawInstanced` 与 `DrawIndexedInstanced`）、`draw_indexed`、`dispatch` 或 `execute_indirect` 周围录制 GPU 复制（底层 `LIVE_ARM` 支持 `source=game|mod` 区分游戏原调用与生产路径 Mod 注入的绘制/派发、`stage=any|vs|hs|ds|gs|ps|cs` 阶段消歧（避免同槽位 VS 与 PS 绑定冲突）、着色器/IB 哈希匹配与 `COMMON` 状态资源直接安全读回）。可以选择 `ib`、`vb`、`cbv`、`srv`、`uav`、`so`（Stream Output 目标缓冲）或 `indirect`（`ExecuteIndirect` 参数缓冲），指定槽位/寄存器、space、字节范围，以及 before、after 或 both。也可以用着色器 hash、命令列表地址、元素数量和匹配序号缩小范围。对于 `draw_indexed` 的 `ib`，`indexed_range: true` 先缩到本次 draw 消耗的索引范围（对非 `draw_indexed`/`ib` 组合会在武装阶段直接报错拒绝）。`ib`、`vb`、`so` 与 `indirect` 在关闭逻辑描述符追踪时同样可用。
 
 `dx12_gpu_readback` 按目前仍存活的 buffer GPU 虚拟地址，在主 direct 队列上提交独立的复制列表（单次最大 16 MiB，数据写入 `phase="before"`）。可以使用实时抓取返回的 `gpu_address`，或 F8 绑定中实际需要的 GPU 地址。请在读取前完成其他队列对同一资源的写入。两个入口都通过 `dx12_live_capture_status` 等待 GPU fence，用 `dx12_live_capture_bytes` 分页取回字节（每片最大 60 KiB，返回 Base64），或用 `dx12_live_capture_cancel` 取消尚未完成的定点任务。
 
-`dx12_texture_dhash` 按匹配调用的 SRV 寄存器和 space 采集 Texture2D 输入的一个 mip（底层 `TEXTURE_DHASH` 支持逗号/区间多槽如 `0,1` / `0-2` 与可选 IB 哈希过滤，在一次匹配调用中采集全部目标槽并通过 `"slots": [...]` 数组返回各槽独立 dHash 与元数据）。复制后的纹理交给隔离的 WARP 设备执行 DX11 的 dHash 着色器。支持规格化采样和 sRGB 视图，结果为 64 位十六进制。`mip_min` 默认 256，设为 0 时取视图的首个 mip。
+`dx12_texture_dhash` 按匹配调用的 SRV 寄存器和 space 采集 Texture2D 输入的一个 mip（底层 `TEXTURE_DHASH` 支持逗号/区间多槽如 `0,1` / `0-2` 与可选 IB 哈希过滤，在一次匹配调用中采集全部目标槽并通过 `"slots": [...]` 数组返回各槽独立 dHash 与元数据；对早期命令列表已上传的静态只读默认堆纹理，自动查询全局追踪状态以安全读回，不再误报 `source_state_unobserved`）。复制后的纹理交给隔离的 WARP 设备执行 DX11 的 dHash 着色器。支持规格化采样和 sRGB 视图，结果为 64 位十六进制。`mip_min` 默认 256，设为 0 时取视图的首个 mip。
 
 额外的绑定跟踪和复制只在请求有效时启用。每个进程同时接收一个定点任务。新任务会替换已结束的结果，请先读完字节。工具会报告资源状态未观测、列表在采集开始前已开始录制、帧数超时，以及渲染通道、受保护资源或 predication 等复制限制。实时前后快照包围应用调用，启用 Mod 时可能涵盖该调用内部的 Mod 命令。
 
@@ -122,7 +122,7 @@ python scripts/dx12-draw-plan.py FrameAnalysis-001 --ib e86cea62 --first-index 4
 3. 结束记录后，从 `dx12_calls` 取得 `call_index`，调用 `dx12_resource_trace_chain`（`call_index` 与 `event` 二选一）。有多个匹配时，用 `dx12_resource_trace_list` 的 submit 引用选定具体 event。
 4. 用 `dx12_resource_trace_event` 检查单个证据。启用了 `samples` 且事件包含样本时，使用 `dx12_resource_trace_bytes` 读取 CPU 字节（单样本上限 4096 字节）。
 
-命令列表的录制事件和每次提交的回放记录分别保留。GPU 拷贝会保存源、目标与已知字节范围。创建、Map、Unmap、WriteToSubresource 和销毁事件保留 CPU 线程与 QPC，`stacks` 可记录原生调用栈地址并同步解析 `stack_symbols`（`module.dll+0x偏移` 格式）；底层 `TRACE_ARM` 支持按 `op=`/`resource=`/`ib=`/`shader=<hex>` 定向过滤记录事件，`TRACE_CHAIN` 完整追踪 Draw/Dispatch 因果溯源（含着色器哈希与已绑定资源句柄/字节范围）。GPU 计算生产者根据 F8 的 UAV 绑定和录制事件关联。跨队列路径返回观测到的 Signal/Wait 候选，用于判断先后关系。
+命令列表的录制事件和每次提交的回放记录分别保留。GPU 拷贝会保存源、目标与已知字节范围；`ClearRenderTargetView`/`ClearDepthStencilView` 同步解析并记录真实的渲染目标/深度资源指针。创建、Map、Unmap、WriteToSubresource 和销毁事件保留 CPU 线程与 QPC，`stacks` 可记录原生调用栈地址并同步解析 `stack_symbols`（`module.dll+0x偏移` 格式）；底层 `TRACE_ARM` 支持按 `op=`/`resource=`/`ib=`/`shader=<hex>` 定向过滤 `TRACE_LIST` 事件列表，同时保留完整血缘事件缓冲供 `TRACE_CHAIN` 穿透被过滤掉的上游 `CopyBuffer`/计算派发生产者进行完整因果溯源（含着色器哈希、已绑定资源句柄/字节范围与 Mod 注入的计算派发）。GPU 计算生产者根据 F8 的 UAV 绑定和录制事件关联。跨队列路径返回观测到的 Signal/Wait 候选，用于判断先后关系。
 
 对于首个 Present 前发生的资源创建与上传，可在 [System] 下设置 `mcp_trace_startup_frames`（1 至 300）并重启。记录会受采集窗口、事件容量和采样上限约束。持续映射内存的普通 CPU 写入、采集开始前的调用、未通过包装接口的操作和引擎内部排队需要相应的生产者观测点。UAV 绑定记录表明资源可写，着色器实际写入的精确字节范围需要额外证据。
 

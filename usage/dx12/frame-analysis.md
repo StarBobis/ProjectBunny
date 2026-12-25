@@ -26,17 +26,17 @@ F8 捕获一帧，前提是 `[DX12Gates]` 的 `descriptor_history`（及从设�
 | `dds`、`jpg`/`jpeg`/`jps`、`jpg_dds`/`jps_dds` | 纹理导出格式（`jpg_dds` 优先导出 JPEG，BC 压缩等不支持 JPEG 的格式自动回退 DDS） |
 | `persist` | 修改本次捕获后续调用的默认选项 |
 | `clear_rt` | 在命令列表选项生效后执行，每次捕获中首次见到绑定的渲染目标与 UAV 时清零，同帧后续绘制/派发不重复清零 |
-| `hold` | 按住 `analyse_frame`（F8）期间跨多帧持续抓帧，文件加 `<frameNo>.` 前缀，松开后结束（单次最多 64 帧） |
-| `dump_on_unmap` | 捕获期间拦截上传缓冲 `Map`/`Unmap` 写入并导出为 `unmap-*`（配合 `desc` 同步写出伴随 `.dsc`） |
-| `dump_on_update` | 捕获期间拦截 `WriteToSubresource`、`CopyBufferRegion`、`CopyTextureRegion` 与 `CopyResource` 并导出为 `update-*`（配合 `desc` 同步写出伴随 `.dsc`） |
+| `hold` | 按住 `analyse_frame`（F8）期间跨多帧持续抓帧，文件加 `<frameNo>.` 前缀，松开后结束并在叠加层与日志提示完成帧数（单次最多 64 帧） |
+| `dump_on_unmap` | 捕获期间拦截上传缓冲 `Map`/`Unmap` 写入并导出为 `unmap-*`（配合 `desc` 同步写出伴随 `.dsc`；配合 `share_dupes`/`symlink` 自动接入 `FrameAnalysisDeduped` / `deduped` 去重链接） |
+| `dump_on_update` | 捕获期间拦截 `WriteToSubresource`、`CopyBufferRegion`、`CopyTextureRegion` 与 `CopyResource` 并导出为 `update-*`（配合 `desc` 同步写出伴随 `.dsc`；配合 `share_dupes`/`symlink` 自动接入 `FrameAnalysisDeduped` / `deduped` 去重链接） |
 | `share_dupes` | 将去重文件放入捕获目录同级的共享 `FrameAnalysisDeduped` 目录，跨多次 F8 复用 |
-| `symlink`、`filename_reg`、`filename_handle`、`mono` | F8 默认在捕获目录顶层为去重产物与 `.dsc` 创建按调用链接（`symlink` 优先相对符号链接，否则优先硬链接并在接近 NTFS 1024 链接上限时原位轮转 inode，失败时依次回退 `.lnk` 快捷方式与复制），支持寄存器优先命名（`filename_reg`）、附加资源句柄（`filename_handle`）与 `track_texture_updates = 2` 污染标记（`=!<MUCS>!`） |
+| `symlink`、`filename_reg`、`filename_handle`、`mono`、`deferred_ctx_immediate`、`deferred_ctx_accurate` | F8 默认在捕获目录顶层为去重产物与 `.dsc` 创建按调用链接（`symlink` 优先相对符号链接，否则优先硬链接并在接近 NTFS 1024 链接上限时原位轮转 inode，失败时依次回退 `.lnk` 快捷方式与复制），支持寄存器优先命名（`filename_reg`）、附加资源句柄（`filename_handle`）、`track_texture_updates = 2` 污染标记（`=!<MUCS>!`）及 DX11 兼容项 `deferred_ctx_immediate`/`deferred_ctx_accurate` |
 
-多个选项以空格分隔。普通命令默认在 pre 执行。同一次调用里的普通选项会合并，作为该次调用的完整选择。`persist` 设置本次捕获后续调用的默认选项。如果一次性选项和 `persist` 同时出现，当前调用采用一次性选项。下一次 F8 恢复默认范围。无法识别的选项会产生配置警告，同一行中的有效选项继续生效。空值或只含无效选项的命令会让当前调用跳过绑定资源导出。
+多个选项以任意空白字符（空格、制表符或换行）分隔。普通命令默认在 pre 执行。同一次调用里的普通选项会合并，作为该次调用的完整选择。`persist` 设置本次捕获后续调用的默认选项。如果一次性选项和 `persist` 同时出现，当前调用采用一次性选项。下一次 F8 恢复默认范围。无法识别的选项会产生配置警告，同一行中的有效选项继续生效。空值或只含无效选项的命令会让当前调用跳过绑定资源导出。
 
 `buf` 导出缓冲区的原始字节，`txt` 导出文本。两者可以合用。这两个选项只决定文件格式，还需要用上表的选项选取绑定。选了 `dump_cb`、`dump_vb` 或 `dump_ib` 但省略格式时，当前调用选中的所有缓冲区均导出文本，包括同时选中的 SRV 或 UAV 缓冲区。仅选 `dump_tex` 或 `dump_rt` 时，添加 `buf` 或 `txt` 才会导出其中的缓冲区。省略纹理格式时，选中的纹理默认导出 DDS。`dump_cb_txt`、`dump_vb_txt`、`dump_ib_txt` 分别等价于对应的绑定选项加 `txt`。
 
-`dds`、`jpg`/`jpeg`/`jps` 与 `jpg_dds`/`jps_dds` 可与绑定选项组合。例如 `analyse_options = dump_tex jpg_dds` 会对普通 2D 纹理导出 `.jpg`，对 BC 压缩等不支持 JPEG 的格式自动回退 `.dds`。DX11 兼容写法 `dump_tex_dds`、`dump_rt_dds`、`dump_depth_dds`、`dump_tex_jps`、`dump_rt_jps`、`dump_depth_jps` 均已支持并保留对应绑定与格式标志。F8 默认会在捕获目录顶层为每次调用的去重产物与 `.dsc` 生成按调用链接（启用 `symlink` 时优先相对符号链接，默认优先硬链接并在接近 NTFS 1024 硬链接上限时原位轮转 inode，失败时依次回退 Windows `.lnk` 快捷方式与文件复制）；对于索引绘制的 `vb*.txt`，F8 会扫描本次调用实际消费的 IB 索引范围自动收敛导出顶点数（`determine_vb_count`）；对于包含已反射 SRV 声明的像素着色器，自动跳过未声明的冗余 `ps-t*` 槽位以减少无关贴图导出。
+`dds`、`jpg`/`jpeg`/`jps` 与 `jpg_dds`/`jps_dds` 可与绑定选项组合。例如 `analyse_options = dump_tex jpg_dds` 会对普通 2D 纹理导出 `.jpg`，对 BC 压缩等不支持 JPEG 的格式自动回退 `.dds`。DX11 兼容写法 `dump_tex_dds`、`dump_rt_dds`、`dump_depth_dds`、`dump_tex_jps`、`dump_rt_jps`、`dump_depth_jps` 均已支持并保留对应绑定与格式标志。F8 默认会在捕获目录顶层为每次调用的去重产物与 `.dsc` 生成按调用链接（启用 `symlink` 时优先相对符号链接，默认优先硬链接并在接近 NTFS 1024 硬链接上限时原位轮转 inode，失败时依次回退 Windows `.lnk` 快捷方式与文件复制）；对于索引绘制的 `vb*.txt`，F8 会扫描本次调用实际消费的 IB 索引范围自动收敛导出顶点数（`determine_vb_count`）；对于包含已反射 SRV 声明的像素着色器，自动跳过未声明的冗余 `ps-t*` 槽位以及内部 `IniParams` 槽（默认 `t120`，space 0）以减少无关贴图导出。
 
 在 `[Hunting]` 中，`dump_mips = 1`（默认）会把普通二维纹理的全部 mip 和数组切片写进同一个 DDS。通过立方体 SRV 观察到的资源还会保留立方体面。设为 `0` 时只读回第一张图的最高分辨率层。设置在 F10 重载后生效。多个 mip 或切片的 DDS 文件名以 `-full`、`-cube` 或 `-top` 区分。对于使用独立深度／模板平面或视频平面的多层资源，当前沿用首表面导出，并在抓帧日志中记录 `TextureDumpTopSurface`。
 
@@ -101,7 +101,7 @@ dump = txt ResourceWeights
 
 默认和 `pre dump` 在调用前执行。图形覆盖使用上面的 `post run` 写法在绘制后导出。普通 Dispatch 还可直接写 `post dump = ResourceWeights`。使用 `ref` 别名时读取该次执行时指向的资源，文件名保留命令中写的目标。每次执行都有独立序号，例如 `cmd-000001-[ShaderOverrideCapture]-ResourceWeights.buf`。段名或目标中的 Windows 文件名保留字符会替换成下划线。
 
-要查看游戏纹理的描述，可在图形覆盖中先写 `ResourceCaptured = ref ps-t3`，再写 `dump = desc ResourceCaptured`。游戏二维纹理即使只绑定一个 mip，`.dsc` 仍记录底层分配的宽高、格式和完整 mip 数。命名引用保留赋值时选中的纹理，清空引用后再次执行会跳过。若同时请求 `desc dds`，游戏纹理会生成描述，`log.jsonl` 的 `CommandDumpSkipped` 行记录同一序号下跳过像素导出的原因。
+要查看游戏纹理的描述或像素，可在图形覆盖中先写 `ResourceCaptured = ref ps-t3`，再写 `dump = desc dds ResourceCaptured`。游戏二维纹理即使只绑定一个 mip，`.dsc` 仍记录底层分配的宽高、格式和完整 mip 数。命名引用保留赋值时选中的纹理，清空引用后再次执行会跳过。当该引用覆盖完整资源且资源状态已知时（以及通过 `copy` 得到的 GPU 纹理副本或着色器写入的命名 RTV/UAV 纹理），`dump = dds` / `jpg` / `jpg_dds` 会自动发起 GPU 读回导出顶层像素；若视图仅覆盖部分 mip/切片或重解释了格式，则保留 `.dsc` 并在 `log.jsonl` 的 `CommandDumpSkipped` 中记录 `partial_or_reinterpreted_view`。
 
 除命名资源外，`dump =` 也完整支持扩展目标写法：
 
@@ -111,7 +111,7 @@ dump = txt ResourceWeights
 - **原生 Render Pass 延迟读回**：在 `ID3D12GraphicsCommandList4::BeginRenderPass`..`EndRenderPass` 内部触发的 `dump =`（以及 `dump_indirect`）会自动延迟到 `EndRenderPass()` 返回后立即执行复制，避免在 Render Pass 内插入非法 `ResourceBarrier`/`Copy*`，并在 `log.jsonl` 记录 `RenderPassReadbackDeferred`；`D3D12_RENDER_PASS_FLAG_SUSPENDING_PASS` 通道则安全记为 `unsafe_copy_scope`。
 
 > [!NOTE]
-> 对不带 `->Region` 的纯命名 `Resource*` 纹理引用（如 `ResourceCopy = copy ResourceImage`），仍保持仅导出 `.dsc` 并在请求像素时记录 `no_immutable_texture_upload` 的既有语义；需要直接抓取 GPU 纹理像素时请直接使用管线槽（如 `dump = jpg ps-t0`、`dump = jpg o0`）或资源池目标。
+> 通过 `copy` 得到的命名 GPU 纹理副本、着色器写入的命名 RTV/UAV 纹理，以及状态已知且覆盖完整资源范围的 `ref ps-tN` 捕获纹理，均已支持直接通过 `dump = dds|jpg|jpg_dds Resource*` 发起 GPU 像素读回；状态未知或部分子视图则会继续写出 `.dsc` 并在 `CommandDumpSkipped` 中报告具体跳过原因。
 
 #### 同时导出 JPEG、DDS 和 GPU 副本描述
 
@@ -139,7 +139,7 @@ filename = Albedo.png
 
 第一条 `dump` 生成同一序号的 `.jpg` 和 `.dds`。`ref` 保留赋值时的 GPU 副本，清空 `ResourceProbeCopy` 后，第二条 `dump` 仍能以 `ResourceProbeSaved` 的名字生成另一个序号的 `.dsc`。复制失败时会保留目标原有的内容。每次保存引用后都要清空 `ResourceProbeCopy`，这样下次复制失败时就不会读到旧副本。导出后再清空 `ResourceProbeSaved`，释放这条引用。
 
-把第二条 `dump` 改为 `dump = desc jpg_dds ResourceProbeSaved` 时，仍可得到描述。GPU 副本没有可供导出的只读上传数据，日志会记录 `no_immutable_texture_upload`。导出器不会用原文件的像素代替副本内容。
+把第二条 `dump` 改为 `dump = desc jpg_dds ResourceProbeSaved` 时，会同时写出 `.dsc` 并通过 GPU 读回生成该副本的实际 `.jpg`（或不支持 JPEG 格式时回退 `.dds`）；若目标为状态未知的外部纹理，则会保留 `.dsc` 并在日志中记录 `no_immutable_texture_upload`，不会用原文件像素冒充副本内容。
 
 在 `log.jsonl` 中搜索 `CommandDumpSkipped`，用 `target` 核对段名和资源名，用 `occurrence` 对照文件序号。例如 `7` 对应 `cmd-000007-`。同序号的其他格式可能已成功写入。
 

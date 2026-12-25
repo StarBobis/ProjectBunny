@@ -111,6 +111,7 @@ additional_foreground_window = My Controller
 | 键 | 默认值 | 说明 |
 | --- | --- | --- |
 | `proxy_d3d12` | 空（默认 `System32\d3d12.dll`，需重启） | 自定义代理链下游 `d3d12` DLL 路径（支持相对 DLL 目录、绝对路径或按 `SearchPathW` 系统搜索），带自加载递归保护并在失败时自动回退至 `System32\d3d12.dll` |
+| `skip_swapchain_wrap` | `0`（需重启） | 设为 `1` 时跳过 DXGI 交换链包装，直接返回原生交换链对象（适用于特殊宿主/叠层冲突排查，同步兼容 `GIMI_HOSTED_RESHADE_DLL` / `GIMI_HOSTED_RESHADE_CONFIG` 托管 ReShade D3D12 与多交换链动态主渲染交换链选举） |
 | `load_library_redirect` | `2`（启用 `proxy_d3d12` 时自动为 `0`） | 拦截 `LoadLibraryExW` 对 `System32\d3d12.dll` 绝对路径的加载并重定向到本机代理 `d3d12.dll`（`0` 关闭、`1` 延迟启用、`2` 启动即安装；支持 `SUPPRESS_3DMIGOTO_REDIRECT` 单次线程级抑制与 `original_d3d12.dll` 绕过） |
 | `clear_unknown_settings` | `1`（模板显式设为 `0`） | `0` 保留未加载 Mod 的已保存变量；`1` 在连续两次显式重载观察到相同未知项后清理。用户设置写回采用与 DX11 共用的 SSMT 跨进程加锁原地合并与 `.ssmt-backup-<sha256>` 内容寻址备份机制 |
 | `settings_auto_save_interval` | `60` | 持久设置自动保存间隔（秒）；负值禁用周期自动保存（正常退出经 `atexit` 安全刷盘，不在 `DLL_PROCESS_DETACH` 持加载器锁执行文件 I/O） |
@@ -152,7 +153,7 @@ additional_foreground_window = My Controller
 | `auto_check_texture_slots` | 空 | 为每次图形绘制与计算派发自动执行 `CheckTextureOverride` 的固定槽位列表（如 `ps-t0 cs-t0`，支持无 `ShaderOverride` 触发、同绘制去重与 `handling = skip`） |
 | `track_texture_updates` | `1` | 纹理更新内容哈希策略：`0` 保持首次哈希不随更新重算；`1` 在 `CopyTextureRegion`/`WriteToSubresource` 等更新时重算并在 `Clear*`/`ResolveSubresource*`/`DiscardResource` 时失效；`2` 启用完整更新与哈希污染追踪（记录 `orig_hash` 与 `M`/`U`/`C`/`S` 污染来源，导出至 F8 文件名、`log.txt` 与 `ShaderUsage.txt`） |
 | `cache_resource_data` | `none` | 控制允许 `->HashRegion` / `->SpatialHash` 读取的缓冲类别（`none`/`vertex_buffer`/`index_buffer`/`constant_buffer`/`all`，空格分隔；无效项告警并复位为 `none`） |
-| `track_region_hashes` | `0` | 设为 `1` 时启用全部缓冲数据缓存（覆盖 `cache_resource_data` 为 `all`）并放宽 `draw_has_override` 对已绑定 IB/VB 的快速放行 |
+| `track_region_hashes` | `0` | 设为 `1` 时启用全部缓冲数据缓存（覆盖 `cache_resource_data` 为 `all`，支持跨线程 `Map`/`Unmap` 与亚 4 KiB 局部写合并）、索引绘制 VB 区域哈希估算与区域优先匹配，并放宽 `draw_has_override` 对已绑定 IB/VB 的快速放行 |
 | `dhash_mip_size` | `256` | GPU 感知哈希（dHash）计算优先选取的最小 mip 尺寸（`0` 表示始终使用 mip 0） |
 | `dhash_allow_rehash` | `0` | 设为 `1` 时在纹理经 `CopyTextureRegion`/`CopyResource` 更新后允许重新计算 dHash，默认复用首次哈希缓存 |
 | `allow_buffer_resize` | `1` | 控制 `[TextureOverride*]` 的创建期缓冲区扩容（`override_byte_width` / `override_byte_stride` + `override_vertex_count` 及 `VertexLimitRaise` 回退）；设为 `0` 时禁止扩容 |
@@ -187,7 +188,7 @@ expression_short_circuit = 1
 | `upscale_mode` | `0` | 配合 `upscaling = 1` 与窗口尺寸钩子选择缩放模式：`0` 使用虚拟纹理后备缓冲；`1` 创建隐藏窗口真实次级 `IDXGISwapChain3`（支持就地 `ResizeBuffers`，创建失败自动回退模式 `0`） |
 | `toggle_full_screen` / `force_full_screen_on_key` | 空 | 绑定快捷键以切换全屏状态或强制进入全屏 |
 
-`[Hunting]` 支持 `hunting`（`0`/`1`/`2`，省略时重载保留当前状态；`0` 禁用 Hunting 热键且运行时值 `hunting` 保持为 `2`）、`repeat_rate`（默认 `6` 次/秒，`0` 关闭长按连发）、`overlay_buffer_hash_lifetime`（默认 `-1` 不自动过期，非负整数按未出现帧数淘汰 IB/VB 候选）、`dump_mips`（默认 `1`）、`analyse_options`、`verbose_overlay`、`monitor_performance_interval`（性能 HUD 刷新间隔秒数）、`tune_enable`/`tune_step`/`tune1_up`–`tune4_down` 及各内置热键（详见[定位与导出](./hunting)与[帧分析](./frame-analysis)）。`[Include] exclude_recursive` 支持与 DX11 一致的 PCRE2 通配符（`*`、`?`、中间与后缀通配）。
+`[Hunting]` 支持 `hunting`（`0`/`1`/`2`，省略时重载保留当前状态；`0` 禁用 Hunting 热键且运行时值 `hunting` 保持为 `2`）、`overlay_language`（`auto`/`zh-CN`/`en`，控制叠字与通知语言）、`repeat_rate`（默认 `6` 次/秒，`0` 关闭长按连发）、`overlay_buffer_hash_lifetime`（默认 `-1` 不自动过期，非负整数按未出现帧数淘汰 IB/VB 候选）、`dump_mips`（默认 `1`）、`analyse_options`、`verbose_overlay`、`monitor_performance_interval`（性能 HUD 刷新间隔秒数）、`tune_enable`/`tune_step`/`tune1_up`–`tune4_down` 及各内置热键（详见[定位与导出](./hunting)与[帧分析](./frame-analysis)）。`[Include] exclude_recursive` 支持与 DX11 一致的 PCRE2 通配符（`*`、`?`、中间与后缀通配）。
 
 `[DX12Gates]` 提供 46 个按阶段开关，可隔离 Mod 管线、描述符逻辑记录、物理镜像、`texture_hash_eager` 和 `descriptor_native_palette_views`（需启动时启用）；完整列表见[MCP 逐阶段性能测试](./mcp#逐阶段性能测试)。
 

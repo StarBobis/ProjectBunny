@@ -46,11 +46,11 @@ reload_fixes = ctrl VK_F10
 ```
 
 - **`marking_mode` / `next_marking_mode`**：控制命中当前选中目标时的渲染效果，按 `next_marking_mode` 可在运行期循环切换，且 F10 重载在 INI 值未变时保留当前循环模式：
-  - `skip`（默认）：跳过命中的绘制或计算派发；
+  - `skip`（默认）：跳过命中的绘制或计算派发（与 DX11 一致，命中绘制仍完整执行所属 `[ShaderOverride*]`/`[TextureOverride*]` 的 pre/post 命令列表与变量赋值，仅抑制原绘制与替换绘制）；
   - `original`：跳过 ShaderFix 与覆盖命令，以游戏原始着色器执行；
-  - `pink`：使用派生的洋红色像素着色器 `(1, 0, 1, 1)`（关闭混合）高亮绘制目标；计算派发按跳过处理；
+  - `pink`：使用派生的洋红色像素着色器 `(1, 0, 1, 1)`（关闭混合）高亮绘制目标；与 DX11 一致，不跳过已选中的计算派发；
   - `mono`：保持正常渲染不跳过；
-  - `zero`：使用派生的全零像素着色器 `(0, 0, 0, 0)`（关闭混合）渲染绘制目标；计算派发按跳过处理。
+  - `zero`：使用派生的全零像素着色器 `(0, 0, 0, 0)`（关闭混合）渲染绘制目标；与 DX11 一致，不跳过已选中的计算派发。
 - **`marking_actions`**：按下 `mark_*` 标记目标时触发的动作组合（默认 `clipboard hlsl`）：
   - `clipboard`：将目标 Hash 复制到剪贴板（同时检查 `ShaderFixes` 既有文件冲突与刷新 mtime）；
   - `hlsl`：将 DXBC SM4/SM5 着色器自动反编译（固定附带原 ASM 注释）写入 `ShaderFixes/<hash>-<stage>_replace.txt` 并立即做编译校验——若与 `asm` 同用且 HLSL 编译通过，仅保留 `_replace.txt` 避免同哈希自冲突；若反编译或编译失败且启用了 `asm`，自动删除失败的 `_replace.txt`、弹出提示并回退写出含报错注释的 `.txt` 汇编；
@@ -60,7 +60,8 @@ reload_fixes = ctrl VK_F10
   - `snapshot_if_pink`：与 `mono_snapshot` 合用时，仅在 `marking_mode = pink` 时触发快照。
 - **`show_original`**：长按热键（即使 `hunting = 2` 软关闭时也生效）。按住期间临时跳过全部图形/计算 ShaderFix、`ShaderOverride`、`ShaderRegex`、Present 覆盖与间接绘制修改，显示游戏原生画面，松开后立即恢复。
 - **`toggle_mods`**：全局 Mod 开关（默认 `no_modifiers no_VK_DECIMAL VK_F6`，即使 `hunting = 0` 也会注册；留空 `toggle_mods =` 可禁用）。按一次暂停全部 Mod 替换钩子（Draw/Dispatch/ExecuteIndirect 覆盖、ShaderFix PSO、PreSkin、Mod 热键与 `[Present]` 命令列表）并在屏幕显示 `MODS: OFF` 提示，同时保留 F8 帧分析、F10 重载与定位功能；再按一次恢复 `MODS: ON`，无需重新加载磁盘资源。
-- **`reload_fixes`**：仅重新扫描并热重载 `override_directory` 中的 `ShaderFixes` 着色器文件，不重新解析 `d3dx.ini`，保留运行中的 `[Constants]` 标量、资源池与 Preset 状态；重载时立即编译校验全部扫描到的修复文件，语法或绑定错误第一时间以 `Dire` 级告警显示在叠加层上。
+- **`reload_fixes`**：仅重新扫描并热重载 `override_directory` 中的 `ShaderFixes` 着色器文件，不重新解析 `d3dx.ini`，保留运行中的 `[Constants]` 标量、资源池、命令列表、按键与 Preset 状态（使用独立的 `ShaderFix` 代次，不影响 INI 配置代次）；重载时通过与主编译路径一致的 `#include` 与 Unicode 路径编译器立即校验全部扫描到的修复文件，语法或绑定错误第一时间以 `Dire` 级告警显示在叠加层上。
+- **`overlay_language`**：控制叠字与通知提示语言，支持 `auto`（默认，按系统语言自动选择）、`zh-CN` 与 `en`，与 DX11 保持一致。
 
 ## 更改定位快捷键
 

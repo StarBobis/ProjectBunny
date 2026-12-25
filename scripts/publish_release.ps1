@@ -281,6 +281,36 @@ Write-Host "===== Publishing $tag to $releaseRepoUrl =====" -ForegroundColor Cya
 # the version never requires touching this switch.
 $releaseBody = "ProjectBunny $tag - DirectX 11 + DirectX 12, Release x64."
 switch ($tag) {
+    'v1.3.48' {
+        $releaseBody = @'
+## DX12 全域深度复审与 10 轮兼容性/正确性闭环（H8-01–H8-10）
+
+在 `v1.3.47` 基础上对 `src/DirectX11` 与 `src/DirectX12` 全部子系统进行了逐模块深度排查，定位并闭环了 10 批隐蔽内存安全、并发生命周期、DXGI/设备、表达式求值、命令列表 VM、着色器/CustomShader/反编译器、资源池/复制/清除/转储、TextureOverride/追踪与 Hunting/F8/MCP 一致性缺陷：
+
+- **并发生命周期、DXGI 与设备对齐（H8-01–H8-03）**：
+  - 修复多线程内存与锁序边界、崩溃转储工作线程生命周期与性能 HUD 统计/列格式化缺陷。
+  - 在 DX12 补齐 `[Hunting] overlay_language`（`auto`/`zh-CN`/`en`）、托管 ReShade D3D12（`GIMI_HOSTED_RESHADE_DLL` / `GIMI_HOSTED_RESHADE_CONFIG`）、`[System] skip_swapchain_wrap`、私有直通互操作 IID 与多交换链动态渲染主交换链选举。
+  - 对齐交换链创建期覆写、`ForceFullScreen`、`waitfordebugger` 等待前先行完成日志/崩溃/钩子初始化、`ResizeBuffers(0, 0)`、`D3D12ProcessGate`/`D3D12Proxy` 与 `IniDocument::GetInt` 边界。
+- **表达式求值、命令列表 VM 与回调时机（H8-04–H8-06）**：
+  - 修复表达式大小写不敏感解析、阶段槽判断、短路求值、`kFrameVarAll`、`[BuiltIn*]`/`[Key*]`/`[Preset*]`/`[Constants]` 的 `@Pool*`/`post $PoolPersist`/`Pool->SourceStride` 及未绑定 `rt_width = -1` / `ps = -0.0f`（保持 `draw_number`/`dispatch_number` 严格限定于游戏命令列表录制上下文）。
+  - 修复命令列表 VM 快路径、编译期 pre/post、静态 `local $x`、子 `[CommandList*]` 局部变量跨越 `[TextureOverride*]` pre→post 传递、`handling = skip/abort` 守卫、重复哈希槽位重映射、非索引绘制绑定 IB 匹配，以及 `[Present]`/`[Clear*]`/`[Key*]`/`[Dispatch*]`/`ExecuteIndirect` 回调对齐、`UpscalingSwitchBb`、`DX12ClearEventInvocation` pre→post 局部变量传递与成环代理警告。
+- **着色器、CustomShader、反编译器与资源管线（H8-07–H8-09）**：
+  - 修复 `IniParams` 探测（`ini_params = -1`、DXBC `SHEX`/`SHDR` 回退、4096 无界上限）、`blend` 合并、FXC SM5 回退、Present 默认混合因子 `{1,1,1,1}`、`scope = inline` 与 `RecordInlineGraphicsElement` 绘制模式、19 项反编译器自动修复标志与 FXC 校验报错注释，以及 `[ShaderRegex*]` 配置告警（同时保留 `PrepareGameShader` 跨 F10 重载的拓扑世代守卫）。
+  - 统一文件纹理池 `FileTexturePool::views` 与通用池 `\x1fPool[slot]`（含区间 `resolve_msaa`）、`copy_desc` 无类型颜色纹理底层、`copy o0/oD/bb/this` 目标覆写、颜色 MSAA 静息态、零拷贝实时 `ResourceDst = ref <buffer slot>`、无类型 RTV/DSV `clear` 与 `clear` 优先级，以及对 GPU 副本/着色器写入/全视图捕获命名纹理的同步 GPU 回读像素 `dump`（保留部分子视图/重解释视图的诊断拒绝与正确可写缓冲 `.dsc` 步长）。
+  - 修复共享 `ExpressionParser::BindingProperties()` 漏放裸资源/槽位键导致 `IaProperties` 与 `$fi = vb1` 失效的问题；对齐 `track_region_hashes` 索引绘制 VB 估算与区域优先规则；修复 `DX12ModAdjustUavDesc` `FirstElement > 0`、创建期精确哈希跳过模糊与溢出回滚、`expand_region_copy = 1` 作用于 `PLACED_FOOTPRINT`、全尺寸 `pSrcBox`/`pDstBox` 误污染、`DX12DHashGpu` 写回与最优 mip 选择、亚 4 KiB 局部缓冲页缓存合并、异步读回 8192 上限与 BC4/BC5/BC6H 条带支持及跨线程分片 `Map`/`Unmap` 追踪。
+- **Hunting、F8 帧分析与 MCP 完善（H8-10）**：
+  - Hunting `marking_mode = pink/zero` 不再跳过计算派发（仅 `skip` 抑制 CS，与 DX11 一致）；`marking_mode = skip` 仍执行 `[ShaderOverride*]`/`[TextureOverride*]` pre/post 命令列表并仅抑制绘制；拆离 `gShaderFixGeneration` 与 `gReloadGeneration`，使 `reload_fixes` 与 `ShaderRegex` 解绑不再意外失效动态命令列表/资源池/按键，并为 `reload_fixes` 补齐 `#include` 与 Unicode 路径支持。
+  - F8 帧分析支持任意空白分隔 `analyse_options` 与 `deferred_ctx_immediate`/`deferred_ctx_accurate`、`hold` 模式结束叠字提示、自动跳过内部 `IniParams`（`t120`）、`dump_on_unmap`/`dump_on_update` 接入 `FrameAnalysisDeduped`/`deduped` 去重链接，并修复单子资源非平面纹理 `Subresource = 0` 的屏障状态追踪。
+  - MCP 补齐 `TEXTURE_DHASH` 静态默认堆纹理回读、`LIVE_ARM` `stage=vs|hs|ds|gs|ps|cs` 阶段消歧与 `indexed_range=1` 校验、真实生产路径 Mod 注入绘制/派发 `source=mod` 捕获、`TRACE_ARM shader=` 下 `TRACE_CHAIN` 完整上游因果溯源，以及 `ClearRenderTargetView`/`ClearDepthStencilView` 真实目标资源指针记录。
+- **文档更新**：同步更新 `docs/DX12-Parity.md` 与 `usage/dx12/`（`hunting.md`、`frame-analysis.md`、`configuration.md`、`mcp.md`、`compatibility.md`）全部 VitePress 2 使用文档。
+
+## 验证
+
+- DX11 Release x64（C++17）与 DX12 Release x64（C++20）全量构建与全套 CTest **166/166** 通过（DX11 **20/20** + DX12 **146/146**，覆盖 `dx12_h8_01`–`dx12_h8_10`、`dx12_runtime_audit` 及 `dx12_analysis_options_capture --debug-layer` 51 项实采，WARP + D3D12 Debug Layer 0 报错）。
+- DX12 Release TIMING x64 构建验证通过；DX11 上游检查无新增提交（基线 `eee4e2af`）；VitePress 2 文档构建通过。
+- 目标游戏与真实硬件显卡、外接 ReShade 及 SSMT4 宿主下的实机兼容性、帧率与复杂多 Mod 组合尚待目标环境实测验证。
+'@
+    }
     'v1.3.47' {
         $releaseBody = @'
 ## DX12 Native 2.0 原语与 2D UI 贴图包支持 + DX11/DX12 SSMT4 全栈集成（PR #31 / #32）
