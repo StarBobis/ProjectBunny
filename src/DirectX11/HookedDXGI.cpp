@@ -197,16 +197,8 @@ static void unwrap_device_for_skipped_swapchain(IUnknown **device)
 static HackerDevice* sort_out_swap_chain_device_mess(IUnknown **device, bool *was_wrapped)
 {
 	HackerDevice *hackerDevice;
-	if (was_wrapped) {
+	if (was_wrapped)
 		*was_wrapped = false;
-		HackerDevice *existing = nullptr;
-		if (device && *device &&
-			SUCCEEDED((*device)->QueryInterface(IID_HackerDevice,
-				reinterpret_cast<void **>(&existing)))) {
-			*was_wrapped = true;
-			existing->Release();
-		}
-	}
 
 	// pDevice could be one of several different things:
 	// - It could be a HackerDevice, if the game called CreateSwapChain()
@@ -232,6 +224,8 @@ static HackerDevice* sort_out_swap_chain_device_mess(IUnknown **device, bool *wa
 	// the refcount on hackerDevice:
 	hackerDevice = lookup_hacker_device(*device);
 	if (hackerDevice) {
+		if (was_wrapped)
+			*was_wrapped = true;
 		// Ensure that pDevice points to the real DX device before
 		// passing it into DX for safety. We can probably get away
 		// without this since it's an IUnknown and DX will have to

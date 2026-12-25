@@ -171,7 +171,7 @@ $buildContent = @"
 chcp 65001 > nul
 call "$vcvars" > nul
 if not "%errorlevel%"=="0" exit /b %errorlevel%
-"$cmake" --build "$buildDir" --target $(if ($ReleasePackage) { "DirectX11 DirectX12 D3DCompiler_46" } else { "DirectX12" })
+"$cmake" --build "$buildDir" --target $(if ($ReleasePackage) { "DirectX11 DirectX12" } else { "DirectX12" })
 exit /b %errorlevel%
 "@
 
@@ -213,10 +213,9 @@ if (-not (Test-Path $outDir)) { New-Item -ItemType Directory -Path $outDir -Forc
 $files = @(
     "src/DirectX11/d3d11.dll",
     "src/DirectX12/d3d12.dll",
-    "src/D3DCompiler_46/d3dcompiler_47.dll",
     "src/DirectXGI/dxgi.dll"
 )
-$required = if ($ReleasePackage) { $files[0..2] } else { "src/DirectX12/d3d12.dll" }
+$required = if ($ReleasePackage) { @("src/DirectX11/d3d11.dll", "src/DirectX12/d3d12.dll") } else { @("src/DirectX12/d3d12.dll") }
 foreach ($f in $required) {
     if (-not (Test-Path -LiteralPath "$buildDir/$f" -PathType Leaf)) {
         Write-Error "Missing required build output $buildDir/$f"
@@ -230,6 +229,15 @@ foreach ($f in $files) {
         Copy-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop
         Write-Host "  Copied: $dst" -ForegroundColor Gray
     }
+}
+if ($ReleasePackage -and $Platform -eq 'x64') {
+    $redistCompiler = Join-Path $root "Dependencies\d3dcompiler_47.dll"
+    if (-not (Test-Path -LiteralPath $redistCompiler -PathType Leaf)) {
+        Write-Error "Missing Microsoft redistributable compiler: $redistCompiler"
+        exit 1
+    }
+    Copy-Item -LiteralPath $redistCompiler -Destination "$outDir\d3dcompiler_47.dll" -Force -ErrorAction Stop
+    Write-Host "  Copied: $outDir\d3dcompiler_47.dll (Microsoft redistributable)" -ForegroundColor Gray
 }
 
 if ($ReleasePackage) { return }

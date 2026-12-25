@@ -96,10 +96,10 @@
 - 链接期 `/INCLUDE:D3D11CreateDevice`。
 - 导出面由 [`d3dxgiWrapper.def`](../src/DirectXGI/d3dxgiWrapper.def) 固定：`CreateDXGIFactory`、`CreateDXGIFactory1`、`CreateDXGIFactory2`、`DXGID3D10*`、`D3DKMT*`、`OpenAdapter10*` 等。
 
-**D3DCompiler（`d3dcompiler_47.dll`）** — [`src/D3DCompiler_46/CMakeLists.txt`](../src/D3DCompiler_46/CMakeLists.txt)
+**D3DCompiler（`D3DCompiler_46` 包装器 vs. 发布用 `d3dcompiler_47.dll`）** — [`src/D3DCompiler_46/CMakeLists.txt`](../src/D3DCompiler_46/CMakeLists.txt)
 
-- 源文件取自 [`src/D3DCompiler/d3dcWrapper.cpp`](../src/D3DCompiler/d3dcWrapper.cpp)；只链接 `d3dcompiler.lib`（转发到系统 `d3dcompiler_47.dll`）。
-- 导出面由 [`D3DCompiler_46.def`](../src/D3DCompiler_46/D3DCompiler_46.def) 固定：`D3DCompile`、`D3DCompile2`、`D3DAssemble`、`D3DDisassemble*`、`D3DReflect`、`D3DGetBlobPart` 等，按序号 `@1`–`@25` 导出。
+- `D3DCompiler_46` 目标编译 [`src/D3DCompiler/d3dcWrapper.cpp`](../src/D3DCompiler/d3dcWrapper.cpp)，是传统 3DMigoto 拦截游戏自编译着色器的调试包装器（运行时要求同目录存在 `D3DCompiler_46_org.dll`，缺省 fail-closed 返回 `0x8007007E`），仅用于独立诊断测试，**不打入最终发布包**。
+- 发布包 `ProjectBunny-PACKAGE-v*.zip` 与 `-ReleasePackage` 收集到 `x64/Release/d3dcompiler_47.dll` 的均为仓库内微软签名重分发版 [`Dependencies/d3dcompiler_47.dll`](../Dependencies/d3dcompiler_47.dll)（约 4.9 MB），供 `d3d11.dll` 与 `d3d12.dll` 的 `D3DCompile`/`D3DCreateBlob`/`D3DReflect`/`D3DDisassemble` 正常运行。
 
 **第三方编译器（DXC）**
 
@@ -274,8 +274,8 @@ build/cmake-<platform>-<config>[-timing]      # 例如 build/cmake-x64-release�
 5. **配置重试**：配置失败时删除整个构建目录并重试一次，用于规避实时杀毒/文件系统竞争导致的 `rules.ninja` 瞬时不可见；仍失败则以该退出码终止。
 6. **构建**：`cmake --build <buildDir> --target <targets>`。目标集合为
    - 默认：`DirectX12`
-   - `-ReleasePackage`：`DirectX11 DirectX12 D3DCompiler_46`
-7. **收集产物**：先对**必需产物**做存在性检查（`-ReleasePackage` 要求 `src/DirectX11/d3d11.dll`、`src/DirectX12/d3d12.dll`、`src/D3DCompiler_46/d3dcompiler_47.dll` 全部存在，常规模式要求 `src/DirectX12/d3d12.dll` 存在，缺失直接 `Write-Error` 并 `exit 1`）；随后将构建树中存在的 `d3d11.dll`、`d3d12.dll`、`d3dcompiler_47.dll`、`dxgi.dll` 复制到 `x64/<Config>`（Win32 时为 `x32/<Config>`）。源路径 `<buildDir>/src/<Target>/<dll>` 与生成脚本里的 `TARGET_FILE` 一致。
+   - `-ReleasePackage`：`DirectX11 DirectX12`
+7. **收集产物**：先对**必需产物**做存在性检查（`-ReleasePackage` 要求 `src/DirectX11/d3d11.dll`、`src/DirectX12/d3d12.dll` 以及 `Dependencies/d3dcompiler_47.dll` 全部存在，常规模式要求 `src/DirectX12/d3d12.dll` 存在，缺失直接 `Write-Error` 并 `exit 1`）；随后将构建树中存在的 `d3d11.dll`、`d3d12.dll`、`dxgi.dll` 复制到 `x64/<Config>`（Win32 时为 `x32/<Config>`），并在 x64 `-ReleasePackage` 时复制微软签名重分发版 `Dependencies/d3dcompiler_47.dll` 到 `x64/<Config>/d3dcompiler_47.dll`。源路径 `<buildDir>/src/<Target>/<dll>` 与生成脚本里的 `TARGET_FILE` 一致。
 8. **部署与启动**：仅 `-Platform x64` 且非 `-ReleasePackage` 时执行，见第 4 节。
 
 > `dxgi` 目标不在任何脚本的目标集合里，因此 `dxgi.dll` 在上述流程中不会被构建，也就不会被复制到 `x64/<Config>`。需要该产物时须手工 `cmake --build <buildDir> --target dxgi`。

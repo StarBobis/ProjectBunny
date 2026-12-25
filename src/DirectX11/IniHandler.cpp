@@ -5165,6 +5165,7 @@ void ReloadConfig(HackerDevice *device)
 			// Do not immediately capture the old live values after wiping them.
 		} else if (!SavePersistentSettingsInternal(false)) {
 			// Keep the old live registry and dirty state intact for a retry.
+			LogOverlay(LOG_WARNING, "SSMT settings save failed; config reload cancelled to preserve unsaved values\n");
 			return;
 		}
 

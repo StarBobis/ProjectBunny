@@ -216,7 +216,8 @@ New-Item -ItemType Directory -Path $stage | Out-Null
 # build deploys it. Missing them is a hard error, not a degraded release.
 $shipFiles = @(
     @{ Src = "$outDir\d3d11.dll"; Dst = 'd3d11.dll' },
-    @{ Src = "$outDir\d3dcompiler_47.dll"; Dst = 'd3dcompiler_47.dll' },
+    @{ Src = "$root\Dependencies\d3dcompiler_47.dll"; Dst = 'd3dcompiler_47.dll';
+       Hint = "Microsoft redistributable D3DCompiler_47 runtime required by d3d11.dll/d3d12.dll. Restore Dependencies\d3dcompiler_47.dll (do not ship the legacy D3DCompiler_46 hook wrapper)." },
     @{ Src = "$outDir\d3d12.dll"; Dst = 'd3d12.dll' },
     @{ Src = "$dxcDir\dxcompiler.dll"; Dst = 'dxcompiler.dll';
        Hint = "Runtime HLSL compiler for [CustomShaderX] elements. Restore the official drop: third_party\dxc\dxcompiler.dll + dxil.dll." },
@@ -262,6 +263,9 @@ foreach ($file in Get-ChildItem $stage -File | Sort-Object Name) {
         if ($bytes.Length -lt 64 -or [BitConverter]::ToUInt16($bytes, 0) -ne 0x5a4d) { throw "Invalid PE: $($file.Name)" }
         $pe = [BitConverter]::ToInt32($bytes, 60)
         if ($pe -lt 0 -or $pe + 6 -gt $bytes.Length -or [BitConverter]::ToUInt32($bytes, $pe) -ne 0x4550 -or [BitConverter]::ToUInt16($bytes, $pe + 4) -ne 0x8664) { throw "Not AMD64 PE: $($file.Name)" }
+        if ($file.Name -ieq 'd3dcompiler_47.dll' -and $bytes.Length -lt 1048576) {
+            throw "Refusing to ship stub D3DCompiler_46 wrapper as d3dcompiler_47.dll ($($bytes.Length) bytes); use Microsoft redistributable Dependencies\d3dcompiler_47.dll."
+        }
     }
     $hashes[$file.Name] = (Get-FileHash $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
 }
@@ -281,6 +285,35 @@ Write-Host "===== Publishing $tag to $releaseRepoUrl =====" -ForegroundColor Cya
 # the version never requires touching this switch.
 $releaseBody = "ProjectBunny $tag - DirectX 11 + DirectX 12, Release x64."
 switch ($tag) {
+    'v1.3.50' {
+        $releaseBody = @'
+## DX11 `d3d11.dll` F10 配置重载失效与 Mod 自定义着色器加载失败修复
+
+修复 `v1.3.47`–`v1.3.49` 中用户反馈的 `d3d11.dll` 按 F10 无法重载配置，以及部分 Mod（如携带第三方分支 24 字节头 `.bin` 缓存的自定义计算着色器）无法正确加载 Shader 的问题，并同步加固 DX12 侧等价路径：
+
+### 1. 修复 `d3d11.dll` F10 无法重载 Mod（及多交换链/持久化阻塞）
+- **修复多交换链空闲主控永久饿死全局帧动作（`HackerDXGI.cpp` / `HookedDXGI.cpp` / DX12 `DXGIHookRuntime.h`）**：
+  - `SSMTFrameActionTarget` 将永久单向标记 `has_presented` 改为基于 `GetTickCount64()` 的活跃提交时间窗（500 ms）；当早期启动/过场/探测/旧窗口交换链停止 `Present()` 但尚未销毁时，当前活跃渲染交换链会自动接管全局 `RunFrameActions` 与热键分发，不再永久吞掉 F10 等热键与 `[Present]` 命令，同时保留双活跃交换链防重复执行与代理交换链驱动非提交渲染设备的语义。
+  - 修复 `HookedDXGI.cpp` 在 `IDXGIDevice` 与 `hook = recommended/all` 下误将已跟踪设备记为 `device_was_wrapped = false` 的问题。
+- **修复 `SSMTPersistentSettings::Save` 严格拒绝导致的 F10 静默中止（`SSMTPersistentSettings.cpp` / `IniHandler.cpp`）**：
+  - 兼容升级历史非 UTF-8（如中文 Windows GBK/CP936、UTF-16LE/BE）`d3dx_user.ini`（先原样备份原始字节至 `.ssmt-backup-*`，再无损转码合并为 UTF-8），不再因 `ERROR_NO_UNICODE_TRANSLATION (1113)` 阻断 F10。
+  - 允许路径命名空间含 `=`、非 ASCII 大小写折叠重复键、硬链接（`nNumberOfLinks > 1`）以及 OneDrive / CompactOS（WOF）/ Dedup 等良性重解析点（仍拒绝目录、符号链接与挂载点）。
+  - 在 `ReplaceFileW` 前关闭自身只读句柄，在不支持 `ReplaceFileW` 的文件系统（FAT32/exFAT/网络卷）回退至 `MoveFileExW` 原子替换并清理失败临时文件。
+  - 当持久化保存确实因外部锁等原因失败时，通过 `LogOverlay` 显示可见提示，不再静默清空提示后无响应。
+
+### 2. 修复 `d3d11.dll` 自定义着色器加载失败与发布包 `d3dcompiler_47.dll` 打包错误
+- **校验 `.bin` 着色器缓存 DXBC 容器合法性（`DxbcContainerValidation.h` / DX11 `CommandList.cpp` / DX12 `DX12CustomShaderCompile.h`）**：
+  - 校验磁盘 `.bin` 缓存必须为完整合法的原始 DXBC 容器（`size >= 32`、`'DXBC'` 魔数、声明总长与全部 chunk 偏移/边界一致）。遇到时间戳与 `.hlsl` 相同但带有第三方分支自定义头（如 24 字节头 + `DXBC`）或截断损坏的 `.bin` 缓存时自动丢弃并从 `.hlsl` 重新编译。
+  - `CustomShader::substantiate` 在 `Create*Shader` 失败时记录带 `HRESULT` 的警告日志，避免静默失败。
+- **修复发布包错误打入 `D3DCompiler_46` 调试桩包装器（`scripts/publish_release.ps1` / `scripts/build-cmake.ps1`）**：
+  - 此前发布包将 218 KB 的 `D3DCompiler_46` 包装器（缺 `D3DCompiler_46_org.dll` 时所有 `D3DCompile`/`D3DCreateBlob` 均返回 `0x8007007E`）以 `d3dcompiler_47.dll` 打包发布；现改为打包仓库内微软官方签名重分发版 `Dependencies/d3dcompiler_47.dll`（4.9 MB），并在打包脚本增加大小防回退校验。
+
+## 验证
+- Release x64 全量 CTest **167/167 通过**（DX11 20/20 + DX12 147/147，含新增多交换链空闲接管 F10 重载、非 UTF-8/UTF-16/`=` 键/硬链接持久化，以及中文空格路径下 24 字节异源头 `.bin` 自动丢弃并重编译创建 WARP `ID3D11ComputeShader` 回归测试）。
+- 使用新构建 `d3d11.dll` + 微软重分发版 `d3dcompiler_47.dll` 在 WARP 上实测加载用户反馈 Mod 的 `Kafka.ini` 与 `Shader\LegMatch133/172.{hlsl,cs_5_0.8000.bin}` 副本：确认自动丢弃两份异源头 `.bin` 缓存并零报错完成编译。
+- 注：目标实机游戏内交互体验待用户更新此版本后实测确认。
+'@
+    }
     'v1.3.49' {
         $releaseBody = @'
 ## DX12 跨绘制/同命令列表 CBV 快照查找与 PreSkin 跳过派发重定向抑制（PR #33）

@@ -240,11 +240,15 @@ std::weak_ptr<SSMTFrameActionGroup> gFrameActionGroup;
 
 struct SSMTFrameActionTarget
 {
+	static constexpr uint64_t kActivePresentWindowMs = 500;
+
 	HackerDevice *device;
 	HackerContext *context;
 	bool wrapped;
 	bool registered = true; // Protected by gFrameActionOwnerMutex.
-	std::atomic<bool> has_presented{false};
+	// 0 means this swap chain has never called Present(); non-zero stores
+	// GetTickCount64() (clamped to >= 1) from its most recent Present().
+	std::atomic<uint64_t> last_present_tick{0};
 
 	SSMTFrameActionTarget(HackerDevice *device, HackerContext *context, bool wrapped)
 		: device(device), context(context), wrapped(wrapped)
@@ -261,6 +265,24 @@ struct SSMTFrameActionTarget
 		if (device)
 			device->Release();
 	}
+
+	bool HasPresented() const noexcept
+	{
+		return last_present_tick.load(std::memory_order_acquire) != 0;
+	}
+
+	bool IsActivelyPresenting(uint64_t now) const noexcept
+	{
+		const uint64_t last = last_present_tick.load(std::memory_order_acquire);
+		if (last == 0)
+			return false;
+		return now >= last ? (now - last) <= kActivePresentWindowMs : true;
+	}
+
+	void MarkPresented(uint64_t now) noexcept
+	{
+		last_present_tick.store(now ? now : 1ULL, std::memory_order_release);
+	}
 };
 
 struct SSMTFrameActionGroup
@@ -269,31 +291,56 @@ struct SSMTFrameActionGroup
 	std::shared_ptr<SSMTFrameActionTarget> selected;
 	std::atomic<bool> rendering_owner{false};
 
+	static bool IsStalePresenter(const std::shared_ptr<SSMTFrameActionTarget> &target,
+		const std::shared_ptr<SSMTFrameActionTarget> &candidate, uint64_t now) noexcept
+	{
+		return target && target != candidate && target->HasPresented() && !target->IsActivelyPresenting(now);
+	}
+
 	std::shared_ptr<SSMTFrameActionTarget> Acquire(
-		const std::shared_ptr<SSMTFrameActionTarget> &candidate, bool has_commands)
+		const std::shared_ptr<SSMTFrameActionTarget> &candidate, bool has_commands, uint64_t now)
 	{
 		auto current = std::atomic_load_explicit(&selected, std::memory_order_acquire);
-		if (!rendering_owner.load(std::memory_order_acquire)) {
-			std::lock_guard<std::mutex> lock(gFrameActionOwnerMutex);
-			if (!rendering_owner.load(std::memory_order_relaxed)) {
-				auto active = has_commands ? candidate : nullptr;
-				for (const auto &entry : targets) {
-					if (active)
-						break;
-					auto live = entry.lock();
-					if (live && live->registered && live->context->HasFrameCommands())
-						active = live;
+		const bool current_stale = IsStalePresenter(current, candidate, now);
+		if (current && current->registered && !current_stale &&
+			rendering_owner.load(std::memory_order_acquire)) {
+			return current;
+		}
+
+		std::lock_guard<std::mutex> lock(gFrameActionOwnerMutex);
+		current = std::atomic_load_explicit(&selected, std::memory_order_relaxed);
+		const bool stale_locked = !current || !current->registered || IsStalePresenter(current, candidate, now);
+		if (stale_locked || !rendering_owner.load(std::memory_order_relaxed)) {
+			std::shared_ptr<SSMTFrameActionTarget> active;
+			if (has_commands && candidate && candidate->registered)
+				active = candidate;
+			for (auto it = targets.begin(); it != targets.end();) {
+				auto live = it->lock();
+				if (!live || !live->registered) {
+					it = targets.erase(it);
+					continue;
 				}
-				if (active && active->registered) {
+				if (!active && !IsStalePresenter(live, candidate, now) &&
+					live->context && live->context->HasFrameCommands()) {
+					active = live;
+				}
+				++it;
+			}
+			if (active && active->registered) {
+				if (active != current || !rendering_owner.load(std::memory_order_relaxed)) {
 					std::atomic_store_explicit(&selected, active, std::memory_order_release);
 					rendering_owner.store(true, std::memory_order_release);
 					LogInfo("SSMT frame actions: rendering device %p, context %p owns global Present commands\n",
 						active->device, active->context);
 				}
+			} else if (stale_locked && candidate && candidate->registered) {
+				std::atomic_store_explicit(&selected, candidate, std::memory_order_release);
+				rendering_owner.store(false, std::memory_order_release);
+				LogInfo("SSMT frame actions: active presenting device %p, context %p replaced idle owner\n",
+					candidate->device, candidate->context);
 			}
-			return std::atomic_load_explicit(&selected, std::memory_order_acquire);
 		}
-		return current;
+		return std::atomic_load_explicit(&selected, std::memory_order_acquire);
 	}
 
 	void Register(const std::shared_ptr<SSMTFrameActionTarget> &target)
@@ -829,14 +876,15 @@ STDMETHODIMP HackerSwapChain::Present(THIS_
 
 		// Every presented frame, we want to take some CPU time to run our actions,
 		// which enables hunting, and snapshots, and aiming overrides and other inputs
+		const uint64_t present_tick = GetTickCount64();
 		if (mFrameActionTarget)
-			mFrameActionTarget->has_presented.store(true, std::memory_order_release);
+			mFrameActionTarget->MarkPresented(present_tick);
 		frame_target = mFrameActionGroup
-			? mFrameActionGroup->Acquire(mFrameActionTarget, mHackerContext ? mHackerContext->HasFrameCommands() : false)
+			? mFrameActionGroup->Acquire(mFrameActionTarget, mHackerContext ? mHackerContext->HasFrameCommands() : false, present_tick)
 			: nullptr;
 		run_global_actions = !frame_target ||
 			frame_target == mFrameActionTarget ||
-			!frame_target->has_presented.load(std::memory_order_acquire);
+			!frame_target->IsActivelyPresenting(present_tick);
 		if (run_global_actions) {
 			HackerDevice *action_device = frame_target ? frame_target->device : mHackerDevice;
 			HackerContext *action_context = frame_target ? frame_target->context : mHackerContext;
@@ -1167,14 +1215,15 @@ STDMETHODIMP HackerSwapChain::Present1(THIS_
 
 		// Every presented frame, we want to take some CPU time to run our actions,
 		// which enables hunting, and snapshots, and aiming overrides and other inputs
+		const uint64_t present_tick = GetTickCount64();
 		if (mFrameActionTarget)
-			mFrameActionTarget->has_presented.store(true, std::memory_order_release);
+			mFrameActionTarget->MarkPresented(present_tick);
 		frame_target = mFrameActionGroup
-			? mFrameActionGroup->Acquire(mFrameActionTarget, mHackerContext ? mHackerContext->HasFrameCommands() : false)
+			? mFrameActionGroup->Acquire(mFrameActionTarget, mHackerContext ? mHackerContext->HasFrameCommands() : false, present_tick)
 			: nullptr;
 		run_global_actions = !frame_target ||
 			frame_target == mFrameActionTarget ||
-			!frame_target->has_presented.load(std::memory_order_acquire);
+			!frame_target->IsActivelyPresenting(present_tick);
 		if (run_global_actions) {
 			HackerDevice *action_device = frame_target ? frame_target->device : mHackerDevice;
 			HackerContext *action_context = frame_target ? frame_target->context : mHackerContext;

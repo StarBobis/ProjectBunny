@@ -55,6 +55,7 @@
 #include "Hunting.h"
 #include "cursor.h"
 #include "bounded_path_format.h"
+#include "DxbcContainerValidation.h"
 
 #include <D3DCompiler.h>
 
@@ -3130,6 +3131,10 @@ static bool load_cached_shader(FILETIME hlsl_timestamp, wchar_t *cache_path, ID3
 	}
 
 	filesize = GetFileSize(f_cache, 0);
+	if (filesize == INVALID_FILE_SIZE || filesize < 32) {
+		LogInfo("    Discarding invalid cached shader (size=%lu): %S\n", filesize, cache_path);
+		goto err_close;
+	}
 	if (FAILED(D3DCreateBlob(filesize, ppBytecode))) {
 		LogInfo("    D3DCreateBlob failed\n");
 		goto err_close;
@@ -3138,6 +3143,11 @@ static bool load_cached_shader(FILETIME hlsl_timestamp, wchar_t *cache_path, ID3
 	if (!ReadFile(f_cache, (*ppBytecode)->GetBufferPointer(), (DWORD)(*ppBytecode)->GetBufferSize(), &readsize, 0)
 			|| readsize != filesize) {
 		LogInfo("    Error reading cached shader\n");
+		goto err_free;
+	}
+
+	if (!migoto::IsValidDxbcContainer((*ppBytecode)->GetBufferPointer(), filesize)) {
+		LogInfo("    Discarding incompatible non-DXBC cached shader: %S\n", cache_path);
 		goto err_free;
 	}
 
@@ -3344,43 +3354,50 @@ void CustomShader::substantiate(ID3D11Device *mOrigDevice1)
 		}
 	};
 
+	const auto log_create_failure = [&](HRESULT hr, const wchar_t* stage) {
+		if (FAILED(hr)) {
+			LogOverlayW(LOG_WARNING, L"Error creating custom %ls shader for [%ls]: 0x%08lx\n",
+				stage, command_list.ini_section.c_str(), static_cast<unsigned long>(hr));
+		}
+	};
+
 	if (vs_bytecode) {
-		mOrigDevice1->CreateVertexShader(vs_bytecode->GetBufferPointer(), vs_bytecode->GetBufferSize(), NULL, &vs);
+		log_create_failure(mOrigDevice1->CreateVertexShader(vs_bytecode->GetBufferPointer(), vs_bytecode->GetBufferSize(), NULL, &vs), L"vs");
 		CleanupShaderMaps(vs);
 		remember_shader(vs, vs_bytecode, L"vs");
 		vs_bytecode->Release();
 		vs_bytecode = NULL;
 	}
 	if (hs_bytecode) {
-		mOrigDevice1->CreateHullShader(hs_bytecode->GetBufferPointer(), hs_bytecode->GetBufferSize(), NULL, &hs);
+		log_create_failure(mOrigDevice1->CreateHullShader(hs_bytecode->GetBufferPointer(), hs_bytecode->GetBufferSize(), NULL, &hs), L"hs");
 		CleanupShaderMaps(hs);
 		remember_shader(hs, hs_bytecode, L"hs");
 		hs_bytecode->Release();
 		hs_bytecode = NULL;
 	}
 	if (ds_bytecode) {
-		mOrigDevice1->CreateDomainShader(ds_bytecode->GetBufferPointer(), ds_bytecode->GetBufferSize(), NULL, &ds);
+		log_create_failure(mOrigDevice1->CreateDomainShader(ds_bytecode->GetBufferPointer(), ds_bytecode->GetBufferSize(), NULL, &ds), L"ds");
 		CleanupShaderMaps(ds);
 		remember_shader(ds, ds_bytecode, L"ds");
 		ds_bytecode->Release();
 		ds_bytecode = NULL;
 	}
 	if (gs_bytecode) {
-		mOrigDevice1->CreateGeometryShader(gs_bytecode->GetBufferPointer(), gs_bytecode->GetBufferSize(), NULL, &gs);
+		log_create_failure(mOrigDevice1->CreateGeometryShader(gs_bytecode->GetBufferPointer(), gs_bytecode->GetBufferSize(), NULL, &gs), L"gs");
 		CleanupShaderMaps(gs);
 		remember_shader(gs, gs_bytecode, L"gs");
 		gs_bytecode->Release();
 		gs_bytecode = NULL;
 	}
 	if (ps_bytecode) {
-		mOrigDevice1->CreatePixelShader(ps_bytecode->GetBufferPointer(), ps_bytecode->GetBufferSize(), NULL, &ps);
+		log_create_failure(mOrigDevice1->CreatePixelShader(ps_bytecode->GetBufferPointer(), ps_bytecode->GetBufferSize(), NULL, &ps), L"ps");
 		CleanupShaderMaps(ps);
 		remember_shader(ps, ps_bytecode, L"ps");
 		ps_bytecode->Release();
 		ps_bytecode = NULL;
 	}
 	if (cs_bytecode) {
-		mOrigDevice1->CreateComputeShader(cs_bytecode->GetBufferPointer(), cs_bytecode->GetBufferSize(), NULL, &cs);
+		log_create_failure(mOrigDevice1->CreateComputeShader(cs_bytecode->GetBufferPointer(), cs_bytecode->GetBufferSize(), NULL, &cs), L"cs");
 		CleanupShaderMaps(cs);
 		remember_shader(cs, cs_bytecode, L"cs");
 		cs_bytecode->Release();

@@ -16,6 +16,8 @@ public:
 	// has actually executed GPU command lists. An idle/splash swapchain that
 	// presents first can be promoted past once a real rendering swapchain arrives.
 	inline static bool PrimaryHasRenderingOwner = false;
+	inline static std::atomic<ULONGLONG> PrimaryLastPresentTick{ 0 };
+	static constexpr ULONGLONG kPrimaryActivePresentWindowMs = 500;
 	inline static std::unordered_set<IUnknown*> ActiveCommandQueues;
 	// The native swap-chain pointer is stable across Present calls. This avoids
 	// a QueryInterface(IUnknown) on the DX12 Present hot path; identity probing
@@ -118,7 +120,9 @@ public:
 	{
 		if (!swapChain)
 			return false;
+		const ULONGLONG now = GetTickCount64();
 		if (PrimarySwapChainObject.load(std::memory_order_acquire) == swapChain) {
+			PrimaryLastPresentTick.store(now ? now : 1ULL, std::memory_order_release);
 			if (!PrimaryHasRenderingOwner && SwapChainHasFrameCommands(swapChain)) {
 				AcquireSRWLockExclusive(&PrimarySwapChainLock);
 				if (PrimarySwapChainObject.load(std::memory_order_relaxed) == swapChain)
@@ -137,22 +141,29 @@ public:
 		bool promoted = false;
 		IUnknown *primaryIdentity = nullptr;
 		AcquireSRWLockExclusive(&PrimarySwapChainLock);
+		const ULONGLONG lastPrimaryTick = PrimaryLastPresentTick.load(std::memory_order_acquire);
+		const bool primaryIdle = PrimarySwapChainIdentity && lastPrimaryTick != 0 &&
+			now >= lastPrimaryTick && (now - lastPrimaryTick) > kPrimaryActivePresentWindowMs;
 		if (!PrimarySwapChainIdentity) {
 			PrimarySwapChainIdentity = identity;
 			PrimaryHasRenderingOwner = hasCommands;
+			PrimaryLastPresentTick.store(now ? now : 1ULL, std::memory_order_release);
 			PrimarySwapChainObject.store(swapChain, std::memory_order_release);
 			DX12RuntimeState::SetActiveSwapChain(swapChain);
 			selected = true;
 		} else if (PrimarySwapChainIdentity == identity) {
 			if (hasCommands)
 				PrimaryHasRenderingOwner = true;
+			PrimaryLastPresentTick.store(now ? now : 1ULL, std::memory_order_release);
 			PrimarySwapChainObject.store(swapChain, std::memory_order_release);
-		} else if (!PrimaryHasRenderingOwner && hasCommands) {
+		} else if ((!PrimaryHasRenderingOwner && hasCommands) || primaryIdle) {
 			// DX11 SSMTFrameActionGroup parity: promote the first swapchain
 			// whose queue/device actually issues GPU rendering commands over an
-			// earlier idle/splash/launcher swapchain.
+			// earlier idle/splash/launcher swapchain, or take over once an
+			// earlier primary swapchain stops presenting.
 			PrimarySwapChainIdentity = identity;
-			PrimaryHasRenderingOwner = true;
+			PrimaryHasRenderingOwner = hasCommands;
+			PrimaryLastPresentTick.store(now ? now : 1ULL, std::memory_order_release);
 			PrimarySwapChainObject.store(swapChain, std::memory_order_release);
 			DX12RuntimeState::SetActiveSwapChain(swapChain);
 			selected = true;
@@ -187,6 +198,7 @@ public:
 			PrimarySwapChainObject.store(nullptr, std::memory_order_release);
 			PrimarySwapChainIdentity = nullptr;
 			PrimaryHasRenderingOwner = false;
+			PrimaryLastPresentTick.store(0, std::memory_order_release);
 			DX12RuntimeState::ClearActiveSwapChain(swapChain);
 			DX12SetTextureMatchResolution(0, 0);
 			forgotten = true;

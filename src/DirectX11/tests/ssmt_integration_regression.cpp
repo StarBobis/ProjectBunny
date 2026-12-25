@@ -1,3 +1,4 @@
+#include "CommandList.h"
 #include "DLLMainHook.h"
 #include "Globals.h"
 #include "HackerContext.h"
@@ -6,6 +7,7 @@
 #include "IniHandler.h"
 #include "SSMTBridge.h"
 #include "SSMTOverlayText.h"
+#include "../common/DxbcContainerValidation.h"
 #include "../common/SSMTPersistentSettings.h"
 
 #include <windows.h>
@@ -13,11 +15,13 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <string>
 #include <unordered_set>
+#include <vector>
 
 namespace {
 
@@ -211,7 +215,7 @@ struct ScopedJunctionConfigFixture {
 
 void test_hidden_immutable_root_and_junction(const fs::path& root)
 {
-    ScopedJunctionConfigFixture fixture(root);
+    ScopedJunctionConfigFixture fixture(root / L"junction");
 
     write_bytes(
         fixture.vaultTarget / L"mod.ini",
@@ -593,6 +597,384 @@ void test_dx11_multi_device_iniparams_and_frame_commands()
     FreeLibrary(d3d11Mod);
 }
 
+void test_ssmt_settings_legacy_encodings_hardlink_and_equals_key(const fs::path& root)
+{
+    // 1. Legacy non-UTF8 (CP936/GBK bytes) d3dx_user.ini must not abort F10 save.
+    const fs::path gbkIni = root / L"d3dx_user_gbk.ini";
+    const std::string gbkInitial =
+        "; legacy header\r\n"
+        "[Constants]\r\n"
+        "$\\mods\\\xb2\xe2\xca\xd4\\mod.ini\\flag = 1\r\n"
+        "$legacy_keep = 42\r\n";
+    write_bytes(gbkIni, gbkInitial);
+
+    const auto gbkSaved = SSMTSettings::Save(gbkIni.wstring(), {{L"$legacy_keep", 99.0f}});
+    check(gbkSaved.success && gbkSaved.changed, "Save upgrades legacy non-UTF8 d3dx_user.ini instead of failing");
+    check(!gbkSaved.backup_path.empty() && read_bytes(gbkSaved.backup_path) == gbkInitial,
+        "legacy non-UTF8 backup preserves original raw bytes verbatim");
+    const std::string gbkMerged = read_bytes(gbkIni);
+    check(gbkMerged.find("$legacy_keep = 99\r\n") != std::string::npos,
+        "legacy non-UTF8 save updates active variable");
+    check(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+        gbkMerged.data(), static_cast<int>(gbkMerged.size()), nullptr, 0) > 0,
+        "upgraded legacy d3dx_user.ini is valid UTF-8");
+
+    // 2. UTF-16LE BOM d3dx_user.ini must also succeed and back up verbatim.
+    const fs::path utf16Ini = root / L"d3dx_user_utf16.ini";
+    const std::wstring utf16Text = L"[Constants]\r\n$utf16_flag = 1\r\n$utf16_keep = 7\r\n";
+    std::string utf16Bytes;
+    utf16Bytes.push_back(static_cast<char>(0xFF));
+    utf16Bytes.push_back(static_cast<char>(0xFE));
+    for (wchar_t ch : utf16Text) {
+        utf16Bytes.push_back(static_cast<char>(ch & 0xFF));
+        utf16Bytes.push_back(static_cast<char>((ch >> 8) & 0xFF));
+    }
+    write_bytes(utf16Ini, utf16Bytes);
+    const auto utf16Saved = SSMTSettings::Save(utf16Ini.wstring(), {{L"$utf16_flag", 3.0f}});
+    check(utf16Saved.success && utf16Saved.changed, "Save upgrades UTF-16LE d3dx_user.ini");
+    check(read_bytes(utf16Saved.backup_path) == utf16Bytes, "UTF-16LE backup preserves verbatim bytes");
+    const std::string utf16Merged = read_bytes(utf16Ini);
+    check(utf16Merged.find("$utf16_flag = 3\r\n") != std::string::npos &&
+        utf16Merged.find("$utf16_keep = 7\r\n") != std::string::npos,
+        "UTF-16LE save preserves unknown keys and updates active key");
+
+    // 3. Mod folder/file namespace containing '=' and inline comment containing '='.
+    const fs::path eqIni = root / L"d3dx_user_eq.ini";
+    write_bytes(eqIni,
+        "[Constants]\n"
+        "$\\mods\\v1=fix\\mod.ini\\flag = 1 ; note a=b\n"
+        "$plain = 2 ; comment x=y\n");
+    const auto eqSaved = SSMTSettings::Save(eqIni.wstring(), {
+        {L"$\\mods\\v1=fix\\mod.ini\\flag", 5.0f},
+        {L"$plain", 8.0f},
+    });
+    check(eqSaved.success && eqSaved.changed, "Save handles '=' inside namespaced mod paths");
+    const std::string eqMerged = read_bytes(eqIni);
+    check(eqMerged.find("$\\mods\\v1=fix\\mod.ini\\flag = 5 ; note a=b\n") != std::string::npos &&
+        eqMerged.find("$plain = 8 ; comment x=y\n") != std::string::npos,
+        "Save updates '='-containing key in-place without corrupting inline comments");
+
+    // 4. Hardlinked d3dx_user.ini (nNumberOfLinks > 1) must still save cleanly.
+    const fs::path hardlinkIni = root / L"d3dx_user_hardlink.ini";
+    const fs::path hardlinkAlias = root / L"d3dx_user_hardlink_alias.ini";
+    write_bytes(hardlinkIni, "[Constants]\n$hl = 1\n");
+    if (CreateHardLinkW(hardlinkAlias.c_str(), hardlinkIni.c_str(), nullptr)) {
+        const auto hlSaved = SSMTSettings::Save(hardlinkIni.wstring(), {{L"$hl", 4.0f}});
+        check(hlSaved.success && hlSaved.changed, "Save succeeds when target has nNumberOfLinks > 1");
+        check(read_bytes(hardlinkIni).find("$hl = 4\n") != std::string::npos,
+            "hardlinked save writes updated value");
+        DeleteFileW(hardlinkAlias.c_str());
+    }
+}
+
+void test_dx11_stale_swapchain_does_not_starve_f10_reload(const fs::path& root)
+{
+    using Microsoft::WRL::ComPtr;
+    ScopedJunctionConfigFixture fixture(root / L"stale_swapchain");
+
+    const std::string userIniName = fixture.userIni.filename().string();
+    write_bytes(
+        fixture.mainIni,
+        "[Logging]\n"
+        "log_level = disabled\n"
+        "show_warnings = 0\n"
+        "[System]\n"
+        "skip_early_includes_load = 0\n"
+        "config_initialization_delay = -1\n"
+        "[Include]\n"
+        "user_config = " + userIniName + "\n"
+        "[Constants]\n"
+        "global persist $f10_reload_check = 1\n");
+    // Seed a legacy non-UTF8 d3dx_user.ini so ReloadConfig exercises both
+    // stale-swapchain takeover and legacy persistence upgrade end-to-end.
+    write_bytes(
+        fixture.userIni,
+        "[Constants]\r\n"
+        "$\\mods\\\xb2\xe2\xca\xd4\\old.ini\\x = 1\r\n"
+        "$f10_reload_check = 1\r\n");
+
+    migoto_handle = nullptr;
+    G->gConfigInitialized = true;
+    G->gShowWarnings = false;
+    G->gReloadConfigPending = false;
+    G->gWipeUserConfig = false;
+    WritePrivateProfileStringW(nullptr, nullptr, nullptr, fixture.mainIni.c_str());
+    LoadConfigFile();
+
+    wchar_t sysDir[MAX_PATH] = {};
+    check(GetSystemDirectoryW(sysDir, MAX_PATH) != 0, "GetSystemDirectoryW for swapchain test");
+    HMODULE d3d11Mod = LoadLibraryW((fs::path(sysDir) / L"d3d11.dll").c_str());
+    check(d3d11Mod != nullptr, "load system d3d11.dll for swapchain test");
+    auto createDevice = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(
+        GetProcAddress(d3d11Mod, "D3D11CreateDevice"));
+    check(createDevice != nullptr, "resolve D3D11CreateDevice for swapchain test");
+
+    struct WarpSwapChainFixture {
+        HWND hwnd = nullptr;
+        ComPtr<ID3D11Device1> nativeDev;
+        ComPtr<ID3D11DeviceContext1> nativeCtx;
+        ComPtr<ID3D11Device> wrappedDev;
+        ComPtr<ID3D11DeviceContext> wrappedCtx;
+        HackerDevice* dev = nullptr;
+        HackerContext* ctx = nullptr;
+        ComPtr<IDXGISwapChain1> wrappedSc;
+        HackerSwapChain* sc = nullptr;
+
+        ~WarpSwapChainFixture()
+        {
+            wrappedSc.Reset();
+            wrappedCtx.Reset();
+            wrappedDev.Reset();
+            nativeCtx.Reset();
+            nativeDev.Reset();
+            if (hwnd) DestroyWindow(hwnd);
+        }
+    };
+
+    auto makeSwapChain = [&](WarpSwapChainFixture& out) {
+        ComPtr<ID3D11Device> rawDev;
+        ComPtr<ID3D11DeviceContext> rawCtx;
+        check(SUCCEEDED(createDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
+            D3D11_SDK_VERSION, &rawDev, nullptr, &rawCtx)), "create WARP device for F10 swapchain test");
+        check(SUCCEEDED(rawDev.As(&out.nativeDev)) && SUCCEEDED(rawCtx.As(&out.nativeCtx)),
+            "QI Device1/Context1 for F10 swapchain test");
+        out.nativeDev->AddRef();
+        out.nativeCtx->AddRef();
+        out.dev = new HackerDevice(out.nativeDev.Get(), out.nativeCtx.Get());
+        out.ctx = new HackerContext(out.nativeDev.Get(), out.nativeCtx.Get());
+        out.dev->SetHackerContext(out.ctx);
+        out.ctx->SetHackerDevice(out.dev);
+        out.wrappedDev.Attach(out.dev);
+        out.wrappedCtx.Attach(out.ctx);
+
+        ComPtr<IDXGIDevice> dxgiDev;
+        ComPtr<IDXGIAdapter> adapter;
+        ComPtr<IDXGIFactory2> factory;
+        check(SUCCEEDED(out.nativeDev.As(&dxgiDev)) && SUCCEEDED(dxgiDev->GetAdapter(&adapter)) &&
+            SUCCEEDED(adapter->GetParent(IID_PPV_ARGS(&factory))), "get DXGI factory for F10 swapchain test");
+        out.hwnd = CreateWindowExW(0, L"STATIC", L"SSMTF10Test", WS_OVERLAPPEDWINDOW,
+            0, 0, 64, 64, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        check(out.hwnd != nullptr, "create HWND for F10 swapchain test");
+        DXGI_SWAP_CHAIN_DESC1 scDesc = {};
+        scDesc.Width = 64;
+        scDesc.Height = 64;
+        scDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        scDesc.SampleDesc.Count = 1;
+        scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        scDesc.BufferCount = 2;
+        scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        ComPtr<IDXGISwapChain1> nativeSc;
+        check(SUCCEEDED(factory->CreateSwapChainForHwnd(
+            out.nativeDev.Get(), out.hwnd, &scDesc, nullptr, nullptr, &nativeSc)),
+            "create WARP swapchain for F10 test");
+        out.sc = new HackerSwapChain(nativeSc.Detach(), out.dev, out.ctx);
+        out.wrappedSc.Attach(out.sc);
+        out.sc->RegisterFrameActionOwner(true);
+    };
+
+    const unsigned prevFrameNo = G->frame_no;
+    const bool prevSuppress = G->suppress_overlay;
+    {
+        WarpSwapChainFixture first, second;
+        makeSwapChain(first);
+        makeSwapChain(second);
+
+        // 1. First swap chain draws & presents, becoming rendering_owner.
+        first.ctx->Draw(3, 0);
+        G->suppress_overlay = true;
+        const unsigned frameBeforeFirst = G->frame_no;
+        check(SUCCEEDED(first.sc->Present(0, 0)), "first swapchain Present succeeds");
+        check(G->frame_no == frameBeforeFirst + 1, "first active swapchain runs global frame actions");
+
+        // 2. While first is actively presenting (<500ms), second does not double-run global actions.
+        G->suppress_overlay = true;
+        check(SUCCEEDED(second.sc->Present(0, 0)), "second swapchain Present succeeds");
+        check(G->frame_no == frameBeforeFirst + 1,
+            "second swapchain does not double-run global actions while first is actively presenting");
+
+        // 3. First stays alive (NOT released!) and stops presenting (>500ms).
+        //    User modifies a persist var and triggers F10 reload (gReloadConfigPending = true).
+        Sleep(600);
+        command_list_globals.at(L"$f10_reload_check").fval = 42.0f;
+        G->user_config_dirty = 1;
+        G->gReloadConfigPending = true;
+
+        second.ctx->Draw(3, 0);
+        G->suppress_overlay = true;
+        check(SUCCEEDED(second.sc->Present(0, 0)), "second swapchain Present after idle takeover succeeds");
+        check(G->frame_no == frameBeforeFirst + 2,
+            "second swapchain takes over global frame actions after earlier swapchain goes idle");
+        check(!G->gReloadConfigPending,
+            "F10 ReloadConfig executes on active swapchain even while idle first swapchain remains alive");
+        check(command_list_globals.at(L"$f10_reload_check").fval == 42.0f,
+            "F10 ReloadConfig persisted and reloaded value from legacy non-UTF8 d3dx_user.ini");
+    }
+
+    // 4. Non-presenting rendering swap chain + presenting proxy swap chain must still run global actions.
+    {
+        WarpSwapChainFixture renderer, proxy;
+        makeSwapChain(renderer);
+        makeSwapChain(proxy);
+
+        renderer.ctx->Draw(3, 0);
+        G->suppress_overlay = true;
+        const unsigned frameBeforeProxy = G->frame_no;
+        check(SUCCEEDED(proxy.sc->Present(0, 0)), "proxy swapchain Present succeeds");
+        check(G->frame_no == frameBeforeProxy + 1,
+            "proxy swapchain drives global frame actions for non-presenting rendering owner");
+    }
+
+    G->frame_no = prevFrameNo;
+    G->suppress_overlay = prevSuppress;
+    FreeLibrary(d3d11Mod);
+}
+
+void test_dx11_foreign_bin_cache_discarded_and_hlsl_compiled()
+{
+    using Microsoft::WRL::ComPtr;
+
+    // 1. Direct unit checks on migoto::IsValidDxbcContainer.
+    check(!migoto::IsValidDxbcContainer(nullptr, 0), "null rejected");
+    const uint8_t tooShort[16] = {'D', 'X', 'B', 'C'};
+    check(!migoto::IsValidDxbcContainer(tooShort, sizeof(tooShort)), "truncated <32B rejected");
+    std::vector<uint8_t> minimalDxbc(32, 0);
+    minimalDxbc[0] = 'D'; minimalDxbc[1] = 'X'; minimalDxbc[2] = 'B'; minimalDxbc[3] = 'C';
+    const uint32_t minimalSize = 32;
+    std::memcpy(minimalDxbc.data() + 24, &minimalSize, sizeof(minimalSize));
+    check(migoto::IsValidDxbcContainer(minimalDxbc.data(), minimalDxbc.size()), "valid minimal DXBC accepted");
+    std::vector<uint8_t> wrongSize = minimalDxbc;
+    const uint32_t badSize = 64;
+    std::memcpy(wrongSize.data() + 24, &badSize, sizeof(badSize));
+    check(!migoto::IsValidDxbcContainer(wrongSize.data(), wrongSize.size()), "mismatched declaredSize rejected");
+    std::vector<uint8_t> foreignHeader(24 + minimalDxbc.size(), 0);
+    const uint64_t foreignVersion = 1, foreignHash = 0x4acdc1f78be55e14ULL, foreignPayload = minimalDxbc.size();
+    std::memcpy(foreignHeader.data() + 0, &foreignVersion, sizeof(foreignVersion));
+    std::memcpy(foreignHeader.data() + 8, &foreignHash, sizeof(foreignHash));
+    std::memcpy(foreignHeader.data() + 16, &foreignPayload, sizeof(foreignPayload));
+    std::memcpy(foreignHeader.data() + 24, minimalDxbc.data(), minimalDxbc.size());
+    check(!migoto::IsValidDxbcContainer(foreignHeader.data(), foreignHeader.size()),
+        "24-byte foreign-header cache rejected");
+
+    // 2. End-to-end DX11 CustomShader::compile + substantiate with Unicode/Chinese
+    //    spaced path and same-timestamp 24-byte foreign-header .cs_5_0.8000.bin.
+    wchar_t executable[MAX_PATH] = {};
+    check(GetModuleFileNameW(nullptr, executable, MAX_PATH) != 0, "locate test exe for shader cache test");
+    const fs::path exeDir = fs::path(executable).parent_path();
+    const std::wstring modRelDir = L"\x5361\x8299\x5361 \x6bd4\x57fa\x5c3c\x6cf3\x88c5_cache_" +
+        std::to_wstring(GetCurrentProcessId());
+    const fs::path modDir = exeDir / modRelDir;
+    const fs::path shaderDir = modDir / L"Shader";
+    std::error_code ec;
+    fs::remove_all(modDir, ec);
+    check(fs::create_directories(shaderDir, ec) && !ec, "create Unicode spaced shader test dir");
+
+    struct CleanupGuard {
+        fs::path dir;
+        HINSTANCE prevMod = migoto_handle;
+        bool prevCache = G->CACHE_SHADERS;
+        ~CleanupGuard() {
+            migoto_handle = prevMod;
+            G->CACHE_SHADERS = prevCache;
+            std::error_code cleanupEc;
+            fs::remove_all(dir, cleanupEc);
+        }
+    } cleanup{modDir};
+
+    const fs::path hlslPath = shaderDir / L"LegMatchTest.hlsl";
+    const fs::path binPath = shaderDir / L"LegMatchTest.cs_5_0.8000.bin";
+    const std::string hlslSource =
+        "Texture2DArray<float4> reflections : register(t0);\n"
+        "cbuffer KafkaLegMaterial : register(b0) { uint4 source[172]; };\n"
+        "RWBuffer<uint4> outputData : register(u0);\n"
+        "groupshared uint found;\n"
+        "[numthreads(192,1,1)]\n"
+        "void main(uint i : SV_GroupIndex)\n"
+        "{\n"
+        "    if (i == 0u) found = 0xffffffffu;\n"
+        "    GroupMemoryBarrierWithGroupSync();\n"
+        "    uint w, h, layers, mips;\n"
+        "    reflections.GetDimensions(0, w, h, layers, mips);\n"
+        "    if (i < layers && w == h) InterlockedMin(found, i);\n"
+        "    GroupMemoryBarrierWithGroupSync();\n"
+        "    if (i >= 172u) return;\n"
+        "    uint4 d = source[i];\n"
+        "    if (i == 10u) d.x = found;\n"
+        "    outputData[i] = d;\n"
+        "}\n";
+    write_bytes(hlslPath, hlslSource);
+
+    // Build a realistic 24-byte-prefixed foreign .bin file carrying valid DXBC
+    // after the 24-byte header and the EXACT SAME LastWriteTime as the .hlsl.
+    ComPtr<ID3DBlob> referenceBlob;
+    check(SUCCEEDED(D3DCompile(hlslSource.data(), hlslSource.size(), "C:\\__ref__.hlsl",
+        nullptr, nullptr, "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
+        &referenceBlob, nullptr)) && referenceBlob, "compile reference DXBC for foreign cache fixture");
+    std::string foreignBin(24 + referenceBlob->GetBufferSize(), '\0');
+    const uint64_t ver = 1, hashVal = 0x08a27e40e87c36a6ULL, payloadLen = referenceBlob->GetBufferSize();
+    std::memcpy(&foreignBin[0], &ver, sizeof(ver));
+    std::memcpy(&foreignBin[8], &hashVal, sizeof(hashVal));
+    std::memcpy(&foreignBin[16], &payloadLen, sizeof(payloadLen));
+    std::memcpy(&foreignBin[24], referenceBlob->GetBufferPointer(), referenceBlob->GetBufferSize());
+    write_bytes(binPath, foreignBin);
+
+    FILETIME hlslTime = {};
+    {
+        HANDLE hf = CreateFileW(hlslPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        check(hf != INVALID_HANDLE_VALUE && GetFileTime(hf, nullptr, nullptr, &hlslTime),
+            "read HLSL timestamp");
+        CloseHandle(hf);
+        HANDLE bf = CreateFileW(binPath.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        check(bf != INVALID_HANDLE_VALUE && SetFileTime(bf, nullptr, nullptr, &hlslTime),
+            "match foreign .bin timestamp to .hlsl");
+        CloseHandle(bf);
+    }
+
+    wchar_t sysDir[MAX_PATH] = {};
+    check(GetSystemDirectoryW(sysDir, MAX_PATH) != 0, "GetSystemDirectoryW for shader substantiate test");
+    HMODULE d3d11Mod = LoadLibraryW((fs::path(sysDir) / L"d3d11.dll").c_str());
+    check(d3d11Mod != nullptr, "load system d3d11.dll for shader substantiate test");
+    auto createDevice = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(
+        GetProcAddress(d3d11Mod, "D3D11CreateDevice"));
+    ComPtr<ID3D11Device> rawDev;
+    ComPtr<ID3D11DeviceContext> rawCtx;
+    check(createDevice && SUCCEEDED(createDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
+        D3D11_SDK_VERSION, &rawDev, nullptr, &rawCtx)), "create WARP device for shader substantiate test");
+
+    migoto_handle = nullptr;
+    G->CACHE_SHADERS = true;
+    const std::wstring nsPath = modRelDir + L"\\";
+    const std::wstring sectionName = L"customshaderkafkalegmatchtest";
+    wchar_t relShader[] = L"Shader\\LegMatchTest.hlsl";
+
+    CustomShader firstCompile;
+    check(!firstCompile.compile('c', relShader, &sectionName, &nsPath),
+        "CustomShader::compile discards 24-byte foreign .bin and compiles HLSL from source");
+    check(firstCompile.cs_bytecode != nullptr &&
+        migoto::IsValidDxbcContainer(firstCompile.cs_bytecode->GetBufferPointer(),
+            firstCompile.cs_bytecode->GetBufferSize()),
+        "compiled bytecode is valid raw DXBC");
+    firstCompile.substantiate(rawDev.Get());
+    check(firstCompile.cs != nullptr,
+        "CustomShader::substantiate creates valid ID3D11ComputeShader on WARP");
+
+    // Verify rewritten cache file is valid raw DXBC and loads cleanly on second compile.
+    const std::string rewrittenBin = read_bytes(binPath);
+    check(migoto::IsValidDxbcContainer(rewrittenBin.data(), rewrittenBin.size()),
+        "cache_shaders=1 overwrote incompatible .bin with valid raw DXBC");
+    CustomShader cachedCompile;
+    check(!cachedCompile.compile('c', relShader, &sectionName, &nsPath),
+        "second CustomShader::compile loads valid raw DXBC from cache");
+    cachedCompile.substantiate(rawDev.Get());
+    check(cachedCompile.cs != nullptr,
+        "cached raw DXBC creates valid ID3D11ComputeShader on WARP");
+
+    rawCtx.Reset();
+    rawDev.Reset();
+    FreeLibrary(d3d11Mod);
+}
+
 } // namespace
 
 static SSMTOverlayText::Message format_overlay_test_narrow(const char* fmt, ...)
@@ -608,10 +990,13 @@ void test_dx11_ssmt_integration_regression()
 {
     ScopedTestDir fixture;
     test_ssmt_settings_inplace_merge_backup_and_lock(fixture.dir);
+    test_ssmt_settings_legacy_encodings_hardlink_and_equals_key(fixture.dir);
     test_hidden_immutable_root_and_junction(fixture.dir);
     test_ssmt_bridge_safe_without_host();
     test_dx11_extended_interop_and_swapchain_getdevice();
     test_dx11_multi_device_iniparams_and_frame_commands();
+    test_dx11_stale_swapchain_does_not_starve_f10_reload(fixture.dir);
+    test_dx11_foreign_bin_cache_discarded_and_hlsl_compiled();
     check(SSMTOverlayText::ValidateTranslationFormatSpecifiers(),
         "all SSMTOverlayText Chinese translations match English printf specifier order/types");
     {

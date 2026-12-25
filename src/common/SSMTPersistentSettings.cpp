@@ -130,6 +130,17 @@ std::wstring RandomHex()
     return Hex(bytes, sizeof(bytes));
 }
 
+bool IsDisallowedReparsePoint(HANDLE handle, DWORD attributes)
+{
+    if (!(attributes & FILE_ATTRIBUTE_REPARSE_POINT))
+        return false;
+    FILE_ATTRIBUTE_TAG_INFO tagInfo = {};
+    if (!GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &tagInfo, sizeof(tagInfo)))
+        return true;
+    return tagInfo.ReparseTag == IO_REPARSE_TAG_SYMLINK ||
+        tagInfo.ReparseTag == IO_REPARSE_TAG_MOUNT_POINT;
+}
+
 std::wstring Canonical(const std::wstring& path)
 {
     std::vector<wchar_t> full(32768);
@@ -151,7 +162,8 @@ std::wstring Canonical(const std::wstring& path)
         BY_HANDLE_FILE_INFORMATION info = {};
         Win32(GetFileInformationByHandle(existing.value, &info) != 0);
         Require(
-            !(info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)),
+            !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+            !IsDisallowedReparsePoint(existing.value, info.dwFileAttributes),
             ERROR_ACCESS_DENIED);
         size = GetFinalPathNameByHandleW(
             existing.value, full.data(), static_cast<DWORD>(full.size()), FILE_NAME_NORMALIZED);
@@ -235,9 +247,20 @@ struct ExistingFile {
         exists = true;
         Win32(GetFileInformationByHandle(handle.value, &identity) != 0);
         Require(
-            !(identity.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) &&
-            identity.nNumberOfLinks == 1,
+            !(identity.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+            !IsDisallowedReparsePoint(handle.value, identity.dwFileAttributes),
             ERROR_ACCESS_DENIED);
+        if (identity.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+            // Benign cloud/storage reparse point (e.g. OneDrive, CompactOS WOF, Dedup):
+            // reopen without FILE_FLAG_OPEN_REPARSE_POINT so Windows hydrates the content.
+            handle.Close();
+            handle.value = CreateFileW(
+                path.c_str(), access, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            Win32(handle.Valid());
+            Win32(GetFileInformationByHandle(handle.value, &identity) != 0);
+            Require(!(identity.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY), ERROR_ACCESS_DENIED);
+        }
         Require(identity.nFileSizeHigh == 0 && identity.nFileSizeLow <= kMaxBytes, ERROR_FILE_TOO_LARGE);
         bytes.resize(identity.nFileSizeLow);
         DWORD done = 0;
@@ -360,15 +383,118 @@ bool EqualIgnoreCase(const std::string& a, const std::string& b)
         wb.data(), static_cast<int>(wb.size()), TRUE) == CSTR_EQUAL;
 }
 
+std::string DecodeExistingText(const std::string& raw, bool& transcoded)
+{
+    transcoded = false;
+    if (raw.empty())
+        return {};
+
+    // Support legacy UTF-16LE / UTF-16BE d3dx_user.ini files (original bytes remain
+    // backed up verbatim in .ssmt-backup-* before replacement).
+    if (raw.size() >= 2 && (raw.size() % 2) == 0) {
+        const auto b0 = static_cast<unsigned char>(raw[0]);
+        const auto b1 = static_cast<unsigned char>(raw[1]);
+        const bool utf16Le = (b0 == 0xFF && b1 == 0xFE);
+        const bool utf16Be = (b0 == 0xFE && b1 == 0xFF);
+        if (utf16Le || utf16Be) {
+            const size_t wcharCount = (raw.size() - 2) / 2;
+            std::wstring wide(wcharCount, L'\0');
+            for (size_t i = 0; i < wcharCount; ++i) {
+                const auto lo = static_cast<unsigned char>(raw[2 + i * 2]);
+                const auto hi = static_cast<unsigned char>(raw[2 + i * 2 + 1]);
+                const wchar_t ch = utf16Le
+                    ? static_cast<wchar_t>(lo | (static_cast<unsigned int>(hi) << 8))
+                    : static_cast<wchar_t>((static_cast<unsigned int>(lo) << 8) | hi);
+                Require(ch != L'\0', ERROR_INVALID_DATA);
+                wide[i] = ch;
+            }
+            transcoded = true;
+            return wide.empty() ? std::string{} : Utf8(wide);
+        }
+    }
+
+    Require(raw.find('\0') == std::string::npos, ERROR_INVALID_DATA);
+    const int utf8Units = MultiByteToWideChar(
+        CP_UTF8, MB_ERR_INVALID_CHARS,
+        raw.data(), static_cast<int>(raw.size()), nullptr, 0);
+    if (utf8Units > 0)
+        return raw;
+
+    // Legacy ANSI / GBK / system code page d3dx_user.ini: decode cleanly and
+    // upgrade to UTF-8 while keeping the verbatim original in .ssmt-backup-*.
+    int acpUnits = MultiByteToWideChar(
+        CP_ACP, MB_ERR_INVALID_CHARS,
+        raw.data(), static_cast<int>(raw.size()), nullptr, 0);
+    DWORD acpFlags = MB_ERR_INVALID_CHARS;
+    if (acpUnits <= 0) {
+        acpFlags = 0;
+        acpUnits = MultiByteToWideChar(
+            CP_ACP, 0, raw.data(), static_cast<int>(raw.size()), nullptr, 0);
+    }
+    Require(acpUnits > 0, ERROR_NO_UNICODE_TRANSLATION);
+    std::wstring wide(static_cast<size_t>(acpUnits), L'\0');
+    Win32(MultiByteToWideChar(
+        CP_ACP, acpFlags,
+        raw.data(), static_cast<int>(raw.size()), &wide[0], acpUnits) != 0);
+    transcoded = true;
+    return Utf8(wide);
+}
+
+size_t FindAssignmentEquals(
+    const std::string& text,
+    const std::map<std::wstring, ActiveValueEntry, OrdinalLess>& values,
+    const std::unordered_set<std::wstring>* excluded)
+{
+    const size_t firstEq = text.find('=');
+    if (firstEq == std::string::npos)
+        return std::string::npos;
+
+    auto evaluateSplit = [&](size_t eq, bool& matchedKey, bool& validFloat) {
+        matchedKey = false;
+        validFloat = false;
+        const std::wstring key = Wide(Trim(text.substr(0, eq)));
+        if (key.empty())
+            return;
+        if ((excluded && excluded->find(ToLowerAsciiOrWide(key)) != excluded->end()) ||
+            values.find(key) != values.end()) {
+            matchedKey = true;
+        }
+        const auto comment = text.find(';', eq + 1);
+        const std::string rhs = comment == std::string::npos
+            ? text.substr(eq + 1)
+            : text.substr(eq + 1, comment - (eq + 1));
+        validFloat = IsValidFloatLiteral(rhs);
+    };
+
+    bool matchedKey = false;
+    bool validFloat = false;
+    evaluateSplit(firstEq, matchedKey, validFloat);
+    if (matchedKey || validFloat)
+        return firstEq;
+
+    // Support mod directory/file namespaces that themselves contain '='.
+    size_t bestFloatEq = std::string::npos;
+    for (size_t eq = text.find('=', firstEq + 1); eq != std::string::npos; eq = text.find('=', eq + 1)) {
+        evaluateSplit(eq, matchedKey, validFloat);
+        if (matchedKey)
+            return eq;
+        if (validFloat)
+            bestFloatEq = eq;
+    }
+    return bestFloatEq != std::string::npos ? bestFloatEq : firstEq;
+}
+
 std::string Merge(
-    const std::string& old,
+    const std::string& oldRaw,
     const Values& active,
     const std::unordered_set<std::wstring>* excluded,
     bool pruneUnlistedConstants,
     bool& opaque)
 {
-    Require(old.find('\0') == std::string::npos, ERROR_INVALID_DATA);
-    Wide(old); // Reject non-UTF8 without transcoding or truncating; original backup is already durable.
+    bool transcoded = false;
+    const std::string old = DecodeExistingText(oldRaw, transcoded);
+    if (transcoded)
+        opaque = true;
 
     std::map<std::wstring, ActiveValueEntry, OrdinalLess> values;
     Require(active.size() <= 100000, ERROR_FILE_TOO_LARGE);
@@ -376,17 +502,18 @@ std::string Merge(
         if (excluded && excluded->find(ToLowerAsciiOrWide(entry.first)) != excluded->end())
             continue;
         std::string name = Utf8(entry.first);
-        // Path namespaces may contain [], ;, #; keys starting with '$' are never
-        // section headers or comments. Reject only characters that split keys/lines.
+        // Path namespaces may contain [], ;, #, =; keys starting with '$' are never
+        // section headers or comments. Reject only line-breaking or NUL characters.
         Require(
             name.size() > 1 && name.front() == '$' && name.find('\0') == std::string::npos &&
-            name.find_first_of("\r\n=") == std::string::npos && Trim(name) == name,
+            name.find_first_of("\r\n") == std::string::npos && Trim(name) == name,
             ERROR_INVALID_DATA);
         std::ostringstream value;
         value.imbue(std::locale::classic());
         value << std::setprecision(9) << entry.second;
         auto inserted = values.emplace(entry.first, ActiveValueEntry{name, value.str(), false});
-        Require(inserted.second || inserted.first->second.text == value.str(), ERROR_DUP_NAME);
+        if (!inserted.second)
+            inserted.first->second = ActiveValueEntry{name, value.str(), false};
     }
 
     std::vector<ParsedLine> lines;
@@ -415,7 +542,7 @@ std::string Merge(
             found |= constants;
             opaque |= close == std::string::npos;
         } else if (constants && !trimmed.empty() && trimmed.front() != ';' && trimmed.front() != '#') {
-            const auto equal = text.find('=');
+            const auto equal = FindAssignmentEquals(text, values, excluded);
             if (equal != std::string::npos) {
                 const std::wstring key = Wide(Trim(text.substr(0, equal)));
                 if (excluded && excluded->find(ToLowerAsciiOrWide(key)) != excluded->end()) {
@@ -528,26 +655,50 @@ Result Execute(
             Checkpoint("TemporaryDurable");
             Checkpoint("BeforeReplace");
             VerifySameFile(original, path);
+            // Release our own read handle before ReplaceFileW / DeleteFileW(racedBackup)
+            // so AV minifilters and non-NTFS volumes never hit self-sharing violations.
+            original.handle.Close();
             if (original.exists) {
                 const auto racedBackup = path + L".ssmt-replaced-" + RandomHex();
-                Win32(ReplaceFileW(
-                    path.c_str(), result.temporary_path.c_str(),
-                    racedBackup.c_str(), 0, nullptr, nullptr) != 0);
-                result.changed = true;
-                const auto originalBackup = result.backup_path;
-                result.backup_path = racedBackup;
-                ExistingFile replaced(racedBackup);
-                if (replaced.bytes == original.bytes) {
-                    result.backup_path = originalBackup;
-                    replaced.handle.Close();
-                    DeleteFileW(racedBackup.c_str());
+                if (!ReplaceFileW(
+                        path.c_str(), result.temporary_path.c_str(),
+                        racedBackup.c_str(), 0, nullptr, nullptr)) {
+                    const DWORD replaceError = GetLastError();
+                    if (replaceError == ERROR_NOT_SUPPORTED ||
+                        replaceError == ERROR_INVALID_FUNCTION ||
+                        replaceError == ERROR_INVALID_PARAMETER) {
+                        // Volumes without ReplaceFileW support (e.g. FAT32/exFAT/network):
+                        // backup_path is already durable, so atomic MoveFileExW replacement is safe.
+                        Win32(MoveFileExW(
+                            result.temporary_path.c_str(), path.c_str(),
+                            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0);
+                    } else {
+                        DeleteFileW(result.temporary_path.c_str());
+                        result.temporary_path.clear();
+                        throw Failure{replaceError};
+                    }
                 } else {
+                    result.changed = true;
+                    const auto originalBackup = result.backup_path;
                     result.backup_path = racedBackup;
-                    result.preserved_unparsed = true;
+                    ExistingFile replaced(racedBackup);
+                    if (replaced.bytes == original.bytes) {
+                        result.backup_path = originalBackup;
+                        replaced.handle.Close();
+                        DeleteFileW(racedBackup.c_str());
+                    } else {
+                        result.backup_path = racedBackup;
+                        result.preserved_unparsed = true;
+                    }
                 }
             } else {
-                Win32(MoveFileExW(
-                    result.temporary_path.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH) != 0);
+                if (!MoveFileExW(
+                        result.temporary_path.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH)) {
+                    const DWORD moveError = GetLastError();
+                    DeleteFileW(result.temporary_path.c_str());
+                    result.temporary_path.clear();
+                    throw Failure{moveError};
+                }
             }
             result.temporary_path.clear();
             result.changed = true;

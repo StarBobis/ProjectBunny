@@ -37,6 +37,7 @@
 #include <vector>
 
 #include "Config/DX12Config.h"
+#include "../../common/DxbcContainerValidation.h"
 
 namespace Bunny {
 
@@ -450,7 +451,8 @@ public:
 		}
 		const size_t read = fread(blob->GetBufferPointer(), 1, static_cast<size_t>(size), file);
 		fclose(file);
-		if (read != static_cast<size_t>(size)) {
+		if (read != static_cast<size_t>(size) ||
+			!migoto::IsValidDxbcContainer(blob->GetBufferPointer(), static_cast<size_t>(size))) {
 			blob->Release();
 			return DX12CustomShaderBytecode();
 		}
@@ -1392,7 +1394,8 @@ private:
 		}
 		const size_t read = fread(blob->GetBufferPointer(), 1, static_cast<size_t>(size), file);
 		fclose(file);
-		if (read != static_cast<size_t>(size)) {
+		if (read != static_cast<size_t>(size) ||
+			!migoto::IsValidDxbcContainer(blob->GetBufferPointer(), static_cast<size_t>(size))) {
 			blob->Release();
 			return DX12CustomShaderBytecode();
 		}
