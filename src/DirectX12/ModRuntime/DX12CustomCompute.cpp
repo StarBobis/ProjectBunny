@@ -130,7 +130,8 @@ public:
 PersistentCopySnapshots persistentCopySnapshots;
 
 bool FindPersistentCopySnapshot(ID3D12Device *device, const std::wstring &key,
-	const void *currentListId, bool requireCleanOnList, DX12ComputeBufferSnapshot &outSnapshot)
+	const void *currentListId, bool requireCleanOnList, DX12ComputeBufferSnapshot &outSnapshot,
+	bool onlySameListDirty = false)
 {
 	if (persistentCopySnapshots.count.load(std::memory_order_acquire) == 0)
 		return false;
@@ -143,10 +144,15 @@ bool FindPersistentCopySnapshot(ID3D12Device *device, const std::wstring &key,
 		return false;
 	if (device && entry.device != DX12Wrapper::Unwrap(device))
 		return false;
-	if (!entry.submitted && (!currentListId || entry.dirtyOnList != currentListId))
-		return false;
-	if (requireCleanOnList && currentListId && entry.dirtyOnList == currentListId)
-		return false;
+	if (onlySameListDirty) {
+		if (!currentListId || entry.dirtyOnList != currentListId)
+			return false;
+	} else {
+		if (!entry.submitted && (!currentListId || entry.dirtyOnList != currentListId))
+			return false;
+		if (requireCleanOnList && currentListId && entry.dirtyOnList == currentListId)
+			return false;
+	}
 	outSnapshot = entry.view;
 	return true;
 }
@@ -3283,7 +3289,7 @@ static bool RecordBufferSnapshot(ID3D12Device *device, ID3D12GraphicsCommandList
 		auto *from = DX12WrapperRuntimeUtils::UnwrapResource(input.resource.Get());
 		auto *to = DX12WrapperRuntimeUtils::UnwrapResource(copy.resource.Get());
 		auto *recTrack = recording ? recording : RecordingSnapshots(list, true);
-		bool needsPreCopyBarrier = reuseFromSession;
+		bool needsPreCopyBarrier = reuseFromSession || pooledHit;
 		if (recTrack) {
 			const auto stateIt = recTrack->copyBufferStates.find(to);
 			if (stateIt != recTrack->copyBufferStates.end()) {
@@ -4451,6 +4457,30 @@ void DX12MarkLoadedUavWritePending(ID3D12GraphicsCommandList *commandList, ID3D1
 	if (std::find(vec.begin(), vec.end(), rawUav) == vec.end())
 		vec.push_back(rawUav);
 	gPendingUavWriteListCount.store(gPendingUavWritesByList.size(), std::memory_order_release);
+}
+
+void DX12ForgetPendingPersistentCopySnapshotsForCommandList(ID3D12GraphicsCommandList *commandList)
+{
+	if (!commandList || persistentCopySnapshots.pendingListCount.load(std::memory_order_acquire) == 0)
+		return;
+	const void *clId = PreSkinCommandListIdentity(commandList);
+	if (!clId)
+		return;
+	std::unique_lock lock(persistentCopySnapshots.mutex);
+	const auto it = persistentCopySnapshots.pendingByList.find(clId);
+	if (it == persistentCopySnapshots.pendingByList.end())
+		return;
+	for (const auto &key : it->second) {
+		if (auto namedIt = persistentCopySnapshots.named.find(key);
+			namedIt != persistentCopySnapshots.named.end() &&
+			!namedIt->second.submitted && namedIt->second.dirtyOnList == clId) {
+			persistentCopySnapshots.named.erase(namedIt);
+		}
+	}
+	persistentCopySnapshots.pendingByList.erase(it);
+	persistentCopySnapshots.count.store(persistentCopySnapshots.named.size(), std::memory_order_release);
+	persistentCopySnapshots.pendingListCount.store(
+		persistentCopySnapshots.pendingByList.size(), std::memory_order_release);
 }
 
 void DX12NotifyLoadedUavWritesSubmitted(UINT numCommandLists, ID3D12CommandList *const *commandLists)
@@ -6375,21 +6405,39 @@ bool DX12HasInputBufferSnapshot(ID3D12GraphicsCommandList *commandList,
 }
 
 bool DX12TryGetInputBufferSnapshot(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
-	const std::wstring &name, const DX12CustomComputeSession *session, DX12ComputeBufferSnapshot &outSnapshot)
+	const std::wstring &name, const DX12CustomComputeSession *session, DX12ComputeBufferSnapshot &outSnapshot,
+	bool *nullMasked)
 {
+	if (nullMasked)
+		*nullMasked = false;
 	auto *list = commandList
 		? static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(commandList))
 		: nullptr;
-	const auto key = SnapshotKey(name);
+	const auto resolvedName = gResourceAliases.HasAny() ? gResourceAliases.Resolve(name) : name;
+	if (MigotoIniCommandListUtils::EqualsI(resolvedName, L"null")) {
+		if (nullMasked)
+			*nullMasked = true;
+		return false;
+	}
+	const auto key = SnapshotKey(resolvedName);
+	if (const auto *copy = FindBufferSnapshot(RecordingSnapshots(list, false), key, session)) {
+		if (copy->resource) {
+			outSnapshot = *copy;
+			return true;
+		}
+		if (nullMasked)
+			*nullMasked = true;
+		return false;
+	}
+	const void *clId = list ? PreSkinCommandListIdentity(list) : nullptr;
+	if (clId && FindPersistentCopySnapshot(device, key, clId, false, outSnapshot, true) && outSnapshot.resource)
+		return true;
 	DX12ComputeBufferSnapshot frameSnapshot;
-	if (const auto *copy = FindInputBufferSnapshot(device, RecordingSnapshots(list, false), key, session, frameSnapshot);
+	if (const auto *copy = FindInputBufferSnapshot(device, nullptr, key, nullptr, frameSnapshot);
 		copy && copy->resource) {
 		outSnapshot = *copy;
 		return true;
 	}
-	const void *clId = list ? PreSkinCommandListIdentity(list) : nullptr;
-	if (clId && FindPersistentCopySnapshot(device, key, clId, false, outSnapshot) && outSnapshot.resource)
-		return true;
 	return false;
 }
 

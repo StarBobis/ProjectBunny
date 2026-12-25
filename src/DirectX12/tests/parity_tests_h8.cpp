@@ -4162,10 +4162,568 @@ void TestH810HuntingFrameAnalysisMcpParity(IDXGIFactory4 *, ID3D12Device *device
 	std::printf("PASS parity-h8-10-hunting-frame-analysis-mcp\n");
 }
 
+void TestPr33CbvSnapshotAndPreSkinSuppress(IDXGIFactory4 *, ID3D12Device *device)
+{
+	const auto dir = std::filesystem::temp_directory_path() / L"projectbunny_pr33_cbv_preskin_suppress";
+	std::error_code ec;
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	H8GpuContext ctx(device);
+	ctx.DumpDebugMessages();
+	ctx.debugErrorCount = 0;
+
+	const auto createBuffer = [&](D3D12_HEAP_TYPE heapType, UINT64 byteWidth,
+		D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES initState) -> ComPtr<ID3D12Resource> {
+		D3D12_HEAP_PROPERTIES hp{};
+		hp.Type = heapType;
+		D3D12_RESOURCE_DESC bd{};
+		bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+		bd.Width = byteWidth;
+		bd.Height = 1;
+		bd.DepthOrArraySize = 1;
+		bd.MipLevels = 1;
+		bd.SampleDesc.Count = 1;
+		bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+		bd.Flags = flags;
+		ComPtr<ID3D12Resource> buf;
+		H8CheckHr(ctx.wrappedDevice->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd,
+			initState, nullptr, IID_PPV_ARGS(&buf)), "PR33 create buffer");
+		return buf;
+	};
+	const auto fillUploadFloat4 = [&](ID3D12Resource *buf, float r, float g, float b, float a) {
+		void *mapped = nullptr;
+		const D3D12_RANGE noRead{ 0, 0 };
+		H8CheckHr(buf->Map(0, &noRead, &mapped), "PR33 map upload cbv");
+		std::memset(mapped, 0, 256);
+		const float rgba[4] = { r, g, b, a };
+		std::memcpy(mapped, rgba, sizeof(rgba));
+		buf->Unmap(0, nullptr);
+	};
+
+	// --- Part 1: Cross-draw / same-CL persistent CBV snapshot lookup & review fixes ---
+	{
+		const auto vsBlob = CompileH8Shader(
+			"float4 main(uint id : SV_VertexID) : SV_Position {\n"
+			"  float2 p[3] = { float2(-1,-1), float2(-1,3), float2(3,-1) };\n"
+			"  return float4(p[id], 0.5, 1.0);\n"
+			"}\n", "main", "vs_5_0");
+		const auto psCapBlob = CompileH8Shader(
+			"cbuffer ColorCb : register(b0) { float4 color; };\n"
+			"float4 main() : SV_Target0 { return color; }\n", "main", "ps_5_0");
+		const auto psUseBlob = CompileH8Shader(
+			"cbuffer ColorCb : register(b0) { float4 color; };\n"
+			"float4 main() : SV_Target0 { return float4(color.rgb, 0.99); }\n", "main", "ps_5_0");
+		const auto psNullBlob = CompileH8Shader(
+			"cbuffer ColorCb : register(b0) { float4 color; };\n"
+			"float4 main() : SV_Target0 { return float4(color.rgb, 0.98); }\n", "main", "ps_5_0");
+
+		const uint64_t psCapHash = DX12ModHashShaderBytecode(psCapBlob->GetBufferPointer(), psCapBlob->GetBufferSize());
+		const uint64_t psUseHash = DX12ModHashShaderBytecode(psUseBlob->GetBufferPointer(), psUseBlob->GetBufferSize());
+		const uint64_t psNullHash = DX12ModHashShaderBytecode(psNullBlob->GetBufferPointer(), psNullBlob->GetBufferSize());
+		H8Require(psCapHash != psUseHash && psUseHash != psNullHash && psCapHash != psNullHash,
+			"PR33 distinct PS hashes");
+
+		D3D12_DESCRIPTOR_RANGE cbvRange{};
+		cbvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
+		cbvRange.NumDescriptors = 1;
+		cbvRange.BaseShaderRegister = 0;
+		cbvRange.RegisterSpace = 0;
+		cbvRange.OffsetInDescriptorsFromTableStart = 0;
+		D3D12_ROOT_PARAMETER rootParam{};
+		rootParam.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+		rootParam.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+		rootParam.DescriptorTable = { 1, &cbvRange };
+		D3D12_ROOT_SIGNATURE_DESC rsDesc{};
+		rsDesc.NumParameters = 1;
+		rsDesc.pParameters = &rootParam;
+		ComPtr<ID3DBlob> rsBlob, rsErr;
+		H8CheckHr(D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, &rsErr), "PR33 ser gfx RS");
+		ComPtr<ID3D12RootSignature> gfxRs;
+		H8CheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(),
+			IID_PPV_ARGS(&gfxRs)), "PR33 create gfx RS");
+
+		const auto createGfxPso = [&](ID3DBlob *ps) -> ComPtr<ID3D12PipelineState> {
+			D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+			pd.pRootSignature = gfxRs.Get();
+			pd.VS = { vsBlob->GetBufferPointer(), vsBlob->GetBufferSize() };
+			pd.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
+			pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+			pd.SampleMask = UINT_MAX;
+			pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+			pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+			pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+			pd.NumRenderTargets = 1;
+			pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+			pd.SampleDesc.Count = 1;
+			ComPtr<ID3D12PipelineState> pso;
+			H8CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso)), "PR33 create gfx PSO");
+			return pso;
+		};
+		const auto psoCap = createGfxPso(psCapBlob.Get());
+		const auto psoUse = createGfxPso(psUseBlob.Get());
+		const auto psoNull = createGfxPso(psNullBlob.Get());
+
+		const auto rt = CreateH8Texture2D(ctx.wrappedDevice.Get(), 4, 4, DXGI_FORMAT_R8G8B8A8_UNORM,
+			D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+		D3D12_DESCRIPTOR_HEAP_DESC rtvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+		ComPtr<ID3D12DescriptorHeap> rtvHeap;
+		H8CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHd, IID_PPV_ARGS(&rtvHeap)), "PR33 rtvHeap");
+		const D3D12_CPU_DESCRIPTOR_HANDLE rtvH = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+		ctx.wrappedDevice->CreateRenderTargetView(rt.Get(), nullptr, rtvH);
+
+		// CBV buffers: slot 0 = Red, slot 1 = Blue, slot 2 = Green, slot 3 = Yellow
+		const auto cbRed = createBuffer(D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+		const auto cbBlue = createBuffer(D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+		const auto cbGreen = createBuffer(D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+		const auto cbYellow = createBuffer(D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+		fillUploadFloat4(cbRed.Get(), 1.0f, 0.0f, 0.0f, 1.0f);
+		fillUploadFloat4(cbBlue.Get(), 0.0f, 0.0f, 1.0f, 1.0f);
+		fillUploadFloat4(cbGreen.Get(), 0.0f, 1.0f, 0.0f, 1.0f);
+		fillUploadFloat4(cbYellow.Get(), 1.0f, 1.0f, 0.0f, 1.0f);
+
+		D3D12_DESCRIPTOR_HEAP_DESC cbvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+		ComPtr<ID3D12DescriptorHeap> cbvHeap;
+		H8CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&cbvHd, IID_PPV_ARGS(&cbvHeap)), "PR33 cbvHeap");
+		const UINT inc = ctx.wrappedDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+		const D3D12_CPU_DESCRIPTOR_HANDLE cpu0 = cbvHeap->GetCPUDescriptorHandleForHeapStart();
+		const D3D12_GPU_DESCRIPTOR_HANDLE gpu0 = cbvHeap->GetGPUDescriptorHandleForHeapStart();
+		ID3D12Resource *const cbs[4] = { cbRed.Get(), cbBlue.Get(), cbGreen.Get(), cbYellow.Get() };
+		for (UINT i = 0; i < 4; ++i) {
+			D3D12_CONSTANT_BUFFER_VIEW_DESC vd{ cbs[i]->GetGPUVirtualAddress(), 256 };
+			ctx.wrappedDevice->CreateConstantBufferView(&vd, { cpu0.ptr + SIZE_T(i) * inc });
+		}
+
+		// Write static white CBV binary for null-mask test
+		{
+			std::array<float, 64> whiteData{};
+			whiteData[0] = 1.0f;
+			whiteData[1] = 1.0f;
+			whiteData[2] = 1.0f;
+			whiteData[3] = 1.0f;
+			std::ofstream wf(dir / L"static_white_cb.bin", std::ios::binary | std::ios::trunc);
+			wf.write(reinterpret_cast<const char *>(whiteData.data()), sizeof(whiteData));
+		}
+
+		char iniBuf[2048]{};
+		std::snprintf(iniBuf, sizeof(iniBuf),
+			"[Constants]\n"
+			"global $cap_target = 0\n"
+			"global $use_mode = 0\n"
+			"[ResourceCapturedCb]\n"
+			"[ResourceUnsubmittedCb]\n"
+			"[ResourceCbAlias]\n"
+			"[ResourceNullAlias]\n"
+			"[ResourceStaticWhiteCb]\n"
+			"type = Buffer\n"
+			"stride = 16\n"
+			"filename = static_white_cb.bin\n"
+			"[ShaderOverrideCapture]\n"
+			"hash = %016llx\n"
+			"if $cap_target == 0\n"
+			"  ResourceCapturedCb = copy ps-cb0\n"
+			"  ResourceCbAlias = ref ResourceCapturedCb\n"
+			"elif $cap_target == 1\n"
+			"  ResourceUnsubmittedCb = copy ps-cb0\n"
+			"endif\n"
+			"[ShaderOverrideUse]\n"
+			"hash = %016llx\n"
+			"if $use_mode == 0\n"
+			"  ps-cb0 = ResourceCapturedCb\n"
+			"elif $use_mode == 1\n"
+			"  ps-cb0 = ResourceCbAlias\n"
+			"elif $use_mode == 2\n"
+			"  ps-cb0 = unless_null ResourceUnsubmittedCb\n"
+			"endif\n"
+			"[ShaderOverrideNullMask]\n"
+			"hash = %016llx\n"
+			"if $use_mode == 0\n"
+			"  ResourceStaticWhiteCb = copy ps-cb7\n"
+			"  ps-cb0 = unless_null ResourceStaticWhiteCb\n"
+			"elif $use_mode == 1\n"
+			"  ResourceNullAlias = null\n"
+			"  ps-cb0 = unless_null ResourceNullAlias\n"
+			"endif\n",
+			static_cast<unsigned long long>(psCapHash),
+			static_cast<unsigned long long>(psUseHash),
+			static_cast<unsigned long long>(psNullHash));
+		const auto iniPath = dir / L"pr33_cbv.ini";
+		WriteH8TextFile(iniPath, iniBuf);
+		LoadH8Ini(iniPath, "PR33 load CBV snapshot ini");
+
+		const auto setupDraw = [&](ID3D12GraphicsCommandList *cl) {
+			const D3D12_VIEWPORT vp{ 0.0f, 0.0f, 4.0f, 4.0f, 0.0f, 1.0f };
+			const D3D12_RECT sc{ 0, 0, 4, 4 };
+			cl->RSSetViewports(1, &vp);
+			cl->RSSetScissorRects(1, &sc);
+			cl->OMSetRenderTargets(1, &rtvH, FALSE, nullptr);
+			cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+			cl->SetGraphicsRootSignature(gfxRs.Get());
+			ID3D12DescriptorHeap *heaps[1] = { cbvHeap.Get() };
+			cl->SetDescriptorHeaps(1, heaps);
+		};
+		const auto readRtPixel = [&]() -> std::array<uint8_t, 4> {
+			auto rb = createBuffer(D3D12_HEAP_TYPE_READBACK, 2048, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+			ctx.Reset();
+			D3D12_RESOURCE_BARRIER b{};
+			b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+			b.Transition = { rt.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+				D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE };
+			ctx.list->ResourceBarrier(1, &b);
+			D3D12_TEXTURE_COPY_LOCATION src{ rt.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, { 0 } };
+			D3D12_TEXTURE_COPY_LOCATION dst{ rb.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {} };
+			dst.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, 4, 4, 1, 256 };
+			ctx.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+			std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+			ctx.list->ResourceBarrier(1, &b);
+			ctx.ExecuteAndWait();
+			std::array<uint8_t, 4> px{};
+			void *p = nullptr;
+			const D3D12_RANGE rng{ 0, 256 };
+			H8CheckHr(rb->Map(0, &rng, &p), "PR33 map rb");
+			std::memcpy(px.data(), p, 4);
+			const D3D12_RANGE empty{ 0, 0 };
+			rb->Unmap(0, &empty);
+			return px;
+		};
+
+		// 1A: Same-CL unsubmitted capture (Red) -> Draw 2 binds Blue, overrides with ResourceCapturedCb => Red
+		MigotoCommandVmUtils::SetGlobal(L"$cap_target", 0.0);
+		MigotoCommandVmUtils::SetGlobal(L"$use_mode", 0.0);
+		ctx.Reset();
+		setupDraw(ctx.list.Get());
+		ctx.list->SetPipelineState(psoCap.Get());
+		ctx.list->SetGraphicsRootDescriptorTable(0, { gpu0.ptr + SIZE_T(0) * inc }); // Red
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.list->SetPipelineState(psoUse.Get());
+		ctx.list->SetGraphicsRootDescriptorTable(0, { gpu0.ptr + SIZE_T(1) * inc }); // Blue (overridden -> Red)
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.ExecuteAndWait();
+		auto px = readRtPixel();
+		H8Require(px[0] == 255 && px[1] == 0 && px[2] == 0,
+			"PR33-1A same-CL unsubmitted CBV snapshot resolves to captured Red");
+
+		// 1B: Submitted cross-CL CBV snapshot via alias (ResourceCbAlias -> ResourceCapturedCb) without re-capturing
+		MigotoCommandVmUtils::SetGlobal(L"$use_mode", 1.0);
+		ctx.Reset();
+		setupDraw(ctx.list.Get());
+		ctx.list->SetPipelineState(psoUse.Get());
+		ctx.list->SetGraphicsRootDescriptorTable(0, { gpu0.ptr + SIZE_T(1) * inc }); // Blue (overridden -> Red via alias)
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.ExecuteAndWait();
+		px = readRtPixel();
+		H8Require(px[0] == 255 && px[1] == 0 && px[2] == 0,
+			"PR33-1B submitted cross-CL CBV snapshot resolves through gResourceAliases");
+
+		// 1C: Pooled persistent copy buffer reuse on new CL (captures Green) -> 0 Debug Layer errors!
+		MigotoCommandVmUtils::SetGlobal(L"$cap_target", 0.0);
+		MigotoCommandVmUtils::SetGlobal(L"$use_mode", 0.0);
+		ctx.Reset();
+		setupDraw(ctx.list.Get());
+		ctx.list->SetPipelineState(psoCap.Get());
+		ctx.list->SetGraphicsRootDescriptorTable(0, { gpu0.ptr + SIZE_T(2) * inc }); // Green
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.list->SetPipelineState(psoUse.Get());
+		ctx.list->SetGraphicsRootDescriptorTable(0, { gpu0.ptr + SIZE_T(1) * inc }); // Blue -> Green
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.ExecuteAndWait();
+		px = readRtPixel();
+		H8Require(px[0] == 0 && px[1] == 255 && px[2] == 0,
+			"PR33-1C pooled persistent copy reuse on fresh CL captures Green with valid barriers");
+
+		// 1D: Unsubmitted CL reset drops pending persistent copy snapshot (must not resurrect discarded Yellow)
+		MigotoCommandVmUtils::SetGlobal(L"$cap_target", 1.0);
+		ctx.Reset();
+		setupDraw(ctx.list.Get());
+		ctx.list->SetPipelineState(psoCap.Get());
+		ctx.list->SetGraphicsRootDescriptorTable(0, { gpu0.ptr + SIZE_T(3) * inc }); // Yellow (discarded!)
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		H8CheckHr(ctx.list->Close(), "PR33 close unsubmitted CL");
+		// Reset WITHOUT submitting!
+		ctx.Reset();
+		MigotoCommandVmUtils::SetGlobal(L"$use_mode", 2.0);
+		setupDraw(ctx.list.Get());
+		ctx.list->SetPipelineState(psoUse.Get());
+		ctx.list->SetGraphicsRootDescriptorTable(0, { gpu0.ptr + SIZE_T(1) * inc }); // Blue must be preserved by unless_null
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.ExecuteAndWait();
+		px = readRtPixel();
+		H8Require(px[0] == 0 && px[1] == 0 && px[2] == 255,
+			"PR33-1D Reset without ExecuteCommandLists drops unsubmitted persistent copy snapshot");
+
+		// 1E: Null-snapshot tombstone masks static loaded CBV + alias-to-null respects unless_null
+		MigotoCommandVmUtils::SetGlobal(L"$use_mode", 0.0);
+		ctx.Reset();
+		setupDraw(ctx.list.Get());
+		ctx.list->SetPipelineState(psoNull.Get());
+		ctx.list->SetGraphicsRootDescriptorTable(0, { gpu0.ptr + SIZE_T(1) * inc }); // Blue preserved despite static white resource
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.ExecuteAndWait();
+		px = readRtPixel();
+		H8Require(px[0] == 0 && px[1] == 0 && px[2] == 255,
+			"PR33-1E null snapshot tombstone masks resident static CBV under unless_null");
+
+		MigotoCommandVmUtils::SetGlobal(L"$use_mode", 1.0);
+		ctx.Reset();
+		setupDraw(ctx.list.Get());
+		ctx.list->SetPipelineState(psoNull.Get());
+		ctx.list->SetGraphicsRootDescriptorTable(0, { gpu0.ptr + SIZE_T(1) * inc }); // Blue preserved for null alias under unless_null
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.ExecuteAndWait();
+		px = readRtPixel();
+		H8Require(px[0] == 0 && px[1] == 0 && px[2] == 255,
+			"PR33-1F alias-to-null preserves existing CBV under unless_null");
+	}
+
+	// --- Part 2: PreSkin skipped-dispatch resize redirect suppression & reactivation ---
+	{
+		const uint64_t prevGateReq = DX12StageGates::requested.load(std::memory_order_relaxed);
+		const uint64_t prevGateEff = DX12StageGates::effective.load(std::memory_order_relaxed);
+		{
+			Bunny::IniDocument gateIni;
+			const auto gateIniPath = dir / L"pr33_gates.ini";
+			WriteH8TextFile(gateIniPath, "[DX12Gates]\ndescriptor_native_palette_views = 1\n");
+			H8Require(gateIni.LoadFromFile(gateIniPath.c_str()), "PR33 load gate ini");
+			DX12StageGates::Configure(gateIni, false, false);
+		}
+
+		const auto paletteBuf = createBuffer(D3D12_HEAP_TYPE_UPLOAD, 48, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+		const auto vanillaOutBuf = createBuffer(D3D12_HEAP_TYPE_DEFAULT, 16, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+		{
+			void *mapped = nullptr;
+			const D3D12_RANGE noRead{ 0, 0 };
+			H8CheckHr(paletteBuf->Map(0, &noRead, &mapped), "PR33 map palette");
+			const std::array<UINT, 12> palData{ 1, 2, 3, 4, 41, 42, 43, 44, 9, 10, 11, 12 };
+			std::memcpy(mapped, palData.data(), sizeof(palData));
+			paletteBuf->Unmap(0, nullptr);
+		}
+
+		D3D12_DESCRIPTOR_HEAP_DESC csHd{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+		ComPtr<ID3D12DescriptorHeap> csHeap;
+		H8CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&csHd, IID_PPV_ARGS(&csHeap)), "PR33 csHeap");
+		const UINT inc = ctx.wrappedDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+		const D3D12_CPU_DESCRIPTOR_HANDLE cpu0 = csHeap->GetCPUDescriptorHandleForHeapStart();
+
+		D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+		srvDesc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+		srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+		srvDesc.Format = DXGI_FORMAT_UNKNOWN;
+		srvDesc.Buffer.FirstElement = 1;
+		srvDesc.Buffer.NumElements = 1;
+		srvDesc.Buffer.StructureByteStride = 16;
+		ctx.wrappedDevice->CreateShaderResourceView(paletteBuf.Get(), &srvDesc, cpu0);
+
+		D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
+		uavDesc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+		uavDesc.Format = DXGI_FORMAT_UNKNOWN;
+		uavDesc.Buffer.FirstElement = 0;
+		uavDesc.Buffer.NumElements = 1;
+		uavDesc.Buffer.StructureByteStride = 16;
+		ctx.wrappedDevice->CreateUnorderedAccessView(vanillaOutBuf.Get(), nullptr, &uavDesc, { cpu0.ptr + inc });
+
+		DX12DescriptorSummary palView{};
+		H8Require(DX12FindNativePaletteView(cpu0.ptr, &palView) && palView.structureByteStride == 16,
+			"PR33 resolve native palette SRV descriptor");
+		const uint32_t paletteHash = DX12HashDescriptorBufferView(&palView, 0, palView.viewSize);
+
+		const auto csBlob = CompileH8Shader(
+			"StructuredBuffer<uint4> palette : register(t0);\n"
+			"RWStructuredBuffer<uint4> dst : register(u0);\n"
+			"[numthreads(1,1,1)]\n"
+			"void main() { dst[0] = palette[0]; dst[1] = palette[0] + uint4(1,1,1,1); }\n",
+			"main", "cs_5_0");
+		const auto csPath = dir / L"pr33_preskin.cso";
+		{
+			std::ofstream f(csPath, std::ios::binary | std::ios::trunc);
+			f.write(static_cast<const char *>(csBlob->GetBufferPointer()), csBlob->GetBufferSize());
+		}
+
+		constexpr uint64_t kPreSkinCsHash = 0x1122334455667788ull;
+		char preSkinIni[2048]{};
+		std::snprintf(preSkinIni, sizeof(preSkinIni),
+			"[Constants]\n"
+			"global $skin_active = 1\n"
+			"[ShaderOverridePreSkin]\n"
+			"hash = %016llx\n"
+			"checktextureoverride = cs-t0\n"
+			"[TextureOverridePreSkin]\n"
+			"hash = 12345678\n"
+			"cs_hash = %016llx\n"
+			"match_cs_t0_hash = %08x\n"
+			"cs_palette_srv_slot = 0\n"
+			"cs_preskin_palette_resource = ResourcePreSkinPal\n"
+			"cs_preskin_command_list = CommandListPreSkin\n"
+			"cs_preskin_output_resource = ResourcePreSkinOut\n"
+			"handling = skip\n"
+			"[ResourcePreSkinPal]\n"
+			"[ResourcePreSkinOut]\n"
+			"type = RWStructuredBuffer\n"
+			"stride = 16\n"
+			"array = 2\n"
+			"compute_scope = command_list\n"
+			"compute_full_write = 1\n"
+			"[CommandListPreSkin]\n"
+			"if $skin_active == 1\n"
+			"  run = CustomShaderPreSkin\n"
+			"endif\n"
+			"[CustomShaderPreSkin]\n"
+			"cs = pr33_preskin.cso\n"
+			"cs-t0 = ResourcePreSkinPal\n"
+			"cs-u0 = ResourcePreSkinOut\n"
+			"dispatch = 1, 1, 1\n",
+			static_cast<unsigned long long>(kPreSkinCsHash),
+			static_cast<unsigned long long>(kPreSkinCsHash),
+			paletteHash);
+		const auto preSkinIniPath = dir / L"pr33_preskin.ini";
+		WriteH8TextFile(preSkinIniPath, preSkinIni);
+		LoadH8Ini(preSkinIniPath, "PR33 load PreSkin suppress ini");
+
+		const D3D12_DESCRIPTOR_RANGE csRanges[2] = {
+			{ D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0 },
+			{ D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 1 }
+		};
+		D3D12_ROOT_PARAMETER csParam{};
+		csParam.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+		csParam.DescriptorTable = { 2, csRanges };
+		D3D12_ROOT_SIGNATURE_DESC csRsDesc{ 1, &csParam, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+		ComPtr<ID3DBlob> csRsBlob, csRsErr;
+		H8CheckHr(D3D12SerializeRootSignature(&csRsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &csRsBlob, &csRsErr), "PR33 ser CS RS");
+		ComPtr<ID3D12RootSignature> csRs;
+		H8CheckHr(ctx.wrappedDevice->CreateRootSignature(0, csRsBlob->GetBufferPointer(), csRsBlob->GetBufferSize(),
+			IID_PPV_ARGS(&csRs)), "PR33 create CS RS");
+		D3D12_COMPUTE_PIPELINE_STATE_DESC csPd{};
+		csPd.pRootSignature = csRs.Get();
+		csPd.CS = { csBlob->GetBufferPointer(), csBlob->GetBufferSize() };
+		ComPtr<ID3D12PipelineState> csPso;
+		H8CheckHr(ctx.wrappedDevice->CreateComputePipelineState(&csPd, IID_PPV_ARGS(&csPso)), "PR33 create CS PSO");
+
+		ComPtr<ID3D12CommandAllocator> preSkinAlloc;
+		ComPtr<ID3D12GraphicsCommandList> preSkinList;
+		H8CheckHr(ctx.wrappedDevice->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&preSkinAlloc)), "PR33 preSkin alloc");
+		H8CheckHr(ctx.wrappedDevice->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, preSkinAlloc.Get(), nullptr, IID_PPV_ARGS(&preSkinList)), "PR33 preSkin list");
+		H8CheckHr(preSkinList->Close(), "PR33 close initial preSkin list");
+
+		const UINT64 origVa = vanillaOutBuf->GetGPUVirtualAddress();
+		const D3D12_VERTEX_BUFFER_VIEW origVbv{ origVa, 16, 16 };
+		const bool hasVbv = true;
+		auto *nativeOutBuf = DX12WrapperRuntimeUtils::UnwrapResource(vanillaOutBuf.Get());
+
+		const auto resetPreSkinList = [&]() {
+			H8CheckHr(preSkinAlloc->Reset(), "PR33 reset preSkin alloc");
+			H8CheckHr(preSkinList->Reset(preSkinAlloc.Get(), nullptr), "PR33 reset preSkin list");
+			preSkinList->SetComputeRootSignature(csRs.Get());
+			ID3D12DescriptorHeap *heaps[1] = { csHeap.Get() };
+			preSkinList->SetDescriptorHeaps(1, heaps);
+			preSkinList->SetComputeRootDescriptorTable(0, csHeap->GetGPUDescriptorHandleForHeapStart());
+			preSkinList->SetPipelineState(csPso.Get());
+		};
+		const auto executePreSkinList = [&]() {
+			H8CheckHr(preSkinList->Close(), "PR33 close preSkin list");
+			ID3D12CommandList *lists[1] = { preSkinList.Get() };
+			ctx.queue->ExecuteCommandLists(1, lists);
+			ctx.WaitIdle();
+		};
+
+		// 2A: Modded skin active -> resized output redirect active
+		MigotoCommandVmUtils::SetGlobal(L"$skin_active", 1.0);
+		resetPreSkinList();
+		auto *nativeCl = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(preSkinList.Get()));
+		bool skipNative = false;
+		H8Require(DX12ModTryCapturePaletteOnly(nativeCl, kPreSkinCsHash, { 1, 1, 1 }, &skipNative) && skipNative,
+			"PR33-2A modded PreSkin runs and requests handling=skip");
+		DX12PreSkinOutputResizeBinding binding;
+		H8Require(DX12ModResolvePreSkinOutputResizeByGpuVa(nativeCl, origVa, &binding) && binding.resizedByteWidth == 32,
+			"PR33-2A IA resolves resized PreSkin buffer");
+		H8Require(DX12ModMayNeedPreSkinOutputResizeRedirect(&origVbv, &hasVbv, 1),
+			"PR33-2A fast redirect gate reports active resize");
+		H8Require(DX12ModMayNeedPreSkinIaRedirectForViews(&origVbv, 1),
+			"PR33-2A IA VA-range snapshot reports active resize");
+		ID3D12Resource *const firstResizedPtr = binding.resizedResource;
+		binding.Clear();
+
+		// 2B: Same-frame skin switch ($skin_active = 0) -> immediately suppresses resize redirect!
+		MigotoCommandVmUtils::SetGlobal(L"$skin_active", 0.0);
+		const UINT64 genBeforeSuppress = DX12ModGetPreSkinOutputResizeGeneration();
+		H8Require(DX12ModTryCapturePaletteOnly(nativeCl, kPreSkinCsHash, { 1, 1, 1 }, &skipNative) && !skipNative,
+			"PR33-2B skipped PreSkin does not skip vanilla dispatch");
+		H8Require(DX12ModGetPreSkinOutputResizeGeneration() != genBeforeSuppress,
+			"PR33-2B suppression bumps output resize generation");
+		H8Require(!DX12ModResolvePreSkinOutputResizeByGpuVa(nativeCl, origVa, &binding),
+			"PR33-2B IA no longer resolves stale resized buffer on same CL");
+		H8Require(!DX12ModMayNeedPreSkinOutputResizeRedirect(&origVbv, &hasVbv, 1),
+			"PR33-2B fast redirect gate drops suppressed cache range");
+		H8Require(!DX12ModMayNeedPreSkinIaRedirectForViews(&origVbv, 1),
+			"PR33-2B IA VA-range snapshot drops suppressed cache range");
+
+		// 2C: Preload guard (Bug 5): Acquire(..., allowReactivateSuppressed=false) & Preload must NOT reactivate suppressed entry!
+		{
+			ID3D12Resource *rUav = nullptr;
+			ID3D12Resource *rVert = nullptr;
+			ID3D12DescriptorHeap *rHeap = nullptr;
+			D3D12_CPU_DESCRIPTOR_HANDLE rCpu{};
+			H8Require(!AcquirePreSkinOutputResizeCacheEntry(
+				device, nullptr, nativeOutBuf, 32, 16, 2, 0,
+				&rUav, &rVert, &rHeap, &rCpu, nullptr, nullptr, false),
+				"PR33-2C preload acquire must not reactivate suppressed cache entry");
+			PreloadPreSkinOutputResizeCache(device);
+			H8Require(!DX12ModResolvePreSkinOutputResizeByGpuVa(nativeCl, origVa, &binding),
+				"PR33-2C PreloadPreSkinOutputResizeCache keeps suppressed entry suppressed");
+		}
+
+		// 2D: Reactivate modded skin ($skin_active = 1) -> reuses cached resized entry & bumps generation!
+		MigotoCommandVmUtils::SetGlobal(L"$skin_active", 1.0);
+		const UINT64 genBeforeReactivate = DX12ModGetPreSkinOutputResizeGeneration();
+		H8Require(DX12ModTryCapturePaletteOnly(nativeCl, kPreSkinCsHash, { 1, 1, 1 }, &skipNative) && skipNative,
+			"PR33-2D re-enabling skin runs modded PreSkin again");
+		H8Require(DX12ModGetPreSkinOutputResizeGeneration() != genBeforeReactivate,
+			"PR33-2D reactivation bumps output resize generation");
+		H8Require(DX12ModResolvePreSkinOutputResizeByGpuVa(nativeCl, origVa, &binding) &&
+			binding.resizedByteWidth == 32 && binding.resizedResource == firstResizedPtr,
+			"PR33-2D reactivation transparently reuses cached resized vertex buffer");
+		binding.Clear();
+		executePreSkinList();
+
+		// 2E: Cross-frame switch across Present (per-frame map cleared, cache + baseline persist) -> skipped dispatch suppresses cache + baseline!
+		DX12RuntimeState::presentCount.fetch_add(1, std::memory_order_relaxed);
+		DX12ModClearPreSkinOutputResizeMap();
+		H8Require(DX12ModResolvePreSkinOutputResizeByGpuVa(nativeCl, origVa, &binding) && binding.resizedByteWidth == 32,
+			"PR33-2E before skipped dispatch on next frame, persistent cache still resolves");
+		binding.Clear();
+
+		MigotoCommandVmUtils::SetGlobal(L"$skin_active", 0.0);
+		resetPreSkinList();
+		H8Require(DX12ModTryCapturePaletteOnly(nativeCl, kPreSkinCsHash, { 1, 1, 1 }, &skipNative) && !skipNative,
+			"PR33-2E next-frame skipped PreSkin runs vanilla");
+		H8Require(!DX12ModResolvePreSkinOutputResizeByGpuVa(nativeCl, origVa, &binding),
+			"PR33-2E next-frame suppression drops persistent cache redirect");
+		H8Require(!DX12ModMayNeedPreSkinOutputResizeRedirect(&origVbv, &hasVbv, 1),
+			"PR33-2E next-frame fast redirect gate reports false");
+		H8Require(!DX12ModMayNeedPreSkinIaRedirectForViews(&origVbv, 1),
+			"PR33-2E next-frame IA VA-range snapshot reports false");
+		executePreSkinList();
+		DX12StageGates::requested.store(prevGateReq, std::memory_order_relaxed);
+		DX12StageGates::effective.store(prevGateEff, std::memory_order_relaxed);
+	}
+
+	ctx.DumpDebugMessages();
+	H8Require(ctx.debugErrorCount == 0, "PR33 WARP regression test had 0 D3D12 Debug Layer errors");
+
+	const auto emptyIni = dir / L"empty.ini";
+	WriteH8TextFile(emptyIni, "[Constants]\n");
+	LoadH8Ini(emptyIni, "PR33 reload empty ini");
+	DX12HotPathState::Update();
+	std::filesystem::remove_all(dir, ec);
+	std::printf("PASS parity-pr33-cbv-snapshot-and-preskin-suppress\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH8AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
 {
+	if (argc == 2 && std::strcmp(argv[1], "--pr33-cbv-snapshot-and-preskin-suppress") == 0) {
+		TestPr33CbvSnapshotAndPreSkinSuppress(factory, device);
+		return true;
+	}
 	if (argc == 2 && std::strcmp(argv[1], "--h8-01-critical-memory-lock-crash-hud") == 0) {
 		TestH801CriticalMemoryLockCrashHudParity(factory, device);
 		return true;

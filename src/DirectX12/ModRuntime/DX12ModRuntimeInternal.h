@@ -1152,7 +1152,8 @@ bool AcquirePreSkinOutputResizeCacheEntry(
 	ID3D12Resource **vertexResourceOut,
 	ID3D12DescriptorHeap **descriptorHeapOut,
 	D3D12_CPU_DESCRIPTOR_HANDLE *descriptorCpuOut,
-	bool *cacheHitOut, UINT *ringSlotOut);
+	bool *cacheHitOut, UINT *ringSlotOut,
+	bool allowReactivateSuppressed = true);
 
 
 class DX12PreSkinDescriptorRing
@@ -1346,6 +1347,7 @@ bool DX12ModNeedsCommandListSubmissionNotifications();
 
 void DX12MarkLoadedUavWritePending(ID3D12GraphicsCommandList *commandList, ID3D12Resource *uavResource);
 void DX12NotifyLoadedUavWritesSubmitted(UINT numCommandLists, ID3D12CommandList *const *commandLists);
+void DX12ForgetPendingPersistentCopySnapshotsForCommandList(ID3D12GraphicsCommandList *commandList);
 void DX12ClearPendingUavWrites();
 bool DX12HasPendingUavWrites();
 

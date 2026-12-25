@@ -281,6 +281,34 @@ Write-Host "===== Publishing $tag to $releaseRepoUrl =====" -ForegroundColor Cya
 # the version never requires touching this switch.
 $releaseBody = "ProjectBunny $tag - DirectX 11 + DirectX 12, Release x64."
 switch ($tag) {
+    'v1.3.49' {
+        $releaseBody = @'
+## DX12 跨绘制/同命令列表 CBV 快照查找与 PreSkin 跳过派发重定向抑制（PR #33）
+
+审核、加固并合并 PR #33，修复 DX12 图形阶段 CBV 持久快照跨绘制查找与共享 PreSkin 部件切换皮肤后的陈旧重定向残留问题：
+
+- **跨绘制与同命令列表图形 CBV 快照解析（PR #33）**：
+  - 新增 `DX12TryGetInputBufferSnapshot`，允许 `vs-cb*`/`ps-cb*` 等图形阶段 CBV 覆盖解析同一命令列表内尚未提交的早期绘制/计算 `copy` 快照（`entry.dirtyOnList == currentListId`），以及已提交的跨绘制/跨命令列表持久复制快照，无需依赖活动计算会话。
+- **PreSkin 跳过派发时即时抑制陈旧扩容重定向（PR #33）**：
+  - 当已匹配的原生 PreSkin 命令列表因皮肤门控等条件返回 `false` 而改由原版计算着色器回写 `originalResource` 时，通过 `DX12PreSkinOutputResizeCacheEntry::redirectSuppressed` 与 `SuppressPreSkinOutputResizeForOriginalResource` 立即抑制缓存重定向、重建已发布 VA 区间并清除活动全局/单命令列表/基线映射，让 IA 顶点缓冲即时回退至原版缓冲；当后续再次执行 Mod PreSkin 派发时透明重新激活缓存条目。
+
+## 审核修复与加固
+
+- **CBV 持久快照生命周期与语义修复**：
+  - 在 `DX12ModForgetPendingPreSkinSubmissionsForCommandList` 接入 `DX12ForgetPendingPersistentCopySnapshotsForCommandList`，在命令列表未提交即被 `Reset` 或销毁时自动清除 `pendingByList` 及其未提交快照，防止后续复用同一命令列表地址时误读未执行的 GPU 缓冲。
+  - 修复 `DX12TryGetInputBufferSnapshot` 与图形 CBV 绑定路径的 `null` 快照墓碑遮蔽（`bool *nullMasked`），避免失败拷贝后误回退复活静态加载资源，并补齐 `gResourceAliases` 别名解析及“同 CL 脏拷贝 > 当帧 `frameBuffers.named` > 跨绘制已提交快照”的精确新鲜度优先级。
+  - 修复 `RecordBufferSnapshot` 中 `persistentCopyBuffers` 池复用遗漏 `|| pooledHit` 前导状态转换屏障（`NON_PIXEL_SHADER_RESOURCE -> COPY_DEST`）导致的跨命令列表/跨帧 D3D12 屏障失配。
+- **PreSkin 重定向抑制加固**：
+  - 为 `AcquirePreSkinOutputResizeCacheEntry` 增加 `allowReactivateSuppressed` 门控并由 `PreloadPreSkinOutputResizeCache` 传入 `false`，防止加载后前 120 帧内每次 `Present` 预热重新激活并重注册已被皮肤门控抑制的条目。
+  - 补齐 `AcquirePreSkinOutputResizeCacheEntry` 双锁竞争重入分支漏掉的 `BumpPreSkinOutputResizeGeneration()` 与 `originalViewBytes` 更新；为 `ExecuteNativePreSkinCommandList` 全部回退原版派发的早退路径接入 `SuppressPreSkinOutputResizeForOriginalResource`；引入 `gHasPreSkinOutputResizeBaseline` 原子标记并在仅缓存抑制时同样递增 `gPreSkinOutputResizeClearGeneration`，避免 `tlsRegMemo` 缓存陈旧。
+- **回归测试**：新增 `dx12_pr33_cbv_snapshot_and_preskin_suppress` 端到端 WARP + D3D12 Debug Layer 回归，覆盖同 CL 未提交/别名/跨 CL 已提交 CBV 快照、池复用屏障、CL Reset 丢弃、null 墓碑遮蔽、以及 PreSkin 同帧/跨 Present 抑制、Preload 防误激活与重新激活。
+
+## 验证
+
+- DX11 Release x64（C++17）与 DX12 Release x64（C++20）全量构建与全套 CTest **167/167** 通过（DX11 **20/20** + DX12 **147/147**，含新增 `dx12_pr33_cbv_snapshot_and_preskin_suppress`、`dx12_h7_59_native_primitives_p1_to_p5`、`dx12_custom_compute_commands`、`dx12_game_graphics_shaders`、`dx12_runtime_audit` 及 `dx12_analysis_options_capture`，WARP + D3D12 Debug Layer 0 报错）。
+- 目标游戏与真实硬件显卡下的实机皮肤切换与跨绘制 CBV 管线表现尚待目标环境实测验证。
+'@
+    }
     'v1.3.48' {
         $releaseBody = @'
 ## DX12 全域深度复审与 10 轮兼容性/正确性闭环（H8-01–H8-10）

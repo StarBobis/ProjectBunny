@@ -2745,11 +2745,15 @@ public:
 					? DX12ComputeResourceRef::Capture(localCbv)
 					: DX12ComputeResourceRef{ strippedCbv, L"null" })
 				: DX12ComputeResourceRef::Capture(resourceName);
-			if (!MigotoIniCommandListUtils::EqualsI(ref.name, L"null")) {
+			const auto resolvedCbvName = (!MigotoIniCommandListUtils::EqualsI(ref.name, L"null") && gResourceAliases.HasAny())
+				? gResourceAliases.Resolve(ref.name)
+				: ref.name;
+			if (!MigotoIniCommandListUtils::EqualsI(resolvedCbvName, L"null")) {
 				DX12ComputeBufferSnapshot snap;
 				bool haveSnap = false;
+				bool nullMasked = false;
 				if (mComputeSession) {
-					if (const auto *written = DX12FindWrittenComputeBuffer(mComputeSession.get(), ref.name);
+					if (const auto *written = DX12FindWrittenComputeBuffer(mComputeSession.get(), resolvedCbvName);
 						written && written->view.resource) {
 						snap = written->view;
 						snap.readState = written->state;
@@ -2758,18 +2762,11 @@ public:
 						haveSnap = true;
 					}
 				}
-				if (!haveSnap && mComputeSession && !mComputeSession->snapshots.empty()) {
-					const auto key = MigotoCommandVmUtils::ToLowerFast(ref.name);
-					if (const auto it = mComputeSession->snapshots.find(key); it != mComputeSession->snapshots.end() && it->second.resource) {
-						snap = it->second;
-						haveSnap = true;
-					}
-				}
-				if (!haveSnap && DX12TryGetInputBufferSnapshot(mDevice, mCommandList, ref.name, mComputeSession.get(), snap) && snap.resource) {
+				if (!haveSnap && DX12TryGetInputBufferSnapshot(mDevice, mCommandList, resolvedCbvName, mComputeSession.get(), snap, &nullMasked) && snap.resource) {
 					haveSnap = true;
 				}
-				if (!haveSnap) {
-					if (const auto loaded = EnsureLoadedResourceForPreSkin(mDevice, ref.name); loaded && loaded->resource) {
+				if (!haveSnap && !nullMasked) {
+					if (const auto loaded = EnsureLoadedResourceForPreSkin(mDevice, resolvedCbvName); loaded && loaded->resource) {
 						snap.resource = loaded->uavResource ? loaded->uavResource : loaded->resource;
 						snap.byteWidth = loaded->uavResource ? loaded->uavByteWidth : loaded->byteWidth;
 						snap.readState = loaded->uavResource ? loaded->uavState : D3D12_RESOURCE_STATE_GENERIC_READ;
@@ -2779,7 +2776,7 @@ public:
 					}
 				}
 				if (haveSnap) {
-					ApplyGraphicsCbvSnapshot(target, snap, ref.name);
+					ApplyGraphicsCbvSnapshot(target, snap, resolvedCbvName);
 				} else if (preserveSrvOnNull) {
 					return true;
 				} else {
