@@ -1067,6 +1067,7 @@ public:
 	std::vector<CompletionPoint> completionPoints;
 	UINT64 useSerial = 0;
 	uint64_t producerTag = 0;
+	bool redirectSuppressed = false;
 };
 
 

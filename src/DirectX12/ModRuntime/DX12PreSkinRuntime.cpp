@@ -1602,6 +1602,11 @@ bool AcquirePreSkinOutputResizeCacheEntry(
 		cached->second.useSerial = ++gPreSkinOutputResizeCacheUseSerial;
 		const LONG touchPresent = DX12RuntimeState::GetPresentCount();
 		gPreSkinOutputResizeCacheLastPresent[key] = touchPresent;
+		bool reactivated = false;
+		if (cached->second.redirectSuppressed) {
+			cached->second.redirectSuppressed = false;
+			reactivated = true;
+		}
 		// Keep the readable fallback extent current: the same original
 		// allocation can be preloaded without view info, then acquired by the
 		// actual producer which knows the exact UAV view bytes.
@@ -1612,6 +1617,13 @@ bool AcquirePreSkinOutputResizeCacheEntry(
 			PublishPreSkinOutputResizeCacheRangeLocked(
 				cached->second.originalGpuVa,
 				PreSkinOutputResizeCacheRangeWidth(cached->second, requiredByteWidth));
+		} else if (reactivated) {
+			PublishPreSkinOutputResizeCacheRangeLocked(
+				cached->second.originalGpuVa,
+				PreSkinOutputResizeCacheRangeWidth(cached->second, requiredByteWidth));
+		}
+		if (reactivated) {
+			BumpPreSkinOutputResizeCacheGeneration();
 		}
 		TrackPreSkinOutputResizeCacheEntryUse(
 			&cached->second, commandListIdentity);
@@ -1622,6 +1634,9 @@ bool AcquirePreSkinOutputResizeCacheEntry(
 		const UINT64 livePendingGen = static_cast<UINT64>(
 			InterlockedCompareExchange64(&gPreSkinOutputResizePendingClearGeneration, 0, 0));
 		ReleaseSRWLockExclusive(&gPreSkinOutputResizeCacheLock);
+		if (reactivated) {
+			BumpPreSkinOutputResizeGeneration();
+		}
 		if (retained)
 			storeTlsMemo(liveCacheGen, livePendingGen, savedViewBytes, key.ringSlot, touchPresent);
 		if (cacheHitOut)
@@ -1759,6 +1774,13 @@ bool AcquirePreSkinOutputResizeCacheEntry(
 	} else {
 		cached->second.useSerial = ++gPreSkinOutputResizeCacheUseSerial;
 		gPreSkinOutputResizeCacheLastPresent[key] = touchPresent;
+		if (cached->second.redirectSuppressed) {
+			cached->second.redirectSuppressed = false;
+			PublishPreSkinOutputResizeCacheRangeLocked(
+				cached->second.originalGpuVa,
+				PreSkinOutputResizeCacheRangeWidth(cached->second, requiredByteWidth));
+			BumpPreSkinOutputResizeCacheGeneration();
+		}
 		TrackPreSkinOutputResizeCacheEntryUse(
 			&cached->second, commandListIdentity);
 	}
@@ -2187,7 +2209,8 @@ static bool DX12ModResolvePreSkinOutputResizeCacheByGpuVaWithSummary(
 		UINT64 bestOffset = 0;
 		for (auto &item : gPreSkinOutputResizeCache) {
 			DX12PreSkinOutputResizeCacheEntry &candidate = item.second;
-			if (!candidate.originalResource || !candidate.vertexResource ||
+			if (candidate.redirectSuppressed ||
+				!candidate.originalResource || !candidate.vertexResource ||
 				!candidate.originalGpuVa || !candidate.originalByteWidth ||
 				!candidate.vertexGpuVa)
 				continue;
@@ -4963,6 +4986,11 @@ struct DX12NativePreSkinDispatchRequest
 	int32_t preSkinNamespaceIndex = -1;
 };
 
+static void SuppressPreSkinOutputResizeForOriginalResource(
+	ID3D12GraphicsCommandList *commandList,
+	ID3D12Resource *originalResource,
+	UINT64 cachedOriginalGpuVa);
+
 static bool ExecuteNativePreSkinCommandList(
 	ID3D12GraphicsCommandList *commandList,
 	const DX12NativePreSkinDispatchRequest &request,
@@ -5035,8 +5063,11 @@ static bool ExecuteNativePreSkinCommandList(
 			return false;
 		invocation.paletteName = memo.paletteBindingKey;
 	}
-	if (!DX12RunNamedDispatchCommandList(commandList, config->nativePreSkinCommandList, generation, groups, invocation))
+	if (!DX12RunNamedDispatchCommandList(commandList, config->nativePreSkinCommandList, generation, groups, invocation)) {
+		SuppressPreSkinOutputResizeForOriginalResource(
+			commandList, nativeU0, cachedOriginalGpuVa);
 		return false;
+	}
 
 	auto *sourceOutResource = invocation.output.resource.Get();
 	const UINT64 modByteWidth = invocation.output.byteWidth;
@@ -8624,7 +8655,7 @@ static void RebuildPreSkinOutputResizeCacheRangesLocked()
 	rebuilt.reserve(gPreSkinOutputResizeCache.size());
 	for (const auto &item : gPreSkinOutputResizeCache) {
 		const DX12PreSkinOutputResizeCacheEntry &entry = item.second;
-		if (!entry.originalGpuVa)
+		if (!entry.originalGpuVa || entry.redirectSuppressed)
 			continue;
 		const UINT64 width = PreSkinOutputResizeCacheRangeWidth(
 			entry, item.first.requiredByteWidth);
@@ -8654,6 +8685,142 @@ static void RebuildPreSkinOutputResizeCacheRangesLocked()
 	SetPreSkinIaRedirectTargetBit(kPreSkinIaRedirectBitResizeCacheRanges, hasRanges);
 	gPreSkinOutputResizeCacheRangeGeneration.fetch_add(1, std::memory_order_release);
 	ReleaseSRWLockExclusive(&gPreSkinOutputResizeCacheRangeLock);
+}
+
+
+// When a matched native PreSkin command list declines to replace the dispatch
+// (for example, a shared Hair/Wings part whose skin-guard skipped the modded
+// compute shader after switching to another skin), the vanilla PreSkin shader
+// is about to write vanilla vertices back into `originalResource`. Suppress
+// any stale resize-cache redirect and drop active resize-map entries for that
+// buffer so IA vertex buffer redirection immediately reverts to the vanilla
+// buffer instead of binding the previous skin's resized vertex buffer.
+static void SuppressPreSkinOutputResizeForOriginalResource(
+	ID3D12GraphicsCommandList *commandList,
+	ID3D12Resource *originalResource,
+	UINT64 cachedOriginalGpuVa)
+{
+	if (!originalResource)
+		return;
+	const UINT64 originalGpuVa = cachedOriginalGpuVa
+		? cachedOriginalGpuVa
+		: ResolveCachedPreSkinBufferGpuVa(originalResource);
+	IUnknown *commandListIdentity =
+		PreSkinOutputResizeCommandListIdentity(commandList);
+
+	bool anyCacheToSuppress = false;
+	if (DX12ModHasPreSkinOutputResizeCacheEntries()) {
+		DX12_LOCK_ACQUIRE_SHARED(
+			&gPreSkinOutputResizeCacheLock, "Lock.outputResizeCacheShared");
+		for (const auto &item : gPreSkinOutputResizeCache) {
+			const DX12PreSkinOutputResizeCacheEntry &entry = item.second;
+			if (entry.redirectSuppressed)
+				continue;
+			if (entry.originalResource == originalResource ||
+				(originalGpuVa && entry.originalGpuVa == originalGpuVa)) {
+				anyCacheToSuppress = true;
+				break;
+			}
+		}
+		ReleaseSRWLockShared(&gPreSkinOutputResizeCacheLock);
+	}
+
+	bool anyMapToErase = false;
+	if (originalGpuVa &&
+		gHasPreSkinOutputResizeBindings.load(std::memory_order_acquire)) {
+		DX12_LOCK_ACQUIRE_SHARED(
+			&gPreSkinOutputResizeLock, "Lock.outputResizeShared");
+		if (gPreSkinOutputResizeMap.find(originalGpuVa) != gPreSkinOutputResizeMap.end() ||
+			gPreSkinOutputResizePublishedBaseline.find(originalGpuVa) !=
+				gPreSkinOutputResizePublishedBaseline.end()) {
+			anyMapToErase = true;
+		} else if (commandListIdentity) {
+			auto localIt = gPreSkinOutputResizeCommandListMaps.find(commandListIdentity);
+			if (localIt != gPreSkinOutputResizeCommandListMaps.end() &&
+				localIt->second.find(originalGpuVa) != localIt->second.end()) {
+				anyMapToErase = true;
+			}
+		}
+		ReleaseSRWLockShared(&gPreSkinOutputResizeLock);
+	}
+
+	if (!anyCacheToSuppress && !anyMapToErase)
+		return;
+
+	bool cacheSuppressed = false;
+	if (anyCacheToSuppress) {
+		DX12_LOCK_ACQUIRE_EXCLUSIVE(
+			&gPreSkinOutputResizeCacheLock, "Lock.outputResizeCacheExclusive");
+		for (auto &item : gPreSkinOutputResizeCache) {
+			DX12PreSkinOutputResizeCacheEntry &entry = item.second;
+			if (entry.redirectSuppressed)
+				continue;
+			if (entry.originalResource == originalResource ||
+				(originalGpuVa && entry.originalGpuVa == originalGpuVa)) {
+				entry.redirectSuppressed = true;
+				cacheSuppressed = true;
+			}
+		}
+		if (cacheSuppressed) {
+			RebuildPreSkinOutputResizeCacheRangesLocked();
+			BumpPreSkinOutputResizeCacheGeneration();
+			BumpPreSkinOutputResizeTlsClearEpochs();
+		}
+		ReleaseSRWLockExclusive(&gPreSkinOutputResizeCacheLock);
+	}
+
+	ID3D12Resource *oldGlobalResource = nullptr;
+	ID3D12Resource *oldCommandListResource = nullptr;
+	if (anyMapToErase || cacheSuppressed) {
+		DX12_LOCK_ACQUIRE_EXCLUSIVE(
+			&gPreSkinOutputResizeLock, "Lock.outputResizeExclusive");
+		bool mapChanged = false;
+		if (originalGpuVa) {
+			auto globalIt = gPreSkinOutputResizeMap.find(originalGpuVa);
+			if (globalIt != gPreSkinOutputResizeMap.end()) {
+				oldGlobalResource = globalIt->second.resizedResource;
+				gPreSkinOutputResizeMap.erase(globalIt);
+				mapChanged = true;
+			}
+			if (commandListIdentity) {
+				auto localIt = gPreSkinOutputResizeCommandListMaps.find(commandListIdentity);
+				if (localIt != gPreSkinOutputResizeCommandListMaps.end()) {
+					auto localEntryIt = localIt->second.find(originalGpuVa);
+					if (localEntryIt != localIt->second.end()) {
+						oldCommandListResource = localEntryIt->second.resizedResource;
+						localIt->second.erase(localEntryIt);
+						if (localIt->second.empty())
+							gPreSkinOutputResizeCommandListMaps.erase(localIt);
+						mapChanged = true;
+					}
+				}
+			}
+			if (gPreSkinOutputResizePublishedBaseline.erase(originalGpuVa) > 0)
+				mapChanged = true;
+		}
+		if (mapChanged) {
+			PreSkinRedirectBoundsSummary resizeBounds;
+			for (const auto &item : gPreSkinOutputResizeMap) {
+				const DX12PreSkinOutputResizeEntry &resizeEntry = item.second;
+				const UINT64 width = resizeEntry.originalByteWidth ? resizeEntry.originalByteWidth : 1;
+				AccumulatePreSkinRedirectBounds(&resizeBounds, resizeEntry.originalGpuVa, width);
+			}
+			PublishPreSkinRedirectSourceBounds(PreSkinRedirectBoundsSource::ResizeMap, resizeBounds);
+			const bool hasAnyBindings =
+				!gPreSkinOutputResizeMap.empty() || !gPreSkinOutputResizeCommandListMaps.empty();
+			gHasPreSkinOutputResizeBindings.store(hasAnyBindings, std::memory_order_release);
+			SetPreSkinIaRedirectTargetBit(kPreSkinIaRedirectBitResizeBindings, hasAnyBindings);
+			gPreSkinOutputResizeClearGeneration.fetch_add(1, std::memory_order_release);
+		}
+		if (mapChanged || cacheSuppressed) {
+			BumpPreSkinOutputResizeGeneration();
+		}
+		ReleaseSRWLockExclusive(&gPreSkinOutputResizeLock);
+	}
+	if (oldGlobalResource)
+		oldGlobalResource->Release();
+	if (oldCommandListResource)
+		oldCommandListResource->Release();
 }
 
 

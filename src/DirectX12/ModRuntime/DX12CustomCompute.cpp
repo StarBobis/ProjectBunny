@@ -143,7 +143,7 @@ bool FindPersistentCopySnapshot(ID3D12Device *device, const std::wstring &key,
 		return false;
 	if (device && entry.device != DX12Wrapper::Unwrap(device))
 		return false;
-	if (!entry.submitted)
+	if (!entry.submitted && (!currentListId || entry.dirtyOnList != currentListId))
 		return false;
 	if (requireCleanOnList && currentListId && entry.dirtyOnList == currentListId)
 		return false;
@@ -6325,6 +6325,25 @@ bool DX12HasInputBufferSnapshot(ID3D12GraphicsCommandList *commandList,
 	DX12ComputeBufferSnapshot frameSnapshot;
 	// A null snapshot masks the resident resource just as a successful copy does.
 	return FindInputBufferSnapshot(nullptr, RecordingSnapshots(list, false), SnapshotKey(name), session, frameSnapshot) != nullptr;
+}
+
+bool DX12TryGetInputBufferSnapshot(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
+	const std::wstring &name, const DX12CustomComputeSession *session, DX12ComputeBufferSnapshot &outSnapshot)
+{
+	auto *list = commandList
+		? static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(commandList))
+		: nullptr;
+	const auto key = SnapshotKey(name);
+	DX12ComputeBufferSnapshot frameSnapshot;
+	if (const auto *copy = FindInputBufferSnapshot(device, RecordingSnapshots(list, false), key, session, frameSnapshot);
+		copy && copy->resource) {
+		outSnapshot = *copy;
+		return true;
+	}
+	const void *clId = list ? PreSkinCommandListIdentity(list) : nullptr;
+	if (clId && FindPersistentCopySnapshot(device, key, clId, false, outSnapshot) && outSnapshot.resource)
+		return true;
+	return false;
 }
 
 UINT64 DX12CustomComputeBufferSnapshotSize(ID3D12GraphicsCommandList *commandList,

@@ -2765,6 +2765,9 @@ public:
 						haveSnap = true;
 					}
 				}
+				if (!haveSnap && DX12TryGetInputBufferSnapshot(mDevice, mCommandList, ref.name, mComputeSession.get(), snap) && snap.resource) {
+					haveSnap = true;
+				}
 				if (!haveSnap) {
 					if (const auto loaded = EnsureLoadedResourceForPreSkin(mDevice, ref.name); loaded && loaded->resource) {
 						snap.resource = loaded->uavResource ? loaded->uavResource : loaded->resource;
