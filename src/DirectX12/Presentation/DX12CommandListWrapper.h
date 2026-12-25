@@ -1049,13 +1049,25 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			const D3D12_BOX *activeSrcBox = pSrcBox;
 			if (DX12HasExpandRegionCopyOverrides() && activeSrcBox && activeDst && activeSrc &&
 				activeDst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX &&
-				activeSrc->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX &&
 				activeDst->pResource && activeSrc->pResource) {
-				if (DX12ModExpandRegionCopyBox(
-						activeDst->pResource, activeDst->SubresourceIndex,
-						activeSrc->pResource, activeSrc->SubresourceIndex,
-						*activeSrcBox, &activeDstX, &expandedSrcBox)) {
-					activeSrcBox = &expandedSrcBox;
+				if (activeSrc->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) {
+					if (DX12ModExpandRegionCopyBox(
+							activeDst->pResource, activeDst->SubresourceIndex,
+							activeSrc->pResource, activeSrc->SubresourceIndex,
+							*activeSrcBox, &activeDstX, &expandedSrcBox)) {
+						activeSrcBox = &expandedSrcBox;
+					}
+				} else if (activeSrc->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) {
+					extern bool DX12ModExpandRegionCopyFootprintBox(
+						ID3D12Resource *dstResource, UINT dstSubresource,
+						UINT srcFootprintWidth,
+						const D3D12_BOX &srcBox, UINT *outDstX, D3D12_BOX *outBox);
+					if (DX12ModExpandRegionCopyFootprintBox(
+							activeDst->pResource, activeDst->SubresourceIndex,
+							activeSrc->PlacedFootprint.Footprint.Width,
+							*activeSrcBox, &activeDstX, &expandedSrcBox)) {
+						activeSrcBox = &expandedSrcBox;
+					}
 				}
 			}
 			if ((copyFlags & DX12HotPathState::FLAG_DUMP_USAGE) && !DX12InternalReplayState::IsActive() &&
@@ -1075,7 +1087,21 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 					activeSrcBox, fpW, fpH);
 				if (DX12HotPathState::trackTextureUpdates.load(std::memory_order_relaxed) != 2 &&
 					DX12HotPathState::NeedsTextureHashTracking(copyFlags)) {
-					const bool isPartial = (activeDstX != 0 || DstY != 0 || DstZ != 0 || activeSrcBox != nullptr);
+					bool isPartial = (activeDstX != 0 || DstY != 0 || DstZ != 0);
+					if (!isPartial && activeSrcBox) {
+						const auto dstDesc = activeDst->pResource->GetDesc();
+						const UINT dstMips = dstDesc.MipLevels ? dstDesc.MipLevels : 1u;
+						const UINT mip = activeDst->SubresourceIndex % dstMips;
+						const UINT mipW = (std::max)(1u, static_cast<UINT>(dstDesc.Width >> (std::min)(mip, 31u)));
+						const UINT mipH = dstDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D ? 1u :
+							(std::max)(1u, dstDesc.Height >> (std::min)(mip, 31u));
+						const UINT mipD = dstDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ?
+							(std::max)(1u, static_cast<UINT>(dstDesc.DepthOrArraySize) >> (std::min)(mip, 31u)) : 1u;
+						const UINT boxW = activeSrcBox->right > activeSrcBox->left ? (activeSrcBox->right - activeSrcBox->left) : 0u;
+						const UINT boxH = activeSrcBox->bottom > activeSrcBox->top ? (activeSrcBox->bottom - activeSrcBox->top) : 0u;
+						const UINT boxD = activeSrcBox->back > activeSrcBox->front ? (activeSrcBox->back - activeSrcBox->front) : 0u;
+						isPartial = (boxW != mipW || boxH != mipH || boxD != mipD);
+					}
 					DX12MarkResourceHashContaminated(
 						activeDst->pResource, activeDst->SubresourceIndex,
 						(activeSrc && !srcIsFootprint) ? activeSrc->pResource : nullptr, srcSub,

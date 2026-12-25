@@ -253,9 +253,21 @@ namespace DX12WrapperDetail
 				} else if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D ||
 					desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
 					desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
-					DX12DHashMarkSubresourceUpdatedEx(mResource, DstSubresource, pDstBox == nullptr);
+					bool isPartialBox = false;
+					if (pDstBox) {
+						const UINT mips = desc.MipLevels ? desc.MipLevels : 1u;
+						const UINT mip = DstSubresource % mips;
+						const UINT mipW = (std::max)(1u, static_cast<UINT>(desc.Width >> (std::min)(mip, 31u)));
+						const UINT mipH = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D ? 1u :
+							(std::max)(1u, desc.Height >> (std::min)(mip, 31u));
+						const UINT mipD = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ?
+							(std::max)(1u, static_cast<UINT>(desc.DepthOrArraySize) >> (std::min)(mip, 31u)) : 1u;
+						isPartialBox = (pDstBox->left != 0 || pDstBox->top != 0 || pDstBox->front != 0 ||
+							pDstBox->right != mipW || pDstBox->bottom != mipH || pDstBox->back != mipD);
+					}
+					DX12DHashMarkSubresourceUpdatedEx(mResource, DstSubresource, !isPartialBox);
 					DX12MarkResourceHashContaminated(
-						mResource, DstSubresource, nullptr, 0, DX12HashContaminationUpdate, pDstBox != nullptr);
+						mResource, DstSubresource, nullptr, 0, DX12HashContaminationUpdate, isPartialBox);
 					if (DstSubresource == 0) {
 						const UINT64 flags = DX12HotPathState::HookWorkFlags;
 						if (DX12HotPathState::NeedsTextureHashTracking(flags)) {

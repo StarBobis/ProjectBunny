@@ -3402,6 +3402,7 @@ bool DX12ModAdjustUavDesc(
 		return false;
 
 	DX12VertexLimitRaiseConfig match;
+	UINT64 matchedTargetNumElements = 0;
 	bool found = false;
 	auto considerCandidate = [&](uint32_t overrideByteStride,
 	                             uint32_t uavByteStride,
@@ -3412,17 +3413,20 @@ bool DX12ModAdjustUavDesc(
 			return;
 		if (bytesPerElement != targetStride)
 			return;
-		if (desc->Buffer.NumElements >= overrideNumElements)
+		if (overrideNumElements <= desc->Buffer.FirstElement)
 			return;
-		const UINT64 requiredBytes =
-			(desc->Buffer.FirstElement + overrideNumElements) * bytesPerElement;
+		const UINT64 targetNumElements = overrideNumElements - desc->Buffer.FirstElement;
+		if (desc->Buffer.NumElements >= targetNumElements)
+			return;
+		const UINT64 requiredBytes = overrideNumElements * bytesPerElement;
 		if (resourceDesc.Width < requiredBytes)
 			return;
-		if (!found || overrideNumElements > match.overrideNumElements) {
+		if (!found || targetNumElements > matchedTargetNumElements) {
 			match.overrideByteStride = overrideByteStride;
 			match.uavByteStride = targetStride;
 			match.overrideByteWidth = overrideByteWidth;
 			match.overrideNumElements = overrideNumElements;
+			matchedTargetNumElements = targetNumElements;
 			found = true;
 		}
 	};
@@ -3485,7 +3489,7 @@ bool DX12ModAdjustUavDesc(
 
 	gExpandedUavResourceCount.fetch_add(1u, std::memory_order_release);
 	SetPreSkinIaRedirectTargetBit(kPreSkinIaRedirectBitExpandedUav, true);
-	desc->Buffer.NumElements = static_cast<UINT>(match.overrideNumElements);
+	desc->Buffer.NumElements = static_cast<UINT>(matchedTargetNumElements);
 	return true;
 }
 

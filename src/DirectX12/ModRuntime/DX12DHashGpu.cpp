@@ -596,7 +596,7 @@ void ApplyResolveLocked(ID3D12Resource *rawDst, UINT dstSubresource, ID3D12Resou
 	auto *dstEntry = EnsureDHashEntryLocked(rawDst, dstDesc);
 	if (!dstEntry || dstSubresource >= dstEntry->subresourceGenerations.size())
 		return;
-	bool sourceInitialized = true;
+	bool sourceInitialized = false;
 	if (rawSrc) {
 		const auto srcIt = gDHashCache.find(rawSrc);
 		if (srcIt != gDHashCache.end() && srcSubresource < srcIt->second.subresourceGenerations.size())
@@ -667,7 +667,9 @@ UINT SelectOptimalMip(const D3D12_RESOURCE_DESC &desc, const TextureDHashCacheEn
 			fallbackMip = m;
 		}
 	}
-	const uint64_t effectiveMinGen = anyUploaded ? (std::max)(minGeneration, uint64_t{1}) : minGeneration;
+	if (!anyUploaded)
+		return firstMip;
+	const uint64_t effectiveMinGen = (std::max)(minGeneration, uint64_t{1});
 	for (UINT i = 0; i < clampedCount; ++i) {
 		const UINT mip = preferMipSize ? (endMip - 1u - i) : (firstMip + i);
 		const UINT64 mipW = (std::max)(UINT64{1}, desc.Width >> mip);

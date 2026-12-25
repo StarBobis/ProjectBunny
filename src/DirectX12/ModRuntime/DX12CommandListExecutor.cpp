@@ -2458,15 +2458,31 @@ float DX12CommandListExecutor::ReadTargetTextureFilter(std::wstring_view targetN
 		if (isIb) {
 			bound = mCurrentIaState.hasIndexBuffer && mCurrentIaState.indexView.BufferLocation != 0;
 			if (!bound) {
-				const auto *ia = ObservedGameIa(mCommandList);
-				bound = ia && ia->hasIndexBuffer && ia->indexBuffer.BufferLocation != 0;
+				if (const auto *ia = ObservedGameIa(mCommandList);
+					ia && ia->hasIndexBuffer && ia->indexBuffer.BufferLocation != 0) {
+					mCurrentIaState.hasIndexBuffer = true;
+					mCurrentIaState.indexView = ia->indexBuffer;
+					mCurrentIaState.indexHash = DX12HashIaBufferContentView(
+						ia->indexBuffer.BufferLocation, ia->indexBuffer.SizeInBytes, 0,
+						static_cast<UINT>(ia->indexBuffer.Format), 0);
+					bound = true;
+				}
 			}
 		} else {
 			if (const auto *v = FindIaVertexSlot(mCurrentIaState, slot); v && v->vertexView.BufferLocation)
 				bound = true;
 			if (!bound) {
-				const auto *ia = ObservedGameIa(mCommandList);
-				bound = ia && ia->hasVertexBuffer[slot] && ia->vertexBuffers[slot].BufferLocation != 0;
+				if (const auto *ia = ObservedGameIa(mCommandList);
+					ia && ia->hasVertexBuffer[slot] && ia->vertexBuffers[slot].BufferLocation != 0) {
+					DX12IaBufferHash entry{};
+					entry.slot = slot;
+					entry.vertexView = ia->vertexBuffers[slot];
+					entry.hash = DX12HashIaBufferContentView(
+						entry.vertexView.BufferLocation, entry.vertexView.SizeInBytes,
+						entry.vertexView.StrideInBytes, DXGI_FORMAT_UNKNOWN, slot);
+					mCurrentIaState.vertexBuffers.push_back(entry);
+					bound = true;
+				}
 			}
 		}
 		if (!bound)

@@ -1851,14 +1851,7 @@ bool FindTargetTextureOverride(
 			firstVertex, firstIndex, firstInstance, true, 0, &configs);
 		AppendTextureOverrideMatches(configs, 0, &resolvedMatches, &seen);
 
-		configs.clear();
-		if (iaState.indexHash) {
-			FindIaTextureOverridesCached(
-				target, iaState.indexHash,
-				vertexCount, indexCount, instanceCount,
-				firstVertex, firstIndex, firstInstance, true, 0, &configs);
-		}
-		AppendTextureOverrideMatches(configs, iaState.indexHash, &resolvedMatches, &seen);
+		bool regionMatched = false;
 		if (trackRegionHashes && iaState.indexView.BufferLocation) {
 			const UINT indexStride = iaState.indexView.Format == DXGI_FORMAT_R16_UINT ? 2u :
 				(iaState.indexView.Format == DXGI_FORMAT_R32_UINT ? 4u : 0u);
@@ -1871,14 +1864,24 @@ bool FindTargetTextureOverride(
 			if (regionSize &&
 				DX12ComputeOrCachedBufferRegionCrc32c(
 					iaState.indexView.BufferLocation, regionOffset, regionSize, &regionHash) &&
-				regionHash != 0 && regionHash != iaState.indexHash) {
+				regionHash != 0) {
 				configs.clear();
-				FindIaTextureOverridesCached(
+				if (FindIaTextureOverridesCached(
 					target, regionHash,
 					vertexCount, indexCount, instanceCount,
-					firstVertex, firstIndex, firstInstance, true, 0, &configs);
-				AppendTextureOverrideMatches(configs, regionHash, &resolvedMatches, &seen);
+					firstVertex, firstIndex, firstInstance, true, 0, &configs) && !configs.empty()) {
+					AppendTextureOverrideMatches(configs, regionHash, &resolvedMatches, &seen);
+					regionMatched = true;
+				}
 			}
+		}
+		if (!regionMatched && iaState.indexHash) {
+			configs.clear();
+			FindIaTextureOverridesCached(
+				target, iaState.indexHash,
+				vertexCount, indexCount, instanceCount,
+				firstVertex, firstIndex, firstInstance, true, 0, &configs);
+			AppendTextureOverrideMatches(configs, iaState.indexHash, &resolvedMatches, &seen);
 		}
 		if (const auto *snapshot = LoadTextureOverrideRuntimeSnapshot();
 			snapshot && snapshot->hasBufferDimensionRules && iaState.indexView.BufferLocation) {
@@ -1982,33 +1985,45 @@ bool FindTargetTextureOverride(
 			firstVertex, firstIndex, firstInstance, false, target.slot, &configs);
 		AppendTextureOverrideMatches(configs, 0, &resolvedMatches, &seen);
 
-		configs.clear();
-		if (slot->hash) {
-			FindIaTextureOverridesCached(
-				target, slot->hash,
-				vertexCount, indexCount, instanceCount,
-				firstVertex, firstIndex, firstInstance, false, target.slot, &configs);
-		}
-		AppendTextureOverrideMatches(configs, slot->hash, &resolvedMatches, &seen);
+		bool regionMatched = false;
 		if (trackRegionHashes && slot->vertexView.BufferLocation) {
 			const UINT stride = slot->vertexView.StrideInBytes;
-			const UINT64 regionOffset = (stride && vertexCount) ?
-				static_cast<UINT64>(firstVertex) * stride : 0ull;
-			const UINT64 regionSize = (stride && vertexCount) ?
-				static_cast<UINT64>(vertexCount) * stride :
-				static_cast<UINT64>(slot->vertexView.SizeInBytes);
+			UINT64 regionOffset = 0ull;
+			UINT64 regionSize = static_cast<UINT64>(slot->vertexView.SizeInBytes);
+			if (stride && vertexCount) {
+				regionOffset = static_cast<UINT64>(firstVertex) * stride;
+				const UINT64 avail = regionOffset < slot->vertexView.SizeInBytes ?
+					(slot->vertexView.SizeInBytes - regionOffset) : 0ull;
+				regionSize = (std::min)(avail, static_cast<UINT64>(vertexCount) * stride);
+			} else if (stride && indexCount) {
+				regionOffset = static_cast<UINT64>(firstVertex) * stride;
+				const UINT64 avail = regionOffset < slot->vertexView.SizeInBytes ?
+					(slot->vertexView.SizeInBytes - regionOffset) : 0ull;
+				const UINT64 estVerts = (3ull * indexCount + 10ull) / 20ull + 3ull;
+				regionSize = (std::min)(avail, estVerts * stride);
+			}
 			uint32_t regionHash = 0;
 			if (regionSize &&
 				DX12ComputeOrCachedBufferRegionCrc32c(
 					slot->vertexView.BufferLocation, regionOffset, regionSize, &regionHash) &&
-				regionHash != 0 && regionHash != slot->hash) {
+				regionHash != 0) {
 				configs.clear();
-				FindIaTextureOverridesCached(
+				if (FindIaTextureOverridesCached(
 					target, regionHash,
 					vertexCount, indexCount, instanceCount,
-					firstVertex, firstIndex, firstInstance, false, target.slot, &configs);
-				AppendTextureOverrideMatches(configs, regionHash, &resolvedMatches, &seen);
+					firstVertex, firstIndex, firstInstance, false, target.slot, &configs) && !configs.empty()) {
+					AppendTextureOverrideMatches(configs, regionHash, &resolvedMatches, &seen);
+					regionMatched = true;
+				}
 			}
+		}
+		if (!regionMatched && slot->hash) {
+			configs.clear();
+			FindIaTextureOverridesCached(
+				target, slot->hash,
+				vertexCount, indexCount, instanceCount,
+				firstVertex, firstIndex, firstInstance, false, target.slot, &configs);
+			AppendTextureOverrideMatches(configs, slot->hash, &resolvedMatches, &seen);
 		}
 		if (const auto *snapshot = LoadTextureOverrideRuntimeSnapshot();
 			snapshot && snapshot->hasBufferDimensionRules && slot->vertexView.BufferLocation) {

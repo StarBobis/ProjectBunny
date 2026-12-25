@@ -1122,7 +1122,7 @@ bool DX12ModAdjustResourceDesc(
 	const auto table = gCreationTextureOverrideTable.load(std::memory_order_acquire);
 	if (table && (!table->exactHashRules.empty() || !table->rules.empty())) {
 		const UINT matchHeapType = heapType ? heapType : static_cast<UINT>(D3D12_HEAP_TYPE_DEFAULT);
-		bool abortedDescOverride = false;
+		bool exactRuleMatched = false;
 		const auto applyMatchedCreationRule = [&](const DX12CreationTextureOverrideRule &rule) {
 			const auto &cfg = *rule.config;
 			if (!CreationRuleIterationMatches(rule, consumeIteration))
@@ -1137,7 +1137,7 @@ bool DX12ModAdjustResourceDesc(
 				if (!cfg.iterations.empty())
 					expandIterSections.push_back(Bunny::IniDocumentText::ToLower(cfg.section));
 			}
-			if (!rule.hasDescOverride || abortedDescOverride)
+			if (!rule.hasDescOverride)
 				return;
 
 			if (origDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
@@ -1149,6 +1149,11 @@ bool DX12ModAdjustResourceDesc(
 				return;
 			}
 
+			// Roll back only this rule if its width_multiply/height_multiply overflows,
+			// preserving valid overrides applied by earlier rules.
+			const D3D12_RESOURCE_DESC ruleStartDesc = workingDesc;
+			const bool ruleStartDescChanged = descChanged;
+			const bool ruleStartFormatChanged = formatChanged;
 			if (cfg.hasOverrideFormat && cfg.overrideFormat != DXGI_FORMAT_UNKNOWN &&
 				workingDesc.Format != cfg.overrideFormat) {
 				workingDesc.Format = cfg.overrideFormat;
@@ -1172,10 +1177,9 @@ bool DX12ModAdjustResourceDesc(
 						"event=width_multiply_overflow,section=%ls,source=%s,origWidth=%llu,mul=%f",
 						cfg.section.c_str(), source ? source : "",
 						static_cast<unsigned long long>(origDesc.Width), cfg.overrideWidthMultiply);
-					workingDesc = origDesc;
-					descChanged = false;
-					formatChanged = false;
-					abortedDescOverride = true;
+					workingDesc = ruleStartDesc;
+					descChanged = ruleStartDescChanged;
+					formatChanged = ruleStartFormatChanged;
 					return;
 				}
 				workingDesc.Width = static_cast<UINT64>(scaled);
@@ -1190,10 +1194,9 @@ bool DX12ModAdjustResourceDesc(
 						"event=height_multiply_overflow,section=%ls,source=%s,origHeight=%u,mul=%f",
 						cfg.section.c_str(), source ? source : "",
 						origDesc.Height, cfg.overrideHeightMultiply);
-					workingDesc = origDesc;
-					descChanged = false;
-					formatChanged = false;
-					abortedDescOverride = true;
+					workingDesc = ruleStartDesc;
+					descChanged = ruleStartDescChanged;
+					formatChanged = ruleStartFormatChanged;
 					return;
 				}
 				workingDesc.Height = static_cast<UINT>(scaled);
@@ -1240,14 +1243,16 @@ bool DX12ModAdjustResourceDesc(
 				if (exactIt == table->exactHashRules.end())
 					continue;
 				for (const auto &rule : exactIt->second) {
-					if (rule && rule->config)
+					if (rule && rule->config) {
+						exactRuleMatched = true;
 						applyMatchedCreationRule(*rule);
+					}
 				}
 			}
 		}
 
-		// 2. Evaluate fuzzy descriptor [TextureOverride*] rules.
-		if (!table->rules.empty()) {
+		// 2. Evaluate fuzzy descriptor [TextureOverride*] rules only when no exact hash rule matched (DX11 parity).
+		if (!exactRuleMatched && !table->rules.empty()) {
 			const uint64_t resolution = DX12GetTextureMatchResolution();
 			Bunny::TextureMatchViewContext viewCtx{};
 			if (heapFlags & D3D12_HEAP_FLAG_SHARED)
@@ -1566,10 +1571,23 @@ static bool ResourceMatchesBehaviorOverride(
 	Bunny::TextureMatchViewContext viewCtx{};
 	if (heapFlags & D3D12_HEAP_FLAG_SHARED)
 		viewCtx.extraMiscFlags |= static_cast<uint32_t>(Bunny::ResourceMiscFlags::Shared);
+	if (heapProps.Type == D3D12_HEAP_TYPE_CUSTOM) {
+		viewCtx.hasExtraCpuAccessFlags = true;
+		if (heapProps.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE)
+			viewCtx.extraCpuAccessFlags = static_cast<uint32_t>(ResourceCPUAccessFlags::WRITE);
+		else if (heapProps.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK)
+			viewCtx.extraCpuAccessFlags = static_cast<uint32_t>(ResourceCPUAccessFlags::READ) |
+				static_cast<uint32_t>(ResourceCPUAccessFlags::WRITE);
+		else
+			viewCtx.extraCpuAccessFlags = 0u;
+	}
 	for (size_t i = 0; i < usageCount; ++i) {
 		for (const auto &triggered : snapshot->textureOverridesByUsage[usages[i]]) {
 			if (!triggered.config || !triggered.config->dimensions ||
 				!triggered.config->iterations.empty() || !configMatchesFlag(*triggered.config))
+				continue;
+			if (heapProps.Type == D3D12_HEAP_TYPE_CUSTOM &&
+				!CreationRuleMatchesUsage(*triggered.config->dimensions, static_cast<UINT>(heapProps.Type), desc, heapProps.CPUPageProperty))
 				continue;
 			if (triggered.config->dimensions->Matches(desc, resolution, static_cast<UINT>(heapProps.Type), viewCtx))
 				return true;
@@ -1612,6 +1630,34 @@ bool DX12ModExpandRegionCopyBox(
 	const UINT dstMipWidth = (std::max)(1u, static_cast<UINT>(dstDesc.Width >> (std::min)(dstMip, 31u)));
 	const UINT srcMipWidth = (std::max)(1u, static_cast<UINT>(srcDesc.Width >> (std::min)(srcMip, 31u)));
 	const UINT expandedRight = (std::min)(dstMipWidth, srcMipWidth);
+
+	*outDstX = 0;
+	*outBox = srcBox;
+	outBox->left = 0;
+	outBox->right = expandedRight;
+	return true;
+}
+
+bool DX12ModExpandRegionCopyFootprintBox(
+	ID3D12Resource *dstResource, UINT dstSubresource,
+	UINT srcFootprintWidth,
+	const D3D12_BOX &srcBox, UINT *outDstX, D3D12_BOX *outBox)
+{
+	if (!DX12HasExpandRegionCopyOverrides() || !dstResource || !srcFootprintWidth || !outDstX || !outBox)
+		return false;
+	if (!ResourceMatchesBehaviorOverride(dstResource, false, true))
+		return false;
+
+	const D3D12_RESOURCE_DESC dstDesc = dstResource->GetDesc();
+	if (dstDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE1D &&
+		dstDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+		dstDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+		return false;
+
+	const UINT dstMips = dstDesc.MipLevels ? dstDesc.MipLevels : 1u;
+	const UINT dstMip = dstSubresource % dstMips;
+	const UINT dstMipWidth = (std::max)(1u, static_cast<UINT>(dstDesc.Width >> (std::min)(dstMip, 31u)));
+	const UINT expandedRight = (std::min)(dstMipWidth, srcFootprintWidth);
 
 	*outDstX = 0;
 	*outBox = srcBox;
@@ -5121,7 +5167,8 @@ bool DX12ModRuntimeLoad(
 		nativePaletteTracking ||
 		hasShaderIaTextureOverrideTriggers ||
 		CompiledShaderOverridePlansNeedResidentIaState(compiledShaderOverridePlans) ||
-		requirements.drawNeedsIa;
+		requirements.drawNeedsIa ||
+		(requirements.bindingProperties & MigotoCommandVmUtils::IaProperties) != 0;
 	commandExecutionRuntimeSnapshot = BuildDx12CommandExecutionRuntimeSnapshot(
 		resources, texturePools, std::move(drawOverrideGate), commandLists,
 		commandListRuntimeEffect,

@@ -806,12 +806,8 @@ void DX12ReadbackRecordTextureCopy(ID3D12GraphicsCommandList *list, ID3D12Resour
 		D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
 	const bool isStaticTextureAsset =
 		(desc.Flags & kDynamicGpuWriteFlags) == 0 &&
-		desc.Width <= 4096 && desc.Height <= 4096;
-	const bool normalOrHdrBc =
-		desc.Format == DXGI_FORMAT_BC4_TYPELESS || desc.Format == DXGI_FORMAT_BC4_UNORM || desc.Format == DXGI_FORMAT_BC4_SNORM ||
-		desc.Format == DXGI_FORMAT_BC5_TYPELESS || desc.Format == DXGI_FORMAT_BC5_UNORM || desc.Format == DXGI_FORMAT_BC5_SNORM ||
-		desc.Format == DXGI_FORMAT_BC6H_TYPELESS || desc.Format == DXGI_FORMAT_BC6H_UF16 || desc.Format == DXGI_FORMAT_BC6H_SF16;
-	const bool isEligibleStrip2dAsset = isStaticTextureAsset && !normalOrHdrBc;
+		desc.Width <= 8192 && desc.Height <= 8192;
+	const bool isEligibleStrip2dAsset = isStaticTextureAsset;
 	// Auto-gate eager texture readback: unfiltered consumers (capture/hunt/FA/dump,
 	// deny_cpu_read/expand_region_copy, filter_index hash, skin probe, shader
 	// descriptor tracking, auto_check, or direct unit-test calls) hash all textures;

@@ -8804,8 +8804,11 @@ float DX12EvaluateHammingDistance(ID3D12Device *device, ID3D12GraphicsCommandLis
 
 static float MatchResourceTextureFilterValue(const DX12CommandExecutionRuntimeSnapshot &snapshot,
 	ID3D12Device *device, ID3D12Resource *resource, const DX12DescriptorSummary *summary,
-	uint32_t hash, const DrawCallParameters &call, bool candidateOnly, uint32_t extraBindFlags = 0)
+	uint32_t hash, const DrawCallParameters &call, bool candidateOnly, uint32_t extraBindFlags = 0,
+	bool exactHashOnly = false, bool *outAnyMatch = nullptr)
 {
+	if (outAnyMatch)
+		*outAnyMatch = false;
 	D3D12_RESOURCE_DESC desc{};
 	bool hasDesc = false;
 	if (summary && summary->hasResourceDesc) {
@@ -8828,29 +8831,31 @@ static float MatchResourceTextureFilterValue(const DX12CommandExecutionRuntimeSn
 			candidateHashes[candidateHashCount++] = h;
 	};
 	pushCandidateHash(hash);
-	if (summary && summary->huntHash)
-		pushCandidateHash(summary->huntHash);
-	if (resource) {
-		uint32_t trackedHash = 0;
-		if (DX12TryGetTextureHash(DX12WrapperRuntimeUtils::UnwrapResource(resource), &trackedHash))
-			pushCandidateHash(trackedHash);
-	}
-	if (summary && summary->resource && summary->hasResourceDesc && device)
-		pushCandidateHash(DX12TextureHashUtils::DescriptorHuntHash(device, *summary));
-	if (hasDesc) {
-		if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D)
-			pushCandidateHash(DX12TextureHashUtils::Dx11StyleTexture2DDescHash(desc, 0));
-		else if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D)
-			pushCandidateHash(DX12TextureHashUtils::Dx11StyleTexture1DDescHash(desc, 0));
-		else if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
-			pushCandidateHash(DX12TextureHashUtils::Dx11StyleTexture3DDescHash(desc, 0));
-		else if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && resource) {
-			const D3D12_GPU_VIRTUAL_ADDRESS va = resource->GetGPUVirtualAddress();
-			if (va) {
-				DX12BufferResourceSummary bufSummary{};
-				const UINT64 queryBytes = (summary && summary->bufferViewBytes) ? summary->bufferViewBytes : desc.Width;
-				if (DX12ResolveBufferResourceByGpuVa(va, queryBytes ? queryBytes : 1u, &bufSummary))
-					pushCandidateHash(DX12HashBufferResourceView(&bufSummary, va, queryBytes ? queryBytes : 1u));
+	if (!exactHashOnly) {
+		if (summary && summary->huntHash)
+			pushCandidateHash(summary->huntHash);
+		if (resource) {
+			uint32_t trackedHash = 0;
+			if (DX12TryGetTextureHash(DX12WrapperRuntimeUtils::UnwrapResource(resource), &trackedHash))
+				pushCandidateHash(trackedHash);
+		}
+		if (summary && summary->resource && summary->hasResourceDesc && device)
+			pushCandidateHash(DX12TextureHashUtils::DescriptorHuntHash(device, *summary));
+		if (hasDesc) {
+			if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D)
+				pushCandidateHash(DX12TextureHashUtils::Dx11StyleTexture2DDescHash(desc, 0));
+			else if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D)
+				pushCandidateHash(DX12TextureHashUtils::Dx11StyleTexture1DDescHash(desc, 0));
+			else if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+				pushCandidateHash(DX12TextureHashUtils::Dx11StyleTexture3DDescHash(desc, 0));
+			else if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && resource) {
+				const D3D12_GPU_VIRTUAL_ADDRESS va = resource->GetGPUVirtualAddress();
+				if (va) {
+					DX12BufferResourceSummary bufSummary{};
+					const UINT64 queryBytes = (summary && summary->bufferViewBytes) ? summary->bufferViewBytes : desc.Width;
+					if (DX12ResolveBufferResourceByGpuVa(va, queryBytes ? queryBytes : 1u, &bufSummary))
+						pushCandidateHash(DX12HashBufferResourceView(&bufSummary, va, queryBytes ? queryBytes : 1u));
+				}
 			}
 		}
 	}
@@ -8936,12 +8941,15 @@ static float MatchResourceTextureFilterValue(const DX12CommandExecutionRuntimeSn
 					(!viewCtx.hasUavByteWidth || !triggered.config->MatchesUavBytes(viewCtx.uavByteWidth)))
 					continue;
 				consider(triggered.config);
-				if (candidateOnly && anyMatch)
+				if (candidateOnly && anyMatch) {
+					if (outAnyMatch)
+						*outAnyMatch = true;
 					return 1.0f;
+				}
 			}
 		}
 	}
-	if (hasDesc && snapshot.hasAnyDimensionRules) {
+	if (!exactHashOnly && hasDesc && snapshot.hasAnyDimensionRules) {
 		UINT heapType = D3D12_HEAP_TYPE_DEFAULT;
 		if (summary && summary->hasResourceHeapType) {
 			heapType = summary->resourceHeapType;
@@ -8967,6 +8975,8 @@ static float MatchResourceTextureFilterValue(const DX12CommandExecutionRuntimeSn
 			}
 		}
 	}
+	if (outAnyMatch)
+		*outAnyMatch = anyMatch;
 	if (!anyMatch)
 		return 0.0f;
 	if (candidateOnly)
@@ -9080,6 +9090,7 @@ float DX12EvaluateTargetTextureFilter(ID3D12Device *device, ID3D12GraphicsComman
 		D3D12_GPU_VIRTUAL_ADDRESS addr = 0;
 		UINT bytes = 0;
 		UINT stride = 0;
+		uint32_t vbSlot = 0;
 		DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
 		if (isIb) {
 			if (!state->ia.hasIndexBuffer || !state->ia.indexBuffer.BufferLocation)
@@ -9088,24 +9099,56 @@ float DX12EvaluateTargetTextureFilter(ID3D12Device *device, ID3D12GraphicsComman
 			bytes = state->ia.indexBuffer.SizeInBytes;
 			fmt = state->ia.indexBuffer.Format;
 		} else {
-			uint32_t slot = 0;
-			if (!MigotoIniCommandListUtils::ParseUnsignedSuffix(key, 2, &slot) ||
-				slot >= D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT ||
-				!state->ia.hasVertexBuffer[slot] || !state->ia.vertexBuffers[slot].BufferLocation)
+			if (!MigotoIniCommandListUtils::ParseUnsignedSuffix(key, 2, &vbSlot) ||
+				vbSlot >= D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT ||
+				!state->ia.hasVertexBuffer[vbSlot] || !state->ia.vertexBuffers[vbSlot].BufferLocation)
 				return unbound;
-			addr = state->ia.vertexBuffers[slot].BufferLocation;
-			bytes = state->ia.vertexBuffers[slot].SizeInBytes;
-			stride = state->ia.vertexBuffers[slot].StrideInBytes;
+			addr = state->ia.vertexBuffers[vbSlot].BufferLocation;
+			bytes = state->ia.vertexBuffers[vbSlot].SizeInBytes;
+			stride = state->ia.vertexBuffers[vbSlot].StrideInBytes;
 		}
 		DX12BufferResourceSummary summary{};
 		if (!DX12ResolveTrackedBufferResourceByGpuVa(addr, bytes ? bytes : 1u, &summary) &&
 			!DX12ResolveBufferResourceByGpuVa(addr, bytes ? bytes : 1u, &summary))
 			return unbound;
+		const uint32_t extraFlags = static_cast<uint32_t>(
+			isIb ? CustomResourceBindFlags::INDEX_BUFFER : CustomResourceBindFlags::VERTEX_BUFFER);
+		if (DX12HotPathState::trackRegionHashes.load(std::memory_order_relaxed)) {
+			UINT64 regionOffset = 0;
+			UINT64 regionSize = bytes;
+			if (isIb) {
+				const UINT idxStride = fmt == DXGI_FORMAT_R16_UINT ? 2u : (fmt == DXGI_FORMAT_R32_UINT ? 4u : 0u);
+				if (idxStride && call.IndexCount) {
+					regionOffset = static_cast<UINT64>(call.FirstIndex) * idxStride;
+					const UINT64 avail = regionOffset < bytes ? (bytes - regionOffset) : 0ull;
+					regionSize = (std::min)(avail, static_cast<UINT64>(call.IndexCount) * idxStride);
+				}
+			} else if (stride) {
+				const UINT64 firstV = call.FirstVertex > 0 ? static_cast<UINT64>(call.FirstVertex) : 0ull;
+				if (call.VertexCount) {
+					regionOffset = firstV * stride;
+					const UINT64 avail = regionOffset < bytes ? (bytes - regionOffset) : 0ull;
+					regionSize = (std::min)(avail, static_cast<UINT64>(call.VertexCount) * stride);
+				} else if (call.IndexCount) {
+					regionOffset = firstV * stride;
+					const UINT64 avail = regionOffset < bytes ? (bytes - regionOffset) : 0ull;
+					const UINT64 estVerts = (3ull * call.IndexCount + 10ull) / 20ull + 3ull;
+					regionSize = (std::min)(avail, estVerts * stride);
+				}
+			}
+			uint32_t regionHash = 0;
+			if (regionSize && DX12ComputeOrCachedBufferRegionCrc32c(addr, regionOffset, regionSize, &regionHash) && regionHash != 0) {
+				bool regionMatched = false;
+				const float regionVal = MatchResourceTextureFilterValue(*snapshot, device, summary.resource, nullptr,
+					regionHash, call, candidateOnly, extraFlags, true, &regionMatched);
+				if (regionMatched)
+					return regionVal;
+			}
+		}
 		const uint32_t hash = isIb ?
 			DX12HashIaBufferContentView(addr, bytes, 0, fmt, 0) :
-			DX12HashIaBufferContentView(addr, bytes, stride, DXGI_FORMAT_UNKNOWN, 0);
-		return MatchResourceTextureFilterValue(*snapshot, device, summary.resource, nullptr, hash, call, candidateOnly,
-			static_cast<uint32_t>(isIb ? CustomResourceBindFlags::INDEX_BUFFER : CustomResourceBindFlags::VERTEX_BUFFER));
+			DX12HashIaBufferContentView(addr, bytes, stride, DXGI_FORMAT_UNKNOWN, vbSlot);
+		return MatchResourceTextureFilterValue(*snapshot, device, summary.resource, nullptr, hash, call, candidateOnly, extraFlags);
 	}
 	if (key == L"od" || (key.size() >= 2 && key[0] == L'o' && iswdigit(key[1]))) {
 		const bool isDepth = key == L"od";

@@ -24,6 +24,7 @@
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 #include <xmmintrin.h>
 
@@ -3010,6 +3011,498 @@ void TestH808PoolsCopyRefClearDumpStoreParity(IDXGIFactory4 *, ID3D12Device *dev
 	std::printf("PASS parity-h8-08-pools-copy-ref-clear-dump-store\n");
 }
 
+void TestH809TextureOverrideRegionDHashTrackingParity(IDXGIFactory4 *, ID3D12Device *device)
+{
+	std::error_code ec;
+	const auto dir = std::filesystem::temp_directory_path() / L"projectbunny_h8_09_texture_override_region_dhash_tracking";
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	H8GpuContext ctx(device);
+	ctx.DumpDebugMessages();
+	ctx.debugErrorCount = 0;
+
+	const auto hex32 = [](uint32_t h) {
+		char buf[16]{};
+		std::snprintf(buf, sizeof(buf), "%08x", h);
+		return std::string(buf);
+	};
+
+	D3D12_HEAP_PROPERTIES uploadHeap{ D3D12_HEAP_TYPE_UPLOAD };
+	D3D12_HEAP_PROPERTIES defaultHeap{ D3D12_HEAP_TYPE_DEFAULT };
+	D3D12_HEAP_PROPERTIES readbackHeap{ D3D12_HEAP_TYPE_READBACK };
+
+	// 1. Sub-4KB partial write cache + cross-thread Map (worker thread) -> Unmap (main thread)!
+	{
+		const auto bootIni = dir / L"boot_cache.ini";
+		WriteH8TextFile(bootIni,
+			"[Rendering]\n"
+			"cache_resource_data = all\n"
+			"track_region_hashes = 1\n"
+			"[TextureOverrideBoot]\n"
+			"hash = deadbeef\n");
+		LoadH8Ini(bootIni, "H8-09 load cache_resource_data boot ini");
+		DX12HotPathState::Update();
+
+		D3D12_RESOURCE_DESC bd{};
+		bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+		bd.Width = 16384; // 4 pages
+		bd.Height = 1;
+		bd.DepthOrArraySize = 1;
+		bd.MipLevels = 1;
+		bd.SampleDesc.Count = 1;
+		bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+		ComPtr<ID3D12Resource> partialBuf;
+		H8CheckHr(ctx.wrappedDevice->CreateCommittedResource(
+			&uploadHeap, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ,
+			nullptr, IID_PPV_ARGS(&partialBuf)), "H8-09 create 16KB upload buf");
+
+		std::array<uint8_t, 256> sliceA{};
+		std::array<uint8_t, 256> sliceB{};
+		for (size_t i = 0; i < 256; ++i) {
+			sliceA[i] = static_cast<uint8_t>((i * 7 + 13) & 0xFF);
+			sliceB[i] = static_cast<uint8_t>((i * 11 + 29) & 0xFF);
+		}
+
+		// Map on worker thread, write sliceA at [512, 768), Unmap on main thread!
+		uint8_t *mappedPtr = nullptr;
+		std::thread mapThread([&]() {
+			void *p = nullptr;
+			D3D12_RANGE noRead{ 0, 0 };
+			if (SUCCEEDED(partialBuf->Map(0, &noRead, &p)) && p) {
+				mappedPtr = static_cast<uint8_t *>(p);
+				std::memcpy(mappedPtr + 512, sliceA.data(), sliceA.size());
+			}
+		});
+		mapThread.join();
+		H8Require(mappedPtr != nullptr, "H8-09 worker thread Map succeeded");
+		const D3D12_RANGE writtenA{ 512, 768 };
+		partialBuf->Unmap(0, &writtenA);
+
+		std::array<uint8_t, 256> readBack{};
+		H8Require(DX12ReadCachedBufferBytes(partialBuf.Get(), 512, 256, readBack.data()) &&
+			std::memcmp(readBack.data(), sliceA.data(), 256) == 0,
+			"H8-09 cross-thread Map/Unmap + sub-4KB partial range [512,768) readable from cache");
+		H8Require(!DX12ReadCachedBufferBytes(partialBuf.Get(), 0, 256, readBack.data()),
+			"H8-09 unwritten sub-page slice [0,256) stays invalid");
+
+		// Write adjacent sliceB at [768, 1024) and verify merged [512, 1024) range reads cleanly!
+		void *p2 = nullptr;
+		D3D12_RANGE noRead{ 0, 0 };
+		H8CheckHr(partialBuf->Map(0, &noRead, &p2), "H8-09 map sliceB");
+		std::memcpy(static_cast<uint8_t *>(p2) + 768, sliceB.data(), sliceB.size());
+		const D3D12_RANGE writtenB{ 768, 1024 };
+		partialBuf->Unmap(0, &writtenB);
+
+		std::array<uint8_t, 512> merged{};
+		H8Require(DX12ReadCachedBufferBytes(partialBuf.Get(), 512, 512, merged.data()) &&
+			std::memcmp(merged.data(), sliceA.data(), 256) == 0 &&
+			std::memcmp(merged.data() + 256, sliceB.data(), 256) == 0,
+			"H8-09 adjacent sub-4KB partial writes merged cleanly to [512,1024)");
+	}
+
+	// 2. track_region_hashes indexed-draw VB estimation + region-over-whole priority + vb1 filter_index!
+	{
+		D3D12_RESOURCE_DESC vbd{};
+		vbd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+		vbd.Width = 256; // 16 vertices * 16 bytes
+		vbd.Height = 1;
+		vbd.DepthOrArraySize = 1;
+		vbd.MipLevels = 1;
+		vbd.SampleDesc.Count = 1;
+		vbd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+		ComPtr<ID3D12Resource> vbRes;
+		H8CheckHr(ctx.wrappedDevice->CreateCommittedResource(
+			&uploadHeap, D3D12_HEAP_FLAG_NONE, &vbd, D3D12_RESOURCE_STATE_GENERIC_READ,
+			nullptr, IID_PPV_ARGS(&vbRes)), "H8-09 create VB");
+
+		std::array<uint32_t, 64> vbWords{};
+		for (size_t i = 0; i < vbWords.size(); ++i)
+			vbWords[i] = static_cast<uint32_t>(0xA0000000u + i * 17u);
+		void *mapped = nullptr;
+		H8CheckHr(vbRes->Map(0, nullptr, &mapped), "H8-09 map VB");
+		std::memcpy(mapped, vbWords.data(), sizeof(vbWords));
+		vbRes->Unmap(0, nullptr);
+
+		const D3D12_GPU_VIRTUAL_ADDRESS vbVa = vbRes->GetGPUVirtualAddress();
+		const uint32_t wholeVbHash = DX12HashIaBufferContentView(vbVa, 256, 16, DXGI_FORMAT_UNKNOWN, 0);
+		// Indexed draw with firstVertex=6, indexCount=20 -> estVerts = (3*20+10)/20+3 = 6 -> offset=96, size=96.
+		uint32_t estRegionHash = 0;
+		H8Require(DX12ComputeOrCachedBufferRegionCrc32c(vbVa, 96, 96, &estRegionHash) &&
+			estRegionHash != 0 && estRegionHash != wholeVbHash,
+			"H8-09 computed distinct indexed-draw VB region hash");
+
+		const auto regIni = dir / L"region_indexed.ini";
+		{
+			std::ostringstream ini;
+			ini << "[Rendering]\n"
+				<< "track_region_hashes = 1\n"
+				<< "[TextureOverrideWholeVb]\n"
+				<< "hash = " << hex32(wholeVbHash) << "\n"
+				<< "filter_index = 11\n"
+				<< "[TextureOverrideIndexedRegionVb]\n"
+				<< "hash = " << hex32(estRegionHash) << "\n"
+				<< "filter_index = 22\n";
+			WriteH8TextFile(regIni, ini.str());
+		}
+		LoadH8Ini(regIni, "H8-09 load region_indexed.ini");
+		DX12HotPathState::Update();
+
+		DX12IaHashState iaState{};
+		DX12IaBufferHash vbEntry{};
+		vbEntry.slot = 0;
+		vbEntry.vertexView = { vbVa, 256, 16 };
+		vbEntry.hash = wholeVbHash;
+		iaState.vertexBuffers.push_back(vbEntry);
+
+		Bunny::CommandListTarget vbTarget{};
+		vbTarget.kind = Bunny::CommandListTargetKind::VertexBuffer;
+		vbTarget.slot = 0;
+
+		std::vector<DX12TextureOverrideMatch> matches;
+		H8Require(FindTargetTextureOverride(nullptr, iaState, vbTarget, 0, 20, 1, 6, 0, 0, &matches) &&
+			matches.size() == 1 && matches[0].config->section == L"TextureOverrideIndexedRegionVb",
+			"H8-09 track_region_hashes indexed draw estimated VB region & preferred region over whole-resource");
+
+		// Unmatched sub-region falls back to whole-resource override cleanly.
+		H8Require(FindTargetTextureOverride(nullptr, iaState, vbTarget, 0, 20, 1, 0, 0, 0, &matches) &&
+			matches.size() == 1 && matches[0].config->section == L"TextureOverrideWholeVb",
+			"H8-09 track_region_hashes fell back to whole-resource when sub-region had no match");
+
+		// Verify `$fi = vb1` inside a real [ShaderOverride*] indexed draw call uses slot=1 & track_region_hashes!
+		const auto vsBlob = CompileH8Shader(
+			"float4 main(uint vid : SV_VertexID) : SV_Position {\n"
+			"  float2 p[3] = { float2(-1, -1), float2(-1, 3), float2(3, -1) };\n"
+			"  return float4(p[vid % 3], 0, 1);\n"
+			"}\n", "main", "vs_5_0");
+		const auto psBlob = CompileH8Shader(
+			"float4 main() : SV_Target { return float4(0.2, 0.4, 0.6, 1.0); }\n",
+			"main", "ps_5_0");
+		D3D12_ROOT_SIGNATURE_DESC rsd{};
+		ComPtr<ID3DBlob> rsBlob, rsErr;
+		H8CheckHr(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, &rsErr), "H8-09 serialize RS");
+		ComPtr<ID3D12RootSignature> rs;
+		H8CheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(), IID_PPV_ARGS(&rs)),
+			"H8-09 create RS");
+		D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+		pd.pRootSignature = rs.Get();
+		pd.VS = { vsBlob->GetBufferPointer(), vsBlob->GetBufferSize() };
+		pd.PS = { psBlob->GetBufferPointer(), psBlob->GetBufferSize() };
+		pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+		pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+		pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+		pd.SampleMask = UINT_MAX;
+		pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+		pd.NumRenderTargets = 1;
+		pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+		pd.SampleDesc.Count = 1;
+		ComPtr<ID3D12PipelineState> pso;
+		H8CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso)), "H8-09 create PSO");
+		DX12PsoShaderInfo psoInfo{};
+		H8Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(pso.Get()), &psoInfo) && psoInfo.ps,
+			"H8-09 ps hash");
+		char psHex[32]{};
+		std::snprintf(psHex, sizeof(psHex), "%016llx", static_cast<unsigned long long>(psoInfo.ps));
+
+		{
+			std::ostringstream ini;
+			ini << "[Rendering]\n"
+				<< "track_region_hashes = 1\n"
+				<< "[Constants]\n"
+				<< "global $fi_vb1 = 0\n"
+				<< "[TextureOverrideWholeVb]\n"
+				<< "hash = " << hex32(wholeVbHash) << "\n"
+				<< "filter_index = 11\n"
+				<< "[TextureOverrideIndexedRegionVb]\n"
+				<< "hash = " << hex32(estRegionHash) << "\n"
+				<< "filter_index = 22\n"
+				<< "[ShaderOverrideVb1Filter]\n"
+				<< "hash = " << psHex << "\n"
+				<< "$fi_vb1 = vb1\n";
+			WriteH8TextFile(regIni, ini.str());
+		}
+		LoadH8Ini(regIni, "H8-09 reload region_indexed with ShaderOverrideVb1Filter");
+		DX12HotPathState::Update();
+
+		D3D12_RESOURCE_DESC ibd = vbd;
+		ibd.Width = 64;
+		ComPtr<ID3D12Resource> ibRes;
+		H8CheckHr(ctx.wrappedDevice->CreateCommittedResource(
+			&uploadHeap, D3D12_HEAP_FLAG_NONE, &ibd, D3D12_RESOURCE_STATE_GENERIC_READ,
+			nullptr, IID_PPV_ARGS(&ibRes)), "H8-09 create IB");
+		{
+			uint16_t *ibMap = nullptr;
+			H8CheckHr(ibRes->Map(0, nullptr, reinterpret_cast<void **>(&ibMap)), "H8-09 map IB");
+			for (uint16_t i = 0; i < 20; ++i)
+				ibMap[i] = static_cast<uint16_t>(i % 3);
+			ibRes->Unmap(0, nullptr);
+		}
+		const auto rt = CreateH8Texture2D(ctx.wrappedDevice.Get(), 4, 4, DXGI_FORMAT_R8G8B8A8_UNORM,
+			D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+		D3D12_DESCRIPTOR_HEAP_DESC rtvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+		ComPtr<ID3D12DescriptorHeap> rtvHeap;
+		H8CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHd, IID_PPV_ARGS(&rtvHeap)), "H8-09 RTV heap");
+		const auto rtvH = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+		ctx.wrappedDevice->CreateRenderTargetView(rt.Get(), nullptr, rtvH);
+
+		ctx.Reset();
+		D3D12_VIEWPORT vp{ 0.0f, 0.0f, 4.0f, 4.0f, 0.0f, 1.0f };
+		D3D12_RECT sc{ 0, 0, 4, 4 };
+		ctx.list->OMSetRenderTargets(1, &rtvH, FALSE, nullptr);
+		ctx.list->RSSetViewports(1, &vp);
+		ctx.list->RSSetScissorRects(1, &sc);
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		D3D12_INDEX_BUFFER_VIEW ibv{ ibRes->GetGPUVirtualAddress(), 40, DXGI_FORMAT_R16_UINT };
+		D3D12_VERTEX_BUFFER_VIEW vbv1{ vbVa, 256, 16 };
+		ctx.list->IASetIndexBuffer(&ibv);
+		ctx.list->IASetVertexBuffers(1, 1, &vbv1);
+		ctx.list->SetGraphicsRootSignature(rs.Get());
+		ctx.list->SetPipelineState(pso.Get());
+		ctx.list->DrawIndexedInstanced(20, 1, 0, 6, 0);
+		ctx.ExecuteAndWait();
+		const double fiReg = MigotoCommandVmUtils::LookupVariable({}, L"$fi_vb1");
+		H8Require(std::fabs(fiReg - 22.0) < 0.01,
+			"H8-09 $fi_vb1 = vb1 inside [ShaderOverride*] used track_region_hashes indexed VB estimation -> 22");
+	}
+
+	// 3. DX12ModAdjustUavDesc with FirstElement > 0 on creation-resized VLR buffer (0 Debug Layer errors!)
+	{
+		const auto vlrIni = dir / L"vlr_first_elem.ini";
+		WriteH8TextFile(vlrIni,
+			"[Rendering]\n"
+			"allow_buffer_resize = 1\n"
+			"[TextureOverrideVlrFirstElem]\n"
+			"match_type = buffer\n"
+			"match_byte_width = 256\n"
+			"override_byte_stride = 16\n"
+			"override_vertex_count = 64\n");
+		LoadH8Ini(vlrIni, "H8-09 load vlr_first_elem.ini");
+		DX12HotPathState::Update();
+
+		D3D12_RESOURCE_DESC uavBd{};
+		uavBd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+		uavBd.Width = 256; // resized to 64 * 16 = 1024
+		uavBd.Height = 1;
+		uavBd.DepthOrArraySize = 1;
+		uavBd.MipLevels = 1;
+		uavBd.SampleDesc.Count = 1;
+		uavBd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+		uavBd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+		ComPtr<ID3D12Resource> vlrBuf;
+		H8CheckHr(ctx.wrappedDevice->CreateCommittedResource(
+			&defaultHeap, D3D12_HEAP_FLAG_NONE, &uavBd, D3D12_RESOURCE_STATE_COMMON,
+			nullptr, IID_PPV_ARGS(&vlrBuf)), "H8-09 create VLR UAV buf");
+		H8Require(vlrBuf->GetDesc().Width == 1024, "H8-09 VLR buffer resized 256 -> 1024");
+
+		D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
+		uavDesc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+		uavDesc.Buffer.FirstElement = 16;
+		uavDesc.Buffer.NumElements = 16;
+		uavDesc.Buffer.StructureByteStride = 16;
+		ID3D12Resource *rawVlr = DX12WrapperRuntimeUtils::UnwrapResource(vlrBuf.Get());
+		H8Require(DX12ModAdjustUavDesc(rawVlr, &uavDesc, "h8_09"),
+			"H8-09 DX12ModAdjustUavDesc adjusted FirstElement=16 UAV");
+		H8Require(uavDesc.Buffer.NumElements == 48,
+			"H8-09 DX12ModAdjustUavDesc set NumElements = 64 - 16 = 48 (in-bounds!)");
+
+		D3D12_DESCRIPTOR_HEAP_DESC hd{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+		ComPtr<ID3D12DescriptorHeap> uavHeap;
+		H8CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&uavHeap)), "H8-09 create UAV heap");
+		ctx.wrappedDevice->CreateUnorderedAccessView(vlrBuf.Get(), nullptr, &uavDesc, uavHeap->GetCPUDescriptorHandleForHeapStart());
+	}
+
+	// 4. Creation overrides: exact-hash skips fuzzy, per-rule multiply overflow rollback preserves earlier rule,
+	//    AND expand_region_copy = 1 on PLACED_FOOTPRINT upload copy!
+	{
+		D3D12_RESOURCE_DESC exactTexDesc{};
+		exactTexDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+		exactTexDesc.Width = 16;
+		exactTexDesc.Height = 16;
+		exactTexDesc.DepthOrArraySize = 1;
+		exactTexDesc.MipLevels = 1;
+		exactTexDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		exactTexDesc.SampleDesc.Count = 1;
+		exactTexDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+		const uint32_t exactDescHash = DX12TextureHashUtils::Dx11StyleTexture2DDescHash(exactTexDesc, 0);
+
+		const auto createIni = dir / L"creation_h809.ini";
+		{
+			std::ostringstream ini;
+			ini << "[TextureOverrideExactCreate]\n"
+				<< "hash = " << hex32(exactDescHash) << "\n"
+				<< "Format = R16G16B16A16_FLOAT\n"
+				<< "[TextureOverrideFuzzySkippedOnExact]\n"
+				<< "match_type = Texture2D\n"
+				<< "match_width = 16\n"
+				<< "match_height = 16\n"
+				<< "match_format = R8G8B8A8_UNORM\n"
+				<< "match_bind_flags = +render_target\n"
+				<< "Width = 64\n"
+				<< "[TextureOverrideOverflowBase]\n"
+				<< "match_type = Texture2D\n"
+				<< "match_width = 32\n"
+				<< "match_height = 32\n"
+				<< "match_format = R8G8B8A8_UNORM\n"
+				<< "match_priority = 1\n"
+				<< "Width = 48\n"
+				<< "[TextureOverrideOverflowBad]\n"
+				<< "match_type = Texture2D\n"
+				<< "match_width = 32\n"
+				<< "match_height = 32\n"
+				<< "match_format = R8G8B8A8_UNORM\n"
+				<< "match_priority = 5\n"
+				<< "width_multiply = 9999999999\n"
+				<< "[TextureOverrideExpandFootprint]\n"
+				<< "match_type = Texture2D\n"
+				<< "match_width = 8\n"
+				<< "match_height = 4\n"
+				<< "match_format = R8G8B8A8_UNORM\n"
+				<< "expand_region_copy = 1\n";
+			WriteH8TextFile(createIni, ini.str());
+		}
+		LoadH8Ini(createIni, "H8-09 load creation_h809.ini");
+		DX12HotPathState::Update();
+
+		ComPtr<ID3D12Resource> exactRes;
+		H8CheckHr(ctx.wrappedDevice->CreateCommittedResource(
+			&defaultHeap, D3D12_HEAP_FLAG_NONE, &exactTexDesc, D3D12_RESOURCE_STATE_RENDER_TARGET,
+			nullptr, IID_PPV_ARGS(&exactRes)), "H8-09 create exact-hash RT");
+		const auto ed = exactRes->GetDesc();
+		H8Require(ed.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && ed.Width == 16,
+			"H8-09 exact creation hash override applied Format and skipped fuzzy Width=64");
+
+		D3D12_RESOURCE_DESC ovDesc = exactTexDesc;
+		ovDesc.Width = 32;
+		ovDesc.Height = 32;
+		ovDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+		ComPtr<ID3D12Resource> ovRes;
+		H8CheckHr(ctx.wrappedDevice->CreateCommittedResource(
+			&defaultHeap, D3D12_HEAP_FLAG_NONE, &ovDesc, D3D12_RESOURCE_STATE_COMMON,
+			nullptr, IID_PPV_ARGS(&ovRes)), "H8-09 create overflow-rollback tex");
+		H8Require(ovRes->GetDesc().Width == 48,
+			"H8-09 multiply overflow rolled back only overflowing rule, preserving Width=48");
+
+		// Test expand_region_copy = 1 on PLACED_FOOTPRINT upload copy (8x4 RGBA8)!
+		const auto expDst = CreateH8Texture2D(ctx.wrappedDevice.Get(), 8, 4, DXGI_FORMAT_R8G8B8A8_UNORM,
+			D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+		D3D12_RESOURCE_DESC fpBufDesc{};
+		fpBufDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+		fpBufDesc.Width = 1024;
+		fpBufDesc.Height = 1;
+		fpBufDesc.DepthOrArraySize = 1;
+		fpBufDesc.MipLevels = 1;
+		fpBufDesc.SampleDesc.Count = 1;
+		fpBufDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+		ComPtr<ID3D12Resource> fpUpload, fpZero, fpRb;
+		H8CheckHr(ctx.wrappedDevice->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &fpBufDesc,
+			D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&fpUpload)), "H8-09 create fp upload");
+		H8CheckHr(ctx.wrappedDevice->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &fpBufDesc,
+			D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&fpZero)), "H8-09 create fp zero");
+		H8CheckHr(ctx.wrappedDevice->CreateCommittedResource(&readbackHeap, D3D12_HEAP_FLAG_NONE, &fpBufDesc,
+			D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&fpRb)), "H8-09 create fp readback");
+		{
+			uint8_t *p = nullptr;
+			H8CheckHr(fpZero->Map(0, nullptr, reinterpret_cast<void **>(&p)), "H8-09 map zero");
+			std::memset(p, 0, 1024);
+			fpZero->Unmap(0, nullptr);
+			H8CheckHr(fpUpload->Map(0, nullptr, reinterpret_cast<void **>(&p)), "H8-09 map upload");
+			std::memset(p, 0, 1024);
+			for (UINT y = 0; y < 4; ++y) {
+				for (UINT x = 0; x < 8; ++x) {
+					uint8_t *px = p + y * 256 + x * 4;
+					px[0] = static_cast<uint8_t>(10 + x * 10);
+					px[1] = static_cast<uint8_t>(20 + y * 10);
+					px[2] = 0xAA;
+					px[3] = 0xFF;
+				}
+			}
+			fpUpload->Unmap(0, nullptr);
+		}
+		ctx.Reset();
+		D3D12_TEXTURE_COPY_LOCATION dstLoc{ expDst.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, { 0 } };
+		D3D12_TEXTURE_COPY_LOCATION zeroLoc{};
+		zeroLoc.pResource = fpZero.Get();
+		zeroLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+		zeroLoc.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, 8, 4, 1, 256 };
+		ctx.list->CopyTextureRegion(&dstLoc, 0, 0, 0, &zeroLoc, nullptr);
+
+		D3D12_TEXTURE_COPY_LOCATION upLoc = zeroLoc;
+		upLoc.pResource = fpUpload.Get();
+		const D3D12_BOX subBox{ 2, 1, 0, 4, 3, 1 }; // rows 1..2, cols 2..3 -> should expand to cols 0..7!
+		ctx.list->CopyTextureRegion(&dstLoc, 2, 1, 0, &upLoc, &subBox);
+
+		D3D12_RESOURCE_BARRIER toSrc{};
+		toSrc.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		toSrc.Transition = { expDst.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE };
+		ctx.list->ResourceBarrier(1, &toSrc);
+		D3D12_TEXTURE_COPY_LOCATION rbLoc = zeroLoc;
+		rbLoc.pResource = fpRb.Get();
+		ctx.list->CopyTextureRegion(&rbLoc, 0, 0, 0, &dstLoc, nullptr);
+		ctx.ExecuteAndWait();
+
+		uint8_t *rbPtr = nullptr;
+		D3D12_RANGE rr{ 0, 1024 };
+		H8CheckHr(fpRb->Map(0, &rr, reinterpret_cast<void **>(&rbPtr)), "H8-09 map fp rb");
+		H8Require(rbPtr[0 * 256 + 0 * 4 + 2] == 0, "H8-09 expand_region_copy footprint preserved untouched row y=0");
+		H8Require(rbPtr[1 * 256 + 0 * 4 + 0] == 10 && rbPtr[1 * 256 + 0 * 4 + 2] == 0xAA,
+			"H8-09 expand_region_copy footprint expanded left to x=0 on row y=1");
+		H8Require(rbPtr[2 * 256 + 7 * 4 + 0] == 80 && rbPtr[2 * 256 + 7 * 4 + 2] == 0xAA,
+			"H8-09 expand_region_copy footprint expanded right to x=7 on row y=2");
+		D3D12_RANGE noW{ 0, 0 };
+		fpRb->Unmap(0, &noW);
+	}
+
+	// 5. Full-size pSrcBox does NOT trigger false-positive hash_contaminated (partial box still does!)
+	{
+		const auto srcTex = CreateH8Texture2D(ctx.wrappedDevice.Get(), 16, 16, DXGI_FORMAT_R8G8B8A8_UNORM,
+			D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+		const auto dstTex = CreateH8Texture2D(ctx.wrappedDevice.Get(), 16, 16, DXGI_FORMAT_R8G8B8A8_UNORM,
+			D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+		ID3D12Resource *rawSrc = DX12WrapperRuntimeUtils::UnwrapResource(srcTex.Get());
+		ID3D12Resource *rawDst = DX12WrapperRuntimeUtils::UnwrapResource(dstTex.Get());
+		const auto td = dstTex->GetDesc();
+
+		const int prevTrackUpdates = DX12HotPathState::trackTextureUpdates.exchange(0, std::memory_order_relaxed);
+		const UINT64 prevFlags = DX12HotPathState::HookWorkFlags.exchange(
+			DX12HotPathState::FLAG_HUNT_ENABLED | DX12HotPathState::FLAG_NEEDS_MOD_WORK, std::memory_order_acq_rel);
+		DX12ForgetResourceHashContamination(rawDst);
+		DX12CacheTextureHash(rawSrc, 0xCAFE1234u, &td, "h809_src");
+		DX12CacheTextureHash(rawDst, 0xCAFE1234u, &td, "h809_dst");
+
+		D3D12_TEXTURE_COPY_LOCATION dLoc{ dstTex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, { 0 } };
+		D3D12_TEXTURE_COPY_LOCATION sLoc{ srcTex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, { 0 } };
+		const D3D12_BOX fullBox{ 0, 0, 0, 16, 16, 1 };
+		ctx.Reset();
+		ctx.list->CopyTextureRegion(&dLoc, 0, 0, 0, &sLoc, &fullBox);
+		ctx.ExecuteAndWait();
+
+		uint32_t cFlags = 0;
+		bool cContam = false;
+		DX12GetResourceHashContamination(rawDst, &cFlags, &cContam);
+		H8Require(!cContam, "H8-09 full-size pSrcBox with matching hash did NOT falsely set hash_contaminated");
+
+		const D3D12_BOX partBox{ 0, 0, 0, 4, 4, 1 };
+		ctx.Reset();
+		ctx.list->CopyTextureRegion(&dLoc, 0, 0, 0, &sLoc, &partBox);
+		ctx.ExecuteAndWait();
+		DX12GetResourceHashContamination(rawDst, &cFlags, &cContam);
+		H8Require(cContam, "H8-09 partial 4x4 pSrcBox properly set hash_contaminated");
+
+		DX12HotPathState::trackTextureUpdates.store(prevTrackUpdates, std::memory_order_relaxed);
+		DX12HotPathState::HookWorkFlags.store(prevFlags, std::memory_order_release);
+	}
+
+	ctx.DumpDebugMessages();
+	H8Require(ctx.debugErrorCount == 0, "H8-09 WARP test had 0 D3D12 Debug Layer errors");
+
+	const auto emptyIni = dir / L"empty.ini";
+	WriteH8TextFile(emptyIni, "[Constants]\n");
+	LoadH8Ini(emptyIni, "H8-09 reload empty ini");
+	DX12HotPathState::Update();
+	std::filesystem::remove_all(dir, ec);
+	std::printf("PASS parity-h8-09-texture-override-region-dhash-tracking\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH8AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -3044,6 +3537,10 @@ bool RunDx12ParityH8AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h8-08-pools-copy-ref-clear-dump-store") == 0) {
 		TestH808PoolsCopyRefClearDumpStoreParity(factory, device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h8-09-texture-override-region-dhash-tracking") == 0) {
+		TestH809TextureOverrideRegionDHashTrackingParity(factory, device);
 		return true;
 	}
 	return false;

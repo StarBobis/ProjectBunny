@@ -599,7 +599,10 @@ public:
 		static unsigned BindingProperties(const std::wstring &value, std::uint64_t *readIaSlots = nullptr,
 			BindingScope scope = BindingScope::All)
 		{
-			if (value.find(L'-') == value.npos && value.find(L'@') == value.npos)
+			const bool hasAlpha = std::any_of(value.begin(), value.end(), [](wchar_t ch) {
+				return (ch >= L'a' && ch <= L'z') || (ch >= L'A' && ch <= L'Z');
+			});
+			if (!hasAlpha)
 				return 0;
 			ExpressionParser parser(value, {}, Mode::Validate);
 			parser.bindingScope = scope;
@@ -1438,7 +1441,7 @@ public:
 			return isIb || isResource || isOutputOrSpecial;
 		}
 
-		float EvaluateTargetPoolIndex(const std::wstring &target, bool dynOutOfRange)
+		float EvaluateTargetPoolIndex(const std::wstring &target, bool dynOutOfRange, bool dynSlot = false)
 		{
 			const std::wstring key = ToLowerFast(target);
 			if (key == L"null") {
@@ -1454,6 +1457,13 @@ public:
 				return 0.0f;
 			}
 			if (mode == Mode::Validate) {
+				if (isIb || isVb) {
+					bindingProperties |= IaProperties;
+					if (!dynSlot)
+						iaSlots |= std::uint64_t{1} << (isIb ? 32u : slot);
+				} else if (isStageSlot) {
+					bindingProperties |= stage == SrvStage::Compute ? ComputeSrvProperties : GraphicsSrvProperties;
+				}
 				if (isResource && context.requireDeclaredVariables && context.resourceDeclared &&
 					!context.resourceDeclared(context.resourceContext, target, context.iniNamespace, false)) {
 					ok = false;
@@ -1521,7 +1531,8 @@ public:
 			if (mode == Mode::Validate) {
 				if (isIb || isVb) {
 					bindingProperties |= TextureFilterProperty | IaProperties;
-					iaSlots |= std::uint64_t{1} << (isIb ? 32u : slot);
+					if (!dynSlot)
+						iaSlots |= std::uint64_t{1} << (isIb ? 32u : slot);
 				} else if (isStageSlot) {
 					if (stage == SrvStage::Compute || bindingScope == BindingScope::All)
 						bindingProperties |= TextureFilterProperty | (stage == SrvStage::Compute ? ComputeSrvProperties : GraphicsSrvProperties);
@@ -1576,7 +1587,7 @@ public:
 				TryConsumeDynamicSlot(target, dynSlot, dynOutOfRange);
 				if (!ok)
 					return 0.0f;
-				return EvaluateTargetPoolIndex(target, dynOutOfRange);
+				return EvaluateTargetPoolIndex(target, dynOutOfRange, dynSlot);
 			}
 			if (pos < text->size() && (*text)[pos] == L'@') {
 				++pos;

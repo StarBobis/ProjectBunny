@@ -628,6 +628,8 @@ struct CachedBufferContent
 	{
 		std::array<uint8_t, 4096> data = {};
 		bool valid = false;
+		uint16_t validBegin = 0;
+		uint16_t validEnd = 0;
 	};
 	std::unordered_map<size_t, Page> pages;
 	UINT64 gpuVaBase = 0;
@@ -846,6 +848,14 @@ public:
 			entry->dataSize = requiredSize;
 	}
 
+	static bool PageCoversSlice(const CachedBufferContent::Page &page, UINT64 relBegin, UINT64 relEnd)
+	{
+		if (page.valid)
+			return true;
+		return page.validEnd > page.validBegin &&
+			relBegin >= page.validBegin && relEnd <= page.validEnd;
+	}
+
 	static bool ReadRange(
 		const CachedBufferContent &entry, UINT64 offset, UINT64 size, uint8_t *output)
 	{
@@ -857,7 +867,8 @@ public:
 			const UINT64 pageBegin = static_cast<UINT64>(pageIndex) * PageSize;
 			const UINT64 copyEnd = (std::min)(pageBegin + PageSize, end);
 			auto page = entry.pages.find(pageIndex);
-			if (page == entry.pages.end() || !page->second.valid)
+			if (page == entry.pages.end() ||
+				!PageCoversSlice(page->second, cursor - pageBegin, copyEnd - pageBegin))
 				return false;
 			memcpy(output + static_cast<size_t>(cursor - offset),
 				page->second.data.data() + static_cast<size_t>(cursor - pageBegin),
@@ -901,6 +912,10 @@ public:
 			if (found == entry->pages.end())
 				continue;
 			found->second.valid = valid;
+			if (!valid) {
+				found->second.validBegin = 0;
+				found->second.validEnd = 0;
+			}
 		}
 	}
 
@@ -909,15 +924,18 @@ public:
 		UINT64 offset,
 		UINT64 size)
 	{
-		if (!size || offset + size > entry.dataSize)
+		if (!size || offset > entry.dataSize || size > entry.dataSize - offset)
 			return false;
-		size_t firstPage = 0;
-		size_t lastPage = 0;
-		PageRange(offset, size, &firstPage, &lastPage);
-		for (size_t page = firstPage; page <= lastPage; ++page) {
+		const UINT64 end = offset + size;
+		for (UINT64 cursor = offset; cursor < end;) {
+			const size_t page = static_cast<size_t>(cursor / PageSize);
+			const UINT64 pageBegin = static_cast<UINT64>(page) * PageSize;
+			const UINT64 sliceEnd = (std::min)(pageBegin + PageSize, end);
 			auto found = entry.pages.find(page);
-			if (found == entry.pages.end() || !found->second.valid)
+			if (found == entry.pages.end() ||
+				!PageCoversSlice(found->second, cursor - pageBegin, sliceEnd - pageBegin))
 				return false;
+			cursor = sliceEnd;
 		}
 		return true;
 	}
@@ -1024,9 +1042,11 @@ bool DX12CacheBufferContentRange(
 			}
 			const bool oldValid = oldPage && oldPage->valid;
 			const size_t pageOffset = static_cast<size_t>(copyBegin - pageBegin);
+			const bool oldCoversWrite = oldPage &&
+				DX12BufferContentCacheUtils::PageCoversSlice(*oldPage, pageOffset, pageOffset + copySize);
 			memcpy(scratchPage.data(),
 				static_cast<const uint8_t*>(data) + srcOffset, copySize);
-			if (oldValid && memcmp(oldPage->data.data() + pageOffset,
+			if (oldCoversWrite && memcmp(oldPage->data.data() + pageOffset,
 				scratchPage.data(), copySize) == 0)
 				continue;
 			if (changed.empty())
@@ -1036,7 +1056,7 @@ bool DX12CacheBufferContentRange(
 			update.copyBegin = copyBegin;
 			update.copyEnd = copyEnd;
 			update.wasValid = oldValid;
-			if (oldValid) {
+			if (oldPage && (oldValid || oldPage->validEnd > oldPage->validBegin)) {
 				update.data = oldPage->data;
 			} else if (copySize < DX12BufferContentCacheUtils::PageSize) {
 				update.data.fill(0);
@@ -1065,8 +1085,24 @@ bool DX12CacheBufferContentRange(
 				DX12BufferContentCacheUtils::PageSize;
 			const UINT64 pageEnd = (std::min)(pageBegin +
 				DX12BufferContentCacheUtils::PageSize, requiredSize);
-			page.valid = update.wasValid ||
-				(update.copyBegin == pageBegin && update.copyEnd == pageEnd);
+			const uint16_t relBegin = static_cast<uint16_t>(update.copyBegin - pageBegin);
+			const uint16_t relEnd = static_cast<uint16_t>(update.copyEnd - pageBegin);
+			const uint16_t pageSpan = static_cast<uint16_t>(pageEnd - pageBegin);
+			if (update.wasValid || (relBegin == 0 && relEnd >= pageSpan)) {
+				page.valid = true;
+				page.validBegin = 0;
+				page.validEnd = pageSpan;
+			} else if (page.validEnd > page.validBegin &&
+				relBegin <= page.validEnd && relEnd >= page.validBegin) {
+				page.validBegin = (std::min)(page.validBegin, relBegin);
+				page.validEnd = (std::max)(page.validEnd, relEnd);
+				if (page.validBegin == 0 && page.validEnd >= pageSpan)
+					page.valid = true;
+			} else {
+				page.valid = false;
+				page.validBegin = relBegin;
+				page.validEnd = relEnd;
+			}
 		}
 		changedPages = changed.size();
 		if (changedPages != 0) {

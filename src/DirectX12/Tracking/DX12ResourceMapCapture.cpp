@@ -60,16 +60,33 @@ struct DX12ResourceMapTracking
 	UINT mapDepth = 1;
 };
 
-static thread_local std::vector<DX12ResourceMapTracking> gActiveMaps;
+struct DX12ResourceMapShard
+{
+	SRWLOCK lock = SRWLOCK_INIT;
+	std::vector<DX12ResourceMapTracking> entries;
+};
+
+static constexpr size_t kActiveMapShardCount = 16;
+static DX12ResourceMapShard gActiveMapShards[kActiveMapShardCount];
+static std::atomic<size_t> gActiveMapCount{ 0 };
+
+static DX12ResourceMapShard &ActiveMapShardFor(ID3D12Resource *resource)
+{
+	const uintptr_t bits = reinterpret_cast<uintptr_t>(resource);
+	return gActiveMapShards[(bits >> 6) & (kActiveMapShardCount - 1)];
+}
 
 static void TrackResourceMap(
 	ID3D12Resource *resource, UINT subresource, void *data)
 {
-	for (DX12ResourceMapTracking &active : gActiveMaps) {
+	DX12ResourceMapShard &shard = ActiveMapShardFor(resource);
+	AcquireSRWLockExclusive(&shard.lock);
+	for (DX12ResourceMapTracking &active : shard.entries) {
 		if (active.resource == resource && active.subresource == subresource) {
 			active.data = data;
 			if (active.mapDepth != UINT_MAX)
 				++active.mapDepth;
+			ReleaseSRWLockExclusive(&shard.lock);
 			return;
 		}
 	}
@@ -77,7 +94,9 @@ static void TrackResourceMap(
 	active.resource = resource;
 	active.data = data;
 	active.subresource = subresource;
-	gActiveMaps.push_back(active);
+	shard.entries.push_back(active);
+	gActiveMapCount.fetch_add(1, std::memory_order_release);
+	ReleaseSRWLockExclusive(&shard.lock);
 }
 
 static bool TakeResourceMap(
@@ -85,16 +104,22 @@ static bool TakeResourceMap(
 {
 	if (!mapping)
 		return false;
-	for (auto it = gActiveMaps.begin(); it != gActiveMaps.end(); ++it) {
+	DX12ResourceMapShard &shard = ActiveMapShardFor(resource);
+	AcquireSRWLockExclusive(&shard.lock);
+	for (auto it = shard.entries.begin(); it != shard.entries.end(); ++it) {
 		if (it->resource != resource || it->subresource != subresource)
 			continue;
 		*mapping = *it;
-		if (it->mapDepth > 1)
+		if (it->mapDepth > 1) {
 			--it->mapDepth;
-		else
-			gActiveMaps.erase(it);
+		} else {
+			shard.entries.erase(it);
+			gActiveMapCount.fetch_sub(1, std::memory_order_release);
+		}
+		ReleaseSRWLockExclusive(&shard.lock);
 		return mapping->data != nullptr;
 	}
+	ReleaseSRWLockExclusive(&shard.lock);
 	return false;
 }
 
@@ -116,6 +141,39 @@ struct CallerModuleCacheEntry
 	HMODULE module = nullptr;
 	bool allowed = false;
 };
+
+static bool IsMiddlewareOrDriverModule(const wchar_t *fullPath, const wchar_t *base)
+{
+	if (!base || !base[0])
+		return true;
+	auto startsWithI = [](const wchar_t *s, const wchar_t *prefix) {
+		return _wcsnicmp(s, prefix, wcslen(prefix)) == 0;
+	};
+	static constexpr const wchar_t *kBlockedPrefixes[] = {
+		L"nvngx", L"sl.", L"sl_", L"xess", L"ffx_", L"amd_fidelityfx",
+		L"dlss", L"cuda", L"nvcuda", L"nvwgf", L"nvldumdx", L"nvapi",
+		L"amdxc", L"atidxx", L"igd12", L"igc", L"d3d12core", L"d3d12sdklayers",
+		L"dxil", L"dxcompiler"
+	};
+	for (const wchar_t *prefix : kBlockedPrefixes) {
+		if (startsWithI(base, prefix))
+			return true;
+	}
+	if (_wcsicmp(base, L"d3d12.dll") == 0 || _wcsicmp(base, L"dxgi.dll") == 0)
+		return true;
+	// Never capture mappings triggered from OS/driver system directories
+	// (CUDA/GPU driver/D3D runtime DLLs).
+	if (fullPath && fullPath[0]) {
+		wchar_t lowerPath[MAX_PATH] = {};
+		for (size_t i = 0; i + 1 < MAX_PATH && fullPath[i]; ++i)
+			lowerPath[i] = static_cast<wchar_t>(towlower(fullPath[i]));
+		if (wcsstr(lowerPath, L"\\windows\\system32\\") != nullptr ||
+			wcsstr(lowerPath, L"\\windows\\syswow64\\") != nullptr ||
+			wcsstr(lowerPath, L"\\driverstore\\") != nullptr)
+			return true;
+	}
+	return false;
+}
 
 static bool CaptureAllowedForCaller(const void *caller)
 {
@@ -156,10 +214,10 @@ static bool CaptureAllowedForCaller(const void *caller)
 	if (!allowed && GetModuleFileNameW(module, name, MAX_PATH)) {
 		const wchar_t *base = wcsrchr(name, L'\\');
 		base = base ? base + 1 : name;
-		// Unity games can issue Unmap from shared engine and script modules.
-		allowed =
-			_wcsicmp(base, L"UnityPlayer.dll") == 0 ||
-			_wcsicmp(base, L"GameAssembly.dll") == 0;
+		// Allow game/engine modules (Unity, Unreal, RE Engine, Godot, etc.) while
+		// strictly blocking CUDA/DLSS/Streamline/XeSS/FSR/GPU-driver/system DLLs
+		// so driver-synchronized mappings cannot deadlock in Unmap.
+		allowed = !IsMiddlewareOrDriverModule(name, base);
 		if (!allowed) {
 			// Rate-limited diagnostic so the guard's effect is visible in the
 			// log (one line per skipped module).
@@ -372,7 +430,7 @@ void DX12ResourceTrackerHookRuntime::WrappedResourceUnmap(
 	if (!resource)
 		return;
 
-	if (!gActiveMaps.empty()) {
+	if (gActiveMapCount.load(std::memory_order_acquire) != 0) {
 		DX12_PROF_CREATE_SCOPE(ResourceUnmapHook, Record);
 		CaptureResourceMapWrites(resource, subresource, writtenRange, resourceWidth, caller);
 	} else if ((!writtenRange || writtenRange->End > writtenRange->Begin) &&
