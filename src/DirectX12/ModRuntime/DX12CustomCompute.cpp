@@ -3615,7 +3615,8 @@ static void DumpResolvedBufferTarget(ID3D12Device *device, ID3D12GraphicsCommand
 	const wchar_t *directory, UINT64 number, UINT64 captureId, UINT64 generation,
 	const std::wstring &label, unsigned formats, ID3D12Resource *resource,
 	UINT64 baseOffset, UINT64 byteWidth, UINT stride, bool isUpload, D3D12_RESOURCE_STATES state,
-	const migoto::BufferRegion *region, const std::vector<unsigned char> *immutableCpuBytes = nullptr)
+	const migoto::BufferRegion *region, const std::vector<unsigned char> *immutableCpuBytes = nullptr,
+	std::optional<UINT> descriptionStride = std::nullopt)
 {
 	if (!ResourceBelongsToDevice(device, resource)) {
 		DX12FrameAnalysis::LogCommandDumpSkip(directory, number, label, "resource_not_found", captureId);
@@ -3645,7 +3646,8 @@ static void DumpResolvedBufferTarget(ID3D12Device *device, ID3D12GraphicsCommand
 		D3D12_RESOURCE_DESC described = desc;
 		if (region)
 			described.Width = dumpBytes;
-		if (!DX12FrameAnalysis::WriteCommandDescription(directory, number, label, described, stride, captureId, generation))
+		const UINT descStride = descriptionStride.value_or(stride);
+		if (!DX12FrameAnalysis::WriteCommandDescription(directory, number, label, described, descStride, captureId, generation))
 			DX12FrameAnalysis::LogCommandDumpSkip(directory, number, label, "description_write_failed", captureId);
 	}
 	if (!(formats & DX12AnalysisOptions::BothFormats))
@@ -3710,10 +3712,27 @@ static void DumpResolvedTextureTarget(ID3D12Device *device, ID3D12GraphicsComman
 	}
 	if (!(formats & DX12AnalysisOptions::NamedTextureFormats))
 		return;
-	if (fileView && !TexturePixelDumpSkipReason(*fileView, desc)) {
-		if (!DX12FrameAnalysis::WriteCommandTexture(directory, number, label, formats, *fileView, captureId, generation))
-			DX12FrameAnalysis::LogCommandDumpSkip(directory, number, label, "texture_write_failed", captureId);
-		return;
+	if (fileView) {
+		const char *skipReason = TexturePixelDumpSkipReason(*fileView, desc);
+		if (!skipReason) {
+			if (!DX12FrameAnalysis::WriteCommandTexture(directory, number, label, formats, *fileView, captureId, generation))
+				DX12FrameAnalysis::LogCommandDumpSkip(directory, number, label, "texture_write_failed", captureId);
+			return;
+		}
+		if (std::strcmp(skipReason, "unsupported_texture_dimension") == 0) {
+			DX12FrameAnalysis::LogCommandDumpSkip(directory, number, label, skipReason, captureId);
+			return;
+		}
+		if (std::strcmp(skipReason, "partial_or_reinterpreted_view") == 0) {
+			DX12CapturedTextureRange range;
+			const bool fullRangeTypeless = DirectX::IsTypeless(desc.Format) &&
+				range.Set(desc, fileView->desc, fileView->gameAllocation) &&
+				!range.firstSubresource && range.mipCount == desc.MipLevels && range.sliceCount == desc.DepthOrArraySize;
+			if (!fullRangeTypeless) {
+				DX12FrameAnalysis::LogCommandDumpSkip(directory, number, label, skipReason, captureId);
+				return;
+			}
+		}
 	}
 	if ((desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE1D &&
 		 desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) ||
@@ -3811,12 +3830,40 @@ static void DumpNamedTargetExtended(ID3D12Device *device, ID3D12GraphicsCommandL
 			}
 		}
 		D3D12_RESOURCE_STATES texState = DX12ModTextureReadState;
+		bool texStateKnown = (texture->gameAllocation == 0);
 		if (const auto *state = DX12CommandListRuntime::GetStatePtrFast(rawList)) {
 			D3D12_RESOURCE_DIMENSION dim = D3D12_RESOURCE_DIMENSION_UNKNOWN;
 			const UINT64 alloc = DX12TrackedResourceGeneration(texture->resource.Get(), dim);
 			D3D12_RESOURCE_STATES tracked{};
-			if (alloc && state->capturedTextureStates.Find(alloc, 0, tracked))
+			if (alloc && state->capturedTextureStates.Find(alloc, 0, tracked)) {
 				texState = tracked;
+				texStateKnown = true;
+			}
+		}
+		if (!texStateKnown) {
+			D3D12_RESOURCE_STATES liveState{};
+			bool liveKnown = false;
+			ID3D12Resource *rawRes = DX12WrapperRuntimeUtils::UnwrapResource(texture->resource.Get());
+			if (DX12GetTextureSubresource0State(rawRes, &liveState)) {
+				texState = liveState;
+				texStateKnown = true;
+			} else if (DX12GetResourceCurrentState(rawRes, &liveState, &liveKnown, nullptr) && liveKnown) {
+				texState = liveState;
+				texStateKnown = true;
+			}
+		}
+		if (!texStateKnown) {
+			const auto desc = texture->resource->GetDesc();
+			if (formats & DX12AnalysisOptions::Description) {
+				if (!DX12FrameAnalysis::WriteCommandDescription(directory, number, label, desc, 0, captureId, generation))
+					DX12FrameAnalysis::LogCommandDumpSkip(directory, number, label, "description_write_failed", captureId);
+			}
+			if (formats & DX12AnalysisOptions::NamedTextureFormats) {
+				const char *skipReason = TexturePixelDumpSkipReason(*texture, desc);
+				DX12FrameAnalysis::LogCommandDumpSkip(directory, number, label,
+					skipReason ? skipReason : "no_immutable_texture_upload", captureId);
+			}
+			return;
 		}
 		DumpResolvedTextureTarget(device, rawList, directory, number, captureId, generation,
 			label, formats, texture->resource.Get(), texState, texture, region != nullptr);
@@ -3831,8 +3878,8 @@ static void DumpNamedTargetExtended(ID3D12Device *device, ID3D12GraphicsCommandL
 		resourceState = D3D12_RESOURCE_STATE_GENERIC_READ;
 	DumpResolvedBufferTarget(device, rawList, directory, number, captureId, generation,
 		label, formats, buffer.resource.Get(), buffer.resourceOffset, buffer.byteWidth,
-		gpuWritten ? (buffer.structureStride ? buffer.structureStride : buffer.stride) : buffer.stride,
-		cpuReadableUpload, resourceState, region, buffer.immutableCpuBytes.get());
+		buffer.stride, cpuReadableUpload, resourceState, region, buffer.immutableCpuBytes.get(),
+		gpuWritten ? buffer.structureStride : buffer.stride);
 }
 
 static bool EvaluateSlotIndexExpr(MigotoCommandVmUtils::State &vm, const std::wstring &iniNamespace,
@@ -9797,8 +9844,22 @@ static bool RunComputeWithNativeTables(ID3D12Device *device, ID3D12GraphicsComma
 	}
 	const bool tracing = DX12Mcp::Tracing.load(std::memory_order_relaxed);
 	if (tracing) {
-		DX12Mcp::Record(DX12Mcp::Operation::Pipeline, list, DX12WrapperRuntimeUtils::UnwrapPipelineState(program.pipeline.Get()));
-		DX12Mcp::Record(DX12Mcp::Operation::Dispatch, list, nullptr, nullptr, 0, 0, 0, groups[0], groups[1], groups[2]);
+		std::vector<const void *> reads;
+		std::vector<const void *> writes;
+		for (size_t i = 0; i < program.bindings.size() && i < resolved.size(); ++i) {
+			ID3D12Resource *res = resolved[i].resource ?
+				DX12WrapperRuntimeUtils::UnwrapResource(resolved[i].resource.Get()) : nullptr;
+			if (!res)
+				continue;
+			if (std::find(reads.begin(), reads.end(), res) == reads.end())
+				reads.push_back(res);
+			if (program.bindings[i].type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV &&
+				std::find(writes.begin(), writes.end(), res) == writes.end())
+				writes.push_back(res);
+		}
+		ID3D12PipelineState *rawPso = DX12WrapperRuntimeUtils::UnwrapPipelineState(program.pipeline.Get());
+		DX12Mcp::Record(DX12Mcp::Operation::Pipeline, list, rawPso);
+		DX12Mcp::RecordModDispatch(list, rawPso, groups.data(), reads, writes);
 	}
 	list->Dispatch(groups[0], groups[1], groups[2]);
 	if (!after.empty())
@@ -10720,10 +10781,17 @@ bool DX12TryRunDirectPreSkinCompute(
 	list->SetComputeRootDescriptorTable(0, gpu);
 	const bool tracing = DX12Mcp::Tracing.load(std::memory_order_relaxed);
 	if (tracing) {
-		DX12Mcp::Record(DX12Mcp::Operation::Pipeline, list,
-			DX12WrapperRuntimeUtils::UnwrapPipelineState(plan->program->pipeline.Get()));
-		DX12Mcp::Record(DX12Mcp::Operation::Dispatch, list, nullptr, nullptr, 0, 0, 0,
-			plan->groups[0], plan->groups[1], plan->groups[2]);
+		std::vector<const void *> reads;
+		std::vector<const void *> writes;
+		if (unwrappedPalette)
+			reads.push_back(unwrappedPalette);
+		if (unwrappedResized) {
+			reads.push_back(unwrappedResized);
+			writes.push_back(unwrappedResized);
+		}
+		ID3D12PipelineState *rawPso = DX12WrapperRuntimeUtils::UnwrapPipelineState(plan->program->pipeline.Get());
+		DX12Mcp::Record(DX12Mcp::Operation::Pipeline, list, rawPso);
+		DX12Mcp::RecordModDispatch(list, rawPso, plan->groups.data(), reads, writes);
 	}
 	list->Dispatch(plan->groups[0], plan->groups[1], plan->groups[2]);
 	list->ResourceBarrier(afterCount, after);

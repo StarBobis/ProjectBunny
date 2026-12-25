@@ -503,11 +503,30 @@ std::string Dispatch(std::string_view request, IDXGISwapChain *swapChain)
 					selector.sourceFilter = SourceFilter::Mod;
 				else
 					return Error("Invalid live capture source filter (expected any, game, or mod).");
+			} else if (fk == "stage") {
+				if (fv == "any")
+					selector.stageFilter = StageFilter::Any;
+				else if (fv == "vs")
+					selector.stageFilter = StageFilter::Vs;
+				else if (fv == "hs")
+					selector.stageFilter = StageFilter::Hs;
+				else if (fv == "ds")
+					selector.stageFilter = StageFilter::Ds;
+				else if (fv == "gs")
+					selector.stageFilter = StageFilter::Gs;
+				else if (fv == "ps")
+					selector.stageFilter = StageFilter::Ps;
+				else if (fv == "cs")
+					selector.stageFilter = StageFilter::Cs;
+				else
+					return Error("Invalid live capture stage filter (expected any, vs, hs, ds, gs, ps, or cs).");
 			} else {
 				return Error("Unknown live capture filter key.");
 			}
 		}
 		selector.indexedRange = flag != 0;
+		if (selector.indexedRange && (selector.binding != Binding::Ib || selector.call != Call::DrawIndexed))
+			return Error("indexed_range=1 is only supported for draw_indexed ib captures.");
 		selector.commandList = reinterpret_cast<void *>(static_cast<UINT_PTR>(list));
 		selector.resource = reinterpret_cast<void *>(static_cast<UINT_PTR>(resource));
 		if (selector.binding == Binding::Texture && (!selector.before || selector.after))

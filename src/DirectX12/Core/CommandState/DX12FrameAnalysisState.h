@@ -20,6 +20,7 @@ public:
 	inline static bool dumpPending = false;
 	inline static UINT captureFramesRemaining = 0;
 	inline static UINT captureFrameNumber = 1;
+	inline static UINT lastCompletedHoldFrames = 0;
 	inline static std::atomic<bool> analyseFrameHeld{ false };
 	inline static std::atomic<bool> holdModeActive{ false };
 	inline static std::unordered_set<const void *> seenClearRtResources;
@@ -107,6 +108,7 @@ private:
 		commandReadbackBytes = 0;
 		seenClearRtResources.clear();
 		captureFrameNumber = 1;
+		lastCompletedHoldFrames = 0;
 		holdModeActive.store(false, std::memory_order_release);
 		active = true;
 		captureRequested = false;
@@ -136,6 +138,7 @@ public:
 		dumpPending = false;
 		captureFramesRemaining = 0;
 		captureFrameNumber = 1;
+		lastCompletedHoldFrames = 0;
 		holdModeActive.store(false, std::memory_order_release);
 		PublishFastStateLocked();
 		CloseLogLocked();
@@ -204,6 +207,15 @@ public:
 		return inserted;
 	}
 
+	static UINT ConsumeCompletedHoldFrames()
+	{
+		AcquireSRWLockExclusive(&lock);
+		const UINT frames = lastCompletedHoldFrames;
+		lastCompletedHoldFrames = 0;
+		ReleaseSRWLockExclusive(&lock);
+		return frames;
+	}
+
 	static UINT64 EndCapture(UINT64 expected = 0)
 	{
 		// Fast gate: capture is inactive in the overwhelmingly common case, and
@@ -214,7 +226,8 @@ public:
 			return false;
 		AcquireSRWLockExclusive(&lock);
 		if (active && capturing && (!expected || expected == captureId)) {
-			if (holdModeActive.load(std::memory_order_acquire) &&
+			const bool wasHold = holdModeActive.load(std::memory_order_acquire);
+			if (wasHold &&
 				analyseFrameHeld.load(std::memory_order_acquire) &&
 				captureFrameNumber < MaxHoldCaptureFrames) {
 				++captureFrameNumber;
@@ -227,6 +240,7 @@ public:
 				ReleaseSRWLockExclusive(&lock);
 				return false;
 			}
+			lastCompletedHoldFrames = wasHold ? captureFrameNumber : 0;
 			capturing = false;
 			dumpPending = true;
 			captureFramesRemaining = 0;

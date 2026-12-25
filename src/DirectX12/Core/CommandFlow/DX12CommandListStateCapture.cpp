@@ -226,6 +226,7 @@ ID3D12PipelineState *DX12CommandListStateCapture::PipelineState(
 	ID3D12PipelineState *pipelineState)
 {
 	const UINT64 generation = DX12ModGetReloadGenerationFast();
+	const UINT64 shaderFixGeneration = DX12ModGetShaderFixGenerationFast();
 	const bool showOriginal = DX12HuntIsShowingOriginal();
 	std::shared_ptr<const DX12BinaryPipeline> replacement;
 	bool retryBinding = false;
@@ -258,6 +259,7 @@ ID3D12PipelineState *DX12CommandListStateCapture::PipelineState(
 		DX12HuntObservePipelineState(pipelineState);
 	if (runtimeState) {
 		runtimeState->pipelineBindingGeneration = tracking.trackPsoState && !retryBinding ? generation : 0;
+		runtimeState->pipelineShaderFixGeneration = tracking.trackPsoState && !retryBinding ? shaderFixGeneration : 0;
 		runtimeState->boundGamePipeline = pipelineState;
 		runtimeState->boundReplacement = std::move(replacement);
 		runtimeState->boundExplicitStages = explicitStages;

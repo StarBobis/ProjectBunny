@@ -58,6 +58,7 @@ bool DX12ModGetPipelineStateSkipFlags(
 	bool *skipDispatch);
 UINT64 DX12ModGetReloadGeneration();
 UINT64 DX12ModGetReloadGenerationFast();
+UINT64 DX12ModGetShaderFixGenerationFast();
 UINT64 DX12ModGetPreSkinActiveGenerationFast();
 // Identity of the sampled active pre-skin SECTION SET, which moves only when
 // that set's membership moves - unlike the generation above, which also follows

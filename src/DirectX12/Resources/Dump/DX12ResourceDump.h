@@ -551,8 +551,16 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir,
 
 	std::unordered_map<uint64_t, ShaderSrvDeclarationMask> declaredSrvCache;
 	UINT skippedUndeclaredPixelSrvs = 0;
+	const int configuredIniParamsReg = DX12GetShaderExportConfig().iniParamsRegister;
 
 	for (const DX12FrameResourceBinding &binding : bindings) {
+		if (configuredIniParamsReg >= 0 &&
+			binding.registerSpace == 0 &&
+			binding.shaderRegister == static_cast<UINT>(configuredIniParamsReg) &&
+			(binding.rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV ||
+			 binding.descriptor.kind == DescriptorKind::SRV)) {
+			continue;
+		}
 		if (DX12ResourceDump::IsComputeCbvSrvUavBinding(binding)) {
 			computeBindingCandidates++;
 			if (binding.hasDescriptor)

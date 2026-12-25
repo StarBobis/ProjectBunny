@@ -15,6 +15,7 @@ enum class Call { Draw, DrawIndexed, Dispatch, ExecuteIndirect };
 enum class Binding { Ib, Vb, Cbv, Srv, Uav, Texture, So, Indirect, Draw };
 enum class ReadPhase : unsigned { Before, After };
 enum class SourceFilter : unsigned { Any = 0, Game = 1, Mod = 2 };
+enum class StageFilter : unsigned { Any = 0, Vs = 1, Hs = 2, Ds = 3, Gs = 4, Ps = 5, Cs = 6 };
 
 struct LiveSelector
 {
@@ -37,6 +38,7 @@ struct LiveSelector
 	uint32_t ibHash = 0;
 	uint32_t bufferHash = 0;
 	SourceFilter sourceFilter = SourceFilter::Any;
+	StageFilter stageFilter = StageFilter::Any;
 	unsigned elementCount = 0;
 };
 
@@ -81,6 +83,46 @@ public:
 	void Invalidate();
 	bool TryState(UINT64 request, ID3D12Resource *resource, UINT subresource, D3D12_RESOURCE_STATES &state) const;
 	bool IsFresh(UINT64 request) const { return id == request && !unknown; }
+};
+
+class ActiveRecordingScope
+{
+	ID3D12GraphicsCommandList *prevList = nullptr;
+	const ReadbackRecording *prevRecording = nullptr;
+	bool prevAllowed = false;
+
+	inline static thread_local ID3D12GraphicsCommandList *sList = nullptr;
+	inline static thread_local const ReadbackRecording *sRecording = nullptr;
+	inline static thread_local bool sAllowed = false;
+
+public:
+	ActiveRecordingScope(ID3D12GraphicsCommandList *list, const ReadbackRecording *recording, bool allowed)
+		: prevList(sList), prevRecording(sRecording), prevAllowed(sAllowed)
+	{
+		sList = list;
+		sRecording = recording;
+		sAllowed = allowed;
+	}
+
+	~ActiveRecordingScope()
+	{
+		sList = prevList;
+		sRecording = prevRecording;
+		sAllowed = prevAllowed;
+	}
+
+	ActiveRecordingScope(const ActiveRecordingScope &) = delete;
+	ActiveRecordingScope &operator=(const ActiveRecordingScope &) = delete;
+
+	static const ReadbackRecording *Lookup(ID3D12GraphicsCommandList *list, bool &allowedOut)
+	{
+		if (list && list == sList && sRecording) {
+			allowedOut = sAllowed;
+			return sRecording;
+		}
+		allowedOut = false;
+		return nullptr;
+	}
 };
 
 class LiveCall

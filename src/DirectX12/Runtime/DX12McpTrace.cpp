@@ -38,12 +38,16 @@ struct Event
 	std::vector<const void *> writes;
 	std::array<void *, 12> stack{};
 	USHORT stackSize = 0;
+	unsigned lineageId = 0;
+	unsigned visibleEventId = 0;
 };
 
 std::mutex traceLock;
 std::vector<Event> events;
+std::vector<Event> lineageEvents;
 std::vector<std::vector<char>> samples;
 std::unordered_map<const void *, std::vector<unsigned>> recordings;
+std::unordered_map<const void *, std::vector<unsigned>> lineageRecordings;
 UINT64 traceId = 0;
 unsigned remainingFrames = 0;
 UINT64 dropped = 0;
@@ -201,6 +205,24 @@ const char *Name(Operation operation)
 	return "unknown";
 }
 
+bool HasActiveFilter()
+{
+	return activeFilter.hasOperation || activeFilter.resource != nullptr ||
+		activeFilter.indexHash != 0 || activeFilter.shader != 0;
+}
+
+unsigned AppendLineage(Event event)
+{
+	if (lineageEvents.size() == MaxEvents)
+		return 0;
+	LARGE_INTEGER now{};
+	QueryPerformanceCounter(&now);
+	event.qpc = now.QuadPart;
+	event.thread = GetCurrentThreadId();
+	lineageEvents.push_back(std::move(event));
+	return static_cast<unsigned>(lineageEvents.size());
+}
+
 unsigned Append(Event event)
 {
 	if (events.size() == MaxEvents) {
@@ -231,6 +253,7 @@ void StopLocked(const char *reason)
 	Tracing.store(false, std::memory_order_release);
 	remainingFrames = 0;
 	recordings.clear();
+	lineageRecordings.clear();
 	state = reason;
 }
 
@@ -374,12 +397,10 @@ void RecordCall(Operation operation, ID3D12GraphicsCommandList *list, const DX12
 	std::lock_guard lock(traceLock);
 	if (!Tracing.load(std::memory_order_relaxed))
 		return;
-	if (!MatchesActiveFilter(operation, resource, source, arg0, indexHash, vs, ps, cs, &reads, &writes))
+	const bool filtered = HasActiveFilter();
+	const bool matched = MatchesActiveFilter(operation, resource, source, arg0, indexHash, vs, ps, cs, &reads, &writes);
+	if (!filtered && !matched)
 		return;
-	if (events.size() == MaxEvents) {
-		++dropped;
-		return;
-	}
 	Event event{operation, list, resource, source, offset, sourceOffset, 0, arg0, arg1, arg2};
 	event.indexHash = indexHash;
 	event.vs = vs;
@@ -387,7 +408,63 @@ void RecordCall(Operation operation, ID3D12GraphicsCommandList *list, const DX12
 	event.cs = cs;
 	event.reads = std::move(reads);
 	event.writes = std::move(writes);
+	unsigned linId = 0;
+	if (filtered) {
+		linId = AppendLineage(event);
+		if (list && linId)
+			lineageRecordings[list].push_back(linId);
+	}
+	if (!matched)
+		return;
+	if (events.size() == MaxEvents) {
+		++dropped;
+		return;
+	}
+	event.lineageId = linId;
 	const unsigned id = Append(std::move(event));
+	if (linId && id)
+		lineageEvents[linId - 1].visibleEventId = id;
+	if (list && id)
+		recordings[list].push_back(id);
+}
+
+void RecordModDispatch(ID3D12GraphicsCommandList *list, ID3D12PipelineState *pipeline,
+	const UINT groups[3], const std::vector<const void *> &reads,
+	const std::vector<const void *> &writes)
+{
+	if (!Tracing.load(std::memory_order_relaxed) || !groups)
+		return;
+	DX12PsoShaderInfo shaders{};
+	if (pipeline)
+		DX12GetPipelineStateShaderInfo(pipeline, &shaders);
+	const UINT64 cs = shaders.hasCS ? shaders.cs : 0;
+	std::lock_guard lock(traceLock);
+	if (!Tracing.load(std::memory_order_relaxed))
+		return;
+	const bool filtered = HasActiveFilter();
+	const bool matched = MatchesActiveFilter(Operation::Dispatch, nullptr, nullptr, groups[0], 0, 0, 0, cs, &reads, &writes);
+	if (!filtered && !matched)
+		return;
+	Event event{Operation::Dispatch, list, nullptr, nullptr, 0, 0, 0, groups[0], groups[1], groups[2]};
+	event.cs = cs;
+	event.reads = reads;
+	event.writes = writes;
+	unsigned linId = 0;
+	if (filtered) {
+		linId = AppendLineage(event);
+		if (list && linId)
+			lineageRecordings[list].push_back(linId);
+	}
+	if (!matched)
+		return;
+	if (events.size() == MaxEvents) {
+		++dropped;
+		return;
+	}
+	event.lineageId = linId;
+	const unsigned id = Append(std::move(event));
+	if (linId && id)
+		lineageEvents[linId - 1].visibleEventId = id;
 	if (list && id)
 		recordings[list].push_back(id);
 }
@@ -399,19 +476,17 @@ void Record(Operation operation, const void *list, const void *resource, const v
 	std::lock_guard lock(traceLock);
 	if (!Tracing.load(std::memory_order_relaxed))
 		return;
-	if (!MatchesActiveFilter(operation, resource, source, arg0, indexHash))
+	const bool filtered = HasActiveFilter();
+	const bool matched = MatchesActiveFilter(operation, resource, source, arg0, indexHash);
+	if (!filtered && !matched)
 		return;
-	if (events.size() == MaxEvents) {
-		++dropped;
-		return;
-	}
 	Event event{operation, list, resource, source, offset, sourceOffset, size, arg0, arg1, arg2};
 	event.indexHash = indexHash;
-	if (collectStacks && !list) {
+	if (matched && collectStacks && !list) {
 		event.stackSize = CaptureStackBackTrace(1, static_cast<DWORD>(event.stack.size()),
 			event.stack.data(), nullptr);
 	}
-	if (collectSamples && sample && size) {
+	if (matched && collectSamples && sample && size) {
 		if (samples.size() < MaxSamples) {
 			auto *first = static_cast<const char *>(sample);
 			samples.emplace_back(first, first + (std::min)(size, UINT64{MaxSample}));
@@ -420,7 +495,22 @@ void Record(Operation operation, const void *list, const void *resource, const v
 			++droppedSamples;
 		}
 	}
+	unsigned linId = 0;
+	if (filtered) {
+		linId = AppendLineage(event);
+		if (list && linId)
+			lineageRecordings[list].push_back(linId);
+	}
+	if (!matched)
+		return;
+	if (events.size() == MaxEvents) {
+		++dropped;
+		return;
+	}
+	event.lineageId = linId;
 	const unsigned id = Append(event);
+	if (linId && id)
+		lineageEvents[linId - 1].visibleEventId = id;
 	if (list && id)
 		recordings[list].push_back(id);
 }
@@ -433,6 +523,9 @@ void ForgetList(ID3D12CommandList *list)
 	if (!Tracing.load(std::memory_order_relaxed))
 		return;
 	recordings.erase(list);
+	lineageRecordings.erase(list);
+	if (HasActiveFilter())
+		AppendLineage({Operation::Reset, list});
 	Append({Operation::Reset, list});
 }
 
@@ -443,16 +536,52 @@ void Submit(ID3D12CommandQueue *queue, UINT count, ID3D12CommandList *const *lis
 	std::lock_guard lock(traceLock);
 	if (!Tracing.load(std::memory_order_relaxed))
 		return;
+	const bool filtered = HasActiveFilter();
 	for (UINT i = 0; i < count; ++i) {
+		unsigned linSub = 0;
+		if (filtered) {
+			linSub = AppendLineage({Operation::Submit, lists[i], queue, nullptr, 0, 0, 0, i, count});
+			if (linSub) {
+				const auto lit = lineageRecordings.find(lists[i]);
+				if (lit != lineageRecordings.end()) {
+					for (unsigned lid : lit->second) {
+						if (lineageEvents.size() == MaxEvents)
+							break;
+						Event executed = lineageEvents[lid - 1];
+						executed.submission = linSub;
+						executed.visibleEventId = 0;
+						lineageEvents.push_back(std::move(executed));
+					}
+				}
+			}
+		}
 		const unsigned submission = Append({Operation::Submit, lists[i], queue, nullptr, 0, 0, 0, i, count});
 		if (!submission)
 			break;
+		if (linSub) {
+			events[submission - 1].lineageId = linSub;
+			lineageEvents[linSub - 1].visibleEventId = submission;
+		}
 		const auto it = recordings.find(lists[i]);
 		if (it == recordings.end())
 			continue;
+		size_t linSearchStart = linSub;
 		for (unsigned id : it->second) {
 			Event executed = events[id - 1];
 			executed.submission = submission;
+			unsigned execLinId = 0;
+			if (linSub && executed.lineageId) {
+				const auto lit = lineageRecordings.find(lists[i]);
+				if (lit != lineageRecordings.end()) {
+					for (size_t k = 0; k < lit->second.size(); ++k) {
+						if (lit->second[k] == executed.lineageId && linSearchStart + k < lineageEvents.size()) {
+							execLinId = static_cast<unsigned>(linSearchStart + k + 1);
+							break;
+						}
+					}
+				}
+			}
+			executed.lineageId = execLinId;
 			// Retain recording QPC/thread so the list can be correlated with
 			// CPU activity separately from the submit marker.
 			if (events.size() == MaxEvents) {
@@ -460,6 +589,8 @@ void Submit(ID3D12CommandQueue *queue, UINT count, ID3D12CommandList *const *lis
 				break;
 			}
 			events.push_back(executed);
+			if (execLinId)
+				lineageEvents[execLinId - 1].visibleEventId = static_cast<unsigned>(events.size());
 		}
 	}
 }
@@ -486,8 +617,10 @@ std::string ArmTrace(unsigned frames, bool stacks, bool wantSamples, const Trace
 	if (!frames || frames > 300)
 		return Error("Expected between 1 and 300 Presents.");
 	events.clear();
+	lineageEvents.clear();
 	samples.clear();
 	recordings.clear();
+	lineageRecordings.clear();
 	events.reserve(MaxEvents);
 	++traceId;
 	remainingFrames = frames;
@@ -545,13 +678,28 @@ std::string TraceChain(UINT64 id, unsigned event)
 		return Error("Unknown trace or event ID.");
 	// Walk backwards from the anchor event to collect causal lineage edges
 	// across CPU uploads, copies, UAV/SO/RT producers, Draw/Dispatch consumers,
-	// and command-list submission parents.
+	// and command-list submission parents. When TRACE_ARM filtered out upstream
+	// producers, walk lineageEvents so causal chains remain intact while keeping
+	// TRACE_LIST strictly filtered.
+	const bool useLineage = !lineageEvents.empty() &&
+		events[event - 1].lineageId != 0 &&
+		events[event - 1].lineageId <= lineageEvents.size();
+	const std::vector<Event> &pool = useLineage ? lineageEvents : events;
+	const unsigned anchorIdx = useLineage ? events[event - 1].lineageId : event;
+	const unsigned externalBase = static_cast<unsigned>(events.size());
+	auto publicIdFor = [&](unsigned poolId) -> unsigned {
+		if (!useLineage)
+			return poolId;
+		const unsigned vis = pool[poolId - 1].visibleEventId;
+		return vis ? vis : (externalBase + poolId);
+	};
+
 	constexpr size_t kMaxChainNodes = 64;
 	std::vector<unsigned> queue;
 	std::unordered_map<unsigned, bool> seen;
-	std::vector<std::pair<unsigned, unsigned>> edges; // producer -> consumer
-	queue.push_back(event);
-	seen[event] = true;
+	std::vector<std::pair<unsigned, unsigned>> edges; // producer -> consumer (pool IDs)
+	queue.push_back(anchorIdx);
+	seen[anchorIdx] = true;
 
 	auto addEdge = [&](unsigned producerId, unsigned consumerId) {
 		for (const auto &existing : edges) {
@@ -565,7 +713,7 @@ std::string TraceChain(UINT64 id, unsigned event)
 
 	for (size_t cursor = 0; cursor < queue.size() && seen.size() < kMaxChainNodes; ++cursor) {
 		const unsigned curId = queue[cursor];
-		const Event &cur = events[curId - 1];
+		const Event &cur = pool[curId - 1];
 		std::vector<const void *> wantedResources;
 		PushUniquePointer(wantedResources, cur.source);
 		for (const void *r : cur.reads)
@@ -578,7 +726,7 @@ std::string TraceChain(UINT64 id, unsigned event)
 		bool foundListOrigin = (cur.list == nullptr || cur.submission == 0);
 
 		for (unsigned prev = curId - 1; prev >= 1 && (remainingWanted > 0 || !foundListOrigin); --prev) {
-			const Event &cand = events[prev - 1];
+			const Event &cand = pool[prev - 1];
 			if (!foundListOrigin && cur.submission == prev) {
 				foundListOrigin = true;
 				addEdge(prev, curId);
@@ -611,14 +759,14 @@ std::string TraceChain(UINT64 id, unsigned event)
 	for (size_t i = 0; i < queue.size(); ++i) {
 		if (i)
 			out += ',';
-		out += DescribeEvent(events[queue[i] - 1], queue[i]);
+		out += DescribeEvent(pool[queue[i] - 1], publicIdFor(queue[i]));
 	}
 	out += "],\"edges\":[";
 	for (size_t i = 0; i < edges.size(); ++i) {
 		if (i)
 			out += ',';
-		out += "{\"from\":" + std::to_string(edges[i].first) +
-			",\"to\":" + std::to_string(edges[i].second) + "}";
+		out += "{\"from\":" + std::to_string(publicIdFor(edges[i].first)) +
+			",\"to\":" + std::to_string(publicIdFor(edges[i].second)) + "}";
 	}
 	return out + "]}";
 }

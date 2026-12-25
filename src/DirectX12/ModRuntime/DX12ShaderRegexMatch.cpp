@@ -1028,12 +1028,12 @@ void DX12AcquireShaderOverrideMatchLock(ID3D12PipelineState *pipelineState, bool
 			});
 		if (work.empty())
 			return;
-		const auto generation = gReloadGeneration;
+		const auto generation = gShaderFixGeneration;
 		ReleaseSRWLockExclusive(&gModLock);
 		for (auto &shader : work)
 			ResolveShader(shader, generation);
 		DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
-		if (generation == gReloadGeneration) {
+		if (generation == gShaderFixGeneration) {
 			for (auto &shader : work)
 				shaderMatches.try_emplace(shader.hash, std::move(shader.result));
 		}
@@ -1047,15 +1047,15 @@ void DX12AcquireShaderFixSnapshotLock(ID3D12PipelineState *pipelineState)
 	UINT64 prepared = 0;
 	for (;;) {
 		DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
-		if (!needsFixMatch || prepared == gReloadGeneration)
+		if (!needsFixMatch || prepared == gShaderFixGeneration)
 			return;
 		const auto found = gPsoRecords.find(pipelineState);
 		if (found == gPsoRecords.end() || found->second.replacement ||
-			found->second.replacementNoopGeneration == gReloadGeneration)
+			found->second.replacementNoopGeneration == gShaderFixGeneration)
 			return;
 		ReleaseSRWLockShared(&gModLock);
 		DX12AcquireShaderOverrideMatchLock(pipelineState);
-		prepared = gReloadGeneration;
+		prepared = gShaderFixGeneration;
 		ReleaseSRWLockExclusive(&gModLock);
 	}
 }
@@ -1120,10 +1120,9 @@ bool DX12ModUnlinkShaderRegexForHash(UINT64 hash)
 	}
 	if (unlinked) {
 		unlinkedRegexShaders.insert(hash);
-		++gReloadGeneration;
-		InterlockedExchange64(
-			reinterpret_cast<volatile LONG64 *>(&gShaderOverrideNegativeCacheGeneration),
-			static_cast<LONG64>(gReloadGeneration));
+		++gShaderFixGeneration;
+		InterlockedIncrement64(
+			reinterpret_cast<volatile LONG64 *>(&gShaderOverrideNegativeCacheGeneration));
 		for (auto &item : gPsoRecords) {
 			gShaderFixIndex.PrepareReload(item.second.previousReplacement, item.second.replacement, true);
 			item.second.replacementNoopGeneration = 0;

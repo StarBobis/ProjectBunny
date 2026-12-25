@@ -32,10 +32,7 @@ public:
 		DX12HotPathState::Update();
 	}
 
-	static UINT64 EndCapture(UINT64 expected = 0)
-	{
-		return DX12FrameAnalysisState::EndCapture(expected);
-	}
+	static UINT64 EndCapture(UINT64 expected = 0);
 
 	static bool IsActive()
 	{

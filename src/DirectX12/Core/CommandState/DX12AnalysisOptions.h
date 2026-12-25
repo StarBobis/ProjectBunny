@@ -2,6 +2,7 @@
 #include "DX12AnalysisBufferFormats.h"
 #include <array>
 #include <cwchar>
+#include <cwctype>
 #include <utility>
 #include <cstdint>
 #include <optional>
@@ -23,7 +24,13 @@ inline unsigned Parse(std::wstring_view value, std::wstring *unknown = nullptr)
 			unknown->append(L" (unsupported format omitted)");
 	};
 	while (!value.empty()) {
-		const auto end = value.find(L' ');
+		while (!value.empty() && iswspace(value.front()))
+			value.remove_prefix(1);
+		if (value.empty())
+			break;
+		size_t end = 0;
+		while (end < value.size() && !iswspace(value[end]))
+			++end;
 		const auto word = value.substr(0, end);
 		if (!word.empty()) {
 			bool found = false;
@@ -41,9 +48,7 @@ inline unsigned Parse(std::wstring_view value, std::wstring *unknown = nullptr)
 			if (!found)
 				reportUnsupported(word, false);
 		}
-		if (end == value.npos)
-			break;
-		value.remove_prefix(end + 1);
+		value.remove_prefix(end);
 	}
 	return options;
 }

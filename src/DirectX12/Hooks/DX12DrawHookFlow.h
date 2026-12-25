@@ -321,6 +321,12 @@ public:
 					}
 					return;
 				}
+				if (huntAction == DX12HuntDrawAction::Skip && needsModWork) {
+					DX12HuntActiveMarkingScope skipScope(DX12HuntMarkingMode::Skip, nullptr);
+					DX12DrawHookFlow::Execute(
+						commandList, draw, runtimeState, callbacks, residentDrawDecision, flagsWord);
+					return;
+				}
 				if (huntAction != DX12HuntDrawAction::Skip && analysisCall &&
 					(DX12AnalysisOptions::CurrentCallOptionsFast() & DX12AnalysisOptions::ClearRt)) {
 					DX12FrameAnalysisClearBoundTargets(commandList, runtimeState, false);

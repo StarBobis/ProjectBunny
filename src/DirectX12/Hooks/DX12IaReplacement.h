@@ -67,9 +67,10 @@ class DX12HuntActiveMarkingScope
 {
 public:
 	DX12HuntActiveMarkingScope(DX12HuntMarkingMode mode, ID3D12PipelineState *pso)
-		: prevActive(sActive), prevMode(sMode), prevPso(sPso)
+		: prevActive(sActive), prevSkipping(sSkipping), prevMode(sMode), prevPso(sPso)
 	{
 		sActive = (pso != nullptr);
+		sSkipping = (mode == DX12HuntMarkingMode::Skip && pso == nullptr);
 		sMode = mode;
 		sPso = pso;
 	}
@@ -77,6 +78,7 @@ public:
 	~DX12HuntActiveMarkingScope()
 	{
 		sActive = prevActive;
+		sSkipping = prevSkipping;
 		sMode = prevMode;
 		sPso = prevPso;
 	}
@@ -85,14 +87,17 @@ public:
 	DX12HuntActiveMarkingScope &operator=(const DX12HuntActiveMarkingScope &) = delete;
 
 	static bool Active() { return sActive; }
+	static bool IsSkippingDraw() { return sSkipping; }
 	static DX12HuntMarkingMode Mode() { return sMode; }
 	static ID3D12PipelineState *Pipeline() { return sPso; }
 
 private:
 	inline static thread_local bool sActive = false;
+	inline static thread_local bool sSkipping = false;
 	inline static thread_local DX12HuntMarkingMode sMode = DX12HuntMarkingMode::Skip;
 	inline static thread_local ID3D12PipelineState *sPso = nullptr;
 	bool prevActive = false;
+	bool prevSkipping = false;
 	DX12HuntMarkingMode prevMode = DX12HuntMarkingMode::Skip;
 	ID3D12PipelineState *prevPso = nullptr;
 };
@@ -521,6 +526,8 @@ public:
 		// bindings. No-op probe when nothing is pending (and after a
 		// successful ApplyPending, which supersedes or borrows the entry).
 		DX12ModFlushDrawSrvReplacement(commandList);
+		if (DX12HuntActiveMarkingScope::IsSkippingDraw())
+			return;
 		std::optional<DX12AugmentedRootBindScope> shaderFixRoot;
 		if (auto *st = DX12CommandListRuntime::GetStatePtrFast(commandList)) {
 			++st->depthWriteVersion;
@@ -777,6 +784,10 @@ public:
 	template<class BeforeShader>
 	void ExecuteGameShaders(DX12ModIaReplacement &replacement, const BeforeShader &beforeShader) const
 	{
+		if (DX12HuntActiveMarkingScope::IsSkippingDraw()) {
+			replacement.gameShaders.clear();
+			return;
+		}
 		auto *state = DX12CommandListRuntime::GetStatePtrFast(commandList);
 		if (!state) {
 			replacement.gameShaders.clear();
@@ -802,6 +813,7 @@ public:
 
 	void ExecuteDispatches(const DX12ModIaReplacement &replacement) const
 	{
+		const DX12IaReplacementDrawScope replacementDrawScope;
 		for (const auto &dispatch : replacement.dispatches) {
 			if (dispatch.indirect) {
 				const auto *st = DX12CommandListRuntime::GetStatePtrFast(commandList);
@@ -1323,6 +1335,8 @@ public:
 
 		if (!beforeOriginal && end == SIZE_MAX)
 			ExecuteDispatches(replacement);
+		if (DX12HuntActiveMarkingScope::IsSkippingDraw())
+			return;
 
 		std::optional<DX12OrderedDrawBatch> batch;
 		std::optional<DX12ModIaReplacement::DrawSrvApplyState> srvStateSlot;

@@ -83,7 +83,7 @@ bool CacheShader(const std::wstring &path, const FILETIME &stamp, UINT64 generat
 		return false;
 	// An older compilation must not publish its selected model after F10.
 	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
-	const bool published = generation == gReloadGeneration && staged.Replace(path) == ERROR_SUCCESS;
+	const bool published = generation == gShaderFixGeneration && staged.Replace(path) == ERROR_SUCCESS;
 	ReleaseSRWLockShared(&gModLock);
 	return published;
 }
@@ -116,7 +116,7 @@ void ExportFixedBinaryIfEnabled(const DX12ShaderFixOptions &options, const std::
 	if (fclose(file) != 0 || !written)
 		return;
 	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
-	if (options.generation == gReloadGeneration)
+	if (options.generation == gShaderFixGeneration)
 		staged.Replace(destination);
 	ReleaseSRWLockShared(&gModLock);
 }

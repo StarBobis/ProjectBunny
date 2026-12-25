@@ -385,6 +385,7 @@ inline std::vector<DX12VertexLimitRaiseConfig> gVertexLimitRaiseConfigs;
 // volatile keeps every read a fresh load (aligned 64-bit loads are atomic on
 // x64), so readers never need a LOCK CMPXCHG just to observe the value.
 inline volatile UINT64 gReloadGeneration = 1;
+inline volatile UINT64 gShaderFixGeneration = 1;
 
 inline volatile UINT64 gShaderOverrideNegativeCacheGeneration = 1;
 
@@ -4032,6 +4033,7 @@ UINT64 DX12ModGetReloadGeneration();
 
 
 UINT64 DX12ModGetReloadGenerationFast();
+UINT64 DX12ModGetShaderFixGenerationFast();
 
 
 void DX12ModRecordGraphicsPipelineState(

@@ -800,9 +800,9 @@ DX12HuntDrawAction ModeToDrawAction(DX12HuntMarkingMode mode, bool isDispatch)
 	case DX12HuntMarkingMode::Original:
 		return DX12HuntDrawAction::Original;
 	case DX12HuntMarkingMode::Pink:
-		return isDispatch ? DX12HuntDrawAction::Skip : DX12HuntDrawAction::Pink;
+		return isDispatch ? DX12HuntDrawAction::Normal : DX12HuntDrawAction::Pink;
 	case DX12HuntMarkingMode::Zero:
-		return isDispatch ? DX12HuntDrawAction::Skip : DX12HuntDrawAction::Zero;
+		return isDispatch ? DX12HuntDrawAction::Normal : DX12HuntDrawAction::Zero;
 	case DX12HuntMarkingMode::Mono:
 	default:
 		return DX12HuntDrawAction::Normal;

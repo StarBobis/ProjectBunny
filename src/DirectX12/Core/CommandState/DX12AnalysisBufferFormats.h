@@ -29,6 +29,8 @@ constexpr unsigned Mono = Bits(FrameAnalysisOptions::MONO);
 constexpr unsigned Hold = Bits(FrameAnalysisOptions::HOLD);
 constexpr unsigned DumpOnUnmap = Bits(FrameAnalysisOptions::DUMP_ON_UNMAP);
 constexpr unsigned DumpOnUpdate = Bits(FrameAnalysisOptions::DUMP_ON_UPDATE);
+constexpr unsigned DeferredCtxImmediate = Bits(FrameAnalysisOptions::DEFRD_CTX_IMM);
+constexpr unsigned DeferredCtxAccurate = Bits(FrameAnalysisOptions::DEFRD_CTX_DELAY);
 constexpr unsigned ShareDeduped = Bits(FrameAnalysisOptions::SHARE_DEDUPED);
 constexpr unsigned Symlink = Bits(FrameAnalysisOptions::SYMLINK);
 constexpr unsigned Deprecated = Bits(FrameAnalysisOptions::DEPRECATED);
@@ -36,7 +38,8 @@ constexpr unsigned Deprecated = Bits(FrameAnalysisOptions::DEPRECATED);
 constexpr unsigned NamedTextureFormats = Bits(FrameAnalysisOptions::FMT_2D_MASK) & ~Description;
 constexpr unsigned Supported = All | Indirect | Persist | BothFormats | Description |
 	TextureImageFormats | ClearRt | FilenameReg | FilenameHandle | Mono | Hold |
-	DumpOnUnmap | DumpOnUpdate | ShareDeduped | Symlink | Deprecated;
+	DumpOnUnmap | DumpOnUpdate | DeferredCtxImmediate | DeferredCtxAccurate |
+	ShareDeduped | Symlink | Deprecated;
 constexpr unsigned DefaultOptions = All | BothFormats;
 
 constexpr unsigned BufferFormats(unsigned options)

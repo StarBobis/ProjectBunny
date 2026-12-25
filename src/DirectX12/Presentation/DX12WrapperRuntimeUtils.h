@@ -11,6 +11,8 @@
 #include "../ModRuntime/DX12CustomCompute.h"
 #include "../Runtime/DX12SubmitWakeTrace.h"
 #include "../Runtime/DX12GpuTimeline.h"
+#include "../Runtime/DX12Mcp.h"
+#include "../Runtime/DX12McpReadback.h"
 #include "../Tracking/DX12CommandBufferReadback.h"
 #include <new>
 
@@ -510,9 +512,28 @@ public:
 		UINT startVertexLocation,
 		UINT startInstanceLocation)
 	{
-		if (commandList)
-			commandList->DrawInstanced(
-				vertexCountPerInstance, instanceCount, startVertexLocation, startInstanceLocation);
+		if (!commandList)
+			return;
+		std::optional<DX12Mcp::LiveCall> modCapture;
+		if (DX12IaReplacementDrawScope::IsExecuting()) {
+			if (DX12Mcp::Tracing.load(std::memory_order_relaxed)) {
+				if (const auto *st = DX12CommandListRuntime::GetStatePtrFast(commandList))
+					DX12Mcp::RecordCall(DX12Mcp::Operation::Draw, commandList, *st,
+						startVertexLocation, startInstanceLocation, vertexCountPerInstance, instanceCount, 0);
+			}
+			if (DX12Mcp::LiveCaptureId.load(std::memory_order_relaxed)) {
+				bool allowed = false;
+				if (const auto *rec = DX12Mcp::ActiveRecordingScope::Lookup(commandList, allowed)) {
+					if (const auto *st = DX12CommandListRuntime::GetStatePtrFast(commandList)) {
+						DX12InternalReplayScope modReplay;
+						modCapture.emplace(commandList, *st, *rec, DX12Mcp::Call::Draw,
+							vertexCountPerInstance, startVertexLocation, allowed);
+					}
+				}
+			}
+		}
+		commandList->DrawInstanced(
+			vertexCountPerInstance, instanceCount, startVertexLocation, startInstanceLocation);
 	}
 
 	static void STDMETHODCALLTYPE DirectDrawIndexedInstanced(
@@ -523,10 +544,34 @@ public:
 		INT baseVertexLocation,
 		UINT startInstanceLocation)
 	{
-		if (commandList)
-			commandList->DrawIndexedInstanced(
-				indexCountPerInstance, instanceCount, startIndexLocation,
-				baseVertexLocation, startInstanceLocation);
+		if (!commandList)
+			return;
+		std::optional<DX12Mcp::LiveCall> modCapture;
+		if (DX12IaReplacementDrawScope::IsExecuting()) {
+			if (DX12Mcp::Tracing.load(std::memory_order_relaxed)) {
+				if (const auto *st = DX12CommandListRuntime::GetStatePtrFast(commandList)) {
+					const auto &index = st->ia.indexBuffer;
+					const uint32_t hash = st->ia.hasIndexBuffer ?
+						DX12HashIaBufferContentView(index.BufferLocation, index.SizeInBytes, 0, index.Format, 0) : 0;
+					DX12Mcp::RecordCall(DX12Mcp::Operation::DrawIndexed, commandList, *st,
+						startIndexLocation, startInstanceLocation, indexCountPerInstance, instanceCount,
+						static_cast<UINT>(baseVertexLocation), nullptr, nullptr, hash);
+				}
+			}
+			if (DX12Mcp::LiveCaptureId.load(std::memory_order_relaxed)) {
+				bool allowed = false;
+				if (const auto *rec = DX12Mcp::ActiveRecordingScope::Lookup(commandList, allowed)) {
+					if (const auto *st = DX12CommandListRuntime::GetStatePtrFast(commandList)) {
+						DX12InternalReplayScope modReplay;
+						modCapture.emplace(commandList, *st, *rec, DX12Mcp::Call::DrawIndexed,
+							indexCountPerInstance, startIndexLocation, allowed);
+					}
+				}
+			}
+		}
+		commandList->DrawIndexedInstanced(
+			indexCountPerInstance, instanceCount, startIndexLocation,
+			baseVertexLocation, startInstanceLocation);
 	}
 
 	static void STDMETHODCALLTYPE DirectDispatch(
@@ -535,8 +580,27 @@ public:
 		UINT threadGroupCountY,
 		UINT threadGroupCountZ)
 	{
-		if (commandList)
-			commandList->Dispatch(threadGroupCountX, threadGroupCountY, threadGroupCountZ);
+		if (!commandList)
+			return;
+		std::optional<DX12Mcp::LiveCall> modCapture;
+		if (DX12IaReplacementDrawScope::IsExecuting()) {
+			if (DX12Mcp::Tracing.load(std::memory_order_relaxed)) {
+				if (const auto *st = DX12CommandListRuntime::GetStatePtrFast(commandList))
+					DX12Mcp::RecordCall(DX12Mcp::Operation::Dispatch, commandList, *st,
+						0, 0, threadGroupCountX, threadGroupCountY, threadGroupCountZ);
+			}
+			if (DX12Mcp::LiveCaptureId.load(std::memory_order_relaxed)) {
+				bool allowed = false;
+				if (const auto *rec = DX12Mcp::ActiveRecordingScope::Lookup(commandList, allowed)) {
+					if (const auto *st = DX12CommandListRuntime::GetStatePtrFast(commandList)) {
+						DX12InternalReplayScope modReplay;
+						modCapture.emplace(commandList, *st, *rec, DX12Mcp::Call::Dispatch,
+							threadGroupCountX, 0, allowed);
+					}
+				}
+			}
+		}
+		commandList->Dispatch(threadGroupCountX, threadGroupCountY, threadGroupCountZ);
 	}
 
 	static void STDMETHODCALLTYPE DirectExecuteIndirect(
@@ -942,8 +1006,10 @@ public:
 		}
 		// Use pre-hook original as callback to bypass vtable hook.
 		// Falls back to DirectDrawInstanced (hooked vtable) only if original is null.
+		const bool mcpActive = DX12Mcp::Tracing.load(std::memory_order_relaxed) ||
+			DX12Mcp::LiveCaptureId.load(std::memory_order_relaxed) != 0;
 		DX12IaReplacementExecutorCallbacks callbacks;
-		callbacks.drawInstanced = original ? reinterpret_cast<DX12IaCommandSignatures::DrawInstanced>(original) : DirectDrawInstanced;
+		callbacks.drawInstanced = (!mcpActive && original) ? reinterpret_cast<DX12IaCommandSignatures::DrawInstanced>(original) : DirectDrawInstanced;
 		callbacks.drawIndexedInstanced = DirectDrawIndexedInstanced;
 		callbacks.dispatch = DirectDispatch;
 		callbacks.setIndexBuffer = DirectSetIndexBuffer;
@@ -1023,9 +1089,11 @@ public:
 					startIndexLocation, baseVertexLocation, startInstanceLocation);
 			return;
 		}
+		const bool mcpActive = DX12Mcp::Tracing.load(std::memory_order_relaxed) ||
+			DX12Mcp::LiveCaptureId.load(std::memory_order_relaxed) != 0;
 		DX12IaReplacementExecutorCallbacks callbacks;
 		callbacks.drawInstanced = DirectDrawInstanced;
-		callbacks.drawIndexedInstanced = original ? reinterpret_cast<DX12IaCommandSignatures::DrawIndexedInstanced>(original) : DirectDrawIndexedInstanced;
+		callbacks.drawIndexedInstanced = (!mcpActive && original) ? reinterpret_cast<DX12IaCommandSignatures::DrawIndexedInstanced>(original) : DirectDrawIndexedInstanced;
 		callbacks.dispatch = DirectDispatch;
 		callbacks.setIndexBuffer = DirectSetIndexBuffer;
 		callbacks.setVertexBuffers = DirectSetVertexBuffers;

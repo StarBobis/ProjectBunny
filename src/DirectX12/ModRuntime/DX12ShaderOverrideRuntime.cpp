@@ -3971,6 +3971,12 @@ UINT64 DX12ModGetReloadGenerationFast()
 }
 
 
+UINT64 DX12ModGetShaderFixGenerationFast()
+{
+	return gShaderFixGeneration;
+}
+
+
 void DX12ModRecordGraphicsPipelineState(
 	ID3D12Device *device, ID3D12PipelineState *pipelineState,
 	const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc)
@@ -5003,7 +5009,7 @@ std::shared_ptr<const DX12BinaryPipeline> DX12ModGetReplacementPipelineState(
 	Microsoft::WRL::ComPtr<ID3D12Device> device;
 	Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
 	DX12AcquireShaderFixSnapshotLock(pipelineState);
-	const UINT64 generation = gReloadGeneration;
+	const UINT64 generation = gShaderFixGeneration;
 	const auto found = gPsoRecords.find(pipelineState);
 	if (found == gPsoRecords.end() || found->second.replacementNoopGeneration == generation) {
 		if (explicitStages && found != gPsoRecords.end())
@@ -5068,7 +5074,7 @@ std::shared_ptr<const DX12BinaryPipeline> DX12ModGetReplacementPipelineState(
 	const auto current = gPsoRecords.find(pipelineState);
 	std::shared_ptr<const DX12BinaryPipeline> result;
 	bool published = false;
-	if (current != gPsoRecords.end() && generation == gReloadGeneration) {
+	if (current != gPsoRecords.end() && generation == gShaderFixGeneration) {
 		auto &target = current->second;
 		if (target.previousReplacement == previous && !target.replacement && target.replacementNoopGeneration != generation &&
 			resolution == DX12ShaderFixResolution::Ready) {

@@ -5,9 +5,11 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
 
 struct ID3D12CommandList;
 struct ID3D12GraphicsCommandList;
+struct ID3D12PipelineState;
 struct IDXGISwapChain;
 struct ID3D12CommandQueue;
 struct ID3D12Resource;
@@ -60,6 +62,9 @@ void RecordCall(Operation operation, ID3D12GraphicsCommandList *list, const DX12
 	UINT64 offset = 0, UINT64 sourceOffset = 0, UINT64 arg0 = 0, UINT64 arg1 = 0, UINT64 arg2 = 0,
 	const void *resource = nullptr, const void *source = nullptr, uint32_t indexHash = 0,
 	bool isComputeIndirect = false);
+void RecordModDispatch(ID3D12GraphicsCommandList *list, ID3D12PipelineState *pipeline,
+	const UINT groups[3], const std::vector<const void *> &reads,
+	const std::vector<const void *> &writes);
 struct TraceFilter
 {
 	bool hasOperation = false;

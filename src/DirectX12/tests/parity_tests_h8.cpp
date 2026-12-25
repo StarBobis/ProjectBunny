@@ -3503,6 +3503,657 @@ void TestH809TextureOverrideRegionDHashTrackingParity(IDXGIFactory4 *, ID3D12Dev
 	std::printf("PASS parity-h8-09-texture-override-region-dhash-tracking\n");
 }
 
+void TestH810HuntingFrameAnalysisMcpParity(IDXGIFactory4 *, ID3D12Device *device)
+{
+	std::error_code ec;
+	const auto dir = std::filesystem::temp_directory_path() / L"projectbunny_h8_10_hunting_fa_mcp";
+	const auto sfDir = dir / L"ShaderFixes";
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(sfDir, ec);
+
+	H8GpuContext ctx(device);
+	ctx.DumpDebugMessages();
+	ctx.debugErrorCount = 0;
+
+	DX12Mcp::StopTrace();
+	DX12Mcp::LiveStop();
+
+	D3D12_HEAP_PROPERTIES uploadHeap{ D3D12_HEAP_TYPE_UPLOAD };
+	D3D12_HEAP_PROPERTIES defaultHeap{ D3D12_HEAP_TYPE_DEFAULT };
+	D3D12_HEAP_PROPERTIES readbackHeap{ D3D12_HEAP_TYPE_READBACK };
+
+	auto hex64 = [](uint64_t h) {
+		char buf[32]{};
+		std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(h));
+		return std::string(buf);
+	};
+
+	auto makeBufDesc = [](UINT64 width, D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE) {
+		D3D12_RESOURCE_DESC bd{};
+		bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+		bd.Width = width;
+		bd.Height = 1;
+		bd.DepthOrArraySize = 1;
+		bd.MipLevels = 1;
+		bd.SampleDesc.Count = 1;
+		bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+		bd.Flags = flags;
+		return bd;
+	};
+
+	auto createUploadBuf = [&](const void *data, size_t size) {
+		const auto bd = makeBufDesc((std::max<size_t>)(size, 256));
+		ComPtr<ID3D12Resource> res;
+		H8CheckHr(ctx.wrappedDevice->CreateCommittedResource(
+			&uploadHeap, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ,
+			nullptr, IID_PPV_ARGS(&res)), "H8-10 create upload buf");
+		void *p = nullptr;
+		H8CheckHr(res->Map(0, nullptr, &p), "H8-10 map upload buf");
+		std::memset(p, 0, static_cast<size_t>(bd.Width));
+		if (data && size)
+			std::memcpy(p, data, size);
+		res->Unmap(0, nullptr);
+		return res;
+	};
+
+	// --- Part 1: Hunting parity (CS Pink/Zero != Skip, PS Skip still runs [ShaderOverride*], reload_fixes #include) ---
+	{
+		// Compute pipeline writing 0x55AA1234u to root UAV u0.
+		D3D12_ROOT_PARAMETER csRp{};
+		csRp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+		csRp.Descriptor = { 0, 0 };
+		D3D12_ROOT_SIGNATURE_DESC csRsd{ 1, &csRp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+		ComPtr<ID3DBlob> csRsBlob, rsErr;
+		H8CheckHr(D3D12SerializeRootSignature(&csRsd, D3D_ROOT_SIGNATURE_VERSION_1, &csRsBlob, &rsErr), "H8-10 serialize cs RS");
+		ComPtr<ID3D12RootSignature> csRs;
+		H8CheckHr(ctx.wrappedDevice->CreateRootSignature(0, csRsBlob->GetBufferPointer(), csRsBlob->GetBufferSize(),
+			IID_PPV_ARGS(&csRs)), "H8-10 create cs RS");
+		auto csBlob = CompileH8Shader(
+			"RWByteAddressBuffer dst : register(u0);\n"
+			"[numthreads(1,1,1)] void main() { dst.Store(0, 0x55AA1234u); }\n",
+			"main", "cs_5_0");
+		D3D12_COMPUTE_PIPELINE_STATE_DESC csPd{ csRs.Get(), { csBlob->GetBufferPointer(), csBlob->GetBufferSize() } };
+		ComPtr<ID3D12PipelineState> csPso;
+		H8CheckHr(ctx.wrappedDevice->CreateComputePipelineState(&csPd, IID_PPV_ARGS(&csPso)), "H8-10 create cs PSO");
+
+		// Graphics pipeline drawing green fullscreen triangle.
+		D3D12_ROOT_SIGNATURE_DESC gfxRsd{};
+		ComPtr<ID3DBlob> gfxRsBlob;
+		H8CheckHr(D3D12SerializeRootSignature(&gfxRsd, D3D_ROOT_SIGNATURE_VERSION_1, &gfxRsBlob, &rsErr), "H8-10 serialize gfx RS");
+		ComPtr<ID3D12RootSignature> gfxRs;
+		H8CheckHr(ctx.wrappedDevice->CreateRootSignature(0, gfxRsBlob->GetBufferPointer(), gfxRsBlob->GetBufferSize(),
+			IID_PPV_ARGS(&gfxRs)), "H8-10 create gfx RS");
+		auto vsBlob = CompileH8Shader(
+			"float4 main(uint vid : SV_VertexID) : SV_Position {\n"
+			"  float2 p[3] = { float2(-1, -1), float2(-1, 3), float2(3, -1) };\n"
+			"  return float4(p[vid % 3], 0, 1);\n"
+			"}\n", "main", "vs_5_0");
+		auto psBlob = CompileH8Shader(
+			"float4 main() : SV_Target { return float4(0.0, 1.0, 0.0, 1.0); }\n", "main", "ps_5_0");
+		D3D12_GRAPHICS_PIPELINE_STATE_DESC gfxPd{};
+		gfxPd.pRootSignature = gfxRs.Get();
+		gfxPd.VS = { vsBlob->GetBufferPointer(), vsBlob->GetBufferSize() };
+		gfxPd.PS = { psBlob->GetBufferPointer(), psBlob->GetBufferSize() };
+		gfxPd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+		gfxPd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+		gfxPd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+		gfxPd.SampleMask = UINT_MAX;
+		gfxPd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+		gfxPd.NumRenderTargets = 1;
+		gfxPd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+		gfxPd.SampleDesc.Count = 1;
+		ComPtr<ID3D12PipelineState> gfxPso;
+		H8CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&gfxPd, IID_PPV_ARGS(&gfxPso)), "H8-10 create gfx PSO");
+
+		DX12PsoShaderInfo gfxInfo{}, csInfo{};
+		H8Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(gfxPso.Get()), &gfxInfo) && gfxInfo.hasPS,
+			"H8-10 gfx PS hash");
+		H8Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(csPso.Get()), &csInfo) && csInfo.hasCS,
+			"H8-10 CS hash");
+
+		// Write an unobserved ShaderFix with #include "h810_inc.hlsl" to verify reload_fixes ID3DInclude!
+		WriteH8TextFile(sfDir / L"h810_inc.hlsl", "float4 HelperColor() { return float4(0.1, 0.2, 0.3, 1.0); }\n");
+		WriteH8TextFile(sfDir / L"0123456789abcdef-ps_replace.txt",
+			"#include \"h810_inc.hlsl\"\n"
+			"float4 main() : SV_Target { return HelperColor(); }\n");
+
+		const auto huntIni = dir / L"hunt_h810.ini";
+		{
+			std::ostringstream ini;
+			ini << "[Rendering]\noverride_directory = " << sfDir.string() << "\n"
+				<< "[Hunting]\nhunting = 1\nmarking_mode = skip\n"
+				<< "[Constants]\nglobal $skip_pre = 0\nglobal $skip_post = 0\n"
+				<< "[ShaderOverrideSkipCheck]\n"
+				<< "hash = " << hex64(gfxInfo.ps) << "\n"
+				<< "$skip_pre = 77\n"
+				<< "post $skip_post = 88\n"
+				<< "draw = 3, 0\n";
+			WriteH8TextFile(huntIni, ini.str());
+		}
+		LoadH8Ini(huntIni, "H8-10 load hunt_h810.ini");
+		H8Require(DX12ModReloadShaderFixesOnly(true),
+			"H8-10 reload_fixes compiled unobserved HLSL with #include via ID3DInclude");
+
+		const auto uavBd = makeBufDesc(256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+		ComPtr<ID3D12Resource> csOut;
+		H8CheckHr(ctx.wrappedDevice->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &uavBd,
+			D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&csOut)), "H8-10 create csOut");
+		const uint32_t sentinel = 0x11111111u;
+		auto zeroUp = createUploadBuf(&sentinel, sizeof(sentinel));
+		ComPtr<ID3D12Resource> rbBuf;
+		const auto rbBd = makeBufDesc(2048);
+		H8CheckHr(ctx.wrappedDevice->CreateCommittedResource(&readbackHeap, D3D12_HEAP_FLAG_NONE, &rbBd,
+			D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rbBuf)), "H8-10 create rbBuf");
+
+		auto rt = CreateH8Texture2D(ctx.wrappedDevice.Get(), 4, 4, DXGI_FORMAT_R8G8B8A8_UNORM,
+			D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+		D3D12_DESCRIPTOR_HEAP_DESC rtvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+		ComPtr<ID3D12DescriptorHeap> rtvHeap;
+		H8CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHd, IID_PPV_ARGS(&rtvHeap)), "H8-10 RTV heap");
+		const auto rtvH = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+		ctx.wrappedDevice->CreateRenderTargetView(rt.Get(), nullptr, rtvH);
+
+		auto runCsAndDraw = [&]() -> std::pair<uint32_t, std::array<uint8_t, 4>> {
+			ctx.Reset();
+			D3D12_RESOURCE_BARRIER b{};
+			b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+			b.Transition = { csOut.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST };
+			ctx.list->ResourceBarrier(1, &b);
+			ctx.list->CopyBufferRegion(csOut.Get(), 0, zeroUp.Get(), 0, 4);
+			b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+			b.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+			ctx.list->ResourceBarrier(1, &b);
+
+			ctx.list->SetComputeRootSignature(csRs.Get());
+			ctx.list->SetPipelineState(csPso.Get());
+			ctx.list->SetComputeRootUnorderedAccessView(0, csOut->GetGPUVirtualAddress());
+			ctx.list->Dispatch(1, 1, 1);
+
+			const float redClear[4] = { 1.0f, 0.0f, 0.0f, 1.0f };
+			D3D12_VIEWPORT vp{ 0.0f, 0.0f, 4.0f, 4.0f, 0.0f, 1.0f };
+			D3D12_RECT sc{ 0, 0, 4, 4 };
+			ctx.list->ClearRenderTargetView(rtvH, redClear, 0, nullptr);
+			ctx.list->OMSetRenderTargets(1, &rtvH, FALSE, nullptr);
+			ctx.list->RSSetViewports(1, &vp);
+			ctx.list->RSSetScissorRects(1, &sc);
+			ctx.list->SetGraphicsRootSignature(gfxRs.Get());
+			ctx.list->SetPipelineState(gfxPso.Get());
+			ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+			ctx.list->DrawInstanced(3, 1, 0, 0);
+
+			D3D12_RESOURCE_BARRIER rbBarriers[2]{};
+			rbBarriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+			rbBarriers[0].Transition = { csOut.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE };
+			rbBarriers[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+			rbBarriers[1].Transition = { rt.Get(), 0, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE };
+			ctx.list->ResourceBarrier(2, rbBarriers);
+			ctx.list->CopyBufferRegion(rbBuf.Get(), 0, csOut.Get(), 0, 4);
+			D3D12_TEXTURE_COPY_LOCATION rtSrc{ rt.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, { 0 } };
+			D3D12_TEXTURE_COPY_LOCATION rbDst{ rbBuf.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {} };
+			rbDst.PlacedFootprint.Offset = 512;
+			rbDst.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, 4, 4, 1, 256 };
+			ctx.list->CopyTextureRegion(&rbDst, 0, 0, 0, &rtSrc, nullptr);
+			std::swap(rbBarriers[0].Transition.StateBefore, rbBarriers[0].Transition.StateAfter);
+			std::swap(rbBarriers[1].Transition.StateBefore, rbBarriers[1].Transition.StateAfter);
+			ctx.list->ResourceBarrier(2, rbBarriers);
+			ctx.ExecuteAndWait();
+			DX12HuntOnPresent();
+
+			uint8_t *p = nullptr;
+			D3D12_RANGE r{ 0, 1024 };
+			H8CheckHr(rbBuf->Map(0, &r, reinterpret_cast<void **>(&p)), "H8-10 map rb");
+			uint32_t csWord = 0;
+			std::memcpy(&csWord, p, 4);
+			std::array<uint8_t, 4> px{ p[512], p[513], p[514], p[515] };
+			D3D12_RANGE nw{ 0, 0 };
+			rbBuf->Unmap(0, &nw);
+			return { csWord, px };
+		};
+
+		DX12HuntResetSelection();
+		DX12HuntApplyConfiguration(HUNTING_MODE_ENABLED, -1, false, false, 1.0f, DX12HuntMarkingMode::Skip);
+		DX12HotPathState::Update();
+		DX12HuntNextCS();
+		DX12HuntNextPS();
+		runCsAndDraw(); // populate & select CS + PS
+
+		// Under Skip: CS is skipped (sentinel stays 0x11111111u), draw & replacement draw are skipped (red clear),
+		// YET [ShaderOverrideSkipCheck] pre & post variables STILL ran!
+		MigotoCommandVmUtils::SetGlobal(L"$skip_pre", 0.0);
+		MigotoCommandVmUtils::SetGlobal(L"$skip_post", 0.0);
+		DX12HuntSetMarkingMode(DX12HuntMarkingMode::Skip);
+		auto [csSkip, pxSkip] = runCsAndDraw();
+		H8Require(csSkip == sentinel, "H8-10 marking_mode=skip suppressed selected CS dispatch");
+		H8Require(pxSkip[0] == 255 && pxSkip[1] == 0 && pxSkip[2] == 0,
+			"H8-10 marking_mode=skip suppressed both original and replacement draws");
+		H8Require(std::fabs(MigotoCommandVmUtils::LookupVariable({}, L"$skip_pre") - 77.0) < 0.01 &&
+			std::fabs(MigotoCommandVmUtils::LookupVariable({}, L"$skip_post") - 88.0) < 0.01,
+			"H8-10 marking_mode=skip still executed [ShaderOverride*] pre & post command lists");
+
+		// Under Pink and Zero: selected CS MUST run normally (DX11 parity: only Skip suppresses CS)!
+		DX12HuntSetMarkingMode(DX12HuntMarkingMode::Pink);
+		auto [csPink, pxPink] = runCsAndDraw();
+		H8Require(csPink == 0x55AA1234u, "H8-10 marking_mode=pink did NOT skip selected CS (DX11 parity)");
+		H8Require(pxPink[0] == 255 && pxPink[1] == 0 && pxPink[2] == 255,
+			"H8-10 marking_mode=pink still rendered selected PS bright pink");
+
+		DX12HuntSetMarkingMode(DX12HuntMarkingMode::Zero);
+		auto [csZero, pxZero] = runCsAndDraw();
+		H8Require(csZero == 0x55AA1234u, "H8-10 marking_mode=zero did NOT skip selected CS (DX11 parity)");
+		H8Require(pxZero[0] == 0 && pxZero[1] == 0 && pxZero[2] == 0 && pxZero[3] == 0,
+			"H8-10 marking_mode=zero still rendered selected PS zero");
+
+		DX12HuntResetSelection();
+		DX12HuntApplyConfiguration(HUNTING_MODE_DISABLED, -1, false, false, 1.0f, DX12HuntMarkingMode::Skip);
+		DX12HotPathState::Update();
+	}
+
+	// --- Part 2: Frame Analysis F8 parity (whitespace + deferred_ctx_*, hold notice, t120 IniParams skip, deduped dump_on_unmap) ---
+	{
+		std::wstring unknownOpts;
+		const unsigned parsed = DX12AnalysisOptions::Parse(
+			L"\tdump_tex\tdeferred_ctx_immediate\r\ndeferred_ctx_accurate\tshare_dupes  buf\t", &unknownOpts);
+		H8Require(unknownOpts.empty(), "H8-10 Parse accepts tab/newline separators and deferred_ctx_immediate/accurate without warnings");
+		H8Require((parsed & DX12AnalysisOptions::Srv) != 0 &&
+			(parsed & DX12AnalysisOptions::DeferredCtxImmediate) != 0 &&
+			(parsed & DX12AnalysisOptions::DeferredCtxAccurate) != 0 &&
+			(parsed & DX12AnalysisOptions::ShareDeduped) != 0 &&
+			(parsed & DX12AnalysisOptions::Binary) != 0,
+			"H8-10 Parse set all expected FrameAnalysis option flags");
+
+		// Hold mode end notice + deduped dump_on_unmap
+		const auto faHoldDir = dir / L"fa_hold_dedupe";
+		H8Require(DX12FrameAnalysisState::BeginAtDirectoryForAudit(faHoldDir.c_str()), "H8-10 begin FA hold dir");
+		DX12FrameAnalysis::RequestCapture();
+		DX12FrameAnalysis::BeginCapture();
+		DX12FrameAnalysisState::SetHoldMode(true);
+		DX12FrameAnalysisState::SetAnalyseFrameHeld(true);
+		const uint32_t unmapData[4] = { 10, 20, 30, 40 };
+		H8Require(DX12FrameAnalysis::WriteImmediateUpdateBuffer(L"unmap", reinterpret_cast<const void *>(0x1000),
+				unmapData, sizeof(unmapData), DX12AnalysisOptions::Binary | DX12AnalysisOptions::ShareDeduped),
+			"H8-10 first deduped dump_on_unmap succeeded");
+		H8Require(DX12FrameAnalysis::WriteImmediateUpdateBuffer(L"unmap", reinterpret_cast<const void *>(0x2000),
+				unmapData, sizeof(unmapData), DX12AnalysisOptions::Binary | DX12AnalysisOptions::ShareDeduped),
+			"H8-10 second identical deduped dump_on_unmap succeeded");
+		// Frame 1 ends while held -> increments to frame 2, returns 0.
+		H8Require(DX12FrameAnalysis::EndCapture() == 0 && DX12FrameAnalysisState::CurrentFrameNumber() == 2,
+			"H8-10 hold mode advances frame 1 -> 2 while key held");
+		DX12FrameAnalysisState::SetAnalyseFrameHeld(false);
+		DX12OverlayStatusState::ClearNotices();
+		const UINT64 endedSession = DX12FrameAnalysis::EndCapture();
+		H8Require(endedSession != 0, "H8-10 hold mode ended when key released");
+		const auto infoNotices = DX12OverlayStatusState::GetOverlayNoticeMessages(DX12OverlayNoticeSeverity::Info);
+		const bool foundHoldNotice = std::any_of(infoNotices.begin(), infoNotices.end(), [](const std::wstring &s) {
+			return s.find(L"Frame analysis hold mode ended after 2 complete frames") != std::wstring::npos;
+		});
+		H8Require(foundHoldNotice,
+			"H8-10 hold mode end emitted 'Frame analysis hold mode ended after 2 complete frames' notice");
+		DX12FrameAnalysis::End(endedSession);
+
+		size_t dedupedCount = 0, unmapLinkCount = 0;
+		for (const auto &entry : std::filesystem::directory_iterator(dir / L"FrameAnalysisDeduped", ec)) {
+			if (entry.is_regular_file() && entry.path().extension() == L".buf")
+				++dedupedCount;
+		}
+		for (const auto &entry : std::filesystem::directory_iterator(faHoldDir, ec)) {
+			const auto fn = entry.path().filename().wstring();
+			if (entry.is_regular_file() && fn.find(L"unmap-") != std::wstring::npos && fn.ends_with(L".buf"))
+				++unmapLinkCount;
+		}
+		H8Require(dedupedCount == 1 && unmapLinkCount == 2,
+			"H8-10 share_dupes deduplicated two identical unmap dumps into 1 FrameAnalysisDeduped/.buf + 2 root links");
+	}
+
+	// --- Part 3: MCP functional fixes (TEXTURE_DHASH static texture, indexed_range validation, stage=ps disambiguation,
+	//             real mod-injected draw source=mod, TRACE_ARM shader= + TRACE_CHAIN lineage + ClearColor resource) ---
+	{
+		// Validation: indexed_range=1 rejected for non-ib / non-draw_indexed
+		const std::string badIdxRange = DX12Mcp::DispatchForAudit(
+			"LIVE_ARM\tdraw_indexed\tvb\t0\t0\t1\t5\tbefore\t0\t16\t0\t0\t0\t0\t1\t0");
+		H8Require(badIdxRange.find("\"error\":") != std::string::npos,
+			"H8-10 LIVE_ARM rejected indexed_range=1 on non-IB binding");
+
+		// Root sig: param 0 = VS CBV b0, param 1 = PS CBV b0, param 2 = PS SRV table t0 (static tex) + t120 (IniParams test)
+		D3D12_DESCRIPTOR_RANGE srvRanges[2]{};
+		srvRanges[0] = { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0 };
+		srvRanges[1] = { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 120, 0, 1 };
+		D3D12_ROOT_PARAMETER rps[3]{};
+		rps[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+		rps[0].Descriptor = { 0, 0 };
+		rps[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
+		rps[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+		rps[1].Descriptor = { 0, 0 };
+		rps[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+		rps[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+		rps[2].DescriptorTable = { 2, srvRanges };
+		rps[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+		D3D12_ROOT_SIGNATURE_DESC rsd{ 3, rps, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT };
+		ComPtr<ID3DBlob> rsBlob, rsErr;
+		H8CheckHr(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, &rsErr), "H8-10 serialize mcp RS");
+		ComPtr<ID3D12RootSignature> mcpRs;
+		H8CheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(),
+			IID_PPV_ARGS(&mcpRs)), "H8-10 create mcp RS");
+
+		auto vsMcp = CompileH8Shader(
+			"cbuffer VsCb : register(b0) { float4 scale; };\n"
+			"struct VSIn { float4 pos : POSITION; };\n"
+			"float4 main(VSIn i) : SV_Position { return i.pos * (scale.x > 0 ? 1.0 : 1.0); }\n",
+			"main", "vs_5_0");
+		auto psMcp = CompileH8Shader(
+			"cbuffer PsCb : register(b0) { float4 tint; };\n"
+			"Texture2D<float4> tex0 : register(t0);\n"
+			"Texture1D<float4> iniP : register(t120);\n"
+			"float4 main() : SV_Target { return tex0.Load(int3(0,0,0)) + tint * 0.001 + iniP.Load(int2(0,0)) * 0.001; }\n",
+			"main", "ps_5_0");
+		D3D12_INPUT_ELEMENT_DESC ie{ "POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 };
+		D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+		pd.pRootSignature = mcpRs.Get();
+		pd.VS = { vsMcp->GetBufferPointer(), vsMcp->GetBufferSize() };
+		pd.PS = { psMcp->GetBufferPointer(), psMcp->GetBufferSize() };
+		pd.InputLayout = { &ie, 1 };
+		pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+		pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+		pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+		pd.SampleMask = UINT_MAX;
+		pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+		pd.NumRenderTargets = 1;
+		pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+		pd.SampleDesc.Count = 1;
+		ComPtr<ID3D12PipelineState> mcpPso;
+		H8CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&mcpPso)), "H8-10 create mcp PSO");
+		DX12PsoShaderInfo mcpInfo{};
+		H8Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(mcpPso.Get()), &mcpInfo) && mcpInfo.hasPS,
+			"H8-10 mcp PS hash");
+
+		// Static default-heap 16x16 Texture2D uploaded & transitioned to PIXEL_SHADER_RESOURCE on CL #1 (BEFORE LIVE_ARM!)
+		auto staticTex = CreateH8Texture2D(ctx.wrappedDevice.Get(), 16, 16, DXGI_FORMAT_R8G8B8A8_UNORM,
+			D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+		std::vector<uint8_t> texBytes(16 * 256, 0);
+		for (UINT y = 0; y < 16; ++y) {
+			for (UINT x = 0; x < 16; ++x) {
+				uint8_t *px = texBytes.data() + y * 256 + x * 4;
+				px[0] = static_cast<uint8_t>(x * 16);
+				px[1] = static_cast<uint8_t>(y * 16);
+				px[2] = static_cast<uint8_t>((x + y) * 8);
+				px[3] = 255;
+			}
+		}
+		auto texUp = createUploadBuf(texBytes.data(), texBytes.size());
+		// 1D texture bound at t120 to verify F8 skips IniParams slot t120!
+		D3D12_RESOURCE_DESC t120Desc{};
+		t120Desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE1D;
+		t120Desc.Width = 4;
+		t120Desc.Height = 1;
+		t120Desc.DepthOrArraySize = 1;
+		t120Desc.MipLevels = 1;
+		t120Desc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+		t120Desc.SampleDesc.Count = 1;
+		ComPtr<ID3D12Resource> t120Tex;
+		H8CheckHr(ctx.wrappedDevice->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &t120Desc,
+			D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&t120Tex)), "H8-10 create t120 tex");
+
+		ctx.Reset();
+		D3D12_TEXTURE_COPY_LOCATION dLoc{ staticTex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, { 0 } };
+		D3D12_TEXTURE_COPY_LOCATION sLoc{ texUp.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {} };
+		sLoc.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, 16, 16, 1, 256 };
+		ctx.list->CopyTextureRegion(&dLoc, 0, 0, 0, &sLoc, nullptr);
+		D3D12_RESOURCE_BARRIER toPsr{};
+		toPsr.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		toPsr.Transition = { staticTex.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE };
+		ctx.list->ResourceBarrier(1, &toPsr);
+		ctx.ExecuteAndWait();
+
+		D3D12_DESCRIPTOR_HEAP_DESC srvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+		ComPtr<ID3D12DescriptorHeap> srvHeap;
+		H8CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&srvHd, IID_PPV_ARGS(&srvHeap)), "H8-10 SRV heap");
+		const UINT srvInc = ctx.wrappedDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+		const auto srvCpu0 = srvHeap->GetCPUDescriptorHandleForHeapStart();
+		const D3D12_CPU_DESCRIPTOR_HANDLE srvCpu1{ srvCpu0.ptr + srvInc };
+		ctx.wrappedDevice->CreateShaderResourceView(staticTex.Get(), nullptr, srvCpu0);
+		ctx.wrappedDevice->CreateShaderResourceView(t120Tex.Get(), nullptr, srvCpu1);
+
+		const uint32_t vsCbVal[4] = { 0x11111111u, 1u, 2u, 3u };
+		const uint32_t psCbVal[4] = { 0x22222222u, 4u, 5u, 6u };
+		auto vsCb = createUploadBuf(vsCbVal, sizeof(vsCbVal));
+		auto psCb = createUploadBuf(psCbVal, sizeof(psCbVal));
+
+		const float verts[12] = { -1.f, -1.f, 0.f, 1.f, -1.f, 3.f, 0.f, 1.f, 3.f, -1.f, 0.f, 1.f };
+		auto vbUp = createUploadBuf(verts, sizeof(verts));
+		ComPtr<ID3D12Resource> vbDef;
+		const auto vbDefBd = makeBufDesc(64, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+		H8CheckHr(ctx.wrappedDevice->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &vbDefBd,
+			D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&vbDef)), "H8-10 create vbDef");
+		const uint16_t indices[6] = { 0, 1, 2, 0, 1, 2 };
+		auto ibBuf = createUploadBuf(indices, sizeof(indices));
+		D3D12_VERTEX_BUFFER_VIEW vbv{ vbDef->GetGPUVirtualAddress(), sizeof(verts), 16 };
+		D3D12_INDEX_BUFFER_VIEW ibv{ ibBuf->GetGPUVirtualAddress(), sizeof(indices), DXGI_FORMAT_R16_UINT };
+
+		auto rt = CreateH8Texture2D(ctx.wrappedDevice.Get(), 8, 8, DXGI_FORMAT_R8G8B8A8_UNORM,
+			D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+		D3D12_DESCRIPTOR_HEAP_DESC rtvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+		ComPtr<ID3D12DescriptorHeap> rtvHeap;
+		H8CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHd, IID_PPV_ARGS(&rtvHeap)), "H8-10 mcp RTV heap");
+		const auto rtvH = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+		ctx.wrappedDevice->CreateRenderTargetView(rt.Get(), nullptr, rtvH);
+
+		// Seed vbDef once before MCP tests
+		ctx.Reset();
+		ctx.list->CopyBufferRegion(vbDef.Get(), 0, vbUp.Get(), 0, sizeof(verts));
+		ctx.ExecuteAndWait();
+
+		auto runMcpDraw = [&](UINT idxCount) {
+			ctx.Reset();
+			const float clr[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+			D3D12_VIEWPORT vp{ 0.0f, 0.0f, 8.0f, 8.0f, 0.0f, 1.0f };
+			D3D12_RECT sc{ 0, 0, 8, 8 };
+			ID3D12DescriptorHeap *heaps[] = { srvHeap.Get() };
+			ctx.list->ClearRenderTargetView(rtvH, clr, 0, nullptr);
+			ctx.list->OMSetRenderTargets(1, &rtvH, FALSE, nullptr);
+			ctx.list->RSSetViewports(1, &vp);
+			ctx.list->RSSetScissorRects(1, &sc);
+			ctx.list->SetDescriptorHeaps(1, heaps);
+			ctx.list->SetGraphicsRootSignature(mcpRs.Get());
+			ctx.list->SetGraphicsRootConstantBufferView(0, vsCb->GetGPUVirtualAddress());
+			ctx.list->SetGraphicsRootConstantBufferView(1, psCb->GetGPUVirtualAddress());
+			ctx.list->SetGraphicsRootDescriptorTable(2, srvHeap->GetGPUDescriptorHandleForHeapStart());
+			ctx.list->SetPipelineState(mcpPso.Get());
+			ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+			ctx.list->IASetVertexBuffers(0, 1, &vbv);
+			ctx.list->IASetIndexBuffer(&ibv);
+			ctx.list->DrawIndexedInstanced(idxCount, 1, 0, 0, 0);
+			ctx.ExecuteAndWait();
+			DX12ReadbackPublishReady();
+		};
+
+		// 3a. TEXTURE_DHASH on static default-heap texture uploaded on an earlier CL (NOT transitioned in this CL!)
+		{
+			const std::string arm = DX12Mcp::DispatchForAudit("TEXTURE_DHASH\tdraw_indexed\t0\t0\t1\t5\t0\t16");
+			const size_t idPos = arm.find("\"capture_id\":");
+			H8Require(idPos != std::string::npos, "H8-10 TEXTURE_DHASH armed");
+			const UINT64 capId = std::strtoull(arm.c_str() + idPos + 13, nullptr, 10);
+			runMcpDraw(3);
+			const std::string st = DX12Mcp::DispatchForAudit("LIVE_STATUS\t" + std::to_string(capId));
+			H8Require(st.find("\"state\":\"ready\"") != std::string::npos &&
+				st.find("\"dhash\":null") == std::string::npos &&
+				st.find("source_state_unobserved") == std::string::npos,
+				"H8-10 TEXTURE_DHASH on static default-heap texture succeeded without source_state_unobserved");
+		}
+
+		// 3b. LIVE_ARM stage=ps disambiguates VS b0 vs PS b0!
+		{
+			const std::string armPs = DX12Mcp::DispatchForAudit(
+				"LIVE_ARM\tdraw_indexed\tcbv\t0\t0\t1\t5\tbefore\t0\t16\t0\t0\t0\t0\t0\t0\tstage=ps");
+			const size_t idPos = armPs.find("\"capture_id\":");
+			H8Require(idPos != std::string::npos, "H8-10 LIVE_ARM stage=ps armed");
+			const UINT64 capId = std::strtoull(armPs.c_str() + idPos + 13, nullptr, 10);
+			runMcpDraw(3);
+			const std::string st = DX12Mcp::DispatchForAudit("LIVE_STATUS\t" + std::to_string(capId));
+			H8Require(st.find("\"state\":\"ready\"") != std::string::npos, "H8-10 LIVE_ARM stage=ps resolved PS b0 cleanly");
+			const std::string bytes = DX12Mcp::DispatchForAudit("LIVE_BYTES\t" + std::to_string(capId) + "\t0\t0\t4");
+			uint32_t capturedWord = 0;
+			H8Require(bytes.size() == 5 && bytes[0] == 'B', "H8-10 LIVE_BYTES returned 4 bytes for PS b0");
+			std::memcpy(&capturedWord, bytes.data() + 1, 4);
+			H8Require(capturedWord == 0x22222222u, "H8-10 LIVE_ARM stage=ps captured exact PS b0 payload (0x22222222)");
+		}
+
+		// 3c. Real mod-injected draw (`drawindexed = 6, 0, 0` in [ShaderOverride*]) captured by LIVE_ARM source=mod!
+		{
+			const auto modDrawIni = dir / L"mod_draw_h810.ini";
+			{
+				std::ostringstream ini;
+				ini << "[ShaderOverrideModDraw]\n"
+					<< "hash = " << hex64(mcpInfo.ps) << "\n"
+					<< "handling = skip\n"
+					<< "drawindexed = 6, 0, 0\n";
+				WriteH8TextFile(modDrawIni, ini.str());
+			}
+			LoadH8Ini(modDrawIni, "H8-10 load mod_draw_h810.ini");
+			DX12HotPathState::Update();
+
+			const std::string armMod = DX12Mcp::DispatchForAudit(
+				"LIVE_ARM\tdraw_indexed\tdraw\t0\t0\t1\t5\tbefore\t0\t0\t0\t0\t0\t0\t0\t0\tsource=mod");
+			const size_t idPos = armMod.find("\"capture_id\":");
+			H8Require(idPos != std::string::npos, "H8-10 LIVE_ARM source=mod armed for real mod draw");
+			const UINT64 capId = std::strtoull(armMod.c_str() + idPos + 13, nullptr, 10);
+			runMcpDraw(3); // game draws 3, mod skips & injects drawindexed=6!
+			const std::string st = DX12Mcp::DispatchForAudit("LIVE_STATUS\t" + std::to_string(capId));
+			H8Require(st.find("\"state\":\"ready\"") != std::string::npos &&
+				st.find("\"source\":\"mod\"") != std::string::npos &&
+				st.find("\"count\":6,") != std::string::npos,
+				"H8-10 LIVE_ARM source=mod captured real mod-injected drawindexed=6 without test replay scope");
+
+			const auto emptyIni = dir / L"empty_h810.ini";
+			WriteH8TextFile(emptyIni, "[Constants]\n");
+			LoadH8Ini(emptyIni, "H8-10 reload empty ini");
+			DX12HotPathState::Update();
+		}
+
+		// 3d. TRACE_ARM shader=<psHash> keeps TRACE_LIST strictly filtered AND TRACE_CHAIN recovers upstream CopyBuffer!
+		//     Also verifies ClearColor records the real RT resource pointer!
+		{
+			const std::string psHex = hex64(mcpInfo.ps);
+			const std::string arm = DX12Mcp::DispatchForAudit("TRACE_ARM\t2\t0\t0\tshader=" + psHex);
+			const size_t tidPos = arm.find("\"trace_id\":");
+			H8Require(tidPos != std::string::npos, "H8-10 TRACE_ARM shader=<ps> armed");
+			const UINT64 tid = std::strtoull(arm.c_str() + tidPos + 11, nullptr, 10);
+
+			ctx.Reset();
+			ctx.list->CopyBufferRegion(vbDef.Get(), 0, vbUp.Get(), 0, sizeof(verts));
+			D3D12_RESOURCE_BARRIER bVb{};
+			bVb.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+			bVb.Transition = { vbDef.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER };
+			ctx.list->ResourceBarrier(1, &bVb);
+			const float clr[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+			D3D12_VIEWPORT vp{ 0.0f, 0.0f, 8.0f, 8.0f, 0.0f, 1.0f };
+			D3D12_RECT sc{ 0, 0, 8, 8 };
+			ID3D12DescriptorHeap *heaps[] = { srvHeap.Get() };
+			ctx.list->ClearRenderTargetView(rtvH, clr, 0, nullptr);
+			ctx.list->OMSetRenderTargets(1, &rtvH, FALSE, nullptr);
+			ctx.list->RSSetViewports(1, &vp);
+			ctx.list->RSSetScissorRects(1, &sc);
+			ctx.list->SetDescriptorHeaps(1, heaps);
+			ctx.list->SetGraphicsRootSignature(mcpRs.Get());
+			ctx.list->SetGraphicsRootConstantBufferView(0, vsCb->GetGPUVirtualAddress());
+			ctx.list->SetGraphicsRootConstantBufferView(1, psCb->GetGPUVirtualAddress());
+			ctx.list->SetGraphicsRootDescriptorTable(2, srvHeap->GetGPUDescriptorHandleForHeapStart());
+			ctx.list->SetPipelineState(mcpPso.Get());
+			ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+			ctx.list->IASetVertexBuffers(0, 1, &vbv);
+			ctx.list->IASetIndexBuffer(&ibv);
+			ctx.list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+			ctx.ExecuteAndWait();
+			DX12Mcp::DispatchForAudit("TRACE_CANCEL");
+
+			const std::string list = DX12Mcp::DispatchForAudit("TRACE_LIST\t" + std::to_string(tid) + "\t0");
+			H8Require(list.find("\"kind\":\"draw_indexed\"") != std::string::npos &&
+				list.find("\"kind\":\"copy_buffer\"") == std::string::npos,
+				"H8-10 TRACE_LIST remains strictly filtered to matching PS draw_indexed");
+			// Find the submitted draw_indexed event ID
+			unsigned drawEvId = 0;
+			size_t scan = 0;
+			while ((scan = list.find("{\"event\":", scan)) != std::string::npos) {
+				const size_t next = list.find("{\"event\":", scan + 1);
+				const std::string seg = list.substr(scan, next == std::string::npos ? std::string::npos : next - scan);
+				if (seg.find("\"kind\":\"draw_indexed\"") != std::string::npos &&
+					seg.find("\"submission\":0,") == std::string::npos) {
+					drawEvId = static_cast<unsigned>(std::strtoul(seg.c_str() + 9, nullptr, 10));
+				}
+				scan += 9;
+			}
+			H8Require(drawEvId > 0, "H8-10 found submitted draw_indexed anchor event");
+			const std::string chain = DX12Mcp::DispatchForAudit(
+				"TRACE_CHAIN\t" + std::to_string(tid) + "\t" + std::to_string(drawEvId));
+			H8Require(chain.find("\"kind\":\"copy_buffer\"") != std::string::npos &&
+				chain.find("\"edges\":[") != std::string::npos &&
+				chain.find("\"to\":" + std::to_string(drawEvId)) != std::string::npos,
+				"H8-10 TRACE_CHAIN recovered filtered-out upstream CopyBuffer producer across TRACE_ARM shader=");
+
+			// Also verify unfiltered TRACE_ARM records real non-null RT pointer on clear_color!
+			const std::string armAll = DX12Mcp::DispatchForAudit("TRACE_ARM\t2\t0\t0");
+			const size_t tidAllPos = armAll.find("\"trace_id\":");
+			H8Require(tidAllPos != std::string::npos, "H8-10 unfiltered TRACE_ARM armed");
+			const UINT64 tidAll = std::strtoull(armAll.c_str() + tidAllPos + 11, nullptr, 10);
+			runMcpDraw(3);
+			DX12Mcp::DispatchForAudit("TRACE_CANCEL");
+			const std::string listAll = DX12Mcp::DispatchForAudit("TRACE_LIST\t" + std::to_string(tidAll) + "\t0");
+			const std::string rtPtrJson = DX12Mcp::Pointer(DX12WrapperRuntimeUtils::UnwrapResource(rt.Get()));
+			H8Require(listAll.find("\"kind\":\"clear_color\"") != std::string::npos &&
+				listAll.find("\"resource\":" + rtPtrJson) != std::string::npos,
+				"H8-10 ClearRenderTargetView recorded real RT resource pointer in MCP trace");
+		}
+
+		// 3e. F8 SRV dump skips IniParams t120 while dumping game t0!
+		{
+			const auto faSrvDir = dir / L"fa_t120_skip";
+			const auto faIni = dir / L"fa_t120.ini";
+			WriteH8TextFile(faIni,
+				"[Hunting]\nhunting = 1\nanalyse_options = dump_tex dds\n");
+			LoadH8Ini(faIni, "H8-10 load fa_t120.ini");
+			DX12HotPathState::Update();
+			H8Require(DX12FrameAnalysisState::BeginAtDirectoryForAudit(faSrvDir.c_str()), "H8-10 begin FA t120 dir");
+			DX12FrameAnalysis::RequestCapture();
+			DX12FrameAnalysis::BeginCapture();
+			DX12BindingTracker::BeginFrame();
+			DX12CaptureLedger::BeginCapture(static_cast<UINT64>(DX12RuntimeState::GetPresentCount()));
+			DX12CommandListRuntime::BumpTrackingGeneration();
+			DX12HotPathState::Update();
+
+			runMcpDraw(3);
+
+			DX12BindingTracker::DrainPendingEvents("H810T120");
+			const UINT64 faSess = DX12FrameAnalysis::EndCapture();
+			H8Require(faSess != 0, "H8-10 end FA t120 capture");
+			DX12CaptureLedger::EndCapture(DX12CaptureLedger::LastCaptureSessionId(), faSess);
+			DX12DumpFrameAnalysis(faSess);
+			DX12CaptureLedger::Clear();
+			DX12FrameAnalysis::End(faSess);
+
+			bool sawT0 = false, sawT120 = false;
+			for (const auto &entry : std::filesystem::directory_iterator(faSrvDir, ec)) {
+				const auto fn = Bunny::IniDocumentText::ToLower(entry.path().filename().wstring());
+				if (fn.find(L"ps-t0") != std::wstring::npos || fn.find(L"all-t0") != std::wstring::npos)
+					sawT0 = true;
+				if (fn.find(L"-t120") != std::wstring::npos)
+					sawT120 = true;
+			}
+			H8Require(sawT0 && !sawT120,
+				"H8-10 F8 SRV dump dumped game t0 and skipped internal IniParams slot t120");
+		}
+	}
+
+	DX12Mcp::StopTrace();
+	DX12Mcp::LiveStop();
+	ctx.DumpDebugMessages();
+	H8Require(ctx.debugErrorCount == 0, "H8-10 WARP test had 0 D3D12 Debug Layer errors");
+
+	const auto emptyIni = dir / L"empty.ini";
+	WriteH8TextFile(emptyIni, "[Constants]\n");
+	LoadH8Ini(emptyIni, "H8-10 reload empty ini");
+	DX12HotPathState::Update();
+	std::filesystem::remove_all(dir, ec);
+	std::printf("PASS parity-h8-10-hunting-frame-analysis-mcp\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH8AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -3541,6 +4192,10 @@ bool RunDx12ParityH8AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h8-09-texture-override-region-dhash-tracking") == 0) {
 		TestH809TextureOverrideRegionDHashTrackingParity(factory, device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h8-10-hunting-frame-analysis-mcp") == 0) {
+		TestH810HuntingFrameAnalysisMcpParity(factory, device);
 		return true;
 	}
 	return false;

@@ -621,6 +621,7 @@ static void DX12RuntimeResetStateForRecording(DX12SimulateContext *state)
 	state->boundExplicitStages = 0;
 	state->resolvedDraw.boundDrawResult.valid = false;
 	state->pipelineBindingGeneration = 0;
+	state->pipelineShaderFixGeneration = 0;
 	state->cachedCsHash = 0;
 	state->cachedCsHashValid = false;
 	state->dispatchDecision.Reset();
@@ -1300,6 +1301,7 @@ void DX12CommandListRuntime::RememberPipelineState(
 	state->boundReplacement.reset();
 	state->boundExplicitStages = explicitStages;
 	state->pipelineBindingGeneration = 0;
+	state->pipelineShaderFixGeneration = 0;
 	state->cachedCsHashValid = false;
 	state->cachedCsHash = 0;
 	state->pipelineState = pipelineState;

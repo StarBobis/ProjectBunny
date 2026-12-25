@@ -191,10 +191,49 @@ bool BufferRange(UINT64 address, UINT64 viewSize, const LiveSelector &selector, 
 	return true;
 }
 
+bool StageVisibilityMatches(StageFilter stage, UINT shaderVisibility)
+{
+	if (stage == StageFilter::Any || stage == StageFilter::Cs)
+		return true;
+	if (shaderVisibility == D3D12_SHADER_VISIBILITY_ALL)
+		return true;
+	switch (stage) {
+	case StageFilter::Vs: return shaderVisibility == D3D12_SHADER_VISIBILITY_VERTEX;
+	case StageFilter::Hs: return shaderVisibility == D3D12_SHADER_VISIBILITY_HULL;
+	case StageFilter::Ds: return shaderVisibility == D3D12_SHADER_VISIBILITY_DOMAIN;
+	case StageFilter::Gs: return shaderVisibility == D3D12_SHADER_VISIBILITY_GEOMETRY;
+	case StageFilter::Ps: return shaderVisibility == D3D12_SHADER_VISIBILITY_PIXEL;
+	default: return true;
+	}
+}
+
 bool MatchShader(const LiveSelector &selector, const DX12PsoShaderInfo &shaders)
 {
-	return !selector.shader || (shaders.hasVS && shaders.vs == selector.shader) ||
-		(shaders.hasPS && shaders.ps == selector.shader) || (shaders.hasCS && shaders.cs == selector.shader);
+	if (!selector.shader)
+		return true;
+	switch (selector.stageFilter) {
+	case StageFilter::Vs:
+		return shaders.hasVS && shaders.vs == selector.shader;
+	case StageFilter::Hs:
+		return shaders.extraGraphics && shaders.extraGraphics->hull.hash == selector.shader;
+	case StageFilter::Ds:
+		return shaders.extraGraphics && shaders.extraGraphics->domain.hash == selector.shader;
+	case StageFilter::Gs:
+		return shaders.extraGraphics && shaders.extraGraphics->geometry.hash == selector.shader;
+	case StageFilter::Ps:
+		return shaders.hasPS && shaders.ps == selector.shader;
+	case StageFilter::Cs:
+		return shaders.hasCS && shaders.cs == selector.shader;
+	case StageFilter::Any:
+	default:
+		return (shaders.hasVS && shaders.vs == selector.shader) ||
+			(shaders.hasPS && shaders.ps == selector.shader) ||
+			(shaders.hasCS && shaders.cs == selector.shader) ||
+			(shaders.extraGraphics && (
+				shaders.extraGraphics->hull.hash == selector.shader ||
+				shaders.extraGraphics->domain.hash == selector.shader ||
+				shaders.extraGraphics->geometry.hash == selector.shader));
+	}
 }
 
 const char *PrepareTextureViewSource(const DX12CurrentShaderResourceBinding &match, const LiveSelector &selector,
@@ -295,6 +334,33 @@ const char *ValidateSourceHeapAndState(const ReadbackRecording &recording, UINT6
 		if (afterStateOut)
 			*afterStateOut = D3D12_RESOURCE_STATE_COMMON;
 		return nullptr;
+	}
+	// Static read-only default-heap textures (no RT/DS/UAV flags) uploaded on an
+	// earlier command list have no transition inside this command list; consult
+	// the global state tracker so TEXTURE_DHASH / SRV readback transitions safely.
+	const bool isReadOnlyTexture = !isBuffer &&
+		(binding == Binding::Texture || binding == Binding::Srv) &&
+		(desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+			D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+			D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) == 0;
+	if (isReadOnlyTexture) {
+		D3D12_RESOURCE_STATES trackedState = D3D12_RESOURCE_STATE_COMMON;
+		bool known = false;
+		if (source.subresource == 0 && DX12GetTextureSubresource0State(source.resource.Get(), &trackedState)) {
+			known = true;
+		} else {
+			DX12GetResourceCurrentState(source.resource.Get(), &trackedState, &known, nullptr);
+		}
+		if (known && (trackedState == D3D12_RESOURCE_STATE_COMMON ||
+			(trackedState & (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+				D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
+				D3D12_RESOURCE_STATE_COPY_SOURCE)) != 0)) {
+			source.state = trackedState;
+			source.transitionFromCommon = (trackedState == D3D12_RESOURCE_STATE_COMMON);
+			if (afterStateOut)
+				*afterStateOut = trackedState;
+			return nullptr;
+		}
 	}
 	return "source_state_unobserved";
 }
@@ -566,6 +632,8 @@ const char *FindBinding(ID3D12GraphicsCommandList *list, const DX12SimulateConte
 	for (const auto &item : bindings) {
 		if (!slotMatches(item.shaderRegister) || item.registerSpace != selector.space)
 			continue;
+		if (call != Call::Dispatch && !StageVisibilityMatches(selector.stageFilter, item.shaderVisibility))
+			continue;
 		if (selector.resource && item.descriptor.resource != selector.resource &&
 			!item.rootDescriptor)
 			continue;
@@ -787,6 +855,8 @@ LiveCall::LiveCall(ID3D12GraphicsCommandList *target, const DX12SimulateContext 
 			const DX12CurrentShaderResourceBinding *slotMatch = nullptr;
 			for (const auto &item : bindings) {
 				if (item.shaderRegister != reqSlot || item.registerSpace != selector.space)
+					continue;
+				if (call != Call::Dispatch && !StageVisibilityMatches(selector.stageFilter, item.shaderVisibility))
 					continue;
 				if (selector.resource && item.descriptor.resource != selector.resource && !item.rootDescriptor)
 					continue;

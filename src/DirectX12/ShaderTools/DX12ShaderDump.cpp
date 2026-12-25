@@ -616,6 +616,23 @@ bool DX12FrameAnalysis::WriteCommandBuffer(const wchar_t *directory, UINT64 numb
 	return binaryOk && textOk;
 }
 
+static bool LinkImmediateUpdateIntoDeduped(
+	const wchar_t *directory, const std::wstring &linkPath, const std::wstring &dedupedName,
+	bool shareDeduped, bool useSymlink, const auto &writeCanonicalFile)
+{
+	if (!directory || !directory[0] || linkPath.empty() || dedupedName.empty())
+		return false;
+	wchar_t dedupeDirBuf[MAX_PATH]{};
+	if (!DX12ResourceDumpCore::GetDedupedDirectory(directory, shareDeduped, dedupeDirBuf, ARRAYSIZE(dedupeDirBuf)))
+		return false;
+	const std::wstring dedupePath = std::wstring(dedupeDirBuf) + L"\\" + dedupedName;
+	if (GetFileAttributesW(dedupePath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+		if (!writeCanonicalFile(dedupePath))
+			return false;
+	}
+	return DX12ResourceDumpFileWriter::CreateDedupedFileLink(linkPath, dedupePath, useSymlink) != nullptr;
+}
+
 bool DX12FrameAnalysis::WriteImmediateUpdateBuffer(const wchar_t *prefix, const void *resourcePtr,
 	const void *data, UINT64 bytes, unsigned options)
 {
@@ -631,7 +648,36 @@ bool DX12FrameAnalysis::WriteImmediateUpdateBuffer(const wchar_t *prefix, const 
 	unsigned formats = options & (DX12AnalysisOptions::BothFormats | DX12AnalysisOptions::Description);
 	if (!(formats & DX12AnalysisOptions::BothFormats))
 		formats |= DX12AnalysisOptions::BothFormats;
-	const bool ok = WriteCommandBuffer(directory, number, label, formats, data, bytes, 0, captureId, 0, prefix);
+	const bool shareDeduped = (options & DX12AnalysisOptions::ShareDeduped) != 0;
+	const bool useSymlink = (options & DX12AnalysisOptions::Symlink) != 0;
+	const bool dedupeLinks = shareDeduped || useSymlink;
+	bool ok = false;
+	if (dedupeLinks) {
+		const auto base = CommandDumpBase(directory, number, label, prefix);
+		wchar_t hashStem[32];
+		swprintf_s(hashStem, L"%08x", hash);
+		DumpTask task;
+		task.sourceKind = DumpTaskSource::Resource;
+		task.copyBytes = bytes;
+		const auto emitKind = [&](bool asText) {
+			const wchar_t *ext = asText ? L".txt" : L".buf";
+			return LinkImmediateUpdateIntoDeduped(
+				directory, base + ext, std::wstring(hashStem) + ext, shareDeduped, useSymlink,
+				[&](const std::wstring &targetPath) {
+					bool skipped = false;
+					return PublishNewDumpFile(targetPath, asText ? L"wx" : L"wbx", [&](FILE *file) {
+						return asText
+							? DX12ResourceDumpBufferTextUtils::WriteBufferTextFile(file, task, data)
+							: DX12ResourceDumpFileWriter::WriteBufferFileData(file, task, data);
+					}, skipped, captureId, 0) || skipped;
+				});
+		};
+		const bool binaryOk = !(formats & DX12AnalysisOptions::Binary) || emitKind(false);
+		const bool textOk = !(formats & DX12AnalysisOptions::Text) || emitKind(true);
+		ok = binaryOk && textOk;
+	} else {
+		ok = WriteCommandBuffer(directory, number, label, formats, data, bytes, 0, captureId, 0, prefix);
+	}
 	if (options & DX12AnalysisOptions::Description) {
 		D3D12_RESOURCE_DESC bufDesc{};
 		bufDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
@@ -679,8 +725,45 @@ bool DX12FrameAnalysis::WriteImmediateUpdateTexture(const wchar_t *prefix, const
 	fp.Footprint.Depth = 1;
 	fp.Footprint.RowPitch = srcRowPitch;
 	unsigned formats = migoto::DefaultFrameAnalysisFormats(options, false, FrameAnalysisOptions::FMT_2D_DDS);
-	const bool ok = WriteCommandTextureReadback(directory, number, label, formats, desc, fp,
-		desc.Height, rowBytes, srcData, totalBytes, captureId, 0, prefix);
+	const bool dedupeLinks = (options & (DX12AnalysisOptions::ShareDeduped | DX12AnalysisOptions::Symlink)) != 0;
+	const bool useSymlink = (options & DX12AnalysisOptions::Symlink) != 0;
+	bool ok = false;
+	if (dedupeLinks) {
+		const bool fallback = (formats & DX12AnalysisOptions::Bits(FrameAnalysisOptions::FMT_2D_AUTO)) != 0;
+		const bool jpeg = fallback || (formats & DX12AnalysisOptions::Bits(FrameAnalysisOptions::FMT_2D_JPS)) != 0;
+		const bool dds = (formats & DX12AnalysisOptions::Bits(FrameAnalysisOptions::FMT_2D_DDS)) != 0 || (!jpeg && !fallback);
+		DumpTask task;
+		task.isTexture = true;
+		task.desc = desc;
+		task.desc.MipLevels = 1;
+		task.desc.DepthOrArraySize = 1;
+		task.dumpMipmaps = false;
+		task.copyBytes = totalBytes;
+		task.textureLayouts.push_back(fp);
+		task.textureRows.push_back(desc.Height);
+		task.textureRowSizes.push_back(rowBytes);
+		const auto base = CommandDumpBase(directory, number, label, prefix);
+		wchar_t hashStem[32];
+		swprintf_s(hashStem, L"%08x", hash);
+		const auto emitTex = [&](const wchar_t *ext, const auto &encode) {
+			const bool shareDeduped = (options & DX12AnalysisOptions::ShareDeduped) != 0;
+			return LinkImmediateUpdateIntoDeduped(
+				directory, base + ext, std::wstring(hashStem) + ext, shareDeduped, useSymlink,
+				[&](const std::wstring &targetPath) {
+					bool skipped = false;
+					return PublishNewDumpFile(targetPath, L"wbx", [&](FILE *file) {
+						return encode(file, task, srcData);
+					}, skipped, captureId, 0) || skipped;
+				});
+		};
+		const bool jpegOk = !jpeg || emitTex(L".jpg", WriteCommandJpeg);
+		const bool needDds = dds || (fallback && !jpegOk);
+		const bool ddsOk = !needDds || emitTex(L".dds", DX12ResourceDumpDdsUtils::WriteTextureFile);
+		ok = (jpegOk || fallback) && ddsOk;
+	} else {
+		ok = WriteCommandTextureReadback(directory, number, label, formats, desc, fp,
+			desc.Height, rowBytes, srcData, totalBytes, captureId, 0, prefix);
+	}
 	if (options & DX12AnalysisOptions::Description)
 		WriteCommandDescription(directory, number, label, desc, 0, captureId, 0, prefix);
 	if (ok) {
@@ -2755,6 +2838,21 @@ bool DX12DumpShaderUsageIfEnabled(const wchar_t *overrideDir)
 	if (dir.empty())
 		dir = config.cacheDirectory;
 	return WriteShaderUsageXmlFile(dir);
+}
+
+UINT64 DX12FrameAnalysis::EndCapture(UINT64 expected)
+{
+	const UINT64 session = DX12FrameAnalysisState::EndCapture(expected);
+	if (session) {
+		const UINT holdFrames = DX12FrameAnalysisState::ConsumeCompletedHoldFrames();
+		if (holdFrames > 0) {
+			wchar_t notice[128];
+			swprintf_s(notice, L"Frame analysis hold mode ended after %u complete frames", holdFrames);
+			DX12OverlayStatusState::SetTemporary(notice, 4000);
+			DX12_LOG_TEXT("Frame analysis hold mode ended after %u complete frames\n", holdFrames);
+		}
+	}
+	return session;
 }
 
 void DX12DumpFrameAnalysis(UINT64 session)

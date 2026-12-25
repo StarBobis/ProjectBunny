@@ -5,6 +5,7 @@
 #include "../DX12HotPath.h"
 
 UINT64 DX12ModGetReloadGenerationFast();
+UINT64 DX12ModGetShaderFixGenerationFast();
 bool DX12ModHasShaderFixes();
 
 class DX12CommandListStateFlow
@@ -25,6 +26,7 @@ public:
 		}
 		if (rs && rs->pipelineState == pipelineState &&
 			rs->pipelineBindingGeneration == DX12ModGetReloadGenerationFast() &&
+			rs->pipelineShaderFixGeneration == DX12ModGetShaderFixGenerationFast() &&
 			rs->pipelineRetirementVersion == DX12PipelineRetirementVersion() &&
 			!DX12HuntIsShowingOriginal() &&
 			(!rs->boundReplacement || DX12ModHasShaderFixes())) {

@@ -799,9 +799,12 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				DX12Mcp::RecordCall(DX12Mcp::Operation::Draw, mCommandList, mRuntimeState,
 					StartVertexLocation, StartInstanceLocation, VertexCountPerInstance, InstanceCount, 0);
 			std::optional<DX12Mcp::LiveCall> capture;
-			if (DX12Mcp::LiveCaptureId.load(std::memory_order_relaxed))
+			std::optional<DX12Mcp::ActiveRecordingScope> mcpRecScope;
+			if (DX12Mcp::LiveCaptureId.load(std::memory_order_relaxed)) {
 				capture.emplace(mCommandList, mRuntimeState, mMcpRecording, DX12Mcp::Call::Draw,
 					VertexCountPerInstance, StartVertexLocation, CanReadback());
+				mcpRecScope.emplace(mCommandList, &mMcpRecording, CanReadback());
+			}
 			const UINT64 drawFlags = DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed);
 			// A pending draw-SRV deferred restore forces the slow path so it
 			// flushes before this draw observes descriptor-heap state.
@@ -864,9 +867,12 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				static_cast<UINT>(BaseVertexLocation), nullptr, nullptr, hash);
 		}
 		std::optional<DX12Mcp::LiveCall> capture;
-		if (DX12Mcp::LiveCaptureId.load(std::memory_order_relaxed))
+		std::optional<DX12Mcp::ActiveRecordingScope> mcpRecScope;
+		if (DX12Mcp::LiveCaptureId.load(std::memory_order_relaxed)) {
 			capture.emplace(mCommandList, mRuntimeState, mMcpRecording, DX12Mcp::Call::DrawIndexed,
 				IndexCountPerInstance, StartIndexLocation, CanReadback());
+			mcpRecScope.emplace(mCommandList, &mMcpRecording, CanReadback());
+		}
 		if (DX12Mcp::SkinProbeActive.load(std::memory_order_relaxed))
 			DX12SkinProbe::ObserveDrawIndexed(mCommandList, mRuntimeState,
 				IndexCountPerInstance, InstanceCount, StartIndexLocation,
@@ -919,9 +925,12 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			DX12Mcp::RecordCall(DX12Mcp::Operation::Dispatch, mCommandList, mRuntimeState,
 				0, 0, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
 		std::optional<DX12Mcp::LiveCall> capture;
-		if (DX12Mcp::LiveCaptureId.load(std::memory_order_relaxed))
+		std::optional<DX12Mcp::ActiveRecordingScope> mcpRecScope;
+		if (DX12Mcp::LiveCaptureId.load(std::memory_order_relaxed)) {
 			capture.emplace(mCommandList, mRuntimeState, mMcpRecording, DX12Mcp::Call::Dispatch,
 				ThreadGroupCountX, 0, CanReadback());
+			mcpRecScope.emplace(mCommandList, &mMcpRecording, CanReadback());
+		}
 		if (DX12Mcp::SkinProbeActive.load(std::memory_order_relaxed))
 			DX12SkinProbe::ObserveDispatch(mCommandList, mRuntimeState,
 				ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
@@ -1389,6 +1398,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				mRuntimeState.boundGamePipeline = gamePipeline;
 				mRuntimeState.boundExplicitStages = 0;
 				mRuntimeState.pipelineBindingGeneration = 0;
+				mRuntimeState.pipelineShaderFixGeneration = 0;
 				mOrigSetPipelineState(mCommandList, gamePipeline);
 				return;
 			}
@@ -1919,9 +1929,16 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				FlushDeferredRenderPassDraws("ClearDSV");
 			}
 			const auto gpu = MarkGpu(DX12GpuTimeline::Kind::ClearDepth, DepthStencilView.ptr, NumRects, ClearFlags);
-			if (DX12Mcp::Tracing.load(std::memory_order_relaxed))
-				DX12Mcp::Record(DX12Mcp::Operation::ClearDepth, mCommandList, nullptr, nullptr, DepthStencilView.ptr,
+			if (DX12Mcp::Tracing.load(std::memory_order_relaxed)) {
+				DX12DescriptorSummary clearSummary{};
+				ID3D12Resource *clearRes = nullptr;
+				if (DX12LookupLightOutputView(DepthStencilView.ptr, &clearSummary) && clearSummary.resource)
+					clearRes = clearSummary.resource;
+				else if (DX12FindDescriptorSummaryByCpuHandleLight(DepthStencilView.ptr, &clearSummary) && clearSummary.resource)
+					clearRes = clearSummary.resource;
+				DX12Mcp::Record(DX12Mcp::Operation::ClearDepth, mCommandList, clearRes, nullptr, DepthStencilView.ptr,
 					0, 0, ClearFlags, NumRects, Stencil);
+			}
 			DX12ClearEventHandle clearEvent;
 			const bool skipClear = DX12HasActiveClearEvent(DX12ClearEventKind::DepthStencilView) &&
 				DX12RunClearEventPre(DX12ClearEventKind::DepthStencilView, mCommandList, DepthStencilView, nullptr, clearEvent);
@@ -1952,9 +1969,16 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				FlushDeferredRenderPassDraws("ClearRTV");
 			}
 			const auto gpu = MarkGpu(DX12GpuTimeline::Kind::ClearColor, RenderTargetView.ptr, NumRects);
-			if (DX12Mcp::Tracing.load(std::memory_order_relaxed))
-				DX12Mcp::Record(DX12Mcp::Operation::ClearColor, mCommandList, nullptr, nullptr, RenderTargetView.ptr,
+			if (DX12Mcp::Tracing.load(std::memory_order_relaxed)) {
+				DX12DescriptorSummary clearSummary{};
+				ID3D12Resource *clearRes = nullptr;
+				if (DX12LookupLightOutputView(RenderTargetView.ptr, &clearSummary) && clearSummary.resource)
+					clearRes = clearSummary.resource;
+				else if (DX12FindDescriptorSummaryByCpuHandleLight(RenderTargetView.ptr, &clearSummary) && clearSummary.resource)
+					clearRes = clearSummary.resource;
+				DX12Mcp::Record(DX12Mcp::Operation::ClearColor, mCommandList, clearRes, nullptr, RenderTargetView.ptr,
 					0, 0, NumRects);
+			}
 			DX12ClearEventHandle clearEvent;
 			const bool skipClear = DX12HasActiveClearEvent(DX12ClearEventKind::RenderTargetView) &&
 				DX12RunClearEventPre(DX12ClearEventKind::RenderTargetView, mCommandList, RenderTargetView, nullptr, clearEvent);
@@ -2162,10 +2186,12 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 					DX12WrapperRuntimeUtils::UnwrapResource(pCountBuffer),
 					0, type == DrawCall::DispatchIndirect);
 			std::optional<DX12Mcp::LiveCall> capture;
+			std::optional<DX12Mcp::ActiveRecordingScope> mcpRecScope;
 			if (DX12Mcp::LiveCaptureId.load(std::memory_order_relaxed)) {
 				capture.emplace(mCommandList, mRuntimeState, mMcpRecording, DX12Mcp::Call::ExecuteIndirect,
 					MaxCommandCount, 0, CanReadback(),
 					DX12WrapperRuntimeUtils::UnwrapResource(pArgumentBuffer), ArgumentBufferOffset);
+				mcpRecScope.emplace(mCommandList, &mMcpRecording, CanReadback());
 			}
 			DX12WrapperRuntimeUtils::ExecuteIndirect(
 				mCommandList,

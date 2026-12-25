@@ -2299,11 +2299,44 @@ void DX12RecordResourceBarrierImmediate(UINT numBarriers, const D3D12_RESOURCE_B
 			if (index && *index < gResources.size())
 				physical = &gResources[*index];
 		}
+		const auto isMultiPlaneFormat = [](DXGI_FORMAT fmt) {
+			switch (fmt) {
+			case DXGI_FORMAT_R32G8X24_TYPELESS:
+			case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+			case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+			case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
+			case DXGI_FORMAT_R24G8_TYPELESS:
+			case DXGI_FORMAT_D24_UNORM_S8_UINT:
+			case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+			case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
+			case DXGI_FORMAT_NV12:
+			case DXGI_FORMAT_420_OPAQUE:
+			case DXGI_FORMAT_NV11:
+			case DXGI_FORMAT_P010:
+			case DXGI_FORMAT_P016:
+			case DXGI_FORMAT_P208:
+			case DXGI_FORMAT_V208:
+			case DXGI_FORMAT_V408:
+				return true;
+			default:
+				return false;
+			}
+		};
 		const auto updateState = [&](ResourceRecord *record) {
 			if (!record)
 				return;
-			record->hasCurrentState = barrier.Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES ||
-				record->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+			const bool singleSubresourceTexture =
+				barrier.Transition.Subresource == 0 &&
+				record->desc.MipLevels == 1 &&
+				(record->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ||
+					record->desc.DepthOrArraySize == 1) &&
+				(record->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) == 0 &&
+				!isMultiPlaneFormat(record->desc.Format);
+			record->hasCurrentState =
+				barrier.Flags != D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY &&
+				(barrier.Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES ||
+					record->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
+					singleSubresourceTexture);
 			if (record->hasCurrentState)
 				record->currentState = barrier.Transition.StateAfter;
 			record->stateTrackedByBarrier = true;
