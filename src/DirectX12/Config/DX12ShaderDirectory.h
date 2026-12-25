@@ -12,6 +12,32 @@ enum class DX12ShaderHashType : uint32_t {
 	Bytecode = 2,  // "bytecode" (CRC32C over whitelisted DXBC/DXIL bytecode + signature chunks)
 };
 
+struct DX12DecompilerAutoFixSettings {
+	bool fixSvPosition = false;
+	bool recompileVs = false;
+	char zRepairDepthTextureReg1 = '\0';
+	char zRepairDepthTextureReg2 = '\0';
+	std::string zRepairDepthTexture1;
+	std::string zRepairDepthTexture2;
+	std::vector<std::string> zRepairDependencies1;
+	std::vector<std::string> zRepairDependencies2;
+	std::string zRepairZPosCalc1;
+	std::string zRepairZPosCalc2;
+	std::string zRepairPositionTexture;
+	bool zRepairDepthBuffer = false;
+	uint32_t zBufferHashToInject = 0;
+	std::vector<std::string> invTransforms;
+	std::string zRepairWorldPosCalc;
+	std::string backProjectVector1;
+	std::string backProjectVector2;
+	std::string objectPosId1;
+	std::string objectPosId2;
+	std::string objectPosMul1;
+	std::string objectPosMul2;
+	std::string matrixPosId1;
+	std::string matrixPosMul1;
+};
+
 struct DX12ShaderExportConfig {
 	std::wstring cacheDirectory;
 	int exportHlsl = 0;       // 0=off, 1=HLSL, 2=HLSL+OriginalASM, 3=HLSL+OriginalASM+RecompiledASM
@@ -23,6 +49,7 @@ struct DX12ShaderExportConfig {
 	bool patchCbOffsets = false;
 	bool disassembleUndecipherableCustomData = false;
 	int includeMode = 0;
+	DX12DecompilerAutoFixSettings autoFix;
 };
 
 // Early startup and diagnostics-only reloads can select the F9 destination

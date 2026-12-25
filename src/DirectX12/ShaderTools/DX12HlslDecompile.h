@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../Config/DX12ShaderDirectory.h"
 #include <cstdint>
 #include <span>
 #include <string>
@@ -13,6 +14,7 @@ struct DX12HlslDecompileOptions
 	std::string overrideShaderModel;
 	std::wstring sourcePath;
 	int includeMode = 0;
+	DX12DecompilerAutoFixSettings autoFix;
 };
 
 // Decompile an SM4/SM5 DXBC shader binary into HLSL source (with optional ASM comments

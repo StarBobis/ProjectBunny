@@ -87,9 +87,28 @@ bool DX12DecompileDxbcToHlsl(
 	DecompilerSettings settings;
 	settings.StereoParamsReg = -1;
 	settings.IniParamsReg = options.iniParamsRegister;
-	settings.fixSvPosition = false;
-	settings.recompileVs = false;
-	settings.ZRepair_DepthBuffer = false;
+	settings.fixSvPosition = options.autoFix.fixSvPosition;
+	settings.recompileVs = options.autoFix.recompileVs;
+	settings.ZRepair_DepthTextureReg1 = options.autoFix.zRepairDepthTextureReg1;
+	settings.ZRepair_DepthTextureReg2 = options.autoFix.zRepairDepthTextureReg2;
+	settings.ZRepair_DepthTexture1 = options.autoFix.zRepairDepthTexture1;
+	settings.ZRepair_DepthTexture2 = options.autoFix.zRepairDepthTexture2;
+	settings.ZRepair_Dependencies1 = options.autoFix.zRepairDependencies1;
+	settings.ZRepair_Dependencies2 = options.autoFix.zRepairDependencies2;
+	settings.ZRepair_ZPosCalc1 = options.autoFix.zRepairZPosCalc1;
+	settings.ZRepair_ZPosCalc2 = options.autoFix.zRepairZPosCalc2;
+	settings.ZRepair_PositionTexture = options.autoFix.zRepairPositionTexture;
+	settings.ZRepair_DepthBuffer = options.autoFix.zRepairDepthBuffer;
+	settings.InvTransforms = options.autoFix.invTransforms;
+	settings.ZRepair_WorldPosCalc = options.autoFix.zRepairWorldPosCalc;
+	settings.BackProject_Vector1 = options.autoFix.backProjectVector1;
+	settings.BackProject_Vector2 = options.autoFix.backProjectVector2;
+	settings.ObjectPos_ID1 = options.autoFix.objectPosId1;
+	settings.ObjectPos_ID2 = options.autoFix.objectPosId2;
+	settings.ObjectPos_MUL1 = options.autoFix.objectPosMul1;
+	settings.ObjectPos_MUL2 = options.autoFix.objectPosMul2;
+	settings.MatrixPos_ID1 = options.autoFix.matrixPosId1;
+	settings.MatrixPos_MUL1 = options.autoFix.matrixPosMul1;
 
 	ParseParameters params{};
 	params.bytecode = bytecode.data();
@@ -133,7 +152,7 @@ bool DX12DecompileDxbcToHlsl(
 			outSource.append("\n//~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~*/\n");
 		}
 	}
-	if (options.exportLevel >= 3) {
+	if (options.exportLevel >= 1) {
 		const std::string &compileModel = !options.overrideShaderModel.empty() ?
 			options.overrideShaderModel : shaderModel;
 		Microsoft::WRL::ComPtr<ID3DBlob> compiled;
@@ -166,7 +185,7 @@ bool DX12DecompileDxbcToHlsl(
 				&compiled,
 				&errors);
 		}
-		if (errors && errors->GetBufferSize() > 1) {
+		if (errors && errors->GetBufferSize() > 1 && (FAILED(hr) || options.exportLevel >= 3)) {
 			const char *errPtr = static_cast<const char *>(errors->GetBufferPointer());
 			size_t errLen = errors->GetBufferSize();
 			while (errLen > 0 && errPtr[errLen - 1] == '\0')
@@ -179,7 +198,7 @@ bool DX12DecompileDxbcToHlsl(
 					outDiagnostics->assign(errPtr, errLen);
 			}
 		}
-		if (SUCCEEDED(hr) && compiled && compiled->GetBufferSize()) {
+		if (options.exportLevel >= 3 && SUCCEEDED(hr) && compiled && compiled->GetBufferSize()) {
 			const auto *recompiledBytes = static_cast<const uint8_t *>(compiled->GetBufferPointer());
 			std::string recompiledAsm;
 			if (DisassembleForRecompiledComment({recompiledBytes, compiled->GetBufferSize()},

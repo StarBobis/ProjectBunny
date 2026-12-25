@@ -1047,6 +1047,7 @@ static bool WriteShaderHlslFile(const wchar_t *dir, const ShaderRecord &record,
 	opts.overrideShaderModel = DX12ModGetShaderOverrideModel(record.hash);
 	opts.sourcePath = path.native();
 	opts.includeMode = config.includeMode;
+	opts.autoFix = config.autoFix;
 	std::string hlsl;
 	std::string diagnostics;
 	if (!DX12DecompileDxbcToHlsl(record.bytecode, opts, hlsl, nullptr, &diagnostics)) {
@@ -3267,6 +3268,7 @@ bool DX12HuntDumpMarkedShader(const char *stage, UINT64 hash, uint32_t markingAc
 		const auto replacePath = ShaderDumpPath(dir.c_str(), record, L"_replace.txt");
 		opts.sourcePath = replacePath.native();
 		opts.includeMode = cfg.includeMode;
+		opts.autoFix = cfg.autoFix;
 
 		std::string hlsl;
 		std::string model;
@@ -3281,7 +3283,8 @@ bool DX12HuntDumpMarkedShader(const char *stage, UINT64 hash, uint32_t markingAc
 		}
 
 		if (decompiled && (compileOk || !wantAsm)) {
-			if (!compileOk && !failedHlslErrors.empty()) {
+			if (!compileOk && !failedHlslErrors.empty() &&
+				hlsl.find("/*~~~~~~~~~~~~~~~~~~~~~~~~~~~~ HLSL errors") == std::string::npos) {
 				hlsl.append("\n\n/*~~~~~~~~~~~~~~~~~~~~~~~~~~~~ HLSL errors ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n");
 				hlsl.append(failedHlslErrors);
 				hlsl.append("\n~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~*/\n");

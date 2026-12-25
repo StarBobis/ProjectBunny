@@ -1029,13 +1029,25 @@ private:
 			bool disabled = false;
 			if (!ParseBlendLine(value, &slot, &disabled))
 				return false;
-			slot.hasBlend = true;
-			slot.disabled = disabled;
 			out->blendDisabled = disabled;
-			if (out->blendSlots.empty())
+			if (out->blendSlots.empty()) {
+				slot.hasBlend = true;
+				slot.disabled = disabled;
 				out->blendSlots.emplace_back(slot);
-			else
-				out->blendSlots[0] = slot;
+			} else {
+				auto &dst = out->blendSlots[0];
+				dst.op = slot.op;
+				dst.src = slot.src;
+				dst.dst = slot.dst;
+				if (!dst.hasAlpha && slot.enabled) {
+					dst.alphaOp = slot.alphaOp;
+					dst.alphaSrc = slot.alphaSrc;
+					dst.alphaDst = slot.alphaDst;
+				}
+				dst.enabled = !disabled;
+				dst.disabled = disabled;
+				dst.hasBlend = true;
+			}
 			out->hasBlend = true;
 			return true;
 		}

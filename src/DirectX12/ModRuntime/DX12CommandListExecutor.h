@@ -7141,10 +7141,85 @@ public:
 				}
 				break;
 			case Bunny::CommandListActionKind::Draw:
-			case Bunny::CommandListActionKind::DrawIndexed: {
+			case Bunny::CommandListActionKind::DrawIndexed:
+			case Bunny::CommandListActionKind::DrawAuto:
+			case Bunny::CommandListActionKind::DrawIndexedAuto:
+			case Bunny::CommandListActionKind::DrawIndexedInstancedAuto:
+			case Bunny::CommandListActionKind::DrawFromCaller:
+			case Bunny::CommandListActionKind::DrawIndexedFromCaller: {
 				DX12ModIaReplacement::DrawCall resolved;
-				if (!ResolveDraw(action, resolved) || !resolved.count ||
-				    (resolved.explicitInstances && !resolved.instanceCount))
+				if (!ResolveDraw(action, resolved))
+					break;
+				UINT drawCount = resolved.count;
+				UINT drawStart = resolved.start;
+				INT drawBaseVertex = resolved.baseVertex;
+				UINT drawInstances = resolved.explicitInstances ? resolved.instanceCount : 1;
+				UINT drawFirstInstance = resolved.firstInstance;
+				if (resolved.fromCaller) {
+					drawCount = resolved.indexed ? mVm.call.IndexCount : mVm.call.VertexCount;
+					drawStart = resolved.indexed ? mVm.call.FirstIndex : mVm.call.FirstVertex;
+					drawBaseVertex = resolved.indexed ? static_cast<INT>(mVm.call.FirstVertex) : 0;
+					drawInstances = mVm.call.InstanceCount ? mVm.call.InstanceCount : 1;
+					drawFirstInstance = mVm.call.FirstInstance;
+				} else if (resolved.autoCount) {
+					drawCount = 0;
+					auto resolveInlineAutoBuffer = [&](const std::wstring &name, bool isIndex) -> UINT {
+						if (name.empty())
+							return 0;
+						DX12ComputeBufferSnapshot snap{};
+						UINT64 bytes = 0;
+						UINT stride = 0;
+						DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
+						if (DX12LookupNamedBufferSnapshot(mDevice, mCommandList, name, mComputeSession.get(), snap) && snap.resource) {
+							bytes = snap.byteWidth ? snap.byteWidth : snap.resource->GetDesc().Width;
+							stride = snap.stride ? snap.stride : snap.structureStride;
+							fmt = snap.format;
+						} else if (const auto loaded = EnsureLoadedResourceForPreSkin(mDevice, name);
+								loaded && (loaded->uavResource || loaded->resource)) {
+							const bool useUav = loaded->uavResource && loaded->uavByteWidth;
+							bytes = useUav ? loaded->uavByteWidth : loaded->byteWidth;
+							stride = useUav && loaded->uavStride ? loaded->uavStride :
+								(loaded->structureStride ? loaded->structureStride : loaded->stride);
+							fmt = useUav && loaded->uavFormat != DXGI_FORMAT_UNKNOWN ? loaded->uavFormat : loaded->format;
+						}
+						if (!bytes)
+							return 0;
+						if (isIndex) {
+							const UINT elemBytes = (fmt == DXGI_FORMAT_R16_UINT || stride == 2u) ? 2u : 4u;
+							return static_cast<UINT>(bytes / elemBytes);
+						}
+						if (!stride)
+							stride = migoto::BufferBindingStride(0, fmt, static_cast<UINT>((std::min)(bytes, UINT64{UINT_MAX})));
+						return stride ? static_cast<UINT>(bytes / stride) : 0u;
+					};
+					if (resolved.indexed) {
+						if (!indexResource.empty()) {
+							drawCount = resolveInlineAutoBuffer(indexResource, true);
+						} else if (mCurrentIaState.hasIndexBuffer && mCurrentIaState.indexView.SizeInBytes) {
+							const UINT elemBytes = mCurrentIaState.indexView.Format == DXGI_FORMAT_R16_UINT ? 2u : 4u;
+							drawCount = mCurrentIaState.indexView.SizeInBytes / elemBytes;
+						}
+					} else {
+						std::wstring vb0Name;
+						for (const auto &[s, n] : vertexBuffers) {
+							if (s == 0) {
+								vb0Name = n;
+								break;
+							}
+						}
+						if (!vb0Name.empty()) {
+							drawCount = resolveInlineAutoBuffer(vb0Name, false);
+						} else if (const auto *vb0 = FindIaVertexSlot(mCurrentIaState, 0);
+								vb0 && vb0->vertexView.SizeInBytes && vb0->vertexView.StrideInBytes) {
+							drawCount = vb0->vertexView.SizeInBytes / vb0->vertexView.StrideInBytes;
+						}
+					}
+					if (!resolved.explicitInstances) {
+						drawInstances = mVm.call.InstanceCount ? mVm.call.InstanceCount : 1;
+						drawFirstInstance = mVm.call.FirstInstance;
+					}
+				}
+				if (!drawCount || !drawInstances)
 					break;
 				auto op = std::make_shared<DX12ModIaReplacement::DrawCall::InlineCustomDrawOp>();
 				op->spec = spec;
@@ -7169,11 +7244,11 @@ public:
 						op->rootConstants[i] = val;
 				}
 				op->indexed = resolved.indexed;
-				op->drawCount = resolved.count;
-				op->drawStart = resolved.start;
-				op->baseVertex = resolved.baseVertex;
-				op->instanceCount = resolved.explicitInstances ? resolved.instanceCount : 1;
-				op->firstInstance = resolved.firstInstance;
+				op->drawCount = drawCount;
+				op->drawStart = drawStart;
+				op->baseVertex = drawBaseVertex;
+				op->instanceCount = drawInstances;
+				op->firstInstance = drawFirstInstance;
 				op->disableScissor = disableScissor;
 				op->stencilRef = resolvedStencilRef;
 				if (const auto *rtState = DX12CommandListRuntime::GetStatePtrFast(mCommandList)) {

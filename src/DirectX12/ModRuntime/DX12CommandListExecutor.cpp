@@ -1890,7 +1890,7 @@ bool DX12ModRecordPresentOverlay(
 		commandList->SetGraphicsRootSignature(activeRoot);
 		commandList->SetGraphicsRootDescriptorTable(0, boundTableGpu);
 		commandList->SetPipelineState(pipeline.state);
-		constexpr float kDefaultBlendFactor[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+		constexpr float kDefaultBlendFactor[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
 		commandList->OMSetBlendFactor(spec.blendFactorMask ? spec.blendFactor.data() : kDefaultBlendFactor);
 		commandList->OMSetStencilRef(spec.stencilRef.value_or(0u));
 		const D3D12_PRIMITIVE_TOPOLOGY topology =

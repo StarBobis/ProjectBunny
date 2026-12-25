@@ -204,12 +204,10 @@ void DX12CommandListStateCapture::PrimitiveTopology(
 {
 	const DX12CommandListTrackingState tracking =
 		DX12CommandListStateCapture::GetTrackingState(commandList, runtimeState);
-	if (tracking.trackHuntIa || DX12HotPathState::NeedsResidentIaState(DX12HotPathState::HookWorkFlags)) {
-		if (runtimeState)
-			DX12CommandListRuntime::RememberPrimitiveTopology(runtimeState, topology);
-		else
-			DX12CommandListRuntime::RememberPrimitiveTopology(commandList, topology);
-	}
+	if (runtimeState)
+		DX12CommandListRuntime::RememberPrimitiveTopology(runtimeState, topology);
+	else
+		DX12CommandListRuntime::RememberPrimitiveTopology(commandList, topology);
 	if (tracking.trackIaBindings)
 		DX12BindingTracker::SetPrimitiveTopology(commandList, topology);
 }

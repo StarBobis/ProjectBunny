@@ -917,6 +917,26 @@ public:
 		if (!bytecode)
 			bytecode = CompileWithD3DCompiler(source, define, profile, compileFlags, &absolutePath, diag.empty() ? &diag : nullptr, includeMode);
 
+		// Backend 3: SM5 FXC fallback when no SM6 compiler (dxcompiler.dll/dxil.dll)
+		// is available on this machine — D3D12 natively accepts SM5.0 DXBC bytecode.
+		bool usedSm5Fallback = false;
+		if (!bytecode && !EnsureDxcLoaded()) {
+			std::string fxcDiag;
+			const char *sm5Profile = ProfileForStageModel5(stage);
+			const std::wstring sm5DiskCache = DiskCachePath(absolutePath, sm5Profile, compileFlags);
+			bytecode = TryLoadDiskCache(absolutePath, sm5DiskCache);
+			if (!bytecode) {
+				bytecode = CompileWithD3DCompiler(source, define, sm5Profile, compileFlags, &absolutePath, &fxcDiag, includeMode);
+				if (bytecode)
+					SaveDiskCache(absolutePath, sm5DiskCache, bytecode);
+			}
+			if (bytecode) {
+				usedSm5Fallback = true;
+			} else if (!fxcDiag.empty()) {
+				diag = std::move(fxcDiag);
+			}
+		}
+
 		if (!bytecode) {
 			if (!diag.empty()) {
 				SetError(errorText, WideFromAscii(diag.c_str()));
@@ -932,7 +952,8 @@ public:
 			return DX12CustomShaderBytecode();
 		}
 
-		SaveDiskCache(absolutePath, diskCachePath, bytecode);
+		if (!usedSm5Fallback)
+			SaveDiskCache(absolutePath, diskCachePath, bytecode);
 		{
 			std::lock_guard<std::mutex> lock(gCacheMutex);
 			StoreCacheLocked(absolutePath, profile, compileFlags, includeMode, bytecode.Duplicate());

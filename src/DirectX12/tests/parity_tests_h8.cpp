@@ -10,6 +10,7 @@
 #include "ModRuntime/DX12ModRuntimeInternal.h"
 #include "Presentation/DX12WrapperCore.h"
 #include "Presentation/DX12SwapChainOverrides.h"
+#include "ShaderTools/DX12HlslDecompile.h"
 
 #include <d3dcompiler.h>
 #include <wrl/client.h>
@@ -2049,6 +2050,468 @@ void TestH806PresentClearKeyIndirectCallbacksParity(IDXGIFactory4 *, ID3D12Devic
 	std::printf("PASS parity-h8-06-present-clear-key-indirect-callbacks\n");
 }
 
+static std::vector<uint8_t> StripDxbcChunk(const void *bytes, size_t size, uint32_t dropFourCC)
+{
+	const auto *src = static_cast<const uint8_t *>(bytes);
+	if (!src || size < 32 || std::memcmp(src, "DXBC", 4) != 0)
+		return {};
+	uint32_t chunkCount = 0;
+	std::memcpy(&chunkCount, src + 28, 4);
+	std::vector<std::pair<uint32_t, std::vector<uint8_t>>> kept;
+	for (uint32_t i = 0; i < chunkCount; ++i) {
+		uint32_t off = 0;
+		std::memcpy(&off, src + 32 + i * 4, 4);
+		if (off + 8 > size) continue;
+		uint32_t tag = 0, len = 0;
+		std::memcpy(&tag, src + off, 4);
+		std::memcpy(&len, src + off + 4, 4);
+		if (tag == dropFourCC || off + 8 + len > size) continue;
+		kept.emplace_back(tag, std::vector<uint8_t>(src + off + 8, src + off + 8 + len));
+	}
+	const uint32_t headerSize = 32u + static_cast<uint32_t>(kept.size()) * 4u;
+	uint32_t totalSize = headerSize;
+	for (const auto &[tag, payload] : kept)
+		totalSize += 8u + static_cast<uint32_t>(payload.size());
+	std::vector<uint8_t> out(totalSize, 0);
+	std::memcpy(out.data(), src, 28);
+	std::memcpy(out.data() + 24, &totalSize, 4);
+	const uint32_t newCount = static_cast<uint32_t>(kept.size());
+	std::memcpy(out.data() + 28, &newCount, 4);
+	uint32_t cursor = headerSize;
+	for (size_t i = 0; i < kept.size(); ++i) {
+		std::memcpy(out.data() + 32 + i * 4, &cursor, 4);
+		const uint32_t tag = kept[i].first;
+		const uint32_t len = static_cast<uint32_t>(kept[i].second.size());
+		std::memcpy(out.data() + cursor, &tag, 4);
+		std::memcpy(out.data() + cursor + 4, &len, 4);
+		if (len)
+			std::memcpy(out.data() + cursor + 8, kept[i].second.data(), len);
+		cursor += 8u + len;
+	}
+	return out;
+}
+
+void TestH807ShadersCustomShaderRegexDecompilerParity(IDXGIFactory4 *, ID3D12Device *device)
+{
+	std::error_code ec;
+	const auto dir = std::filesystem::temp_directory_path() / L"projectbunny_h8_07_shaders_decompiler";
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	// 1. DX12ShaderDetectIniParams (ini_params=-1 honored + SHEX fallback without RDEF)
+	//    and DX12ShaderDetectSampler0 (SHEX fallback without RDEF)
+	{
+		const char *psSrc =
+			"Texture1D<float4> IniParams : register(t120);\n"
+			"Texture2D<float> DepthTex : register(t0);\n"
+			"SamplerComparisonState CompSamp : register(s0);\n"
+			"float4 main(float4 pos : SV_Position) : SV_Target {\n"
+			"  float4 p = IniParams.Load(int2(0, 0));\n"
+			"  float c = DepthTex.SampleCmpLevelZero(CompSamp, float2(0.5, 0.5), 0.5);\n"
+			"  return p * c;\n"
+			"}\n";
+		auto psBlob = CompileH8Shader(psSrc, "main", "ps_5_0");
+		UINT reg = 999;
+		bool isBuf = true;
+		H8Require(DX12ShaderDetectIniParams(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), 120, &reg, &isBuf) &&
+			reg == 120 && !isBuf,
+			"H8-07 DX12ShaderDetectIniParams detects t120 Texture1D via reflection");
+		H8Require(!DX12ShaderDetectIniParams(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), -1, &reg, &isBuf),
+			"H8-07 DX12ShaderDetectIniParams respects ini_params = -1 even when named IniParams");
+
+		constexpr uint32_t kRdef = 'R' | ('D' << 8) | ('E' << 16) | ('F' << 24);
+		auto stripped = StripDxbcChunk(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), kRdef);
+		H8Require(!stripped.empty(), "H8-07 stripped RDEF from DXBC");
+		reg = 999;
+		isBuf = true;
+		H8Require(DX12ShaderDetectIniParams(stripped.data(), stripped.size(), 120, &reg, &isBuf) &&
+			reg == 120 && !isBuf,
+			"H8-07 DX12ShaderDetectIniParams falls back to DXBC SHEX tokens when RDEF is absent");
+		bool s0Decl = false, s0Comp = false;
+		DX12ShaderDetectSampler0(stripped.data(), stripped.size(), &s0Decl, &s0Comp);
+		H8Require(s0Decl && s0Comp,
+			"H8-07 DX12ShaderDetectSampler0 falls back to DXBC SHEX tokens for comparison s0 when RDEF is absent");
+	}
+
+	// 2. [CustomShader*] unindexed blend= preserves earlier alpha= & mask=
+	{
+		Bunny::IniDocument blendIni;
+		H8Require(blendIni.Parse(
+			L"[CustomShaderBlendMerge]\n"
+			L"alpha = MAX ONE ZERO\n"
+			L"mask = 0x3\n"
+			L"blend = ADD SRC_ALPHA INV_SRC_ALPHA\n"),
+			"H8-07 parse CustomShaderBlendMerge ini");
+		Bunny::CommandListMap clMap;
+		std::vector<std::wstring> parseWarns;
+		Bunny::MigotoCommandListParser::ParseSections(blendIni, &clMap, std::nullopt, &parseWarns);
+		const Bunny::CommandListConfig *blendCfg = nullptr;
+		for (const auto &[k, v] : clMap) {
+			if (!_wcsicmp(k.c_str(), L"CustomShaderBlendMerge")) {
+				blendCfg = &v;
+				break;
+			}
+		}
+		H8Require(blendCfg != nullptr, "H8-07 parsed CustomShaderBlendMerge section");
+		Bunny::DX12CustomShaderElementSpec spec{};
+		H8Require(Bunny::DX12CustomShaderElementParser::BuildSpec(*blendCfg, &spec),
+			"H8-07 BuildSpec succeeded for CustomShaderBlendMerge");
+		H8Require(!spec.blendSlots.empty() && spec.blendSlots[0].hasBlend && spec.blendSlots[0].hasAlpha &&
+			spec.blendSlots[0].alphaOp == Bunny::DX12CustomShaderBlendOp::Max &&
+			spec.blendSlots[0].alphaSrc == Bunny::DX12CustomShaderBlendFactor::One &&
+			spec.blendSlots[0].alphaDst == Bunny::DX12CustomShaderBlendFactor::Zero &&
+			spec.blendSlots[0].hasWriteMask && spec.blendSlots[0].writeMask == 0x3,
+			"H8-07 unindexed blend= merged into blendSlots[0] without clobbering alpha= or mask=");
+	}
+
+	// 3. [ShaderRegex*] missing main section & missing shader_model warnings +
+	//    19 [Rendering] decompiler auto-fix options + export_hlsl=1/2 HLSL error comments
+	{
+		const auto cfgIni = dir / L"decompile_regex_h807.ini";
+		WriteH8TextFile(cfgIni,
+			"[Rendering]\n"
+			"export_hlsl = 2\n"
+			"fix_sv_position = 1\n"
+			"recompile_all_vs = 1\n"
+			"fix_ZRepair_DepthTexture1 = t125.x\n"
+			"fix_ZRepair_DepthTexture2 = t126.y\n"
+			"fix_ZRepair_ZPosCalc1 = r0.x\n"
+			"fix_ZRepair_ZPosCalc2 = r0.y\n"
+			"fix_ZRepair_PositionTexture = t124\n"
+			"fix_ZRepair_PositionCalc = r1.xyz\n"
+			"fix_ZRepair_Dependencies1 = t1, t2\n"
+			"fix_ZRepair_Dependencies2 = t3,t4\n"
+			"fix_InvTransform = cb0[0], cb0[1]\n"
+			"fix_ZRepair_DepthTextureHash = 1234abcd\n"
+			"fix_BackProjectionTransform1 = cb1[0]\n"
+			"fix_BackProjectionTransform2 = cb1[1]\n"
+			"fix_ObjectPosition1 = cb2[0]\n"
+			"fix_ObjectPosition2 = cb2[1]\n"
+			"fix_ObjectPosition1Multiplier = 2.0\n"
+			"fix_ObjectPosition2Multiplier = 3.0\n"
+			"fix_MatrixOperand1 = cb3[0]\n"
+			"fix_MatrixOperand1Multiplier = 4.0\n"
+			"[ShaderRegexMissingModel]\n"
+			"$x = 1\n"
+			"[ShaderRegexOrphan.Pattern]\n"
+			"^ret$\n");
+		std::wstring statusMsg;
+		bool hadWarnings = false;
+		H8Require(DX12ModRuntimeLoad(cfgIni.c_str(), &statusMsg, &hadWarnings, nullptr, DX12ModLoadReason::UserReload),
+			"H8-07 load decompiler+regex ini");
+		DX12ModRefreshRuntimeStateAfterReload();
+		DX12HotPathState::Update();
+		H8Require(hadWarnings && statusMsg.find(L"2 warning(s)") != std::wstring::npos,
+			"H8-07 missing shader_model and orphan ShaderRegex.Pattern emitted exactly 2 warnings");
+
+		const auto orphanOnlyIni = dir / L"orphan_only_h807.ini";
+		WriteH8TextFile(orphanOnlyIni, "[ShaderRegexOrphanOnly.Pattern]\n^ret$\n");
+		statusMsg.clear();
+		hadWarnings = false;
+		H8Require(DX12ModRuntimeLoad(orphanOnlyIni.c_str(), &statusMsg, &hadWarnings, nullptr, DX12ModLoadReason::UserReload),
+			"H8-07 load orphan ShaderRegex ini");
+		H8Require(hadWarnings && statusMsg.find(L"1 warning(s)") != std::wstring::npos,
+			"H8-07 orphan [ShaderRegex*.Pattern] without main section emitted warning");
+
+		const auto missingModelOnlyIni = dir / L"missing_model_only_h807.ini";
+		WriteH8TextFile(missingModelOnlyIni, "[ShaderRegexNoModelOnly]\n$x = 1\n");
+		statusMsg.clear();
+		hadWarnings = false;
+		H8Require(DX12ModRuntimeLoad(missingModelOnlyIni.c_str(), &statusMsg, &hadWarnings, nullptr, DX12ModLoadReason::UserReload),
+			"H8-07 load missing shader_model ShaderRegex ini");
+		H8Require(hadWarnings && statusMsg.find(L"1 warning(s)") != std::wstring::npos,
+			"H8-07 [ShaderRegex*] missing shader_model emitted warning");
+
+		// Reload cfgIni so exportConfig autoFix assertions below inspect its parsed values
+		H8Require(DX12ModRuntimeLoad(cfgIni.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload),
+			"H8-07 reload decompiler ini");
+		DX12ModRefreshRuntimeStateAfterReload();
+		DX12HotPathState::Update();
+
+		const auto expCfg = DX12GetShaderExportConfig();
+		H8Require(expCfg.autoFix.fixSvPosition && expCfg.autoFix.recompileVs &&
+			expCfg.autoFix.zRepairDepthTexture1 == "t125" && expCfg.autoFix.zRepairDepthTextureReg1 == 'x' &&
+			expCfg.autoFix.zRepairDepthTexture2 == "t126" && expCfg.autoFix.zRepairDepthTextureReg2 == 'y' &&
+			expCfg.autoFix.zRepairZPosCalc1 == "r0.x" && expCfg.autoFix.zRepairZPosCalc2 == "r0.y" &&
+			expCfg.autoFix.zRepairPositionTexture == "t124" && expCfg.autoFix.zRepairWorldPosCalc == "r1.xyz" &&
+			expCfg.autoFix.zRepairDependencies1.size() == 2 && expCfg.autoFix.zRepairDependencies2.size() == 2 &&
+			expCfg.autoFix.invTransforms.size() == 2 && expCfg.autoFix.zRepairDepthBuffer &&
+			expCfg.autoFix.zBufferHashToInject == 0x1234abcd &&
+			expCfg.autoFix.backProjectVector1 == "cb1[0]" && expCfg.autoFix.backProjectVector2 == "cb1[1]" &&
+			expCfg.autoFix.objectPosId1 == "cb2[0]" && expCfg.autoFix.objectPosId2 == "cb2[1]" &&
+			expCfg.autoFix.objectPosMul1 == "2.0" && expCfg.autoFix.objectPosMul2 == "3.0" &&
+			expCfg.autoFix.matrixPosId1 == "cb3[0]" && expCfg.autoFix.matrixPosMul1 == "4.0",
+			"H8-07 all 19 [Rendering] decompiler auto-fix options parsed into DX12ShaderExportConfig");
+
+		// Verify export_hlsl=1 emits HLSL errors comment if recompile fails (e.g. invalid override shader model)
+		auto simplePs = CompileH8Shader("float4 main() : SV_Target { return float4(1,0,0,1); }\n", "main", "ps_5_0");
+		DX12HlslDecompileOptions decOpts;
+		decOpts.exportLevel = 1;
+		decOpts.overrideShaderModel = "vs_5_0"; // SV_Target is invalid in vs_5_0 -> forces FXC compile error!
+		std::string hlslOut, diagOut;
+		H8Require(DX12DecompileDxbcToHlsl(
+			{ static_cast<const uint8_t *>(simplePs->GetBufferPointer()), simplePs->GetBufferSize() },
+			decOpts, hlslOut, nullptr, &diagOut),
+			"H8-07 DX12DecompileDxbcToHlsl level 1 succeeded");
+		H8Require(hlslOut.find("HLSL errors") != std::string::npos && !diagOut.empty(),
+			"H8-07 export_hlsl=1 emitted HLSL errors comment on failed FXC compile check");
+	}
+
+	// 4. WARP + D3D12 Debug Layer:
+	//    (a) PrepareGameShader with topology=trianglelist survives F10 reload without re-calling IASetPrimitiveTopology
+	//    (b) Inline [CustomShader*] inside [TextureOverride*] supports draw = from_caller AND draw = auto!
+	H8Require(device != nullptr, "H8-07 requires WARP D3D12 device");
+	{
+		H8GpuContext ctx(device);
+		const char *gameVsSrc = "float4 main(float3 pos : POSITION) : SV_Position { return float4(pos, 1.0f); }\n";
+		const char *gamePsSrc = "float4 main() : SV_Target { return float4(0.1f, 0.1f, 0.1f, 1.0f); }\n";
+		auto gameVs = CompileH8Shader(gameVsSrc, "main", "vs_5_0");
+		auto gamePs = CompileH8Shader(gamePsSrc, "main", "ps_5_0");
+		const uint64_t gamePsHash = DX12ModHashShaderBytecode(gamePs->GetBufferPointer(), gamePs->GetBufferSize());
+
+		const auto customVsPath = dir / L"h807_inline_vs.hlsl";
+		const auto customPsGreenPath = dir / L"h807_inline_ps_green.hlsl";
+		const auto customPsBluePath = dir / L"h807_inline_ps_blue.hlsl";
+		WriteH8TextFile(customVsPath,
+			"float4 main(uint id : SV_VertexID) : SV_Position {\n"
+			"  float2 p[3] = { float2(-1,-1), float2(-1,3), float2(3,-1) };\n"
+			"  return float4(p[id % 3], 0.0, 1.0);\n"
+			"}\n");
+		WriteH8TextFile(customPsGreenPath,
+			"float4 main() : SV_Target { return float4(0.0, 1.0, 0.0, 1.0); }\n");
+		WriteH8TextFile(customPsBluePath,
+			"float4 main() : SV_Target { return float4(0.0, 0.0, 1.0, 1.0); }\n");
+
+		D3D12_ROOT_SIGNATURE_DESC rsDesc{};
+		rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+		ComPtr<ID3DBlob> rsBlob, rsErr;
+		H8CheckHr(D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, &rsErr), "H8-07 serialize RS");
+		ComPtr<ID3D12RootSignature> rs;
+		H8CheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(), IID_PPV_ARGS(&rs)), "H8-07 create RS");
+
+		D3D12_INPUT_ELEMENT_DESC inputElem{};
+		inputElem.SemanticName = "POSITION";
+		inputElem.Format = DXGI_FORMAT_R32G32B32_FLOAT;
+		inputElem.InputSlotClass = D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA;
+
+		D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+		pd.pRootSignature = rs.Get();
+		pd.VS = { gameVs->GetBufferPointer(), gameVs->GetBufferSize() };
+		pd.PS = { gamePs->GetBufferPointer(), gamePs->GetBufferSize() };
+		pd.InputLayout = { &inputElem, 1 };
+		pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+		pd.SampleMask = UINT_MAX;
+		pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+		pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+		pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+		pd.NumRenderTargets = 1;
+		pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+		pd.SampleDesc.Count = 1;
+		ComPtr<ID3D12PipelineState> pso;
+		H8CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso)), "H8-07 create PSO");
+
+		const float verts[9] = { -1.f, -1.f, 0.f,  -1.f, 3.f, 0.f,  3.f, -1.f, 0.f };
+		D3D12_HEAP_PROPERTIES upHp{};
+		upHp.Type = D3D12_HEAP_TYPE_UPLOAD;
+		D3D12_RESOURCE_DESC bd{};
+		bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+		bd.Width = sizeof(verts);
+		bd.Height = 1;
+		bd.DepthOrArraySize = 1;
+		bd.MipLevels = 1;
+		bd.SampleDesc.Count = 1;
+		bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+		ComPtr<ID3D12Resource> vbRes;
+		H8CheckHr(ctx.wrappedDevice->CreateCommittedResource(&upHp, D3D12_HEAP_FLAG_NONE, &bd,
+			D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&vbRes)), "H8-07 create VB");
+		void *mapped = nullptr;
+		H8CheckHr(vbRes->Map(0, nullptr, &mapped), "H8-07 map VB");
+		std::memcpy(mapped, verts, sizeof(verts));
+		vbRes->Unmap(0, nullptr);
+		D3D12_VERTEX_BUFFER_VIEW vbv{ vbRes->GetGPUVirtualAddress(), sizeof(verts), 12 };
+		const uint32_t vbHash = DX12HashIaBufferContentView(vbv.BufferLocation, vbv.SizeInBytes, vbv.StrideInBytes, 0, 0);
+
+		auto rt = CreateH8Texture2D(ctx.wrappedDevice.Get(), 8, 8, DXGI_FORMAT_R8G8B8A8_UNORM,
+			D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+		D3D12_DESCRIPTOR_HEAP_DESC rtvHd{};
+		rtvHd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+		rtvHd.NumDescriptors = 1;
+		ComPtr<ID3D12DescriptorHeap> rtvHeap;
+		H8CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHd, IID_PPV_ARGS(&rtvHeap)), "H8-07 create RTV heap");
+		ctx.wrappedDevice->CreateRenderTargetView(rt.Get(), nullptr, rtvHeap->GetCPUDescriptorHandleForHeapStart());
+		const D3D12_CPU_DESCRIPTOR_HANDLE rtvH = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+
+		auto readCenterRgba = [&]() -> std::array<uint8_t, 4> {
+			D3D12_HEAP_PROPERTIES rbHp{};
+			rbHp.Type = D3D12_HEAP_TYPE_READBACK;
+			D3D12_RESOURCE_DESC rbDesc{};
+			rbDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+			rbDesc.Width = 256 * 8;
+			rbDesc.Height = 1;
+			rbDesc.DepthOrArraySize = 1;
+			rbDesc.MipLevels = 1;
+			rbDesc.SampleDesc.Count = 1;
+			rbDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+			ComPtr<ID3D12Resource> rb;
+			H8CheckHr(ctx.wrappedDevice->CreateCommittedResource(&rbHp, D3D12_HEAP_FLAG_NONE, &rbDesc,
+				D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rb)), "H8-07 readback buf");
+			ctx.Reset();
+			D3D12_RESOURCE_BARRIER b{};
+			b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+			b.Transition = { rt.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+				D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE };
+			ctx.list->ResourceBarrier(1, &b);
+			D3D12_TEXTURE_COPY_LOCATION srcLoc{ rt.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, { 0 } };
+			D3D12_TEXTURE_COPY_LOCATION dstLoc{ rb.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {} };
+			dstLoc.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, 8, 8, 1, 256 };
+			ctx.list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+			std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+			ctx.list->ResourceBarrier(1, &b);
+			ctx.ExecuteAndWait();
+			uint8_t *p = nullptr;
+			H8CheckHr(rb->Map(0, nullptr, reinterpret_cast<void **>(&p)), "H8-07 map readback");
+			std::array<uint8_t, 4> px{ p[4 * 256 + 4 * 4 + 0], p[4 * 256 + 4 * 4 + 1], p[4 * 256 + 4 * 4 + 2], p[4 * 256 + 4 * 4 + 3] };
+			rb->Unmap(0, nullptr);
+			return px;
+		};
+
+		char hexPs[32], hexVb[16];
+		std::snprintf(hexPs, sizeof(hexPs), "%016llx", static_cast<unsigned long long>(gamePsHash));
+		std::snprintf(hexVb, sizeof(hexVb), "%08x", vbHash);
+
+		// (a) PrepareGameShader with topology=trianglelist AFTER F10 reload without re-calling IASetPrimitiveTopology
+		const auto topoIni = dir / L"topo_h807.ini";
+		WriteH8TextFile(topoIni,
+			"[ShaderOverrideTopo]\n"
+			"hash = " + std::string(hexPs) + "\n"
+			"handling = skip\n"
+			"run = CustomShaderTopoGreen\n"
+			"[CustomShaderTopoGreen]\n"
+			"ps = h807_inline_ps_green.hlsl\n"
+			"topology = triangle_list\n"
+			"draw = 3, 0\n");
+		LoadH8Ini(topoIni, "H8-07 load topo ini");
+		ctx.Reset();
+		D3D12_VIEWPORT vp{ 0.f, 0.f, 8.f, 8.f, 0.f, 1.f };
+		D3D12_RECT sc{ 0, 0, 8, 8 };
+		const float clearClr[4] = { 0.f, 0.f, 0.f, 0.f };
+		ctx.list->ClearRenderTargetView(rtvH, clearClr, 0, nullptr);
+		ctx.list->OMSetRenderTargets(1, &rtvH, FALSE, nullptr);
+		ctx.list->RSSetViewports(1, &vp);
+		ctx.list->RSSetScissorRects(1, &sc);
+		ctx.list->SetGraphicsRootSignature(rs.Get());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->IASetVertexBuffers(0, 1, &vbv);
+		ctx.list->SetPipelineState(pso.Get());
+		// Simulate F10 reload while command list already has topology bound from previous generation!
+		LoadH8Ini(topoIni, "H8-07 F10 reload topo ini while topology already bound");
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.ExecuteAndWait();
+		const auto pxTopo = readCenterRgba();
+		if (!(pxTopo[0] == 0 && pxTopo[1] == 255 && pxTopo[2] == 0)) {
+			std::fprintf(stderr, "H8-07 pxTopo = (%u,%u,%u,%u)\n", pxTopo[0], pxTopo[1], pxTopo[2], pxTopo[3]);
+		}
+		H8Require(pxTopo[0] == 0 && pxTopo[1] == 255 && pxTopo[2] == 0,
+			"H8-07 PrepareGameShader with topology=triangle_list ran after F10 reload without re-setting topology");
+
+		// (b) Inline [CustomShader*] inside [TextureOverride*] with draw = from_caller AND draw = auto
+		const auto inlineIni = dir / L"inline_h807.ini";
+		WriteH8TextFile(inlineIni,
+			"[ShaderOverrideInline]\n"
+			"hash = " + std::string(hexPs) + "\n"
+			"checktextureoverride = vb0\n"
+			"[TextureOverrideInlineVb]\n"
+			"hash = " + std::string(hexVb) + "\n"
+			"handling = skip\n"
+			"run = CustomShaderInlineFromCaller\n"
+			"[CustomShaderInlineFromCaller]\n"
+			"vs = h807_inline_vs.hlsl\n"
+			"ps = h807_inline_ps_blue.hlsl\n"
+			"draw = from_caller\n");
+		LoadH8Ini(inlineIni, "H8-07 load inline from_caller ini");
+		ctx.Reset();
+		ctx.list->ClearRenderTargetView(rtvH, clearClr, 0, nullptr);
+		ctx.list->OMSetRenderTargets(1, &rtvH, FALSE, nullptr);
+		ctx.list->RSSetViewports(1, &vp);
+		ctx.list->RSSetScissorRects(1, &sc);
+		ctx.list->SetGraphicsRootSignature(rs.Get());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->IASetVertexBuffers(0, 1, &vbv);
+		ctx.list->SetPipelineState(pso.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.ExecuteAndWait();
+		const auto pxFromCaller = readCenterRgba();
+		H8Require(pxFromCaller[0] == 0 && pxFromCaller[1] == 0 && pxFromCaller[2] == 255,
+			"H8-07 inline [CustomShader*] inside [TextureOverride*] rendered draw = from_caller");
+
+		WriteH8TextFile(inlineIni,
+			"[ShaderOverrideInline]\n"
+			"hash = " + std::string(hexPs) + "\n"
+			"checktextureoverride = vb0\n"
+			"[TextureOverrideInlineVb]\n"
+			"hash = " + std::string(hexVb) + "\n"
+			"handling = skip\n"
+			"run = CustomShaderInlineAuto\n"
+			"[CustomShaderInlineAuto]\n"
+			"vs = h807_inline_vs.hlsl\n"
+			"ps = h807_inline_ps_green.hlsl\n"
+			"draw = auto\n");
+		LoadH8Ini(inlineIni, "H8-07 load inline auto ini");
+		ctx.Reset();
+		ctx.list->ClearRenderTargetView(rtvH, clearClr, 0, nullptr);
+		ctx.list->OMSetRenderTargets(1, &rtvH, FALSE, nullptr);
+		ctx.list->RSSetViewports(1, &vp);
+		ctx.list->RSSetScissorRects(1, &sc);
+		ctx.list->SetGraphicsRootSignature(rs.Get());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->IASetVertexBuffers(0, 1, &vbv);
+		ctx.list->SetPipelineState(pso.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.ExecuteAndWait();
+		const auto pxAuto = readCenterRgba();
+		H8Require(pxAuto[0] == 0 && pxAuto[1] == 255 && pxAuto[2] == 0,
+			"H8-07 [CustomShader*] inside [TextureOverride*] rendered draw = auto (gameDrawBody + iaPropertyEpoch)");
+
+		WriteH8TextFile(inlineIni,
+			"[ShaderOverrideInline]\n"
+			"hash = " + std::string(hexPs) + "\n"
+			"checktextureoverride = vb0\n"
+			"[TextureOverrideInlineVb]\n"
+			"hash = " + std::string(hexVb) + "\n"
+			"handling = skip\n"
+			"run = CustomShaderExplicitInlineAuto\n"
+			"[CustomShaderExplicitInlineAuto]\n"
+			"scope = inline\n"
+			"vs = h807_inline_vs.hlsl\n"
+			"ps = h807_inline_ps_blue.hlsl\n"
+			"draw = auto\n");
+		LoadH8Ini(inlineIni, "H8-07 load scope=inline auto ini");
+		ctx.Reset();
+		ctx.list->ClearRenderTargetView(rtvH, clearClr, 0, nullptr);
+		ctx.list->OMSetRenderTargets(1, &rtvH, FALSE, nullptr);
+		ctx.list->RSSetViewports(1, &vp);
+		ctx.list->RSSetScissorRects(1, &sc);
+		ctx.list->SetGraphicsRootSignature(rs.Get());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->IASetVertexBuffers(0, 1, &vbv);
+		ctx.list->SetPipelineState(pso.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.ExecuteAndWait();
+		const auto pxInlineAuto = readCenterRgba();
+		H8Require(pxInlineAuto[0] == 0 && pxInlineAuto[1] == 0 && pxInlineAuto[2] == 255,
+			"H8-07 scope=inline [CustomShader*] rendered draw = auto via RecordInlineGraphicsElement");
+
+		ctx.DumpDebugMessages();
+		H8Require(ctx.debugErrorCount == 0, "H8-07 WARP test had 0 D3D12 Debug Layer errors");
+	}
+
+	const auto emptyIni = dir / L"empty.ini";
+	WriteH8TextFile(emptyIni, "[Constants]\n");
+	LoadH8Ini(emptyIni, "H8-07 reload empty ini");
+	std::filesystem::remove_all(dir, ec);
+	std::printf("PASS parity-h8-07-shaders-customshader-regex-decompiler\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH8AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -2075,6 +2538,10 @@ bool RunDx12ParityH8AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h8-06-present-clear-key-indirect-callbacks") == 0) {
 		TestH806PresentClearKeyIndirectCallbacksParity(factory, device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h8-07-shaders-customshader-regex-decompiler") == 0) {
+		TestH807ShadersCustomShaderRegexDecompilerParity(factory, device);
 		return true;
 	}
 	return false;

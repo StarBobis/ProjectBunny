@@ -57,10 +57,15 @@ HRESULT CreatePipeline(const DX12StoredPso &source, DX12BinaryPipeline &result)
 	bool wantsIniParams = false;
 	for (size_t i = 0; i < DX12GraphicsShaderFields.size(); ++i) {
 		const auto &bc = desc.*DX12GraphicsShaderFields[i].bytecode;
+		UINT stageReg = 0;
+		bool stageIsBuf = false;
 		if (bc.pShaderBytecode && bc.BytecodeLength &&
-			DX12ShaderDetectIniParams(bc.pShaderBytecode, bc.BytecodeLength, configuredIniParams, &detectedReg, &isBuf)) {
-			wantsIniParams = true;
-			break;
+			DX12ShaderDetectIniParams(bc.pShaderBytecode, bc.BytecodeLength, configuredIniParams, &stageReg, &stageIsBuf)) {
+			if (!wantsIniParams || (isBuf && !stageIsBuf)) {
+				detectedReg = stageReg;
+				isBuf = stageIsBuf;
+				wantsIniParams = true;
+			}
 		}
 	}
 	if (wantsIniParams) {

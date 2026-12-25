@@ -340,6 +340,199 @@ void WriteSamplerDesc2(ID3D12Device *device, D3D12_CPU_DESCRIPTOR_HANDLE dst, co
 	device->CreateSampler(&fallback, dst);
 }
 
+bool FindDxbcChunkBytes(const uint8_t *bytes, size_t size, uint32_t fourCC,
+	const uint8_t **outPayload, size_t *outSize)
+{
+	if (!bytes || size < 32 || std::memcmp(bytes, "DXBC", 4) != 0)
+		return false;
+	uint32_t chunkCount = 0;
+	std::memcpy(&chunkCount, bytes + 28, sizeof(chunkCount));
+	if (chunkCount > 256 || 32 + static_cast<size_t>(chunkCount) * 4 > size)
+		return false;
+	for (uint32_t i = 0; i < chunkCount; ++i) {
+		uint32_t offset = 0;
+		std::memcpy(&offset, bytes + 32 + static_cast<size_t>(i) * 4, sizeof(offset));
+		if (offset > size - 8)
+			continue;
+		uint32_t tag = 0, chunkSize = 0;
+		std::memcpy(&tag, bytes + offset, sizeof(tag));
+		std::memcpy(&chunkSize, bytes + offset + 4, sizeof(chunkSize));
+		if (tag == fourCC && static_cast<size_t>(offset) + 8 + chunkSize <= size) {
+			if (outPayload) *outPayload = bytes + offset + 8;
+			if (outSize) *outSize = chunkSize;
+			return true;
+		}
+	}
+	return false;
+}
+
+bool FindDxbcProgramPayload(const void *bytes, SIZE_T size,
+	const uint8_t **outPayload, size_t *outSize)
+{
+	constexpr uint32_t kShex = 'S' | ('H' << 8) | ('E' << 16) | ('X' << 24);
+	constexpr uint32_t kShdr = 'S' | ('H' << 8) | ('D' << 16) | ('R' << 24);
+	const auto *data = static_cast<const uint8_t *>(bytes);
+	return FindDxbcChunkBytes(data, size, kShex, outPayload, outSize) ||
+		FindDxbcChunkBytes(data, size, kShdr, outPayload, outSize);
+}
+
+bool DetectDxbcTokenSampler0(const void *bytes, SIZE_T size,
+	bool *outDeclared, bool *outComparison)
+{
+	const uint8_t *payload = nullptr;
+	size_t payloadSize = 0;
+	if (!FindDxbcProgramPayload(bytes, size, &payload, &payloadSize) ||
+		payloadSize < 8 || (payloadSize % 4) != 0)
+		return false;
+	uint32_t version = 0, wordCount = 0;
+	std::memcpy(&version, payload, 4);
+	std::memcpy(&wordCount, payload + 4, 4);
+	const uint32_t major = (version >> 4) & 0xFu;
+	const uint32_t minor = version & 0xFu;
+	if (!((major == 4 && minor <= 1) || (major == 5 && minor <= 1)))
+		return false;
+	const bool isSm51 = (major == 5 && minor == 1);
+	if (wordCount < 2 || wordCount > payloadSize / 4)
+		return false;
+	auto readWord = [&](size_t idx, uint32_t &val) -> bool {
+		if (idx >= wordCount) return false;
+		std::memcpy(&val, payload + idx * 4, 4);
+		return true;
+	};
+	bool found = false;
+	size_t cursor = 2;
+	while (cursor < wordCount) {
+		uint32_t token = 0;
+		if (!readWord(cursor, token)) break;
+		const uint32_t opcode = token & 0x7FFu;
+		uint32_t length = (token >> 24) & 0x7Fu;
+		if (opcode == 53u) { // D3D10_SB_OPCODE_CUSTOMDATA
+			if (!readWord(cursor + 1, length) || length < 2 || length > wordCount - cursor)
+				break;
+			cursor += length;
+			continue;
+		}
+		if (!length || length > wordCount - cursor) break;
+		if (opcode == 90u) { // D3D10_SB_OPCODE_DCL_SAMPLER
+			size_t opPos = cursor + 1;
+			const size_t instEnd = cursor + length;
+			uint32_t ext = token;
+			while (ext & 0x80000000u) {
+				if (opPos >= instEnd || !readWord(opPos++, ext)) break;
+			}
+			uint32_t operand = 0;
+			if (opPos < instEnd && readWord(opPos++, operand)) {
+				ext = operand;
+				while (ext & 0x80000000u) {
+					if (opPos >= instEnd || !readWord(opPos++, ext)) break;
+				}
+				const uint32_t opType = (operand >> 12) & 0xFFu;
+				const uint32_t dims = (operand >> 20) & 0x3u;
+				const uint32_t samplerMode = (token >> 11) & 0xFu;
+				uint32_t lower = 0, upper = 0, space = 0;
+				bool valid = false;
+				if (isSm51 && opType == 6u && dims == 3u) {
+					uint32_t rangeId = 0;
+					valid = readWord(opPos++, rangeId) && readWord(opPos++, lower) &&
+						readWord(opPos++, upper) && readWord(opPos++, space);
+				} else if (!isSm51 && opType == 6u && dims == 1u) {
+					valid = readWord(opPos++, lower);
+					upper = lower;
+				}
+				if (valid && space == 0 && lower == 0) {
+					if (outDeclared) *outDeclared = true;
+					if (outComparison && samplerMode == 1u) *outComparison = true;
+					found = true;
+				}
+			}
+		}
+		cursor += length;
+	}
+	return found;
+}
+
+bool DetectDxbcTokenIniParams(const void *bytes, SIZE_T size, int configuredRegister,
+	UINT *outRegister, bool *outIsBuffer)
+{
+	if (configuredRegister < 0)
+		return false;
+	const uint8_t *payload = nullptr;
+	size_t payloadSize = 0;
+	if (!FindDxbcProgramPayload(bytes, size, &payload, &payloadSize) ||
+		payloadSize < 8 || (payloadSize % 4) != 0)
+		return false;
+	uint32_t version = 0, wordCount = 0;
+	std::memcpy(&version, payload, 4);
+	std::memcpy(&wordCount, payload + 4, 4);
+	const uint32_t major = (version >> 4) & 0xFu;
+	const uint32_t minor = version & 0xFu;
+	if (!((major == 4 && minor <= 1) || (major == 5 && minor <= 1)))
+		return false;
+	const bool isSm51 = (major == 5 && minor == 1);
+	if (wordCount < 2 || wordCount > payloadSize / 4)
+		return false;
+	auto readWord = [&](size_t idx, uint32_t &val) -> bool {
+		if (idx >= wordCount) return false;
+		std::memcpy(&val, payload + idx * 4, 4);
+		return true;
+	};
+	const UINT targetReg = static_cast<UINT>(configuredRegister);
+	size_t cursor = 2;
+	while (cursor < wordCount) {
+		uint32_t token = 0;
+		if (!readWord(cursor, token)) break;
+		const uint32_t opcode = token & 0x7FFu;
+		uint32_t length = (token >> 24) & 0x7Fu;
+		if (opcode == 53u) { // D3D10_SB_OPCODE_CUSTOMDATA
+			if (!readWord(cursor + 1, length) || length < 2 || length > wordCount - cursor)
+				break;
+			cursor += length;
+			continue;
+		}
+		if (!length || length > wordCount - cursor) break;
+		if (opcode == 88u) { // D3D10_SB_OPCODE_DCL_RESOURCE
+			const uint32_t resDim = (token >> 11) & 0x1Fu;
+			const bool isBuf = (resDim == 1u);   // D3D10_SB_RESOURCE_DIMENSION_BUFFER
+			const bool isTex1D = (resDim == 2u); // D3D10_SB_RESOURCE_DIMENSION_TEXTURE1D
+			if (isTex1D || isBuf) {
+				size_t opPos = cursor + 1;
+				const size_t instEnd = cursor + length;
+				uint32_t ext = token;
+				while (ext & 0x80000000u) {
+					if (opPos >= instEnd || !readWord(opPos++, ext)) break;
+				}
+				uint32_t operand = 0;
+				if (opPos < instEnd && readWord(opPos++, operand)) {
+					ext = operand;
+					while (ext & 0x80000000u) {
+						if (opPos >= instEnd || !readWord(opPos++, ext)) break;
+					}
+					const uint32_t opType = (operand >> 12) & 0xFFu;
+					const uint32_t dims = (operand >> 20) & 0x3u;
+					uint32_t lower = 0, upper = 0, retToken = 0, space = 0;
+					bool valid = false;
+					if (isSm51 && opType == 7u && dims == 3u) {
+						uint32_t rangeId = 0;
+						valid = readWord(opPos++, rangeId) && readWord(opPos++, lower) &&
+							readWord(opPos++, upper) && readWord(opPos++, retToken) && readWord(opPos++, space);
+					} else if (!isSm51 && opType == 7u && dims == 1u) {
+						valid = readWord(opPos++, lower) && readWord(opPos++, retToken);
+						upper = lower;
+					}
+					const bool isFloat = (retToken & 0xFu) == 5u; // D3D10_SB_RETURN_TYPE_FLOAT
+					if (valid && isFloat && space == 0 && targetReg >= lower && targetReg <= upper) {
+						if (outRegister) *outRegister = targetReg;
+						if (outIsBuffer) *outIsBuffer = isBuf;
+						return true;
+					}
+				}
+			}
+		}
+		cursor += length;
+	}
+	return false;
+}
+
 } // namespace
 
 void DX12ShaderDetectSampler0(const void *bytes, SIZE_T size,
@@ -350,8 +543,10 @@ void DX12ShaderDetectSampler0(const void *bytes, SIZE_T size,
 	ComPtr<ID3D12ShaderReflection> reflection;
 	D3D12_SHADER_DESC desc{};
 	if (FAILED(Bunny::DX12CustomShaderCompile::Reflect(bytes, size, &reflection)) ||
-		FAILED(reflection->GetDesc(&desc)))
+		FAILED(reflection->GetDesc(&desc)) || desc.BoundResources == 0) {
+		DetectDxbcTokenSampler0(bytes, size, outDeclared, outComparison);
 		return;
+	}
 	for (UINT i = 0; i < desc.BoundResources; ++i) {
 		D3D12_SHADER_INPUT_BIND_DESC bind{};
 		if (FAILED(reflection->GetResourceBindingDesc(i, &bind)) || bind.Space != 0)
@@ -370,13 +565,14 @@ void DX12ShaderDetectSampler0(const void *bytes, SIZE_T size,
 bool DX12ShaderDetectIniParams(const void *bytes, SIZE_T size, int configuredRegister,
 	UINT *outRegister, bool *outIsBuffer)
 {
-	if (!bytes || !size)
+	if (!bytes || !size || configuredRegister < 0)
 		return false;
 	ComPtr<ID3D12ShaderReflection> reflection;
 	D3D12_SHADER_DESC desc{};
 	if (FAILED(Bunny::DX12CustomShaderCompile::Reflect(bytes, size, &reflection)) ||
-		FAILED(reflection->GetDesc(&desc)))
-		return false;
+		FAILED(reflection->GetDesc(&desc)) || desc.BoundResources == 0) {
+		return DetectDxbcTokenIniParams(bytes, size, configuredRegister, outRegister, outIsBuffer);
+	}
 	for (UINT i = 0; i < desc.BoundResources; ++i) {
 		D3D12_SHADER_INPUT_BIND_DESC bind{};
 		if (FAILED(reflection->GetResourceBindingDesc(i, &bind)) || bind.Space != 0)
@@ -388,7 +584,7 @@ bool DX12ShaderDetectIniParams(const void *bytes, SIZE_T size, int configuredReg
 		if (!isTex1D && !isBuf)
 			continue;
 		const bool nameMatch = bind.Name && !_stricmp(bind.Name, "IniParams");
-		const bool regMatch = isTex1D && configuredRegister >= 0 &&
+		const bool regMatch = isTex1D &&
 			static_cast<UINT>(configuredRegister) >= bind.BindPoint &&
 			(bind.BindCount == 0 || static_cast<UINT>(configuredRegister) - bind.BindPoint < bind.BindCount);
 		if (nameMatch || regMatch) {
@@ -707,7 +903,7 @@ bool DX12AugmentedRootBindScope::Bind(ID3D12GraphicsCommandList *list, DX12Simul
 					if (targetSlot >= range.baseShaderRegister &&
 						(range.numDescriptors == UINT_MAX || targetSlot - range.baseShaderRegister < range.numDescriptors)) {
 						const UINT64 offset = UINT64(range.effectiveOffset) + (targetSlot - range.baseShaderRegister);
-						if (offset < 2048) {
+						if (offset < 4096) {
 							patchOffsets.push_back(static_cast<UINT>(offset));
 							maxRequiredForPatch = (std::max)(maxRequiredForPatch, static_cast<UINT>(offset) + 1u);
 						}
@@ -720,7 +916,7 @@ bool DX12AugmentedRootBindScope::Bind(ID3D12GraphicsCommandList *list, DX12Simul
 					const D3D12_CPU_DESCRIPTOR_HANDLE cpu = p.cpuHandle.ptr ?
 						p.cpuHandle : (p.textureView ? p.textureView->cpu : D3D12_CPU_DESCRIPTOR_HANDLE{});
 					if (p.rootParameterIndex == param.rootParameterIndex && cpu.ptr &&
-						p.descriptorOffset < 2048) {
+						p.descriptorOffset < 4096) {
 						maxRequiredForPatch = (std::max)(maxRequiredForPatch, p.descriptorOffset + 1u);
 					}
 				}
@@ -760,15 +956,15 @@ bool DX12AugmentedRootBindScope::Bind(ID3D12GraphicsCommandList *list, DX12Simul
 				if (rangeCount == UINT_MAX) {
 					const UINT64 avail = capacity > baseIndex + range.effectiveOffset ?
 						capacity - baseIndex - range.effectiveOffset : 0;
-					rangeCount = static_cast<UINT>((std::min)(avail, UINT64{256}));
+					rangeCount = static_cast<UINT>((std::min)(avail, UINT64{4096}));
 				}
 				const UINT64 end = UINT64(range.effectiveOffset) + rangeCount;
-				if (end > capacity - baseIndex || end > 2048)
+				if (end > capacity - baseIndex || end > 4096)
 					return false;
 				copyCount = (std::max)(copyCount, static_cast<UINT>(end));
 			}
 			const UINT descCount = (std::max)(copyCount, maxRequiredForPatch);
-			if (descCount > 2048)
+			if (descCount > 4096)
 				return false;
 			if (descCount > 0) {
 				CopiedTableEntry entry{};

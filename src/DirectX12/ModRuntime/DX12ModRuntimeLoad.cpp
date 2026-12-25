@@ -643,6 +643,139 @@ static int ReadExportHlslLevel(const Bunny::IniDocument &ini, std::vector<std::w
 	return *parsed;
 }
 
+static std::string NarrowDecompilerSetting(const std::wstring &value)
+{
+	const auto trimmed = Bunny::IniDocumentText::Trim(value);
+	std::string out;
+	out.reserve(trimmed.size());
+	for (wchar_t ch : trimmed)
+		out.push_back(ch <= 0x7f ? static_cast<char>(ch) : '?');
+	return out;
+}
+
+static void ParseDecompilerDepthTexture(const std::wstring &value, const wchar_t *key,
+	std::string &outTexture, char &outComponent, std::vector<std::wstring> *warnings)
+{
+	const std::string narrow = NarrowDecompilerSetting(value);
+	if (narrow.size() < 3 || narrow[narrow.size() - 2] != '.' ||
+		std::strchr("xyzwrgba", narrow.back()) == nullptr) {
+		if (warnings)
+			warnings->push_back(std::wstring(L"Invalid [Rendering] ") + key + L"=" + value +
+				L": expected texture.component (x/y/z/w/r/g/b/a)");
+		return;
+	}
+	outTexture = narrow.substr(0, narrow.size() - 2);
+	outComponent = narrow.back();
+}
+
+static void ParseDecompilerCsvList(const std::wstring &value, std::vector<std::string> &outList)
+{
+	outList.clear();
+	const std::string narrow = NarrowDecompilerSetting(value);
+	size_t pos = 0;
+	while (pos < narrow.size()) {
+		while (pos < narrow.size() && (narrow[pos] == ' ' || narrow[pos] == '\t' || narrow[pos] == ','))
+			++pos;
+		if (pos >= narrow.size())
+			break;
+		size_t end = pos;
+		while (end < narrow.size() && narrow[end] != ',' && narrow[end] != ' ' && narrow[end] != '\t')
+			++end;
+		if (end > pos)
+			outList.emplace_back(narrow.substr(pos, end - pos));
+		pos = end;
+	}
+}
+
+static DX12DecompilerAutoFixSettings ReadDecompilerAutoFixSettings(
+	const Bunny::IniDocument &ini, std::vector<std::wstring> *warnings)
+{
+	DX12DecompilerAutoFixSettings out;
+	out.fixSvPosition = ShaderListingOption(ini, L"fix_sv_position", warnings);
+	out.recompileVs = ShaderListingOption(ini, L"recompile_all_vs", warnings);
+	std::wstring val;
+	if (ini.GetString(L"Rendering", L"fix_ZRepair_DepthTexture1", &val) && !Bunny::IniDocumentText::Trim(val).empty())
+		ParseDecompilerDepthTexture(val, L"fix_ZRepair_DepthTexture1", out.zRepairDepthTexture1, out.zRepairDepthTextureReg1, warnings);
+	if (ini.GetString(L"Rendering", L"fix_ZRepair_DepthTexture2", &val) && !Bunny::IniDocumentText::Trim(val).empty())
+		ParseDecompilerDepthTexture(val, L"fix_ZRepair_DepthTexture2", out.zRepairDepthTexture2, out.zRepairDepthTextureReg2, warnings);
+	if (ini.GetString(L"Rendering", L"fix_ZRepair_ZPosCalc1", &val))
+		out.zRepairZPosCalc1 = NarrowDecompilerSetting(val);
+	if (ini.GetString(L"Rendering", L"fix_ZRepair_ZPosCalc2", &val))
+		out.zRepairZPosCalc2 = NarrowDecompilerSetting(val);
+	if (ini.GetString(L"Rendering", L"fix_ZRepair_PositionTexture", &val))
+		out.zRepairPositionTexture = NarrowDecompilerSetting(val);
+	if (ini.GetString(L"Rendering", L"fix_ZRepair_PositionCalc", &val))
+		out.zRepairWorldPosCalc = NarrowDecompilerSetting(val);
+	if (ini.GetString(L"Rendering", L"fix_ZRepair_Dependencies1", &val))
+		ParseDecompilerCsvList(val, out.zRepairDependencies1);
+	if (ini.GetString(L"Rendering", L"fix_ZRepair_Dependencies2", &val))
+		ParseDecompilerCsvList(val, out.zRepairDependencies2);
+	if (ini.GetString(L"Rendering", L"fix_InvTransform", &val))
+		ParseDecompilerCsvList(val, out.invTransforms);
+	if (ini.GetString(L"Rendering", L"fix_ZRepair_DepthTextureHash", &val)) {
+		unsigned long hash = 0;
+		if (swscanf_s(Bunny::IniDocumentText::Trim(val).c_str(), L"%08lx", &hash) == 1) {
+			out.zBufferHashToInject = static_cast<uint32_t>(hash);
+			out.zRepairDepthBuffer = out.zBufferHashToInject != 0;
+		}
+	}
+	if (ini.GetString(L"Rendering", L"fix_BackProjectionTransform1", &val))
+		out.backProjectVector1 = NarrowDecompilerSetting(val);
+	if (ini.GetString(L"Rendering", L"fix_BackProjectionTransform2", &val))
+		out.backProjectVector2 = NarrowDecompilerSetting(val);
+	if (ini.GetString(L"Rendering", L"fix_ObjectPosition1", &val))
+		out.objectPosId1 = NarrowDecompilerSetting(val);
+	if (ini.GetString(L"Rendering", L"fix_ObjectPosition2", &val))
+		out.objectPosId2 = NarrowDecompilerSetting(val);
+	if (ini.GetString(L"Rendering", L"fix_ObjectPosition1Multiplier", &val))
+		out.objectPosMul1 = NarrowDecompilerSetting(val);
+	if (ini.GetString(L"Rendering", L"fix_ObjectPosition2Multiplier", &val))
+		out.objectPosMul2 = NarrowDecompilerSetting(val);
+	if (ini.GetString(L"Rendering", L"fix_MatrixOperand1", &val))
+		out.matrixPosId1 = NarrowDecompilerSetting(val);
+	if (ini.GetString(L"Rendering", L"fix_MatrixOperand1Multiplier", &val))
+		out.matrixPosMul1 = NarrowDecompilerSetting(val);
+	return out;
+}
+
+static void WarnIncompleteShaderRegexGroups(
+	const Bunny::IniDocument &ini,
+	const Bunny::ShaderRegexMap &parsed,
+	std::vector<std::wstring> &warnings)
+{
+	std::unordered_set<std::wstring> warnedGroups;
+	for (const auto &section : ini.Sections()) {
+		if (!MigotoIniCommandListUtils::StartsWithI(section.name, L"ShaderRegex"))
+			continue;
+		std::wstring groupName = Bunny::MigotoShaderRegexParserText::ShaderRegexGroupName(section.name);
+		if (const auto *mainSec = ini.FindSection(groupName.c_str()))
+			groupName = mainSec->name;
+		if (parsed.contains(groupName))
+			continue;
+		const std::wstring groupKey = Bunny::IniDocumentText::ToLower(groupName);
+		if (!warnedGroups.insert(groupKey).second)
+			continue;
+		const auto *mainSec = ini.FindSection(groupName.c_str());
+		if (!mainSec) {
+			warnings.push_back(section.sourcePath + L" [" + section.name +
+				L"] has no matching [" + groupName + L"] section; group disabled");
+			continue;
+		}
+		bool hasShaderModel = false;
+		for (const auto &entry : mainSec->entries) {
+			if (Bunny::IniDocumentText::ToLower(Bunny::IniDocumentText::Trim(entry.key)) == L"shader_model" &&
+				!Bunny::IniDocumentText::Trim(entry.value).empty()) {
+				hasShaderModel = true;
+				break;
+			}
+		}
+		if (!hasShaderModel) {
+			warnings.push_back(mainSec->sourcePath + L" [" + groupName +
+				L"] missing shader_model; group disabled");
+		}
+	}
+}
+
 // Diagnostics-only reloads publish the F9 settings independently of shader fixes.
 static bool shaderDumpPatchCbOffsets = false;
 static std::atomic<int> gTextureHashVersion{1};
@@ -692,6 +825,7 @@ void DX12SetShaderDumpDirectory(const Bunny::IniDocument &ini, const wchar_t *co
 		exportCfg.dumpUsage = ShaderListingOption(ini, L"dump_usage", nullptr);
 		exportCfg.patchCbOffsets = patchCbOffsets;
 		exportCfg.disassembleUndecipherableCustomData = ShaderListingOption(ini, L"disassemble_undecipherable_custom_data", nullptr);
+		exportCfg.autoFix = ReadDecompilerAutoFixSettings(ini, nullptr);
 		bool cacheConfigured = false;
 		const bool needsCache = exportCfg.exportHlsl >= 1 || exportCfg.exportShaders || exportCfg.exportBinary || exportCfg.exportFixed;
 		exportCfg.cacheDirectory = ShaderCacheDirectory(ini, configPath, needsCache, cacheConfigured).wstring();
@@ -2310,7 +2444,7 @@ static RecordingRequirements FindRecordingRequirements(const Bunny::CommandListM
 			const auto scope = item.second;
 			if (fromGraphicsHook && graphicsRootElements.contains(name))
 				result.needsAugmentedGraphicsRoot = true;
-			if (fromShaderOverride) {
+			if (fromShaderOverride || fromGraphicsHook) {
 				const auto element = gameElements.find(name);
 				if (element != gameElements.end()) {
 					const auto &body = *element->second->gameDrawBody;
@@ -3523,7 +3657,7 @@ static void BindGraphicsShaderBodies(const Bunny::IniDocument &ini, DX12CustomSh
 		ini, std::move(roots), true, acceptSection, acceptAction, hasOverrides ? &declarations : nullptr));
 	for (auto &[name, spec] : elements) {
 		const auto found = bodies->find(Bunny::IniDocumentText::ToLower(name));
-		if (found == bodies->end() || spec.callerGraphics)
+		if (found == bodies->end() || spec.callerGraphics || spec.inlineGraphics)
 			continue;
 		const auto &body = found->second;
 		const auto any = [&](auto match) {
@@ -4322,6 +4456,7 @@ bool DX12ModRuntimeLoad(
 			});
 		Bunny::MigotoShaderOverrideParser::ParseSections(iniLoad.document, &shaderOverrides, &iniLoad.warnings, context);
 		Bunny::MigotoShaderRegexParser::ParseSections(iniLoad.document, &shaderRegexes, iniLoad.warnings, context);
+		WarnIncompleteShaderRegexGroups(iniLoad.document, shaderRegexes, iniLoad.warnings);
 		Bunny::MigotoTextureOverrideParser::ParseSections(iniLoad.document, &textureOverrides, &iniLoad.warnings, context);
 		std::vector<Bunny::CommandListConfig> clearCommandSections;
 		static const wchar_t *const kClearSectionTitles[4] = {
@@ -4501,6 +4636,7 @@ bool DX12ModRuntimeLoad(
 	exportConfig.patchCbOffsets = shaderFixes.dxbc.patchCbOffsets;
 	exportConfig.disassembleUndecipherableCustomData = shaderFixes.dxbc.showCustomData;
 	exportConfig.includeMode = shaderFixes.includeMode;
+	exportConfig.autoFix = ReadDecompilerAutoFixSettings(iniLoad.document, &iniLoad.warnings);
 	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
 	const auto previousDirectory = gShaderFixIndex.directory;
 	ReleaseSRWLockShared(&gModLock);
