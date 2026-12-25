@@ -181,9 +181,11 @@ public:
 			OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
 		if (file == INVALID_HANDLE_VALUE)
 			return false;
-		const DWORD fileSize = GetFileSize(file, nullptr);
+		LARGE_INTEGER fullSize{};
 		bool result = false;
-		if (fileSize != INVALID_FILE_SIZE && fileSize > 0) {
+		if (GetFileSizeEx(file, &fullSize) && fullSize.QuadPart > 0 &&
+			fullSize.QuadPart <= static_cast<LONGLONG>(MAXDWORD)) {
+			const DWORD fileSize = static_cast<DWORD>(fullSize.QuadPart);
 			char *buffer = new (std::nothrow) char[static_cast<size_t>(fileSize) + 1];
 			if (buffer) {
 				DWORD readSize = 0;
@@ -308,9 +310,11 @@ public:
 		if (file == INVALID_HANDLE_VALUE)
 			return false;
 
-		fileSize = GetFileSize(file, nullptr);
-		if (fileSize == INVALID_FILE_SIZE || fileSize == 0)
+		LARGE_INTEGER fullSize{};
+		if (!GetFileSizeEx(file, &fullSize) || fullSize.QuadPart <= 0 ||
+			fullSize.QuadPart > static_cast<LONGLONG>(MAXDWORD))
 			goto out_close;
+		fileSize = static_cast<DWORD>(fullSize.QuadPart);
 
 		buffer = new (std::nothrow) char[static_cast<size_t>(fileSize) + 1];
 		if (!buffer)

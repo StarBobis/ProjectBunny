@@ -354,6 +354,17 @@ public:
 		return active;
 	}
 
+	static bool HasFakeBackBuffersFor(IDXGISwapChain *swapChain)
+	{
+		if (!swapChain || !sHasAnyFakeBackBuffers.load(std::memory_order_acquire))
+			return false;
+		AcquireSRWLockShared(&sFakeBbLock);
+		const auto it = sFakeBackBuffers.find(swapChain);
+		const bool has = (it != sFakeBackBuffers.end() && !it->second.empty());
+		ReleaseSRWLockShared(&sFakeBbLock);
+		return has;
+	}
+
 	static void SetFakeBackBufferIndex(IDXGISwapChain *swapChain, UINT index)
 	{
 		if (!swapChain)

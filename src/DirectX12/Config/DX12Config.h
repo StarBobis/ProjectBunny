@@ -384,10 +384,27 @@ inline bool IniDocument::LoadFromFile(const wchar_t *path)
 	}
 
 	DWORD decodeFlags = MB_ERR_INVALID_CHARS;
+	std::wstring utf8Warning;
 	int length = MultiByteToWideChar(
 		CP_UTF8, decodeFlags, bytes.data(),
 		static_cast<int>(bytes.size()), nullptr, 0);
 	if (length <= 0 && !bytes.empty()) {
+		size_t invalidLine = 1;
+		size_t lineStart = 0;
+		for (size_t lineNum = 1; lineStart < bytes.size(); ++lineNum) {
+			size_t lineEnd = bytes.find('\n', lineStart);
+			if (lineEnd == std::string::npos)
+				lineEnd = bytes.size();
+			const size_t lineLen = lineEnd - lineStart;
+			if (lineLen > 0 && MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+					bytes.data() + lineStart, static_cast<int>(lineLen), nullptr, 0) <= 0) {
+				invalidLine = lineNum;
+				break;
+			}
+			lineStart = lineEnd < bytes.size() ? lineEnd + 1 : bytes.size();
+		}
+		utf8Warning = mPath + L":" + std::to_wstring(invalidLine) +
+			L" invalid UTF-8 byte sequence; replacing invalid bytes with U+FFFD";
 		// DX11 parity (IniHandler.cpp:823): replace invalid UTF-8 sequences with
 		// U+FFFD rather than falling back to CP_ACP and garbling valid UTF-8 text.
 		decodeFlags = 0;
@@ -409,7 +426,10 @@ inline bool IniDocument::LoadFromFile(const wchar_t *path)
 			return false;
 		}
 	}
-	return Parse(text.c_str());
+	const bool ok = Parse(text.c_str());
+	if (!utf8Warning.empty())
+		mWarnings.insert(mWarnings.begin(), std::move(utf8Warning));
+	return ok;
 }
 
 inline bool IniDocument::Parse(const wchar_t *text)
@@ -683,9 +703,16 @@ inline bool IniDocument::GetInt(const wchar_t *section, const wchar_t *key, int 
 	std::wstring text;
 	if (!GetString(section, key, &text))
 		return false;
+	text = IniDocumentText::Trim(text);
+	if (text.empty())
+		return false;
+	size_t prefixOffset = (text[0] == L'+' || text[0] == L'-') ? 1 : 0;
+	const bool isHex = text.size() > prefixOffset + 2 &&
+		text[prefixOffset] == L'0' &&
+		(text[prefixOffset + 1] == L'x' || text[prefixOffset + 1] == L'X');
 	wchar_t *end = nullptr;
 	errno = 0;
-	const long parsed = std::wcstol(text.c_str(), &end, 0);
+	const long parsed = std::wcstol(text.c_str(), &end, isHex ? 16 : 10);
 	if (errno == ERANGE || end == text.c_str() || *IniDocumentText::Trim(end).c_str() ||
 	    parsed < INT_MIN || parsed > INT_MAX)
 		return false;

@@ -16,6 +16,9 @@ namespace DX12Wrapper
 	bool WrapD3D12DeviceFactoryResult(REFIID riid, void **object);
 	bool WrapDXGIFactoryResult(REFIID riid, void **factory);
 	bool WrapDXGISwapChainResult(REFIID riid, void **swapChain);
+	void ConfigureSwapChainUpscaling(
+		IDXGISwapChain *wrappedSwapChain, bool upscalingRequested,
+		UINT gameWidth, UINT gameHeight, UINT upscaleWidth, UINT upscaleHeight, bool wantFullscreen);
 	IUnknown *Unwrap(IUnknown *object);
 	ID3D12Resource *UnwrapResource(ID3D12Resource *resource);
 	ID3D12PipelineState *UnwrapPipelineState(ID3D12PipelineState *pipelineState);

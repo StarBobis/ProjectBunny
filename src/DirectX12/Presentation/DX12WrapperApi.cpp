@@ -474,6 +474,15 @@ static ResourceWrapper *FindWrapperCoveringGpuVaInShard(
 	return best;
 }
 
+void ConfigureSwapChainUpscaling(
+	IDXGISwapChain *wrappedSwapChain, bool upscalingRequested,
+	UINT gameWidth, UINT gameHeight, UINT upscaleWidth, UINT upscaleHeight, bool wantFullscreen)
+{
+	FactoryWrapper::ConfigureUpscalingIfRequested(
+		wrappedSwapChain, upscalingRequested, gameWidth, gameHeight,
+		upscaleWidth, upscaleHeight, wantFullscreen);
+}
+
 } // namespace DX12Wrapper
 
 DX12WrapperResourceRecord DX12AcquireWrapperResourceRecord(ID3D12Resource *resource)

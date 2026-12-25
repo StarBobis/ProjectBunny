@@ -9,6 +9,7 @@
 #include "ModRuntime/DX12DerivedRootSignature.h"
 #include "ModRuntime/DX12ModRuntimeInternal.h"
 #include "Presentation/DX12WrapperCore.h"
+#include "Presentation/DX12SwapChainOverrides.h"
 
 #include <d3dcompiler.h>
 #include <wrl/client.h>
@@ -902,6 +903,248 @@ void TestH802SsmtOverlayLanguageReshadeSwapChainParity(IDXGIFactory4 *factory, I
 	std::printf("PASS parity-h8-02-ssmt-overlay-language-reshade-swapchain\n");
 }
 
+void TestH803DxgiDeviceProxyIniParserParity(IDXGIFactory4 *factory, ID3D12Device *device)
+{
+	std::error_code ec;
+	const auto dir = std::filesystem::temp_directory_path() / L"projectbunny_h8_03_dxgi_proxy_ini";
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	// 1. IniDocument::GetInt decimal-by-default (no octal misparsing of 08/09/010) + 0x hex
+	{
+		Bunny::IniDocument doc;
+		H8Require(doc.Parse(
+			L"[Test]\n"
+			L"a = 08\n"
+			L"b = 09\n"
+			L"c = 010\n"
+			L"d = -010\n"
+			L"e = 0x10\n"
+			L"f = -0X20\n"
+			L"g = +0x1A\n"), "H8-03 parse GetInt test INI");
+		int v = 0;
+		H8Require(doc.GetInt(L"Test", L"a", &v) && v == 8, "H8-03 GetInt parses 08 as decimal 8");
+		H8Require(doc.GetInt(L"Test", L"b", &v) && v == 9, "H8-03 GetInt parses 09 as decimal 9");
+		H8Require(doc.GetInt(L"Test", L"c", &v) && v == 10, "H8-03 GetInt parses 010 as decimal 10 (not octal 8)");
+		H8Require(doc.GetInt(L"Test", L"d", &v) && v == -10, "H8-03 GetInt parses -010 as decimal -10");
+		H8Require(doc.GetInt(L"Test", L"e", &v) && v == 16, "H8-03 GetInt parses 0x10 as hex 16");
+		H8Require(doc.GetInt(L"Test", L"f", &v) && v == -32, "H8-03 GetInt parses -0X20 as hex -32");
+		H8Require(doc.GetInt(L"Test", L"g", &v) && v == 26, "H8-03 GetInt parses +0x1A as hex 26");
+	}
+
+	// 2. IniDocument::LoadFromFile emits line-numbered invalid UTF-8 warning while keeping valid UTF-8 CJK
+	{
+		const auto badUtf8Path = dir / L"startup_bad_utf8.ini";
+		const std::string bytes =
+			"[ResourceCjk]\n"
+			"filename = \xE4\xB8\xAD\xE6\x96\x87.dds\n"
+			"bad_line = A\xFF" "B\n";
+		{
+			std::ofstream ofs(badUtf8Path, std::ios::binary | std::ios::trunc);
+			ofs.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+		}
+		Bunny::IniDocument doc;
+		H8Require(doc.LoadFromFile(badUtf8Path.c_str()), "H8-03 LoadFromFile recovers invalid UTF-8");
+		bool sawLine3 = false;
+		for (const auto &w : doc.Warnings()) {
+			if (w.find(L":3") != std::wstring::npos && w.find(L"U+FFFD") != std::wstring::npos)
+				sawLine3 = true;
+		}
+		H8Require(sawLine3, "H8-03 IniDocument::LoadFromFile emits :3 invalid UTF-8 warning");
+		std::wstring fn;
+		H8Require(doc.GetString(L"ResourceCjk", L"filename", &fn) && fn == L"\u4E2D\u6587.dds",
+			"H8-03 IniDocument::LoadFromFile preserves valid UTF-8 CJK text");
+	}
+
+	// 3. D3D12ProxyRuntime::ResolveTargetPath UTF-8 Unicode path + CWD fallback
+	{
+		const auto dllDir = dir / L"proxy_dll_dir";
+		const auto cwdDir = dir / L"proxy_cwd_dir";
+		std::filesystem::create_directories(dllDir, ec);
+		std::filesystem::create_directories(cwdDir, ec);
+		const auto selfDll = dllDir / L"d3d12.dll";
+		const auto utf8ChainDll = dllDir / L"\u6D4B\u8BD5_chain.dll";
+		WriteH8TextFile(selfDll, "stub");
+		WriteH8TextFile(utf8ChainDll, "stub");
+
+		// Write UTF-8 (no BOM) d3dx.ini in cwdDir while dllDir has NO d3dx.ini.
+		const auto cwdIni = cwdDir / L"d3dx.ini";
+		WriteH8TextFile(cwdIni, "[System]\nproxy_d3d12 = \xE6\xB5\x8B\xE8\xAF\x95_chain.dll\n");
+
+		wchar_t oldCwd[MAX_PATH] = {};
+		const DWORD oldCwdLen = GetCurrentDirectoryW(ARRAYSIZE(oldCwd), oldCwd);
+		H8Require(oldCwdLen > 0 && oldCwdLen < ARRAYSIZE(oldCwd), "H8-03 capture old CWD");
+		H8Require(SetCurrentDirectoryW(cwdDir.c_str()) != FALSE, "H8-03 set temp CWD");
+		std::wstring resolved;
+		bool usedCustom = false;
+		bool blockedSelf = false;
+		const bool ok = D3D12ProxyRuntime::ResolveTargetPath(
+			selfDll.c_str(), nullptr, &resolved, &usedCustom, &blockedSelf);
+		SetCurrentDirectoryW(oldCwd);
+		H8Require(ok && usedCustom && !blockedSelf &&
+			_wcsicmp(resolved.c_str(), utf8ChainDll.c_str()) == 0,
+			"H8-03 ResolveTargetPath reads UTF-8 Unicode proxy_d3d12 via CWD fallback");
+	}
+
+	// 4. Shared native/wrapped DXGI CreateSwapChain override helpers
+	{
+		DX12DeviceSettings s{};
+		s.width = 1920;
+		s.height = 1080;
+		s.refreshRate = 120;
+		s.fullScreen = 1;
+		s.upscaling = 1;
+		s.getResolutionFrom = DX12GetResolutionFrom::SwapChain;
+		DX12DeviceConfig::Apply(s);
+
+		DXGI_SWAP_CHAIN_DESC1 inDesc{};
+		inDesc.Width = 1280;
+		inDesc.Height = 720;
+		inDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		inDesc.SampleDesc.Count = 1;
+		inDesc.BufferCount = 2;
+		inDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+		DXGI_SWAP_CHAIN_DESC1 outDesc{};
+		DXGI_SWAP_CHAIN_FULLSCREEN_DESC outFs{};
+		const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *activeFs = nullptr;
+		DX12SwapChainCreateOverrides::UpscalingPlan plan{};
+		const DXGI_SWAP_CHAIN_DESC1 *prepared =
+			DX12SwapChainCreateOverrides::PrepareCreateSwapChainForHwndDesc(
+				nullptr, &inDesc, nullptr, outDesc, outFs, &activeFs, plan);
+		H8Require(prepared == &outDesc && outDesc.Width == 1920 && outDesc.Height == 1080 &&
+			plan.requested && plan.gameWidth == 1280 && plan.gameHeight == 720 &&
+			plan.upscaleWidth == 1920 && plan.upscaleHeight == 1080 &&
+			activeFs == &outFs && outFs.Windowed == TRUE &&
+			outFs.RefreshRate.Numerator == 120 && outFs.RefreshRate.Denominator == 1,
+			"H8-03 shared CreateSwapChainForHwnd override helper applies [Device] & upscaling plan");
+		DX12DeviceConfig::Reset();
+	}
+
+	// 5. Real WARP swapchain: ResizeBuffers(0,0) updates resolution, upscale_mode=1 GetDesc & Rollback disarm,
+	//    and ForceFullScreen resets Hosted ReShade + overlay before ResizeBuffers
+	if (factory && device) {
+		H8GpuContext ctx(device);
+		ComPtr<IDXGIFactory4> rawFac = factory;
+		void *facPtr = rawFac.Detach();
+		H8Require(DX12Wrapper::WrapDXGIFactoryResult(__uuidof(IDXGIFactory4), &facPtr), "H8-03 wrap factory");
+		ComPtr<IDXGIFactory4> wrappedFactory;
+		wrappedFactory.Attach(static_cast<IDXGIFactory4 *>(facPtr));
+
+		HWND hwnd = CreateWindowExW(0, L"STATIC", L"H803_SC", WS_OVERLAPPEDWINDOW,
+			0, 0, 128, 96, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+		H8Require(hwnd != nullptr, "H8-03 create test window");
+
+		// 5a. Non-upscaling ResizeBuffers(2, 0, 0) refreshes recorded swapchain resolution
+		{
+			DX12DeviceSettings s{};
+			s.getResolutionFrom = DX12GetResolutionFrom::SwapChain;
+			DX12DeviceConfig::Apply(s);
+			DXGI_SWAP_CHAIN_DESC1 scDesc{};
+			scDesc.Width = 64;
+			scDesc.Height = 48;
+			scDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+			scDesc.SampleDesc.Count = 1;
+			scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+			scDesc.BufferCount = 2;
+			scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+
+			ComPtr<IDXGISwapChain1> sc1;
+			H8CheckHr(wrappedFactory->CreateSwapChainForHwnd(
+				ctx.queue.Get(), hwnd, &scDesc, nullptr, nullptr, &sc1), "H8-03 create swapchain");
+			IDXGISwapChain *nativeSc = static_cast<IDXGISwapChain *>(DX12Wrapper::Unwrap(sc1.Get()));
+			DXGIHookRuntime::ForgetSwapChain(nativeSc);
+			H8Require(DXGIHookRuntime::IsPrimarySwapChain("H803Test", nativeSc), "H8-03 select primary swapchain");
+
+			// Resize window client area and invoke ResizeBuffers(2, 0, 0, ...)
+			SetWindowPos(hwnd, nullptr, 0, 0, 200, 150, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+			ctx.WaitIdle();
+			H8CheckHr(sc1->ResizeBuffers(2, 0, 0, DXGI_FORMAT_R8G8B8A8_UNORM, 0),
+				"H8-03 ResizeBuffers(2,0,0) succeeds");
+			DXGI_SWAP_CHAIN_DESC actualDesc{};
+			H8CheckHr(nativeSc->GetDesc(&actualDesc), "H8-03 read native desc after ResizeBuffers(0,0)");
+			UINT ovW = 0, ovH = 0;
+			H8Require(DX12DeviceConfig::TryGetOverrideResolution(&ovW, &ovH) &&
+				ovW == actualDesc.BufferDesc.Width && ovH == actualDesc.BufferDesc.Height &&
+				DX12DeviceConfig::GameInternalWidth() == actualDesc.BufferDesc.Width &&
+				DX12DeviceConfig::GameInternalHeight() == actualDesc.BufferDesc.Height,
+				"H8-03 ResizeBuffers(0,0) refreshed recorded swapchain override & internal resolution");
+
+			// ForceFullScreen resets Hosted ReShade before ResizeBuffers
+			gH8ReShadeMock = H8ReShadeMockState{};
+			DX12HostedReShadeRuntime::TestHooks hooks{};
+			hooks.create = &H8MockReShadeCreate;
+			hooks.destroy = &H8MockReShadeDestroy;
+			hooks.updateAndPresent = &H8MockReShadeUpdateAndPresent;
+			hooks.configPath = "C:\\ssmt\\ReShade.ini";
+			DX12HostedReShadeRuntime::SetTestHooks(&hooks);
+			H8CheckHr(sc1->Present(0, 0), "H8-03 Present with Hosted ReShade");
+			H8Require(gH8ReShadeMock.createCount == 1 && gH8ReShadeMock.destroyCount == 0,
+				"H8-03 Hosted ReShade active before ForceFullScreen");
+			ctx.WaitIdle();
+			DX12RuntimeState::SetActiveSwapChain(nativeSc);
+			DX12UiActions::Apply(static_cast<LONG64>(DX12UiActionBits::ForceFullScreen));
+			H8Require(gH8ReShadeMock.destroyCount == 1,
+				"H8-03 ForceFullScreen cleanly reset Hosted ReShade before ResizeBuffers");
+			DX12HostedReShadeRuntime::SetTestHooks(nullptr);
+
+			ctx.WaitIdle();
+			DX12RuntimeState::SetActiveSwapChain(nullptr);
+			DXGIHookRuntime::ForgetSwapChain(nativeSc);
+			sc1.Reset();
+		}
+
+		// 5b. Upscaling upscale_mode=1 GetDesc delegation + RollbackUpscalingState disarms hooks & posts error notice
+		{
+			DX12DeviceSettings s{};
+			s.width = 128;
+			s.height = 96;
+			s.upscaling = 1;
+			s.upscaleMode = 1;
+			DX12DeviceConfig::Apply(s);
+			DX12DeviceConfig::SetUpscalingHooksArmed(true);
+
+			DXGI_SWAP_CHAIN_DESC1 scDesc{};
+			scDesc.Width = 64;
+			scDesc.Height = 48;
+			scDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+			scDesc.SampleDesc.Count = 1;
+			scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+			scDesc.BufferCount = 2;
+			scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+
+			ComPtr<IDXGISwapChain1> sc1;
+			H8CheckHr(wrappedFactory->CreateSwapChainForHwnd(
+				ctx.queue.Get(), hwnd, &scDesc, nullptr, nullptr, &sc1), "H8-03 create upscale_mode=1 swapchain");
+			DXGI_SWAP_CHAIN_DESC desc{};
+			H8CheckHr(sc1->GetDesc(&desc), "H8-03 upscale_mode=1 GetDesc");
+			H8Require(desc.BufferDesc.Width == 64 && desc.BufferDesc.Height == 48 && desc.OutputWindow == hwnd,
+				"H8-03 upscale_mode=1 GetDesc reports fake swapchain dimensions with real OutputWindow");
+
+			DX12OverlayStatusState::SetShowWarnings(true);
+			DX12OverlayStatusState::ClearNotices();
+			const HRESULT failHr = sc1->ResizeBuffers(2, 100000, 100000, DXGI_FORMAT_R8G8B8A8_UNORM, 0);
+			H8Require(FAILED(failHr), "H8-03 invalid upscaling ResizeBuffers fails");
+			H8Require(!DX12DeviceConfig::UpscalingHooksArmed(),
+				"H8-03 RollbackUpscalingState disarmed upscaling hooks");
+			const auto errs = DX12OverlayStatusState::GetOverlayNoticeMessages(DX12OverlayNoticeSeverity::Dire);
+			H8Require(!errs.empty() && errs.back().find(L"Upscaling failed") != std::wstring::npos,
+				"H8-03 RollbackUpscalingState posted dire overlay notice");
+			DX12OverlayStatusState::ClearNotices();
+
+			ctx.WaitIdle();
+			sc1.Reset();
+		}
+
+		DestroyWindow(hwnd);
+		ctx.DumpDebugMessages();
+		H8Require(ctx.debugErrorCount == 0, "H8-03 WARP swapchain tests had 0 D3D12 Debug Layer errors");
+	}
+
+	DX12DeviceConfig::Reset();
+	std::filesystem::remove_all(dir, ec);
+	std::printf("PASS parity-h8-03-dxgi-device-proxy-ini-parser\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH8AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -912,6 +1155,10 @@ bool RunDx12ParityH8AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h8-02-ssmt-overlay-language-reshade-swapchain") == 0) {
 		TestH802SsmtOverlayLanguageReshadeSwapChainParity(factory, device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h8-03-dxgi-device-proxy-ini-parser") == 0) {
+		TestH803DxgiDeviceProxyIniParserParity(factory, device);
 		return true;
 	}
 	return false;

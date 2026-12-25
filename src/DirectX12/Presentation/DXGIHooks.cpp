@@ -7,6 +7,7 @@
 #include "DX12Resources.h"
 #include "DX12Presentation.h"
 #include "DX12SwapChainQueues.h"
+#include "DX12SwapChainOverrides.h"
 #include <algorithm>
 #include <atomic>
 #include <mutex>
@@ -199,16 +200,20 @@ HRESULT STDMETHODCALLTYPE DXGIHookCallbacks::HookedNativeCreateSwapChain(
 
 	DXGIHookState::NativeSwapChainBypassScope bypass;
 	DX12MarkStage("native_swapchain_create_enter");
+	DXGI_SWAP_CHAIN_DESC localDesc{};
+	DX12SwapChainCreateOverrides::UpscalingPlan plan{};
+	DXGI_SWAP_CHAIN_DESC *activeDesc =
+		DX12SwapChainCreateOverrides::PrepareCreateSwapChainDesc(pDesc, localDesc, plan);
 	DX12_LOG_FLUSH("DX12SwapChainCreate",
 		"api=NativeCreateSwapChain,threadId=%lu,factory=%p,queue=%p,nativeQueue=%p,hwnd=%p,width=%u,height=%u,format=%u,buffers=%u,flags=0x%x",
 		GetCurrentThreadId(), self, pDevice, unwrappedDevice,
-		pDesc ? pDesc->OutputWindow : nullptr,
-		pDesc ? pDesc->BufferDesc.Width : 0,
-		pDesc ? pDesc->BufferDesc.Height : 0,
-		pDesc ? static_cast<unsigned>(pDesc->BufferDesc.Format) : 0,
-		pDesc ? pDesc->BufferCount : 0,
-		pDesc ? pDesc->Flags : 0);
-	const HRESULT hr = DXGIHookState::OrigNativeCreateSwapChain(self, unwrappedDevice, pDesc, ppSwapChain);
+		activeDesc ? activeDesc->OutputWindow : nullptr,
+		activeDesc ? activeDesc->BufferDesc.Width : 0,
+		activeDesc ? activeDesc->BufferDesc.Height : 0,
+		activeDesc ? static_cast<unsigned>(activeDesc->BufferDesc.Format) : 0,
+		activeDesc ? activeDesc->BufferCount : 0,
+		activeDesc ? activeDesc->Flags : 0);
+	const HRESULT hr = DXGIHookState::OrigNativeCreateSwapChain(self, unwrappedDevice, activeDesc, ppSwapChain);
 	DX12MarkStage("native_swapchain_create_leave");
 	DX12_LOG_WARNING_FLUSH("DX12SwapChainCreate",
 		"event=result,api=NativeCreateSwapChain,threadId=%lu,hr=0x%lx,swapchain=%p",
@@ -218,6 +223,8 @@ HRESULT STDMETHODCALLTYPE DXGIHookCallbacks::HookedNativeCreateSwapChain(
 		WrapSwapChainFromNativeFactoryHook(
 			"NativeCreateSwapChain", pDevice, unwrappedDevice, wasWrappedQueue,
 			__uuidof(IDXGISwapChain), reinterpret_cast<void**>(ppSwapChain));
+		if (ppSwapChain && *ppSwapChain)
+			DX12SwapChainCreateOverrides::ApplyPostCreateUpscaling(*ppSwapChain, plan);
 	}
 	return hr;
 }
@@ -249,18 +256,25 @@ HRESULT STDMETHODCALLTYPE DXGIHookCallbacks::HookedNativeCreateSwapChainForHwnd(
 
 	DXGIHookState::NativeSwapChainBypassScope bypass;
 	DX12MarkStage("native_swapchain_hwnd_enter");
+	DXGI_SWAP_CHAIN_DESC1 localDesc1{};
+	DXGI_SWAP_CHAIN_FULLSCREEN_DESC localFsDesc{};
+	const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *activeFsDesc = pFullscreenDesc;
+	DX12SwapChainCreateOverrides::UpscalingPlan plan{};
+	const DXGI_SWAP_CHAIN_DESC1 *activeDesc1 =
+		DX12SwapChainCreateOverrides::PrepareCreateSwapChainForHwndDesc(
+			hWnd, pDesc, pFullscreenDesc, localDesc1, localFsDesc, &activeFsDesc, plan);
 	DX12_LOG_FLUSH("DX12SwapChainCreate",
 		"api=NativeCreateSwapChainForHwnd,threadId=%lu,factory=%p,queue=%p,nativeQueue=%p,hwnd=%p,width=%u,height=%u,format=%u,buffers=%u,flags=0x%x,swapEffect=%u",
 		GetCurrentThreadId(), self, pDevice, unwrappedDevice, hWnd,
-		pDesc ? pDesc->Width : 0,
-		pDesc ? pDesc->Height : 0,
-		pDesc ? static_cast<unsigned>(pDesc->Format) : 0,
-		pDesc ? pDesc->BufferCount : 0,
-		pDesc ? pDesc->Flags : 0,
-		pDesc ? static_cast<unsigned>(pDesc->SwapEffect) : 0);
+		activeDesc1 ? activeDesc1->Width : 0,
+		activeDesc1 ? activeDesc1->Height : 0,
+		activeDesc1 ? static_cast<unsigned>(activeDesc1->Format) : 0,
+		activeDesc1 ? activeDesc1->BufferCount : 0,
+		activeDesc1 ? activeDesc1->Flags : 0,
+		activeDesc1 ? static_cast<unsigned>(activeDesc1->SwapEffect) : 0);
 	IDXGIOutput *unwrappedOutput = reinterpret_cast<IDXGIOutput*>(DX12Wrapper::Unwrap(pRestrictToOutput));
 	const HRESULT hr = DXGIHookState::OrigNativeCreateSwapChainForHwnd(
-		self, unwrappedDevice, hWnd, pDesc, pFullscreenDesc, unwrappedOutput, ppSwapChain);
+		self, unwrappedDevice, hWnd, activeDesc1, activeFsDesc, unwrappedOutput, ppSwapChain);
 	DX12MarkStage("native_swapchain_hwnd_leave");
 	DX12_LOG_WARNING_FLUSH("DX12SwapChainCreate",
 		"event=result,api=NativeCreateSwapChainForHwnd,threadId=%lu,hwnd=%p,hr=0x%lx,swapchain=%p",
@@ -270,6 +284,8 @@ HRESULT STDMETHODCALLTYPE DXGIHookCallbacks::HookedNativeCreateSwapChainForHwnd(
 		WrapSwapChainFromNativeFactoryHook(
 			"NativeCreateSwapChainForHwnd", pDevice, unwrappedDevice, wasWrappedQueue,
 			__uuidof(IDXGISwapChain1), reinterpret_cast<void**>(ppSwapChain));
+		if (ppSwapChain && *ppSwapChain)
+			DX12SwapChainCreateOverrides::ApplyPostCreateUpscaling(*ppSwapChain, plan);
 	}
 	return hr;
 }
@@ -299,9 +315,12 @@ HRESULT STDMETHODCALLTYPE DXGIHookCallbacks::HookedNativeCreateSwapChainForCoreW
 	}
 
 	DXGIHookState::NativeSwapChainBypassScope bypass;
+	DXGI_SWAP_CHAIN_DESC1 localDesc1{};
+	const DXGI_SWAP_CHAIN_DESC1 *activeDesc1 =
+		DX12SwapChainCreateOverrides::PrepareSimpleSwapChainDesc1(pDesc, localDesc1);
 	IDXGIOutput *unwrappedOutput = reinterpret_cast<IDXGIOutput*>(DX12Wrapper::Unwrap(pRestrictToOutput));
 	const HRESULT hr = DXGIHookState::OrigNativeCreateSwapChainForCoreWindow(
-		self, unwrappedDevice, pWindow, pDesc, unwrappedOutput, ppSwapChain);
+		self, unwrappedDevice, pWindow, activeDesc1, unwrappedOutput, ppSwapChain);
 	if (SUCCEEDED(hr)) {
 		WrapSwapChainFromNativeFactoryHook(
 			"NativeCreateSwapChainForCoreWindow", pDevice, unwrappedDevice, wasWrappedQueue,
@@ -335,9 +354,12 @@ HRESULT STDMETHODCALLTYPE DXGIHookCallbacks::HookedNativeCreateSwapChainForCompo
 	}
 
 	DXGIHookState::NativeSwapChainBypassScope bypass;
+	DXGI_SWAP_CHAIN_DESC1 localDesc1{};
+	const DXGI_SWAP_CHAIN_DESC1 *activeDesc1 =
+		DX12SwapChainCreateOverrides::PrepareSimpleSwapChainDesc1(pDesc, localDesc1);
 	IDXGIOutput *unwrappedOutput = reinterpret_cast<IDXGIOutput*>(DX12Wrapper::Unwrap(pRestrictToOutput));
 	const HRESULT hr = DXGIHookState::OrigNativeCreateSwapChainForComposition(
-		self, unwrappedDevice, pDesc, unwrappedOutput, ppSwapChain);
+		self, unwrappedDevice, activeDesc1, unwrappedOutput, ppSwapChain);
 	if (SUCCEEDED(hr)) {
 		WrapSwapChainFromNativeFactoryHook(
 			"NativeCreateSwapChainForComposition", pDevice, unwrappedDevice, wasWrappedQueue,

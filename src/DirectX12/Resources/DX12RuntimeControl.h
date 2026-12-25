@@ -15,11 +15,13 @@
 #include "../Core/Diag/DX12CrashReport.h"
 #include "../Core/Diag/DX12HooksLog.h"
 #include "../Presentation/DX12DeviceWindowHooks.h"
+#include "../Presentation/DX12HostedReShade.h"
 #include "../Proxy/DX12LoadLibraryRedirect.h"
 
 // Defined in ShaderTools/DX12NativeOverlay.cpp; the declaration also lives in
 // DX12Resources.h, but this header must stay self-contained because it is
 // included before that umbrella header in every TU.
+void DX12NativeOverlayInvalidate(IDXGISwapChain *swapChain);
 void DX12NativeOverlayShutdown();
 // Also ShaderTools/DX12NativeOverlay.cpp. Arms the one-shot permission that
 // lets the skipAll fast path create the overlay's GPU objects, so the HUD
@@ -288,9 +290,6 @@ public:
 		});
 		if (forceCpuAffinity)
 			SetProcessAffinityMask(GetCurrentProcess(), 1);
-		HandleWaitForDebugger(waitForDebugger);
-		if (dllInitDelayMs > 0)
-			Sleep(static_cast<DWORD>(dllInitDelayMs));
 		const auto startupVerbosity = ConfigLoaded
 			? ResolveVerbosityFromDocument(Config.Ini())
 			: DX12DiagLog::ResolveVerbosity(L"", std::nullopt, std::nullopt);
@@ -298,8 +297,9 @@ public:
 			DX12DiagLog::ApplyVerbosity(startupVerbosity);
 		else
 			DX12DiagLog::ConfigureFromIni(nullptr);
-		// Install crash reporting as early as possible (before LoadLibrary/DbgHelp/DXGI hooks
-		// and mod config loading) so startup faults still emit a stack trace and minidump.
+		// Install crash reporting, logging, LoadLibrary redirect, and DXGI hooks
+		// before waitfordebugger / dll_initialization_delay so startup faults and
+		// early factory creation are always covered (matching DX11 order).
 		if (!NativePassthrough) {
 			if (legacyCrashHandler != 0) {
 				// DX11 parity: [Logging] crash = 1 / 2 installs the legacy
@@ -312,15 +312,6 @@ public:
 				DX12CrashReportSetLogQuiesce(&DX12DiagLog::QuiesceForCrash);
 			}
 		}
-		DX12_LOG_WARNING_FLUSH("DX12Lifecycle",
-			"event=init,version=%s,verbosity=%d,configLoaded=%d,nativePassthrough=%d,huntingHudOnly=%d,reserveSlots=%d,nativePalette=%d",
-			MigotoDx12FileVersionString(),
-			static_cast<int>(DX12DiagLog::GetVerbosity()),
-			ConfigLoaded ? 1 : 0,
-			NativePassthrough ? 1 : 0,
-			huntingHudOnly ? 1 : 0,
-			reserveDirectSRV ? 1 : 0,
-			DX12StageGates::Enabled(DX12StageGates::Gate::NativePaletteViews) ? 1 : 0);
 		if (!NativePassthrough && ConfigLoaded && ShouldOpenHooksLog(Config.Ini()))
 			DX12HooksLog::OpenForModule(module);
 		if (ConfigLoaded)
@@ -331,6 +322,18 @@ public:
 			DX12DbgHelpHooks::Install();
 		if (!NativePassthrough)
 			DXGIHooks::Install();
+		HandleWaitForDebugger(waitForDebugger);
+		if (dllInitDelayMs > 0)
+			Sleep(static_cast<DWORD>(dllInitDelayMs));
+		DX12_LOG_WARNING_FLUSH("DX12Lifecycle",
+			"event=init,version=%s,verbosity=%d,configLoaded=%d,nativePassthrough=%d,huntingHudOnly=%d,reserveSlots=%d,nativePalette=%d",
+			MigotoDx12FileVersionString(),
+			static_cast<int>(DX12DiagLog::GetVerbosity()),
+			ConfigLoaded ? 1 : 0,
+			NativePassthrough ? 1 : 0,
+			huntingHudOnly ? 1 : 0,
+			reserveDirectSRV ? 1 : 0,
+			DX12StageGates::Enabled(DX12StageGates::Gate::NativePaletteViews) ? 1 : 0);
 		if (NativePassthrough) {
 			DX12_LOG_FLUSH("DX12NativePassthrough", "\"mode\":\"native\",\"config\":\"%S\"", Config.Path().c_str());
 			return;
@@ -546,8 +549,22 @@ public:
 		if (HasAction(actions, DX12UiActionBits::ForceFullScreen)) {
 			IDXGISwapChain *activeSwapChain = nullptr;
 			if (DX12RuntimeState::AcquireActiveSwapChain(&activeSwapChain) && activeSwapChain) {
+				DX12HostedReShadeRuntime::Instance().ResetIfSwapChain(activeSwapChain);
+				DX12NativeOverlayInvalidate(activeSwapChain);
 				activeSwapChain->SetFullscreenState(TRUE, nullptr);
-				activeSwapChain->ResizeBuffers(0, 0, 0, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH);
+				const HRESULT resizeHr = activeSwapChain->ResizeBuffers(
+					0, 0, 0, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH);
+				if (SUCCEEDED(resizeHr)) {
+					DXGI_SWAP_CHAIN_DESC desc{};
+					if (SUCCEEDED(activeSwapChain->GetDesc(&desc)) &&
+						desc.BufferDesc.Width > 0 && desc.BufferDesc.Height > 0) {
+						if (!DX12DeviceConfig::HasFakeBackBuffersFor(activeSwapChain))
+							DX12DeviceConfig::RecordSwapChainResolution(
+								desc.BufferDesc.Width, desc.BufferDesc.Height, desc.OutputWindow);
+						if (DX12DeviceConfig::GetResolutionFrom() != DX12GetResolutionFrom::DepthStencil)
+							DX12SetTextureMatchResolution(desc.BufferDesc.Width, desc.BufferDesc.Height);
+					}
+				}
 				activeSwapChain->Release();
 			} else {
 				DX12_LOG_WARNING("DX12Device", "\"event\":\"force_full_screen_on_key\",\"status\":\"no_swapchain\"");

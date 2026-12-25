@@ -82,16 +82,80 @@ public:
 		std::wstring iniPath;
 		if (configPath && configPath[0]) {
 			iniPath = configPath;
-		} else if (!baseDir.empty()) {
-			iniPath = baseDir + L"\\d3dx.ini";
+		} else {
+			if (!baseDir.empty()) {
+				const std::wstring besideDll = baseDir + L"\\d3dx.ini";
+				if (GetFileAttributesW(besideDll.c_str()) != INVALID_FILE_ATTRIBUTES)
+					iniPath = besideDll;
+			}
+			if (iniPath.empty()) {
+				wchar_t cwd[MAX_PATH] = {};
+				const DWORD cwdLen = GetCurrentDirectoryW(MAX_PATH, cwd);
+				if (cwdLen > 0 && cwdLen < MAX_PATH) {
+					std::wstring cwdIni(cwd, cwdLen);
+					if (!cwdIni.empty() && cwdIni.back() != L'\\')
+						cwdIni.push_back(L'\\');
+					cwdIni += L"d3dx.ini";
+					if (GetFileAttributesW(cwdIni.c_str()) != INVALID_FILE_ATTRIBUTES)
+						iniPath = std::move(cwdIni);
+				}
+			}
+			if (iniPath.empty() && !baseDir.empty())
+				iniPath = baseDir + L"\\d3dx.ini";
 		}
 
+		auto readProxySettingUtf8 = [](const std::wstring &path, std::wstring *outValue) -> bool {
+			if (!outValue || path.empty())
+				return false;
+			outValue->clear();
+			HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+				OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+			if (file == INVALID_HANDLE_VALUE)
+				return false;
+			LARGE_INTEGER fullSize{};
+			bool found = false;
+			if (GetFileSizeEx(file, &fullSize) && fullSize.QuadPart > 0 &&
+				fullSize.QuadPart <= static_cast<LONGLONG>(MAXDWORD)) {
+				const DWORD fileSize = static_cast<DWORD>(fullSize.QuadPart);
+				std::string bytes(static_cast<size_t>(fileSize) + 1, '\0');
+				DWORD readSize = 0;
+				if (ReadFile(file, bytes.data(), fileSize, &readSize, nullptr) && readSize == fileSize) {
+					const char *start = bytes.data();
+					if (fileSize >= 3 &&
+						static_cast<unsigned char>(start[0]) == 0xEF &&
+						static_cast<unsigned char>(start[1]) == 0xBB &&
+						static_cast<unsigned char>(start[2]) == 0xBF) {
+						start += 3;
+					}
+					if (const char *section = find_ini_section_lite(start, "system")) {
+						char rawUtf8[MAX_PATH * 4] = {};
+						if (find_ini_setting_lite(section, "proxy_d3d12", rawUtf8, sizeof(rawUtf8)) && rawUtf8[0]) {
+							int wideLen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, rawUtf8, -1, nullptr, 0);
+							UINT codePage = CP_UTF8;
+							DWORD flags = MB_ERR_INVALID_CHARS;
+							if (wideLen <= 0) {
+								codePage = CP_ACP;
+								flags = 0;
+								wideLen = MultiByteToWideChar(codePage, flags, rawUtf8, -1, nullptr, 0);
+							}
+							if (wideLen > 1) {
+								std::wstring wide(static_cast<size_t>(wideLen - 1), L'\0');
+								if (MultiByteToWideChar(codePage, flags, rawUtf8, -1, wide.data(), wideLen) > 0) {
+									*outValue = std::move(wide);
+									found = true;
+								}
+							}
+						}
+					}
+				}
+			}
+			CloseHandle(file);
+			return found;
+		};
+
 		if (!iniPath.empty()) {
-			wchar_t rawProxy[MAX_PATH] = {};
-			const DWORD read = GetPrivateProfileStringW(
-				L"System", L"proxy_d3d12", L"", rawProxy, MAX_PATH, iniPath.c_str());
-			if (read > 0) {
-				std::wstring candidate = rawProxy;
+			std::wstring candidate;
+			if (readProxySettingUtf8(iniPath, &candidate)) {
 				while (!candidate.empty() && (candidate.front() == L' ' || candidate.front() == L'\t' || candidate.front() == L'"'))
 					candidate.erase(candidate.begin());
 				while (!candidate.empty() && (candidate.back() == L' ' || candidate.back() == L'\t' || candidate.back() == L'"'))

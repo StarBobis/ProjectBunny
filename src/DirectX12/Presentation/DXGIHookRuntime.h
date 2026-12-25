@@ -98,11 +98,19 @@ public:
 			// A secondary chain can be resized on another thread. Confirm the
 			// identity under the lock before publishing its new dimensions.
 			IUnknown *identity = GetSwapChainIdentity(swapChain);
+			bool isPrimary = false;
 			AcquireSRWLockShared(&PrimarySwapChainLock);
-			if (PrimarySwapChainIdentity == identity &&
-				DX12DeviceConfig::GetResolutionFrom() != DX12GetResolutionFrom::DepthStencil)
-				DX12SetTextureMatchResolution(desc.BufferDesc.Width, desc.BufferDesc.Height);
+			if (PrimarySwapChainIdentity == identity) {
+				isPrimary = true;
+				if (DX12DeviceConfig::GetResolutionFrom() != DX12GetResolutionFrom::DepthStencil)
+					DX12SetTextureMatchResolution(desc.BufferDesc.Width, desc.BufferDesc.Height);
+			}
 			ReleaseSRWLockShared(&PrimarySwapChainLock);
+			if (isPrimary && desc.BufferDesc.Width > 0 && desc.BufferDesc.Height > 0 &&
+				!DX12DeviceConfig::HasFakeBackBuffersFor(swapChain)) {
+				DX12DeviceConfig::RecordSwapChainResolution(
+					desc.BufferDesc.Width, desc.BufferDesc.Height, desc.OutputWindow);
+			}
 		}
 	}
 

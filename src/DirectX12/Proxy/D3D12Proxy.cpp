@@ -218,37 +218,55 @@ void D3D12ProxyRuntime::UnloadRealD3D12()
 extern "C" HRESULT WINAPI D3D12CreateDevice(
 	IUnknown *adapter, D3D_FEATURE_LEVEL minimumFeatureLevel, REFIID riid, void **device)
 {
-	DX12_PROF_CREATE_SCOPE(ProxyDeviceCreate, Original);
-	D3D12ProxyRuntime::LoadRealD3D12();
-	if (!D3D12ProxyState::OrigCreateDevice)
+	try {
+		DX12_PROF_CREATE_SCOPE(ProxyDeviceCreate, Original);
+		D3D12ProxyRuntime::LoadRealD3D12();
+		if (!D3D12ProxyState::OrigCreateDevice) {
+			if (device)
+				*device = nullptr;
+			return E_FAIL;
+		}
+		DX12_LOG_FLUSH("D3D12CreateDevice",
+			"event=enter,threadId=%lu,adapter=%p,minFeature=0x%x,outputRequested=%s",
+			GetCurrentThreadId(), adapter, minimumFeatureLevel, device ? "true" : "false");
+		HRESULT hr = D3D12ProxyState::OrigCreateDevice(
+			DX12Wrapper::Unwrap(adapter), minimumFeatureLevel, riid, device);
+		void *nativeDevice = SUCCEEDED(hr) && device ? *device : nullptr;
+		const bool wrapped = SUCCEEDED(hr) && !DX12Runtime::NativePassthrough &&
+			DX12Wrapper::WrapD3D12DeviceResult(riid, device);
+		DX12_LOG_WARNING_FLUSH("D3D12CreateDevice",
+			"event=leave,threadId=%lu,hr=0x%lx,native=%p,returned=%p,wrapped=%s",
+			GetCurrentThreadId(), hr, nativeDevice, SUCCEEDED(hr) && device ? *device : nullptr,
+			wrapped ? "true" : "false");
+		return hr;
+	} catch (...) {
+		if (device)
+			*device = nullptr;
 		return E_FAIL;
-	DX12_LOG_FLUSH("D3D12CreateDevice",
-		"event=enter,threadId=%lu,adapter=%p,minFeature=0x%x,outputRequested=%s",
-		GetCurrentThreadId(), adapter, minimumFeatureLevel, device ? "true" : "false");
-	HRESULT hr = D3D12ProxyState::OrigCreateDevice(
-		DX12Wrapper::Unwrap(adapter), minimumFeatureLevel, riid, device);
-	void *nativeDevice = SUCCEEDED(hr) && device ? *device : nullptr;
-	const bool wrapped = SUCCEEDED(hr) && !DX12Runtime::NativePassthrough &&
-		DX12Wrapper::WrapD3D12DeviceResult(riid, device);
-	DX12_LOG_WARNING_FLUSH("D3D12CreateDevice",
-		"event=leave,threadId=%lu,hr=0x%lx,native=%p,returned=%p,wrapped=%s",
-		GetCurrentThreadId(), hr, nativeDevice, SUCCEEDED(hr) && device ? *device : nullptr,
-		wrapped ? "true" : "false");
-	return hr;
+	}
 }
 
 extern "C" HRESULT WINAPI D3D12GetDebugInterface(REFIID riid, void **debug)
 {
-	DX12_PROF_CREATE_SCOPE(ProxyMisc, Original);
-	D3D12ProxyRuntime::LoadRealD3D12();
-	if (!D3D12ProxyState::OrigGetDebugInterface)
+	try {
+		DX12_PROF_CREATE_SCOPE(ProxyMisc, Original);
+		D3D12ProxyRuntime::LoadRealD3D12();
+		if (!D3D12ProxyState::OrigGetDebugInterface) {
+			if (debug)
+				*debug = nullptr;
+			return E_FAIL;
+		}
+		HRESULT hr = D3D12ProxyState::OrigGetDebugInterface(riid, debug);
+		DX12_LOG("D3D12GetDebugInterface",
+			"hr=0x%lx,debug=%p", hr, debug ? *debug : nullptr);
+		if (SUCCEEDED(hr) && !DX12Runtime::NativePassthrough)
+			DX12Wrapper::WrapD3D12DebugInterfaceResult(riid, debug);
+		return hr;
+	} catch (...) {
+		if (debug)
+			*debug = nullptr;
 		return E_FAIL;
-	HRESULT hr = D3D12ProxyState::OrigGetDebugInterface(riid, debug);
-	DX12_LOG("D3D12GetDebugInterface",
-		"hr=0x%lx,debug=%p", hr, debug ? *debug : nullptr);
-	if (SUCCEEDED(hr) && !DX12Runtime::NativePassthrough)
-		DX12Wrapper::WrapD3D12DebugInterfaceResult(riid, debug);
-	return hr;
+	}
 }
 
 extern "C" HRESULT WINAPI D3D12SerializeRootSignature(
@@ -325,18 +343,27 @@ extern "C" HRESULT WINAPI D3D12EnableExperimentalFeatures(
 
 extern "C" HRESULT WINAPI D3D12GetInterface(REFCLSID clsid, REFIID riid, void **object)
 {
-	DX12_PROF_CREATE_SCOPE(ProxyMisc, Original);
-	D3D12ProxyRuntime::LoadRealD3D12();
-	if (!D3D12ProxyState::OrigGetInterface)
-		return E_NOINTERFACE;
-	HRESULT hr = D3D12ProxyState::OrigGetInterface(clsid, riid, object);
-	DX12_LOG("D3D12GetInterface",
-		"clsid=%p,riid=%p,hr=0x%lx,object=%p",
-		&clsid, &riid, hr, object ? *object : nullptr);
-	if (SUCCEEDED(hr) && !DX12Runtime::NativePassthrough &&
-		!DX12Wrapper::WrapD3D12DeviceFactoryResult(riid, object))
-		DX12Wrapper::WrapD3D12AuxiliaryResult(riid, object);
-	return hr;
+	try {
+		DX12_PROF_CREATE_SCOPE(ProxyMisc, Original);
+		D3D12ProxyRuntime::LoadRealD3D12();
+		if (!D3D12ProxyState::OrigGetInterface) {
+			if (object)
+				*object = nullptr;
+			return E_NOINTERFACE;
+		}
+		HRESULT hr = D3D12ProxyState::OrigGetInterface(clsid, riid, object);
+		DX12_LOG("D3D12GetInterface",
+			"clsid=%p,riid=%p,hr=0x%lx,object=%p",
+			&clsid, &riid, hr, object ? *object : nullptr);
+		if (SUCCEEDED(hr) && !DX12Runtime::NativePassthrough &&
+			!DX12Wrapper::WrapD3D12DeviceFactoryResult(riid, object))
+			DX12Wrapper::WrapD3D12AuxiliaryResult(riid, object);
+		return hr;
+	} catch (...) {
+		if (object)
+			*object = nullptr;
+		return E_FAIL;
+	}
 }
 
 extern "C" UINT_PTR WINAPI D3D12Ordinal99(
@@ -402,11 +429,13 @@ extern "C" UINT_PTR WINAPI D3D12PIXNotifyWakeFromFenceSignal(
 	return D3D12ProxyRuntime::CallRealProc("D3D12PIXNotifyWakeFromFenceSignal", a1, a2, a3, a4, a5, a6, a7, a8);
 }
 
-extern "C" UINT_PTR WINAPI D3D12PIXReportCounter(
-	UINT_PTR a1, UINT_PTR a2, UINT_PTR a3, UINT_PTR a4,
-	UINT_PTR a5, UINT_PTR a6, UINT_PTR a7, UINT_PTR a8)
+extern "C" void WINAPI D3D12PIXReportCounter(PCWSTR name, float value)
 {
-	return D3D12ProxyRuntime::CallRealProc("D3D12PIXReportCounter", a1, a2, a3, a4, a5, a6, a7, a8);
+	FARPROC proc = D3D12ProxyRuntime::GetRealProc("D3D12PIXReportCounter");
+	if (!proc)
+		return;
+	using ReportCounterFn = void(WINAPI *)(PCWSTR, float);
+	reinterpret_cast<ReportCounterFn>(proc)(name, value);
 }
 
 extern "C" UINT_PTR WINAPI GetBehaviorValue(
@@ -631,7 +660,6 @@ BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID lpvReserved)
 			// flushes safely here.
 			if (!lpvReserved) {
 				if (!DX12Runtime::NativePassthrough) {
-					DX12ModSavePersistStateOnExit();
 					RestoreMainD3D12Imports();
 					DX12Wrapper::Shutdown();
 				}
