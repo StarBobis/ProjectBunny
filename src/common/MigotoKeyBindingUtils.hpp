@@ -361,6 +361,7 @@ public:
 					if (declaredGlobals && !variable.name.empty() && !MigotoCommandVmUtils::IsDeclaredGlobal(context, variable.name)) {
 						if (warnings)
 							warnings->push_back(binding.section + L": undeclared variable " + variable.name);
+						continue;
 					}
 					variable.target = MigotoCommandVmUtils::ResolveGlobalName(variable.name, variable.iniNamespace);
 					if (variable.name.empty() || !seenVariables.insert(variable.target).second)

@@ -560,6 +560,7 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
 	add_test(NAME dx12_h8_01_critical_memory_lock_crash_hud COMMAND dx12_runtime_audit --h8-01-critical-memory-lock-crash-hud)
 	add_test(NAME dx12_h8_02_ssmt_overlay_language_reshade_swapchain COMMAND dx12_runtime_audit --h8-02-ssmt-overlay-language-reshade-swapchain)
 	add_test(NAME dx12_h8_03_dxgi_device_proxy_ini_parser COMMAND dx12_runtime_audit --h8-03-dxgi-device-proxy-ini-parser)
+	add_test(NAME dx12_h8_04_expressions_constants_keys_presets COMMAND dx12_runtime_audit --h8-04-expressions-constants-keys-presets)
     set_tests_properties(
         dx12_h7_01_compiled_abort dx12_h7_02_compiled_unless_null dx12_h7_03_standalone_dispatchindirect dx12_h7_04_direct_slot_to_ia
         dx12_h7_05_gfx_tex_to_compute_srv dx12_h7_06_graphics_pixel_uav dx12_h7_07_top_level_this_parity dx12_h7_08_unbound_source_null_clear
@@ -576,7 +577,7 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
         dx12_h7_49_mod_ops_live_counters dx12_h7_50_top_commandlists_all_executors dx12_h7_51_profiling_plain_export dx12_h7_52_overlay_cjk_and_notices
         dx12_h7_53_analyse_options_outside_draw_and_post dx12_h7_54_fa_clear_rt_and_dump_indirect dx12_h7_55_hunting_parity_details dx12_h7_56_mcp_texture_dhash_multislot
         dx12_h7_57_mcp_trace_shader_and_chain dx12_h7_58_mcp_shaders_and_live_arm dx12_h7_59_native_primitives_p1_to_p5
-        dx12_h8_01_critical_memory_lock_crash_hud dx12_h8_02_ssmt_overlay_language_reshade_swapchain dx12_h8_03_dxgi_device_proxy_ini_parser
+        dx12_h8_01_critical_memory_lock_crash_hud dx12_h8_02_ssmt_overlay_language_reshade_swapchain dx12_h8_03_dxgi_device_proxy_ini_parser dx12_h8_04_expressions_constants_keys_presets
         PROPERTIES TIMEOUT 60)
     set_tests_properties(
         dx12_runtime_audit dx12_custom_compute_commands dx12_frame_analysis_full_parity dx12_h5a_shaders_analysis_hunting_parity dx12_h6f_hunting_fa_overlay_mcp_parity

@@ -124,6 +124,23 @@ public:
 		const auto *state = commandList ? GetStatePtrFast(commandList) : nullptr;
 		return state ? state->callNumbers : std::nullopt;
 	}
+	static void IncrementGlobalDrawCount() noexcept
+	{
+		sGlobalDrawCount.fetch_add(1, std::memory_order_relaxed);
+	}
+	static void IncrementGlobalDispatchCount() noexcept
+	{
+		sGlobalDispatchCount.fetch_add(1, std::memory_order_relaxed);
+	}
+	static DrawDispatchNumbers GetGlobalCallNumbers() noexcept
+	{
+		DrawDispatchNumbers out{};
+		out.draw = sGlobalDrawCount.load(std::memory_order_relaxed);
+		out.dispatch = sGlobalDispatchCount.load(std::memory_order_relaxed);
+		return out;
+	}
+	inline static std::atomic<uint32_t> sGlobalDrawCount{ 0 };
+	inline static std::atomic<uint32_t> sGlobalDispatchCount{ 0 };
 	static void TlsInvalidateIfMatch(ID3D12GraphicsCommandList *commandList);
 
 	static void Register(ID3D12GraphicsCommandList *commandList);

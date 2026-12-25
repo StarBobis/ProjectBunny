@@ -94,7 +94,24 @@ public:
 			plan.variables.emplace_back(name);
 		lastDrawType = name == L"draw_type";
 		lastFiniteNonzeroLiteral = false;
-		if (fixedResource || name.front() == L'$' || lastDrawType || name == L"nan" || name == L"inf" || name == L"infinity" ||
+		const bool isBareShader = name.size() == 2 && name[1] == L's' &&
+			(name[0] == L'v' || name[0] == L'h' || name[0] == L'd' ||
+			 name[0] == L'g' || name[0] == L'p' || name[0] == L'c');
+		bool isIniParam = false;
+		if (!name.empty() && (name[0] == L'x' || name[0] == L'y' || name[0] == L'z' || name[0] == L'w')) {
+			isIniParam = name.size() == 1;
+			if (!isIniParam) {
+				isIniParam = true;
+				for (size_t i = 1; i < name.size(); ++i) {
+					if (name[i] < L'0' || name[i] > L'9') {
+						isIniParam = false;
+						break;
+					}
+				}
+			}
+		}
+		if (fixedResource || name.front() == L'$' || isIniParam || isBareShader ||
+			lastDrawType || name == L"nan" || name == L"inf" || name == L"infinity" ||
 			name == L"vertex_count" || name == L"index_count" || name == L"instance_count" ||
 			name == L"first_vertex" || name == L"first_index" || name == L"first_instance" ||
 			name == L"thread_group_count_x" || name == L"thread_group_count_y" || name == L"thread_group_count_z")

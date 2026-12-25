@@ -1101,7 +1101,7 @@ public:
 				const bool isNull = key == L"null";
 				const bool isOutputOrSpecial = IsOutputOrSpecialTargetName(key);
 				bool validStageSlot = false;
-				if (key.size() > 4 && key[2] == L'-') {
+				if (key.size() > 4 && key[1] == L's' && key[2] == L'-') {
 					const bool uav = key[3] == L'u';
 					const bool srv = key[3] == L't';
 					const auto stage = Bunny::ShaderStageFromInitial(key[0]);
@@ -1417,7 +1417,7 @@ public:
 		{
 			isIb = key == L"ib";
 			isVb = key.size() > 2 && key.compare(0, 2, L"vb") == 0;
-			isStageSlot = key.size() > 4 && key[2] == L'-';
+			isStageSlot = key.size() > 4 && key[1] == L's' && key[2] == L'-';
 			isResource = key.size() > 8 && MigotoIniCommandListUtils::StartsWithI(key, L"resource");
 			isOutputOrSpecial = IsOutputOrSpecialTargetName(key);
 			slot = 0;
@@ -1454,6 +1454,11 @@ public:
 				return 0.0f;
 			}
 			if (mode == Mode::Validate) {
+				if (isResource && context.requireDeclaredVariables && context.resourceDeclared &&
+					!context.resourceDeclared(context.resourceContext, target, context.iniNamespace, false)) {
+					ok = false;
+					return 0.0f;
+				}
 				if (analysis) {
 					analysis->Operator(L"#");
 					if (isResource) {
@@ -1472,7 +1477,7 @@ public:
 			return isResource ? -2.0f : -3.0f;
 		}
 
-		float ParseTextureFilter(const std::wstring &name, bool candidateOnly, bool dynOutOfRange = false)
+		float ParseTextureFilter(const std::wstring &name, bool candidateOnly, bool dynOutOfRange = false, bool dynSlot = false)
 		{
 			if (context.iniEvaluation != IniEvaluation::Runtime) {
 				ok = false;
@@ -1491,12 +1496,18 @@ public:
 				ok = false;
 				return 0;
 			}
+			// Match DX11 CommandListOperand::IsSafeToSkipEvaluation: only fixed
+			// SRV/CBV/RTV/DSV targets (no dynamic slot, no ib/vb/uav/Resource/this/bb/so).
+			const bool safeFixedOutput = key == L"od" ||
+				(key.size() == 2 && key[0] == L'o' && key[1] >= L'0' && key[1] <= L'7');
+			const bool safeFixedTarget = !candidateOnly && !dynSlot &&
+				((isStageSlot && (isSrv || isCbv)) || safeFixedOutput);
 			if (isStageSlot && isSrv) {
 				if (mode == Mode::Validate) {
 					if (stage == SrvStage::Compute || bindingScope == BindingScope::All)
 						bindingProperties |= TextureFilterProperty | (stage == SrvStage::Compute ? ComputeSrvProperties : GraphicsSrvProperties);
 					if (analysis)
-						analysis->Identifier(name, !candidateOnly);
+						analysis->Identifier(name, safeFixedTarget);
 					return 0;
 				}
 				if (dynOutOfRange)
@@ -1518,7 +1529,7 @@ public:
 					bindingProperties |= TextureFilterProperty;
 				}
 				if (analysis) {
-					analysis->Identifier(name, !candidateOnly);
+					analysis->Identifier(name, safeFixedTarget);
 					if (isResource) {
 						analysis->plan.namedPropertiesAreMatchFormats = false;
 						auto &names = analysis->plan.namedResources;
@@ -1628,6 +1639,11 @@ public:
 					return 0.0f;
 				}
 				if (mode == Mode::Validate) {
+					if (isResource && context.requireDeclaredVariables && context.resourceDeclared &&
+						!context.resourceDeclared(context.resourceContext, target, context.iniNamespace, false)) {
+						ok = false;
+						return 0.0f;
+					}
 					if (analysis) {
 						analysis->Operator(L"@");
 						if (isResource) {
@@ -1816,7 +1832,7 @@ public:
 								const bool uav = key[3] == L'u';
 								const bool srv = key[3] == L't';
 								const auto stage = Bunny::ShaderStageFromInitial(key[0]);
-								if (stage == SrvStage::Unknown || (!uav && !srv) ||
+								if (key[1] != L's' || stage == SrvStage::Unknown || (!uav && !srv) ||
 									(uav && stage != SrvStage::Compute && stage != SrvStage::Pixel) ||
 									!MigotoIniCommandListUtils::ParseUnsignedSuffix(key, 4, &slot) ||
 									slot >= (uav ? 64u : 128u)) {
@@ -1829,6 +1845,16 @@ public:
 								return 0.0f;
 							}
 							if (mode == Mode::Validate) {
+								if (isResource && context.requireDeclaredVariables && context.resourceDeclared &&
+									!context.resourceDeclared(context.resourceContext, name, context.iniNamespace, false)) {
+									ok = false;
+									return 0.0f;
+								}
+								if (hIsResource && context.requireDeclaredVariables && context.resourceDeclared &&
+									!context.resourceDeclared(context.resourceContext, hArg, context.iniNamespace, false)) {
+									ok = false;
+									return 0.0f;
+								}
 								if (analysis) {
 									analysis->Operator(member);
 									if (isResource) {
@@ -1965,7 +1991,7 @@ public:
 								const bool uav = key[3] == L'u';
 								const bool srv = key[3] == L't';
 								const auto stage = Bunny::ShaderStageFromInitial(key[0]);
-								if (stage == SrvStage::Unknown || (!cbv && !uav && !srv) ||
+								if (key[1] != L's' || stage == SrvStage::Unknown || (!cbv && !uav && !srv) ||
 									(uav && stage != SrvStage::Compute && stage != SrvStage::Pixel) ||
 									!MigotoIniCommandListUtils::ParseUnsignedSuffix(key, cbv ? 5 : 4, &slot) ||
 									slot >= (cbv ? 14u : uav ? 64u : 128u)) {
@@ -1978,6 +2004,11 @@ public:
 								return 0.0f;
 							}
 							if (mode == Mode::Validate) {
+								if (isResource && context.requireDeclaredVariables && context.resourceDeclared &&
+									!context.resourceDeclared(context.resourceContext, name, context.iniNamespace, false)) {
+									ok = false;
+									return 0.0f;
+								}
 								if (analysis) {
 									analysis->Operator(member);
 									if (isResource) {
@@ -2048,9 +2079,12 @@ public:
 						if (name.size() > 4 && name[2] == L'-') {
 							const bool cbv = !_wcsnicmp(name.c_str() + 3, L"cb", 2);
 							const bool uav = MigotoIniCommandListUtils::ToLowerChar(name[3]) == L'u';
+							const bool srv = MigotoIniCommandListUtils::ToLowerChar(name[3]) == L't';
 							const auto stage = Bunny::ShaderStageFromInitial(MigotoIniCommandListUtils::ToLowerChar(name[0]));
 							uint32_t slot;
-							if (!property || !MigotoIniCommandListUtils::ParseUnsignedSuffix(name, cbv ? 5 : 4, &slot) ||
+							if (!property || MigotoIniCommandListUtils::ToLowerChar(name[1]) != L's' ||
+								stage == SrvStage::Unknown || (!cbv && !uav && !srv) ||
+								!MigotoIniCommandListUtils::ParseUnsignedSuffix(name, cbv ? 5 : 4, &slot) ||
 								(uav && stage != SrvStage::Compute && stage != SrvStage::Pixel) ||
 								slot >= (cbv ? 14u : uav ? 64u : 128u)) {
 								ok = false;
@@ -2077,6 +2111,11 @@ public:
 							return 0.f;
 						}
 						if (mode == Mode::Validate) {
+							if (_wcsicmp(name.c_str(), L"null") && context.requireDeclaredVariables && context.resourceDeclared &&
+								!context.resourceDeclared(context.resourceContext, name, context.iniNamespace, false)) {
+								ok = false;
+								return 0.f;
+							}
 							if (analysis && _wcsicmp(name.c_str(), L"null")) {
 								analysis->plan.namedPropertiesAreMatchFormats &= *property == migoto::ResourceProperty::MatchFormat;
 								auto &names = analysis->plan.namedResources;
@@ -2112,7 +2151,7 @@ public:
 								ok = false;
 								return 0.0f;
 							}
-							return ParseTextureFilter(name, false, dynOutOfRange);
+							return ParseTextureFilter(name, false, dynOutOfRange, dynSlot);
 						}
 						if ((name.size() > 4 && name[2] == L'-') || dynSlot) {
 							ok = false;
@@ -2387,16 +2426,17 @@ public:
 		float LookupIdentifier(const std::wstring &name)
 		{
 			if (context.iniEvaluation == IniEvaluation::Setting || context.iniEvaluation == IniEvaluation::FileCondition) {
-				if (name == L"sli" || name == L"stereo_active" || name == L"stereo_available")
+				const std::wstring lower = ToLowerFast(name);
+				if (lower == L"sli" || lower == L"stereo_active" || lower == L"stereo_available")
 					return 0;
 				// DX11 accepts hunting here; frame_analysis requires command-list scope.
-				if (name == L"hunting") {
+				if (lower == L"hunting") {
 					if (LookupVariable(context, L"hunting") == 0)
 						return 0;
 				}
 				const bool snapshot = context.iniEvaluation == IniEvaluation::Setting &&
-					(name.front() == L'$' || name == L"time" || name == L"frame_number");
-				if (!snapshot && name != L"inf" && name != L"infinity" && name != L"nan") {
+					(lower.front() == L'$' || lower == L"time" || lower == L"frame_number");
+				if (!snapshot && lower != L"inf" && lower != L"infinity" && lower != L"nan") {
 					ok = false;
 					return 0;
 				}
@@ -2956,8 +2996,12 @@ public:
 	{
 		if (expr.empty())
 			return;
-		if (initializing ? initializing->referencedFrameVariable :
-			VariableStore::frameVariableReferenced.load(std::memory_order_relaxed))
+		auto allBitsSet = [initializing]() {
+			const int mask = initializing ? initializing->referencedFrameVariableMask :
+				VariableStore::frameVariableReferenced.load(std::memory_order_relaxed);
+			return (mask & kFrameVarAll) == kFrameVarAll;
+		};
+		if (allBitsSet())
 			return;
 		auto isIdent = [](wchar_t ch) {
 			return ch == L'_' || (ch >= L'a' && ch <= L'z') ||
@@ -2983,8 +3027,7 @@ public:
 					for (size_t k = start; k < i; ++k)
 						lower.push_back(static_cast<wchar_t>(towlower(expr[k])));
 					MarkFrameVariableReferenced(lower, initializing);
-					if (initializing ? initializing->referencedFrameVariable :
-						VariableStore::frameVariableReferenced.load(std::memory_order_relaxed))
+					if (allBitsSet())
 						return;
 				}
 				continue;
@@ -3168,8 +3211,9 @@ public:
 				if (read && read->cursorShowing)
 					return read->cursorShowing() ? 1.0 : 0.0;
 			}
-			if ((normalized == L"rt_width" || normalized == L"rt_height") && context.rtDimension) {
-				return context.rtDimension(context.resourceContext, normalized == L"rt_height");
+			if (normalized == L"rt_width" || normalized == L"rt_height") {
+				return context.rtDimension ?
+					context.rtDimension(context.resourceContext, normalized == L"rt_height") : -1.0f;
 			}
 			if (normalized == L"frame_analysis") {
 				const auto *read = runtimeDiagnostics.load(std::memory_order_acquire);
@@ -3193,7 +3237,7 @@ public:
 						return context.scissor ? context.scissor(context.resourceContext, slot, edge) : 0.0f;
 				}
 				if (const auto stage = migoto::ShaderFilterStage(normalized); stage != std::wstring_view::npos)
-					return context.shaderFilter ? context.shaderFilter(context.resourceContext, stage) : 0.0f;
+					return context.shaderFilter ? context.shaderFilter(context.resourceContext, stage) : -0.0f;
 				static constexpr DrawCallParameters noCall{};
 				const auto &call = context.call ? *context.call : noCall;
 				if (normalized == L"draw_has_override")

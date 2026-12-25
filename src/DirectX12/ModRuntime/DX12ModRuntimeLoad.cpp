@@ -4230,11 +4230,11 @@ bool DX12ModRuntimeLoad(
 						if (property == migoto::ResourceProperty::Identity || property == migoto::ResourceProperty::BindFlags)
 							return 0.0f;
 						if (property == migoto::ResourceProperty::SourceStride)
-							return 0.0f;
+							return ResourcePropertyResult::UNKNOWN;
 						return ResourcePropertyResult::RESOURCE_NOT_FOUND;
 					}
 					if (property == migoto::ResourceProperty::SourceStride)
-						return 0.0f;
+						return (!view || !view->resource) ? ResourcePropertyResult::UNKNOWN : 0.0f;
 					const uint32_t declared = declaredCfg.DeclaredProperty(property);
 					if (declared != UINT32_MAX) {
 						if (property == migoto::ResourceProperty::Format || property == migoto::ResourceProperty::BindFlags)
@@ -4361,6 +4361,34 @@ bool DX12ModRuntimeLoad(
 			gameDeclarations.filterRegistry = declarations.filterRegistry;
 		}
 		frameLimits = Bunny::CollectCommandFrameLimits(commandLists, std::move(resourceLimits));
+		// Seed live window/resolution/cursor frame variables into [Constants]
+		// when a swap chain is already active (e.g. F10 reload) without setting
+		// referencedFrameVariableMask unless [Constants] actually reads them.
+		{
+			Microsoft::WRL::ComPtr<IDXGISwapChain> activeSwap;
+			if (DX12RuntimeState::AcquireActiveSwapChain(&activeSwap) && activeSwap) {
+				DX12VmFrameVariablesUtils::FrameSnapshot snap{};
+				if (DX12VmFrameVariablesUtils::CollectFrameSnapshot(activeSwap.Get(), &snap, true)) {
+					declarations.values[L"window_width"] = snap.windowWidth;
+					declarations.values[L"window_height"] = snap.windowHeight;
+					declarations.values[L"res_width"] = snap.resWidth;
+					declarations.values[L"res_height"] = snap.resHeight;
+					declarations.values[L"cursor_screen_x"] = snap.cursorScreenX;
+					declarations.values[L"cursor_screen_y"] = snap.cursorScreenY;
+					declarations.values[L"cursor_window_x"] = snap.cursorWindowX;
+					declarations.values[L"cursor_window_y"] = snap.cursorWindowY;
+					declarations.values[L"cursor_x"] = snap.cursorX;
+					declarations.values[L"cursor_y"] = snap.cursorY;
+					declarations.values[L"cursor_showing"] = snap.cursorShowing;
+					declarations.values[L"cursor_visible"] = snap.cursorShowing;
+					declarations.values[L"cursor_hotspot_x"] = snap.cursorHotspotX;
+					declarations.values[L"cursor_hotspot_y"] = snap.cursorHotspotY;
+					declarations.values[L"sli"] = 0.0;
+					declarations.values[L"stereo_active"] = 0.0;
+					declarations.values[L"stereo_available"] = 0.0;
+				}
+			}
+		}
 	};
 	const auto proxyGraph = Bunny::CollectCommandListProxyGraph(iniLoad.document);
 	Bunny::DX12CommandListProxyStore stagedProxies;
@@ -4374,7 +4402,8 @@ bool DX12ModRuntimeLoad(
 		settings = Bunny::DX12ConstantsVmUtils::Initialize(iniLoad.document, iniLoad.userConfigPath,
 			confirmUnknowns ? &iniLoad.document : nullptr, reload, shortcuts,
 			confirmUnknowns ? cleanup : Vm::UnknownSettingsPolicy::Observe, huntingMode, parseDeclaredSections, &resources,
-			&stagedProxies, &texturePools, &resourceFilters, recordAlias, &frameLimits);
+			&stagedProxies, &texturePools, &resourceFilters, recordAlias, &frameLimits,
+			DX12CommandListRuntime::GetGlobalCallNumbers());
 	} else {
 		Vm::GlobalVariables empty;
 		parseDeclaredSections(empty);

@@ -54,7 +54,7 @@ void ReadPresetSettings(Presets &presets, const IniDocument &ini, std::vector<st
 		const auto &section = *ini.FindSection(name.c_str());
 		auto &binding = preset.binding;
 		binding.section = name;
-		auto setting = [&](const wchar_t *key) { return section.FindGlobalSetting(key); };
+		auto setting = [&](const wchar_t *key) { return section.FindFirstSetting(key); };
 		auto value = [](const IniEntry &e) { return IniDocumentText::ToLower(IniDocumentText::Trim(e.value)); };
 
 		std::map<std::wstring, Keys::VariableValues> targets;

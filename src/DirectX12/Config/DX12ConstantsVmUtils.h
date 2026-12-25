@@ -20,6 +20,7 @@ struct DX12ConstantsVmEvalContext
 {
 	const ResourceMap *resources = nullptr;
 	const ResourceFilterMap *filters = nullptr;
+	const FileTexturePoolMap *pools = nullptr;
 };
 } // namespace
 
@@ -112,6 +113,15 @@ public:
 			if (const auto filter = FindResourceFilterInMap(*eval->filters, name, std::wstring(ns)))
 				return migoto::EncodePointerIdentity(filter.get());
 		}
+		if (MigotoIniCommandListUtils::StartsWithI(name, L"Pool") && eval->pools) {
+			const auto scoped = IniDocumentText::ToLower(
+				IniDocumentText::MakeNamespacedSectionName(name, std::wstring(ns)));
+			const auto plain = IniDocumentText::ToLower(name);
+			for (const auto *key : { &scoped, &plain }) {
+				if (const auto it = eval->pools->find(*key); it != eval->pools->end() && it->second)
+					return migoto::EncodePointerIdentity(it->second->ResolveRoot());
+			}
+		}
 		return 0.0f;
 	}
 
@@ -130,7 +140,8 @@ public:
 		DX12CommandListProxyStore *stagedProxies = nullptr, FileTexturePoolMap *stagedPools = nullptr,
 		ResourceFilterMap *stagedFilters = nullptr,
 		const std::function<void(const PreparedResourceReference &)> &onResourceAlias = {},
-		const std::shared_ptr<const CommandFrameLimits> *stagedLimits = nullptr)
+		const std::shared_ptr<const CommandFrameLimits> *stagedLimits = nullptr,
+		std::optional<DrawDispatchNumbers> initialCallNumbers = std::nullopt)
 	{
 		Vm::GlobalVariables globals;
 		globals.shortcuts = shortcuts;
@@ -139,14 +150,15 @@ public:
 		DX12CommandListProxyStore localProxies;
 		DX12CommandListProxyStore &activeProxies = stagedProxies ? *stagedProxies : localProxies;
 		activeProxies.Clear();
-		DX12ConstantsVmEvalContext evalContext{ resources, stagedFilters };
+		DX12ConstantsVmEvalContext evalContext{ resources, stagedFilters, stagedPools };
 		auto lists = CompileCpuCommandLists(ini, {L"constants"});
 		const auto root = lists.find(L"constants");
 		if (root != lists.end()) {
 			for (auto &[name, body] : lists) {
 				body.vm.initializing = &globals;
 				body.vm.huntingMode = huntingMode;
-				if (resources || stagedFilters) {
+				body.vm.callNumbers = initialCallNumbers.value_or(DrawDispatchNumbers{});
+				if (resources || stagedFilters || stagedPools) {
 					body.vm.resourceContext = &evalContext;
 					body.vm.drawContext = &evalContext;
 					body.vm.resourceDeclared = [](const void *context, const std::wstring &name, std::wstring_view ns, bool) {
@@ -200,7 +212,7 @@ public:
 			// InitIniParams starts a fresh execution for each phase.
 			RunCpuCommandPhase(lists, L"constants", false, allow, apply, 0, RunNamedCpuChild{}, &activeProxies);
 			globals.initializationPersistDirty = false; // DX11 clears the dirty bit between root phases.
-			RunCpuCommandPhase(lists, L"constants", true, allow, apply, 0, RunNamedCpuChild{}, &activeProxies);
+			std::vector<std::pair<std::wstring, float>> prePostPoolVars;
 			if (stagedPools) {
 				for (const auto &[poolName, pool] : *stagedPools) {
 					if (!pool || !pool->persistVariables)
@@ -208,6 +220,24 @@ public:
 					for (size_t i = 0; i < pool->size; ++i) {
 						const std::wstring varKey = L"$" + poolName + L"[" + std::to_wstring(i) + L"]";
 						const float val = i < pool->variables.size() ? pool->variables[i] : pool->variableDefault;
+						prePostPoolVars.emplace_back(varKey, val);
+					}
+				}
+			}
+			RunCpuCommandPhase(lists, L"constants", true, allow, apply, 0, RunNamedCpuChild{}, &activeProxies);
+			if (stagedPools) {
+				size_t idx = 0;
+				for (const auto &[poolName, pool] : *stagedPools) {
+					if (!pool || !pool->persistVariables)
+						continue;
+					for (size_t i = 0; i < pool->size; ++i) {
+						const std::wstring varKey = L"$" + poolName + L"[" + std::to_wstring(i) + L"]";
+						const float val = i < pool->variables.size() ? pool->variables[i] : pool->variableDefault;
+						if (idx < prePostPoolVars.size() && prePostPoolVars[idx].first == varKey &&
+							prePostPoolVars[idx].second != val) {
+							globals.initializationPersistDirty = true;
+						}
+						++idx;
 						globals.values[varKey] = val;
 					}
 				}
@@ -225,9 +255,11 @@ public:
 						if (closeBracket != std::wstring::npos && closeBracket + 1 == name.size() &&
 							MigotoIniCommandListUtils::ParseUnsignedSuffix(name.substr(bracket + 1, closeBracket - bracket - 1), 0, &slotIdx)) {
 							auto it = stagedPools->find(poolKey);
-							if (it != stagedPools->end() && it->second &&
-								it->second->persistVariables && slotIdx < it->second->size)
-								knownPoolSlot = true;
+							if (it != stagedPools->end() && it->second) {
+								const auto *rootPool = it->second->ResolveRoot();
+								if (rootPool && rootPool->persistVariables && slotIdx < rootPool->size)
+									knownPoolSlot = true;
+							}
 						}
 					} else if (reloadConfig->FindSection(name.substr(1, bracket - 1).c_str())) {
 						knownPoolSlot = true;
@@ -238,7 +270,7 @@ public:
 				migoto::RecordUnknownSetting(globals.confirmedUnknowns, name, value);
 			}
 		}
-		if (!globals.referencedFrameVariable) {
+		if ((globals.referencedFrameVariableMask & Vm::kFrameVarAll) != Vm::kFrameVarAll) {
 			for (const auto &section : ini.Sections()) {
 				const std::wstring lowerSec = IniDocumentText::ToLower(section.name);
 				const bool isShaderRegexBase =
@@ -251,6 +283,8 @@ public:
 					lowerSec == L"clearunorderedaccessviewuint" ||
 					lowerSec == L"clearunorderedaccessviewfloat" ||
 					MigotoIniCommandListUtils::StartsWithI(lowerSec, L"commandlist") ||
+					MigotoIniCommandListUtils::StartsWithI(lowerSec, L"builtincommandlist") ||
+					MigotoIniCommandListUtils::StartsWithI(lowerSec, L"builtincustomshader") ||
 					MigotoIniCommandListUtils::StartsWithI(lowerSec, L"shaderoverride") ||
 					MigotoIniCommandListUtils::StartsWithI(lowerSec, L"textureoverride") ||
 					MigotoIniCommandListUtils::StartsWithI(lowerSec, L"customshader") ||
@@ -276,10 +310,10 @@ public:
 							Vm::ScanExpressionForFrameVariables(entry.value, &globals);
 						}
 					}
-					if (globals.referencedFrameVariable)
+					if ((globals.referencedFrameVariableMask & Vm::kFrameVarAll) == Vm::kFrameVarAll)
 						break;
 				}
-				if (globals.referencedFrameVariable)
+				if ((globals.referencedFrameVariableMask & Vm::kFrameVarAll) == Vm::kFrameVarAll)
 					break;
 			}
 		}

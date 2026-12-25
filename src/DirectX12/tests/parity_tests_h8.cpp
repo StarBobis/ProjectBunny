@@ -15,6 +15,8 @@
 #include <wrl/client.h>
 
 #include <array>
+#include <bit>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -22,6 +24,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <xmmintrin.h>
 
 using Microsoft::WRL::ComPtr;
 
@@ -1145,6 +1148,286 @@ void TestH803DxgiDeviceProxyIniParserParity(IDXGIFactory4 *factory, ID3D12Device
 	std::printf("PASS parity-h8-03-dxgi-device-proxy-ini-parser\n");
 }
 
+void TestH804ExpressionsConstantsKeysPresetsParity(IDXGIFactory4 *factory, ID3D12Device *device)
+{
+	using Vm = MigotoCommandVmUtils;
+	std::error_code ec;
+	const auto dir = std::filesystem::temp_directory_path() / L"projectbunny_h8_04_expr_keys_presets";
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	// 1. Case-insensitive Setting/FileCondition identifiers + bogus stage slot rejection (px-t0, v9-cb0)
+	{
+		H8Require(Vm::ReadStaticIniExpression(L"HUNTING", {}, 0u).value_or(-1.0f) == 0.0f,
+			"H8-04 uppercase HUNTING accepted statically when hunting is disabled");
+		H8Require(!Vm::ReadStaticIniExpression(L"HUNTING", {}, 1u).has_value(),
+			"H8-04 HUNTING is non-static when hunting is enabled (DX11 parity)");
+		H8Require(Vm::ReadStaticIniExpression(L"SLI + STEREO_ACTIVE + STEREO_AVAILABLE").value_or(-1.0f) == 0.0f,
+			"H8-04 uppercase SLI/STEREO_* accepted in Setting expression");
+		H8Require(std::isinf(Vm::ReadStaticIniExpression(L"INF").value_or(0.0f)) &&
+			std::isnan(Vm::ReadStaticIniExpression(L"NAN").value_or(0.0f)),
+			"H8-04 uppercase INF/NAN accepted in Setting expression");
+		H8Require(Vm::ReadIncludeCondition(L"HUNTING == 0", 0u) == migoto::IncludeDecision::Load &&
+			Vm::ReadIncludeCondition(L"HUNTING == 1", 1u) == migoto::IncludeDecision::NotStatic,
+			"H8-04 uppercase HUNTING follows DX11 static_evaluate in FileCondition");
+		H8Require(Vm::ReadStaticIniExpression(L"TIME >= 0 && FRAME_NUMBER >= 0").has_value(),
+			"H8-04 uppercase TIME/FRAME_NUMBER accepted in Setting expression");
+
+		Vm::ExpressionContext strictCtx;
+		strictCtx.requireDeclaredVariables = true;
+		for (const wchar_t *badSlot : {
+			L"px-t0", L"v9-cb0", L"c1-u0",
+			L"#px-t0", L"@v9-cb0", L"px-t0->Width", L"v9-cb0->HashRegion(0, 16)",
+			L"px-t0->HammingDistance(ps-t0)", L"ps-t0->HammingDistance(px-t0)" }) {
+			H8Require(!Vm::ExpressionParser::ValidSyntax(badSlot, strictCtx),
+				"H8-04 bogus stage slot (non-'s' second char) rejected");
+		}
+		H8Require(!Vm::ExpressionParser::ValidSyntax(L"ps-t0->HammingDistance(px-t0)"),
+			"H8-04 HammingDistance argument rejects non-'s' stage slot even without strict mode");
+		H8Require(Vm::ExpressionParser::ValidSyntax(L"ps-t0", strictCtx) &&
+			Vm::ExpressionParser::ValidSyntax(L"vs-cb0->Size", strictCtx) &&
+			Vm::ExpressionParser::ValidSyntax(L"cs-u0->Width", strictCtx),
+			"H8-04 valid stage slots remain accepted");
+	}
+
+	// 2. Short-circuit IsSafeToSkipEvaluation parity (x0, ps, ps-t0 safe; ib, vb0, cs-u0 unsafe)
+	{
+		const auto scIni = dir / L"short_circuit.ini";
+		WriteH8TextFile(scIni, "[Rendering]\nexpression_short_circuit = 1\n[Constants]\n");
+		LoadH8Ini(scIni, "H8-04 load short_circuit ini");
+
+		Vm::State vm;
+		vm.PushLocalScope();
+		vm.localScopes.back()[L"$snan_probe"] = std::bit_cast<double>(UINT64_C(0x7ff0000000000001));
+		auto triggersRead = [&](const std::wstring &expr) -> bool {
+			const auto saved = _mm_getcsr();
+			_mm_setcsr((saved | _MM_MASK_INVALID) & ~_MM_EXCEPT_INVALID);
+			(void)vm.Evaluate(expr);
+			const bool invalid = (_mm_getcsr() & _MM_EXCEPT_INVALID) != 0;
+			_mm_setcsr(saved);
+			return invalid;
+		};
+		H8Require(!triggersRead(L"0 && (x0 == $snan_probe)"), "H8-04 x0 IniParam safe to skip");
+		H8Require(!triggersRead(L"0 && (ps == $snan_probe)"), "H8-04 bare shader filter ps safe to skip");
+		H8Require(!triggersRead(L"0 && (ps-t0 == $snan_probe)"), "H8-04 fixed ps-t0 safe to skip");
+		H8Require(triggersRead(L"0 && (ib == $snan_probe)"), "H8-04 ib NOT safe to skip (DX11 parity)");
+		H8Require(triggersRead(L"0 && (vb0 == $snan_probe)"), "H8-04 vb0 NOT safe to skip (DX11 parity)");
+		H8Require(triggersRead(L"0 && (cs-u0 == $snan_probe)"), "H8-04 cs-u0 NOT safe to skip (DX11 parity)");
+	}
+
+	// 3. ScanExpressionForFrameVariables accumulates ALL bits (Window + Cursor + Other) across sections
+	{
+		const auto fvIni = dir / L"frame_vars_multi.ini";
+		WriteH8TextFile(fvIni,
+			"[Constants]\n"
+			"global $w = 0\n"
+			"global $cx = 0\n"
+			"global $dpi = 0\n"
+			"[CommandListA]\n"
+			"$w = window_width\n"
+			"[CommandListB]\n"
+			"$cx = cursor_x\n"
+			"[CommandListC]\n"
+			"$dpi = effective_dpi\n");
+		LoadH8Ini(fvIni, "H8-04 load multi-section frame vars");
+		const int mask = Vm::VariableStore::frameVariableReferenced.load(std::memory_order_acquire);
+		H8Require((mask & Vm::kFrameVarWindow) != 0 &&
+			(mask & Vm::kFrameVarCursor) != 0 &&
+			(mask & Vm::kFrameVarOther) != 0,
+			"H8-04 frame variable scan accumulates Window | Cursor | Other across sections without early exit");
+	}
+
+	// 4. [Key*] undeclared $var does NOT create global, [Preset*] duplicate keeps first, [Hunting] root wins
+	{
+		const auto modIni = dir / L"mod_ns.ini";
+		WriteH8TextFile(modIni,
+			"namespace = ModNs\n"
+			"[Constants]\n"
+			"global $preset_v = 0\n"
+			"global $key_ok = 0\n"
+			"[PresetDup]\n"
+			"$preset_v = 11\n"
+			"$preset_v = 99\n"
+			"[KeyUndeclTest]\n"
+			"key = F15\n"
+			"$key_ok = 5\n"
+			"$never_declared_key_var = 123\n"
+			"[Hunting]\n"
+			"wipe_user_config = F21\n");
+		const auto rootIni = dir / L"root_ns.ini";
+		WriteH8TextFile(rootIni,
+			"[Include]\n"
+			"include = mod_ns.ini\n"
+			"[Hunting]\n"
+			"hunting = 1\n"
+			"reload_config = F10\n"
+			"reload_config = F19\n"
+			"previous_vertexshader =\n"
+			"wipe_user_config = CTRL ALT F10\n");
+
+		Bunny::MigotoIniLoadResult loadRes;
+		H8Require(Bunny::MigotoIniLoader::LoadWithIncludes(rootIni.c_str(), &loadRes), "H8-04 load root+mod");
+		std::vector<std::wstring> huntWarns;
+		auto huntBindings = DX12HuntingHotkeys::Parse(loadRes.document, huntWarns);
+		auto &hotkeys = DX12HuntingHotkeys::Instance();
+		hotkeys.Install(std::move(huntBindings), [](int) { return false; });
+		const LONG64 f10Act = hotkeys.Poll([](int vk) { return vk == VK_F10; }, 10000);
+		(void)hotkeys.Poll([](int) { return false; }, 10020);
+		const LONG64 f19Act = hotkeys.Poll([](int vk) { return vk == VK_F19; }, 10040);
+		(void)hotkeys.Poll([](int) { return false; }, 10060);
+		const LONG64 prevVsAct = hotkeys.Poll([](int vk) { return vk == VK_NUMPAD4; }, 10070);
+		(void)hotkeys.Poll([](int) { return false; }, 10075);
+		const LONG64 wipeOldAct = hotkeys.Poll([](int vk) { return vk == VK_CONTROL || vk == VK_MENU || vk == VK_F10; }, 10080);
+		(void)hotkeys.Poll([](int) { return false; }, 10100);
+		const LONG64 f21Act = hotkeys.Poll([](int vk) { return vk == VK_F21; }, 10120);
+		(void)hotkeys.Poll([](int) { return false; }, 10140);
+		H8Require((f19Act & static_cast<LONG64>(DX12UiActionBits::ModReload)) != 0 && f10Act == 0,
+			"H8-04 rebound [Hunting] reload_config replaces earlier binding");
+		H8Require(prevVsAct == 0,
+			"H8-04 empty root [Hunting] previous_vertexshader= unbinds default VK_NUMPAD4");
+		H8Require((f21Act & static_cast<LONG64>(DX12UiActionBits::WipeUserConfig)) != 0 && wipeOldAct == 0,
+			"H8-04 included [Hunting] non-empty override applies in load order (DX11 parity)");
+
+		LoadH8Ini(rootIni, "H8-04 load runtime root+mod");
+		// Press F15 via key binding processor -> $key_ok updates to 5, $never_declared_key_var stays absent!
+		Bunny::MigotoKeyBindingUtils::ProcessBindings(
+			gKeyBindings, gKeyFrame,
+			[](int vk) { return vk == VK_F15; }, {},
+			[](const std::wstring &, bool) {}, GetTickCount64);
+		Bunny::MigotoKeyBindingUtils::ProcessBindings(
+			gKeyBindings, gKeyFrame,
+			[](int) { return false; }, {},
+			[](const std::wstring &, bool) {}, GetTickCount64);
+		H8Require(Vm::LookupVariable({}, L"$\\modns\\key_ok") == 5.0,
+			"H8-04 declared key variable updated to 5");
+		bool missingUndeclared = false;
+		(void)Vm::LookupVariable({}, L"$\\modns\\never_declared_key_var", nullptr, &missingUndeclared);
+		H8Require(missingUndeclared,
+			"H8-04 [Key*] undeclared $var warned and was NOT created on press");
+
+		// Verify [PresetDup] (namespaced as preset\modns\dup) kept first duplicate value (11), NOT second (99)!
+		bool checkedPreset = false;
+		for (const auto &[pname, preset] : gPresets) {
+			if (pname == L"preset\\modns\\dup") {
+				H8Require(preset.binding.variables.size() == 1 &&
+					preset.binding.variables[0].values.size() == 1 &&
+					preset.binding.variables[0].values[0].fixed.value_or(-1.0f) == 11.0f,
+					"H8-04 namespaced [Preset*] duplicate key kept first value (11)");
+				checkedPreset = true;
+			}
+		}
+		H8Require(checkedPreset, "H8-04 found namespaced [PresetDup]");
+	}
+
+	// 5. [Constants] @Pool identity, post $PoolPersist dirty flag, Pool->SourceStride=-1,
+	//    rt_width=-1 unbound, bare ps=-0.0f, draw_number/dispatch_number finite, reload live window_width
+	{
+		const auto poolIni = dir / L"constants_pool.ini";
+		const auto userCfg = dir / L"d3dx_user.ini";
+		std::filesystem::remove(userCfg, ec);
+		WriteH8TextFile(poolIni,
+			"[PoolPersist]\n"
+			"pool_size = 2\n"
+			"pool_index_type = ring\n"
+			"pool_persist_variables = 1\n"
+			"[Constants]\n"
+			"global $pool_id = 0\n"
+			"global $bad_ss = 99\n"
+			"global $rt_w_out = 99\n"
+			"global $ps_unbound = 99\n"
+			"global $draw_n = -1\n"
+			"global $disp_n = -1\n"
+			"global $const_win_w = 0\n"
+			"$pool_id = @PoolPersist\n"
+			"$bad_ss = PoolPersist[99]->SourceStride\n"
+			"$rt_w_out = rt_width\n"
+			"$ps_unbound = ps\n"
+			"$draw_n = draw_number\n"
+			"$disp_n = dispatch_number\n"
+			"$const_win_w = window_width\n"
+			"post $PoolPersist[0] = 7\n"
+			"[Present]\n"
+			"$draw_n = draw_number\n"
+			"$disp_n = dispatch_number\n");
+
+		// Ensure at least one draw/dispatch has been observed on global counters
+		DX12CommandListRuntime::IncrementGlobalDrawCount();
+		DX12CommandListRuntime::IncrementGlobalDispatchCount();
+		const auto expectedNums = DX12CommandListRuntime::GetGlobalCallNumbers();
+
+		LoadH8Ini(poolIni, "H8-04 load constants_pool.ini");
+		H8Require(Vm::LookupVariable({}, L"$pool_id") != 0.0,
+			"H8-04 [Constants] @PoolPersist resolved non-zero pool identity");
+		H8Require(Vm::LookupVariable({}, L"$bad_ss") == -1.0,
+			"H8-04 PoolPersist[99]->SourceStride returns UNKNOWN (-1)");
+		H8Require(Vm::LookupVariable({}, L"$rt_w_out") == -1.0,
+			"H8-04 rt_width outside draw/dispatch returns -1.0");
+		const float psUnbound = static_cast<float>(Vm::LookupVariable({}, L"$ps_unbound"));
+		H8Require(psUnbound == 0.0f && std::signbit(psUnbound),
+			"H8-04 bare shader filter ps without context returns -0.0f");
+		H8Require(Vm::LookupVariable({}, L"$draw_n") == static_cast<double>(expectedNums.draw) &&
+			Vm::LookupVariable({}, L"$disp_n") == static_cast<double>(expectedNums.dispatch),
+			"H8-04 [Constants] draw_number/dispatch_number return live finite counts instead of NaN");
+		H8Require(Vm::PersistDirty(),
+			"H8-04 [Constants] post $PoolPersist[0] = 7 marked PersistDirty()");
+		std::wstring savedUserCfgPath;
+		H8Require(Vm::SaveCurrentIfDirty(savedUserCfgPath) && !Vm::PersistDirty(),
+			"H8-04 SaveCurrentIfDirty flushed persistent pool variable and cleared PersistDirty()");
+
+		// Run [Present] after bumping draw/dispatch counters and verify live counts!
+		DX12CommandListRuntime::IncrementGlobalDrawCount();
+		const auto afterNums = DX12CommandListRuntime::GetGlobalCallNumbers();
+		DX12PresentCall presCall{};
+		DX12ModRunPresentPhase(nullptr, presCall, false);
+		H8Require(Vm::LookupVariable({}, L"$draw_n") == static_cast<double>(afterNums.draw) &&
+			Vm::LookupVariable({}, L"$disp_n") == static_cast<double>(afterNums.dispatch),
+			"H8-04 [Present] draw_number/dispatch_number return live finite counts");
+
+		// Reload with active swapchain -> [Constants] sees real live window_width!
+		if (factory && device) {
+			H8GpuContext ctx(device);
+			ComPtr<IDXGIFactory4> rawFac = factory;
+			void *facPtr = rawFac.Detach();
+			H8Require(DX12Wrapper::WrapDXGIFactoryResult(__uuidof(IDXGIFactory4), &facPtr), "H8-04 wrap factory");
+			ComPtr<IDXGIFactory4> wrappedFactory;
+			wrappedFactory.Attach(static_cast<IDXGIFactory4 *>(facPtr));
+			HWND hwnd = CreateWindowExW(0, L"STATIC", L"H804_W", WS_POPUP,
+				0, 0, 800, 600, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+			if (hwnd) {
+				DXGI_SWAP_CHAIN_DESC1 sd{};
+				sd.Width = 800;
+				sd.Height = 600;
+				sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+				sd.SampleDesc.Count = 1;
+				sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+				sd.BufferCount = 2;
+				sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+				ComPtr<IDXGISwapChain1> sc1;
+				if (SUCCEEDED(wrappedFactory->CreateSwapChainForHwnd(ctx.queue.Get(), hwnd, &sd, nullptr, nullptr, &sc1)) && sc1) {
+					IDXGISwapChain *nativeSc = static_cast<IDXGISwapChain *>(DX12Wrapper::Unwrap(sc1.Get()));
+					DX12RuntimeState::SetActiveSwapChain(nativeSc);
+					LoadH8Ini(poolIni, "H8-04 reload with active swapchain");
+					H8Require(Vm::LookupVariable({}, L"$const_win_w") == 800.0,
+						"H8-04 [Constants] on F10 reload reads live window_width=800 from active swapchain");
+					DX12RuntimeState::SetActiveSwapChain(nullptr);
+					DXGIHookRuntime::ForgetSwapChain(nativeSc);
+					ctx.WaitIdle();
+					sc1.Reset();
+				}
+				DestroyWindow(hwnd);
+			}
+			ctx.DumpDebugMessages();
+			H8Require(ctx.debugErrorCount == 0, "H8-04 WARP test had 0 D3D12 Debug Layer errors");
+		}
+	}
+
+	const auto emptyIni = dir / L"empty.ini";
+	WriteH8TextFile(emptyIni, "[Constants]\n");
+	LoadH8Ini(emptyIni, "H8-04 reload empty ini");
+	std::filesystem::remove_all(dir, ec);
+	std::printf("PASS parity-h8-04-expressions-constants-keys-presets\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH8AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -1159,6 +1442,10 @@ bool RunDx12ParityH8AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h8-03-dxgi-device-proxy-ini-parser") == 0) {
 		TestH803DxgiDeviceProxyIniParserParity(factory, device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h8-04-expressions-constants-keys-presets") == 0) {
+		TestH804ExpressionsConstantsKeysPresetsParity(factory, device);
 		return true;
 	}
 	return false;
