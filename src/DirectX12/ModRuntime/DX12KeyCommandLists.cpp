@@ -194,8 +194,9 @@ bool DX12CommandListExecutor::RunKeyCommandPhase(const std::wstring &name, bool 
 			}
 			if (auto *exec = gpu.EnsureExecutor(vm.call)) {
 				const bool prevCompute = std::exchange(insideComputeShader, true);
-				exec->RunNamedRootBothPhases(action.commandList);
+				const bool csCompleted = exec->RunNamedRootBothPhases(action.commandList);
 				insideComputeShader = prevCompute;
+				return csCompleted;
 			}
 			return true;
 		}

@@ -1428,6 +1428,383 @@ void TestH804ExpressionsConstantsKeysPresetsParity(IDXGIFactory4 *factory, ID3D1
 	std::printf("PASS parity-h8-04-expressions-constants-keys-presets\n");
 }
 
+void TestH805CommandListVmFastPathsLocalsAbortsParity(IDXGIFactory4 *, ID3D12Device *device)
+{
+	using Vm = MigotoCommandVmUtils;
+	std::error_code ec;
+	const auto dir = std::filesystem::temp_directory_path() / L"projectbunny_h8_05_vm_fastpaths_locals";
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	// 1. Bare `local $x` static persistence across invocations (DX11 static_vars parity)
+	{
+		Bunny::IniDocument doc;
+		H8Require(doc.Parse(
+			L"[Constants]\n"
+			L"global $seen_static = 0\n"
+			L"[CommandListStaticLocal]\n"
+			L"local $counter\n"
+			L"$counter = $counter + 1\n"
+			L"$seen_static = $counter\n"),
+			"H8-05 parse static local INI");
+		Bunny::DX12ConstantsVmUtils::Initialize(doc);
+		auto lists = Bunny::CompileCpuCommandLists(doc, { L"CommandListStaticLocal" });
+		const auto runOnce = [&]() {
+			return Bunny::RunCpuCommandPhase(lists, L"CommandListStaticLocal", false,
+				[](const auto &) { return true; },
+				[](Vm::State &vm, const Bunny::CommandListAction &action) {
+					H8Require(ApplyDx12CommandVmAction(vm, action, false), "H8-05 apply static local action");
+				});
+		};
+		H8Require(runOnce() && Vm::LookupVariable({}, L"$seen_static") == 1.0,
+			"H8-05 first bare local $counter invocation saw 1");
+		H8Require(runOnce() && Vm::LookupVariable({}, L"$seen_static") == 2.0,
+			"H8-05 second bare local $counter invocation preserved value (2) instead of resetting to 0");
+		Vm::ClearGlobals();
+	}
+
+	// 2. Range & dynamic CTO RequireTargetLocked + CompilePhasedCommandLists pre/post if rejection + disable_scissor deferred
+	{
+		DX12IaHashTargetPlan rangePlan;
+		rangePlan.ResetKnown();
+		Bunny::CommandListTarget vbRange{};
+		vbRange.kind = Bunny::CommandListTargetKind::VertexBuffer;
+		vbRange.rangeStartExpression = L"1";
+		vbRange.rangeEndExpression = L"3";
+		DX12ShaderOverrideIaTargetPlanUtils::RequireTargetLocked(vbRange, &rangePlan);
+		H8Require(!rangePlan.requireAllIaBuffers && rangePlan.requireVertexBufferMask == ((1u << 1) | (1u << 2) | (1u << 3)),
+			"H8-05 RequireTargetLocked expanded vb1-vb3 range into slots 1..3");
+
+		DX12IaHashTargetPlan dynPlan;
+		dynPlan.ResetKnown();
+		Bunny::CommandListTarget dynVb{};
+		dynVb.kind = Bunny::CommandListTargetKind::VertexBuffer;
+		dynVb.slotExpression = L"$slot";
+		DX12ShaderOverrideIaTargetPlanUtils::RequireTargetLocked(dynVb, &dynPlan);
+		H8Require(dynPlan.requireAllIaBuffers,
+			"H8-05 RequireTargetLocked marked dynamic slot target as RequireAll");
+
+		Bunny::IniDocument doc;
+		H8Require(doc.Parse(
+			L"[CommandListBadPhaseIf]\n"
+			L"pre if 1\n"
+			L"post endif\n"
+			L"[ShaderOverrideScissorOrder]\n"
+			L"hash = 1122334455667788\n"
+			L"disable_scissor = 1\n"
+			L"run = CommandListEarly\n"
+			L"[CommandListEarly]\n"
+			L"x0 = 1\n"),
+			"H8-05 parse phased control flow & disable_scissor INI");
+		auto phased = Bunny::CompilePhasedCommandLists<Bunny::CpuCommandLists>(
+			doc, { L"CommandListBadPhaseIf", L"ShaderOverrideScissorOrder" }, true,
+			[](const auto &) { return true; }, [](const auto &) { return true; });
+		H8Require(phased.at(L"commandlistbadphaseif").pre.empty() && phased.at(L"commandlistbadphaseif").post.empty(),
+			"H8-05 CompilePhasedCommandLists rejected pre if / post endif");
+		const auto &soPre = phased.at(L"shaderoverridescissororder").pre;
+		H8Require(soPre.size() == 2 &&
+			soPre[0].kind == Bunny::CommandListActionKind::Run &&
+			MigotoIniCommandListUtils::EqualsI(soPre[0].commandList, L"CommandListEarly") &&
+			soPre[1].kind == Bunny::CommandListActionKind::Run &&
+			MigotoIniCommandListUtils::EqualsI(soPre[1].commandList, L"BuiltInCustomShaderDisableScissorClipping"),
+			"H8-05 CompilePhasedCommandLists deferred disable_scissor to end of section");
+	}
+
+	// 3. Parse-time handlingSkip guard when preceded by ControlFlow / HandlingAbort
+	{
+		Bunny::IniDocument doc;
+		H8Require(doc.Parse(
+			L"[ShaderOverrideAbortBeforeSkip]\n"
+			L"hash = aabbccdd11223344\n"
+			L"if 1\n"
+			L"  handling = abort\n"
+			L"endif\n"
+			L"handling = skip\n"
+			L"[ShaderOverrideDirectSkip]\n"
+			L"hash = aabbccdd11223355\n"
+			L"handling = skip\n"),
+			"H8-05 parse handlingSkip guard INI");
+		Bunny::ShaderOverrideMap soMap;
+		Bunny::MigotoShaderOverrideParser::ParseSections(doc, &soMap);
+		H8Require(soMap.contains(0xaabbccdd11223344ull) && !soMap.at(0xaabbccdd11223344ull).handlingSkip,
+			"H8-05 top-level handling=skip preceded by branch/abort does NOT set unconditional handlingSkip");
+		H8Require(soMap.contains(0xaabbccdd11223355ull) && soMap.at(0xaabbccdd11223355ull).handlingSkip,
+			"H8-05 unconditional top-level handling=skip still sets handlingSkip");
+	}
+
+	// 4. End-to-end WARP + D3D12 Debug Layer runtime verification:
+	//    - Independent indexed-draw fast path does NOT bypass active PSO [ShaderOverride*]
+	//    - Non-indexed draw with bound IB STILL matches checktextureoverride = ib
+	//    - Child [CommandList*] locals survive [TextureOverride*] pre -> post
+	//    - Compiled [TextureOverride*] bare checktextureoverride runs in post
+	//    - Duplicate-hash [ShaderOverride*] merged branchLocalSlots do not collide
+	//    - handling=abort before handling=skip honors runtime condition
+	H8Require(device != nullptr, "H8-05 requires WARP D3D12 device");
+	{
+		H8GpuContext ctx(device);
+
+		const char *vsSrc =
+			"float4 main(float3 pos : POSITION) : SV_Position { return float4(pos, 1.0f); }\n";
+		const char *psRedSrc =
+			"float4 main() : SV_Target { return float4(1.0f, 0.0f, 0.0f, 1.0f); }\n";
+		const char *psGreenSrc =
+			"float4 main() : SV_Target { return float4(0.0f, 1.0f, 0.0f, 1.0f); }\n";
+		const char *psBlueSrc =
+			"float4 main() : SV_Target { return float4(0.0f, 0.0f, 1.0f, 1.0f); }\n";
+		const char *psYellowSrc =
+			"float4 main() : SV_Target { return float4(1.0f, 1.0f, 0.0f, 1.0f); }\n";
+
+		auto vsBlob = CompileH8Shader(vsSrc, "main", "vs_5_0");
+		auto psRedBlob = CompileH8Shader(psRedSrc, "main", "ps_5_0");
+		auto psGreenBlob = CompileH8Shader(psGreenSrc, "main", "ps_5_0");
+		auto psBlueBlob = CompileH8Shader(psBlueSrc, "main", "ps_5_0");
+		auto psYellowBlob = CompileH8Shader(psYellowSrc, "main", "ps_5_0");
+
+		D3D12_ROOT_SIGNATURE_DESC rsDesc{};
+		rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+		ComPtr<ID3DBlob> rsBlob, rsErr;
+		H8CheckHr(D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, &rsErr), "H8-05 serialize RS");
+		ComPtr<ID3D12RootSignature> rs;
+		H8CheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(), IID_PPV_ARGS(&rs)), "H8-05 create RS");
+
+		D3D12_INPUT_ELEMENT_DESC inputElem{};
+		inputElem.SemanticName = "POSITION";
+		inputElem.Format = DXGI_FORMAT_R32G32B32_FLOAT;
+		inputElem.InputSlotClass = D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA;
+
+		auto makePso = [&](ID3DBlob *ps) {
+			D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+			pd.pRootSignature = rs.Get();
+			pd.VS = { vsBlob->GetBufferPointer(), vsBlob->GetBufferSize() };
+			pd.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
+			pd.InputLayout = { &inputElem, 1 };
+			pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+			pd.SampleMask = UINT_MAX;
+			pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+			pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+			pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+			pd.NumRenderTargets = 1;
+			pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+			pd.SampleDesc.Count = 1;
+			ComPtr<ID3D12PipelineState> pso;
+			H8CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso)), "H8-05 create PSO");
+			return pso;
+		};
+
+		auto psoIndep = makePso(psRedBlob.Get());
+		auto psoNonIdx = makePso(psGreenBlob.Get());
+		auto psoDup = makePso(psBlueBlob.Get());
+		auto psoAbortSkip = makePso(psYellowBlob.Get());
+
+		DX12PsoShaderInfo infoIndep{}, infoNonIdx{}, infoDup{}, infoAbortSkip{};
+		H8Require(DX12GetPipelineStateShaderInfo(static_cast<ID3D12PipelineState *>(DX12Wrapper::Unwrap(psoIndep.Get())), &infoIndep) && infoIndep.hasPS,
+			"H8-05 psoIndep shader info");
+		H8Require(DX12GetPipelineStateShaderInfo(static_cast<ID3D12PipelineState *>(DX12Wrapper::Unwrap(psoNonIdx.Get())), &infoNonIdx) && infoNonIdx.hasPS,
+			"H8-05 psoNonIdx shader info");
+		H8Require(DX12GetPipelineStateShaderInfo(static_cast<ID3D12PipelineState *>(DX12Wrapper::Unwrap(psoDup.Get())), &infoDup) && infoDup.hasPS,
+			"H8-05 psoDup shader info");
+		H8Require(DX12GetPipelineStateShaderInfo(static_cast<ID3D12PipelineState *>(DX12Wrapper::Unwrap(psoAbortSkip.Get())), &infoAbortSkip) && infoAbortSkip.hasPS,
+			"H8-05 psoAbortSkip shader info");
+
+		auto createUploadBuf = [&](const void *data, UINT bytes) {
+			D3D12_HEAP_PROPERTIES hp{};
+			hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+			D3D12_RESOURCE_DESC bd{};
+			bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+			bd.Width = bytes;
+			bd.Height = 1;
+			bd.DepthOrArraySize = 1;
+			bd.MipLevels = 1;
+			bd.SampleDesc.Count = 1;
+			bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+			ComPtr<ID3D12Resource> res;
+			H8CheckHr(ctx.wrappedDevice->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd,
+				D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&res)), "H8-05 create upload buffer");
+			void *mapped = nullptr;
+			H8CheckHr(res->Map(0, nullptr, &mapped), "H8-05 map upload buffer");
+			std::memcpy(mapped, data, bytes);
+			res->Unmap(0, nullptr);
+			return res;
+		};
+
+		const float verts[9] = { -1.f, -1.f, 0.f,  -1.f, 3.f, 0.f,  3.f, -1.f, 0.f };
+		const uint32_t indices[3] = { 0, 1, 2 };
+		auto vbRes = createUploadBuf(verts, sizeof(verts));
+		auto ibRes = createUploadBuf(indices, sizeof(indices));
+
+		D3D12_VERTEX_BUFFER_VIEW vbv{};
+		vbv.BufferLocation = vbRes->GetGPUVirtualAddress();
+		vbv.SizeInBytes = sizeof(verts);
+		vbv.StrideInBytes = 12;
+
+		D3D12_INDEX_BUFFER_VIEW ibv{};
+		ibv.BufferLocation = ibRes->GetGPUVirtualAddress();
+		ibv.SizeInBytes = sizeof(indices);
+		ibv.Format = DXGI_FORMAT_R32_UINT;
+
+		const uint32_t ibHash = DX12HashIaBufferContentView(ibv.BufferLocation, ibv.SizeInBytes, 0, static_cast<UINT>(ibv.Format), 0);
+		const uint32_t vbHash = DX12HashIaBufferContentView(vbv.BufferLocation, vbv.SizeInBytes, vbv.StrideInBytes, 0, 0);
+		H8Require(ibHash != 0 && vbHash != 0, "H8-05 IB and VB hashes non-zero");
+
+		auto rt = CreateH8Texture2D(ctx.wrappedDevice.Get(), 8, 8, DXGI_FORMAT_R8G8B8A8_UNORM,
+			D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+		D3D12_DESCRIPTOR_HEAP_DESC rtvHd{};
+		rtvHd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+		rtvHd.NumDescriptors = 1;
+		ComPtr<ID3D12DescriptorHeap> rtvHeap;
+		H8CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHd, IID_PPV_ARGS(&rtvHeap)), "H8-05 create RTV heap");
+		ctx.wrappedDevice->CreateRenderTargetView(rt.Get(), nullptr, rtvHeap->GetCPUDescriptorHandleForHeapStart());
+
+		char hexIndep[32], hexNonIdx[32], hexDup[32], hexAbortSkip[32], hexIb[16], hexVb[16];
+		std::snprintf(hexIndep, sizeof(hexIndep), "%016llx", static_cast<unsigned long long>(infoIndep.ps));
+		std::snprintf(hexNonIdx, sizeof(hexNonIdx), "%016llx", static_cast<unsigned long long>(infoNonIdx.ps));
+		std::snprintf(hexDup, sizeof(hexDup), "%016llx", static_cast<unsigned long long>(infoDup.ps));
+		std::snprintf(hexAbortSkip, sizeof(hexAbortSkip), "%016llx", static_cast<unsigned long long>(infoAbortSkip.ps));
+		std::snprintf(hexIb, sizeof(hexIb), "%08x", ibHash);
+		std::snprintf(hexVb, sizeof(hexVb), "%08x", vbHash);
+
+		std::string ini;
+		ini += "[Constants]\n";
+		ini += "global $so_indep_ran = 0\n";
+		ini += "global $to_indep_ran = 0\n";
+		ini += "global $child_post_seen = 0\n";
+		ini += "global $vb_post_seen = 0\n";
+		ini += "global $nonidx_ib_ran = 0\n";
+		ini += "global $dup_a = 0\n";
+		ini += "global $dup_b = 0\n";
+		ini += "global $do_abort = 1\n";
+		ini += "global $after_abort_skip = 0\n";
+
+		ini += "[ShaderOverrideIndep]\n";
+		ini += "hash = " + std::string(hexIndep) + "\n";
+		ini += "$so_indep_ran = $so_indep_ran + 1\n";
+		ini += "checktextureoverride = ib\n";
+
+		ini += "[CommandListChildLoc]\n";
+		ini += "local $c = 17\n";
+		ini += "post $child_post_seen = $c\n";
+
+		ini += "[TextureOverrideIndepIb]\n";
+		ini += "hash = " + std::string(hexIb) + "\n";
+		ini += "match_first_index = 0\n";
+		ini += "match_index_count = 3\n";
+		ini += "$to_indep_ran = $to_indep_ran + 1\n";
+		ini += "run = CommandListChildLoc\n";
+		ini += "checktextureoverride = vb0\n";
+
+		ini += "[TextureOverrideVbPost]\n";
+		ini += "hash = " + std::string(hexVb) + "\n";
+		ini += "post $vb_post_seen = 1\n";
+
+		ini += "[ShaderOverrideNonIdx]\n";
+		ini += "hash = " + std::string(hexNonIdx) + "\n";
+		ini += "checktextureoverride = ib\n";
+
+		ini += "[TextureOverrideNonIdxIb]\n";
+		ini += "hash = " + std::string(hexIb) + "\n";
+		ini += "match_index_count = 0\n";
+		ini += "$nonidx_ib_ran = 1\n";
+
+		ini += "[ShaderOverrideDupA]\n";
+		ini += "hash = " + std::string(hexDup) + "\n";
+		ini += "allow_duplicate_hash = 1\n";
+		ini += "if 1\n";
+		ini += "  local $a = 11\n";
+		ini += "  post $dup_a = $a\n";
+		ini += "endif\n";
+
+		ini += "[ShaderOverrideDupB]\n";
+		ini += "hash = " + std::string(hexDup) + "\n";
+		ini += "allow_duplicate_hash = 1\n";
+		ini += "if 1\n";
+		ini += "  local $b = 22\n";
+		ini += "  post $dup_b = $b\n";
+		ini += "endif\n";
+
+		ini += "[ShaderOverrideAbortSkip]\n";
+		ini += "hash = " + std::string(hexAbortSkip) + "\n";
+		ini += "if $do_abort\n";
+		ini += "  handling = abort\n";
+		ini += "endif\n";
+		ini += "handling = skip\n";
+		ini += "$after_abort_skip = 1\n";
+
+		const auto runIni = dir / L"h8_05_runtime.ini";
+		WriteH8TextFile(runIni, ini);
+		LoadH8Ini(runIni, "H8-05 load runtime ini");
+
+		ctx.Reset();
+		D3D12_VIEWPORT vp{ 0.f, 0.f, 8.f, 8.f, 0.f, 1.f };
+		D3D12_RECT sc{ 0, 0, 8, 8 };
+		const D3D12_CPU_DESCRIPTOR_HANDLE rtvH = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+		const float clearClr[4] = { 0.f, 0.f, 0.f, 0.f };
+		ctx.list->ClearRenderTargetView(rtvH, clearClr, 0, nullptr);
+		ctx.list->OMSetRenderTargets(1, &rtvH, FALSE, nullptr);
+		ctx.list->RSSetViewports(1, &vp);
+		ctx.list->RSSetScissorRects(1, &sc);
+		ctx.list->SetGraphicsRootSignature(rs.Get());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->IASetVertexBuffers(0, 1, &vbv);
+		ctx.list->IASetIndexBuffer(&ibv);
+
+		// Draw 1: Independent indexed draw with active PSO ShaderOverride -> BOTH ShaderOverride AND TO run + child post local + nested vb0 post!
+		ctx.list->SetPipelineState(psoIndep.Get());
+		ctx.list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+
+		// Draw 2: Non-indexed draw with IB still bound -> checktextureoverride = ib still matches!
+		ctx.list->SetPipelineState(psoNonIdx.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+
+		// Draw 3: Duplicate-hash ShaderOverride merged branchLocalSlots -> both $dup_a == 11 and $dup_b == 22!
+		ctx.list->SetPipelineState(psoDup.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+
+		// Draw 4: handling=abort before handling=skip with $do_abort=1 -> draw NOT skipped and $after_abort_skip stays 0!
+		ctx.list->SetPipelineState(psoAbortSkip.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+
+		ctx.ExecuteAndWait();
+
+		H8Require(Vm::LookupVariable({}, L"$so_indep_ran") == 1.0 && Vm::LookupVariable({}, L"$to_indep_ran") == 1.0,
+			"H8-05 independent indexed-draw fast path did NOT bypass active PSO [ShaderOverride*]");
+		H8Require(Vm::LookupVariable({}, L"$child_post_seen") == 17.0,
+			"H8-05 child [CommandList*] local survived [TextureOverride*] pre -> post");
+		H8Require(Vm::LookupVariable({}, L"$vb_post_seen") == 1.0,
+			"H8-05 nested checktextureoverride=vb0 inside [TextureOverride*] ran post");
+		H8Require(Vm::LookupVariable({}, L"$nonidx_ib_ran") == 1.0,
+			"H8-05 non-indexed draw with bound IB still matched checktextureoverride=ib");
+		H8Require(Vm::LookupVariable({}, L"$dup_a") == 11.0 && Vm::LookupVariable({}, L"$dup_b") == 22.0,
+			"H8-05 duplicate-hash merged [ShaderOverride*] branchLocalSlots did not collide");
+		H8Require(Vm::LookupVariable({}, L"$after_abort_skip") == 0.0,
+			"H8-05 handling=abort before handling=skip aborted before reaching skip");
+
+		// Now flip $do_abort = 0 and verify handling=skip executes!
+		Vm::SetGlobal(L"$do_abort", 0.0);
+		ctx.Reset();
+		ctx.list->ClearRenderTargetView(rtvH, clearClr, 0, nullptr);
+		ctx.list->OMSetRenderTargets(1, &rtvH, FALSE, nullptr);
+		ctx.list->RSSetViewports(1, &vp);
+		ctx.list->RSSetScissorRects(1, &sc);
+		ctx.list->SetGraphicsRootSignature(rs.Get());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->IASetVertexBuffers(0, 1, &vbv);
+		ctx.list->SetPipelineState(psoAbortSkip.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.ExecuteAndWait();
+		H8Require(Vm::LookupVariable({}, L"$after_abort_skip") == 1.0,
+			"H8-05 handling=skip ran when preceding conditional abort was false");
+
+		ctx.DumpDebugMessages();
+		H8Require(ctx.debugErrorCount == 0, "H8-05 WARP test had 0 D3D12 Debug Layer errors");
+	}
+
+	const auto emptyIni = dir / L"empty.ini";
+	WriteH8TextFile(emptyIni, "[Constants]\n");
+	LoadH8Ini(emptyIni, "H8-05 reload empty ini");
+	std::filesystem::remove_all(dir, ec);
+	std::printf("PASS parity-h8-05-commandlist-vm-fastpaths-locals-aborts\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH8AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -1446,6 +1823,10 @@ bool RunDx12ParityH8AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h8-04-expressions-constants-keys-presets") == 0) {
 		TestH804ExpressionsConstantsKeysPresetsParity(factory, device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h8-05-commandlist-vm-fastpaths-locals-aborts") == 0) {
+		TestH805CommandListVmFastPathsLocalsAbortsParity(factory, device);
 		return true;
 	}
 	return false;

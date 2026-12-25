@@ -1948,9 +1948,9 @@ bool DX12CommandListRuntime::BuildIaHashStateForTargetsCached(
 		&filteredTargetPlan);
 
 	state->vb0PreSkinProducerTag = ia->vb0PreSkinProducerTag;
-	if (filteredTargetPlan.RequiresIndexBuffer(indexed) && ia->hasIndexBuffer) {
+	if ((filteredTargetPlan.requireIndexBufferView || filteredTargetPlan.requireIndexBuffer || filteredTargetPlan.requireAllIaBuffers) && ia->hasIndexBuffer) {
 		const bool requireIndexHash =
-			filteredTargetPlan.RequiresIndexBufferHash(indexed) &&
+			(filteredTargetPlan.requireAllIaBuffers || filteredTargetPlan.requireIndexBuffer) &&
 			DX12ModHasPotentialHashedIaTextureOverrideTargetByCount(
 				true,
 				0,

@@ -220,6 +220,9 @@ Lists CompilePhasedCommandLists(const IniDocument &ini, std::vector<std::wstring
 		// enforcing global declaration rules for named CommandList sections.
 		const bool namedList = name.starts_with(L"commandlist") || name.starts_with(L"builtincommandlist");
 		CommandListDeclarations scope(namedList ? namedDeclarations : nullptr);
+		bool hasDisableScissor = false;
+		bool disableScissor = false;
+		IniEntry disableScissorEntry;
 		for (auto entry : section->entries) {
 			const auto key = entry.hasEquals ? IniDocumentText::ToLower(entry.key) :
 				IniDocumentText::ToLower(IniDocumentText::Trim(entry.rawLine));
@@ -256,17 +259,20 @@ Lists CompilePhasedCommandLists(const IniDocument &ini, std::vector<std::wstring
 			} else if (!explicitPhase && entry.hasEquals && name.starts_with(L"shaderoverride") &&
 				IniDocumentText::ToLower(entry.key) == L"disable_scissor") {
 				const std::wstring valLower = IniDocumentText::ToLower(IniDocumentText::Trim(entry.value));
-				const auto parsedDisable = MigotoCommandVmUtils::ReadStaticIniBoolean(
-					valLower, entry.iniNamespace, huntingMode, namedDeclarations);
-				if (!parsedDisable)
-					continue;
-				const wchar_t *builtIn = *parsedDisable ?
-					L"BuiltInCustomShaderDisableScissorClipping" :
-					L"BuiltInCustomShaderEnableScissorClipping";
-				if (!MigotoCommandListParser::ParseActionFromEntry(L"run", builtIn, &action, &entry, section->name, &ini))
-					continue;
-				MigotoCommandListParser::ResolveActionReferences(&action, L"");
+				if (const auto parsedDisable = MigotoCommandVmUtils::ReadStaticIniBoolean(
+						valLower, entry.iniNamespace, huntingMode, namedDeclarations)) {
+					hasDisableScissor = true;
+					disableScissor = *parsedDisable;
+					disableScissorEntry = entry;
+				}
+				continue;
 			} else if (!MigotoCommandListParser::ParseSectionAction(entry, action, section->name, &ini)) {
+				if constexpr (!std::is_same_v<Inspect, std::nullptr_t>)
+					inspect(body, key, nullptr);
+				continue;
+			}
+			// DX11 rejects explicit pre/post prefixes on flow control (pre if / post if / post endif).
+			if (explicitPhase && action.kind == Kind::ControlFlow) {
 				if constexpr (!std::is_same_v<Inspect, std::nullptr_t>)
 					inspect(body, key, nullptr);
 				continue;
@@ -337,6 +343,25 @@ Lists CompilePhasedCommandLists(const IniDocument &ini, std::vector<std::wstring
 				}
 			}
 			(post || action.phase == CommandListActionPhase::PostOnly ? body.post : body.pre).push_back(std::move(action));
+		}
+		if (hasDisableScissor) {
+			CommandListAction scissorAction;
+			const wchar_t *builtIn = disableScissor ?
+				L"BuiltInCustomShaderDisableScissorClipping" :
+				L"BuiltInCustomShaderEnableScissorClipping";
+			if (MigotoCommandListParser::ParseActionFromEntry(
+				    L"run", builtIn, &scissorAction, &disableScissorEntry, section->name, &ini)) {
+				MigotoCommandListParser::ResolveActionReferences(&scissorAction, L"");
+				if (scissorAction.rawLine.empty())
+					scissorAction.rawLine = IniDocumentText::Trim(disableScissorEntry.rawLine);
+				if (acceptAction(scissorAction)) {
+					queue.push_back(scissorAction.commandList);
+					const bool shaderRun = runCustomShaders && IsCpuCustomShader(scissorAction.commandList);
+					if (!shaderRun)
+						body.post.push_back(scissorAction);
+					body.pre.push_back(std::move(scissorAction));
+				}
+			}
 		}
 		PruneEmptyCpuBranches(body.pre);
 		PruneEmptyCpuBranches(body.post, true);

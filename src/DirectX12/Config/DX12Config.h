@@ -3564,6 +3564,7 @@ public:
 	std::wstring sourceDir;
 	std::wstring iniNamespace;
 	uint64_t hash = 0;
+	uint8_t explicitStageMask = 0;
 	std::string model;
 	float filterIndex = migoto::UnsetShaderFilterIndex;
 	ShaderDepthFilter depthFilter = ShaderDepthFilter::None;
@@ -3656,12 +3657,15 @@ inline void MigotoShaderOverrideParser::ParseSections(
 		bool disableScissor = false;
 		IniEntry disableScissorEntry;
 		int branchDepth = 0;
+		bool canAbortBefore = false;
 		CommandListDeclarations localScope(nullptr);
 
 			for (const IniEntry &entry : section.entries) {
 				CommandListAction rawAction;
 				if (MigotoCommandListParser::ParseActionFromRawLine(entry.rawLine, &rawAction) &&
 					(!entry.hasEquals || rawAction.kind == CommandListActionKind::ControlFlow)) {
+					if (rawAction.kind == CommandListActionKind::ControlFlow)
+						canAbortBefore = true;
 					UpdateCommandBranchDepth(rawAction, branchDepth);
 					MigotoCommandListParser::ResolveActionReferences(&rawAction, entry.iniNamespace);
 					if (localScope.Observe(rawAction))
@@ -3751,8 +3755,10 @@ inline void MigotoShaderOverrideParser::ParseSections(
 			if (key == L"handling") {
 				std::wstring value = IniDocumentText::ToLower(IniDocumentText::Trim(entry.value));
 				if (value == L"skip" || value == L"abort") {
-					if (value == L"skip")
-						config.handlingSkip |= branchDepth == 0;
+					if (value == L"abort")
+						canAbortBefore = true;
+					else if (value == L"skip")
+						config.handlingSkip |= (branchDepth == 0 && !canAbortBefore);
 					CommandListAction action;
 					if (MigotoCommandListParser::ParseActionFromEntry(key, value, &action, &entry)) {
 						MigotoCommandListParser::ResolveActionReferences(&action, entry.iniNamespace);
@@ -3766,12 +3772,20 @@ inline void MigotoShaderOverrideParser::ParseSections(
 			if (MigotoCommandListParser::ParseActionFromEntry(key, IniDocumentText::Trim(entry.value), &action, &entry, section.name, &ini)) {
 				MigotoCommandListParser::PreserveResourceAssignmentName(entry, &action);
 				MigotoCommandListParser::ResolveActionReferences(&action, entry.iniNamespace);
+				if (action.kind == CommandListActionKind::HandlingAbort ||
+					action.kind == CommandListActionKind::Run ||
+					action.kind == CommandListActionKind::CheckTextureOverride)
+					canAbortBefore = true;
 				if (localScope.Observe(action))
 					config.actions.push_back(action);
 				continue;
 			}
 
+			const size_t prevPre = config.commandLists.pre.size();
+			const size_t prevMain = config.commandLists.main.size();
 			MigotoCommandListParser::ParseLinksFromEntry(key, entry.value, &config.commandLists);
+			if (config.commandLists.pre.size() != prevPre || config.commandLists.main.size() != prevMain)
+				canAbortBefore = true;
 		}
 
 		if (hasDisableScissor) {
@@ -3815,7 +3829,16 @@ inline void MigotoShaderOverrideParser::ParseSections(
 					dst.filterIndex = config.filterIndex;
 				if (config.depthFilter != ShaderDepthFilter::None)
 					dst.depthFilter = config.depthFilter;
-				dst.handlingSkip |= config.handlingSkip;
+				const bool dstMayAbortBeforeSibling =
+					!dst.commandLists.pre.empty() || !dst.commandLists.main.empty() ||
+					std::any_of(dst.actions.begin(), dst.actions.end(), [](const CommandListAction &a) {
+						return a.kind == CommandListActionKind::ControlFlow ||
+							a.kind == CommandListActionKind::HandlingAbort ||
+							a.kind == CommandListActionKind::Run ||
+							a.kind == CommandListActionKind::CheckTextureOverride;
+					});
+				if (!dstMayAbortBeforeSibling)
+					dst.handlingSkip |= config.handlingSkip;
 				dst.actions.insert(dst.actions.end(),
 					std::make_move_iterator(config.actions.begin()),
 					std::make_move_iterator(config.actions.end()));
@@ -6965,11 +6988,14 @@ inline void MigotoShaderRegexParser::ParseSections(
 		bool readTemps = false;
 		bool readFilterIndex = false;
 		int branchDepth = 0;
+		bool canAbortBefore = false;
 		CommandListDeclarations localScope(nullptr);
 		for (const IniEntry &entry : section.entries) {
 			CommandListAction rawAction;
 			if (MigotoCommandListParser::ParseActionFromRawLine(entry.rawLine, &rawAction) &&
 				(!entry.hasEquals || rawAction.kind == CommandListActionKind::ControlFlow)) {
+				if (rawAction.kind == CommandListActionKind::ControlFlow)
+					canAbortBefore = true;
 				UpdateCommandBranchDepth(rawAction, branchDepth);
 				MigotoCommandListParser::ResolveActionReferences(&rawAction, entry.iniNamespace);
 				if (localScope.Observe(rawAction))
@@ -7014,8 +7040,10 @@ inline void MigotoShaderRegexParser::ParseSections(
 			if (key == L"handling") {
 				std::wstring handling = IniDocumentText::ToLower(IniDocumentText::Trim(value));
 				if (handling == L"skip" || handling == L"abort") {
-					if (handling == L"skip")
-						config.handlingSkip |= branchDepth == 0;
+					if (handling == L"abort")
+						canAbortBefore = true;
+					else if (handling == L"skip")
+						config.handlingSkip |= (branchDepth == 0 && !canAbortBefore);
 					CommandListAction action;
 					if (MigotoCommandListParser::ParseActionFromEntry(key, handling, &action, &entry)) {
 						MigotoCommandListParser::ResolveActionReferences(&action, entry.iniNamespace);
@@ -7029,12 +7057,20 @@ inline void MigotoShaderRegexParser::ParseSections(
 			if (MigotoCommandListParser::ParseActionFromEntry(key, value, &action, &entry, section.name, &ini)) {
 				MigotoCommandListParser::PreserveResourceAssignmentName(entry, &action);
 				MigotoCommandListParser::ResolveActionReferences(&action, entry.iniNamespace);
+				if (action.kind == CommandListActionKind::HandlingAbort ||
+					action.kind == CommandListActionKind::Run ||
+					action.kind == CommandListActionKind::CheckTextureOverride)
+					canAbortBefore = true;
 				if (localScope.Observe(action))
 					config.actions.push_back(action);
 				continue;
 			}
 
+			const size_t prevPre = config.commandLists.pre.size();
+			const size_t prevMain = config.commandLists.main.size();
 			MigotoCommandListParser::ParseLinksFromEntry(key, entry.value, &config.commandLists);
+			if (config.commandLists.pre.size() != prevPre || config.commandLists.main.size() != prevMain)
+				canAbortBefore = true;
 		}
 
 		MigotoCommandListParser::ResolveLinks(&config.commandLists, section.iniNamespace);

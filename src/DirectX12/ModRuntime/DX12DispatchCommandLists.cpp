@@ -21,10 +21,15 @@ struct DX12DispatchPrograms {
 	bool hasComputeRegexes = false;
 };
 
+struct DX12IndirectDrawRoot {
+	const DX12IndirectList *list = nullptr;
+	uint8_t stageMask = 0;
+};
+
 struct DX12IndirectDrawPlan {
 	UINT64 generation = 0;
 	std::shared_ptr<const DX12DispatchPrograms> programs;
-	std::vector<const DX12IndirectList *> roots;
+	std::vector<DX12IndirectDrawRoot> roots;
 };
 
 struct DX12DispatchRegexLinks {
@@ -1002,7 +1007,8 @@ void DX12PublishDispatchProgramsLocked(std::shared_ptr<const DX12DispatchProgram
 }
 
 std::shared_ptr<const DX12IndirectDrawPlan> DX12CompileIndirectDrawPlanLocked(
-	const std::vector<const Bunny::ShaderOverrideConfig *> &configs)
+	const std::vector<const Bunny::ShaderOverrideConfig *> &configs,
+	const DX12PsoShaderInfo *shaderInfo)
 {
 	if (!activePrograms || configs.empty())
 		return {};
@@ -1021,7 +1027,14 @@ std::shared_ptr<const DX12IndirectDrawPlan> DX12CompileIndirectDrawPlanLocked(
 			plan->programs = activePrograms;
 			plan->generation = gReloadGeneration;
 		}
-		plan->roots.push_back(&found->second);
+		uint8_t stageMask = config->explicitStageMask;
+		if (!stageMask && shaderInfo && config->hash) {
+			shaderInfo->VisitGraphicsStages([&](migoto::GraphicsShaderStage stage, const char *, UINT64 hash, const std::string &) {
+				if (hash == config->hash)
+					stageMask |= static_cast<uint8_t>(1u << static_cast<unsigned>(stage));
+			});
+		}
+		plan->roots.push_back({ &found->second, stageMask });
 	}
 	return plan;
 }
@@ -1193,10 +1206,17 @@ void DX12RunIndirectDrawCommands(const DX12IndirectDrawPlan &plan, ID3D12Graphic
 	const DX12SimulateContext &state, DrawCall type, UINT64 argumentOffset, const std::function<void()> &issueGame)
 {
 	const auto phase = [&](bool post, const auto &frameFor, const auto &assign) {
-		for (const auto *root : plan.roots) {
-			if (!Bunny::RunResolvedPhasedCommandList(plan.programs->graphics, *root, post, frameFor,
-				[](const auto &) { return true; }, assign, 0, Bunny::RunNamedCpuChild{}))
-				break;
+		uint8_t abortedStageMask = 0;
+		for (const auto &root : plan.roots) {
+			if (abortedStageMask != 0 && root.stageMask != 0 && (root.stageMask & ~abortedStageMask) == 0)
+				continue;
+			if (!Bunny::RunResolvedPhasedCommandList(plan.programs->graphics, *root.list, post, frameFor,
+				[](const auto &) { return true; }, assign, 0, Bunny::RunNamedCpuChild{})) {
+				if (root.stageMask != 0)
+					abortedStageMask |= root.stageMask;
+				else
+					break;
+			}
 		}
 	};
 	RunIndirectScalarCommands(plan.generation, list, state.callNumbers, type, argumentOffset, issueGame, phase);
@@ -1639,7 +1659,7 @@ static void RunDispatchCommandsInternal(const DX12DispatchCommandPlan &plan, ID3
 		size_t &index, const Bunny::CommandListAction &action) {
 		return prepared && (post ? body.postPlan : body.prePlan).ApplyComputeAction(vm, index, action);
 	};
-	const auto phase = [&](bool post) {
+	const auto phase = [&](bool post) -> bool {
 		inPostPhase = post;
 		const auto run = [&](const std::wstring &root) {
 			return Bunny::RunPhasedCommandList(plan.programs->lists, root, post, frameFor,
@@ -1647,12 +1667,13 @@ static void RunDispatchCommandsInternal(const DX12DispatchCommandPlan &plan, ID3
 		};
 		if (plan.direct && !run(*plan.direct)) {
 			preSkinFailed = true;
-			return;
+			return false;
 		}
 		if (regex)
 			for (const auto *root : regex->roots)
 				if (!run(*root))
-					break;
+					return false;
+		return true;
 	};
 	phase(false);
 	if (!skip && hasAutoCheck) {
@@ -1694,8 +1715,8 @@ static void RunDispatchCommandsInternal(const DX12DispatchCommandPlan &plan, ID3
 		}
 	}
 	if (DX12CommandPhaseCurrent(plan.generation)) {
-		phase(true);
-		if (!recording.dummyReplacement.queuedPostTextureOverrides.empty()) {
+		const bool postCompleted = phase(true);
+		if (postCompleted && !recording.dummyReplacement.queuedPostTextureOverrides.empty()) {
 			DrawCallParameters postCall{callType};
 			postCall.IndirectOffset = argumentOffset;
 			postCall.ThreadGroupCountX = x;

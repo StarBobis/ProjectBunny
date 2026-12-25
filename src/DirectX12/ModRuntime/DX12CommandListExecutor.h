@@ -1418,7 +1418,8 @@ public:
 
 	void QueuePostTextureOverride(
 		const DX12TextureOverrideMatch &match,
-		const std::unordered_map<std::wstring, double> *savedLocals = nullptr)
+		const std::unordered_map<std::wstring, double> *savedLocals = nullptr,
+		const std::unordered_map<std::wstring, std::unordered_map<std::wstring, double>> *savedChildLocals = nullptr)
 	{
 		if (mSuppressQueuedTextureOverridePost || !mReplacement || !match.config || !match.postRuntimeEffect)
 			return;
@@ -1436,6 +1437,8 @@ public:
 		queued.thisExtraBindFlags = match.thisExtraBindFlags;
 		if (savedLocals && !savedLocals->empty())
 			queued.savedLocals = *savedLocals;
+		if (savedChildLocals && !savedChildLocals->empty())
+			queued.savedChildLocals = *savedChildLocals;
 		mReplacement->AddQueuedPostTextureOverride(queued);
 	}
 
@@ -1471,24 +1474,29 @@ public:
 		match.thisFormat = queued.thisFormat;
 		match.thisExtraBindFlags = queued.thisExtraBindFlags;
 		ThisMatchScope thisScope(&mCurrentThisMatch, &match);
+		const auto *prevChildSeed = std::exchange(
+			mCurrentChildLocalsSeed,
+			queued.savedChildLocals.empty() ? nullptr : &queued.savedChildLocals);
+		bool postOk = true;
 		if (!queued.config->actions.empty()) {
 			const auto *seed = queued.savedLocals.empty() ? nullptr : &queued.savedLocals;
 			if (!RunActions(queued.config->actions, 0, true, &match, nullptr, true, seed, nullptr))
-				return false;
+				postOk = false;
 		}
-		if (!queued.config->commandLists.main.empty()) {
+		if (postOk && !queued.config->commandLists.main.empty()) {
 			Bunny::CommandListLinks inheritedLinks;
 			inheritedLinks.main = queued.config->commandLists.main;
 			if (!RunCommandListLinks(inheritedLinks, 0, true, &match, true))
-				return false;
+				postOk = false;
 		}
-		if (!queued.config->commandLists.post.empty()) {
+		if (postOk && !queued.config->commandLists.post.empty()) {
 			Bunny::CommandListLinks postLinks;
 			postLinks.main = queued.config->commandLists.post;
 			if (!RunCommandListLinks(postLinks, 0, true, &match, false))
-				return false;
+				postOk = false;
 		}
-		return true;
+		mCurrentChildLocalsSeed = prevChildSeed;
+		return postOk;
 	}
 
 public:
@@ -3562,6 +3570,13 @@ public:
 			return found;
 		}
 		if (target.kind == Bunny::CommandListTargetKind::IndexBuffer) {
+			if (!mCurrentIaState.hasIndexBuffer && mCommandList) {
+				if (const auto *st = DX12CommandListRuntime::GetStatePtrFast(mCommandList); st && st->ia.hasIndexBuffer) {
+					mCurrentIaState.hasIndexBuffer = true;
+					mCurrentIaState.indexView = st->ia.indexBuffer;
+					mCurrentIaState.indexHash = st->ia.indexBufferHashValid ? st->ia.indexBufferHash : 0u;
+				}
+			}
 			if (mCurrentIaState.hasIndexBuffer && !mCurrentIaState.indexHash &&
 				mCurrentIaState.indexView.BufferLocation && mCurrentIaState.indexView.SizeInBytes) {
 				mCurrentIaState.indexHash = DX12HashIaBufferContentView(
@@ -3572,8 +3587,10 @@ public:
 					0);
 			}
 		} else if (target.kind == Bunny::CommandListTargetKind::VertexBuffer) {
+			bool foundSlot = false;
 			for (DX12IaBufferHash &vb : mCurrentIaState.vertexBuffers) {
 				if (vb.slot == target.slot) {
+					foundSlot = true;
 					if (!vb.hash && vb.vertexView.BufferLocation && vb.vertexView.SizeInBytes) {
 						vb.hash = DX12HashIaBufferContentView(
 							vb.vertexView.BufferLocation,
@@ -3583,6 +3600,23 @@ public:
 							vb.slot);
 					}
 					break;
+				}
+			}
+			if (!foundSlot && mCommandList && target.slot < D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT) {
+				if (const auto *st = DX12CommandListRuntime::GetStatePtrFast(mCommandList); st && st->ia.hasVertexBuffer[target.slot]) {
+					DX12IaBufferHash vb{};
+					vb.slot = target.slot;
+					vb.vertexView = st->ia.vertexBuffers[target.slot];
+					vb.hash = st->ia.vertexBufferHashValid[target.slot] ? st->ia.vertexBufferHashes[target.slot] : 0u;
+					if (!vb.hash && vb.vertexView.BufferLocation && vb.vertexView.SizeInBytes) {
+						vb.hash = DX12HashIaBufferContentView(
+							vb.vertexView.BufferLocation,
+							vb.vertexView.SizeInBytes,
+							vb.vertexView.StrideInBytes,
+							0,
+							vb.slot);
+					}
+					mCurrentIaState.vertexBuffers.push_back(vb);
 				}
 			}
 		}
@@ -3659,6 +3693,7 @@ public:
 		}
 
 		std::unordered_map<std::wstring, double> preSavedLocals;
+		std::unordered_map<std::wstring, std::unordered_map<std::wstring, double>> preSavedChildLocals;
 		const bool capturePreLocals = match.postRuntimeEffect || outSavedLocals != nullptr;
 
 		if (compiledTextureOverride) {
@@ -3689,27 +3724,42 @@ public:
 			const size_t drawsBeforeAppend = traceAppendedDraws ? mReplacement->draws.size() : 0;
 #endif
 			DX12_DIAG_QPC(actionsBegin);
+			auto *prevChildCapture = std::exchange(
+				mCurrentChildLocalsCapture,
+				capturePreLocals ? &preSavedChildLocals : nullptr);
 			const bool actionsCompleted = RunActions(config->actions, depth, includePost, &match,
 				compiledPlanView ? &compiledPlanView->interpretedActions : nullptr, postOnly,
 				nullptr, capturePreLocals ? &preSavedLocals : nullptr);
 			DX12_PROF_CPU_STAGE("DrawModTextureSection", "interpret_actions",
 				compiledPlanView ? compiledPlanView->sectionId : 0, config->actions.size(),
 				DX12_DIAG_ELAPSED_US(actionsBegin));
+			if (actionsCompleted && mExecuteCommands) {
+				for (const std::wstring &list : config->commandLists.main) {
+					Bunny::CommandListLinks links;
+					links.main.push_back(list);
+					if (!RunCommandListLinks(links, depth + 1, false, &match)) {
+						mCurrentChildLocalsCapture = prevChildCapture;
+						if (outSavedLocals)
+							*outSavedLocals = preSavedLocals;
+						else if (mSuppressQueuedTextureOverridePost && mDynamicTextureOverridePostLocalsWrite && match.postRuntimeEffect)
+							(*mDynamicTextureOverridePostLocalsWrite)[config].push_back(preSavedLocals);
+						QueuePostTextureOverride(match,
+							preSavedLocals.empty() ? nullptr : &preSavedLocals,
+							preSavedChildLocals.empty() ? nullptr : &preSavedChildLocals);
+						return false;
+					}
+				}
+			}
+			mCurrentChildLocalsCapture = prevChildCapture;
 			if (outSavedLocals)
 				*outSavedLocals = preSavedLocals;
 			else if (mSuppressQueuedTextureOverridePost && mDynamicTextureOverridePostLocalsWrite && match.postRuntimeEffect)
 				(*mDynamicTextureOverridePostLocalsWrite)[config].push_back(preSavedLocals);
-			QueuePostTextureOverride(match, preSavedLocals.empty() ? nullptr : &preSavedLocals);
+			QueuePostTextureOverride(match,
+				preSavedLocals.empty() ? nullptr : &preSavedLocals,
+				preSavedChildLocals.empty() ? nullptr : &preSavedChildLocals);
 			if (!actionsCompleted)
 				return false;
-			if (mExecuteCommands) {
-				for (const std::wstring &list : config->commandLists.main) {
-					Bunny::CommandListLinks links;
-					links.main.push_back(list);
-					if (!RunCommandListLinks(links, depth + 1, false, &match))
-						return false;
-				}
-			}
 #if DX12_TIMING_BUILD
 			// TIMING-build trace: log every replacement draw this dynamic
 			// (VM-executed) texture override appended, with the live
@@ -3975,11 +4025,21 @@ public:
 		const DX12CompiledCommandListPlan *plan = found->second.get();
 		if (!knownNotCustomCompute && IsCustomComputeCommandList(name))
 			return false;
-		if (!HasCommandListRuntimeEffect(name, includePost))
+		const bool preEff = HasCommandListRuntimeEffect(name, false);
+		const bool postEff = includePost && HasCommandListRuntimeEffect(name, true);
+		if (includePost ? (!preEff && !postEff) : !preEff)
 			return false;
 		if (!EnterCommandList(name))
 			return true;
-		const bool completed = ExecuteCompiledCommandListPlan(*plan, depth, includePost);
+		bool completed = true;
+		if (includePost) {
+			if (preEff)
+				completed = ExecuteCompiledCommandListPlan(*plan, depth, false, false);
+			if (completed && postEff)
+				completed = ExecuteCompiledCommandListPlan(*plan, depth, true, true);
+		} else {
+			completed = ExecuteCompiledCommandListPlan(*plan, depth, false, false);
+		}
 		if (outCompleted)
 			*outCompleted = completed;
 		LeaveCommandList();
@@ -3987,13 +4047,15 @@ public:
 	}
 
 	bool ExecuteCompiledCommandListPlan(
-		const DX12CompiledCommandListPlan &plan, int depth, bool includePost)
+		const DX12CompiledCommandListPlan &plan, int depth, bool includePost, bool postOnly = false)
 	{
 		const bool executeActions = mReplacement && (mExecuteCommands || mExecuteDrawActions);
 		if (plan.hasDescriptorCheckTargets && !plan.descriptorCheckTargets.empty())
 			PrimeDescriptorTextureOverrideCacheForTargets(&plan.descriptorCheckTargets);
 		if (!plan.ops.empty()) {
 			for (const DX12CompiledCommandListPlan::Op &op : plan.ops) {
+				if (postOnly && op.kind != DX12CompiledCommandListPlan::Op::Kind::CheckTextureOverride)
+					continue;
 				switch (op.kind) {
 				case DX12CompiledCommandListPlan::Op::Kind::HandlingSkip:
 					if (executeActions)
@@ -4528,8 +4590,19 @@ public:
 		}
 		const bool hasPostActions = std::any_of(list.actions.begin(), list.actions.end(),
 			[](const Bunny::CommandListAction &action) {
-				return action.phase == Bunny::CommandListActionPhase::PostOnly ||
-					action.kind == Bunny::CommandListActionKind::PostVariableAssignment;
+				using Kind = Bunny::CommandListActionKind;
+				using Phase = Bunny::CommandListActionPhase;
+				if (action.phase == Phase::PostOnly || action.kind == Kind::PostVariableAssignment)
+					return true;
+				if (action.phase == Phase::PreOnly)
+					return false;
+				if (action.kind == Kind::HandlingAbort ||
+					action.kind == Kind::CheckTextureOverride ||
+					action.kind == Kind::SetCommandListProxy)
+					return true;
+				if (action.kind == Kind::Run && !Bunny::IsCustomShaderName(action.commandList))
+					return true;
+				return false;
 			});
 		const auto runPass = [&](bool postPass) -> bool {
 			for (size_t index = 0; index < list.actions.size(); ++index) {
@@ -7340,7 +7413,7 @@ public:
 		}
 		bool recorded = false;
 		if (mReplacement && spec) {
-			if (mGameShaderOverrides && !thisMatch) {
+			if (mGameShaderOverrides) {
 				observedDynamicCommandState = true;
 				if (spec->gameDrawBody) {
 					if (mExecuteCommands && mExecuteDrawActions)
@@ -7427,8 +7500,6 @@ public:
 		const DX12TextureOverrideMatch *thisMatch, bool postOnly = false,
 		bool skipCompiledPlanCheck = false)
 	{
-		if (depth >= static_cast<int>(Bunny::MaxCommandListDepth))
-			return true;
 		DX12_PROF_STAGE_SCOPE(DrawModRunCommandList);
 		if (!postOnly && DX12ProfilingHud::IsEnabled()) {
 			if (Bunny::IsCustomShaderName(commandList.section))
@@ -7522,10 +7593,18 @@ public:
 			}
 		}
 		if (mReplacement && !postOnly && !skipCompiledPlanCheck && cachedCompiledPlan &&
-			(includePost ? cachedPostEffect : cachedPreEffect)) {
+			(includePost ? (cachedPreEffect || cachedPostEffect) : cachedPreEffect)) {
 			if (!EnterCommandList(commandList.section))
 				return true;
-			const bool planCompleted = ExecuteCompiledCommandListPlan(*cachedCompiledPlan, depth, includePost);
+			bool planCompleted = true;
+			if (includePost) {
+				if (cachedPreEffect)
+					planCompleted = ExecuteCompiledCommandListPlan(*cachedCompiledPlan, depth, false, false);
+				if (planCompleted && cachedPostEffect)
+					planCompleted = ExecuteCompiledCommandListPlan(*cachedCompiledPlan, depth, true, true);
+			} else {
+				planCompleted = ExecuteCompiledCommandListPlan(*cachedCompiledPlan, depth, false, false);
+			}
 			LeaveCommandList();
 			return planCompleted;
 		}
@@ -7540,7 +7619,21 @@ public:
 			if (!mDescriptorTargetScratch.empty())
 				PrimeDescriptorTextureOverrideCacheForTargets(&mDescriptorTargetScratch);
 		}
-		CommandVmRunScope vmScope(&mVm, includePost, mReloadGeneration);
+		const bool captureChildLocals = !postOnly && !includePost && mCurrentChildLocalsCapture != nullptr;
+		const std::unordered_map<std::wstring, double> *seedChildLocals = nullptr;
+		if (postOnly && mCurrentChildLocalsSeed) {
+			if (const auto cit = mCurrentChildLocalsSeed->find(commandList.section); cit != mCurrentChildLocalsSeed->end())
+				seedChildLocals = &cit->second;
+		}
+		CommandVmRunScope vmScope(&mVm, includePost, mReloadGeneration, captureChildLocals);
+		if (seedChildLocals) {
+			mVm.PushLocalScope();
+			if (!mVm.branches.empty() && mVm.branches.back().section)
+				++mVm.branches.back().localLayers;
+			auto &locals = mVm.localScopes.back();
+			for (const auto &[k, v] : *seedChildLocals)
+				locals[k] = v;
+		}
 		bool completed = true;
 		if (includePost && !postOnly) {
 			// Explicit post call (e.g. post run = CommandListChild): run pre then post of child;
@@ -7553,6 +7646,8 @@ public:
 		} else {
 			completed = RunCommandListActionPass(commandList, actionPlan, depth, includePost, thisMatch, postOnly);
 		}
+		if (captureChildLocals && !mVm.localScopes.empty() && !mVm.localScopes.back().empty())
+			(*mCurrentChildLocalsCapture)[commandList.section] = mVm.localScopes.back();
 		LeaveCommandList();
 		return completed;
 	}
@@ -9875,26 +9970,26 @@ public:
 			if (!HasCommandListRuntimeEffect(list, false))
 				continue;
 			bool planCompleted = true;
-			if (RunCompiledCommandListPlan(list, depth + 1, false, &planCompleted)) {
+			if (RunCompiledCommandListPlan(list, depth, false, &planCompleted)) {
 				if (!planCompleted)
 					return false;
 				continue;
 			}
 			const auto *config = SnapshotCommandListConfig(list);
-			if (config && !RunCommandList(*config, depth + 1, false, thisMatch, false, config->section == list))
+			if (config && !RunCommandList(*config, depth, false, thisMatch, false, config->section == list))
 				return false;
 		}
 		for (const std::wstring &list : links.main) {
 			if (!HasCommandListRuntimeEffect(list, includePost))
 				continue;
 			bool planCompleted = true;
-			if (!postOnly && RunCompiledCommandListPlan(list, depth + 1, includePost, &planCompleted)) {
+			if (!postOnly && RunCompiledCommandListPlan(list, depth, includePost, &planCompleted)) {
 				if (!planCompleted)
 					return false;
 				continue;
 			}
 			const auto *config = SnapshotCommandListConfig(list);
-			if (config && !RunCommandList(*config, depth + 1, includePost, thisMatch, postOnly,
+			if (config && !RunCommandList(*config, depth, includePost, thisMatch, postOnly,
 				!postOnly && config->section == list))
 				return false;
 		}
@@ -9903,13 +9998,13 @@ public:
 				if (!HasCommandListRuntimeEffect(list, true))
 					continue;
 				bool planCompleted = true;
-				if (RunCompiledCommandListPlan(list, depth + 1, true, &planCompleted)) {
+				if (RunCompiledCommandListPlan(list, depth, true, &planCompleted)) {
 					if (!planCompleted)
 						return false;
 					continue;
 				}
 				const auto *config = SnapshotCommandListConfig(list);
-				if (config && !RunCommandList(*config, depth + 1, true, thisMatch, false, config->section == list))
+				if (config && !RunCommandList(*config, depth, true, thisMatch, false, config->section == list))
 					return false;
 			}
 		}
@@ -10172,6 +10267,8 @@ public:
 		DX12TextureOverrideTargetCacheKey,
 		DX12TextureOverrideTargetCacheKeyHash> mCheckedTextureOverrideSlots;
 	const DX12TextureOverrideMatch *mCurrentThisMatch = nullptr;
+	std::unordered_map<std::wstring, std::unordered_map<std::wstring, double>> *mCurrentChildLocalsCapture = nullptr;
+	const std::unordered_map<std::wstring, std::unordered_map<std::wstring, double>> *mCurrentChildLocalsSeed = nullptr;
 	Bunny::TextureOverridePostLocalsMap *mDynamicTextureOverridePostLocalsWrite = nullptr;
 	const Bunny::TextureOverridePostLocalsMap *mDynamicTextureOverridePostLocalsRead = nullptr;
 	std::unordered_map<const Bunny::TextureOverrideConfig *, size_t> *mDynamicTextureOverridePostLocalCursors = nullptr;

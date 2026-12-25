@@ -26,6 +26,39 @@ public:
 	{
 		if (!targetPlan)
 			return;
+		if (target.IsDynamicSlot()) {
+			targetPlan->RequireAll();
+			return;
+		}
+		if (target.IsRange()) {
+			uint32_t startSlot = 0, endSlot = 0;
+			const uint32_t maxSlots = target.MaxSlotCount();
+			if (!MigotoIniCommandListUtils::ParseUnsignedSuffix(target.rangeStartExpression, 0, &startSlot) ||
+				!MigotoIniCommandListUtils::ParseUnsignedSuffix(target.rangeEndExpression, 0, &endSlot) ||
+				endSlot < startSlot || maxSlots == 0 || endSlot >= maxSlots) {
+				targetPlan->RequireAll();
+				return;
+			}
+			switch (target.kind) {
+			case Bunny::CommandListTargetKind::VertexBuffer:
+				for (uint32_t s = startSlot; s <= endSlot; ++s)
+					targetPlan->RequireVertexBuffer(s);
+				return;
+			case Bunny::CommandListTargetKind::ConstantBuffer:
+			case Bunny::CommandListTargetKind::ShaderResource:
+			case Bunny::CommandListTargetKind::UnorderedAccessView:
+				for (uint32_t s = startSlot; s <= endSlot; ++s) {
+					targetPlan->RequireDescriptorTarget(
+						static_cast<uint32_t>(target.kind),
+						static_cast<uint32_t>(target.stage),
+						s);
+				}
+				return;
+			default:
+				targetPlan->RequireAll();
+				return;
+			}
+		}
 
 		switch (target.kind) {
 		case Bunny::CommandListTargetKind::IndexBuffer:

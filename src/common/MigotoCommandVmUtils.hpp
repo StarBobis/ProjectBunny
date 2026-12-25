@@ -2736,8 +2736,10 @@ public:
 				}
 				const auto key = iniNamespace.empty() ? name : migoto::NamespacedVariable(name, iniNamespace);
 				// Self-reference reads the new local, including when it masks a global.
-				auto &local = localScopes.back()[key];
-				local = value.empty() ? 0.0 : Evaluate(value, iniNamespace);
+				// Bare `local $x` without `= expr` preserves its retained static value across calls (DX11 parity).
+				auto [it, inserted] = localScopes.back().try_emplace(key, 0.0);
+				if (!value.empty())
+					it->second = Evaluate(value, iniNamespace);
 			}
 		}
 

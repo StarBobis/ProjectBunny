@@ -255,8 +255,33 @@ std::shared_ptr<const Bunny::DynamicShaderDrawProgram> BuildPhasedShaderDraws(co
 				anyAffected |= affected.contains(siblingKey);
 				if (const auto sibIt = program->lists.find(siblingKey); sibIt != program->lists.end()) {
 					auto &dst = program->lists[name];
-					dst.pre.insert(dst.pre.end(), sibIt->second.pre.begin(), sibIt->second.pre.end());
-					dst.post.insert(dst.post.end(), sibIt->second.post.begin(), sibIt->second.post.end());
+					const auto &sib = sibIt->second;
+					uint32_t dstMaxSlot = dst.sectionLocalSlot;
+					for (const auto &a : dst.pre)
+						dstMaxSlot = (std::max)(dstMaxSlot, a.branchLocalSlot);
+					for (const auto &a : dst.post)
+						dstMaxSlot = (std::max)(dstMaxSlot, a.branchLocalSlot);
+					const uint32_t slotOffset = dstMaxSlot;
+					const uint32_t sibSecSlot = sib.sectionLocalSlot;
+					if (sibSecSlot != 0 && dst.sectionLocalSlot == 0)
+						dst.sectionLocalSlot = sibSecSlot + slotOffset;
+					if (sib.hasLateLocals || (sibSecSlot != 0 && !dst.pre.empty()))
+						dst.hasLateLocals = true;
+					auto remapSlot = [&](uint32_t slot) -> uint32_t {
+						if (slot == 0)
+							return 0;
+						if (sibSecSlot != 0 && slot == sibSecSlot)
+							return dst.sectionLocalSlot;
+						return slot + slotOffset;
+					};
+					for (auto a : sib.pre) {
+						a.branchLocalSlot = remapSlot(a.branchLocalSlot);
+						dst.pre.push_back(std::move(a));
+					}
+					for (auto a : sib.post) {
+						a.branchLocalSlot = remapSlot(a.branchLocalSlot);
+						dst.post.push_back(std::move(a));
+					}
 				}
 			}
 		}
@@ -2552,6 +2577,11 @@ void BuildDx12RuntimeEffectIndexes(
 						action.kind == Bunny::CommandListActionKind::PostVariableAssignment) {
 						if (action.kind == Bunny::CommandListActionKind::Run)
 							return CommandListLinksHaveRuntimeEffect({ action.commandList }, commandLists, commandListEffect);
+						return true;
+					}
+					if ((action.kind == Bunny::CommandListActionKind::HandlingAbort ||
+						 action.kind == Bunny::CommandListActionKind::SetCommandListProxy) &&
+						action.phase == Bunny::CommandListActionPhase::Default) {
 						return true;
 					}
 					if (action.kind == Bunny::CommandListActionKind::Run &&
@@ -6809,8 +6839,38 @@ void BuildDx12CompiledTextureOverridePlans(
 							}
 							AppendCompiledCommandListPlan(
 								&plan.mainActionPlan, commandPlan->second);
+							if (!Bunny::IsCustomShaderName(action.commandList)) {
+								for (const auto &op : commandPlan->second.ops) {
+									if (op.kind != DX12CompiledCommandListPlan::Op::Kind::CheckTextureOverride)
+										continue;
+									plan.postCommandListPlan.ops.push_back(op);
+									plan.hasPostCommandListPlan = true;
+									if (op.target.kind == Bunny::CommandListTargetKind::ConstantBuffer ||
+										op.target.kind == Bunny::CommandListTargetKind::ShaderResource ||
+										op.target.kind == Bunny::CommandListTargetKind::UnorderedAccessView) {
+										const bool dup = std::any_of(
+											plan.postCommandListPlan.descriptorCheckTargets.begin(),
+											plan.postCommandListPlan.descriptorCheckTargets.end(),
+											[&](const Bunny::CommandListTarget &e) {
+												return e.kind == op.target.kind && e.stage == op.target.stage && e.slot == op.target.slot;
+											});
+										if (!dup) {
+											plan.postCommandListPlan.descriptorCheckTargets.push_back(op.target);
+											plan.postCommandListPlan.hasDescriptorCheckTargets = true;
+										}
+									}
+								}
+							}
 							break;
 						}
+						case Bunny::CommandListActionKind::CheckTextureOverride:
+							if (!AppendActionToCompiledPlan(action, &plan.mainActionPlan)) {
+								plan.hasUnsupportedCommandActions = true;
+							} else {
+								AppendActionToCompiledPlan(action, &plan.postCommandListPlan);
+								plan.hasPostCommandListPlan = true;
+							}
+							break;
 						default:
 							if (!AppendActionToCompiledPlan(action, &plan.mainActionPlan))
 								plan.hasUnsupportedCommandActions = true;

@@ -4,8 +4,10 @@
 
 bool DX12CommandPhaseCurrent(UINT64 generation);
 struct DX12IndirectDrawPlan;
+class DX12PsoShaderInfo;
 std::shared_ptr<const DX12IndirectDrawPlan> DX12CompileIndirectDrawPlanLocked(
-	const std::vector<const Bunny::ShaderOverrideConfig *> &configs);
+	const std::vector<const Bunny::ShaderOverrideConfig *> &configs,
+	const DX12PsoShaderInfo *shaderInfo = nullptr);
 struct DX12DispatchPrograms;
 std::shared_ptr<const DX12DispatchPrograms> DX12CompileDispatchPrograms(
 	const Bunny::IniDocument &ini, const Bunny::ShaderOverrideMap &overrides,

@@ -3822,6 +3822,7 @@ BuildCompiledShaderOverridePlanSnapshot(
 			&plan,
 			config.depthFilter);
 		plan.shaderHash = config.hash;
+		plan.explicitStageMask = config.explicitStageMask;
 		if (plan.unsupported)
 			return nullptr;
 		compiledPlans->push_back(std::move(plan));

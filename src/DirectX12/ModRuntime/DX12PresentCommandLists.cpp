@@ -1162,7 +1162,7 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 					return true;
 			}
 			if (auto *exec = gpu.EnsureExecutor(vm.call))
-				exec->RunNamedRootBothPhases(action.commandList);
+				return exec->RunNamedRootBothPhases(action.commandList);
 			return true;
 		}
 		const auto parent = std::exchange(shader, found == program.elements.end() ? nullptr : &found->second);

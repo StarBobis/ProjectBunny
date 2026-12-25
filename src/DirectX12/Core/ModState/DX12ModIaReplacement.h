@@ -248,6 +248,7 @@ public:
 		DXGI_FORMAT thisFormat = DXGI_FORMAT_UNKNOWN;
 		uint32_t thisExtraBindFlags = 0;
 		std::unordered_map<std::wstring, double> savedLocals;
+		std::unordered_map<std::wstring, std::unordered_map<std::wstring, double>> savedChildLocals;
 	};
 	void AddQueuedPostTextureOverride(const QueuedTextureOverridePost &queued)
 	{
@@ -273,6 +274,8 @@ public:
 			if (!existing.hasThisSrvTarget) {
 				if (!queued.savedLocals.empty())
 					existing.savedLocals = queued.savedLocals;
+				if (!queued.savedChildLocals.empty())
+					existing.savedChildLocals = queued.savedChildLocals;
 				return;
 			}
 			if (existing.thisSrvBinding.rootParameterIndex ==
@@ -287,6 +290,8 @@ public:
 			        queued.thisSrvBinding.tableGpuStart.ptr) {
 				if (!queued.savedLocals.empty())
 					existing.savedLocals = queued.savedLocals;
+				if (!queued.savedChildLocals.empty())
+					existing.savedChildLocals = queued.savedChildLocals;
 				return;
 			}
 		}

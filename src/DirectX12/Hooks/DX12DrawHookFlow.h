@@ -126,7 +126,7 @@ public:
 			decision.kind == DX12CompiledDrawDecisionKind::NoopNeverMatches ||
 			(decision.kind == DX12CompiledDrawDecisionKind::NeedsIaHash &&
 				decision.indexedDrawCandidates && !decision.staticReplacementReady &&
-				(!indexed || decision.indexedDrawCandidates->empty()));
+				((!indexed && !ia.hasIndexBuffer) || decision.indexedDrawCandidates->empty()));
 		if (!noopForDraw)
 			return false;
 		if (decision.reloadGeneration != DX12ModGetReloadGenerationFast())
@@ -354,8 +354,37 @@ public:
 		if (runtimeState &&
 		    (flagsWord & DX12HotPathState::FLAG_PRESENT_REPLACEMENT))
 			DX12IaReplacementExecutor::ExecutePresent(commandList, *runtimeState, callbacks);
+		const DX12CompiledDrawDecision *decision = nullptr;
+		if (runtimeState) {
+			const bool activeShaderOverrides =
+				(flagsWord & DX12HotPathState::FLAG_SHADER_OVERRIDES) != 0;
+			decision = residentDrawDecision;
+			if (!decision) {
+				if (runtimeState->drawDecision.resolved &&
+					runtimeState->drawDecision.pipelineState == runtimeState->pipelineState &&
+					runtimeState->drawDecision.reloadGeneration == DX12ModGetReloadGenerationFast() &&
+					runtimeState->drawDecision.hasActiveShaderOverrides == activeShaderOverrides) {
+					decision = &runtimeState->drawDecision;
+				} else {
+					decision = DX12CommandListRuntime::EnsureDrawDecision(
+						const_cast<DX12SimulateContext *>(runtimeState), activeShaderOverrides);
+				}
+			}
+		}
+		const bool psoAllowsIndependentIndexedFastPath =
+			!(flagsWord & (DX12HotPathState::FLAG_AUTO_CHECK_GRAPHICS |
+				DX12HotPathState::FLAG_DRAWSRV_PENDING_RESTORE)) &&
+			(!decision || !decision->hasShaderOverrides ||
+				(decision->directTextureChecksOnly &&
+				 !decision->hasShaderOverrideSkip &&
+				 !decision->indirectDraw &&
+				 decision->directTargetPlan.requireIndexBuffer &&
+				 !decision->directTargetPlan.requireAllIaBuffers &&
+				 decision->directTargetPlan.requireVertexBufferMask == 0 &&
+				 !decision->directTargetPlan.hasDescriptorTargets));
 		bool matchedIndependentNoEffect = false;
-		if (runtimeState && draw.indexed && DX12ModMayHaveIndependentIndexedDraw(draw.firstIndex, draw.indexCount)) {
+		if (runtimeState && draw.indexed && psoAllowsIndependentIndexedFastPath &&
+			DX12ModMayHaveIndependentIndexedDraw(draw.firstIndex, draw.indexCount)) {
 			DX12ModIaReplacement *replacement = nullptr;
 			if (DX12ModPrepareIndependentIndexedDraw(
 					commandList, *runtimeState, draw.Parameters(), replacement, &matchedIndependentNoEffect)) {
@@ -374,20 +403,6 @@ public:
 			}
 		}
 		if (runtimeState) {
-			const bool activeShaderOverrides =
-				(flagsWord & DX12HotPathState::FLAG_SHADER_OVERRIDES) != 0;
-			const DX12CompiledDrawDecision *decision = residentDrawDecision;
-			if (!decision) {
-				if (runtimeState->drawDecision.resolved &&
-					runtimeState->drawDecision.pipelineState == runtimeState->pipelineState &&
-					runtimeState->drawDecision.reloadGeneration == DX12ModGetReloadGenerationFast() &&
-					runtimeState->drawDecision.hasActiveShaderOverrides == activeShaderOverrides) {
-					decision = &runtimeState->drawDecision;
-				} else {
-					decision = DX12CommandListRuntime::EnsureDrawDecision(
-						const_cast<DX12SimulateContext *>(runtimeState), activeShaderOverrides);
-				}
-			}
 			bool noNonIndependentIbMatch = false;
 			if (matchedIndependentNoEffect && decision &&
 				decision->kind == DX12CompiledDrawDecisionKind::NeedsIaHash &&
@@ -423,7 +438,8 @@ public:
 				(decision->kind == DX12CompiledDrawDecisionKind::NoopNeverMatches ||
 					(decision->kind == DX12CompiledDrawDecisionKind::NeedsIaHash &&
 						decision->indexedDrawCandidates && !decision->staticReplacementReady &&
-						(!draw.indexed || decision->indexedDrawCandidates->empty() || noNonIndependentIbMatch)));
+						((!draw.indexed && !runtimeState->ia.hasIndexBuffer) ||
+							decision->indexedDrawCandidates->empty() || noNonIndependentIbMatch)));
 			if (!skipOverrides &&
 				DX12IaReplacementExecutor::HandleDrawOverrides(
 					commandList, draw, *runtimeState, callbacks,

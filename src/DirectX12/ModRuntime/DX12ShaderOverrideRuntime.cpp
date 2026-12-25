@@ -1550,8 +1550,7 @@ static void BuildGraphicsOverrideMatchLocked(const DX12PsoShaderInfo &info, unsi
 		Bunny::ShaderDrawAborts stopped = direct == gShaderOverrides.end() ? Bunny::ShaderDrawAborts{} : direct->second.drawAborts;
 		const bool boundPatch = (explicitStages & DX12BoundDxilRegexBit(static_cast<size_t>(stage))) != 0;
 		VisitMatchedShaderRegexesLocked(hash, model, boundPatch, [&](const auto &group) {
-			if (dynamic.program)
-				regexStages[&group] |= stageBit;
+			regexStages[&group] |= stageBit;
 			// A group shared by two stages runs once per draw, in each phase
 			// that at least one of those stages could reach.
 			auto [it, inserted] = blocked.try_emplace(&group, stopped);
@@ -1568,12 +1567,14 @@ static void BuildGraphicsOverrideMatchLocked(const DX12PsoShaderInfo &info, unsi
 		});
 	});
 	for (const auto &[group, hash] : links) {
+		const unsigned matchedStages = regexStages.at(group);
 		if (dynamic.program)
-			addDynamicRoot(group->section, regexStages.at(group));
+			addDynamicRoot(group->section, matchedStages);
 		const auto stopped = blocked.at(group);
 		if (stopped.pre && stopped.post)
 			continue;
 		auto &config = matchCache.regexDrawConfigs.emplace_back(MakeShaderOverrideFromRegex(*group, hash));
+		config.explicitStageMask = static_cast<uint8_t>(matchedStages);
 		if (group->staticDraw && (stopped.Any() || group->staticDraw->aborts.Any()))
 			config.ApplyStaticDraw(*group->staticDraw, stopped);
 	}
@@ -1596,7 +1597,7 @@ static void BuildGraphicsOverrideMatchLocked(const DX12PsoShaderInfo &info, unsi
 	for (Bunny::ShaderOverrideConfig &config : matchCache.regexDrawConfigs)
 		drawUsageConfigs.push_back(&config);
 	matchCache.drawMatchUsage = BuildDrawMatchUsageLocked(drawUsageConfigs);
-	matchCache.indirectDraw = DX12CompileIndirectDrawPlanLocked(drawUsageConfigs);
+	matchCache.indirectDraw = DX12CompileIndirectDrawPlanLocked(drawUsageConfigs, &info);
 	matchCache.drawDirectTextureChecksOnly = !drawDirectHasNonTextureEffect && !matchCache.dynamicDrawRoot;
 	// Keep the draw-decision miss path focused on the first-step CTO targets.
 	// Nested TextureOverride CTOs are now executed by the compiled command-list op
@@ -3713,31 +3714,29 @@ bool DX12ModPrepareShaderOverrideReplacement(
 			const DX12CompiledShaderOverridePlan &plan = (*compiledPlanSnapshot)[idx];
 			const uint64_t hash = plan.shaderHash ? plan.shaderHash :
 				(idx < configSnapshot.size() ? configSnapshot[idx].hash : 0);
-			if (abortedStageMask != 0) {
-				const uint8_t stageMask = ShaderOverrideStageMaskForPso(getShaderInfo(), hash);
-				if ((stageMask & ~abortedStageMask) == 0) {
-					for (const std::wstring &list : plan.postCommandLists)
-						replacement->AddPostCommandList(list);
-					continue;
-				}
+			const uint8_t stageMask = plan.explicitStageMask ? plan.explicitStageMask :
+				ShaderOverrideStageMaskForPso(getShaderInfo(), hash);
+			if (abortedStageMask != 0 && stageMask != 0 && (stageMask & ~abortedStageMask) == 0) {
+				for (const std::wstring &list : plan.postCommandLists)
+					replacement->AddPostCommandList(list);
+				continue;
 			}
 			if (!executor.RunCompiledShaderOverridePlan(plan))
-				abortedStageMask |= ShaderOverrideStageMaskForPso(getShaderInfo(), hash);
+				abortedStageMask |= stageMask;
 		}
 	} else {
 		DX12_PROF_STAGE_SCOPE(DrawPrepareRunFallbackPlans);
 		uint8_t abortedStageMask = 0;
 		for (const Bunny::ShaderOverrideConfig &config : configSnapshot) {
-			if (abortedStageMask != 0) {
-				const uint8_t stageMask = ShaderOverrideStageMaskForPso(getShaderInfo(), config.hash);
-				if ((stageMask & ~abortedStageMask) == 0) {
-					for (const std::wstring &list : config.commandLists.post)
-						replacement->AddPostCommandList(list);
-					continue;
-				}
+			const uint8_t stageMask = config.explicitStageMask ? config.explicitStageMask :
+				ShaderOverrideStageMaskForPso(getShaderInfo(), config.hash);
+			if (abortedStageMask != 0 && stageMask != 0 && (stageMask & ~abortedStageMask) == 0) {
+				for (const std::wstring &list : config.commandLists.post)
+					replacement->AddPostCommandList(list);
+				continue;
 			}
 			if (!executor.RunShaderOverride(config))
-				abortedStageMask |= ShaderOverrideStageMaskForPso(getShaderInfo(), config.hash);
+				abortedStageMask |= stageMask;
 		}
 	}
 	bool hasDepthFilter = false;
