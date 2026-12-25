@@ -384,7 +384,34 @@ public:
 			static_cast<LONG>(Mode::ModeCount);
 		if (next == static_cast<LONG>(Mode::CtoWarning) && !HasCtoWarnings())
 			next = (next + 1) % static_cast<LONG>(Mode::ModeCount);
+		// Match DX11 AnalysePerf: cycling pages unfreezes the HUD, drops the
+		// previous page's stale text, and requests an immediate summary refresh.
+		sFrozen.store(0, std::memory_order_relaxed);
+		ClearPublishedText();
 		sMode.store(next, std::memory_order_relaxed);
+		if (next != static_cast<LONG>(Mode::Off))
+			sForceRefresh.store(1, std::memory_order_release);
+		else
+			sForceRefresh.store(0, std::memory_order_release);
+	}
+
+	static void ClearPublishedText()
+	{
+		AcquireSRWLockExclusive(&sLock);
+		sText[0] = '\0';
+		sLength = 0;
+		InterlockedIncrement64(&sVersion);
+		ReleaseSRWLockExclusive(&sLock);
+	}
+
+	static void RequestRefresh()
+	{
+		sForceRefresh.store(1, std::memory_order_release);
+	}
+
+	static bool ConsumeForceRefresh()
+	{
+		return sForceRefresh.exchange(0, std::memory_order_acq_rel) != 0;
 	}
 
 	static void SetCtoWarnings(std::vector<std::string> warnings)
@@ -531,16 +558,16 @@ public:
 		// was just copied.
 		size_t copy = sLength;
 		if (copy >= outCapacity)
-			copy = 0;
-		if (copy) {
+			copy = outCapacity - 1;
+		if (copy)
 			memcpy(out, sText, copy);
-			out[copy] = '\0';
+		out[copy] = '\0';
+		if (outLength)
 			*outLength = copy;
-			*version = static_cast<UINT64>(
-				InterlockedCompareExchange64(&sVersion, 0, 0));
-		}
+		*version = static_cast<UINT64>(
+			InterlockedCompareExchange64(&sVersion, 0, 0));
 		ReleaseSRWLockShared(&sLock);
-		return copy != 0;
+		return true;
 	}
 
 	static UINT64 CurrentVersion()
@@ -781,6 +808,7 @@ private:
 	inline static volatile LONG64 sVersion = 0;
 	inline static std::atomic<LONG> sMode{ static_cast<LONG>(Mode::Off) };
 	inline static std::atomic<LONG> sFrozen{ 0 };
+	inline static std::atomic<LONG> sForceRefresh{ 0 };
 	inline static std::atomic<LONG64> sRefreshIntervalUs{ 0 };
 	inline static std::atomic<UINT64> sHookWorkFlags{ 0 };
 	// Measured screen budget, in rows and characters. See DX12ProfilingBudget.

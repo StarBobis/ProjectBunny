@@ -14365,9 +14365,18 @@ void TestH748DebugLocksAndHooksLogParity()
 		H7Require(DX12LockOrderChecker::CycleCount() == 0,
 			"H7-48 first csA -> csB order produced 0 cycles");
 
-		// Trigger AB-BA inversion csB -> csA via TryEnterCriticalSection.
+		// Non-blocking TryEnterCriticalSection cannot deadlock (DX11 lock.cpp parity):
+		// taking csA via TryEnter while holding csB must produce 0 false-positive cycles.
 		EnterCriticalSection(&csB);
 		H7Require(TryEnterCriticalSection(&csA) != FALSE, "H7-48 TryEnterCriticalSection(&csA) succeeded");
+		LeaveCriticalSection(&csA);
+		LeaveCriticalSection(&csB);
+		H7Require(DX12LockOrderChecker::CycleCount() == 0,
+			"H7-48 non-blocking TryEnterCriticalSection produced 0 false-positive cycles");
+
+		// Trigger real blocking AB-BA inversion csB -> csA via EnterCriticalSection.
+		EnterCriticalSection(&csB);
+		EnterCriticalSection(&csA);
 		LeaveCriticalSection(&csA);
 		LeaveCriticalSection(&csB);
 

@@ -3797,11 +3797,12 @@ bool DX12ModRuntimeLoad(
 	std::vector<DX12VertexLimitRaiseConfig> loadedVertexLimitRaiseConfigs;
 	UINT64 loadedGeneration = 0;
 	
+	DX12McpMonitor::ConfigLoad configLoadScope;
 	using Vm = MigotoCommandVmUtils;
 	static constexpr Vm::RuntimeDiagnostics diagnostics{DX12HuntGetMode, DX12FrameAnalysisState::IsActive,
 		DX12VmFrameVariablesUtils::ReadEffectiveDpi, DX12VmFrameVariablesUtils::ReadCursorShowing};
 	Vm::runtimeDiagnostics.store(&diagnostics, std::memory_order_release);
-	DX12OverlayStatusState::ClearNotices();
+	DX12OverlayStatusState::ClearNoticesOncePerFrame();
 	const bool wipe = reason == DX12ModLoadReason::WipeUserConfig;
 	const bool runConstants = DX12StageGates::Enabled(DX12StageGates::Gate::ModConstants);
 	const auto reload = reason == DX12ModLoadReason::Initial || !runConstants ?
@@ -3908,7 +3909,7 @@ bool DX12ModRuntimeLoad(
 		SetProcessAffinityMask(GetCurrentProcess(), 1);
 	if (waitForDebugger > 0)
 		DX12Runtime::HandleWaitForDebugger(waitForDebugger);
-	if (legacyCrashHandler > 0) {
+	if (legacyCrashHandler != 0) {
 		DX12CrashReportSetLogQuiesce(&DX12DiagLog::QuiesceForCrash);
 		DX12CrashReportInstallLegacy(legacyCrashHandler);
 	} else if (DX12CrashReportLegacyLevel() != 0) {
@@ -6864,7 +6865,7 @@ struct DX12ReloadShaderFixCandidate
 bool DX12ModReloadShaderFixesOnly(bool quietStatus)
 {
 	if (!quietStatus)
-		DX12OverlayStatusState::ClearNotices();
+		DX12OverlayStatusState::ClearNoticesOncePerFrame();
 
 	std::vector<DX12ReloadShaderFixCandidate> candidates;
 	std::vector<std::wstring> conflicts;

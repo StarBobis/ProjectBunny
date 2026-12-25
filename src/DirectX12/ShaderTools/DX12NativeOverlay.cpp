@@ -25,6 +25,7 @@
 #include "DX12Resources.h"
 #include "DX12Presentation.h"
 #include "ModRuntime/DX12CustomShaderDevice.h"
+#include "ModRuntime/DX12DerivedRootSignature.h"
 
 #include <Windows.h>
 #include <d3d12.h>
@@ -157,10 +158,12 @@ public:
 					mVertices.size() * sizeof(TextVertex));
 				memcpy(vertexData, mVertices.data(), mRenderedVertexBytes);
 				mRenderedSlot = mVertexCursor;
+				mRenderedBuildId = mBuildId;
 				mRenderedIndexCount = indexCount;
 				mRenderedContentKey = contentKey;
 			} else {
 				mRenderedIndexCount = 0;
+				mRenderedBuildId = mBuildId;
 				mRenderedContentKey = contentKey;
 			}
 		}
@@ -230,7 +233,12 @@ public:
 		if (!queue || !mRenderedIndexCount || !mFence)
 			return;
 		const UINT64 value = ++mFenceCounter;
-		mSlotFenceValues[mRenderedSlot] = SUCCEEDED(queue->Signal(mFence, value)) ? value : UINT64_MAX;
+		const UINT64 tagged = SUCCEEDED(queue->Signal(mFence, value)) ? value : UINT64_MAX;
+		mSlotFenceValues[mRenderedSlot] = tagged;
+		for (UINT s = 0; s < kDynamicSlotCount; ++s) {
+			if (mDynamicSlotBuildId[s] == mRenderedBuildId)
+				mDynamicSlotFence[s] = tagged;
+		}
 	}
 
 	// True when the frame has anything to draw at all. Read by the composer
@@ -389,8 +397,8 @@ private:
 	static constexpr UINT kGlyphCount = 95; // printable ASCII 32..126
 	static constexpr UINT kAtlasCols = 16;
 	static constexpr UINT kAsciiAtlasRows = (kGlyphCount + kAtlasCols - 1) / kAtlasCols; // 6 rows
-	static constexpr UINT kDynamicAtlasRows = 26; // 26 rows * 8 double-wide slots = 208 dynamic Unicode/CJK slots
-	static constexpr UINT kAtlasRows = kAsciiAtlasRows + kDynamicAtlasRows; // 32 rows total
+	static constexpr UINT kDynamicAtlasRows = 58; // 58 rows * 8 double-wide slots = 464 dynamic Unicode/CJK slots
+	static constexpr UINT kAtlasRows = kAsciiAtlasRows + kDynamicAtlasRows; // 64 rows total
 	static constexpr UINT kDynamicCols = kAtlasCols / 2;
 	static constexpr UINT kDynamicSlotCount = kDynamicAtlasRows * kDynamicCols;
 	static constexpr UINT kSolidCell = kGlyphCount; // first free cell (row 5, col 15)
@@ -945,6 +953,8 @@ float4 PSMain(PSIn input) : SV_TARGET
 		mDynamicGlyphs.clear();
 		mPendingGlyphUploads.clear();
 		mNextDynamicSlot = 0;
+		memset(mDynamicSlotBuildId, 0, sizeof(mDynamicSlotBuildId));
+		memset(mDynamicSlotFence, 0, sizeof(mDynamicSlotFence));
 
 		Bunny::DX12PresentOverlayChannel *channel =
 			Bunny::DX12PresentOverlayChannel::ForDevice(mDevice);
@@ -1119,18 +1129,30 @@ float4 PSMain(PSIn input) : SV_TARGET
 	const DynamicGlyphEntry *ResolveDynamicGlyph(wchar_t ch)
 	{
 		auto it = mDynamicGlyphs.find(ch);
-		if (it != mDynamicGlyphs.end())
+		if (it != mDynamicGlyphs.end()) {
+			mDynamicSlotBuildId[it->second.slot] = mBuildId;
 			return &it->second;
+		}
 		if (!mFontUploadData || !mDynCellW || !mDynCellH || !EnsureDynamicGdiResources())
 			return nullptr;
-		const UINT slot = mNextDynamicSlot % kDynamicSlotCount;
-		++mNextDynamicSlot;
-		if (mDynamicGlyphs.size() >= kDynamicSlotCount) {
-			for (auto evictIt = mDynamicGlyphs.begin(); evictIt != mDynamicGlyphs.end(); ++evictIt) {
-				if (evictIt->second.slot == slot) {
-					mDynamicGlyphs.erase(evictIt);
-					break;
-				}
+		const UINT64 completedFence = mFence ? mFence->GetCompletedValue() : UINT64_MAX;
+		UINT slot = UINT_MAX;
+		for (UINT probe = 0; probe < kDynamicSlotCount; ++probe) {
+			const UINT candidate = (mNextDynamicSlot + probe) % kDynamicSlotCount;
+			if (mDynamicSlotBuildId[candidate] == mBuildId)
+				continue;
+			if (mDynamicSlotFence[candidate] > completedFence)
+				continue;
+			slot = candidate;
+			break;
+		}
+		if (slot == UINT_MAX)
+			return nullptr;
+		mNextDynamicSlot = (slot + 1) % kDynamicSlotCount;
+		for (auto evictIt = mDynamicGlyphs.begin(); evictIt != mDynamicGlyphs.end(); ++evictIt) {
+			if (evictIt->second.slot == slot) {
+				mDynamicGlyphs.erase(evictIt);
+				break;
 			}
 		}
 
@@ -1164,6 +1186,7 @@ float4 PSMain(PSIn input) : SV_TARGET
 			adv = static_cast<float>(mDynCellW);
 		entry.advanceW = adv;
 
+		mDynamicSlotBuildId[slot] = mBuildId;
 		mPendingGlyphUploads.push_back({ pxX, pxY, mDynCellW, mDynCellH });
 		auto [inserted, _] = mDynamicGlyphs.emplace(ch, entry);
 		return &inserted->second;
@@ -1755,10 +1778,13 @@ float4 PSMain(PSIn input) : SV_TARGET
 	{
 		UINT64 key = HashText(text);
 		key = Mix(key, hunting ? 1u : 0u);
+		if (hunting)
+			key = Mix(key, static_cast<UINT64>(DX12HuntGetMarkingMode()) + 1u);
 		key = Mix(key, static_cast<UINT64>(notices.size()));
 		for (const DX12OverlayNotice &n : notices) {
 			key = Mix(key, HashText(n.text.c_str()));
 			key = Mix(key, static_cast<UINT64>(n.color));
+			key = Mix(key, n.monospace ? 1u : 0u);
 		}
 		key = Mix(key, DX12ProfilingHud::IsEnabled() ? reportVersion + 1 : 0);
 		key = Mix(key, (static_cast<UINT64>(width) << 32) | height);
@@ -1772,6 +1798,7 @@ float4 PSMain(PSIn input) : SV_TARGET
 		const std::vector<DX12OverlayNotice> &notices,
 		const char *report, size_t reportLength)
 	{
+		++mBuildId;
 		float y = kTextMarginY;
 
 		if (reportLength)
@@ -1821,6 +1848,10 @@ float4 PSMain(PSIn input) : SV_TARGET
 	UINT mDynCellW = 0;
 	UINT mDynCellH = 0;
 	UINT mNextDynamicSlot = 0;
+	UINT64 mBuildId = 0;
+	UINT64 mRenderedBuildId = 0;
+	UINT64 mDynamicSlotBuildId[kDynamicSlotCount] = {};
+	UINT64 mDynamicSlotFence[kDynamicSlotCount] = {};
 	std::unordered_map<wchar_t, DynamicGlyphEntry> mDynamicGlyphs;
 	std::vector<PendingGlyphUpload> mPendingGlyphUploads;
 	ID3D12DescriptorHeap *mSrvHeap = nullptr;
@@ -2133,6 +2164,7 @@ void DX12NativeOverlayShutdown()
 		Bunny::DX12CustomShaderTableHeap::ClearAll();
 		Bunny::DX12CustomShaderPipelineCache::ClearAll();
 		Bunny::DX12IniParamsTexture::ClearAll();
+		DX12ClearDerivedRootSignatures();
 		DX12InGameTextOverlay::ClearAll();
 		Bunny::DX12PresentOverlayChannel::ClearAll();
 	}

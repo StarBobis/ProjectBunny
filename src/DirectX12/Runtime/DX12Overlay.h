@@ -36,12 +36,15 @@ class DX12OverlayStatusState
 {
 public:
 	static constexpr size_t kMaxNotices = 10;
+	static constexpr size_t kMaxQueuedPerLevel = 256;
 	static constexpr size_t kSeverityLevels = 5;
 
 	SRWLOCK lock;
 	std::array<std::deque<DX12OverlayNotice>, kSeverityLevels> queues;
 	// Latched by SetStatusOnce: the one notice that must not come back.
 	bool announced = false;
+	// Per-frame dedup guard for ClearNoticesOncePerFrame (DX11 Overlay::ClearNotices parity).
+	LONG lastClearedFrame = -1;
 
 	DX12OverlayStatusState()
 	{
@@ -261,8 +264,42 @@ public:
 		AcquireSRWLockExclusive(&state.lock);
 		for (auto &q : state.queues)
 			q.clear();
+		state.lastClearedFrame = -1;
 		sNoticeCount.store(0, std::memory_order_release);
 		ReleaseSRWLockExclusive(&state.lock);
+	}
+
+	// DX11 Overlay::ClearNotices parity: clears queued notices at most once per
+	// rendered frame so multiple reload/mark actions on the same frame do not
+	// wipe each other's diagnostics.
+	static void ClearNoticesOncePerFrame()
+	{
+		const LONG frame = DX12RuntimeState::GetPresentCount();
+		DX12OverlayStatusState &state = Get();
+		AcquireSRWLockExclusive(&state.lock);
+		if (frame > 0 && state.lastClearedFrame == frame) {
+			ReleaseSRWLockExclusive(&state.lock);
+			return;
+		}
+		for (auto &q : state.queues)
+			q.clear();
+		if (frame > 0)
+			state.lastClearedFrame = frame;
+		sNoticeCount.store(0, std::memory_order_release);
+		ReleaseSRWLockExclusive(&state.lock);
+	}
+
+	static std::vector<std::wstring> GetOverlayNoticeMessages(DX12OverlayNoticeSeverity severity)
+	{
+		std::vector<std::wstring> out;
+		DX12OverlayStatusState &state = Get();
+		AcquireSRWLockShared(&state.lock);
+		const auto &q = state.queues[SeverityIndex(severity)];
+		out.reserve(q.size());
+		for (const auto &entry : q)
+			out.push_back(entry.text);
+		ReleaseSRWLockShared(&state.lock);
+		return out;
 	}
 
 	static bool HasActiveNotices(ULONGLONG nowTick = 0)

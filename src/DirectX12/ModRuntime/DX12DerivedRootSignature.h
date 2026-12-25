@@ -60,6 +60,7 @@ bool DX12AugmentRootSignature(ID3D12Device *device, UINT nodeMask, ID3D12RootSig
 
 // Clears cached augmented root signatures and device-owned IniParams upload state.
 void DX12ClearDerivedRootSignatures();
+void DX12ClearDerivedRootSignaturesForDevice(ID3D12Device *device);
 
 // Looks up the stored game root signature for a recorded PSO when command-list root tracking was idle.
 ID3D12RootSignature *DX12GetStoredPsoRootSignature(ID3D12PipelineState *pipeline, bool isCompute);

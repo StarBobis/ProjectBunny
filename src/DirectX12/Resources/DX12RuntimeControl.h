@@ -152,8 +152,16 @@ public:
 		std::wstring levelText;
 		ini.GetGlobalString(L"Logging", L"log_level", &levelText);
 		levelText = Bunny::IniDocumentText::Trim(levelText);
-		if (!levelText.empty())
-			return _wcsicmp(levelText.c_str(), L"debug") == 0;
+		if (!levelText.empty()) {
+			if (!_wcsicmp(levelText.c_str(), L"disabled")) return false;
+			if (!_wcsicmp(levelText.c_str(), L"warning"))  return false;
+			if (!_wcsicmp(levelText.c_str(), L"info"))     return false;
+			if (!_wcsicmp(levelText.c_str(), L"debug"))    return true;
+		}
+		bool callsVal = false;
+		const bool hasCalls = ini.GetGlobalBool(L"Logging", L"calls", &callsVal);
+		if (hasCalls && !callsVal)
+			return false;
 		bool debugVal = false;
 		if (ini.GetGlobalBool(L"Logging", L"debug", &debugVal) && debugVal)
 			return true;

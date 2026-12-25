@@ -1582,7 +1582,8 @@ bool DX12ModRecordPresentOverlay(
 			pipeline.floatTextures1D.test(registerIndex);
 		if (hasParams && !iniParamsTexture->UpdateAndUpload(
 			    commandList, slotIndex,
-			    elementIndex, record.iniParams.data())) {
+			    elementIndex, record.iniParams.data(),
+			    static_cast<UINT>(record.iniParams.size() / 4u))) {
 			DX12_LOG("DX12CustomShaderDiag",
 				"event=replay_skip reason=ini_params_upload_failed section=%S",
 				spec.section.c_str());
@@ -4390,19 +4391,21 @@ bool DX12ModExecuteInlineCustomDraw(
 				}
 			}
 		} else {
-			D3D12_HEAP_PROPERTIES custHeap{};
-			custHeap.Type = D3D12_HEAP_TYPE_CUSTOM;
-			custHeap.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE;
-			custHeap.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+			D3D12_HEAP_PROPERTIES custHeap = device->GetCustomHeapProperties(0, D3D12_HEAP_TYPE_UPLOAD);
 			if (SUCCEEDED(device->CreateCommittedResource(&custHeap, D3D12_HEAP_FLAG_NONE, &texDesc,
 					D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
 					nullptr, IID_PPV_ARGS(&iniTex))) && iniTex) {
 				std::vector<float> padded(size_t(iniWidth) * 4u, 0.0f);
 				std::memcpy(padded.data(), op.iniParams.data(),
 					(std::min)(padded.size(), op.iniParams.size()) * sizeof(float));
-				if (SUCCEEDED(iniTex->WriteToSubresource(0, nullptr, padded.data(), iniBytes, iniBytes))) {
-					DX12RetainRecordedPipelineObject(commandList, state, iniTex.Get());
-					iniReady = true;
+				const D3D12_RANGE emptyRead{ 0, 0 };
+				if (SUCCEEDED(iniTex->Map(0, &emptyRead, nullptr))) {
+					const HRESULT writeHr = iniTex->WriteToSubresource(0, nullptr, padded.data(), iniBytes, iniBytes);
+					iniTex->Unmap(0, nullptr);
+					if (SUCCEEDED(writeHr)) {
+						DX12RetainRecordedPipelineObject(commandList, state, iniTex.Get());
+						iniReady = true;
+					}
 				}
 			}
 		}
@@ -5207,4 +5210,12 @@ bool DX12ImmediatePresentGpuRunner::Flush(bool waitForGpu)
 		mComposeLock.unlock();
 	mRecording = false;
 	return submitted;
+}
+
+void DX12NotifyDeviceDestroyed(ID3D12Device *device)
+{
+	if (!device)
+		return;
+	DX12ClearDerivedRootSignaturesForDevice(device);
+	Bunny::DX12IniParamsTexture::RemoveDevice(device);
 }

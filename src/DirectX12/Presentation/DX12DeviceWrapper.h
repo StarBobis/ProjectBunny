@@ -8,6 +8,8 @@
 #include "DX12PipelineWrappers.h"
 #include "DX12CommandListWrapper.h"
 
+void DX12NotifyDeviceDestroyed(ID3D12Device *device);
+
 namespace DX12WrapperDetail
 {
 
@@ -284,6 +286,12 @@ class DeviceWrapper
 			DX12_LOG("DX12Wrapper",
 				"kind=device,stage=create,wrapper=%p,object=%p",
 				this, device);
+		}
+
+		~D3D12DeviceWrapper() override
+		{
+			if (mDevice)
+				DX12NotifyDeviceDestroyed(mDevice);
 		}
 
 		HRESULT QueryDevice1(ID3D12Device1 **device)

@@ -40,6 +40,7 @@ static_assert(offsetof(Region, records) == 40);
 std::atomic<Region *> channel{};
 std::atomic_flag opening{};
 std::atomic<bool> firstPresent{true};
+std::atomic<unsigned> configLoads{0};
 std::atomic<ULONGLONG> nextHeartbeat{};
 HANDLE keepMapping = nullptr;
 uint64_t processStart = 0;
@@ -145,30 +146,53 @@ void Present(unsigned frame) noexcept
 	Emit(Kind::Present, "present", frame);
 }
 
-bool WantsLog() noexcept
+ConfigLoad::ConfigLoad() noexcept
+{
+	configLoads.fetch_add(1, std::memory_order_acq_rel);
+}
+
+ConfigLoad::~ConfigLoad() noexcept
+{
+	configLoads.fetch_sub(1, std::memory_order_acq_rel);
+}
+
+bool WantsLog(Kind level) noexcept
 {
 	const auto *region = channel.load(std::memory_order_acquire);
-	return region && Active(region, GetTickCount64());
+	if (!region || !Active(region, GetTickCount64()))
+		return false;
+	if (region->level >= static_cast<LONG>(level))
+		return true;
+	if (level == Kind::Info &&
+		(firstPresent.load(std::memory_order_relaxed) ||
+		 configLoads.load(std::memory_order_acquire) > 0))
+		return true;
+	return false;
+}
+
+bool WantsLog() noexcept
+{
+	return WantsLog(Kind::Warning);
 }
 
 bool WantsDebugLog() noexcept
 {
-	const auto *region = channel.load(std::memory_order_acquire);
-	return region && region->level >= static_cast<LONG>(Kind::Debug) && Active(region, GetTickCount64());
+	return WantsLog(Kind::Debug);
+}
+
+void Log(const char *function, const char *fields, Kind level) noexcept
+{
+	if (!WantsLog(level))
+		return;
+	const char *safeFunc = function ? function : "";
+	const char *safeFields = fields ? fields : "";
+	char line[MessageBytes]{};
+	_snprintf_s(line, sizeof(line), _TRUNCATE, "%s%s%s", safeFunc, safeFields[0] ? " " : "", safeFields);
+	Emit(level, line);
 }
 
 void Log(const char *function, const char *fields, bool important) noexcept
 {
-	const auto *region = channel.load(std::memory_order_acquire);
-	if (!region || !Active(region, GetTickCount64()))
-		return;
-	const auto level = strstr(fields, "failed") || strstr(fields, "error=") ? Kind::Warning :
-		(important ? Kind::Info : Kind::Debug);
-	if (region->level < static_cast<LONG>(level) &&
-		!(level == Kind::Info && firstPresent.load(std::memory_order_relaxed)))
-		return;
-	char line[MessageBytes]{};
-	_snprintf_s(line, sizeof(line), _TRUNCATE, "%s%s%s", function, fields[0] ? " " : "", fields);
-	Emit(level, line);
+	Log(function, fields, important ? Kind::Info : Kind::Debug);
 }
 }

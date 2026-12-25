@@ -44,7 +44,15 @@ struct DeviceIniParamsSurface {
 std::mutex gDerivedRootMutex;
 std::map<AugmentedRootCacheKey, DX12AugmentedRootResult> gAugmentedRootCache;
 std::map<ID3D12Device *, DeviceIniParamsSurface> gDeviceIniParamsSurfaces;
-DX12UploadPageAllocator gIniParamsUploads;
+std::map<ID3D12Device *, std::unique_ptr<DX12UploadPageAllocator>> gDeviceIniParamsUploads;
+
+DX12UploadPageAllocator &IniParamsUploadsForDeviceLocked(ID3D12Device *device)
+{
+	auto &slot = gDeviceIniParamsUploads[device];
+	if (!slot)
+		slot = std::make_unique<DX12UploadPageAllocator>();
+	return *slot;
+}
 
 constexpr D3D12_RESOURCE_STATES kIniParamsReadState =
 	D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -553,7 +561,22 @@ void DX12ClearDerivedRootSignatures()
 	std::lock_guard lock(gDerivedRootMutex);
 	gAugmentedRootCache.clear();
 	gDeviceIniParamsSurfaces.clear();
-	gIniParamsUploads.Reset();
+	gDeviceIniParamsUploads.clear();
+}
+
+void DX12ClearDerivedRootSignaturesForDevice(ID3D12Device *device)
+{
+	if (!device)
+		return;
+	std::lock_guard lock(gDerivedRootMutex);
+	for (auto it = gAugmentedRootCache.begin(); it != gAugmentedRootCache.end(); ) {
+		if (it->first.device == device)
+			it = gAugmentedRootCache.erase(it);
+		else
+			++it;
+	}
+	gDeviceIniParamsSurfaces.erase(device);
+	gDeviceIniParamsUploads.erase(device);
 }
 
 bool GetOrDeserializeRootSummary(ID3D12RootSignature *root, DX12RootSignatureSummary &out)
@@ -777,7 +800,7 @@ bool DX12AugmentedRootBindScope::Bind(ID3D12GraphicsCommandList *list, DX12Simul
 				ComPtr<ID3D12Resource> uploadBuf;
 				D3D12_GPU_VIRTUAL_ADDRESS uploadGpuVa = 0;
 				if (needIniParamsBind && iniParamsIsBuffer) {
-					if (!gIniParamsUploads.Allocate(device.Get(), paramData, paramBytes, &uploadBuf, &uploadGpuVa, 16))
+					if (!IniParamsUploadsForDeviceLocked(device.Get()).Allocate(device.Get(), paramData, paramBytes, &uploadBuf, &uploadGpuVa, 16))
 						return false;
 					DX12RetainRecordedPipelineObject(list, &state, uploadBuf.Get());
 					const UINT64 byteOffset = uploadGpuVa - uploadBuf->GetGPUVirtualAddress();
@@ -829,7 +852,7 @@ bool DX12AugmentedRootBindScope::Bind(ID3D12GraphicsCommandList *list, DX12Simul
 							std::memcpy(paddedUpload.data(), paramData, paramBytes);
 							uploadSrc = paddedUpload.data();
 						}
-						if (!gIniParamsUploads.Allocate(device.Get(), uploadSrc, static_cast<UINT>(uploadSize), &uploadBuf, &uploadGpuVa,
+						if (!IniParamsUploadsForDeviceLocked(device.Get()).Allocate(device.Get(), uploadSrc, static_cast<UINT>(uploadSize), &uploadBuf, &uploadGpuVa,
 								D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT))
 							return false;
 						DX12RetainRecordedPipelineObject(list, &state, uploadBuf.Get());

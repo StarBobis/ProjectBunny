@@ -9,9 +9,11 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <map>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 struct DX12LockHeldEntry
@@ -184,6 +186,7 @@ public:
 			return;
 		RawAcquireExclusive(&sGraphLock);
 		sGraph.clear();
+		sEdgeStacks.clear();
 		sNames.clear();
 		sReportedPairs.clear();
 		sLastCycle.clear();
@@ -225,6 +228,55 @@ public:
 		return copy;
 	}
 
+	// Non-blocking TryEnter/TryAcquire cannot deadlock: record the lock on the
+	// thread's held stack so subsequent blocking acquires while holding it are
+	// still tracked, without adding a dependency edge or flagging a cycle.
+	static void OnTryAcquire(const void *lock, const char *name = nullptr) noexcept
+	{
+		if (!lock || lock == &sGraphLock || !sEnabled.load(std::memory_order_relaxed))
+			return;
+		DX12LockThreadStack &stack = ThreadStack();
+		if (stack.inChecker)
+			return;
+		DX12LockCheckerReentryGuard guard(stack);
+		if ((!name || !name[0]) && stack.hintLock == lock)
+			name = stack.hintName;
+		if (stack.hintLock == lock) {
+			stack.hintLock = nullptr;
+			stack.hintName = nullptr;
+		}
+		for (size_t i = 0; i < stack.depth; ++i) {
+			if (stack.entries[i].lock == lock) {
+				++stack.entries[i].count;
+				if ((!stack.entries[i].name || !stack.entries[i].name[0]) && name && name[0])
+					stack.entries[i].name = name;
+				return;
+			}
+		}
+		if (stack.depth < DX12LockThreadStack::kMaxDepth) {
+			stack.entries[stack.depth].lock = lock;
+			stack.entries[stack.depth].name = name;
+			stack.entries[stack.depth].count = 1;
+			++stack.depth;
+		}
+	}
+
+	static std::string FormatHeldStackLocked(const DX12LockThreadStack &stack, const void *acquiring, const char *acquiringName)
+	{
+		std::string result;
+		for (size_t i = 0; i < stack.depth; ++i) {
+			if (i > 0)
+				result += " -> ";
+			result += NameLocked(stack.entries[i].lock, stack.entries[i].name);
+		}
+		if (acquiring) {
+			if (!result.empty())
+				result += " -> ";
+			result += NameLocked(acquiring, acquiringName);
+		}
+		return result;
+	}
+
 	static bool OnAcquire(const void *lock, const char *name = nullptr)
 	{
 		if (!lock || lock == &sGraphLock || !sEnabled.load(std::memory_order_relaxed))
@@ -259,6 +311,7 @@ public:
 			if (name && name[0])
 				sNames[lock] = name;
 
+			const std::string currentStackDesc = FormatHeldStackLocked(stack, lock, name);
 			for (size_t i = 0; i < stack.depth; ++i) {
 				const void *held = stack.entries[i].lock;
 				if (stack.entries[i].name && stack.entries[i].name[0])
@@ -270,13 +323,19 @@ public:
 					if (sReportedPairs[held].insert(lock).second || sLastCycle.empty()) {
 						cycleMessage = "Lock-order inversion: acquiring " +
 							NameLocked(lock, name) + " while holding " +
-							NameLocked(held, stack.entries[i].name);
+							NameLocked(held, stack.entries[i].name) +
+							" [current: " + currentStackDesc + "]";
+						auto prevIt = sEdgeStacks.find({ lock, held });
+						if (prevIt != sEdgeStacks.end() && !prevIt->second.empty())
+							cycleMessage += " [previous: " + prevIt->second + "]";
 						sLastCycle = cycleMessage;
 					}
 				} else {
 					auto &edges = sGraph[held];
-					if (std::find(edges.begin(), edges.end(), lock) == edges.end())
+					if (std::find(edges.begin(), edges.end(), lock) == edges.end()) {
 						edges.push_back(lock);
+						sEdgeStacks.try_emplace({ held, lock }, currentStackDesc);
+					}
 				}
 			}
 			RawReleaseExclusive(&sGraphLock);
@@ -319,6 +378,12 @@ public:
 		for (auto &kv : sGraph) {
 			auto &edges = kv.second;
 			edges.erase(std::remove(edges.begin(), edges.end(), lock), edges.end());
+		}
+		for (auto it = sEdgeStacks.begin(); it != sEdgeStacks.end(); ) {
+			if (it->first.first == lock || it->first.second == lock)
+				it = sEdgeStacks.erase(it);
+			else
+				++it;
 		}
 		sNames.erase(lock);
 		sReportedPairs.erase(lock);
@@ -365,7 +430,7 @@ private:
 	{
 		const BOOLEAN acquired = RawTryAcquireShared(lock);
 		if (acquired)
-			OnAcquire(lock);
+			OnTryAcquire(lock);
 		return acquired;
 	}
 
@@ -373,7 +438,7 @@ private:
 	{
 		const BOOLEAN acquired = RawTryAcquireExclusive(lock);
 		if (acquired)
-			OnAcquire(lock);
+			OnTryAcquire(lock);
 		return acquired;
 	}
 
@@ -399,7 +464,7 @@ private:
 	{
 		const BOOL acquired = RawTryEnterCriticalSection(lock);
 		if (acquired)
-			OnAcquire(lock);
+			OnTryAcquire(lock);
 		return acquired;
 	}
 
@@ -674,6 +739,7 @@ private:
 	inline static LeaveCsFn sOrigLeaveCs = nullptr;
 	inline static DeleteCsFn sOrigDeleteCs = nullptr;
 	inline static std::unordered_map<const void *, std::vector<const void *>> sGraph;
+	inline static std::map<std::pair<const void *, const void *>, std::string> sEdgeStacks;
 	inline static std::unordered_map<const void *, std::string> sNames;
 	inline static std::unordered_map<const void *, std::unordered_set<const void *>> sReportedPairs;
 	inline static std::string sLastCycle;

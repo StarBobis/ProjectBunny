@@ -643,9 +643,10 @@ namespace
 
 		SYSTEMTIME now = {};
 		GetLocalTime(&now);
-		wchar_t stamp[32] = {};
-		swprintf(stamp, ARRAYSIZE(stamp), L"%04u%02u%02u-%02u%02u%02u",
-			now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond);
+		wchar_t stamp[64] = {};
+		swprintf(stamp, ARRAYSIZE(stamp), L"%04u%02u%02u-%02u%02u%02u-%03u-pid%lu",
+			now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond,
+			now.wMilliseconds, static_cast<unsigned long>(GetCurrentProcessId()));
 
 		const bool logIsFree = gLogQuiesce ? gLogQuiesce() : true;
 		wchar_t logPath[MAX_PATH] = {};
@@ -804,15 +805,20 @@ namespace
 		Beep(200, 300); Beep(200, 200); Beep(200, 200);
 		Beep(250, 100); Beep(250, 100); Beep(250, 100);
 
+		if (gLegacyLockReady.load(std::memory_order_acquire))
+			EnterCriticalSection(&gLegacyCrashLock);
+
 		const bool logIsFree = gLogQuiesce ? gLogQuiesce() : true;
 		wchar_t directory[MAX_PATH] = {};
 		if (logIsFree && ModuleDirectory(directory, ARRAYSIZE(directory))) {
 			wchar_t logPath[MAX_PATH] = {};
 			swprintf(logPath, ARRAYSIZE(logPath), L"%s\\d3d12_log.txt", directory);
-			if (_wsopen_s(&gLogFd, logPath,
-					_O_WRONLY | _O_APPEND | _O_CREAT | _O_BINARY, _SH_DENYNO,
-					_S_IREAD | _S_IWRITE) != 0)
-				gLogFd = -1;
+			if (GetFileAttributesW(logPath) != INVALID_FILE_ATTRIBUTES) {
+				if (_wsopen_s(&gLogFd, logPath,
+						_O_WRONLY | _O_APPEND | _O_BINARY, _SH_DENYNO,
+						_S_IREAD | _S_IWRITE) != 0)
+					gLogFd = -1;
+			}
 		}
 
 		Report("DX12LegacyCrash", "event=invoked,level=%d,threadId=%lu",
@@ -822,16 +828,24 @@ namespace
 			unsigned recordIndex = 0;
 			for (EXCEPTION_RECORD *record = exception->ExceptionRecord;
 				record; record = record->ExceptionRecord, ++recordIndex) {
+				char infoText[256] = {};
+				size_t infoPos = 0;
+				const DWORD paramCount = (record->NumberParameters <= EXCEPTION_MAXIMUM_PARAMETERS)
+					? record->NumberParameters : EXCEPTION_MAXIMUM_PARAMETERS;
+				for (DWORD p = 0; p < paramCount && infoPos + 24 < sizeof(infoText); ++p) {
+					const int written = snprintf(infoText + infoPos, sizeof(infoText) - infoPos,
+						"%s0x%llx", p ? "|" : "",
+						static_cast<unsigned long long>(record->ExceptionInformation[p]));
+					if (written > 0)
+						infoPos += static_cast<size_t>(written);
+				}
 				Report("DX12LegacyCrashRecord",
-					"record=%u,code=0x%08lx,flags=0x%lx,address=0x%llx,params=%lu",
+					"record=%u,code=0x%08lx,flags=0x%lx,address=0x%llx,params=%lu,info=%s",
 					recordIndex, record->ExceptionCode, record->ExceptionFlags,
 					static_cast<unsigned long long>(reinterpret_cast<ULONG_PTR>(record->ExceptionAddress)),
-					record->NumberParameters);
+					record->NumberParameters, infoText);
 			}
 		}
-
-		if (gLegacyLockReady.load(std::memory_order_acquire))
-			EnterCriticalSection(&gLegacyCrashLock);
 
 		SYSTEMTIME now = {};
 		GetLocalTime(&now);
@@ -965,7 +979,7 @@ void DX12CrashReportShutdownStandbyWorker() noexcept
 
 void DX12CrashReportInstallLegacy(int level)
 {
-	if (level <= 0)
+	if (level == 0)
 		return;
 	if (!gLegacyLockReady.exchange(true, std::memory_order_acq_rel))
 		InitializeCriticalSection(&gLegacyCrashLock);

@@ -104,16 +104,23 @@ public:
 		return sFileOpen.load(std::memory_order_relaxed);
 	}
 
+	static DX12McpMonitor::Kind ToMonitorKind(Verbosity level) noexcept
+	{
+		switch (level) {
+		case Verbosity::WARNING: return DX12McpMonitor::Kind::Warning;
+		case Verbosity::DEBUG:   return DX12McpMonitor::Kind::Debug;
+		case Verbosity::INFO:
+		default:                 return DX12McpMonitor::Kind::Info;
+		}
+	}
+
 	static bool CanEmit(Verbosity level) noexcept
 	{
 		if (sFileOpen.load(std::memory_order_relaxed) &&
 			sVerbosity.load(std::memory_order_relaxed) >= static_cast<int>(level)) {
 			return true;
 		}
-		if (DX12McpMonitor::WantsLog()) {
-			return level != Verbosity::DEBUG || DX12McpMonitor::WantsDebugLog();
-		}
-		return false;
+		return DX12McpMonitor::WantsLog(ToMonitorKind(level));
 	}
 
 	static Verbosity ResolveVerbosity(
@@ -201,8 +208,11 @@ public:
 	}
 
 	static void Fields(const char *func, const char *fmt, ...);
-	static void FieldsV(const char *func, const char *fmt, va_list args, bool flush);
+	static void FieldsLevel(Verbosity level, const char *func, const char *fmt, ...);
+	static void FieldsV(const char *func, const char *fmt, va_list args, bool flush,
+		Verbosity level = Verbosity::INFO);
 	static void FieldsFlush(const char *func, const char *fmt, ...);
+	static void FieldsFlushLevel(Verbosity level, const char *func, const char *fmt, ...);
 	static void Text(const char *fmt, ...);
 	static void EnqueueRawBlock(const char *text, size_t length);
 	// Submission-gap probe for the ExecuteCommandLists hook: wall clock and
@@ -287,7 +297,8 @@ private:
 	static bool PublishTlsBuffer();
 	static std::string &TlsLineBuffer();
 	static void NormalizeFields(const char *input, char *output, size_t outputSize);
-	static void WriteFormatted(const char *func, const char *extra, bool flush);
+	static void WriteFormatted(const char *func, const char *extra, bool flush,
+		Verbosity level = Verbosity::INFO);
 	static void MakeTimePlain(char *buffer, size_t bufferSize);
 	static void RegisterInternalEventHandle(HANDLE handle);
 
@@ -1017,7 +1028,8 @@ private:
 		}
 		if (!pulses.empty())
 			DX12DiagLog::WriteDirect(pulses.data(), pulses.size());
-		if (!force && sWindowFrames > 0) {
+		const bool forceRefresh = DX12ProfilingHud::ConsumeForceRefresh();
+		if (!force && !forceRefresh && sWindowFrames > 0) {
 			// The window is counted in frames, not milliseconds: only a fixed
 			// frame count makes two reports comparable and keeps `max` (a
 			// window maximum) stable. A wall-clock window held 15 frames at
@@ -1042,8 +1054,11 @@ private:
 			if (!configuredReached && !framesReached && !fallbackReached)
 				return;
 		}
-		if (sWindowFrames <= 0)
+		if (sWindowFrames <= 0) {
+			if (forceRefresh && DX12ProfilingHud::IsEnabled())
+				DX12ProfilingHud::RequestRefresh();
 			return;
+		}
 		EmitSummary();
 	}
 
@@ -1506,9 +1521,10 @@ inline void DX12DiagLog::MakeTimePlain(char *buffer, size_t bufferSize)
 		static_cast<unsigned long long>(GetTickCount64()));
 }
 
-inline void DX12DiagLog::WriteFormatted(const char *func, const char *extra, bool flush)
+inline void DX12DiagLog::WriteFormatted(
+	const char *func, const char *extra, bool flush, Verbosity level)
 {
-	DX12McpMonitor::Log(func, extra ? extra : "", flush);
+	DX12McpMonitor::Log(func, extra ? extra : "", ToMonitorKind(level));
 	if (!sLog)
 		return;
 
@@ -1529,7 +1545,7 @@ inline void DX12DiagLog::WriteFormatted(const char *func, const char *extra, boo
 
 inline void DX12DiagLog::Text(const char *fmt, ...)
 {
-	if (!sLog && !DX12McpMonitor::WantsLog())
+	if (!sLog && !DX12McpMonitor::WantsLog(DX12McpMonitor::Kind::Info))
 		return;
 
 	va_list args;
@@ -1540,7 +1556,7 @@ inline void DX12DiagLog::Text(const char *fmt, ...)
 
 	char fields[2304];
 	snprintf(fields, sizeof(fields), "message=%s", message);
-	WriteFormatted("Log", fields, false);
+	WriteFormatted("Log", fields, false, Verbosity::INFO);
 }
 
 inline void DX12DiagLog::EnqueueRawBlock(const char *text, size_t length)
@@ -1554,9 +1570,10 @@ inline void DX12DiagLog::EnqueueRawBlock(const char *text, size_t length)
 	Flush();
 }
 
-inline void DX12DiagLog::FieldsV(const char *func, const char *fmt, va_list args, bool flush)
+inline void DX12DiagLog::FieldsV(
+	const char *func, const char *fmt, va_list args, bool flush, Verbosity level)
 {
-	if (!sLog && !DX12McpMonitor::WantsLog())
+	if (!sLog && !DX12McpMonitor::WantsLog(ToMonitorKind(level)))
 		return;
 
 	const char *safeFunc = func ? func : "Unknown";
@@ -1564,14 +1581,22 @@ inline void DX12DiagLog::FieldsV(const char *func, const char *fmt, va_list args
 	extra[0] = '\0';
 	if (fmt && fmt[0])
 		vsnprintf(extra, sizeof(extra), fmt, args);
-	WriteFormatted(safeFunc, extra, flush);
+	WriteFormatted(safeFunc, extra, flush, level);
 }
 
 inline void DX12DiagLog::Fields(const char *func, const char *fmt, ...)
 {
 	va_list args;
 	va_start(args, fmt);
-	FieldsV(func, fmt, args, false);
+	FieldsV(func, fmt, args, false, Verbosity::INFO);
+	va_end(args);
+}
+
+inline void DX12DiagLog::FieldsLevel(Verbosity level, const char *func, const char *fmt, ...)
+{
+	va_list args;
+	va_start(args, fmt);
+	FieldsV(func, fmt, args, false, level);
 	va_end(args);
 }
 
@@ -1579,7 +1604,15 @@ inline void DX12DiagLog::FieldsFlush(const char *func, const char *fmt, ...)
 {
 	va_list args;
 	va_start(args, fmt);
-	FieldsV(func, fmt, args, true);
+	FieldsV(func, fmt, args, true, Verbosity::INFO);
+	va_end(args);
+}
+
+inline void DX12DiagLog::FieldsFlushLevel(Verbosity level, const char *func, const char *fmt, ...)
+{
+	va_list args;
+	va_start(args, fmt);
+	FieldsV(func, fmt, args, true, level);
 	va_end(args);
 }
 
@@ -2355,6 +2388,7 @@ inline void DX12DiagProf::EmitSummary()
 		if (length)
 			DX12ProfilingHud::Publish(text, length);
 	}
+	DX12ProfilingHud::ResetModSummary();
 
 	// Log sink. TIMING builds only: the per-domain troubleshooting sections
 	// are written unconditionally. The ranked per-bucket table the HUD shows
@@ -2420,12 +2454,12 @@ inline UINT DX12DiagProf::BuildRankedRows(
 // relaxed atomic checks without formatting, allocating, or opening a file.
 // ============================================================================
 
-#define DX12_LOG(func, ...)             do { if (DX12DiagLog::CanEmit(migoto::LogVerbosity::INFO)) DX12DiagLog::Fields(func, __VA_ARGS__); } while (0)
-#define DX12_LOG_WARNING(func, ...)     do { if (DX12DiagLog::CanEmit(migoto::LogVerbosity::WARNING)) DX12DiagLog::Fields(func, __VA_ARGS__); } while (0)
-#define DX12_LOG_WARNING_FLUSH(func, ...) do { if (DX12DiagLog::CanEmit(migoto::LogVerbosity::WARNING)) DX12DiagLog::FieldsFlush(func, __VA_ARGS__); } while (0)
-#define DX12_LOG_DEBUG(func, ...)       do { if (DX12DiagLog::CanEmit(migoto::LogVerbosity::DEBUG)) DX12DiagLog::Fields(func, __VA_ARGS__); } while (0)
-#define DX12_LOG_FLUSH(func, ...)       do { if (DX12DiagLog::CanEmit(migoto::LogVerbosity::INFO)) DX12DiagLog::FieldsFlush(func, __VA_ARGS__); } while (0)
-#define DX12_LOG_FLUSH_DEBUG(func, ...) do { if (DX12DiagLog::CanEmit(migoto::LogVerbosity::DEBUG)) DX12DiagLog::FieldsFlush(func, __VA_ARGS__); } while (0)
+#define DX12_LOG(func, ...)             do { if (DX12DiagLog::CanEmit(migoto::LogVerbosity::INFO)) DX12DiagLog::FieldsLevel(migoto::LogVerbosity::INFO, func, __VA_ARGS__); } while (0)
+#define DX12_LOG_WARNING(func, ...)     do { if (DX12DiagLog::CanEmit(migoto::LogVerbosity::WARNING)) DX12DiagLog::FieldsLevel(migoto::LogVerbosity::WARNING, func, __VA_ARGS__); } while (0)
+#define DX12_LOG_WARNING_FLUSH(func, ...) do { if (DX12DiagLog::CanEmit(migoto::LogVerbosity::WARNING)) DX12DiagLog::FieldsFlushLevel(migoto::LogVerbosity::WARNING, func, __VA_ARGS__); } while (0)
+#define DX12_LOG_DEBUG(func, ...)       do { if (DX12DiagLog::CanEmit(migoto::LogVerbosity::DEBUG)) DX12DiagLog::FieldsLevel(migoto::LogVerbosity::DEBUG, func, __VA_ARGS__); } while (0)
+#define DX12_LOG_FLUSH(func, ...)       do { if (DX12DiagLog::CanEmit(migoto::LogVerbosity::INFO)) DX12DiagLog::FieldsFlushLevel(migoto::LogVerbosity::INFO, func, __VA_ARGS__); } while (0)
+#define DX12_LOG_FLUSH_DEBUG(func, ...) do { if (DX12DiagLog::CanEmit(migoto::LogVerbosity::DEBUG)) DX12DiagLog::FieldsFlushLevel(migoto::LogVerbosity::DEBUG, func, __VA_ARGS__); } while (0)
 #define DX12_LOG_TEXT(...)              do { if (DX12DiagLog::CanEmit(migoto::LogVerbosity::INFO)) DX12DiagLog::Text(__VA_ARGS__); } while (0)
 #define DX12_LOG_EXECUTE_GAP()          do { if (DX12DiagLog::CanEmit(migoto::LogVerbosity::DEBUG)) DX12DiagLog::LogExecuteGap(); } while (0)
 

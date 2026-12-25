@@ -57,6 +57,19 @@ public:
 		return slot;
 	}
 
+	static void RemoveDevice(ID3D12Device *device)
+	{
+		if (!device)
+			return;
+		std::lock_guard<std::mutex> lock(Mutex());
+		auto it = Instances().find(device);
+		if (it != Instances().end()) {
+			it->second->ReleaseResources();
+			delete it->second;
+			Instances().erase(it);
+		}
+	}
+
 	static void ClearAll()
 	{
 		std::lock_guard<std::mutex> lock(Mutex());
@@ -98,7 +111,8 @@ public:
 		ID3D12GraphicsCommandList *commandList,
 		UINT slot,
 		UINT elementIndex,
-		const float *float4)
+		const float *float4,
+		UINT float4Count = 0)
 	{
 		if (!commandList || !float4 || !EnsureResources())
 			return false;
@@ -107,13 +121,16 @@ public:
 
 		ID3D12Resource *upload = nullptr;
 		UINT64 offset = 0;
-		const size_t copyBytes = static_cast<size_t>(mAllocatedCount) * 16u;
+		const UINT srcCount = float4Count ? float4Count : DX12CustomShaderRegisters::ActiveIniParamsFloat4Count();
+		const UINT copySlots = (std::min)(mAllocatedCount, srcCount);
+		const size_t copyBytes = static_cast<size_t>(copySlots) * 16u;
 		if (elementIndex < DX12CustomShaderRegisters::kMaxCustomElementsPerFrame) {
 			offset = static_cast<UINT64>(elementIndex) * mUploadElementStride;
 			unsigned char *dst = static_cast<unsigned char*>(mUploadMap[slot]) + offset;
 			if (mUploadFootprintBytes > copyBytes)
 				memset(dst + copyBytes, 0, static_cast<size_t>(mUploadFootprintBytes - copyBytes));
-			memcpy(dst, float4, copyBytes);
+			if (copyBytes > 0)
+				memcpy(dst, float4, copyBytes);
 			upload = mUploads[slot];
 		} else {
 			const D3D12_HEAP_PROPERTIES uploadHeap = UploadHeap();
@@ -137,7 +154,8 @@ public:
 			if (mUploadFootprintBytes > copyBytes)
 				memset(static_cast<unsigned char*>(mapped) + copyBytes, 0,
 					static_cast<size_t>(mUploadFootprintBytes - copyBytes));
-			memcpy(mapped, float4, copyBytes);
+			if (copyBytes > 0)
+				memcpy(mapped, float4, copyBytes);
 			overflowBuf->Unmap(0, nullptr);
 			upload = overflowBuf.Get();
 			mOverflowUploads[slot].push_back(std::move(overflowBuf));

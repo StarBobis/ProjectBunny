@@ -1,0 +1,586 @@
+#include "DX12Core.h"
+#include "DX12Hooks.h"
+#include "DX12Tracking.h"
+#include "DX12Runtime.h"
+#include "DX12Resources.h"
+#include "DX12Presentation.h"
+#include "ModRuntime/DX12CustomShaderDevice.h"
+#include "ModRuntime/DX12DerivedRootSignature.h"
+#include "ModRuntime/DX12ModRuntimeInternal.h"
+
+#include <d3dcompiler.h>
+#include <wrl/client.h>
+
+#include <array>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+using Microsoft::WRL::ComPtr;
+
+extern bool DX12NativeOverlayProbeH752ForAudit(
+	ID3D12Device *device,
+	ID3D12CommandQueue *queue,
+	ID3D12GraphicsCommandList *commandList,
+	D3D12_CPU_DESCRIPTOR_HANDLE rtv,
+	DXGI_FORMAT format,
+	const wchar_t *monoCjkNotice,
+	float *outCellW,
+	float *outMonoCjkWidth,
+	UINT *outDynamicQuads,
+	UINT *outQuestionQuads,
+	UINT *outOverlappingNoticeQuads,
+	UINT *outDrawnIndices);
+
+namespace {
+
+void H8Require(bool ok, const char *message)
+{
+	if (!ok) {
+		std::fprintf(stderr, "FAIL parity-h8: %s\n", message ? message : "(null)");
+		std::fflush(stderr);
+		throw std::runtime_error(message ? message : "parity-h8 assertion failed");
+	}
+}
+
+void H8CheckHr(HRESULT hr, const char *message)
+{
+	if (FAILED(hr)) {
+		std::fprintf(stderr, "FAIL parity-h8 hr=0x%08lx: %s\n",
+			static_cast<unsigned long>(hr), message ? message : "(null)");
+		std::fflush(stderr);
+		throw std::runtime_error(message ? message : "HRESULT failure");
+	}
+}
+
+class H8GpuContext
+{
+public:
+	ComPtr<ID3D12Device> nativeDevice;
+	ComPtr<ID3D12Device> wrappedDevice;
+	ComPtr<ID3D12CommandQueue> queue;
+	ComPtr<ID3D12CommandAllocator> allocator;
+	ComPtr<ID3D12GraphicsCommandList> list;
+	ComPtr<ID3D12Fence> fence;
+	UINT64 fenceValue = 0;
+	HANDLE fenceEvent = nullptr;
+	mutable UINT64 debugErrorCount = 0;
+
+	explicit H8GpuContext(ID3D12Device *device)
+		: nativeDevice(device)
+	{
+		ComPtr<ID3D12Device> raw = device;
+		void *ptr = raw.Detach();
+		H8Require(DX12Wrapper::WrapD3D12DeviceResult(__uuidof(ID3D12Device), &ptr), "wrap D3D12 device");
+		wrappedDevice.Attach(static_cast<ID3D12Device *>(ptr));
+
+		D3D12_COMMAND_QUEUE_DESC qd{};
+		qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+		H8CheckHr(wrappedDevice->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue)), "create direct queue");
+		H8CheckHr(wrappedDevice->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)),
+			"create command allocator");
+		H8CheckHr(wrappedDevice->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr,
+			IID_PPV_ARGS(&list)), "create command list");
+		H8CheckHr(list->Close(), "close initial command list");
+		H8CheckHr(wrappedDevice->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)), "create fence");
+		fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+		H8Require(fenceEvent != nullptr, "create fence event");
+	}
+
+	~H8GpuContext()
+	{
+		if (fenceEvent)
+			CloseHandle(fenceEvent);
+	}
+
+	void Reset()
+	{
+		H8CheckHr(allocator->Reset(), "reset allocator");
+		H8CheckHr(list->Reset(allocator.Get(), nullptr), "reset list");
+	}
+
+	void ExecuteAndWait()
+	{
+		H8CheckHr(list->Close(), "close list");
+		ID3D12CommandList *lists[] = { list.Get() };
+		queue->ExecuteCommandLists(1, lists);
+		const UINT64 target = ++fenceValue;
+		H8CheckHr(queue->Signal(fence.Get(), target), "signal fence");
+		if (fence->GetCompletedValue() < target) {
+			H8CheckHr(fence->SetEventOnCompletion(target, fenceEvent), "set fence event");
+			H8Require(WaitForSingleObject(fenceEvent, 15000) == WAIT_OBJECT_0, "wait fence");
+		}
+	}
+
+	void DumpDebugMessages() const
+	{
+		ComPtr<ID3D12InfoQueue> iq;
+		if (FAILED(nativeDevice.As(&iq)) || !iq)
+			return;
+		const UINT64 count = iq->GetNumStoredMessagesAllowedByRetrievalFilter();
+		for (UINT64 i = 0; i < count; ++i) {
+			SIZE_T len = 0;
+			iq->GetMessage(i, nullptr, &len);
+			if (!len)
+				continue;
+			std::vector<uint8_t> buf(len);
+			auto *msg = reinterpret_cast<D3D12_MESSAGE *>(buf.data());
+			if (SUCCEEDED(iq->GetMessage(i, msg, &len))) {
+				if (msg->Severity == D3D12_MESSAGE_SEVERITY_ERROR ||
+					msg->Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION) {
+					++debugErrorCount;
+					std::fprintf(stderr, "D3D12 DEBUG ERROR [%d]: %s\n",
+						static_cast<int>(msg->ID), msg->pDescription ? msg->pDescription : "");
+				}
+			}
+		}
+		iq->ClearStoredMessages();
+	}
+};
+
+ComPtr<ID3DBlob> CompileH8Shader(const char *source, const char *entry, const char *target)
+{
+	ComPtr<ID3DBlob> bytecode;
+	ComPtr<ID3DBlob> errors;
+	const HRESULT hr = D3DCompile(source, std::strlen(source), "h8.hlsl", nullptr, nullptr,
+		entry, target, 0, 0, &bytecode, &errors);
+	if (FAILED(hr)) {
+		if (errors) {
+			std::fprintf(stderr, "HLSL compile error: %.*s\n",
+				static_cast<int>(errors->GetBufferSize()),
+				static_cast<const char *>(errors->GetBufferPointer()));
+		}
+		H8CheckHr(hr, "D3DCompile");
+	}
+	return bytecode;
+}
+
+ComPtr<ID3D12Resource> CreateH8Texture2D(
+	ID3D12Device *device, UINT width, UINT height, DXGI_FORMAT format,
+	D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES initialState)
+{
+	D3D12_HEAP_PROPERTIES heap{};
+	heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+	D3D12_RESOURCE_DESC desc{};
+	desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+	desc.Width = width;
+	desc.Height = height;
+	desc.DepthOrArraySize = 1;
+	desc.MipLevels = 1;
+	desc.Format = format;
+	desc.SampleDesc.Count = 1;
+	desc.Flags = flags;
+	ComPtr<ID3D12Resource> tex;
+	H8CheckHr(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+		initialState, nullptr, IID_PPV_ARGS(&tex)), "create Texture2D");
+	return tex;
+}
+
+void WriteH8TextFile(const std::filesystem::path &path, const std::string &content)
+{
+	std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+	H8Require(ofs.good(), "open temp file for write");
+	ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+	H8Require(ofs.good(), "write temp file");
+}
+
+void LoadH8Ini(const std::filesystem::path &iniPath, const char *label)
+{
+	H8Require(DX12ModRuntimeLoad(iniPath.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload), label);
+	DX12ModRefreshRuntimeStateAfterReload();
+	DX12HotPathState::Update();
+}
+
+void TestH801CriticalMemoryLockCrashHudParity(IDXGIFactory4 *factory, ID3D12Device *device)
+{
+	// 1. DX12ProfilingText: BuildRatioColumn no-OOB + DomainOf prefix grouping + CycleMode unfreeze/refresh
+	{
+		DX12ProfilingWindow win{};
+		win.frames = 10;
+		win.frameIntervalUs = 166667;
+		DX12ProfilingRow rows[5] = {};
+		rows[0] = { "Rm.PreSkinVerdictDispatchHits", 100, 1000, 200, 0, 1000 };
+		rows[1] = { "Rm.PreSkinVerdictEarlyHits", 40, 400, 100, 0, 400 };
+		rows[2] = { "Rm.PreSkinVerdictResidentHits", 30, 300, 80, 0, 300 };
+		rows[3] = { "Dx12.DrawInstanced", 200, 2000, 300, 0, 2000 };
+		rows[4] = { "Dx12.Present", 10, 500, 60, 0, 500 };
+
+		char overviewBuf[DX12ProfilingHud::kTextBytes] = {};
+		const size_t overviewLen = DX12ProfilingText::Format(
+			overviewBuf, sizeof(overviewBuf), DX12ProfilingHud::Mode::Overview,
+			win, rows, 5, nullptr, 0, nullptr, 0);
+		H8Require(overviewLen > 0, "H8-01 Overview formatted cleanly without OOB");
+		H8Require(std::strstr(overviewBuf, "VerdictDescriptorHits") == nullptr,
+			"H8-01 removed bogus VerdictDescriptorHits label that caused stack OOB");
+		H8Require(std::strstr(overviewBuf, "VerdictResidentHits") != nullptr,
+			"H8-01 VerdictResidentHits rendered with matching field id");
+
+		char bucketsBuf[DX12ProfilingHud::kTextBytes] = {};
+		const size_t bucketsLen = DX12ProfilingText::Format(
+			bucketsBuf, sizeof(bucketsBuf), DX12ProfilingHud::Mode::Buckets,
+			win, rows, 5, nullptr, 0, nullptr, 0);
+		H8Require(bucketsLen > 0, "H8-01 Buckets formatted cleanly");
+		H8Require(std::strstr(bucketsBuf, "Rm\n") != nullptr || std::strstr(bucketsBuf, "Rm ") != nullptr,
+			"H8-01 Buckets groups rows by Rm domain prefix");
+		H8Require(std::strstr(bucketsBuf, "Dx12\n") != nullptr || std::strstr(bucketsBuf, "Dx12 ") != nullptr,
+			"H8-01 Buckets groups rows by Dx12 domain prefix");
+		H8Require(std::strstr(bucketsBuf, "Rm.PreSkinVerdictDispatchHits\n") == nullptr,
+			"H8-01 Buckets does not emit full bucket name as domain header");
+
+		// CycleMode unfreezes, clears stale published text, and requests immediate refresh.
+		DX12ProfilingHud::SetMode(DX12ProfilingHud::Mode::Overview);
+		DX12ProfilingHud::Publish("STALE_FROZEN_REPORT", 19);
+		if (!DX12ProfilingHud::IsFrozen())
+			DX12ProfilingHud::ToggleFreeze();
+		H8Require(DX12ProfilingHud::IsFrozen(), "H8-01 HUD frozen before CycleMode");
+		DX12ProfilingHud::CycleMode();
+		H8Require(!DX12ProfilingHud::IsFrozen(), "H8-01 CycleMode unfreezes HUD");
+		H8Require(DX12ProfilingHud::ConsumeForceRefresh(), "H8-01 CycleMode arms immediate refresh");
+		UINT64 ver = 0;
+		char copied[64] = {};
+		size_t copiedLen = 999;
+		DX12ProfilingHud::AcquireLatest(&ver, copied, sizeof(copied), &copiedLen);
+		H8Require(copiedLen == 0, "H8-01 CycleMode cleared stale published text");
+		DX12ProfilingHud::SetMode(DX12ProfilingHud::Mode::Off);
+	}
+
+	// 2. DX12IniParamsTexture shrink safety (no heap over-read) + multi-device cleanup on wrapper release
+	{
+		H8GpuContext ctx(device);
+		const UINT prevCount = Bunny::DX12CustomShaderRegisters::ActiveIniParamsFloat4Count();
+		Bunny::DX12CustomShaderRegisters::SetActiveIniParamsFloat4Count(64);
+		auto *tex = Bunny::DX12IniParamsTexture::ForDevice(device);
+		H8Require(tex != nullptr && tex->EnsureResources(), "H8-01 allocate 64-slot IniParams texture");
+
+		// Shrink active count to 4 and pass a tight 4-float4 buffer (64 bytes).
+		Bunny::DX12CustomShaderRegisters::SetActiveIniParamsFloat4Count(4);
+		const std::array<float, 16> tightParams = {
+			1.0f, 2.0f, 3.0f, 4.0f,
+			5.0f, 6.0f, 7.0f, 8.0f,
+			9.0f, 10.0f, 11.0f, 12.0f,
+			13.0f, 14.0f, 15.0f, 16.0f
+		};
+		ctx.Reset();
+		H8Require(tex->UpdateAndUpload(ctx.list.Get(), 0, 0, tightParams.data(), 4),
+			"H8-01 UpdateAndUpload with shrunken 4-slot buffer succeeds cleanly");
+		ctx.ExecuteAndWait();
+		ctx.DumpDebugMessages();
+		H8Require(ctx.debugErrorCount == 0, "H8-01 IniParams shrink upload had 0 debug errors");
+		Bunny::DX12CustomShaderRegisters::SetActiveIniParamsFloat4Count(prevCount);
+
+		// Multi-device destruction triggers DX12NotifyDeviceDestroyed without crash/leak.
+		ComPtr<IDXGIAdapter> warp;
+		if (factory && SUCCEEDED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp))) && warp) {
+			ComPtr<ID3D12Device> dev2;
+			if (SUCCEEDED(D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev2))) && dev2) {
+				ID3D12Device *rawDev2Ptr = dev2.Get();
+				void *wrappedPtr = dev2.Detach();
+				H8Require(DX12Wrapper::WrapD3D12DeviceResult(__uuidof(ID3D12Device), &wrappedPtr),
+					"H8-01 wrap second WARP device");
+				ComPtr<ID3D12Device> wrappedDev2;
+				wrappedDev2.Attach(static_cast<ID3D12Device *>(wrappedPtr));
+				auto *tex2 = Bunny::DX12IniParamsTexture::ForDevice(rawDev2Ptr);
+				H8Require(tex2 != nullptr && tex2->EnsureResources(), "H8-01 IniParams on second device");
+				wrappedDev2.Reset(); // Triggers ~D3D12DeviceWrapper -> DX12NotifyDeviceDestroyed
+			}
+		}
+	}
+
+	// 3. Inline CustomShader inside BeginRenderPass IniParams upload (Map + WriteToSubresource + Unmap, 0 Debug errors)
+	{
+		H8GpuContext ctx(device);
+		ComPtr<ID3D12GraphicsCommandList4> list4;
+		if (SUCCEEDED(ctx.list.As(&list4)) && list4) {
+			std::error_code ec;
+			const auto dir = std::filesystem::temp_directory_path() / L"projectbunny_h8_01_renderpass_iniparams";
+			std::filesystem::remove_all(dir, ec);
+			std::filesystem::create_directories(dir, ec);
+
+			const auto shaderPath = dir / L"inline_rp_iniparams.hlsl";
+			WriteH8TextFile(shaderPath,
+				"Texture1D<float4> IniParams : register(t120);\n"
+				"#ifdef VERTEX_SHADER\n"
+				"float4 main(uint vid : SV_VertexID) : SV_Position {\n"
+				"    float2 p[3] = { float2(-1, -1), float2(-1, 3), float2(3, -1) };\n"
+				"    return float4(p[vid], 0, 1);\n"
+				"}\n"
+				"#endif\n"
+				"#ifdef PIXEL_SHADER\n"
+				"float4 main() : SV_Target {\n"
+				"    float4 p = IniParams.Load(int2(0, 0));\n"
+				"    return float4(p.x, p.y, p.z, 1.0);\n"
+				"}\n"
+				"#endif\n");
+
+			D3D12_ROOT_SIGNATURE_DESC rsDesc{};
+			rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+			ComPtr<ID3DBlob> rsBlob, rsErr;
+			H8CheckHr(D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, &rsErr), "H8-01 RS");
+			ComPtr<ID3D12RootSignature> rs;
+			H8CheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(),
+				IID_PPV_ARGS(&rs)), "H8-01 create RS");
+
+			auto vs = CompileH8Shader("float4 main(uint id : SV_VertexID) : SV_Position { return float4(0,0,0,1); }", "main", "vs_5_0");
+			auto ps = CompileH8Shader("float4 main() : SV_Target { return float4(0.1, 0.1, 0.1, 1); }", "main", "ps_5_0");
+			D3D12_GRAPHICS_PIPELINE_STATE_DESC psoDesc{};
+			psoDesc.pRootSignature = rs.Get();
+			psoDesc.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
+			psoDesc.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
+			psoDesc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+			psoDesc.SampleMask = UINT_MAX;
+			psoDesc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+			psoDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+			psoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+			psoDesc.NumRenderTargets = 1;
+			psoDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+			psoDesc.SampleDesc.Count = 1;
+			ComPtr<ID3D12PipelineState> pso;
+			H8CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&pso)), "H8-01 PSO");
+
+			DX12PsoShaderInfo info{};
+			H8Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(pso.Get()), &info) && info.hasPS,
+				"H8-01 PS hash");
+			char hashBuf[32] = {};
+			std::snprintf(hashBuf, sizeof(hashBuf), "%016llx", static_cast<unsigned long long>(info.ps));
+
+			const auto iniPath = dir / L"d3dx.ini";
+			WriteH8TextFile(iniPath,
+				"[Constants]\n"
+				"x0 = 0.25\n"
+				"y0 = 0.50\n"
+				"z0 = 0.75\n"
+				"[ShaderOverrideH801RP]\n"
+				"hash = " + std::string(hashBuf) + "\n"
+				"run = CustomShaderH801InlineRP\n"
+				"handling = skip\n"
+				"[CustomShaderH801InlineRP]\n"
+				"scope = inline\n"
+				"vs = inline_rp_iniparams.hlsl\n"
+				"ps = inline_rp_iniparams.hlsl\n"
+				"draw = 3, 0\n");
+			LoadH8Ini(iniPath, "H8-01 load RenderPass inline CustomShader INI");
+
+			ComPtr<ID3D12Resource> rt = CreateH8Texture2D(
+				ctx.wrappedDevice.Get(), 8, 8, DXGI_FORMAT_R8G8B8A8_UNORM,
+				D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+			D3D12_DESCRIPTOR_HEAP_DESC rtvHd{};
+			rtvHd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+			rtvHd.NumDescriptors = 1;
+			ComPtr<ID3D12DescriptorHeap> rtvHeap;
+			H8CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHd, IID_PPV_ARGS(&rtvHeap)), "H8-01 RTV heap");
+			const D3D12_CPU_DESCRIPTOR_HANDLE rtvH = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+			ctx.wrappedDevice->CreateRenderTargetView(rt.Get(), nullptr, rtvH);
+
+			D3D12_HEAP_PROPERTIES rbHeap{};
+			rbHeap.Type = D3D12_HEAP_TYPE_READBACK;
+			D3D12_RESOURCE_DESC rbDesc{};
+			rbDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+			rbDesc.Width = 256 * 8;
+			rbDesc.Height = 1;
+			rbDesc.DepthOrArraySize = 1;
+			rbDesc.MipLevels = 1;
+			rbDesc.SampleDesc.Count = 1;
+			rbDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+			ComPtr<ID3D12Resource> rb;
+			H8CheckHr(ctx.wrappedDevice->CreateCommittedResource(&rbHeap, D3D12_HEAP_FLAG_NONE, &rbDesc,
+				D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rb)), "H8-01 readback");
+
+			ctx.Reset();
+			D3D12_RENDER_PASS_RENDER_TARGET_DESC rpRt{};
+			rpRt.cpuDescriptor = rtvH;
+			rpRt.BeginningAccess.Type = D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR;
+			rpRt.BeginningAccess.Clear.ClearValue.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+			rpRt.EndingAccess.Type = D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_PRESERVE;
+			list4->BeginRenderPass(1, &rpRt, nullptr, D3D12_RENDER_PASS_FLAG_NONE);
+			list4->SetGraphicsRootSignature(rs.Get());
+			list4->SetPipelineState(pso.Get());
+			list4->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+			D3D12_VIEWPORT vp{ 0, 0, 8, 8, 0, 1 };
+			D3D12_RECT sc{ 0, 0, 8, 8 };
+			list4->RSSetViewports(1, &vp);
+			list4->RSSetScissorRects(1, &sc);
+			list4->DrawInstanced(3, 1, 0, 0);
+			list4->EndRenderPass();
+
+			D3D12_RESOURCE_BARRIER toCopy{};
+			toCopy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+			toCopy.Transition = { rt.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+				D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE };
+			list4->ResourceBarrier(1, &toCopy);
+			D3D12_TEXTURE_COPY_LOCATION srcLoc{ rt.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, { 0 } };
+			D3D12_TEXTURE_COPY_LOCATION dstLoc{ rb.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {} };
+			dstLoc.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, 8, 8, 1, 256 };
+			list4->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+			ctx.ExecuteAndWait();
+			ctx.DumpDebugMessages();
+			H8Require(ctx.debugErrorCount == 0,
+				"H8-01 inline CustomShader IniParams inside BeginRenderPass had 0 D3D12 Debug Layer errors");
+
+			void *mapped = nullptr;
+			const D3D12_RANGE readRng{ 0, 256 };
+			H8CheckHr(rb->Map(0, &readRng, &mapped), "H8-01 map readback");
+			const auto *px = static_cast<const uint8_t *>(mapped);
+			H8Require(px[0] >= 62 && px[0] <= 66 && px[1] >= 125 && px[1] <= 130 && px[2] >= 189 && px[2] <= 194,
+				"H8-01 inline CustomShader inside BeginRenderPass read uploaded IniParams (0.25, 0.50, 0.75)");
+			rb->Unmap(0, nullptr);
+
+			const auto emptyIni = dir / L"empty.ini";
+			WriteH8TextFile(emptyIni, "[Constants]\n");
+			LoadH8Ini(emptyIni, "H8-01 reload empty ini");
+			std::filesystem::remove_all(dir, ec);
+		}
+	}
+
+	// 4. DX12LockOrderChecker: non-blocking TryAcquire must NOT trigger cycle; real AB-BA logs both stacks
+	{
+		const bool prevEnabled = DX12LockOrderChecker::IsEnabled();
+		const bool prevBreak = DX12LockOrderChecker::BreakOnCycleWhenDebuggerAttached();
+		DX12LockOrderChecker::Reset();
+		DX12LockOrderChecker::SetEnabled(true);
+		DX12LockOrderChecker::SetBreakOnCycleWhenDebuggerAttached(false);
+
+		int lockA = 0;
+		int lockB = 0;
+		DX12LockOrderChecker::OnAcquire(&lockA, "LockA");
+		DX12LockOrderChecker::OnAcquire(&lockB, "LockB");
+		DX12LockOrderChecker::OnRelease(&lockB);
+		DX12LockOrderChecker::OnRelease(&lockA);
+		H8Require(DX12LockOrderChecker::CycleCount() == 0, "H8-01 initial A->B clean");
+
+		// Reverse order via non-blocking TryAcquire must NOT produce a false-positive cycle.
+		DX12LockOrderChecker::OnAcquire(&lockB, "LockB");
+		DX12LockOrderChecker::OnTryAcquire(&lockA, "LockA");
+		DX12LockOrderChecker::OnRelease(&lockA);
+		DX12LockOrderChecker::OnRelease(&lockB);
+		H8Require(DX12LockOrderChecker::CycleCount() == 0,
+			"H8-01 non-blocking OnTryAcquire(A) while holding B produces zero false-positive cycles");
+
+		// Real blocking B -> A must detect cycle and report both current and previous stacks.
+		DX12LockOrderChecker::OnAcquire(&lockB, "LockB");
+		const bool ok = DX12LockOrderChecker::OnAcquire(&lockA, "LockA");
+		DX12LockOrderChecker::OnRelease(&lockA);
+		DX12LockOrderChecker::OnRelease(&lockB);
+		H8Require(!ok && DX12LockOrderChecker::CycleCount() == 1,
+			"H8-01 real blocking B->A inversion detected");
+		const std::string lastCycle = DX12LockOrderChecker::LastCycle();
+		H8Require(lastCycle.find("[current: LockB -> LockA]") != std::string::npos &&
+			lastCycle.find("[previous: LockA -> LockB]") != std::string::npos,
+			"H8-01 lock inversion message includes both current and previous lock stacks");
+
+		DX12LockOrderChecker::Reset();
+		DX12LockOrderChecker::SetBreakOnCycleWhenDebuggerAttached(prevBreak);
+		DX12LockOrderChecker::SetEnabled(prevEnabled);
+	}
+
+	// 5. ShouldOpenHooksLog + negative [Logging] crash + DX12McpMonitor::ConfigLoad
+	{
+		Bunny::IniDocument doc;
+		H8Require(doc.Parse(L"[Logging]\ncalls = 0\ndebug = 1\n"), "H8-01 parse calls=0 debug=1");
+		H8Require(!DX12Runtime::ShouldOpenHooksLog(doc),
+			"H8-01 ShouldOpenHooksLog returns false when calls=0 and debug=1");
+
+		H8Require(doc.Parse(L"[Logging]\nlog_level = verbose\ncalls = 1\ndebug = 1\n"), "H8-01 parse unknown log_level");
+		H8Require(DX12Runtime::ShouldOpenHooksLog(doc),
+			"H8-01 ShouldOpenHooksLog falls back to legacy debug=1 on unrecognized log_level");
+
+		H8Require(doc.Parse(L"[Logging]\nlog_level = info\ndebug = 1\n"), "H8-01 parse log_level=info");
+		H8Require(!DX12Runtime::ShouldOpenHooksLog(doc),
+			"H8-01 ShouldOpenHooksLog respects explicit log_level=info over debug=1");
+
+		H8Require(doc.Parse(L"[Logging]\ndebug = 1\n"), "H8-01 parse debug=1");
+		H8Require(DX12Runtime::ShouldOpenHooksLog(doc),
+			"H8-01 ShouldOpenHooksLog opens hooks_log for debug=1 when calls is omitted");
+
+		DX12CrashReportInstallLegacy(-1);
+		H8Require(DX12CrashReportLegacyLevel() == -1,
+			"H8-01 DX12CrashReportInstallLegacy accepts negative non-zero level like DX11");
+		DX12CrashReportUninstallLegacy();
+		H8Require(DX12CrashReportLegacyLevel() == 0, "H8-01 legacy crash uninstalled cleanly");
+
+		DX12McpMonitor::ConfigLoad scope;
+		(void)scope;
+	}
+
+	// 6. Overlay: GetOverlayNoticeMessages, ClearNoticesOncePerFrame, >220 unique CJK atlas safety
+	{
+		DX12OverlayStatusState::ClearNotices();
+		for (int i = 0; i < 4; ++i) {
+			const std::wstring msg = L"H801_WARN_" + std::to_wstring(i);
+			DX12OverlayStatusState::SetWarning(msg.c_str());
+		}
+		const auto queued = DX12OverlayStatusState::GetOverlayNoticeMessages(DX12OverlayNoticeSeverity::Warning);
+		H8Require(queued.size() == 4 && queued.front() == L"H801_WARN_0" && queued.back() == L"H801_WARN_3",
+			"H8-01 GetOverlayNoticeMessages returns queued notices in order");
+
+		// Per-frame ClearNoticesOncePerFrame dedup guard:
+		DX12OverlayStatusState::ClearNotices();
+		DX12RuntimeState::IncrementPresentCount(DX12RuntimeState::BeginPresent());
+		DX12OverlayStatusState::SetWarning(L"H801_BEFORE_CLEAR");
+		DX12OverlayStatusState::ClearNoticesOncePerFrame();
+		DX12OverlayStatusState::SetWarning(L"H801_AFTER_FIRST_CLEAR");
+		DX12OverlayStatusState::ClearNoticesOncePerFrame();
+		const auto afterSecondClear = DX12OverlayStatusState::GetOverlayNoticeMessages(DX12OverlayNoticeSeverity::Warning);
+		H8Require(afterSecondClear.size() == 1 && afterSecondClear[0] == L"H801_AFTER_FIRST_CLEAR",
+			"H8-01 second ClearNoticesOncePerFrame on same frame preserves notices from first action");
+		DX12RuntimeState::IncrementPresentCount(DX12RuntimeState::BeginPresent());
+		DX12OverlayStatusState::ClearNoticesOncePerFrame();
+		H8Require(!DX12OverlayStatusState::HasActiveNotices(),
+			"H8-01 ClearNoticesOncePerFrame on next frame clears previous notices");
+
+		// Render >220 unique CJK characters in one overlay frame (exceeds old 208-slot atlas limit!)
+		H8GpuContext ctx(device);
+		ComPtr<ID3D12Resource> rt = CreateH8Texture2D(
+			ctx.wrappedDevice.Get(), 1280, 720, DXGI_FORMAT_R8G8B8A8_UNORM,
+			D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+		D3D12_DESCRIPTOR_HEAP_DESC rtvHd{};
+		rtvHd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+		rtvHd.NumDescriptors = 1;
+		ComPtr<ID3D12DescriptorHeap> rtvHeap;
+		H8CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHd, IID_PPV_ARGS(&rtvHeap)), "H8-01 overlay RTV heap");
+		const D3D12_CPU_DESCRIPTOR_HANDLE rtvH = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+		ctx.wrappedDevice->CreateRenderTargetView(rt.Get(), nullptr, rtvH);
+
+		std::wstring bigCjk;
+		bigCjk.reserve(240);
+		for (wchar_t ch = 0x4E00; ch < 0x4E00 + 230; ++ch)
+			bigCjk.push_back(ch);
+
+		float cellW = 0.0f;
+		float monoWidth = 0.0f;
+		UINT dynQuads = 0;
+		UINT questionQuads = 0;
+		UINT overlapping = 0;
+		UINT drawnIndices = 0;
+		ctx.Reset();
+		const bool probed = DX12NativeOverlayProbeH752ForAudit(
+			ctx.nativeDevice.Get(),
+			static_cast<ID3D12CommandQueue *>(DX12Wrapper::Unwrap(ctx.queue.Get())),
+			DX12WrapperRuntimeUtils::UnwrapGraphicsCommandList(ctx.list.Get()),
+			rtvH, DXGI_FORMAT_R8G8B8A8_UNORM, bigCjk.c_str(),
+			&cellW, &monoWidth, &dynQuads, &questionQuads, &overlapping, &drawnIndices);
+		ctx.ExecuteAndWait();
+		ctx.DumpDebugMessages();
+		H8Require(probed && drawnIndices > 0, "H8-01 overlay probe rendered >220 unique CJK chars");
+		H8Require(dynQuads >= 230 && questionQuads == 0,
+			"H8-01 expanded 464-slot fence-guarded atlas rendered all 230 unique CJK glyphs with zero fallback '?'");
+		H8Require(ctx.debugErrorCount == 0, "H8-01 CJK overlay render had 0 D3D12 Debug Layer errors");
+		DX12OverlayStatusState::ClearNotices();
+	}
+
+	std::printf("PASS parity-h8-01-critical-memory-lock-crash-hud\n");
+}
+
+} // namespace
+
+bool RunDx12ParityH8AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
+{
+	if (argc == 2 && std::strcmp(argv[1], "--h8-01-critical-memory-lock-crash-hud") == 0) {
+		TestH801CriticalMemoryLockCrashHudParity(factory, device);
+		return true;
+	}
+	return false;
+}

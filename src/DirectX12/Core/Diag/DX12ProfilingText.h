@@ -714,6 +714,7 @@ private:
 	// contributing to that row.
 	static void EmitColumns(
 		Emitter &e, const Column *left, const Column *middle, const Column *right);
+	static size_t CopyDomainOf(const char *name, char *out, size_t capacity);
 	static const char *DomainOf(const char *name);
 	static size_t Utf8Step(const char *s, size_t len, int *outCells);
 	static void FormatUtf8Field(char *out, size_t outCap, const char *src, int widthCells);
@@ -1257,7 +1258,7 @@ inline void DX12ProfilingText::BuildRatioColumn(
 			row(label, field(id).calls, text);
 		};
 		const char *const labels[] = {
-			"VerdictDispatchHits", "VerdictEarlyHits", "VerdictDescriptorHits",
+			"VerdictDispatchHits", "VerdictEarlyHits",
 			"VerdictResidentHits", "VerdictTemplateHits", "VerdictTemplateFpHits",
 		};
 		const DX12ProfilingField ids[] = {
@@ -1267,7 +1268,9 @@ inline void DX12ProfilingText::BuildRatioColumn(
 			DX12ProfilingField::PreSkinVerdictTemplateHits,
 			DX12ProfilingField::PreSkinVerdictTemplateFingerprintHits,
 		};
-		for (int i = 0; i < 6; ++i)
+		static_assert(ARRAYSIZE(labels) == ARRAYSIZE(ids),
+			"PreSkin verdict labels and profiling field ids must match 1:1");
+		for (size_t i = 0; i < ARRAYSIZE(ids); ++i)
 			verdictRow(labels[i], ids[i], nullptr, 0);
 		// The one verdict layer with a second denominator of its own: how many
 		// of the draws that matched a verdict key actually hit geometry.
@@ -1879,7 +1882,7 @@ inline void DX12ProfilingText::FormatBuckets(
 	const UINT capacity = static_cast<UINT>(perColumn) *
 		static_cast<UINT>(Layout::kColumnCount);
 	const UINT total = rowCount < capacity ? rowCount : capacity;
-	const char *openDomain[Layout::kColumnCount] = {};
+	char openDomain[Layout::kColumnCount][64] = {};
 	for (UINT i = 0; i < total; ++i) {
 		const int index = static_cast<int>(i) / perColumn;
 		if (index >= Layout::kColumnCount)
@@ -1887,11 +1890,12 @@ inline void DX12ProfilingText::FormatBuckets(
 		Column &target = *columns[index];
 		if (target.Full())
 			continue;
-		const char *domain = DomainOf(rows[i].name);
-		if (domain && strcmp(domain, openDomain[index] ? openDomain[index] : "") != 0) {
+		char domain[64] = {};
+		if (CopyDomainOf(rows[i].name, domain, sizeof(domain)) > 0 &&
+			strcmp(domain, openDomain[index]) != 0) {
 			if (target.Room() > 1) {
 				target.Line("%s", domain);
-				openDomain[index] = domain;
+				strncpy_s(openDomain[index], sizeof(openDomain[index]), domain, _TRUNCATE);
 			}
 		}
 		char line[192] = {};
@@ -2163,14 +2167,32 @@ inline void DX12ProfilingText::FormatCtoWarning(
 
 // Domain of a bucket name: the prefix up to the first dot, which is what the
 // section headers on page 2 group by. Names without a dot are plain scopes.
+inline size_t DX12ProfilingText::CopyDomainOf(const char *name, char *out, size_t capacity)
+{
+	if (!out || capacity == 0)
+		return 0;
+	out[0] = '\0';
+	if (!name) {
+		strncpy_s(out, capacity, "(scope)", _TRUNCATE);
+		return strlen(out);
+	}
+	const char *dot = strchr(name, '.');
+	if (!dot || dot == name) {
+		strncpy_s(out, capacity, "(scope)", _TRUNCATE);
+		return strlen(out);
+	}
+	const size_t prefixLen = static_cast<size_t>(dot - name);
+	const size_t copyLen = prefixLen < (capacity - 1) ? prefixLen : (capacity - 1);
+	memcpy(out, name, copyLen);
+	out[copyLen] = '\0';
+	return copyLen;
+}
+
 inline const char *DX12ProfilingText::DomainOf(const char *name)
 {
-	if (!name)
-		return "(scope)";
-	const char *dot = strchr(name, '.');
-	if (!dot || dot == name)
-		return "(scope)";
-	return name;
+	thread_local char tlsDomain[64] = {};
+	CopyDomainOf(name, tlsDomain, sizeof(tlsDomain));
+	return tlsDomain;
 }
 
 inline size_t DX12ProfilingText::Format(
