@@ -252,6 +252,8 @@ bool DX12NamedBufferReferenceExists(ID3D12Device *device, ID3D12GraphicsCommandL
 	const std::wstring &name, const DX12CustomComputeSession *session, bool *nullSource = nullptr);
 bool DX12HasInputBufferSnapshot(ID3D12GraphicsCommandList *commandList,
 	const std::wstring &name, const DX12CustomComputeSession *session);
+bool DX12TryGetInputBufferSnapshot(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
+	const std::wstring &name, const DX12CustomComputeSession *session, DX12ComputeBufferSnapshot &outSnapshot);
 UINT64 DX12CustomComputeBufferSnapshotSize(ID3D12GraphicsCommandList *commandList,
 	const std::wstring &name, const DX12CustomComputeSession *session);
 float DX12ViewProperty(ID3D12Resource *resource, DXGI_FORMAT format, migoto::ResourceProperty property, UINT structureStride = 0);
