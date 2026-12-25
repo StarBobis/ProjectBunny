@@ -5454,6 +5454,27 @@ bool DX12ModRuntimeLoad(
 				break;
 		}
 	}
+	if (!hasExplicitUpscalingBbFlip) {
+		static constexpr const wchar_t *kClearSections[] = {
+			L"ClearRenderTargetView", L"ClearDepthStencilView",
+			L"ClearUnorderedAccessViewUint", L"ClearUnorderedAccessViewFloat"
+		};
+		for (const wchar_t *secName : kClearSections) {
+			const auto *sec = iniLoad.document.FindSection(secName);
+			if (!sec)
+				continue;
+			for (const auto &entry : sec->entries) {
+				Bunny::CommandListAction parsedAction;
+				if (Bunny::MigotoCommandListParser::ParseSectionAction(entry, parsedAction, sec->name, &iniLoad.document) &&
+					parsedAction.kind == Bunny::CommandListActionKind::UpscalingSwitchBb) {
+					hasExplicitUpscalingBbFlip = true;
+					break;
+				}
+			}
+			if (hasExplicitUpscalingBbFlip)
+				break;
+		}
+	}
 	std::vector<std::string> ctoWarnings;
 	auto narrowIniLine = [](const std::wstring &sec, const std::wstring &raw) -> std::string {
 		std::string s = "[";

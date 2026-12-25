@@ -224,8 +224,13 @@ inline bool ApplyDx12CommandVmAction(MigotoCommandVmUtils::State &vm,
 			vm.AssignSymbol(action.key, action.value, action.iniNamespace);
 		return true;
 	case Bunny::CommandListActionKind::SetCommandListProxy:
-		if (vm.Active())
-			Bunny::DX12CommandListProxyStore::Instance().Set(action.commandList, action.resource);
+		if (vm.Active()) {
+			if (!Bunny::DX12CommandListProxyStore::Instance().Set(action.commandList, action.resource) &&
+				!action.commandList.empty()) {
+				DX12OverlayStatusState::SetWarning(
+					(L"Cyclic command list reference rejected: " + action.commandList + L" = " + action.resource).c_str());
+			}
+		}
 		return true;
 	case Bunny::CommandListActionKind::SetFilterReference:
 		if (vm.Active())

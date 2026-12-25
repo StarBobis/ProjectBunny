@@ -755,6 +755,7 @@ public:
 				DX12_PROF_STAGE_END(Present);
 			if (dumpShaders)
 				DXGIHookRuntime::FinishShaderDumpCapture();
+			DX12DeviceConfig::ResetBbIsUpscalingBbForFrame();
 			DX12DiagProf::FrameLeave(frameTiming, wrapper, swapChain, hr);
 			DX12ModRunPresentPhase(swapChain, presentCall, true);
 			DX12MarkStage("present_leave");
@@ -1268,28 +1269,48 @@ public:
 		if (type != DrawCall::Invalid && !DX12InternalReplayState::IsActive()) {
 			const UINT64 flags = DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed);
 			const bool overrides = (flags & DX12HotPathState::FLAG_SHADER_OVERRIDES) != 0;
+			const bool autoCheckGraphics = (flags & DX12HotPathState::FLAG_AUTO_CHECK_GRAPHICS) != 0;
+			const bool autoCheckCompute = (flags & DX12HotPathState::FLAG_AUTO_CHECK_COMPUTE) != 0;
+			const bool huntEnabled = (flags & DX12HotPathState::FLAG_HUNT_ENABLED) != 0;
 			const bool capturingFa = (flags & DX12HotPathState::FLAG_FRAME_ANALYSIS_ACTIVE) &&
 				DX12FrameAnalysisState::IsCapturing();
-			if (overrides && type == DrawCall::DispatchIndirect &&
-				DX12StageGates::Enabled(DX12StageGates::Gate::ModDispatch)) {
-				const auto *decision = DX12CommandListRuntime::EnsureDispatchDecision(&state, true,
-					(flags & DX12HotPathState::FLAG_PRE_SKIN_PROBE) != 0);
-				if (decision && decision->commands) {
-					std::optional<DX12AnalysisOptions::Call> analysisCall;
-					if (capturingFa)
-						analysisCall.emplace();
-					const auto commands = decision->commands;
-					DX12RunIndirectDispatchCommands(*commands, commandList, state,
-						argumentBufferOffset, std::cref(issueGame));
-					return;
+			if (type == DrawCall::DispatchIndirect) {
+				if (huntEnabled) {
+					DX12HuntRecordDispatch(commandList);
+					const auto huntAct = DX12HuntGetDispatchAction(commandList);
+					if (huntAct == DX12HuntDrawAction::Skip)
+						return;
+					if (huntAct == DX12HuntDrawAction::Original) {
+						DX12ModRestorePreSkinningUavReplacement(commandList);
+						DX12ModFlushDrawSrvReplacement(commandList);
+						issueGame();
+						return;
+					}
 				}
-				if (decision && decision->hasShaderOverrideSkip)
-					return;
-			} else if (overrides && (type == DrawCall::DrawInstancedIndirect || type == DrawCall::DrawIndexedInstancedIndirect) &&
+				if ((overrides || autoCheckCompute) &&
+					DX12StageGates::Enabled(DX12StageGates::Gate::ModDispatch)) {
+					const auto *decision = DX12CommandListRuntime::EnsureDispatchDecision(&state, true,
+						(flags & DX12HotPathState::FLAG_PRE_SKIN_PROBE) != 0);
+					if (decision && decision->commands) {
+						std::optional<DX12AnalysisOptions::Call> analysisCall;
+						if (capturingFa)
+							analysisCall.emplace();
+						const auto commands = decision->commands;
+						DX12RunIndirectDispatchCommands(*commands, commandList, state,
+							argumentBufferOffset, std::cref(issueGame));
+						return;
+					}
+					if (decision && decision->hasShaderOverrideSkip)
+						return;
+				}
+			} else if ((overrides || autoCheckGraphics || huntEnabled) &&
+				(type == DrawCall::DrawInstancedIndirect || type == DrawCall::DrawIndexedInstancedIndirect) &&
 				DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawMatch) &&
 				DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawApply)) {
-				const auto *decision = DX12CommandListRuntime::EnsureDrawDecision(&state, true);
-				if (decision && decision->indirectDraw && !decision->hasShaderOverrideSkip) {
+				const auto *decision = DX12CommandListRuntime::EnsureDrawDecision(&state, overrides);
+				if (!autoCheckGraphics && !huntEnabled &&
+					decision && decision->indirectDraw && !decision->hasShaderOverrideSkip) {
+					DX12ModFlushDrawSrvReplacement(commandList);
 					std::optional<DX12AnalysisOptions::Call> analysisCall;
 					if (capturingFa)
 						analysisCall.emplace();
@@ -1297,8 +1318,9 @@ public:
 					DX12RunIndirectDrawCommands(*plan, commandList, state, type, argumentBufferOffset, std::cref(issueGame));
 					return;
 				}
-				if (decision && (decision->hasShaderOverrideSkip ||
-					decision->kind != DX12CompiledDrawDecisionKind::NoopNeverMatches)) {
+				if (autoCheckGraphics || huntEnabled ||
+					(decision && (decision->hasShaderOverrideSkip ||
+						decision->kind != DX12CompiledDrawDecisionKind::NoopNeverMatches))) {
 					const std::function<void()> issueIndirectFn = issueGame;
 					DX12IaReplacementExecutorCallbacks callbacks;
 					callbacks.drawInstanced = DirectDrawInstanced;

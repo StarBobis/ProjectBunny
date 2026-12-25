@@ -125,8 +125,9 @@ bool IsKeyStandaloneGraphicsElement(const Bunny::DX12CustomShaderElementSpec &sp
 bool IsKeyGraphicsDraw(Bunny::CommandListActionKind kind)
 {
 	using Kind = Bunny::CommandListActionKind;
-	return kind == Kind::Draw || kind == Kind::DrawAuto || kind == Kind::DrawIndexed || kind == Kind::DrawIndexedAuto ||
-		Bunny::IsIndirectGraphicsDraw(kind);
+	return kind == Kind::Draw || kind == Kind::DrawAuto || kind == Kind::DrawAutoStreamOut ||
+		kind == Kind::DrawIndexed || kind == Kind::DrawIndexedAuto ||
+		kind == Kind::DrawIndexedInstancedAuto || Bunny::IsIndirectGraphicsDraw(kind);
 }
 } // namespace
 
@@ -213,11 +214,43 @@ bool DX12CommandListExecutor::RunKeyCommandPhase(const std::wstring &name, bool 
 		return run(false) && run(true);
 	};
 
+	const auto resolveKeyBindingOrPool = [&](MigotoCommandVmUtils::State &vm, const Bunny::CommandListAction &action) -> std::wstring {
+		if (action.poolReference) {
+			std::wstring slotName;
+			if (DX12ResolveGeneralPoolSlotName(action.poolReference->source, action.iniNamespace, vm, generation, false, false, slotName))
+				return ResolveKeyPresentBinding(slotName);
+			return {};
+		}
+		return ResolveKeyPresentBinding(action.resource);
+	};
+
 	const auto apply = [&](MigotoCommandVmUtils::State &vm, const Bunny::CommandListAction &action) -> bool {
 		using Kind = Bunny::CommandListActionKind;
 		if (ApplyDx12CommandVmAction(vm, action, false, limits))
 			return true;
 		switch (action.kind) {
+		case Kind::DrawOverlay: {
+			DX12SuppressAutoOverlayForCurrentPresent();
+			auto &record = drawRecords.emplace_back();
+			record.generation = generation;
+			record.drawOverlayHere = true;
+			break;
+		}
+		case Kind::UpscalingSwitchBb:
+			DX12DeviceConfig::SwitchBbToReal();
+			break;
+		case Kind::SnapshotOriginalTextures:
+			if (auto *exec = gpu.EnsureExecutor(vm.call))
+				exec->SnapshotOriginalTextures();
+			break;
+		case Kind::RestoreOriginalTextures:
+			if (auto *exec = gpu.EnsureExecutor(vm.call))
+				exec->RestoreOriginalTextures();
+			break;
+		case Kind::MatchTextures:
+			if (auto *exec = gpu.EnsureExecutor(vm.call))
+				exec->ApplyMatchTexturesAction(action);
+			break;
 		case Kind::CheckTextureOverride:
 			if (auto *exec = gpu.EnsureExecutor(vm.call)) {
 				const bool explicitBoth = action.phase != Bunny::CommandListActionPhase::Default;
@@ -284,7 +317,7 @@ bool DX12CommandListExecutor::RunKeyCommandPhase(const std::wstring &name, bool 
 				if (auto *exec = gpu.EnsureExecutor(vm.call))
 					exec->ApplyDescriptorTargetAction(action);
 			} else {
-				BindKeyPresentSlot(gfxBindings.constantBuffers, action.target.slot, ResolveKeyPresentBinding(action.resource));
+				BindKeyPresentSlot(gfxBindings.constantBuffers, action.target.slot, resolveKeyBindingOrPool(vm, action));
 			}
 			break;
 		case Kind::SetUnorderedAccessView:
@@ -292,7 +325,7 @@ bool DX12CommandListExecutor::RunKeyCommandPhase(const std::wstring &name, bool 
 				if (auto *exec = gpu.EnsureExecutor(vm.call))
 					exec->ApplyDescriptorTargetAction(action);
 			} else {
-				BindKeyPresentSlot(gfxBindings.uavBuffers, action.target.slot, ResolveKeyPresentBinding(action.resource));
+				BindKeyPresentSlot(gfxBindings.uavBuffers, action.target.slot, resolveKeyBindingOrPool(vm, action));
 			}
 			break;
 		case Kind::SetRenderTarget:
@@ -307,27 +340,57 @@ bool DX12CommandListExecutor::RunKeyCommandPhase(const std::wstring &name, bool 
 					gfxBindings.renderTargets[action.target.slot] = L"__dx12_fake_bb__";
 					gfxBindings.renderTargetMask |= (1u << action.target.slot);
 				} else {
-					gfxBindings.renderTargets[action.target.slot] = ResolveKeyPresentBinding(action.resource);
+					gfxBindings.renderTargets[action.target.slot] = resolveKeyBindingOrPool(vm, action);
 					gfxBindings.renderTargetMask |= (1u << action.target.slot);
 				}
 			}
 			break;
 		case Kind::SetDepthStencil:
-			gfxBindings.depthTarget = ResolveKeyPresentBinding(action.resource);
+			gfxBindings.depthTarget = resolveKeyBindingOrPool(vm, action);
 			gfxBindings.hasDepthTarget = true;
 			break;
 		case Kind::SetVertexBuffer:
-			BindKeyPresentSlot(gfxBindings.vertexBuffers, action.target.slot, ResolveKeyPresentBinding(action.resource));
+			BindKeyPresentSlot(gfxBindings.vertexBuffers, action.target.slot, resolveKeyBindingOrPool(vm, action));
 			break;
 		case Kind::SetIndexBuffer:
-			gfxBindings.indexResource = ResolveKeyPresentBinding(action.resource);
+			gfxBindings.indexResource = resolveKeyBindingOrPool(vm, action);
 			break;
 		case Kind::SetStreamOutput:
 			if (action.target.slot < D3D12_SO_BUFFER_SLOT_COUNT) {
-				gfxBindings.streamOutputs[action.target.slot] = ResolveKeyPresentBinding(action.resource);
+				gfxBindings.streamOutputs[action.target.slot] = resolveKeyBindingOrPool(vm, action);
 				gfxBindings.streamOutputMask |= (1u << action.target.slot);
 			}
 			break;
+		case Kind::Dispatch: {
+			std::array<UINT, 3> groups{};
+			if (!ResolveDx12Dispatch(vm, action, groups))
+				break;
+			auto *exec = gpu.EnsureExecutor(vm.call);
+			if (!exec || !exec->mDevice || !exec->mCommandList)
+				break;
+			const auto *st = DX12CommandListRuntime::GetStatePtrFast(exec->mCommandList);
+			ID3D12PipelineState *activePso = st ? st->GamePipeline() : nullptr;
+			DX12PsoShaderInfo psoInfo{};
+			if (!activePso || !DX12GetPipelineStateShaderInfo(activePso, &psoInfo) || !psoInfo.hasCS)
+				break;
+			if (!exec->mComputeResources.empty()) {
+				if (!exec->mComputeSession)
+					exec->mComputeSession = std::make_unique<DX12CustomComputeSession>();
+				DX12DispatchWithResourceBindings(exec->mDevice, exec->mCommandList, exec->mComputeResources,
+					*exec->mComputeSession, generation, groups,
+					[&](ID3D12CommandSignature *sig, ID3D12Resource *argBuf) {
+						DX12InternalReplayScope replay;
+						if (sig && argBuf)
+							exec->mCommandList->ExecuteIndirect(sig, 1, argBuf, 0, nullptr, 0);
+						else
+							exec->mCommandList->Dispatch(groups[0], groups[1], groups[2]);
+					});
+			} else {
+				DX12InternalReplayScope replay;
+				exec->mCommandList->Dispatch(groups[0], groups[1], groups[2]);
+			}
+			break;
+		}
 		case Kind::DispatchIndirect: {
 			std::array<uint32_t, 5> indirectArgs{};
 			if (action.argCount != 1 || !ResolveDx12CommandArguments(vm, action, indirectArgs))
@@ -382,6 +445,9 @@ bool DX12CommandListExecutor::RunKeyCommandPhase(const std::wstring &name, bool 
 						return true;
 					argOff = args[0];
 					draw.indexed = action.kind == Kind::DrawIndexedInstancedIndirect;
+				} else if (action.kind == Kind::DrawAutoStreamOut) {
+					draw.indexed = false;
+					draw.autoCount = true;
 				} else if (!ResolveDx12Draw(vm, action, draw) || (!draw.count && !draw.autoCount) ||
 					(draw.explicitInstances && !draw.instanceCount)) {
 					return true;

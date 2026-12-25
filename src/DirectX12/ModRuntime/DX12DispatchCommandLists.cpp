@@ -328,6 +328,9 @@ bool SupportsDispatchAction(const Bunny::CommandListAction &action)
 	case Kind::StoreBufferFloat:
 	case Kind::ClearUav:
 	case Kind::ResourceAssignment:
+	case Kind::SnapshotOriginalTextures:
+	case Kind::RestoreOriginalTextures:
+	case Kind::MatchTextures:
 		return true;
 	case Kind::SetShaderResource:
 	case Kind::SetUnorderedAccessView:
@@ -1406,8 +1409,23 @@ static void RunDispatchCommandsInternal(const DX12DispatchCommandPlan &plan, ID3
 				skip = true;
 			return completed;
 		}
-		case Kind::DrawOverlay:
+		case Kind::DrawOverlay: {
 			DX12SuppressAutoOverlayForCurrentPresent();
+			DX12ModIaReplacement::CustomElementRecord record;
+			record.generation = plan.generation;
+			record.drawOverlayHere = true;
+			recording.dummyReplacement.AddCustomElementRecord(record);
+			DX12ModQueuePresentCustomElements(list, &recording.dummyReplacement);
+			break;
+		}
+		case Kind::SnapshotOriginalTextures:
+			recording.Executor(vm.call).SnapshotOriginalTextures();
+			break;
+		case Kind::RestoreOriginalTextures:
+			recording.Executor(vm.call).RestoreOriginalTextures();
+			break;
+		case Kind::MatchTextures:
+			recording.Executor(vm.call).ApplyMatchTexturesAction(action);
 			break;
 		case Kind::UpscalingSwitchBb:
 			DX12DeviceConfig::SwitchBbToReal();

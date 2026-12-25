@@ -28,6 +28,8 @@ struct DX12ClearEventInvocation
 	DX12ModIaReplacement dummyReplacement{};
 	std::unique_ptr<DX12CommandListExecutor> executor;
 	std::unordered_map<const Bunny::PhasedCommandList *, Bunny::CommandListExecution> frames;
+	Bunny::TextureOverridePostLocalsMap postTextureOverrideLocals;
+	std::unordered_map<const Bunny::TextureOverrideConfig *, size_t> postTextureOverrideLocalCursors;
 
 	ID3D12Device *EnsureDevice()
 	{
@@ -41,6 +43,10 @@ struct DX12ClearEventInvocation
 		if (!executor) {
 			executor = std::make_unique<DX12CommandListExecutor>(
 				EnsureDevice(), commandList, emptyIa, call, &dummyReplacement);
+			executor->mSuppressQueuedTextureOverridePost = true;
+			executor->mDynamicTextureOverridePostLocalsWrite = &postTextureOverrideLocals;
+			executor->mDynamicTextureOverridePostLocalsRead = &postTextureOverrideLocals;
+			executor->mDynamicTextureOverridePostLocalCursors = &postTextureOverrideLocalCursors;
 		}
 		return *executor;
 	}
@@ -100,6 +106,9 @@ bool SupportsClearAction(const Bunny::CommandListAction &action)
 	case Kind::SetShader:
 	case Kind::Dispatch:
 	case Kind::DispatchIndirect:
+	case Kind::SnapshotOriginalTextures:
+	case Kind::RestoreOriginalTextures:
+	case Kind::MatchTextures:
 		return true;
 	default:
 		return false;
@@ -439,14 +448,37 @@ void RunClearEventPhase(DX12ClearEventInvocation &inv, bool post, bool &skip)
 					return false;
 			} else {
 				auto &executor = inv.EnsureExecutor(vm.call);
+				Microsoft::WRL::ComPtr<ID3D12Resource> retained;
+				DX12ThisTargetInfo thisInfo{};
+				const bool hasThis = FillClearThisTarget(inv, retained, thisInfo);
+				DX12TextureOverrideMatch clearThisMatch;
+				if (hasThis && retained) {
+					clearThisMatch.thisResource = retained;
+					clearThisMatch.thisFormat = thisInfo.viewFormat;
+					clearThisMatch.thisExtraBindFlags = thisInfo.extraBindFlags;
+					clearThisMatch.matchedHash = thisInfo.huntHash;
+				}
+				const DX12TextureOverrideMatch *prevThis = executor.mCurrentThisMatch;
+				if (hasThis && retained)
+					executor.mCurrentThisMatch = &clearThisMatch;
 				inv.dummyReplacement.skip = false;
 				const bool explicitBoth = action.phase != Bunny::CommandListActionPhase::Default;
 				const bool completed = executor.RunCheckTextureOverrideAction(action, 1, post, explicitBoth);
+				executor.mCurrentThisMatch = prevThis;
 				if (!post && inv.dummyReplacement.skip)
 					skip = true;
 				if (!completed)
 					return false;
 			}
+			break;
+		case Kind::SnapshotOriginalTextures:
+			inv.EnsureExecutor(vm.call).SnapshotOriginalTextures();
+			break;
+		case Kind::RestoreOriginalTextures:
+			inv.EnsureExecutor(vm.call).RestoreOriginalTextures();
+			break;
+		case Kind::MatchTextures:
+			inv.EnsureExecutor(vm.call).ApplyMatchTexturesAction(action);
 			break;
 		case Kind::DrawOverlay: {
 			DX12SuppressAutoOverlayForCurrentPresent();

@@ -623,8 +623,9 @@ bool NeedsGameInputLayout(const Bunny::DX12CustomShaderElementSpec &spec)
 bool IsPresentDraw(Bunny::CommandListActionKind kind)
 {
 	using Kind = Bunny::CommandListActionKind;
-	return kind == Kind::Draw || kind == Kind::DrawAuto || kind == Kind::DrawIndexed || kind == Kind::DrawIndexedAuto ||
-		Bunny::IsIndirectGraphicsDraw(kind);
+	return kind == Kind::Draw || kind == Kind::DrawAuto || kind == Kind::DrawAutoStreamOut ||
+		kind == Kind::DrawIndexed || kind == Kind::DrawIndexedAuto ||
+		kind == Kind::DrawIndexedInstancedAuto || Bunny::IsIndirectGraphicsDraw(kind);
 }
 
 std::optional<DX12GraphicsTextureSource> ParsePresentPixelTextureSlotReference(
@@ -669,6 +670,8 @@ bool CanRunAtPresent(const Bunny::CommandListAction &action, bool element, int i
 	case Kind::ClearUav:
 	case Kind::StoreBufferFloat:
 	case Kind::DumpResource:
+	case Kind::SnapshotOriginalTextures:
+	case Kind::RestoreOriginalTextures:
 		return true;
 	case Kind::CheckTextureOverride:
 		return action.target.kind == Bunny::CommandListTargetKind::BackBuffer ||
@@ -754,8 +757,10 @@ bool CanRunAtPresent(const Bunny::CommandListAction &action, bool element, int i
 	case Kind::DrawIndexedInstancedIndirect:
 	case Kind::Draw:
 	case Kind::DrawAuto:
+	case Kind::DrawAutoStreamOut:
 	case Kind::DrawIndexed:
 	case Kind::DrawIndexedAuto:
+	case Kind::DrawIndexedInstancedAuto:
 		return element;
 	default:
 		return false;
@@ -868,7 +873,10 @@ private:
 	PresentIaFlow Phase(const std::wstring &name, bool post, unsigned depth)
 	{
 		using Kind = Bunny::CommandListActionKind;
-		const auto &list = lists.at(name);
+		const auto listIt = lists.find(name);
+		if (listIt == lists.end())
+			return {};
+		const auto &list = listIt->second;
 		const auto &actions = post ? list.post : list.pre;
 		if (actions.empty() || !valid)
 			return {};
@@ -999,8 +1007,11 @@ std::shared_ptr<DX12PresentProgram> BuildDx12PresentProgram(const Bunny::IniDocu
 			for (const auto &action : *actions) {
 				if (action.kind == Kind::Run &&
 					!lists.contains(Bunny::IniDocumentText::ToLower(action.commandList))) {
-					DX12_LOG("DX12PresentProgram", "event=rejected reason=missing_run list=%S target=%S", name.c_str(), action.commandList.c_str());
-					return {};
+					DX12_LOG_WARNING("DX12PresentProgram", "event=ignored_missing_run list=%S target=%S",
+						name.c_str(), action.commandList.c_str());
+					DX12OverlayStatusState::SetWarning(
+						(L"Unrecognized command list in [" + body.sectionName + L"]: " + action.commandList).c_str());
+					continue;
 				}
 				if (program->elements.empty() && (action.kind == Kind::SetShaderResource ||
 					action.kind == Kind::SetIndexBuffer || action.kind == Kind::SetVertexBuffer ||
@@ -1018,10 +1029,12 @@ std::shared_ptr<DX12PresentProgram> BuildDx12PresentProgram(const Bunny::IniDocu
 					hasVertexBindings = true;
 					hasVertexBinding0 |= action.target.slot == 0;
 				}
-				hasAutoVertexDraw |= action.kind == Kind::DrawAuto;
+				hasAutoVertexDraw |= action.kind == Kind::DrawAuto || action.kind == Kind::DrawAutoStreamOut;
 				hasIndexBinding |= action.kind == Kind::SetIndexBuffer;
 				hasIndexedDraw |= action.kind == Kind::DrawIndexed ||
-					action.kind == Kind::DrawIndexedAuto || action.kind == Kind::DrawIndexedInstancedIndirect;
+					action.kind == Kind::DrawIndexedAuto ||
+					action.kind == Kind::DrawIndexedInstancedAuto ||
+					action.kind == Kind::DrawIndexedInstancedIndirect;
 				draws |= IsPresentDraw(action.kind) ||
 					action.kind == Kind::Dispatch || action.kind == Kind::DispatchIndirect;
 			}
@@ -1105,7 +1118,7 @@ void PublishDx12PresentProgram(std::shared_ptr<DX12PresentProgram> program, bool
 
 bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bool post)
 {
-	if (DX12HuntIsShowingOriginal() || !DX12RuntimeState::IsModsMasterEnabled() ||
+	if (!DX12RuntimeState::IsModsMasterEnabled() ||
 		!hasPresentProgram.load(std::memory_order_acquire) ||
 		!DX12StageGates::Enabled(DX12StageGates::Gate::ModPresent))
 		return false;
@@ -1171,8 +1184,13 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 		const auto firstDraw = records.size();
 		const bool completed = run(false) && run(true);
 		if (!signals.empty()) {
-			for (size_t i = firstDraw; i < records.size(); ++i)
-				records[i].presetCommands.insert(records[i].presetCommands.end(), signals.begin(), signals.end());
+			if (records.size() == firstDraw) {
+				for (const auto &cmd : signals)
+					cmd->Run();
+			} else {
+				for (size_t i = firstDraw; i < records.size(); ++i)
+					records[i].presetCommands.insert(records[i].presetCommands.end(), signals.begin(), signals.end());
+			}
 		}
 		elementSignals = parentSignals;
 		shader = parent;
@@ -1210,6 +1228,12 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 				if (auto *exec = gpu.EnsureExecutor(vm.call))
 					DX12DumpNamedResource(exec->mDevice, exec->mCommandList, exec->mComputeSession.get(), generation, action, &vm);
 			}
+		} else if (action.kind == Kind::SnapshotOriginalTextures) {
+			if (auto *exec = gpu.EnsureExecutor(vm.call))
+				exec->SnapshotOriginalTextures();
+		} else if (action.kind == Kind::RestoreOriginalTextures) {
+			if (auto *exec = gpu.EnsureExecutor(vm.call))
+				exec->RestoreOriginalTextures();
 		} else if (action.kind == Kind::SetShaderResource) {
 			if (action.target.stage == Bunny::CommandListShaderStage::Compute) {
 				if (auto *exec = gpu.EnsureExecutor(vm.call))
@@ -1369,6 +1393,9 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 					return true;
 				offset = args[0];
 				draw.indexed = action.kind == Kind::DrawIndexedInstancedIndirect;
+			} else if (action.kind == Kind::DrawAutoStreamOut) {
+				draw.indexed = false;
+				draw.autoCount = true;
 			} else if (!ResolveDx12Draw(vm, action, draw) || (!draw.count && !draw.autoCount) ||
 				(draw.explicitInstances && !draw.instanceCount)) {
 				return true;

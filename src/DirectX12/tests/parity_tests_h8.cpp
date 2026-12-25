@@ -1805,6 +1805,250 @@ void TestH805CommandListVmFastPathsLocalsAbortsParity(IDXGIFactory4 *, ID3D12Dev
 	std::printf("PASS parity-h8-05-commandlist-vm-fastpaths-locals-aborts\n");
 }
 
+void TestH806PresentClearKeyIndirectCallbacksParity(IDXGIFactory4 *, ID3D12Device *device)
+{
+	using Vm = MigotoCommandVmUtils;
+	std::error_code ec;
+	const auto dir = std::filesystem::temp_directory_path() / L"projectbunny_h8_06_present_clear_key_indirect";
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	// 1. [Present]: undefined run=CommandListMissing tolerated, runs under show_original,
+	//    and [CustomShader*] preset signal fires even when conditional draw emits 0 records.
+	{
+		const auto vsPath = dir / L"h806_vs.hlsl";
+		const auto psPath = dir / L"h806_ps.hlsl";
+		WriteH8TextFile(vsPath,
+			"float4 main(uint id : SV_VertexID) : SV_Position { return float4(0,0,0,1); }\n");
+		WriteH8TextFile(psPath,
+			"float4 main() : SV_Target { return float4(1,0,0,1); }\n");
+		const auto iniPath = dir / L"present_h806.ini";
+		WriteH8TextFile(iniPath,
+			"[Constants]\n"
+			"global $present_ran = 0\n"
+			"global $preset_val = 0\n"
+			"[PresetNoDrawSignal]\n"
+			"$preset_val = 77\n"
+			"[CustomShaderPresetOnly]\n"
+			"vs = h806_vs.hlsl\n"
+			"ps = h806_ps.hlsl\n"
+			"preset = NoDrawSignal\n"
+			"if 0\n"
+			"  draw = 3, 0\n"
+			"endif\n"
+			"[Present]\n"
+			"run = CommandListDoesNotExist\n"
+			"run = CustomShaderPresetOnly\n"
+			"$present_ran = $present_ran + 1\n");
+
+		LoadH8Ini(iniPath, "H8-06 load present ini");
+		DX12HuntApplyConfiguration(HUNTING_MODE_SOFT_DISABLED);
+		DX12HuntSetShowOriginal(true);
+		DX12PresentCall presCall{};
+		DX12ModRunPresentPhase(nullptr, presCall, false);
+		DX12HuntSetShowOriginal(false);
+		DX12HuntApplyConfiguration(HUNTING_MODE_DISABLED);
+
+		H8Require(Vm::LookupVariable({}, L"$present_ran") == 1.0,
+			"H8-06 standalone [Present] survived undefined run=CommandListDoesNotExist and ran during show_original");
+		bool presetTriggered = false;
+		for (const auto &[pname, preset] : gPresets) {
+			if (pname == L"presetnodrawsignal" && preset.triggers) {
+				std::vector<const void *> activeSources;
+				if (preset.triggers->Consume())
+					presetTriggered = true;
+			}
+		}
+		H8Require(presetTriggered,
+			"H8-06 [Present] [CustomShader*] preset signal fired even when 0 graphics draws were emitted");
+	}
+
+	// 2. [ClearRenderTargetView] upscaling_switch_bb scan + cyclic callback warning + [Key*] upscaling_switch_bb
+	{
+		const auto clearKeyIni = dir / L"clear_key_h806.ini";
+		WriteH8TextFile(clearKeyIni,
+			"[Device]\n"
+			"upscaling = 1\n"
+			"[Constants]\n"
+			"global $key_ran = 0\n"
+			"[ClearRenderTargetView]\n"
+			"special = upscaling_switch_bb\n"
+			"[CommandListCycleA]\n"
+			"$key_ran = $key_ran + 1\n"
+			"[CommandListCycleB]\n"
+			"$key_ran = $key_ran + 10\n"
+			"[CommandListKeyFlip]\n"
+			"special = upscaling_switch_bb\n"
+			"CommandListCycleA = ref CommandListCycleB\n"
+			"CommandListCycleB = ref CommandListCycleA\n"
+			"$key_ran = 5\n"
+			"[KeyH806]\n"
+			"key = F16\n"
+			"run = CommandListKeyFlip\n");
+		LoadH8Ini(clearKeyIni, "H8-06 load clear/key ini");
+		H8Require(DX12DeviceConfig::ExplicitBbFlipUsed(),
+			"H8-06 [ClearRenderTargetView] upscaling_switch_bb detected in hasExplicitUpscalingBbFlip");
+
+		DX12DeviceConfig::SetUpscalingHooksArmed(true);
+		DX12DeviceConfig::ResetBbIsUpscalingBbForFrame();
+		H8Require(DX12DeviceConfig::BbIsUpscalingBb(), "H8-06 BbIsUpscalingBb starts true when armed");
+		DX12OverlayStatusState::ClearNotices();
+		DX12CommandListExecutor::RunKeyCommandPhase(L"CommandListKeyFlip", false);
+		H8Require(Vm::LookupVariable({}, L"$key_ran") == 5.0, "H8-06 Key command list ran");
+		H8Require(!DX12DeviceConfig::BbIsUpscalingBb(), "H8-06 [Key*] upscaling_switch_bb flipped BbIsUpscalingBb to real");
+		const auto warnMsgs = DX12OverlayStatusState::GetOverlayNoticeMessages(DX12OverlayNoticeSeverity::Warning);
+		const bool hasCyclicWarn = std::any_of(warnMsgs.begin(), warnMsgs.end(), [](const std::wstring &m) {
+			return m.find(L"Cyclic command list reference rejected") != std::wstring::npos;
+		});
+		H8Require(hasCyclicWarn,
+			"H8-06 cyclic callback assignment emitted overlay warning");
+		DX12DeviceConfig::SetUpscalingHooksArmed(false);
+		DX12DeviceConfig::SetExplicitBbFlipUsed(false);
+		DX12DeviceConfig::ResetBbIsUpscalingBbForFrame();
+	}
+
+	// 3. WARP + D3D12 Debug Layer: [ClearRenderTargetView] queuedPostTextureOverrides + ExecuteIndirect auto_check_texture_slots
+	H8Require(device != nullptr, "H8-06 requires WARP D3D12 device");
+	{
+		H8GpuContext ctx(device);
+		const char *vsSrc = "float4 main(float3 pos : POSITION) : SV_Position { return float4(pos, 1.0f); }\n";
+		const char *psSrc = "float4 main() : SV_Target { return float4(0.25f, 0.5f, 0.75f, 1.0f); }\n";
+		auto vsBlob = CompileH8Shader(vsSrc, "main", "vs_5_0");
+		auto psBlob = CompileH8Shader(psSrc, "main", "ps_5_0");
+
+		D3D12_ROOT_SIGNATURE_DESC rsDesc{};
+		rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+		ComPtr<ID3DBlob> rsBlob, rsErr;
+		H8CheckHr(D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, &rsErr), "H8-06 serialize RS");
+		ComPtr<ID3D12RootSignature> rs;
+		H8CheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(), IID_PPV_ARGS(&rs)), "H8-06 create RS");
+
+		D3D12_INPUT_ELEMENT_DESC inputElem{};
+		inputElem.SemanticName = "POSITION";
+		inputElem.Format = DXGI_FORMAT_R32G32B32_FLOAT;
+		inputElem.InputSlotClass = D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA;
+
+		D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+		pd.pRootSignature = rs.Get();
+		pd.VS = { vsBlob->GetBufferPointer(), vsBlob->GetBufferSize() };
+		pd.PS = { psBlob->GetBufferPointer(), psBlob->GetBufferSize() };
+		pd.InputLayout = { &inputElem, 1 };
+		pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+		pd.SampleMask = UINT_MAX;
+		pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+		pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+		pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+		pd.NumRenderTargets = 1;
+		pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+		pd.SampleDesc.Count = 1;
+		ComPtr<ID3D12PipelineState> pso;
+		H8CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso)), "H8-06 create PSO");
+
+		auto createUploadBuf = [&](const void *data, UINT bytes) {
+			D3D12_HEAP_PROPERTIES hp{};
+			hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+			D3D12_RESOURCE_DESC bd{};
+			bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+			bd.Width = bytes;
+			bd.Height = 1;
+			bd.DepthOrArraySize = 1;
+			bd.MipLevels = 1;
+			bd.SampleDesc.Count = 1;
+			bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+			ComPtr<ID3D12Resource> res;
+			H8CheckHr(ctx.wrappedDevice->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd,
+				D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&res)), "H8-06 create upload buffer");
+			void *mapped = nullptr;
+			H8CheckHr(res->Map(0, nullptr, &mapped), "H8-06 map upload buffer");
+			std::memcpy(mapped, data, bytes);
+			res->Unmap(0, nullptr);
+			return res;
+		};
+
+		const float verts[9] = { -1.f, -1.f, 0.f,  -1.f, 3.f, 0.f,  3.f, -1.f, 0.f };
+		auto vbRes = createUploadBuf(verts, sizeof(verts));
+		D3D12_VERTEX_BUFFER_VIEW vbv{ vbRes->GetGPUVirtualAddress(), sizeof(verts), 12 };
+		const uint32_t vbHash = DX12HashIaBufferContentView(vbv.BufferLocation, vbv.SizeInBytes, vbv.StrideInBytes, 0, 0);
+		H8Require(vbHash != 0, "H8-06 VB hash non-zero");
+
+		D3D12_DRAW_ARGUMENTS drawArgs{ 3, 1, 0, 0 };
+		auto argBuf = createUploadBuf(&drawArgs, sizeof(drawArgs));
+		D3D12_INDIRECT_ARGUMENT_DESC argDesc{};
+		argDesc.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
+		D3D12_COMMAND_SIGNATURE_DESC sigDesc{};
+		sigDesc.ByteStride = sizeof(D3D12_DRAW_ARGUMENTS);
+		sigDesc.NumArgumentDescs = 1;
+		sigDesc.pArgumentDescs = &argDesc;
+		ComPtr<ID3D12CommandSignature> cmdSig;
+		H8CheckHr(ctx.wrappedDevice->CreateCommandSignature(&sigDesc, nullptr, IID_PPV_ARGS(&cmdSig)), "H8-06 create cmd sig");
+
+		auto rt = CreateH8Texture2D(ctx.wrappedDevice.Get(), 8, 8, DXGI_FORMAT_R8G8B8A8_UNORM,
+			D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+		D3D12_DESCRIPTOR_HEAP_DESC rtvHd{};
+		rtvHd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+		rtvHd.NumDescriptors = 1;
+		ComPtr<ID3D12DescriptorHeap> rtvHeap;
+		H8CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHd, IID_PPV_ARGS(&rtvHeap)), "H8-06 create RTV heap");
+		ctx.wrappedDevice->CreateRenderTargetView(rt.Get(), nullptr, rtvHeap->GetCPUDescriptorHandleForHeapStart());
+
+		char hexVb[16];
+		std::snprintf(hexVb, sizeof(hexVb), "%08x", vbHash);
+		const auto gpuIni = dir / L"gpu_h806.ini";
+		WriteH8TextFile(gpuIni,
+			"[Rendering]\n"
+			"auto_check_texture_slots = vb0\n"
+			"[Constants]\n"
+			"global $ind_vb_pre = 0\n"
+			"global $ind_vb_post = 0\n"
+			"global $clear_nested_post = 0\n"
+			"global $clear_local_post = 0\n"
+			"[TextureOverrideVbInd]\n"
+			"hash = " + std::string(hexVb) + "\n"
+			"$ind_vb_pre = $ind_vb_pre + 1\n"
+			"post $ind_vb_post = $ind_vb_post + 1\n"
+			"[ClearRenderTargetView]\n"
+			"checktextureoverride = vb0\n"
+			"[TextureOverrideClearVb]\n"
+			"hash = " + std::string(hexVb) + "\n"
+			"local $clr_loc = 42\n"
+			"post $clear_nested_post = $clear_nested_post + 1\n"
+			"post $clear_local_post = $clr_loc\n");
+		LoadH8Ini(gpuIni, "H8-06 load GPU ini");
+
+		ctx.Reset();
+		D3D12_VIEWPORT vp{ 0.f, 0.f, 8.f, 8.f, 0.f, 1.f };
+		D3D12_RECT sc{ 0, 0, 8, 8 };
+		const D3D12_CPU_DESCRIPTOR_HANDLE rtvH = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+		const float clearClr[4] = { 0.f, 0.f, 0.f, 0.f };
+		ctx.list->OMSetRenderTargets(1, &rtvH, FALSE, nullptr);
+		ctx.list->RSSetViewports(1, &vp);
+		ctx.list->RSSetScissorRects(1, &sc);
+		ctx.list->SetGraphicsRootSignature(rs.Get());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->IASetVertexBuffers(0, 1, &vbv);
+		ctx.list->ClearRenderTargetView(rtvH, clearClr, 0, nullptr);
+		ctx.list->SetPipelineState(pso.Get());
+		ctx.list->ExecuteIndirect(cmdSig.Get(), 1, argBuf.Get(), 0, nullptr, 0);
+		ctx.ExecuteAndWait();
+
+		H8Require(Vm::LookupVariable({}, L"$ind_vb_pre") >= 1.0 && Vm::LookupVariable({}, L"$ind_vb_post") >= 1.0,
+			"H8-06 ExecuteIndirect honored auto_check_texture_slots = vb0 without any [ShaderOverride*]");
+		H8Require(Vm::LookupVariable({}, L"$clear_nested_post") == 2.0,
+			"H8-06 [ClearRenderTargetView] + ExecuteIndirect ran TextureOverrideClearVb post exactly once per call");
+		H8Require(Vm::LookupVariable({}, L"$clear_local_post") == 42.0,
+			"H8-06 [ClearRenderTargetView] preserved local variable from pre to post");
+
+		ctx.DumpDebugMessages();
+		H8Require(ctx.debugErrorCount == 0, "H8-06 WARP test had 0 D3D12 Debug Layer errors");
+	}
+
+	const auto emptyIni = dir / L"empty.ini";
+	WriteH8TextFile(emptyIni, "[Constants]\n");
+	LoadH8Ini(emptyIni, "H8-06 reload empty ini");
+	std::filesystem::remove_all(dir, ec);
+	std::printf("PASS parity-h8-06-present-clear-key-indirect-callbacks\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH8AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -1827,6 +2071,10 @@ bool RunDx12ParityH8AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h8-05-commandlist-vm-fastpaths-locals-aborts") == 0) {
 		TestH805CommandListVmFastPathsLocalsAbortsParity(factory, device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h8-06-present-clear-key-indirect-callbacks") == 0) {
+		TestH806PresentClearKeyIndirectCallbacksParity(factory, device);
 		return true;
 	}
 	return false;
