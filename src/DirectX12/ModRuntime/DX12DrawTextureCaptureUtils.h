@@ -74,10 +74,12 @@ public:
 	static std::shared_ptr<const DX12TextureView> CaptureCursor(ID3D12Device *device, ID3D12GraphicsCommandList *list, bool color);
 	static std::shared_ptr<const DX12TextureView> ReadBackBuffer(
 		ID3D12Device *device, ID3D12GraphicsCommandList *list, UINT64 generation, bool copy,
-		DX12BackBufferSelect select = DX12BackBufferSelect::Active);
+		DX12BackBufferSelect select = DX12BackBufferSelect::Active,
+		const std::wstring *destinationName = nullptr);
 	static std::shared_ptr<const DX12TextureView> ReadOutputTarget(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 		const DX12OutputDescriptor &output, bool isDepth, bool copy, UINT64 generation,
-		std::optional<D3D12_RESOURCE_STATES> explicitBeforeState = std::nullopt);
+		std::optional<D3D12_RESOURCE_STATES> explicitBeforeState = std::nullopt,
+		const std::wstring *destinationName = nullptr);
 	static std::shared_ptr<const DX12TextureView> ReadDepthTargetReusable(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 		const DX12OutputDescriptor &output, const std::wstring &destinationName, UINT64 generation);
 };

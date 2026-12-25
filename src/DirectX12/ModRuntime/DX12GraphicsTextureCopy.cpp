@@ -511,6 +511,8 @@ std::shared_ptr<const DX12TextureView> DX12DrawTextureCaptureUtils::Copy(ID3D12D
 			(desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
 		if (srcDepth)
 			desc.Format = CopyDescDepthToTypeless(desc.Format);
+		else if (const DXGI_FORMAT typeless = DirectX::MakeTypeless(desc.Format); typeless != DXGI_FORMAT_UNKNOWN)
+			desc.Format = typeless;
 		DXGI_FORMAT srvFormat = srcDepth ? CopyDescDepthToSrvFormat(desc.Format) : source.desc.Format;
 		ApplyDestinationTextureOverrides(desc, srvFormat, destinationName);
 		D3D12_HEAP_PROPERTIES props{D3D12_HEAP_TYPE_DEFAULT};
@@ -849,7 +851,7 @@ std::shared_ptr<const DX12TextureView> DX12DrawTextureCaptureUtils::CaptureCurso
 
 std::shared_ptr<const DX12TextureView> DX12DrawTextureCaptureUtils::ReadBackBuffer(
 	ID3D12Device *device, ID3D12GraphicsCommandList *list, UINT64, bool copy,
-	DX12BackBufferSelect select)
+	DX12BackBufferSelect select, const std::wstring *destinationName)
 {
 	if (!device)
 		return {};
@@ -892,6 +894,8 @@ std::shared_ptr<const DX12TextureView> DX12DrawTextureCaptureUtils::ReadBackBuff
 	desc.Alignment = 0;
 	desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
 	desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+	DXGI_FORMAT copySrvFormat = desc.Format;
+	ApplyDestinationCopyOverrides(device, desc, copySrvFormat, destinationName);
 	D3D12_HEAP_PROPERTIES props{ D3D12_HEAP_TYPE_DEFAULT };
 	props.CreationNodeMask = props.VisibleNodeMask = 1;
 	Microsoft::WRL::ComPtr<ID3D12Resource> copyTex;
@@ -900,7 +904,9 @@ std::shared_ptr<const DX12TextureView> DX12DrawTextureCaptureUtils::ReadBackBuff
 			D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&copyTex))) ||
 		!DX12DrawTextureSrvViewUtils::CreateSrvHeap(device, heap.GetAddressOf()))
 		return {};
-	const auto view = DX12DefaultTextureSrv(desc);
+	auto view = DX12DefaultTextureSrv(desc);
+	if (copySrvFormat != DXGI_FORMAT_UNKNOWN)
+		view.Format = copySrvFormat;
 	device->CreateShaderResourceView(copyTex.Get(), &view, heap->GetCPUDescriptorHandleForHeapStart());
 	DX12RetainRecordedPipelineObject(list, state, backBuffer.Get());
 	DX12RetainRecordedPipelineObject(list, state, copyTex.Get());
@@ -913,14 +919,17 @@ std::shared_ptr<const DX12TextureView> DX12DrawTextureCaptureUtils::ReadBackBuff
 	std::vector<D3D12_RESOURCE_BARRIER> afterBarriers;
 	if (!(before & D3D12_RESOURCE_STATE_COPY_SOURCE))
 		afterBarriers.push_back(Transition(backBuffer.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_SOURCE, before));
-	afterBarriers.push_back(Transition(copyTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST, DX12ModTextureReadState));
+	const bool colorMsaa = desc.SampleDesc.Count > 1 && !(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+	const auto copyReadState = colorMsaa ? (DX12ModTextureReadState | D3D12_RESOURCE_STATE_RESOLVE_SOURCE) : DX12ModTextureReadState;
+	afterBarriers.push_back(Transition(copyTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST, copyReadState));
 	list->ResourceBarrier(static_cast<UINT>(afterBarriers.size()), afterBarriers.data());
 	return std::make_shared<DX12TextureView>(device, copyTex.Get(), view, heap.Get(), 0);
 }
 
 std::shared_ptr<const DX12TextureView> DX12DrawTextureCaptureUtils::ReadOutputTarget(
 	ID3D12Device *device, ID3D12GraphicsCommandList *list, const DX12OutputDescriptor &output,
-	bool isDepth, bool copy, UINT64, std::optional<D3D12_RESOURCE_STATES> explicitBeforeState)
+	bool isDepth, bool copy, UINT64, std::optional<D3D12_RESOURCE_STATES> explicitBeforeState,
+	const std::wstring *destinationName)
 {
 	if (!device || !output.tracked || !output.retainedResource)
 		return {};
@@ -977,6 +986,8 @@ std::shared_ptr<const DX12TextureView> DX12DrawTextureCaptureUtils::ReadOutputTa
 		dstDesc.Flags = dstDesc.SampleDesc.Count == 1 ? D3D12_RESOURCE_FLAG_NONE :
 			(dstDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
 	}
+	DXGI_FORMAT copySrvFormat = viewFormat;
+	ApplyDestinationCopyOverrides(rawDevice, dstDesc, copySrvFormat, destinationName);
 	D3D12_HEAP_PROPERTIES props{ D3D12_HEAP_TYPE_DEFAULT };
 	props.CreationNodeMask = props.VisibleNodeMask = 1;
 	Microsoft::WRL::ComPtr<ID3D12Resource> copyTex;
@@ -985,7 +996,9 @@ std::shared_ptr<const DX12TextureView> DX12DrawTextureCaptureUtils::ReadOutputTa
 			D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&copyTex))) ||
 		!DX12DrawTextureSrvViewUtils::CreateSrvHeap(rawDevice, heap.GetAddressOf()))
 		return {};
-	const auto view = makeSrv(dstDesc);
+	auto view = makeSrv(dstDesc);
+	if (copySrvFormat != DXGI_FORMAT_UNKNOWN)
+		view.Format = copySrvFormat;
 	rawDevice->CreateShaderResourceView(copyTex.Get(), &view, heap->GetCPUDescriptorHandleForHeapStart());
 	DX12RetainRecordedPipelineObject(list, state, sourceRes);
 	DX12RetainRecordedPipelineObject(list, state, copyTex.Get());
@@ -998,7 +1011,9 @@ std::shared_ptr<const DX12TextureView> DX12DrawTextureCaptureUtils::ReadOutputTa
 	std::vector<D3D12_RESOURCE_BARRIER> afterBarriers;
 	if (!(before & D3D12_RESOURCE_STATE_COPY_SOURCE))
 		afterBarriers.push_back(Transition(sourceRes, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_SOURCE, before));
-	afterBarriers.push_back(Transition(copyTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST, DX12ModTextureReadState));
+	const bool colorMsaa = !isDepth && dstDesc.SampleDesc.Count > 1 && !(dstDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+	const auto copyReadState = colorMsaa ? (DX12ModTextureReadState | D3D12_RESOURCE_STATE_RESOLVE_SOURCE) : DX12ModTextureReadState;
+	afterBarriers.push_back(Transition(copyTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST, copyReadState));
 	list->ResourceBarrier(static_cast<UINT>(afterBarriers.size()), afterBarriers.data());
 	return std::make_shared<DX12TextureView>(rawDevice, copyTex.Get(), view, heap.Get(), 0);
 }
@@ -1011,7 +1026,7 @@ std::shared_ptr<const DX12TextureView> DX12DrawTextureCaptureUtils::ReadDepthTar
 		return {};
 	auto *state = DX12CommandListRuntime::GetStatePtrFast(list);
 	if (!state)
-		return ReadOutputTarget(device, list, output, true, true, generation);
+		return ReadOutputTarget(device, list, output, true, true, generation, std::nullopt, &destinationName);
 	ID3D12Resource *sourceRes = output.retainedResource.get();
 	const std::wstring destKey = Bunny::IniDocumentText::ToLower(destinationName);
 	if (state->depthSnapshot.source == sourceRes &&
@@ -1032,7 +1047,7 @@ std::shared_ptr<const DX12TextureView> DX12DrawTextureCaptureUtils::ReadDepthTar
 			return state->depthSnapshot.view;
 		}
 	}
-	auto view = ReadOutputTarget(device, list, output, true, true, generation);
+	auto view = ReadOutputTarget(device, list, output, true, true, generation, std::nullopt, &destinationName);
 	if (view) {
 		state->depthSnapshot.source = sourceRes;
 		state->depthSnapshot.destination = destKey;

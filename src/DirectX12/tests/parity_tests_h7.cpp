@@ -7449,9 +7449,9 @@ void TestH712DumpOptionsAndPoolSelectSlotParity(ID3D12Device *device)
 				foundFifo200 = true;
 			if (lower.find(L"poolbufring[-1]") != std::wstring::npos && hasA)
 				foundRingNeg1 = true;
-			if (lower.find(L"poolbufring[0]") != std::wstring::npos && hasA)
+			if (lower.find(L"poolbufring[3]") != std::wstring::npos && hasA)
 				foundRingWrapA = true;
-			if (lower.find(L"poolbufring[1]") != std::wstring::npos && hasB)
+			if (lower.find(L"poolbufring[0]") != std::wstring::npos && hasB)
 				foundRingWrapB = true;
 		} else if (lower.ends_with(L".dds")) {
 			if (lower.find(L"pooltexfifo[50]") != std::wstring::npos && entry.file_size() >= 128)

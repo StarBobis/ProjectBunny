@@ -2875,8 +2875,34 @@ bool DX12EnsureNamedRenderTargetView(ID3D12Device *device, const std::wstring &n
 		return false;
 
 	const auto rtvCpu = rtvHeap->GetCPUDescriptorHandleForHeapStart();
-	device->CreateRenderTargetView(texture.Get(), nullptr, rtvCpu);
+	const DXGI_FORMAT typedFmt = ResolveTypedRtvFormat(desc.Format);
+	if (typedFmt != desc.Format && typedFmt != DXGI_FORMAT_UNKNOWN) {
+		D3D12_RENDER_TARGET_VIEW_DESC rtvDesc{};
+		rtvDesc.Format = typedFmt;
+		if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D) {
+			rtvDesc.ViewDimension = desc.DepthOrArraySize > 1 ?
+				D3D12_RTV_DIMENSION_TEXTURE1DARRAY : D3D12_RTV_DIMENSION_TEXTURE1D;
+			if (rtvDesc.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE1DARRAY)
+				rtvDesc.Texture1DArray.ArraySize = desc.DepthOrArraySize;
+		} else if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
+			rtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE3D;
+			rtvDesc.Texture3D.WSize = desc.DepthOrArraySize;
+		} else {
+			rtvDesc.ViewDimension = desc.SampleDesc.Count > 1
+				? (desc.DepthOrArraySize > 1 ? D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY : D3D12_RTV_DIMENSION_TEXTURE2DMS)
+				: (desc.DepthOrArraySize > 1 ? D3D12_RTV_DIMENSION_TEXTURE2DARRAY : D3D12_RTV_DIMENSION_TEXTURE2D);
+			if (rtvDesc.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2DARRAY)
+				rtvDesc.Texture2DArray.ArraySize = desc.DepthOrArraySize;
+			else if (rtvDesc.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY)
+				rtvDesc.Texture2DMSArray.ArraySize = desc.DepthOrArraySize;
+		}
+		device->CreateRenderTargetView(texture.Get(), &rtvDesc, rtvCpu);
+	} else {
+		device->CreateRenderTargetView(texture.Get(), nullptr, rtvCpu);
+	}
 	auto srvDesc = DX12DefaultTextureSrv(desc);
+	if (DirectX::IsTypeless(srvDesc.Format) && typedFmt != DXGI_FORMAT_UNKNOWN && !DirectX::IsTypeless(typedFmt))
+		srvDesc.Format = typedFmt;
 	if (rtIsCube && desc.DepthOrArraySize >= 6u && (desc.DepthOrArraySize % 6u) == 0u) {
 		if (desc.DepthOrArraySize > 6u) {
 			srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY;

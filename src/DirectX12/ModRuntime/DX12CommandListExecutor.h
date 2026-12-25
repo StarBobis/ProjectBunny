@@ -85,7 +85,8 @@ bool DX12ResolveGeneralPoolSlotName(const Bunny::TexturePoolOperand &operand, co
 bool DX12ResolveGeneralPoolRangeNames(const Bunny::TexturePoolOperand &operand, const std::wstring &iniNamespace,
 	MigotoCommandVmUtils::State &vm, UINT64 generation, bool write,
 	std::vector<std::wstring> &outSlotResourceNames,
-	std::vector<std::shared_ptr<Bunny::CommandFrameLimit>> *outSlotLimits = nullptr);
+	std::vector<std::shared_ptr<Bunny::CommandFrameLimit>> *outSlotLimits = nullptr,
+	std::vector<size_t> *outPhysicalSlots = nullptr);
 
 bool DX12ResolveFilePoolSingleForDump(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	const DX12CustomComputeSession *session, const Bunny::TexturePoolOperand &operand,
@@ -6018,7 +6019,8 @@ public:
 	}
 
 	bool ReadGraphicsTexture(const Bunny::CommandListTarget &target, std::shared_ptr<const DX12TextureView> &view,
-		bool copySpecial = false, const std::wstring &iniNamespace = {})
+		bool copySpecial = false, const std::wstring &iniNamespace = {},
+		const std::wstring *destinationName = nullptr)
 	{
 		Bunny::CommandListTarget resolved = target;
 		if (resolved.IsDynamicSlot()) {
@@ -6040,7 +6042,7 @@ public:
 		}
 		if (resolved.kind == Bunny::CommandListTargetKind::BackBuffer) {
 			view = DX12DrawTextureCaptureUtils::ReadBackBuffer(mDevice, mCommandList, mReloadGeneration, copySpecial,
-				static_cast<DX12BackBufferSelect>(resolved.slot));
+				static_cast<DX12BackBufferSelect>(resolved.slot), destinationName);
 			return static_cast<bool>(view);
 		}
 		if (resolved.kind == Bunny::CommandListTargetKind::This) {
@@ -6053,7 +6055,7 @@ public:
 				Bunny::CommandListTarget aliasTarget;
 				if (Bunny::MigotoCommandListParser::ParseTarget(targetAlias, &aliasTarget, true, false) &&
 					aliasTarget.kind != Bunny::CommandListTargetKind::This)
-					return ReadGraphicsTexture(aliasTarget, view, copySpecial, iniNamespace);
+					return ReadGraphicsTexture(aliasTarget, view, copySpecial, iniNamespace, destinationName);
 			}
 			if (!retained || retained->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
 				return false;
@@ -6069,7 +6071,7 @@ public:
 			const std::optional<D3D12_RESOURCE_STATES> beforeOpt = thisInfo.hasFallbackState ?
 				std::optional<D3D12_RESOURCE_STATES>(thisInfo.fallbackState) : std::nullopt;
 			view = DX12DrawTextureCaptureUtils::ReadOutputTarget(
-				mDevice, mCommandList, synth, isDepth, copySpecial, mReloadGeneration, beforeOpt);
+				mDevice, mCommandList, synth, isDepth, copySpecial, mReloadGeneration, beforeOpt, destinationName);
 			return static_cast<bool>(view);
 		}
 		if (resolved.kind == Bunny::CommandListTargetKind::RenderTarget ||
@@ -6080,7 +6082,7 @@ public:
 			const size_t idx = isDepth ? D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT : static_cast<size_t>(resolved.slot);
 			if (!meta || idx >= meta->size() || !(*meta)[idx].tracked)
 				return false;
-			view = DX12DrawTextureCaptureUtils::ReadOutputTarget(mDevice, mCommandList, (*meta)[idx], isDepth, copySpecial, mReloadGeneration);
+			view = DX12DrawTextureCaptureUtils::ReadOutputTarget(mDevice, mCommandList, (*meta)[idx], isDepth, copySpecial, mReloadGeneration, std::nullopt, destinationName);
 			return static_cast<bool>(view);
 		}
 		if (resolved.kind == Bunny::CommandListTargetKind::UnorderedAccessView ||
@@ -6232,7 +6234,7 @@ public:
 			if (!isDepth && (*meta)[idx].descriptor.viewFormat)
 				srvDesc.Format = static_cast<DXGI_FORMAT>((*meta)[idx].descriptor.viewFormat);
 			view = std::make_shared<DX12TextureView>(mDevice, srcRes, srvDesc, nullptr, 0);
-		} else if (!ReadGraphicsTexture(source->target, view, wantCopy && !isCopyDesc && specialTarget, action.iniNamespace)) {
+		} else if (!ReadGraphicsTexture(source->target, view, wantCopy && !isCopyDesc && specialTarget, action.iniNamespace, &action.resource)) {
 			// If a shader resource / UAV / this slot holds a buffer (not a texture), let ApplyResourceAssignment fall through to the buffer copy path.
 			if (source->target.kind == Bunny::CommandListTargetKind::This) {
 				Microsoft::WRL::ComPtr<ID3D12Resource> retained;
@@ -6691,7 +6693,7 @@ public:
 					} else {
 						std::shared_ptr<const DX12TextureView> v;
 						const bool specialCopy = srcTarget.kind != Bunny::CommandListTargetKind::ShaderResource;
-						if (ReadGraphicsTexture(srcTarget, v, action.sourceCopy && specialCopy && !isResolveMsaa, action.iniNamespace)) {
+						if (ReadGraphicsTexture(srcTarget, v, action.sourceCopy && specialCopy && !isResolveMsaa, action.iniNamespace, &dstSlotName)) {
 							const bool hadBoundSource = v && v->resource;
 							if (hadBoundSource && (action.sourceCopy || isCopyDesc || isResolveMsaa)) {
 								const auto op = isCopyDesc ? DX12GraphicsTextureSource::Operation::CopyDesc :
@@ -6843,7 +6845,54 @@ public:
 				if (!mComputeSession)
 					mComputeSession = std::make_unique<DX12CustomComputeSession>();
 				bool copied = false;
-				if (copyThis) {
+				if (explicitRef && !explicitCopy && !isCopyDesc && !palette && !copyNamed && !recording && hasTarget && validSlot) {
+					DX12ComputeBufferSnapshot refSnap{};
+					const D3D12_VERTEX_BUFFER_VIEW *vbPtr = nullptr;
+					const D3D12_INDEX_BUFFER_VIEW *ibPtr = nullptr;
+					D3D12_VERTEX_BUFFER_VIEW thisAsVb{};
+					ID3D12Resource *boundAlloc = nullptr;
+					D3D12_RESOURCE_STATES boundState = D3D12_RESOURCE_STATE_GENERIC_READ;
+					Microsoft::WRL::ComPtr<ID3D12Resource> retainedThis;
+					if (copyThis) {
+						DX12ThisTargetInfo thisInfo{};
+						std::wstring alias;
+						if (ResolveCurrentThisInfo(retainedThis, thisInfo, alias) && retainedThis &&
+							retainedThis->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+							const auto desc = retainedThis->GetDesc();
+							const UINT64 avail = thisInfo.bufferOffset < desc.Width ? desc.Width - thisInfo.bufferOffset : 0;
+							const UINT64 sz = thisInfo.bufferBytes ? (std::min)(avail, thisInfo.bufferBytes) : avail;
+							if (sz > 0) {
+								thisAsVb = {
+									retainedThis->GetGPUVirtualAddress() + thisInfo.bufferOffset,
+									static_cast<UINT>((std::min)(sz, UINT64{ UINT_MAX })),
+									thisInfo.structureStride ? thisInfo.structureStride : 4u
+								};
+								vbPtr = &thisAsVb;
+								boundAlloc = retainedThis.Get();
+								boundState = thisInfo.hasFallbackState ? thisInfo.fallbackState : D3D12_RESOURCE_STATE_GENERIC_READ;
+							}
+						}
+					} else if (copyVertex) {
+						const auto *vertex = FindIaVertexSlot(mCurrentIaState, target.slot);
+						vbPtr = vertex ? &vertex->vertexView : nullptr;
+						if (!vbPtr && target.slot < D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT) {
+							const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(mCommandList);
+							if (runtime && runtime->ia.hasVertexBuffer[target.slot])
+								vbPtr = &runtime->ia.vertexBuffers[target.slot];
+						}
+					} else if (copyIndex) {
+						ibPtr = mCurrentIaState.hasIndexBuffer ? &mCurrentIaState.indexView : nullptr;
+						if (!ibPtr) {
+							const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(mCommandList);
+							if (runtime && runtime->ia.hasIndexBuffer && runtime->ia.indexBuffer.BufferLocation)
+								ibPtr = &runtime->ia.indexBuffer;
+						}
+					}
+					if (DX12ResolveBufferFullRef(mDevice, mCommandList, {}, target, false, false,
+							*mComputeSession, refSnap, vbPtr, ibPtr, boundAlloc, boundState, &mComputeResources)) {
+						copied = DX12StoreBufferRegionRef(mDevice, mCommandList, name, refSnap, *mComputeSession, &admission);
+					}
+				} else if (copyThis) {
 					Microsoft::WRL::ComPtr<ID3D12Resource> retained;
 					DX12ThisTargetInfo thisInfo{};
 					std::wstring alias;

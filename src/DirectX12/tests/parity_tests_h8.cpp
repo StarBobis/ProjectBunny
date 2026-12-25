@@ -2512,6 +2512,504 @@ void TestH807ShadersCustomShaderRegexDecompilerParity(IDXGIFactory4 *, ID3D12Dev
 	std::printf("PASS parity-h8-07-shaders-customshader-regex-decompiler\n");
 }
 
+void TestH808PoolsCopyRefClearDumpStoreParity(IDXGIFactory4 *, ID3D12Device *device)
+{
+	std::error_code ec;
+	const auto dir = std::filesystem::temp_directory_path() / L"projectbunny_h8_08_pools_copy_ref_clear_dump_store";
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	H8GpuContext ctx(device);
+	ctx.DumpDebugMessages();
+	ctx.debugErrorCount = 0;
+
+	// Compile shaders:
+	// 1. Green solid PS (for copy o0 / copy_desc o0 / dump GPU copy / MSAA source)
+	// 2. Texture sample PS (for reading back PoolMixed[0], PoolMsaaDst[0], ResourceTypelessColor, ResourceCopyO0Uav)
+	// 3. Compute shader copying 4 floats from ByteAddressBuffer t0 -> RWByteAddressBuffer u0 (tests live ref vb0 & PoolMixed[1])
+	// 4. Compute shader reading uint4 from Texture2D<uint4> t0 -> RWByteAddressBuffer u0 (tests uint UAV clear on RT+UAV texture)
+	const auto vsBlob = CompileH8Shader(
+		"float4 main(uint vid : SV_VertexID) : SV_Position {\n"
+		"  float2 p[3] = { float2(-1, -1), float2(-1, 3), float2(3, -1) };\n"
+		"  return float4(p[vid], 0, 1);\n"
+		"}\n", "main", "vs_5_0");
+	const auto psGreenBlob = CompileH8Shader(
+		"float4 main() : SV_Target { return float4(0.0, 1.0, 0.0, 1.0); }\n",
+		"main", "ps_5_0");
+	const auto psMagentaBlob = CompileH8Shader(
+		"float4 main() : SV_Target { return float4(1.0, 0.0, 1.0, 1.0); }\n",
+		"main", "ps_5_0");
+	const auto psSampleBlob = CompileH8Shader(
+		"Texture2D<float4> tex0 : register(t0);\n"
+		"float4 main(float4 pos : SV_Position) : SV_Target {\n"
+		"  return tex0.Load(int3(0, 0, 0));\n"
+		"}\n", "main", "ps_5_0");
+
+	WriteH8TextFile(dir / L"h808_copy_buf_cs.hlsl",
+		"ByteAddressBuffer srcBuf : register(t0);\n"
+		"RWByteAddressBuffer dstBuf : register(u0);\n"
+		"[numthreads(1,1,1)]\n"
+		"void main() {\n"
+		"  uint4 v = srcBuf.Load4(0);\n"
+		"  dstBuf.Store4(0, v);\n"
+		"}\n");
+	WriteH8TextFile(dir / L"h808_read_uint_tex_cs.hlsl",
+		"Texture2D<uint4> srcTex : register(t0);\n"
+		"RWByteAddressBuffer dstBuf : register(u0);\n"
+		"[numthreads(1,1,1)]\n"
+		"void main() {\n"
+		"  uint4 v = srcTex.Load(int3(0, 0, 0));\n"
+		"  dstBuf.Store4(0, v);\n"
+		"}\n");
+
+	// Root signature with 1 SRV descriptor table at t0.
+	D3D12_DESCRIPTOR_RANGE srvRange{};
+	srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+	srvRange.NumDescriptors = 1;
+	srvRange.BaseShaderRegister = 0;
+	D3D12_ROOT_PARAMETER rp{};
+	rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	rp.DescriptorTable.NumDescriptorRanges = 1;
+	rp.DescriptorTable.pDescriptorRanges = &srvRange;
+	rp.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+	D3D12_ROOT_SIGNATURE_DESC rsd{};
+	rsd.NumParameters = 1;
+	rsd.pParameters = &rp;
+	ComPtr<ID3DBlob> rsBlob, rsErr;
+	H8CheckHr(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, &rsErr), "H8-08 serialize RS");
+	ComPtr<ID3D12RootSignature> rs;
+	H8CheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(), IID_PPV_ARGS(&rs)),
+		"H8-08 create RS");
+
+	auto makePso = [&](ID3DBlob *ps, UINT sampleCount) {
+		D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+		pd.pRootSignature = rs.Get();
+		pd.VS = { vsBlob->GetBufferPointer(), vsBlob->GetBufferSize() };
+		pd.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
+		pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+		pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+		pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+		pd.SampleMask = UINT_MAX;
+		pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+		pd.NumRenderTargets = 1;
+		pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+		pd.SampleDesc.Count = sampleCount;
+		ComPtr<ID3D12PipelineState> pso;
+		H8CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso)), "H8-08 create PSO");
+		return pso;
+	};
+	const auto psoGreen = makePso(psGreenBlob.Get(), 1);
+	const auto psoMsaaMagenta = makePso(psMagentaBlob.Get(), 4);
+	const auto psoSample = makePso(psSampleBlob.Get(), 1);
+
+	DX12PsoShaderInfo infoGreen{}, infoMsaa{}, infoSample{};
+	H8Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(psoGreen.Get()), &infoGreen) && infoGreen.ps,
+		"H8-08 green PS hash");
+	H8Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(psoMsaaMagenta.Get()), &infoMsaa) && infoMsaa.ps,
+		"H8-08 msaa PS hash");
+	H8Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(psoSample.Get()), &infoSample) && infoSample.ps,
+		"H8-08 sample PS hash");
+
+	auto hex64 = [](uint64_t h) {
+		char buf[32]{};
+		std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(h));
+		return std::string(buf);
+	};
+
+	// Load INI BEFORE uploading/transitioning redTex so DX12 barrier state tracking is active (matching startup-with-mods).
+	const auto iniPath = dir / L"d3dx.ini";
+	{
+		std::ostringstream ini;
+		ini << "[Hunting]\nhunting = 1\n"
+			<< "[Constants]\n"
+			<< "global $mode = 0\n"
+			<< "global $v0 = 0\n"
+			<< "global $v1 = 0\n"
+			<< "global $u0 = 0\n"
+			<< "global $u1 = 0\n"
+			<< "global $u2 = 0\n"
+			<< "global $u3 = 0\n"
+			<< "[PoolMixed]\npool_size = 4\npool_index_type = ring\n"
+			<< "[PoolMsaaSrc]\npool_size = 2\npool_index_type = ring\n"
+			<< "[PoolMsaaDst]\npool_size = 2\npool_index_type = ring\n"
+			<< "[ResourceDescCopy]\n"
+			<< "[ResourceCopyO0Uav]\nbind_flags = unordered_access\n"
+			<< "[ResourceLiveVbRef]\n"
+			<< "[ResourceOutBuf]\ntype = RWByteAddressBuffer\nstride = 4\narray = 4\n"
+			<< "[ResourceTypelessDepth]\ntype = Texture2D\nwidth = 4\nheight = 4\nformat = R32_TYPELESS\nbind_flags = depth_stencil shader_resource\n"
+			<< "[ResourceTypelessColor]\ntype = Texture2D\nwidth = 4\nheight = 4\nformat = R8G8B8A8_TYPELESS\nbind_flags = render_target shader_resource\n"
+			<< "[ResourceRtUavTex]\ntype = Texture2D\nwidth = 4\nheight = 4\nformat = R32G32B32A32_UINT\nbind_flags = render_target unordered_access shader_resource\n"
+			<< "[CustomShaderCopyBuf]\n"
+			<< "cs = h808_copy_buf_cs.hlsl\n"
+			<< "cs-u0 = ResourceOutBuf\n"
+			<< "dispatch = 1, 1, 1\n"
+			<< "[CustomShaderReadUintTex]\n"
+			<< "cs = h808_read_uint_tex_cs.hlsl\n"
+			<< "cs-t0 = ResourceRtUavTex\n"
+			<< "cs-u0 = ResourceOutBuf\n"
+			<< "dispatch = 1, 1, 1\n"
+			<< "[ShaderOverrideGreen]\n"
+			<< "hash = " << hex64(infoGreen.ps) << "\n"
+			<< "post ResourceDescCopy = copy_desc o0\n"
+			<< "post ResourceCopyO0Uav = copy o0\n"
+			<< "post ResourceLiveVbRef = ref vb0\n"
+			<< "post PoolMixed[0] = copy ps-t0\n"
+			<< "post PoolMixed[1] = copy vb0\n"
+			<< "post dump = dds ResourceCopyO0Uav\n"
+			<< "post clear = ResourceTypelessDepth depth 0.5\n"
+			<< "post clear = ResourceTypelessColor 0.25 0.5 0.75 1.0\n"
+			<< "post clear = ResourceRtUavTex int 7 13 29 41\n"
+			<< "[ShaderOverrideMsaa]\n"
+			<< "hash = " << hex64(infoMsaa.ps) << "\n"
+			<< "post PoolMsaaSrc[0] = copy o0\n"
+			<< "post PoolMsaaDst[0:0] = resolve_msaa PoolMsaaSrc[0:0]\n"
+			<< "[ShaderOverrideSample]\n"
+			<< "hash = " << hex64(infoSample.ps) << "\n"
+			<< "if $mode == 1\n"
+			<< "  ps-t0 = PoolMixed[0]\n"
+			<< "else if $mode == 2\n"
+			<< "  ps-t0 = PoolMsaaDst[0]\n"
+			<< "else if $mode == 3\n"
+			<< "  ps-t0 = ResourceTypelessColor\n"
+			<< "else if $mode == 4\n"
+			<< "  ps-t0 = ResourceCopyO0Uav\n"
+			<< "else if $mode == 5\n"
+			<< "  cs-t0 = ResourceLiveVbRef\n"
+			<< "  run = CustomShaderCopyBuf\n"
+			<< "else if $mode == 6\n"
+			<< "  cs-t0 = PoolMixed[1]\n"
+			<< "  run = CustomShaderCopyBuf\n"
+			<< "else if $mode == 7\n"
+			<< "  run = CustomShaderReadUintTex\n"
+			<< "else if $mode == 8\n"
+			<< "  store = $v0, ResourceOutBuf, 0\n"
+			<< "  store = $v1, ResourceOutBuf, 1\n"
+			<< "  store = $u0, ResourceOutBuf, 0\n"
+			<< "  store = $u1, ResourceOutBuf, 1\n"
+			<< "  store = $u2, ResourceOutBuf, 2\n"
+			<< "  store = $u3, ResourceOutBuf, 3\n"
+			<< "endif\n";
+		WriteH8TextFile(iniPath, ini.str());
+	}
+	LoadH8Ini(iniPath, "H8-08 load ini");
+	DX12HotPathState::Update();
+
+	// Create 4x4 single-sample RT, 4x4 4x-MSAA RT, 4x4 red SRV texture, and 512-byte upload VB (we bind offset 256!).
+	const auto rt1x = CreateH8Texture2D(ctx.wrappedDevice.Get(), 4, 4, DXGI_FORMAT_R8G8B8A8_UNORM,
+		D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+	D3D12_HEAP_PROPERTIES defaultHeap{};
+	defaultHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
+	D3D12_RESOURCE_DESC msaaDesc{};
+	msaaDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+	msaaDesc.Width = 4;
+	msaaDesc.Height = 4;
+	msaaDesc.DepthOrArraySize = 1;
+	msaaDesc.MipLevels = 1;
+	msaaDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	msaaDesc.SampleDesc.Count = 4;
+	msaaDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+	ComPtr<ID3D12Resource> rt4x;
+	H8CheckHr(ctx.wrappedDevice->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &msaaDesc,
+		D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&rt4x)), "H8-08 create 4x MSAA RT");
+
+	const auto redTex = CreateH8Texture2D(ctx.wrappedDevice.Get(), 4, 4, DXGI_FORMAT_R8G8B8A8_UNORM,
+		D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+	D3D12_HEAP_PROPERTIES uploadHeap{};
+	uploadHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
+	D3D12_RESOURCE_DESC upDesc{};
+	upDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+	upDesc.Width = 1024;
+	upDesc.Height = 1;
+	upDesc.DepthOrArraySize = 1;
+	upDesc.MipLevels = 1;
+	upDesc.SampleDesc.Count = 1;
+	upDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+	ComPtr<ID3D12Resource> redUpload;
+	H8CheckHr(ctx.wrappedDevice->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &upDesc,
+		D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&redUpload)), "H8-08 create red upload");
+	{
+		uint8_t *mapped = nullptr;
+		H8CheckHr(redUpload->Map(0, nullptr, reinterpret_cast<void **>(&mapped)), "H8-08 map red upload");
+		for (UINT row = 0; row < 4; ++row) {
+			for (UINT col = 0; col < 4; ++col) {
+				uint8_t *p = mapped + row * 256 + col * 4;
+				p[0] = 255; p[1] = 0; p[2] = 0; p[3] = 255;
+			}
+		}
+		redUpload->Unmap(0, nullptr);
+	}
+	ctx.Reset();
+	D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+	dstLoc.pResource = redTex.Get();
+	dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+	D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+	srcLoc.pResource = redUpload.Get();
+	srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+	srcLoc.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, 4, 4, 1, 256 };
+	ctx.list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+	D3D12_RESOURCE_BARRIER toSrv{};
+	toSrv.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+	toSrv.Transition.pResource = redTex.Get();
+	toSrv.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+	toSrv.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+	toSrv.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+	ctx.list->ResourceBarrier(1, &toSrv);
+	ctx.ExecuteAndWait();
+
+	// Create 512-byte upload VB: offset 0 = sentinel (1,2,3,4), offset 256 = (11,22,33,44).
+	ComPtr<ID3D12Resource> vbRes;
+	H8CheckHr(ctx.wrappedDevice->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &upDesc,
+		D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&vbRes)), "H8-08 create VB");
+	auto writeVbPayload = [&](float a, float b, float c, float d) {
+		float *mapped = nullptr;
+		H8CheckHr(vbRes->Map(0, nullptr, reinterpret_cast<void **>(&mapped)), "H8-08 map VB");
+		mapped[0] = 1.0f; mapped[1] = 2.0f; mapped[2] = 3.0f; mapped[3] = 4.0f;
+		float *at256 = reinterpret_cast<float *>(reinterpret_cast<uint8_t *>(mapped) + 256);
+		at256[0] = a; at256[1] = b; at256[2] = c; at256[3] = d;
+		vbRes->Unmap(0, nullptr);
+	};
+	writeVbPayload(11.0f, 22.0f, 33.0f, 44.0f);
+	D3D12_VERTEX_BUFFER_VIEW vbv{};
+	vbv.BufferLocation = vbRes->GetGPUVirtualAddress() + 256;
+	vbv.SizeInBytes = 16;
+	vbv.StrideInBytes = 16;
+
+	// Descriptor heaps
+	D3D12_DESCRIPTOR_HEAP_DESC rtvHd{};
+	rtvHd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+	rtvHd.NumDescriptors = 2;
+	ComPtr<ID3D12DescriptorHeap> rtvHeap;
+	H8CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHd, IID_PPV_ARGS(&rtvHeap)), "H8-08 RTV heap");
+	const UINT rtvStep = ctx.wrappedDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+	D3D12_CPU_DESCRIPTOR_HANDLE rtv1xH = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+	D3D12_CPU_DESCRIPTOR_HANDLE rtv4xH{ rtv1xH.ptr + rtvStep };
+	ctx.wrappedDevice->CreateRenderTargetView(rt1x.Get(), nullptr, rtv1xH);
+	ctx.wrappedDevice->CreateRenderTargetView(rt4x.Get(), nullptr, rtv4xH);
+
+	D3D12_DESCRIPTOR_HEAP_DESC srvHd{};
+	srvHd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+	srvHd.NumDescriptors = 1;
+	srvHd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+	ComPtr<ID3D12DescriptorHeap> srvHeap;
+	H8CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&srvHd, IID_PPV_ARGS(&srvHeap)), "H8-08 SRV heap");
+	ctx.wrappedDevice->CreateShaderResourceView(redTex.Get(), nullptr, srvHeap->GetCPUDescriptorHandleForHeapStart());
+
+	// Readback buffer for reading rt1x center pixel
+	D3D12_HEAP_PROPERTIES rbHeap{};
+	rbHeap.Type = D3D12_HEAP_TYPE_READBACK;
+	ComPtr<ID3D12Resource> rbBuf;
+	H8CheckHr(ctx.wrappedDevice->CreateCommittedResource(&rbHeap, D3D12_HEAP_FLAG_NONE, &upDesc,
+		D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rbBuf)), "H8-08 readback buf");
+
+	auto readRt1xPixel = [&]() -> std::array<uint8_t, 4> {
+		ctx.Reset();
+		D3D12_RESOURCE_BARRIER b{};
+		b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		b.Transition.pResource = rt1x.Get();
+		b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+		b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+		b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+		ctx.list->ResourceBarrier(1, &b);
+		D3D12_TEXTURE_COPY_LOCATION rbDst{};
+		rbDst.pResource = rbBuf.Get();
+		rbDst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+		rbDst.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, 4, 4, 1, 256 };
+		D3D12_TEXTURE_COPY_LOCATION rtSrc{};
+		rtSrc.pResource = rt1x.Get();
+		rtSrc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+		ctx.list->CopyTextureRegion(&rbDst, 0, 0, 0, &rtSrc, nullptr);
+		std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+		ctx.list->ResourceBarrier(1, &b);
+		ctx.ExecuteAndWait();
+		uint8_t *mapped = nullptr;
+		D3D12_RANGE rr{ 0, 16 };
+		H8CheckHr(rbBuf->Map(0, &rr, reinterpret_cast<void **>(&mapped)), "H8-08 map rb");
+		std::array<uint8_t, 4> px{ mapped[0], mapped[1], mapped[2], mapped[3] };
+		D3D12_RANGE wr{ 0, 0 };
+		rbBuf->Unmap(0, &wr);
+		return px;
+	};
+
+	const auto faDir = dir / L"FrameAnalysis-h8-08";
+	H8Require(DX12FrameAnalysisState::BeginAtDirectoryForAudit(faDir.c_str()), "H8-08 begin FA dir");
+	DX12FrameAnalysis::RequestCapture();
+	DX12FrameAnalysis::BeginCapture();
+	wchar_t faPathBuf[MAX_PATH]{};
+	UINT64 faSession = 0;
+	H8Require(DX12FrameAnalysisState::GetPath(faPathBuf, ARRAYSIZE(faPathBuf), &faSession), "H8-08 FA active");
+
+	D3D12_VIEWPORT vp{ 0.0f, 0.0f, 4.0f, 4.0f, 0.0f, 1.0f };
+	D3D12_RECT sc{ 0, 0, 4, 4 };
+	const float black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+	ID3D12DescriptorHeap *heaps[] = { srvHeap.Get() };
+
+	// Pass 1: Draw green into rt1x (triggers copy_desc o0, copy o0 with UAV override, ref vb0, PoolMixed[0/1],
+	// dump = dds ResourceCopyO0Uav, typeless DSV/RTV clear, and RT+UAV int clear) + draw 4x MSAA magenta (triggers resolve_msaa pool range).
+	ctx.Reset();
+	ctx.list->ClearRenderTargetView(rtv1xH, black, 0, nullptr);
+	ctx.list->OMSetRenderTargets(1, &rtv1xH, FALSE, nullptr);
+	ctx.list->RSSetViewports(1, &vp);
+	ctx.list->RSSetScissorRects(1, &sc);
+	ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	ctx.list->IASetVertexBuffers(0, 1, &vbv);
+	ctx.list->SetGraphicsRootSignature(rs.Get());
+	ctx.list->SetDescriptorHeaps(1, heaps);
+	ctx.list->SetGraphicsRootDescriptorTable(0, srvHeap->GetGPUDescriptorHandleForHeapStart());
+	ctx.list->SetPipelineState(psoGreen.Get());
+	ctx.list->DrawInstanced(3, 1, 0, 0);
+
+	ctx.list->ClearRenderTargetView(rtv4xH, black, 0, nullptr);
+	ctx.list->OMSetRenderTargets(1, &rtv4xH, FALSE, nullptr);
+	ctx.list->SetPipelineState(psoMsaaMagenta.Get());
+	ctx.list->DrawInstanced(3, 1, 0, 0);
+	ctx.ExecuteAndWait();
+	DX12ReadbackPublishReady();
+
+	DX12FrameAnalysis::EndCapture(faSession);
+	DX12FrameAnalysis::FinishCommandReadbacks(faDir.c_str(), faSession);
+	DX12FrameAnalysis::End(faSession);
+
+	// 1. Verify copy_desc o0 produced TYPELESS color backing & typed SRV, and copy o0 honored destination UAV bind_flags override!
+	{
+		std::shared_ptr<const DX12TextureView> descView, uavView;
+		H8Require(DX12DrawTextureCaptureUtils::ReadNamedView(
+				ctx.wrappedDevice.Get(), nullptr, nullptr, L"ResourceDescCopy", descView) == DX12NamedTextureResult::Resolved &&
+			descView && descView->resource, "H8-08 ResourceDescCopy view resolved");
+		H8Require(descView->resource->GetDesc().Format == DXGI_FORMAT_R8G8B8A8_TYPELESS,
+			"H8-08 copy_desc o0 created R8G8B8A8_TYPELESS backing texture");
+		H8Require(descView->desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM,
+			"H8-08 copy_desc o0 preserved typed R8G8B8A8_UNORM SRV format");
+
+		H8Require(DX12DrawTextureCaptureUtils::ReadNamedView(
+				ctx.wrappedDevice.Get(), nullptr, nullptr, L"ResourceCopyO0Uav", uavView) == DX12NamedTextureResult::Resolved &&
+			uavView && uavView->resource, "H8-08 ResourceCopyO0Uav view resolved");
+		H8Require((uavView->resource->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0,
+			"H8-08 copy o0 honored destination [ResourceCopyO0Uav] bind_flags = unordered_access");
+	}
+
+	// 2. Verify dump = dds ResourceCopyO0Uav dumped real GPU pixels (no no_immutable_texture_upload skip!).
+	{
+		bool foundGpuCopyDds = false;
+		bool sawImmutableSkip = false;
+		for (const auto &entry : std::filesystem::directory_iterator(faDir, ec)) {
+			if (!entry.is_regular_file())
+				continue;
+			const auto lower = Bunny::IniDocumentText::ToLower(entry.path().filename().wstring());
+			if (lower == L"log.jsonl" || lower == L"log.txt") {
+				std::ifstream f(entry.path());
+				std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+				if (text.find("no_immutable_texture_upload") != std::string::npos)
+					sawImmutableSkip = true;
+			} else if (lower.ends_with(L".dds") && lower.find(L"resourcecopyo0uav") != std::wstring::npos) {
+				std::ifstream f(entry.path(), std::ios::binary);
+				std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+				// Standard DDS header is 128 bytes (or 148 with DX10); green RGBA pixel (0,255,0,255) must appear in payload.
+				if (bytes.size() >= 128 + 16) {
+					const size_t dataOff = (bytes.size() >= 148 && bytes[84] == 'D' && bytes[85] == 'X' && bytes[86] == '1' && bytes[87] == '0') ? 148 : 128;
+					if (dataOff + 4 <= bytes.size() &&
+						bytes[dataOff + 0] == 0 && bytes[dataOff + 1] == 255 &&
+						bytes[dataOff + 2] == 0 && bytes[dataOff + 3] == 255)
+						foundGpuCopyDds = true;
+				}
+			}
+		}
+		H8Require(!sawImmutableSkip, "H8-08 dump = dds ResourceCopyO0Uav did NOT log no_immutable_texture_upload");
+		H8Require(foundGpuCopyDds, "H8-08 dump = dds ResourceCopyO0Uav wrote real green GPU-readback DDS pixels");
+	}
+
+	auto runSampleMode = [&](int mode) {
+		MigotoCommandVmUtils::SetGlobal(L"$mode", static_cast<double>(mode));
+		ctx.Reset();
+		ctx.list->ClearRenderTargetView(rtv1xH, black, 0, nullptr);
+		ctx.list->OMSetRenderTargets(1, &rtv1xH, FALSE, nullptr);
+		ctx.list->RSSetViewports(1, &vp);
+		ctx.list->RSSetScissorRects(1, &sc);
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->SetGraphicsRootSignature(rs.Get());
+		ctx.list->SetDescriptorHeaps(1, heaps);
+		ctx.list->SetGraphicsRootDescriptorTable(0, srvHeap->GetGPUDescriptorHandleForHeapStart());
+		ctx.list->SetPipelineState(psoSample.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.ExecuteAndWait();
+	};
+
+	// 3. Mode 1: General untyped PoolMixed[0] (texture) renders red (255,0,0,255).
+	runSampleMode(1);
+	const auto pxPoolTex = readRt1xPixel();
+	H8Require(pxPoolTex[0] == 255 && pxPoolTex[1] == 0 && pxPoolTex[2] == 0 && pxPoolTex[3] == 255,
+		"H8-08 unified general pool texture read PoolMixed[0] rendered red");
+
+	// 4. Mode 2: PoolMsaaDst[0:0] = resolve_msaa PoolMsaaSrc[0:0] resolved 4x MSAA magenta to 1x SRV.
+	runSampleMode(2);
+	const auto pxMsaaResolved = readRt1xPixel();
+	H8Require(pxMsaaResolved[0] == 255 && pxMsaaResolved[1] == 0 && pxMsaaResolved[2] == 255 && pxMsaaResolved[3] == 255,
+		"H8-08 pool range resolve_msaa resolved 4x MSAA magenta to single-sample PoolMsaaDst[0]");
+
+	// 5. Mode 3: clear = ResourceTypelessColor 0.25 0.5 0.75 1.0 cleared typeless RTV cleanly.
+	runSampleMode(3);
+	const auto pxTypelessClr = readRt1xPixel();
+	H8Require(std::abs(static_cast<int>(pxTypelessClr[0]) - 64) <= 2 &&
+		std::abs(static_cast<int>(pxTypelessClr[1]) - 128) <= 2 &&
+		std::abs(static_cast<int>(pxTypelessClr[2]) - 191) <= 2 &&
+		pxTypelessClr[3] == 255,
+		"H8-08 clear on R8G8B8A8_TYPELESS RTV produced ~(64,128,191,255)");
+
+	// 6. Mode 4: ResourceCopyO0Uav contains green (0,255,0,255).
+	runSampleMode(4);
+	const auto pxCopyO0 = readRt1xPixel();
+	H8Require(pxCopyO0[0] == 0 && pxCopyO0[1] == 255 && pxCopyO0[2] == 0 && pxCopyO0[3] == 255,
+		"H8-08 copy o0 with UAV bind_flags override retained green pixels");
+
+	// 7. Mode 5: ResourceLiveVbRef = ref vb0 reads live offset-256 VB data (11,22), AND mutating the VB in-place
+	// WITHOUT re-running `ref vb0` immediately reflects (91,92) — proving live zero-copy reference!
+	runSampleMode(5);
+	runSampleMode(8);
+	double v0 = MigotoCommandVmUtils::LookupVariable({}, L"$v0");
+	double v1 = MigotoCommandVmUtils::LookupVariable({}, L"$v1");
+	H8Require(std::fabs(v0 - 11.0) < 0.01 && std::fabs(v1 - 22.0) < 0.01,
+		"H8-08 ref vb0 read initial offset-256 payload (11, 22)");
+
+	writeVbPayload(91.0f, 92.0f, 93.0f, 94.0f);
+	runSampleMode(5);
+	runSampleMode(8);
+	v0 = MigotoCommandVmUtils::LookupVariable({}, L"$v0");
+	v1 = MigotoCommandVmUtils::LookupVariable({}, L"$v1");
+	H8Require(std::fabs(v0 - 91.0) < 0.01 && std::fabs(v1 - 92.0) < 0.01,
+		"H8-08 ref vb0 observed in-place VB mutation (91, 92) proving live zero-copy ref");
+
+	// 8. Mode 6: General untyped PoolMixed[1] (buffer copy of vb0 BEFORE mutation!) still holds (11,22).
+	runSampleMode(6);
+	runSampleMode(8);
+	v0 = MigotoCommandVmUtils::LookupVariable({}, L"$v0");
+	v1 = MigotoCommandVmUtils::LookupVariable({}, L"$v1");
+	H8Require(std::fabs(v0 - 11.0) < 0.01 && std::fabs(v1 - 22.0) < 0.01,
+		"H8-08 unified general pool buffer copy PoolMixed[1] preserved snapshot (11, 22)");
+
+	// 9. Mode 7: clear = ResourceRtUavTex int 7 13 29 41 used UAV uint clear on RT+UAV R32G32B32A32_UINT texture!
+	runSampleMode(7);
+	runSampleMode(8);
+	const double u0 = MigotoCommandVmUtils::LookupVariable({}, L"$u0");
+	const double u1 = MigotoCommandVmUtils::LookupVariable({}, L"$u1");
+	const double u2 = MigotoCommandVmUtils::LookupVariable({}, L"$u2");
+	const double u3 = MigotoCommandVmUtils::LookupVariable({}, L"$u3");
+	const auto asUint = [](double d) {
+		const float f = static_cast<float>(d);
+		return std::bit_cast<uint32_t>(f);
+	};
+	H8Require(asUint(u0) == 7u && asUint(u1) == 13u && asUint(u2) == 29u && asUint(u3) == 41u,
+		"H8-08 clear int on RT+UAV texture cleared exact uint4 (7, 13, 29, 41) via UAV");
+
+	ctx.DumpDebugMessages();
+	H8Require(ctx.debugErrorCount == 0, "H8-08 WARP test had 0 D3D12 Debug Layer errors");
+
+	const auto emptyIni = dir / L"empty.ini";
+	WriteH8TextFile(emptyIni, "[Constants]\n");
+	LoadH8Ini(emptyIni, "H8-08 reload empty ini");
+	DX12HotPathState::Update();
+	std::filesystem::remove_all(dir, ec);
+	std::printf("PASS parity-h8-08-pools-copy-ref-clear-dump-store\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH8AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -2542,6 +3040,10 @@ bool RunDx12ParityH8AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h8-07-shaders-customshader-regex-decompiler") == 0) {
 		TestH807ShadersCustomShaderRegexDecompilerParity(factory, device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h8-08-pools-copy-ref-clear-dump-store") == 0) {
+		TestH808PoolsCopyRefClearDumpStoreParity(factory, device);
 		return true;
 	}
 	return false;
