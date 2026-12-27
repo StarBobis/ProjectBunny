@@ -2163,8 +2163,9 @@ public:
 						bool isIb, isVb, isStageSlot, isResource, isOutputOrSpecial, isCbv, isUav, isSrv;
 						uint32_t bareSlot = 0;
 						SrvStage bareStage = SrvStage::Unknown;
-						if (ValidateGenericTargetName(lowerBare, isIb, isVb, isStageSlot, isResource, isOutputOrSpecial, bareSlot, bareStage, isCbv, isUav, isSrv)) {
-							if (isResource && mode == Mode::Validate && context.requireDeclaredVariables && context.resourceDeclared &&
+						if ((!dynSlot && lowerBare == L"null") ||
+							ValidateGenericTargetName(lowerBare, isIb, isVb, isStageSlot, isResource, isOutputOrSpecial, bareSlot, bareStage, isCbv, isUav, isSrv)) {
+							if (lowerBare != L"null" && isResource && mode == Mode::Validate && context.requireDeclaredVariables && context.resourceDeclared &&
 								!context.resourceDeclared(context.resourceContext, name, context.iniNamespace, false)) {
 								ok = false;
 								return 0.0f;

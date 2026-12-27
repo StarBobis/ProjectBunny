@@ -814,12 +814,32 @@ public:
 		};
 		mVm.textureFilter = [](void *context, MigotoCommandVmUtils::SrvStage stage, unsigned slot, bool candidateOnly) {
 			auto *executor = static_cast<DX12CommandListExecutor *>(context);
-			executor->BlockIndependentCache();
-			return executor->ReadTextureFilter(stage, slot, candidateOnly);
+			const float result = executor->ReadTextureFilter(stage, slot, candidateOnly);
+			if (!candidateOnly && executor->mAllowNullIdentityInCurrentExpr &&
+				(stage == MigotoCommandVmUtils::SrvStage::Pixel ||
+				 stage == MigotoCommandVmUtils::SrvStage::Vertex ||
+				 stage == MigotoCommandVmUtils::SrvStage::Hull ||
+				 stage == MigotoCommandVmUtils::SrvStage::Domain ||
+				 stage == MigotoCommandVmUtils::SrvStage::Geometry)) {
+				const Bunny::CommandListTarget target{Bunny::CommandListTargetKind::ShaderResource, stage, slot};
+				if (!executor->HasInDrawGraphicsSrvOverride(target)) {
+					executor->RecordIndependentSrvProp(stage, slot, migoto::ResourceProperty::Identity,
+						migoto::EqualFloatBits(result, -0.0f) ? 0.0f : 1.0f);
+				}
+			} else {
+				executor->BlockIndependentCache();
+			}
+			return result;
 		};
 		mVm.targetTextureFilter = [](void *context, std::wstring_view targetName, std::wstring_view iniNamespace, bool candidateOnly) {
 			auto *executor = static_cast<DX12CommandListExecutor *>(context);
-			executor->BlockIndependentCache();
+			const bool allowOutputNull = !candidateOnly && executor->mAllowNullIdentityInCurrentExpr &&
+				(MigotoCommandVmUtils::EqualsAsciiI(targetName, L"null") ||
+				 (targetName.size() == 2 && MigotoCommandVmUtils::LowerAsciiFast(targetName[0]) == L'o' &&
+				  (MigotoCommandVmUtils::LowerAsciiFast(targetName[1]) == L'd' ||
+				   (targetName[1] >= L'0' && targetName[1] <= L'7'))));
+			if (!allowOutputNull)
+				executor->BlockIndependentCache();
 			return executor->ReadTargetTextureFilter(targetName, iniNamespace, candidateOnly);
 		};
 		mVm.targetPoolIndex = [](const void *context, std::wstring_view targetName, std::wstring_view iniNamespace) {
@@ -981,6 +1001,7 @@ public:
 		struct GlobalCopyWrite {
 			size_t dstSlot = 0;
 			size_t srcSlot = 0;
+			double copiedValue = 0.0;
 		};
 		struct IniParamRead {
 			unsigned offset = 0;
@@ -1000,6 +1021,7 @@ public:
 		bool readOutputMetadata = false;
 		bool blocked = false;
 		int blockLine = 0;
+		std::wstring blockDetail;
 	};
 
 	void EnableIndependentCacheDepRecording()
@@ -1015,7 +1037,7 @@ public:
 
 	bool IndependentCacheBlocked() const
 	{
-		return mIndependentCacheDeps.blocked || mComputeSession != nullptr;
+		return mIndependentCacheDeps.blocked || mComputeSession != nullptr || !mSavedCallerSrvSlots.empty();
 	}
 
 	const IndependentCacheDeps &GetIndependentCacheDeps() const
@@ -1023,11 +1045,13 @@ public:
 		return mIndependentCacheDeps;
 	}
 
-	void BlockIndependentCache(int line = __builtin_LINE()) const
+	void BlockIndependentCache(int line = __builtin_LINE(), std::wstring_view detail = {}) const
 	{
 		if (mRecordIndependentCacheDeps && !mIndependentCacheDeps.blocked) {
 			mIndependentCacheDeps.blocked = true;
 			mIndependentCacheDeps.blockLine = line;
+			if (!detail.empty())
+				mIndependentCacheDeps.blockDetail.assign(detail);
 		}
 	}
 
@@ -1071,16 +1095,40 @@ public:
 		mIndependentCacheDeps.readGlobals.push_back({ slot, value });
 	}
 
+	void DemoteGlobalCopiesReadingSlot(size_t srcSlot)
+	{
+		bool demotedAny = false;
+		double readVal = 0.0;
+		for (size_t i = mIndependentCacheDeps.writtenGlobalCopies.size(); i-- > 0;) {
+			const auto gc = mIndependentCacheDeps.writtenGlobalCopies[i];
+			if (gc.srcSlot != srcSlot)
+				continue;
+			mIndependentCacheDeps.writtenGlobalCopies.erase(
+				mIndependentCacheDeps.writtenGlobalCopies.begin() + static_cast<std::ptrdiff_t>(i));
+			demotedAny = true;
+			readVal = gc.copiedValue;
+			bool foundWrite = false;
+			for (auto &w : mIndependentCacheDeps.writtenGlobals) {
+				if (w.slot == gc.dstSlot) {
+					w.value = gc.copiedValue;
+					foundWrite = true;
+					break;
+				}
+			}
+			if (!foundWrite)
+				mIndependentCacheDeps.writtenGlobals.push_back({ gc.dstSlot, gc.copiedValue });
+		}
+		if (demotedAny)
+			RecordIndependentGlobalReadSlot(srcSlot, readVal);
+	}
+
 	void RecordIndependentGlobalWriteSlot(size_t slot, double value)
 	{
 		if (!mRecordIndependentCacheDeps || mIndependentCacheDeps.blocked)
 			return;
-		for (const auto &gc : mIndependentCacheDeps.writtenGlobalCopies) {
-			if (gc.srcSlot == slot) {
-				BlockIndependentCache(__LINE__);
-				return;
-			}
-		}
+		DemoteGlobalCopiesReadingSlot(slot);
+		if (mIndependentCacheDeps.blocked)
+			return;
 		std::erase(mIndependentCacheDeps.writtenTimeGlobalSlots, slot);
 		std::erase_if(mIndependentCacheDeps.writtenGlobalCopies, [slot](const auto &gc) { return gc.dstSlot == slot; });
 		for (auto &w : mIndependentCacheDeps.writtenGlobals) {
@@ -1096,12 +1144,9 @@ public:
 	{
 		if (!mRecordIndependentCacheDeps || mIndependentCacheDeps.blocked)
 			return;
-		for (const auto &gc : mIndependentCacheDeps.writtenGlobalCopies) {
-			if (gc.srcSlot == slot) {
-				BlockIndependentCache(__LINE__);
-				return;
-			}
-		}
+		DemoteGlobalCopiesReadingSlot(slot);
+		if (mIndependentCacheDeps.blocked)
+			return;
 		std::erase_if(mIndependentCacheDeps.writtenGlobals, [slot](const auto &w) { return w.slot == slot; });
 		std::erase_if(mIndependentCacheDeps.writtenGlobalCopies, [slot](const auto &gc) { return gc.dstSlot == slot; });
 		for (const size_t ts : mIndependentCacheDeps.writtenTimeGlobalSlots) {
@@ -1111,27 +1156,25 @@ public:
 		mIndependentCacheDeps.writtenTimeGlobalSlots.push_back(slot);
 	}
 
-	void RecordIndependentGlobalCopyWrite(size_t dstSlot, size_t srcSlot)
+	void RecordIndependentGlobalCopyWrite(size_t dstSlot, size_t srcSlot, double copiedValue)
 	{
 		if (!mRecordIndependentCacheDeps || mIndependentCacheDeps.blocked)
 			return;
 		if (dstSlot == srcSlot)
 			return;
-		for (const auto &gc : mIndependentCacheDeps.writtenGlobalCopies) {
-			if (gc.srcSlot == dstSlot) {
-				BlockIndependentCache(__LINE__);
-				return;
-			}
-		}
+		DemoteGlobalCopiesReadingSlot(dstSlot);
+		if (mIndependentCacheDeps.blocked)
+			return;
 		std::erase_if(mIndependentCacheDeps.writtenGlobals, [dstSlot](const auto &w) { return w.slot == dstSlot; });
 		std::erase(mIndependentCacheDeps.writtenTimeGlobalSlots, dstSlot);
 		for (auto &gc : mIndependentCacheDeps.writtenGlobalCopies) {
 			if (gc.dstSlot == dstSlot) {
 				gc.srcSlot = srcSlot;
+				gc.copiedValue = copiedValue;
 				return;
 			}
 		}
-		mIndependentCacheDeps.writtenGlobalCopies.push_back({ dstSlot, srcSlot });
+		mIndependentCacheDeps.writtenGlobalCopies.push_back({ dstSlot, srcSlot, copiedValue });
 	}
 
 	bool IsGlobalSlotWrittenInDraw(size_t slot) const noexcept
@@ -1229,7 +1272,15 @@ public:
 	{
 		if (!mRecordIndependentCacheDeps || mIndependentCacheDeps.blocked)
 			return;
-		if (property == migoto::ResourceProperty::Identity || mIndependentCacheDeps.readResourceProps.size() >= 16) {
+		if (property == migoto::ResourceProperty::Identity) {
+			if (!mAllowNullIdentityInCurrentExpr) {
+				BlockIndependentCache(__LINE__);
+				return;
+			}
+			if (value.has_value())
+				value = (*value == 0.0f) ? 0.0f : 1.0f;
+		}
+		if (mIndependentCacheDeps.readResourceProps.size() >= 256) {
 			BlockIndependentCache(__LINE__);
 			return;
 		}
@@ -1260,7 +1311,7 @@ public:
 	{
 		if (!mRecordIndependentCacheDeps || mIndependentCacheDeps.blocked)
 			return true;
-		if (mIndependentCacheDeps.readTimeCompares.size() >= 16) {
+		if (mIndependentCacheDeps.readTimeCompares.size() >= 64) {
 			BlockIndependentCache(__LINE__);
 			return false;
 		}
@@ -1313,7 +1364,7 @@ public:
 	{
 		if (!mRecordIndependentCacheDeps || mIndependentCacheDeps.blocked)
 			return false;
-		if (mIndependentCacheDeps.readGlobalCompares.size() >= 16)
+		if (mIndependentCacheDeps.readGlobalCompares.size() >= 64)
 			return false;
 		auto resolveFast = [&](std::wstring_view raw, size_t &outSlot) -> bool {
 			std::wstring lower = MigotoCommandVmUtils::ToLowerFast(raw);
@@ -1822,6 +1873,35 @@ public:
 	{
 		if (!mRecordIndependentCacheDeps || mIndependentCacheDeps.blocked)
 			return;
+		const std::wstring_view raw = action.rawLine.empty()
+			? std::wstring_view(action.key)
+			: std::wstring_view(action.rawLine);
+		const std::wstring_view trimmed = MigotoIniCommandListUtils::TrimView(raw);
+		if (MigotoIniCommandListUtils::EqualsI(trimmed, L"endif") ||
+			MigotoIniCommandListUtils::EqualsI(trimmed, L"else"))
+			return;
+		auto willEvalElif = [&]() -> bool {
+			return mVm.HasControlBranch() &&
+				mVm.branches.back().parentActive &&
+				!mVm.branches.back().branchTaken;
+		};
+		std::wstring_view fallbackExpr;
+		if (MigotoIniCommandListUtils::StartsWithI(trimmed, L"if ")) {
+			if (!mVm.Active())
+				return;
+			fallbackExpr = trimmed.substr(3);
+		} else if (MigotoIniCommandListUtils::StartsWithI(trimmed, L"elif ")) {
+			if (!willEvalElif())
+				return;
+			fallbackExpr = trimmed.substr(5);
+		} else if (MigotoIniCommandListUtils::StartsWithI(trimmed, L"else if ")) {
+			if (!willEvalElif())
+				return;
+			fallbackExpr = trimmed.substr(8);
+		} else {
+			BlockIndependentCache(__LINE__);
+			return;
+		}
 		if (plan && index < plan->conditions.size()) {
 			if (!plan->conditions[index]) {
 				BlockIndependentCache(__LINE__);
@@ -1831,21 +1911,7 @@ public:
 				ScanIndependentCacheExpr(plan->conditionExpressions[index], action.iniNamespace);
 			return;
 		}
-		const std::wstring_view raw = action.rawLine.empty()
-			? std::wstring_view(action.key)
-			: std::wstring_view(action.rawLine);
-		const std::wstring_view trimmed = MigotoIniCommandListUtils::TrimView(raw);
-		if (MigotoIniCommandListUtils::EqualsI(trimmed, L"endif") ||
-			MigotoIniCommandListUtils::EqualsI(trimmed, L"else"))
-			return;
-		if (MigotoIniCommandListUtils::StartsWithI(trimmed, L"if "))
-			ScanIndependentCacheExpr(trimmed.substr(3), action.iniNamespace);
-		else if (MigotoIniCommandListUtils::StartsWithI(trimmed, L"elif "))
-			ScanIndependentCacheExpr(trimmed.substr(5), action.iniNamespace);
-		else if (MigotoIniCommandListUtils::StartsWithI(trimmed, L"else if "))
-			ScanIndependentCacheExpr(trimmed.substr(8), action.iniNamespace);
-		else
-			BlockIndependentCache(__LINE__);
+		ScanIndependentCacheExpr(fallbackExpr, action.iniNamespace);
 	}
 
 	bool RunCommandListLinks(
@@ -2307,6 +2373,7 @@ public:
 
 	void PrepareOriginalDraw()
 	{
+		FlushAllSavedCallerSrvSlots();
 		if (mReplacement) {
 			if (mOutputOverride.Any())
 				mReplacement->outputOverride = std::make_shared<const DX12ModIaReplacement::OutputOverrideState>(mOutputOverride);
@@ -3374,6 +3441,44 @@ public:
 			if (mOrderedGraphicsSrvPatches && std::any_of(mOrderedGraphicsSrvPatches->begin(), mOrderedGraphicsSrvPatches->end(), matches))
 				std::erase_if(WritableOrderedSrvPatches(), matches);
 		};
+		if (!mSavedCallerSrvSlots.empty()) {
+			const std::wstring lowerSrc = MigotoCommandVmUtils::ToLowerFast(source);
+			if (const auto *saved = FindSavedCallerSrvSlot(lowerSrc)) {
+				if (graphicsSrv && !rawView && !setViewport && !preserveSrvOnNull &&
+					saved->sourceTarget.kind == target.kind &&
+					saved->sourceTarget.stage == target.stage &&
+					saved->sourceTarget.slot == target.slot) {
+					// Same-slot restore (e.g. ResourceT2 = ref ps-t2; ...; ps-t2 = ref ResourceT2):
+					// restore either the saved in-draw patch or the caller's original SRV cleanly.
+					discardSlotPatch();
+					if (saved->hadInDrawOverride) {
+						if (!saved->savedPatches.empty()) {
+							auto &dstPatches = WritableOrderedSrvPatches();
+							for (const auto &p : saved->savedPatches)
+								dstPatches.push_back(p);
+						}
+						if (saved->savedAssignedBinding.has_value())
+							mShaderResourceOverrideBindingsByTarget[cacheKey] = *saved->savedAssignedBinding;
+						else
+							mShaderResourceOverrideBindingsByTarget.erase(cacheKey);
+						if (target.stage == Bunny::CommandListShaderStage::Pixel) {
+							if (saved->savedPixelName.has_value())
+								mPixelShaderResourceNames[target.slot] = *saved->savedPixelName;
+							else
+								mPixelShaderResourceNames.erase(target.slot);
+						}
+					} else {
+						mShaderResourceOverrideBindingsByTarget.erase(cacheKey);
+						if (target.stage == Bunny::CommandListShaderStage::Pixel)
+							mPixelShaderResourceNames.erase(target.slot);
+					}
+					InvalidateGraphicsSrvBindingCaches();
+					InvalidateTargetCaches();
+					return true;
+				}
+				MaterializeSavedCallerSrvSlot(lowerSrc);
+			}
+		}
 		const bool useLayoutDirectSrv = mUseDirectDrawLayout ||
 			(!DX12StageGates::CompleteLogicalViews() &&
 				(DX12HotPathState::srvPropertyEpoch[0].load(std::memory_order_relaxed) & 1u) != 0 &&
@@ -6915,18 +7020,103 @@ public:
 		// Draw-local alias assignments (alias_scope = draw, e.g. Resource\PB\Diffuse = ref ...)
 		// and pure global buffer-alias assignments (e.g. Resource_V4_CurIb = ref ResourceX,
 		// tracked by DX12ResourceAliasStore::ScopedObserver) must not block IndependentDrawCache.
-		if (!sample && !action.bufferRegion && !action.sourceTarget && !action.poolReference) {
-			if (TryAssignDrawLocalAlias(action))
-				return;
-			bool cacheableAliasOnly = false;
-			if (AssignNamedReference(action, mDevice, mCommandList, mComputeSession.get(),
-					mReloadGeneration, &admission, &vm, &cacheableAliasOnly)) {
-				if (!cacheableAliasOnly)
-					BlockIndependentCache();
-				return;
+		if (!sample && !action.bufferRegion && !action.poolReference) {
+			if (!action.sourceTarget) {
+				if (!mSavedCallerSrvSlots.empty()) {
+					const std::wstring lowerDst = MigotoCommandVmUtils::ToLowerFast(action.resource);
+					if (MigotoIniCommandListUtils::EqualsI(action.value, L"null")) {
+						if (EraseSavedCallerSrvSlot(lowerDst))
+							return;
+					} else {
+						EraseSavedCallerSrvSlot(lowerDst);
+						const auto strippedSrc = Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(action.value);
+						if (!strippedSrc.empty())
+							MaterializeSavedCallerSrvSlot(MigotoCommandVmUtils::ToLowerFast(
+								Bunny::MigotoCommandListParserText::ResolveResourceReference(strippedSrc, action.iniNamespace)));
+					}
+				}
+				if (TryAssignDrawLocalAlias(action))
+					return;
+				bool cacheableAliasOnly = false;
+				if (AssignNamedReference(action, mDevice, mCommandList, mComputeSession.get(),
+						mReloadGeneration, &admission, &vm, &cacheableAliasOnly)) {
+					if (!cacheableAliasOnly)
+						BlockIndependentCache();
+					return;
+				}
+				if (mRecordIndependentCacheDeps && !mIndependentCacheDeps.blocked && !admission.limit) {
+					if (const auto texSrc = DX12GraphicsTextureSource::Parse(action.value);
+						texSrc && texSrc->resource.empty() &&
+						texSrc->operation == DX12GraphicsTextureSource::Operation::Reference &&
+						!texSrc->unlessNull &&
+						texSrc->target.kind == Bunny::CommandListTargetKind::ShaderResource &&
+						Bunny::IsGraphicsShaderStage(texSrc->target.stage) &&
+						!texSrc->target.IsDynamicSlot() && !texSrc->target.IsRange() &&
+						!HasAliasOrTextureView(action.resource)) {
+						if (HasInDrawGraphicsSrvOverride(texSrc->target)) {
+							DrawLocalSavedCallerSrv entry{};
+							entry.originalName = action.resource;
+							entry.sourceTarget = texSrc->target;
+							entry.hadInDrawOverride = true;
+							if (mOrderedGraphicsSrvPatches) {
+								for (const auto &p : *mOrderedGraphicsSrvPatches) {
+									if (OrderedPatchMatches(p, texSrc->target)) {
+										entry.savedPatches.push_back(p);
+										if (!entry.savedView && p.textureView && p.textureView->resource)
+											entry.savedView = p.textureView;
+									}
+								}
+							}
+							const DX12TextureOverrideTargetCacheKey srcKey{
+								static_cast<uint32_t>(texSrc->target.kind),
+								static_cast<uint32_t>(texSrc->target.stage),
+								texSrc->target.slot
+							};
+							if (const auto it = mShaderResourceOverrideBindingsByTarget.find(srcKey);
+								it != mShaderResourceOverrideBindingsByTarget.end()) {
+								entry.savedAssignedBinding = it->second;
+								if (!entry.savedView && it->second.texture && it->second.texture->resource)
+									entry.savedView = it->second.texture;
+							}
+							if (texSrc->target.stage == Bunny::CommandListShaderStage::Pixel) {
+								if (const auto pit = mPixelShaderResourceNames.find(texSrc->target.slot);
+									pit != mPixelShaderResourceNames.end())
+									entry.savedPixelName = pit->second;
+							}
+							UpsertSavedCallerSrvSlot(MigotoCommandVmUtils::ToLowerFast(action.resource), std::move(entry));
+							return;
+						}
+						std::shared_ptr<const DX12TextureView> savedView;
+						const bool readTex = ReadGraphicsTexture(texSrc->target, savedView, false, action.iniNamespace, &action.resource);
+						bool isBufferSlot = false;
+						if (!readTex) {
+							std::vector<DX12CurrentShaderResourceBinding> curBindings;
+							if (CurrentGraphicsSrvBindings(texSrc->target, curBindings)) {
+								for (const auto &b : curBindings) {
+									if (b.hasDescriptor && b.descriptor.resource &&
+										b.descriptor.resource->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+										isBufferSlot = true;
+										break;
+									}
+								}
+							}
+						}
+						if (!isBufferSlot) {
+							DrawLocalSavedCallerSrv entry{};
+							entry.originalName = action.resource;
+							entry.sourceTarget = texSrc->target;
+							entry.savedView = std::move(savedView);
+							UpsertSavedCallerSrvSlot(MigotoCommandVmUtils::ToLowerFast(action.resource), std::move(entry));
+							return;
+						}
+					}
+				}
 			}
 		}
-		BlockIndependentCache();
+		if (!mSavedCallerSrvSlots.empty()) {
+			EraseSavedCallerSrvSlot(MigotoCommandVmUtils::ToLowerFast(action.resource));
+		}
+		BlockIndependentCache(__LINE__, action.resource + L"=" + action.value);
 		if (sample) {
 			ApplyIndexSample(sample->destination, sample->typed, sample->reuse, admission, vm.call);
 			return;
@@ -7591,6 +7781,8 @@ public:
 			bool boundBuffer = false;
 			if (!caller || !ReadGraphicsTexture(target, view)) {
 				const std::wstring globalResolved = gResourceAliases.HasAny() ? gResourceAliases.Resolve(resolvedName) : resolvedName;
+				if (!mSavedCallerSrvSlots.empty())
+					MaterializeSavedCallerSrvSlot(MigotoCommandVmUtils::ToLowerFast(globalResolved));
 				const auto namedRes = DX12DrawTextureCaptureUtils::ReadNamedView(
 					mDevice, mCommandList, mComputeSession.get(), globalResolved, view);
 				if (namedRes == DX12NamedTextureResult::OtherResource) {
@@ -8788,7 +8980,8 @@ public:
 					return true;
 				}
 				if (canRecordCopy) {
-					RecordIndependentGlobalCopyWrite(lhsIdx, copySrcIdx);
+					const double copiedVal = ftAfter->values[lhsIdx].load(std::memory_order_relaxed);
+					RecordIndependentGlobalCopyWrite(lhsIdx, copySrcIdx, copiedVal);
 					return true;
 				}
 				const double newVal = ftAfter->values[lhsIdx].load(std::memory_order_relaxed);
@@ -10923,6 +11116,11 @@ public:
 	std::optional<float> ReadNamedResourceProperty(const std::wstring &name, std::wstring_view ns, migoto::ResourceProperty property) const
 	{
 		const auto scoped = Bunny::MigotoCommandListParserText::ResolveResourceReference(name, std::wstring(ns));
+		if (!mSavedCallerSrvSlots.empty()) {
+			const std::wstring lowerScoped = MigotoCommandVmUtils::ToLowerFast(scoped);
+			if (FindSavedCallerSrvSlot(lowerScoped))
+				const_cast<DX12CommandListExecutor *>(this)->MaterializeSavedCallerSrvSlot(lowerScoped);
+		}
 		bool wasDrawLocal = false;
 		const auto resolved = ResolveLocalResourceAlias(scoped, &wasDrawLocal);
 		if (wasDrawLocal) {
@@ -10935,6 +11133,101 @@ public:
 		const auto value = DX12ReadNamedResourceProperty(mDevice, mCommandList, mComputeSession.get(), name, ns, property);
 		RecordIndependentResourceProp(name, ns, property, value);
 		return value;
+	}
+
+	struct DrawLocalSavedCallerSrv
+	{
+		std::wstring lowerKey;
+		std::wstring originalName;
+		Bunny::CommandListTarget sourceTarget;
+		std::shared_ptr<const DX12TextureView> savedView;
+		bool hadInDrawOverride = false;
+		std::vector<DX12ModIaReplacement::DrawSrvTablePatch> savedPatches;
+		std::optional<DX12AssignedDescriptor> savedAssignedBinding;
+		std::optional<std::wstring> savedPixelName;
+	};
+	// Use std::vector (0 heap allocs when empty; typically 0..8 entries) instead of std::unordered_map.
+	std::vector<DrawLocalSavedCallerSrv> mSavedCallerSrvSlots;
+
+	const DrawLocalSavedCallerSrv *FindSavedCallerSrvSlot(std::wstring_view lowerName) const noexcept
+	{
+		for (const auto &entry : mSavedCallerSrvSlots) {
+			if (entry.lowerKey == lowerName)
+				return &entry;
+		}
+		return nullptr;
+	}
+
+	bool EraseSavedCallerSrvSlot(std::wstring_view lowerName) noexcept
+	{
+		for (size_t i = 0; i < mSavedCallerSrvSlots.size(); ++i) {
+			if (mSavedCallerSrvSlots[i].lowerKey == lowerName) {
+				mSavedCallerSrvSlots.erase(mSavedCallerSrvSlots.begin() + static_cast<std::ptrdiff_t>(i));
+				return true;
+			}
+		}
+		return false;
+	}
+
+	void UpsertSavedCallerSrvSlot(std::wstring lowerName, DrawLocalSavedCallerSrv entry)
+	{
+		entry.lowerKey = std::move(lowerName);
+		for (auto &existing : mSavedCallerSrvSlots) {
+			if (existing.lowerKey == entry.lowerKey) {
+				existing = std::move(entry);
+				return;
+			}
+		}
+		mSavedCallerSrvSlots.push_back(std::move(entry));
+	}
+
+	bool HasInDrawGraphicsSrvOverride(const Bunny::CommandListTarget &target) const
+	{
+		const DX12TextureOverrideTargetCacheKey key{
+			static_cast<uint32_t>(target.kind),
+			static_cast<uint32_t>(target.stage),
+			target.slot
+		};
+		if (mShaderResourceOverrideBindingsByTarget.find(key) != mShaderResourceOverrideBindingsByTarget.end())
+			return true;
+		if (mOrderedGraphicsSrvPatches) {
+			for (const auto &p : *mOrderedGraphicsSrvPatches) {
+				if (OrderedPatchMatches(p, target))
+					return true;
+			}
+		}
+		return false;
+	}
+
+	void MaterializeSavedCallerSrvSlot(std::wstring_view lowerName)
+	{
+		for (size_t i = 0; i < mSavedCallerSrvSlots.size(); ++i) {
+			if (mSavedCallerSrvSlots[i].lowerKey != lowerName)
+				continue;
+			auto saved = std::move(mSavedCallerSrvSlots[i]);
+			mSavedCallerSrvSlots.erase(mSavedCallerSrvSlots.begin() + static_cast<std::ptrdiff_t>(i));
+			BlockIndependentCache();
+			if (saved.savedView && saved.savedView->resource)
+				DX12DrawTextureCaptureUtils::Save(saved.originalName, saved.savedView, mReloadGeneration);
+			else
+				ClearNamedResourceBinding(saved.originalName);
+			return;
+		}
+	}
+
+	void FlushAllSavedCallerSrvSlots()
+	{
+		if (mSavedCallerSrvSlots.empty())
+			return;
+		BlockIndependentCache();
+		auto pending = std::move(mSavedCallerSrvSlots);
+		mSavedCallerSrvSlots.clear();
+		for (auto &saved : pending) {
+			if (saved.savedView && saved.savedView->resource)
+				DX12DrawTextureCaptureUtils::Save(saved.originalName, saved.savedView, mReloadGeneration);
+			else
+				ClearNamedResourceBinding(saved.originalName);
+		}
 	}
 
 	ID3D12Device *mDevice = nullptr;
