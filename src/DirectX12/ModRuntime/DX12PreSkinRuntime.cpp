@@ -1343,7 +1343,7 @@ void BumpPreSkinOutputResizeGeneration();
 extern void DX12BumpTlsDirectPreSkinBufferClearEpoch();
 extern void DX12EvictIdlePersistentCopyBuffers(UINT64 currentPresent);
 
-inline constexpr LONG PreSkinOutputResizeCacheIdlePresentLimit = 600;
+inline constexpr LONG PreSkinOutputResizeCacheIdlePresentLimit = 10800;
 inline constexpr LONG PreSkinOutputResizeCacheTouchRefreshInterval = 120;
 
 static std::atomic<uint64_t> gTlsAcquireMemoClearEpoch{1};

@@ -246,7 +246,7 @@ bool DX12CopyCustomComputeConstantBuffer(ID3D12Device *device, ID3D12GraphicsCom
 	DX12CustomComputeSession &session, bool recording = false, Bunny::ResourceCopyAdmission *admission = nullptr,
 	const migoto::BufferRegion *region = nullptr, bool copyDesc = false);
 
-void DX12ForgetRecordingBufferSnapshot(
+bool DX12ForgetRecordingBufferSnapshot(
 	ID3D12GraphicsCommandList *commandList, const std::wstring &name, bool normalized = false);
 bool DX12NamedBufferReferenceExists(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	const std::wstring &name, const DX12CustomComputeSession *session, bool *nullSource = nullptr);

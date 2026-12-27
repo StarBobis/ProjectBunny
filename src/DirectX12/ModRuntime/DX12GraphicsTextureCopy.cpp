@@ -335,7 +335,7 @@ void DX12EvictIdleTextureCopyReusePool(UINT64 currentPresent, bool underPressure
 		std::unique_lock lock(gTextureCopyReuseMutex, std::try_to_lock);
 		if (!lock)
 			return;
-		const UINT64 maxIdle = underPressure ? 60ull : 300ull;
+		const UINT64 maxIdle = underPressure ? 600ull : 3600ull;
 		std::erase_if(gTextureCopyReusePool, [&](TextureCopyReuseEntry &entry) {
 			if (!entry.view || !entry.view->resource) {
 				if (entry.view)

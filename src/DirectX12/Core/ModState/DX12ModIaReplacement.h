@@ -80,6 +80,7 @@ public:
 		  gpuDrawGate(other.gpuDrawGate), geometryOnSrvFailure(other.geometryOnSrvFailure),
 		  indirectDrawPreparationFailed(other.indirectDrawPreparationFailed),
 		  hasIndexBuffer(other.hasIndexBuffer),
+		  hasPerDrawIaOverride(other.hasPerDrawIaOverride),
 		  indexBuffer(other.indexBuffer),
 		  vertexBufferStartSlot(other.vertexBufferStartSlot),
 		  vertexBuffers(other.vertexBuffers),
@@ -112,6 +113,7 @@ public:
 		  gpuDrawGate(std::move(other.gpuDrawGate)), geometryOnSrvFailure(other.geometryOnSrvFailure),
 		  indirectDrawPreparationFailed(other.indirectDrawPreparationFailed),
 		  hasIndexBuffer(other.hasIndexBuffer),
+		  hasPerDrawIaOverride(other.hasPerDrawIaOverride),
 		  indexBuffer(other.indexBuffer),
 		  vertexBufferStartSlot(other.vertexBufferStartSlot),
 		  vertexBuffers(std::move(other.vertexBuffers)),
@@ -152,6 +154,7 @@ public:
 		geometryOnSrvFailure = other.geometryOnSrvFailure;
 		indirectDrawPreparationFailed = other.indirectDrawPreparationFailed;
 		hasIndexBuffer = other.hasIndexBuffer;
+		hasPerDrawIaOverride = other.hasPerDrawIaOverride;
 		indexBuffer = other.indexBuffer;
 		vertexBufferStartSlot = other.vertexBufferStartSlot;
 		vertexBuffers = other.vertexBuffers;
@@ -193,6 +196,7 @@ public:
 		geometryOnSrvFailure = other.geometryOnSrvFailure;
 		indirectDrawPreparationFailed = other.indirectDrawPreparationFailed;
 		hasIndexBuffer = other.hasIndexBuffer;
+		hasPerDrawIaOverride = other.hasPerDrawIaOverride;
 		indexBuffer = other.indexBuffer;
 		vertexBufferStartSlot = other.vertexBufferStartSlot;
 		vertexBuffers = std::move(other.vertexBuffers);

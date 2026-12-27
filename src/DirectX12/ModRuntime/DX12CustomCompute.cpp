@@ -272,7 +272,7 @@ public:
 		entries.push_back(std::move(entry));
 	}
 
-	void EvictIdle(UINT64 currentPresent, UINT64 maxIdlePresents = 600)
+	void EvictIdle(UINT64 currentPresent, UINT64 maxIdlePresents = 10800)
 	{
 		std::vector<ComPtr<ID3D12Resource>> released;
 		{
@@ -6353,24 +6353,49 @@ bool DX12CopyCustomComputeConstantBuffer(ID3D12Device *device, ID3D12GraphicsCom
 		sourceState, {input.format, input.stride}, session, recording, admission, 0, copyDesc);
 }
 
-void DX12ForgetRecordingBufferSnapshot(ID3D12GraphicsCommandList *commandList,
+inline bool HasAnyBufferSnapshotsFast(const DX12RecordingBufferSnapshots *recording,
+	const DX12CustomComputeSession *session) noexcept
+{
+	if (session && !session->snapshots.empty())
+		return true;
+	if (recording && !recording->buffers.empty())
+		return true;
+	if (persistentCopySnapshots.count.load(std::memory_order_acquire) != 0)
+		return true;
+	const LONG published = frameBuffers.publishedPresent.load(std::memory_order_acquire);
+	return published >= 0 && published == DX12RuntimeState::GetPresentCount();
+}
+
+bool DX12ForgetRecordingBufferSnapshot(ID3D12GraphicsCommandList *commandList,
 	const std::wstring &name, bool normalized)
 {
-	const std::wstring key = normalized ? name : SnapshotKey(name);
+	DX12RecordingBufferSnapshots *recording = nullptr;
 	if (commandList) {
 		auto *list = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(commandList));
-		if (auto *recording = RecordingSnapshots(list, false))
-			recording->buffers.erase(key);
+		recording = RecordingSnapshots(list, false);
 	}
-	if (frameBuffers.publishedPresent.load(std::memory_order_acquire) >= 0) {
+	const bool hasRec = recording && !recording->buffers.empty();
+	const bool hasFrame = frameBuffers.publishedPresent.load(std::memory_order_acquire) >= 0;
+	const bool hasPersist = persistentCopySnapshots.count.load(std::memory_order_acquire) != 0;
+	if (!hasRec && !hasFrame && !hasPersist)
+		return false;
+	const std::wstring keyStorage = normalized ? std::wstring{} : SnapshotKey(name);
+	const std::wstring &key = normalized ? name : keyStorage;
+	bool erased = false;
+	if (hasRec)
+		erased |= recording->buffers.erase(key) != 0;
+	if (hasFrame) {
 		std::unique_lock lock(frameBuffers.mutex);
-		frameBuffers.named.erase(key);
+		erased |= frameBuffers.named.erase(key) != 0;
 	}
-	if (persistentCopySnapshots.count.load(std::memory_order_acquire) != 0) {
+	if (hasPersist) {
 		std::unique_lock lock(persistentCopySnapshots.mutex);
-		persistentCopySnapshots.named.erase(key);
-		persistentCopySnapshots.count.store(persistentCopySnapshots.named.size(), std::memory_order_release);
+		if (persistentCopySnapshots.named.erase(key) != 0) {
+			erased = true;
+			persistentCopySnapshots.count.store(persistentCopySnapshots.named.size(), std::memory_order_release);
+		}
 	}
+	return erased;
 }
 
 bool DX12NamedBufferReferenceExists(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
@@ -6379,15 +6404,22 @@ bool DX12NamedBufferReferenceExists(ID3D12Device *device, ID3D12GraphicsCommandL
 	if (nullSource)
 		*nullSource = false;
 	auto *list = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(commandList));
-	const auto key = SnapshotKey(name);
-	DX12ComputeBufferSnapshot frameSnapshot;
-	if (const auto *snapshot = FindInputBufferSnapshot(device, RecordingSnapshots(list, false), key, session, frameSnapshot)) {
-		// A device mismatch leaves frameSnapshot empty. Only local or recorded copies publish null.
-		if (nullSource)
-			*nullSource = !snapshot->resource && snapshot != &frameSnapshot;
-		return bool(snapshot->resource);
+	const auto *recording = RecordingSnapshots(list, false);
+	const bool checkSnapshots = HasAnyBufferSnapshotsFast(recording, session);
+	const bool checkWrittenTex = session && !session->writtenTextures.empty();
+	std::wstring key;
+	if (checkSnapshots || checkWrittenTex)
+		key = SnapshotKey(name);
+	if (checkSnapshots) {
+		DX12ComputeBufferSnapshot frameSnapshot;
+		if (const auto *snapshot = FindInputBufferSnapshot(device, recording, key, session, frameSnapshot)) {
+			// A device mismatch leaves frameSnapshot empty. Only local or recorded copies publish null.
+			if (nullSource)
+				*nullSource = !snapshot->resource && snapshot != &frameSnapshot;
+			return bool(snapshot->resource);
+		}
 	}
-	if (DX12FindWrittenComputeBuffer(session, name) || (session && session->writtenTextures.contains(key)) ||
+	if (DX12FindWrittenComputeBuffer(session, name) || (checkWrittenTex && session->writtenTextures.contains(key)) ||
 		EnsureLoadedResourceForCommandList(device, name))
 		return true;
 	if (nullSource)
@@ -6399,9 +6431,12 @@ bool DX12HasInputBufferSnapshot(ID3D12GraphicsCommandList *commandList,
 	const std::wstring &name, const DX12CustomComputeSession *session)
 {
 	auto *list = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(commandList));
+	const auto *recording = RecordingSnapshots(list, false);
+	if (!HasAnyBufferSnapshotsFast(recording, session))
+		return false;
 	DX12ComputeBufferSnapshot frameSnapshot;
 	// A null snapshot masks the resident resource just as a successful copy does.
-	return FindInputBufferSnapshot(nullptr, RecordingSnapshots(list, false), SnapshotKey(name), session, frameSnapshot) != nullptr;
+	return FindInputBufferSnapshot(nullptr, recording, SnapshotKey(name), session, frameSnapshot) != nullptr;
 }
 
 bool DX12TryGetInputBufferSnapshot(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
@@ -6419,8 +6454,11 @@ bool DX12TryGetInputBufferSnapshot(ID3D12Device *device, ID3D12GraphicsCommandLi
 			*nullMasked = true;
 		return false;
 	}
+	const auto *recording = RecordingSnapshots(list, false);
+	if (!HasAnyBufferSnapshotsFast(recording, session))
+		return false;
 	const auto key = SnapshotKey(resolvedName);
-	if (const auto *copy = FindBufferSnapshot(RecordingSnapshots(list, false), key, session)) {
+	if (const auto *copy = FindBufferSnapshot(recording, key, session)) {
 		if (copy->resource) {
 			outSnapshot = *copy;
 			return true;
@@ -6445,10 +6483,13 @@ UINT64 DX12CustomComputeBufferSnapshotSize(ID3D12GraphicsCommandList *commandLis
 	const std::wstring &name, const DX12CustomComputeSession *session)
 {
 	auto *list = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(commandList));
-	DX12ComputeBufferSnapshot frameSnapshot;
-	const auto *copy = FindInputBufferSnapshot(nullptr, RecordingSnapshots(list, false), SnapshotKey(name), session, frameSnapshot);
-	if (copy)
-		return copy->resource ? copy->byteWidth : 0;
+	const auto *recording = RecordingSnapshots(list, false);
+	if (HasAnyBufferSnapshotsFast(recording, session)) {
+		DX12ComputeBufferSnapshot frameSnapshot;
+		const auto *copy = FindInputBufferSnapshot(nullptr, recording, SnapshotKey(name), session, frameSnapshot);
+		if (copy)
+			return copy->resource ? copy->byteWidth : 0;
+	}
 	const auto *buffer = DX12FindComputeVertexBuffer(list, session, name);
 	return buffer ? buffer->view.byteWidth : 0;
 }
@@ -7165,10 +7206,13 @@ uint32_t DX12NamedMatchFormat(ID3D12Device *device, ID3D12GraphicsCommandList *l
 	if (!config)
 		return UINT32_MAX;
 	auto *native = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(list));
-	DX12ComputeBufferSnapshot frame;
-	if (const auto *copy = FindInputBufferSnapshot(device, RecordingSnapshots(native, false), SnapshotKey(name), session, frame);
-		copy && copy->resource && copy->matchFormat)
-		return *copy->matchFormat;
+	const auto *recording = RecordingSnapshots(native, false);
+	if (HasAnyBufferSnapshotsFast(recording, session)) {
+		DX12ComputeBufferSnapshot frame;
+		if (const auto *copy = FindInputBufferSnapshot(device, recording, SnapshotKey(name), session, frame);
+			copy && copy->resource && copy->matchFormat)
+			return *copy->matchFormat;
+	}
 	return config->MatchFormat(name);
 }
 

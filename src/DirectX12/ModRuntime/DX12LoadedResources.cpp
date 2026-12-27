@@ -1115,11 +1115,24 @@ std::atomic<UINT64> gLoadedResourcesEraseEpoch{1};
 std::atomic<UINT64> gVramEvictionVersion{1};
 std::atomic<bool> gHasEvictableFileTextures{false};
 std::atomic<UINT64> gLastEvictCheckPresent{0};
+std::atomic<UINT64> gLastVramQueryTickMs{0};
 
-constexpr UINT64 kVramEvictCheckIntervalPresents = 60ull;
-constexpr UINT64 kVramEvictNormalIdleMs = 60000ull; // 60 seconds when not under VRAM pressure
-constexpr UINT64 kVramEvictPressureIdlePresents = 300ull; // 300 frames when under VRAM pressure
-constexpr UINT64 kVramEvictableSoftCapBytes = 2560ull * 1024ull * 1024ull; // 2.5 GiB
+constexpr UINT64 kVramEvictCheckIntervalPresents = 120ull;
+constexpr UINT64 kVramQueryIntervalMs = 5000ull; // throttle CreateDXGIFactory1 + QueryVideoMemoryInfo to once per 5s
+constexpr UINT64 kVramEvictNormalIdleMs = 300000ull; // 5 minutes when not under VRAM pressure (avoids combat squad eviction)
+constexpr UINT64 kVramEvictPressureIdlePresents = 1200ull; // ~12-20s under soft-cap/moderate VRAM pressure
+constexpr UINT64 kVramEvictPressureIdleMs = 20000ull;
+constexpr UINT64 kVramEvictCriticalIdlePresents = 300ull; // fast eviction only under >=86% GPU budget emergency
+constexpr UINT64 kVramEvictableSoftCapMinBytes = 2560ull * 1024ull * 1024ull; // 2.5 GiB floor
+constexpr UINT64 kVramEvictableSoftCapMaxBytes = 5632ull * 1024ull * 1024ull; // 5.5 GiB ceiling
+
+inline UINT64 ComputeEffectiveVramSoftCapBytes(UINT64 budgetBytes) noexcept
+{
+	if (budgetBytes == 0)
+		return kVramEvictableSoftCapMinBytes;
+	const UINT64 scaled = (budgetBytes * 35ull) / 100ull;
+	return (std::clamp)(scaled, kVramEvictableSoftCapMinBytes, kVramEvictableSoftCapMaxBytes);
+}
 
 std::unordered_map<std::wstring, std::pair<UINT64, UINT64>> gEvictLastActiveState;
 std::atomic<UINT64> gVramEvictTestClockOffsetMs{0};
@@ -1643,14 +1656,21 @@ DX12NamedTextureResult DX12DrawTextureCaptureUtils::ReadNamedView(ID3D12Device *
 		return true;
 	};
 	const bool consistent = !view || readFormat();
-	const auto config = gModResources.find(name);
-	const bool staticSection = !view && config != gModResources.end() && !config->second.recordingComputeResource;
-	const bool persistentRwTexture = staticSection && IsPersistentRwTextureConfig(config->second);
-	const bool textureSection = staticSection && !persistentRwTexture && DX12DdsTextureLoadUtils::ResourceConfigLooksLikeTexture(config->second);
-	const bool fileTexture = textureSection && (!config->second.filename.empty() || !config->second.data.empty());
-	const bool empty = staticSection && !persistentRwTexture && config->second.filename.empty() && config->second.data.empty() &&
-		(textureSection || (config->second.type.empty() && !config->second.hasByteWidth && !config->second.hasStride && !config->second.hasArraySize)) &&
-		(loaded == gLoadedResources.end() || (!loaded->second.resource && !loaded->second.uavResource && !loaded->second.srvResource));
+	bool staticSection = false;
+	bool persistentRwTexture = false;
+	bool textureSection = false;
+	bool fileTexture = false;
+	bool empty = false;
+	if (!view) {
+		const auto config = gModResources.find(name);
+		staticSection = config != gModResources.end() && !config->second.recordingComputeResource;
+		persistentRwTexture = staticSection && IsPersistentRwTextureConfig(config->second);
+		textureSection = staticSection && !persistentRwTexture && DX12DdsTextureLoadUtils::ResourceConfigLooksLikeTexture(config->second);
+		fileTexture = textureSection && (!config->second.filename.empty() || !config->second.data.empty());
+		empty = staticSection && !persistentRwTexture && config->second.filename.empty() && config->second.data.empty() &&
+			(textureSection || (config->second.type.empty() && !config->second.hasByteWidth && !config->second.hasStride && !config->second.hasArraySize)) &&
+			(loaded == gLoadedResources.end() || (!loaded->second.resource && !loaded->second.uavResource && !loaded->second.srvResource));
+	}
 	ReleaseSRWLockShared(&gModLock);
 	if (!consistent)
 		return DX12NamedTextureResult::Unavailable;
@@ -2311,7 +2331,8 @@ void DX12AdvanceVramEvictTestClockMs(UINT64 deltaMs)
 
 
 static void EvictIdleLoadedResourcesLocked(
-	UINT64 currentPresent, UINT64 currentTickMs, bool memPressure, UINT64 memBytesToFree, bool *outUnderPressure)
+	UINT64 currentPresent, UINT64 currentTickMs, bool memPressure, bool criticalMemPressure,
+	UINT64 memBytesToFree, UINT64 softCapBytes, bool *outUnderPressure)
 {
 	// Count <captured> aliases per primaryTextureView and track each alias's latest
 	// usage so we never evict a file texture that is still pinned externally (e.g.,
@@ -2376,10 +2397,10 @@ static void EvictIdleLoadedResourcesLocked(
 		}
 		const UINT64 idleMs = currentTickMs >= activeIt->second.second ? (currentTickMs - activeIt->second.second) : 0ull;
 		const UINT64 idlePresents = currentPresent >= lastUsed ? (currentPresent - lastUsed) : 0ull;
-		if (idlePresents >= kVramEvictPressureIdlePresents || idleMs >= kVramEvictNormalIdleMs)
+		if (idlePresents >= kVramEvictCriticalIdlePresents || idleMs >= kVramEvictNormalIdleMs)
 			candidates.push_back({key, lastUsed, idlePresents, idleMs, rec.estimatedVramBytes});
 	}
-	const bool softCapExceeded = totalEvictableBytes > kVramEvictableSoftCapBytes;
+	const bool softCapExceeded = totalEvictableBytes > softCapBytes;
 	const bool underPressure = memPressure || softCapExceeded;
 	if (outUnderPressure)
 		*outUnderPressure = underPressure;
@@ -2395,12 +2416,15 @@ static void EvictIdleLoadedResourcesLocked(
 
 	std::vector<const EvictCandidate *> toEvict;
 	UINT64 evictedBytes = 0;
-	const UINT64 softCapExcess = softCapExceeded ? (totalEvictableBytes - kVramEvictableSoftCapBytes) : 0ull;
+	const UINT64 softCapExcess = softCapExceeded ? (totalEvictableBytes - softCapBytes) : 0ull;
 	const UINT64 pressureTargetBytes = (std::max)(memBytesToFree, softCapExcess);
 	for (const auto &cand : candidates) {
 		const bool expiredNormal = cand.idleMs >= kVramEvictNormalIdleMs;
+		const bool idleEnoughForPressure = criticalMemPressure
+			? (cand.idlePresents >= kVramEvictCriticalIdlePresents)
+			: (cand.idlePresents >= kVramEvictPressureIdlePresents && cand.idleMs >= kVramEvictPressureIdleMs);
 		const bool neededForPressure = underPressure &&
-			cand.idlePresents >= kVramEvictPressureIdlePresents &&
+			idleEnoughForPressure &&
 			((memPressure && memBytesToFree == 0) || evictedBytes < pressureTargetBytes);
 		if (!expiredNormal && !neededForPressure)
 			continue;
@@ -2446,7 +2470,7 @@ static void EvictIdleLoadedResourcesLocked(
 				evictedFileResources.contains(rec.primaryTextureView->resource.Get())) {
 				const UINT64 capUsed = (std::max)(rec.ReadLastUsedPresent(), rec.primaryTextureView->ReadLastUsedPresent());
 				const UINT64 capIdle = currentPresent >= capUsed ? (currentPresent - capUsed) : 0ull;
-				if (capIdle >= kVramEvictPressureIdlePresents)
+				if (capIdle >= kVramEvictCriticalIdlePresents)
 					staleCapturedKeys.push_back(key);
 			}
 		}
@@ -2512,34 +2536,54 @@ void RetireExpiredLoadedResources()
 	if (!gLastEvictCheckPresent.compare_exchange_strong(lastCheck, currentPresent, std::memory_order_relaxed))
 		return;
 
+	const UINT64 currentTickMs = CurrentVramEvictTickMs();
 	bool memPressure = false;
+	bool criticalMemPressure = false;
 	UINT64 memBytesToFree = 0;
+	UINT64 lastUsage = gVramDiagLastProcessUsageBytes.load(std::memory_order_relaxed);
+	UINT64 lastBudget = gVramDiagLastBudgetBytes.load(std::memory_order_relaxed);
+	UINT64 softCapBytes = ComputeEffectiveVramSoftCapBytes(lastBudget);
 	bool underPressure = false;
 	if (gHasEvictableFileTextures.load(std::memory_order_acquire)) {
-		Microsoft::WRL::ComPtr<ID3D12Device> device;
-		if (TryAcquireSRWLockShared(&gModLock)) {
-			for (const auto &[key, rec] : gLoadedResources) {
-				if (IsRecordEligibleForEviction(rec) && rec.drawSrvTextureResource) {
-					rec.drawSrvTextureResource->GetDevice(IID_PPV_ARGS(&device));
-					break;
+		const UINT64 lastQueryTick = gLastVramQueryTickMs.load(std::memory_order_relaxed);
+		const bool shouldQueryDxgi = lastQueryTick == 0 || currentTickMs < lastQueryTick ||
+			(currentTickMs - lastQueryTick) >= kVramQueryIntervalMs;
+		if (shouldQueryDxgi) {
+			gLastVramQueryTickMs.store(currentTickMs, std::memory_order_relaxed);
+			Microsoft::WRL::ComPtr<ID3D12Device> device;
+			if (TryAcquireSRWLockShared(&gModLock)) {
+				for (const auto &[key, rec] : gLoadedResources) {
+					if (IsRecordEligibleForEviction(rec) && rec.drawSrvTextureResource) {
+						rec.drawSrvTextureResource->GetDevice(IID_PPV_ARGS(&device));
+						break;
+					}
+				}
+				ReleaseSRWLockShared(&gModLock);
+			}
+			if (device) {
+				DXGI_QUERY_VIDEO_MEMORY_INFO memInfo{};
+				if (QueryProcessLocalVram(device.Get(), &memInfo) && memInfo.Budget > 0) {
+					lastUsage = memInfo.CurrentUsage;
+					lastBudget = memInfo.Budget;
+					gVramDiagLastProcessUsageBytes.store(lastUsage, std::memory_order_relaxed);
+					gVramDiagLastBudgetBytes.store(lastBudget, std::memory_order_relaxed);
 				}
 			}
-			ReleaseSRWLockShared(&gModLock);
 		}
-		if (device) {
-			DXGI_QUERY_VIDEO_MEMORY_INFO memInfo{};
-			if (QueryProcessLocalVram(device.Get(), &memInfo) && memInfo.Budget > 0) {
-				gVramDiagLastProcessUsageBytes.store(memInfo.CurrentUsage, std::memory_order_relaxed);
-				gVramDiagLastBudgetBytes.store(memInfo.Budget, std::memory_order_relaxed);
-				const UINT64 targetBytes = (memInfo.Budget * 78ull) / 100ull;
-				if (memInfo.CurrentUsage >= targetBytes) {
-					memPressure = true;
-					memBytesToFree = memInfo.CurrentUsage - targetBytes;
-				}
+		if (lastBudget > 0) {
+			softCapBytes = ComputeEffectiveVramSoftCapBytes(lastBudget);
+			const UINT64 targetBytes = (lastBudget * 78ull) / 100ull;
+			const UINT64 criticalBytes = (lastBudget * 86ull) / 100ull;
+			if (lastUsage >= targetBytes) {
+				memPressure = true;
+				memBytesToFree = lastUsage - targetBytes;
+				criticalMemPressure = lastUsage >= criticalBytes;
 			}
 		}
 		if (TryAcquireSRWLockExclusive(&gModLock)) {
-			EvictIdleLoadedResourcesLocked(currentPresent, CurrentVramEvictTickMs(), memPressure, memBytesToFree, &underPressure);
+			EvictIdleLoadedResourcesLocked(
+				currentPresent, currentTickMs, memPressure, criticalMemPressure,
+				memBytesToFree, softCapBytes, &underPressure);
 			ReleaseSRWLockExclusive(&gModLock);
 		}
 	}

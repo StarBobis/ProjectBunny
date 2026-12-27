@@ -411,10 +411,17 @@ public:
 	using TargetTextureFilterReader = float (*)(void *, std::wstring_view targetName, std::wstring_view iniNamespace, bool candidateOnly);
 	using TargetPoolIndexReader = float (*)(const void *, std::wstring_view targetName, std::wstring_view iniNamespace);
 
+	struct LocalScopeBloom
+	{
+		std::uint64_t mask = 0;
+		size_t knownSize = 0;
+	};
+
 	class ExpressionContext
 	{
 	public:
 		std::vector<std::unordered_map<std::wstring, double>> *localScopes = nullptr;
+		std::vector<LocalScopeBloom> *localScopeBlooms = nullptr;
 		const DrawCallParameters *call = nullptr;
 		const DrawDispatchNumbers *callNumbers = nullptr;
 		std::wstring_view iniNamespace;
@@ -2600,6 +2607,7 @@ public:
 	{
 	public:
 		std::vector<std::unordered_map<std::wstring, double>> localScopes;
+		std::vector<LocalScopeBloom> localScopeBlooms;
 		DrawCallParameters call;
 		std::optional<DrawDispatchNumbers> callNumbers;
 		std::optional<unsigned> huntingMode;
@@ -2634,12 +2642,44 @@ public:
 		void PushLocalScope()
 		{
 			localScopes.emplace_back();
+			localScopeBlooms.push_back({});
 		}
 
 		void PopLocalScope()
 		{
 			if (!localScopes.empty())
 				localScopes.pop_back();
+			if (localScopeBlooms.size() > localScopes.size())
+				localScopeBlooms.resize(localScopes.size());
+		}
+
+		void ClearLocalScopes()
+		{
+			localScopes.clear();
+			localScopeBlooms.clear();
+		}
+
+		void InvalidateLocalScopeBloom(size_t index)
+		{
+			if (index < localScopeBlooms.size())
+				localScopeBlooms[index] = { 0, SIZE_MAX };
+		}
+
+		void SeedTopLocalScope(const std::unordered_map<std::wstring, double> &seed)
+		{
+			if (localScopes.empty())
+				return;
+			if (localScopeBlooms.size() != localScopes.size())
+				localScopeBlooms.resize(localScopes.size(), { 0, SIZE_MAX });
+			auto &locals = localScopes.back();
+			auto &bloom = localScopeBlooms.back();
+			const bool wasSynced = (bloom.knownSize == locals.size());
+			for (const auto &[k, v] : seed) {
+				locals[k] = v;
+				if (wasSynced)
+					bloom.mask |= LocalNameBloomMask(k);
+			}
+			bloom.knownSize = wasSynced ? locals.size() : SIZE_MAX;
 		}
 
 		void LeaveBranchScope()
@@ -2661,6 +2701,8 @@ public:
 			}
 			frame.localLayers = 0;
 			localScopes.resize(frame.scopeDepth);
+			if (localScopeBlooms.size() > frame.scopeDepth)
+				localScopeBlooms.resize(frame.scopeDepth);
 		}
 
 		void UnwindBranches(size_t depth = 0)
@@ -2685,6 +2727,7 @@ public:
 		{
 			ExpressionContext context;
 			context.localScopes = &localScopes;
+			context.localScopeBlooms = &localScopeBlooms;
 			context.call = &call;
 			context.callNumbers = callNumbers ? &*callNumbers : nullptr;
 			context.iniNamespace = iniNamespace;
@@ -2745,10 +2788,20 @@ public:
 				} else if (localScopes.empty()) {
 					PushLocalScope();
 				}
-				const auto key = iniNamespace.empty() ? name : migoto::NamespacedVariable(name, iniNamespace);
+				const std::wstring &keyRef = iniNamespace.empty() ? name : NamespacedVariableTls(name, iniNamespace);
 				// Self-reference reads the new local, including when it masks a global.
 				// Bare `local $x` without `= expr` preserves its retained static value across calls (DX11 parity).
-				auto [it, inserted] = localScopes.back().try_emplace(key, 0.0);
+				const size_t prevScopeSize = localScopes.back().size();
+				auto [it, inserted] = localScopes.back().try_emplace(keyRef, 0.0);
+				if (localScopeBlooms.size() == localScopes.size()) {
+					auto &sb = localScopeBlooms.back();
+					if (sb.knownSize == prevScopeSize) {
+						sb.mask |= LocalNameBloomMask(name);
+						sb.knownSize = localScopes.back().size();
+					} else {
+						sb.knownSize = SIZE_MAX;
+					}
+				}
 				if (!value.empty())
 					it->second = Evaluate(value, iniNamespace);
 			}
@@ -2887,7 +2940,11 @@ public:
 					if (it->end <= first)
 						continue;
 					visible.push_back(&*it);
+					std::uint64_t bloom = 0;
+					for (const auto &[k, v] : it->values)
+						bloom |= LocalNameBloomMask(k);
 					localScopes.push_back(std::move(it->values));
+					localScopeBlooms.push_back({ bloom, localScopes.back().size() });
 				}
 				if (i < first)
 					continue;
@@ -2898,6 +2955,8 @@ public:
 					scope.values.swap(localScopes.back());
 					scope.end = first;
 					localScopes.pop_back();
+					if (localScopeBlooms.size() > localScopes.size())
+						localScopeBlooms.resize(localScopes.size());
 					visible.pop_back();
 				}
 			}
@@ -3062,22 +3121,85 @@ public:
 		return (text.empty() || text[0] != L'$') ? std::wstring() : ToLowerFast(text);
 	}
 
+	static const std::wstring &NamespacedVariableTls(std::wstring_view name, std::wstring_view iniNamespace)
+	{
+		static thread_local std::wstring tlsNsRaw;
+		static thread_local std::wstring tlsNsPrefix;
+		static thread_local std::wstring tlsQualified;
+		if (name.empty()) {
+			tlsQualified.clear();
+			return tlsQualified;
+		}
+		if (tlsNsRaw != iniNamespace) {
+			tlsNsRaw.assign(iniNamespace.data(), iniNamespace.size());
+			tlsNsPrefix.clear();
+			tlsNsPrefix.reserve(3 + iniNamespace.size());
+			tlsNsPrefix.append(L"$\\", 2);
+			for (wchar_t c : iniNamespace) {
+				if (c < 128)
+					tlsNsPrefix += (c >= L'A' && c <= L'Z') ? static_cast<wchar_t>(c + (L'a' - L'A')) : c;
+				else
+					tlsNsPrefix += static_cast<wchar_t>(std::towlower(c));
+			}
+			tlsNsPrefix += L'\\';
+		}
+		tlsQualified.assign(tlsNsPrefix);
+		for (wchar_t c : name.substr(1)) {
+			if (c <= 127)
+				tlsQualified += (c >= L'A' && c <= L'Z') ? static_cast<wchar_t>(c + (L'a' - L'A')) : c;
+			else
+				tlsQualified += static_cast<wchar_t>(std::towlower(c));
+		}
+		return tlsQualified;
+	}
+
+	static std::uint64_t LocalNameBloomMask(std::wstring_view key) noexcept
+	{
+		if (key.empty())
+			return 0;
+		const size_t slash = key.rfind(L'\\');
+		const std::wstring_view tail = (slash != std::wstring_view::npos)
+			? key.substr(slash + 1)
+			: (key[0] == L'$' ? key.substr(1) : key);
+		std::uint64_t h = 14695981039346656037ull;
+		for (wchar_t c : tail) {
+			const std::uint32_t lc = (c >= L'A' && c <= L'Z')
+				? static_cast<std::uint32_t>(c + (L'a' - L'A'))
+				: static_cast<std::uint32_t>(c);
+			h ^= lc;
+			h *= 1099511628211ull;
+		}
+		return (std::uint64_t{1} << (h & 63u)) | (std::uint64_t{1} << ((h >> 6) & 63u));
+	}
+
 	static double *FindLocal(ExpressionContext context, const std::wstring &name,
 		const std::wstring *preparedQualified = nullptr)
 	{
-		if (!context.localScopes || name.size() < 2 || name[0] != L'$' || name[1] == L'\\')
+		if (!context.localScopes || context.localScopes->empty() || name.size() < 2 || name[0] != L'$' || name[1] == L'\\')
 			return nullptr;
-		std::wstring qualified;
+		const bool hasBlooms = context.localScopeBlooms && context.localScopeBlooms->size() == context.localScopes->size();
+		const std::uint64_t nameMask = hasBlooms ? LocalNameBloomMask(name) : 0;
 		const std::wstring *key = preparedQualified;
-		for (auto scope = context.localScopes->rbegin(); scope != context.localScopes->rend(); ++scope) {
-			if (scope->empty())
+		for (size_t i = context.localScopes->size(); i-- > 0;) {
+			auto &scope = (*context.localScopes)[i];
+			if (scope.empty())
 				continue;
-			if (!key && !context.iniNamespace.empty()) {
-				qualified = migoto::NamespacedVariable(name, context.iniNamespace);
-				key = &qualified;
+			if (hasBlooms) {
+				auto &sb = (*context.localScopeBlooms)[i];
+				if (sb.knownSize != scope.size()) {
+					std::uint64_t m = 0;
+					for (const auto &[k, v] : scope)
+						m |= LocalNameBloomMask(k);
+					sb.mask = m;
+					sb.knownSize = scope.size();
+				}
+				if ((sb.mask & nameMask) != nameMask)
+					continue;
 			}
-			auto found = scope->find(key && !key->empty() ? *key : name);
-			if (found != scope->end())
+			if (!key && !context.iniNamespace.empty())
+				key = &NamespacedVariableTls(name, context.iniNamespace);
+			auto found = scope.find(key && !key->empty() ? *key : name);
+			if (found != scope.end())
 				return &found->second;
 		}
 		return nullptr;
@@ -3175,7 +3297,7 @@ public:
 				if (const auto *ft = GetThreadFastTable()) {
 					size_t idx = CachedGlobalSlot::kUnresolved;
 					if (!context.iniNamespace.empty() && normalized.size() > 1 && normalized[1] != L'\\') {
-						const auto it = ft->indexByName.find(migoto::NamespacedVariable(normalized, context.iniNamespace));
+						const auto it = ft->indexByName.find(NamespacedVariableTls(normalized, context.iniNamespace));
 						if (it != ft->indexByName.end())
 							idx = it->second;
 					}
@@ -3312,7 +3434,7 @@ public:
 	{
 		if (!iniNamespace.empty() && name.size() > 1 && name[0] == L'$' && name[1] != L'\\') {
 			const auto found = preparedQualified ? globals.values.find(*preparedQualified) :
-				globals.values.find(migoto::NamespacedVariable(name, iniNamespace));
+				globals.values.find(NamespacedVariableTls(name, iniNamespace));
 			if (found != globals.values.end())
 				return found;
 		}
@@ -3342,7 +3464,7 @@ public:
 		size_t idx = CachedGlobalSlot::kUnresolved;
 		if (!iniNamespace.empty() && name.size() > 1 && name[0] == L'$' && name[1] != L'\\') {
 			const auto it = preparedQualified ? ft.indexByName.find(*preparedQualified) :
-				ft.indexByName.find(migoto::NamespacedVariable(name, iniNamespace));
+				ft.indexByName.find(NamespacedVariableTls(name, iniNamespace));
 			if (it != ft.indexByName.end())
 				idx = it->second;
 		}
@@ -3379,7 +3501,7 @@ public:
 				size_t idx = CachedGlobalSlot::kUnresolved;
 				if (!context.iniNamespace.empty() && name.size() > 1 && name[0] == L'$' && name[1] != L'\\') {
 					const auto it = qualified ? ft->indexByName.find(*qualified) :
-						ft->indexByName.find(migoto::NamespacedVariable(name, context.iniNamespace));
+						ft->indexByName.find(NamespacedVariableTls(name, context.iniNamespace));
 					if (it != ft->indexByName.end())
 						idx = it->second;
 				}
@@ -3475,7 +3597,7 @@ public:
 	{
 		if (!iniNamespace.empty() && name.size() > 1 && name[0] == L'$' && name[1] != L'\\') {
 			const auto found = preparedQualified ? globals.values.find(*preparedQualified) :
-				globals.values.find(migoto::NamespacedVariable(name, iniNamespace));
+				globals.values.find(NamespacedVariableTls(name, iniNamespace));
 			if (found != globals.values.end())
 				return found;
 		}

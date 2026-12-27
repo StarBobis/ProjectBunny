@@ -145,7 +145,8 @@ bool DX12CommandListExecutor::PrepareDeferredPresetDraw(const Bunny::PhasedComma
 			if (action.kind == Kind::SignalPreset) {
 				if (mVm.Active() && action.presetCommand)
 					record.presetCommands.push_back(action.presetCommand);
-			} else if (action.kind == Kind::ControlFlow || action.kind == Kind::LocalVariableAssignment) {
+			} else if (action.kind == Kind::ControlFlow || action.kind == Kind::LocalVariableAssignment ||
+			           action.kind == Kind::SetShaderConstant) {
 				ApplyDx12CommandVmAction(mVm, action, false);
 			} else if (!mVm.Active()) {
 				continue;

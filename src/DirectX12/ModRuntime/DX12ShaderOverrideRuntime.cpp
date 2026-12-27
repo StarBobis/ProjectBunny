@@ -2286,6 +2286,7 @@ struct IndependentDrawCacheKey
 	INT firstVertex = 0;
 	UINT firstInstance = 0;
 	UINT rtColorCount = 0;
+	uint16_t omBoundMask = 0;
 	UINT64 rt0Width = 0;
 	UINT rt0Height = 0;
 	UINT rt0Format = 0;
@@ -2314,6 +2315,7 @@ struct IndependentDrawCacheKeyHash
 		h = mix(h, (static_cast<UINT64>(k.indexCount) << 32) | k.instanceCount);
 		h = mix(h, (static_cast<UINT64>(k.firstIndex) << 32) | static_cast<UINT>(k.firstVertex));
 		h = mix(h, (static_cast<UINT64>(k.firstInstance) << 32) | k.rtColorCount);
+		h = mix(h, k.omBoundMask);
 		h = mix(h, k.rt0Width);
 		h = mix(h, (static_cast<UINT64>(k.rt0Height) << 32) | k.rt0Format);
 		h = mix(h, (static_cast<UINT64>(k.rt0Mips) << 32) | k.rt0ArraySize);
@@ -2371,7 +2373,14 @@ struct IndependentDrawCacheEntry
 	UINT outputRt0Height = 0;
 	std::vector<DX12CommandListExecutor::IndependentCacheDeps::GlobalEntry> readGlobals;
 	std::vector<DX12CommandListExecutor::IndependentCacheDeps::GlobalEntry> writtenGlobals;
+	std::vector<size_t> writtenTimeGlobalSlots;
+	std::vector<DX12CommandListExecutor::IndependentCacheDeps::GlobalCopyWrite> writtenGlobalCopies;
+	std::vector<DX12CommandListExecutor::IndependentCacheDeps::TimeGlobalCompare> readTimeCompares;
+	std::vector<DX12CommandListExecutor::IndependentCacheDeps::GlobalGlobalCompare> readGlobalCompares;
+	std::vector<DX12CommandListExecutor::IndependentCacheDeps::IniParamRead> readIniParams;
 	std::vector<DX12CommandListExecutor::IndependentCacheDeps::ShaderConstantWrite> writtenShaderConstants;
+	std::vector<Bunny::DX12ResourceAliasStore::AliasReadEntry> readGlobalAliases;
+	std::vector<Bunny::DX12ResourceAliasStore::AliasWriteEntry> writtenGlobalAliases;
 	std::vector<CachedSrvPropCheck> readSrvProps;
 	std::vector<CachedResourcePropCheck> readResourceProps;
 	std::vector<TrackedRt0SizedResource> trackedRt0SizedResources;
@@ -2430,6 +2439,13 @@ struct IndependentDrawCacheEntry
 	}
 };
 
+struct IndependentDrawCacheBucket
+{
+	static constexpr size_t kMaxVariants = 4;
+	std::vector<std::unique_ptr<IndependentDrawCacheEntry>> variants;
+	uint8_t nextEvict = 0;
+};
+
 struct IndependentDrawCacheState
 {
 	UINT64 reloadGeneration = 0;
@@ -2438,7 +2454,7 @@ struct IndependentDrawCacheState
 	std::uint64_t fastRevision = 0;
 	std::uint64_t aliasRevision = 0;
 	IndependentDrawCacheEntry *boundEntry = nullptr;
-	std::unordered_map<IndependentDrawCacheKey, IndependentDrawCacheEntry, IndependentDrawCacheKeyHash> entries;
+	std::unordered_map<IndependentDrawCacheKey, IndependentDrawCacheBucket, IndependentDrawCacheKeyHash> entries;
 };
 
 struct DX12TlsCallerPipelineMemoEntry
@@ -2618,7 +2634,7 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 		return device;
 	};
 
-	static constexpr size_t kMaxIndependentDrawCacheEntries = 512;
+	static constexpr size_t kMaxIndependentDrawCacheEntries = 2048;
 	if (!gTlsIndependentCache)
 		gTlsIndependentCache.reset(new IndependentDrawCacheState());
 	if (!gTlsIndependentOutput)
@@ -2634,8 +2650,7 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 	if (tlsIndependentCache.reloadGeneration != generation ||
 		tlsIndependentCache.retirementVersion != retirementVersion ||
 		tlsIndependentCache.vramEvictionVersion != vramEvictionVersion ||
-		tlsIndependentCache.fastRevision != fastRevision ||
-		tlsIndependentCache.aliasRevision != aliasRevision) {
+		tlsIndependentCache.fastRevision != fastRevision) {
 		tlsIndependentCache.boundEntry = nullptr;
 		tlsIndependentCache.entries.clear();
 		tlsOutput.ResetForDraw();
@@ -2647,6 +2662,7 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 	}
 
 	UINT rtColorCount = runtime.inRenderPass ? runtime.renderPassColorTargetCount : runtime.omColorTargetCount;
+	uint16_t omBoundMask = 0;
 	UINT64 rt0Width = 0;
 	UINT rt0Height = 0;
 	UINT rt0Format = 0;
@@ -2655,6 +2671,10 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 	UINT rt0SampleCount = 0;
 	UINT rt0Flags = 0;
 	if (const auto &meta = runtime.callerOutputs.Metadata()) {
+		for (size_t oi = 0; oi < meta->size(); ++oi) {
+			if ((*meta)[oi].tracked && (*meta)[oi].retainedResource)
+				omBoundMask |= static_cast<uint16_t>(1u << oi);
+		}
 		if ((*meta)[0].tracked && (*meta)[0].descriptor.hasResourceDesc) {
 			const auto &rtDesc = (*meta)[0].descriptor.resourceDesc;
 			rt0Width = rtDesc.Width;
@@ -2681,6 +2701,7 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 		call.FirstVertex,
 		call.FirstInstance,
 		rtColorCount,
+		omBoundMask,
 		rt0Width,
 		rt0Height,
 		rt0Format,
@@ -2762,16 +2783,78 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 	if (fastTable && fastRevision != 0) {
 		if (auto cachedIt = tlsIndependentCache.entries.find(cacheKey);
 			cachedIt != tlsIndependentCache.entries.end()) {
-			auto &entry = cachedIt->second;
+			bool anyValid = false;
+			bool anyRebindFailed = false;
+			for (auto &entryPtr : cachedIt->second.variants) {
+			auto &entry = *entryPtr;
 			bool valid = entry.reloadGeneration == generation &&
 				entry.retirementVersion == retirementVersion &&
 				entry.fastRevision == fastRevision;
+			if (valid && entry.aliasRevision != aliasRevision) {
+				if (!entry.readGlobalAliases.empty()) {
+					for (const auto &ra : entry.readGlobalAliases) {
+						if (gResourceAliases.Resolve(ra.query) != ra.result) {
+							valid = false;
+							break;
+						}
+					}
+				}
+				if (valid)
+					entry.aliasRevision = aliasRevision;
+			}
 			if (valid) {
 				for (const auto &r : entry.readGlobals) {
 					if (r.slot >= fastTable->count ||
 						fastTable->values[r.slot].load(std::memory_order_relaxed) != r.value) {
 						valid = false;
 						break;
+					}
+				}
+			}
+			if (valid && !entry.readTimeCompares.empty()) {
+				const double nowTime = static_cast<double>(
+					MigotoCommandVmUtils::frameTiming.load(std::memory_order_relaxed).time);
+				for (const auto &tc : entry.readTimeCompares) {
+					if (tc.slot >= fastTable->count) {
+						valid = false;
+						break;
+					}
+					const double curVal = fastTable->values[tc.slot].load(std::memory_order_relaxed);
+					if (DX12CommandListExecutor::EvalTimeCompare(nowTime, curVal, tc.op) != tc.result) {
+						valid = false;
+						break;
+					}
+				}
+			}
+			if (valid && !entry.readGlobalCompares.empty()) {
+				for (const auto &gc : entry.readGlobalCompares) {
+					if (gc.lhsSlot >= fastTable->count || gc.rhsSlot >= fastTable->count) {
+						valid = false;
+						break;
+					}
+					const double lhsVal = fastTable->values[gc.lhsSlot].load(std::memory_order_relaxed);
+					const double rhsVal = fastTable->values[gc.rhsSlot].load(std::memory_order_relaxed);
+					if (DX12CommandListExecutor::EvalTimeCompare(lhsVal, rhsVal, gc.op) != gc.result) {
+						valid = false;
+						break;
+					}
+				}
+			}
+			if (valid && !entry.readIniParams.empty()) {
+				const auto *iniTbl = MigotoCommandVmUtils::GetThreadFastIniParamsTable();
+				if (!iniTbl) {
+					valid = false;
+				} else {
+					for (const auto &ip : entry.readIniParams) {
+						const size_t wIdx = ip.offset >> 6;
+						const std::uint64_t bit = std::uint64_t{1} << (ip.offset & 63u);
+						const float cur = (iniTbl->present[wIdx].load(std::memory_order_acquire) & bit)
+							? iniTbl->values[ip.offset].load(std::memory_order_relaxed)
+							: 0.0f;
+						if (!(cur == ip.value || (std::isnan(cur) && std::isnan(ip.value)))) {
+							valid = false;
+							break;
+						}
 					}
 				}
 			}
@@ -2891,7 +2974,9 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 											}
 										}
 										if (lastSlotState == SlotReadState::NativeTex2D) {
-											liveVal = EvaluateTextureSrvProperty(lastRes, lastResDesc, lastViewFmt, resProp, false);
+											liveVal = (resProp == migoto::ResourceProperty::Identity)
+												? 1.0f
+												: EvaluateTextureSrvProperty(lastRes, lastResDesc, lastViewFmt, resProp, false);
 											resolvedFast = true;
 										} else if (lastSlotState == SlotReadState::Missing) {
 											liveVal = missingValue;
@@ -2910,7 +2995,10 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 							prop.slot,
 							resProp);
 					}
-					if (!(liveVal == prop.value || (std::isnan(liveVal) && std::isnan(prop.value)))) {
+					const bool matched = (resProp == migoto::ResourceProperty::Identity)
+						? ((liveVal == 0.0f) == (prop.value == 0.0f))
+						: (liveVal == prop.value || (std::isnan(liveVal) && std::isnan(prop.value)));
+					if (!matched) {
 						valid = false;
 						break;
 					}
@@ -3025,15 +3113,54 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 				}
 			}
 			if (valid) {
-				if (!entry.hasEffect) {
+				anyValid = true;
+				auto replayEntryWrites = [&]() {
+					for (const auto &gc : entry.writtenGlobalCopies) {
+						if (gc.dstSlot < fastTable->count && gc.srcSlot < fastTable->count) {
+							const auto fl = fastTable->flags[gc.dstSlot];
+							if (!(fl & MigotoCommandVmUtils::FastGlobalTable::kLocked) &&
+								!(fl & MigotoCommandVmUtils::FastGlobalTable::kPersistent)) {
+								fastTable->values[gc.dstSlot].store(
+									fastTable->values[gc.srcSlot].load(std::memory_order_relaxed),
+									std::memory_order_relaxed);
+							}
+						}
+					}
 					for (const auto &w : entry.writtenGlobals) {
 						const auto fl = fastTable->flags[w.slot];
 						if (!(fl & MigotoCommandVmUtils::FastGlobalTable::kLocked) &&
 							!(fl & MigotoCommandVmUtils::FastGlobalTable::kPersistent))
 							fastTable->values[w.slot].store(w.value, std::memory_order_relaxed);
 					}
+					if (!entry.writtenTimeGlobalSlots.empty()) {
+						const double nowTime = static_cast<double>(
+							MigotoCommandVmUtils::frameTiming.load(std::memory_order_relaxed).time);
+						for (const size_t slot : entry.writtenTimeGlobalSlots) {
+							if (slot < fastTable->count) {
+								const auto fl = fastTable->flags[slot];
+								if (!(fl & MigotoCommandVmUtils::FastGlobalTable::kLocked) &&
+									!(fl & MigotoCommandVmUtils::FastGlobalTable::kPersistent))
+									fastTable->values[slot].store(nowTime, std::memory_order_relaxed);
+							}
+						}
+					}
 					if (!entry.writtenShaderConstants.empty())
 						MigotoCommandVmUtils::SetScopedGlobalsBatch(entry.writtenShaderConstants);
+					if (!entry.writtenGlobalAliases.empty()) {
+						for (const auto &wa : entry.writtenGlobalAliases) {
+							if (wa.target.empty()) {
+								gResourceAliases.RemoveNormalized(wa.normalizedName);
+							} else {
+								gResourceAliases.AddNormalized(wa.normalizedName, wa.target);
+								if (wa.hasMatchFormat && snapshot)
+									snapshot->SetMatchFormat(wa.normalizedName, wa.matchFormat);
+							}
+						}
+						entry.aliasRevision = gResourceAliases.Revision();
+					}
+				};
+				if (!entry.hasEffect) {
+					replayEntryWrites();
 					DX12_PROF_COUNT("Rm.IndependentDrawCacheHit");
 					DX12PerfDiag::indepCacheHits.fetch_add(1, std::memory_order_relaxed);
 					if (matchedIndependentNoEffectOut)
@@ -3068,24 +3195,20 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 						static_cast<uint32_t>(DX12RuntimeState::GetPresentCount()));
 					if (entry.LockTransientViewPins(touchPresent)) {
 						tlsIndependentCache.boundEntry = &entry;
-						for (const auto &w : entry.writtenGlobals) {
-							const auto fl = fastTable->flags[w.slot];
-							if (!(fl & MigotoCommandVmUtils::FastGlobalTable::kLocked) &&
-								!(fl & MigotoCommandVmUtils::FastGlobalTable::kPersistent))
-								fastTable->values[w.slot].store(w.value, std::memory_order_relaxed);
-						}
-						if (!entry.writtenShaderConstants.empty())
-							MigotoCommandVmUtils::SetScopedGlobalsBatch(entry.writtenShaderConstants);
+						replayEntryWrites();
 						DX12_PROF_COUNT("Rm.IndependentDrawCacheHit");
 						DX12PerfDiag::indepCacheHits.fetch_add(1, std::memory_order_relaxed);
 						replacementOut = &cachedOut;
 						return true;
 					}
 				}
-				DX12PerfDiag::indepCacheRebindFails.fetch_add(1, std::memory_order_relaxed);
-			} else {
-				DX12PerfDiag::indepCacheValidFails.fetch_add(1, std::memory_order_relaxed);
+				anyRebindFailed = true;
 			}
+			}
+			if (anyRebindFailed)
+				DX12PerfDiag::indepCacheRebindFails.fetch_add(1, std::memory_order_relaxed);
+			else if (!anyValid)
+				DX12PerfDiag::indepCacheValidFails.fetch_add(1, std::memory_order_relaxed);
 		}
 	}
 
@@ -3106,8 +3229,10 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 
 	const uint32_t matchedHash = found->first;
 	DX12CommandListExecutor executor(device, list, tlsIa, call, &output);
-	if (fastTable && fastRevision != 0)
+	const bool observeDeps = fastTable && fastRevision != 0;
+	if (observeDeps)
 		executor.EnableIndependentCacheDepRecording();
+	Bunny::DX12ResourceAliasStore::ScopedObserver aliasObserver(observeDeps);
 	DX12TextureOverrideMatch match;
 	match.config = selected->config;
 	match.preRuntimeEffect = selected->preRuntimeEffect;
@@ -3159,7 +3284,6 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 	if (reloadMatches && fastTable && fastRevision != 0 &&
 		DX12PipelineRetirementVersion() == retirementVersion &&
 		!executor.IndependentCacheBlocked() &&
-		!output.hasPerDrawIaOverride &&
 		output.uavIaBarriers.empty() &&
 		output.postCommandLists.empty() &&
 		!output.dynamicDrawPost &&
@@ -3174,12 +3298,14 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 		const auto *ftAfter = MigotoCommandVmUtils::GetThreadFastTable();
 		const auto &deps = executor.GetIndependentCacheDeps();
 		bool cacheable = ftAfter && ftAfter->revision == fastRevision &&
-			deps.fastRevision == fastRevision;
+			deps.fastRevision == fastRevision &&
+			!aliasObserver.observer.overflow;
 		if (cacheable && !output.originalDraw.callerIniParams.empty())
 			cacheable = false;
 		if (cacheable) {
 			for (const auto &draw : output.draws) {
-				if (draw.indirect || draw.streamOutputOverride || draw.iaOverride || !draw.callerIniParams.empty()) {
+				if (draw.indirect || draw.streamOutputOverride || !draw.callerIniParams.empty() ||
+					(draw.iaOverride && !draw.iaOverride->uavIaBarriers.empty())) {
 					cacheable = false;
 					break;
 				}
@@ -3217,11 +3343,18 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 			entry.retirementVersion = retirementVersion;
 			entry.vramEvictionVersion = vramEvictionVersion;
 			entry.fastRevision = fastRevision;
-			entry.aliasRevision = aliasRevision;
+			entry.aliasRevision = gResourceAliases.Revision();
 			entry.hasEffect = hasEffect;
 			entry.readGlobals = deps.readGlobals;
 			entry.writtenGlobals = deps.writtenGlobals;
+			entry.writtenTimeGlobalSlots = deps.writtenTimeGlobalSlots;
+			entry.writtenGlobalCopies = deps.writtenGlobalCopies;
+			entry.readTimeCompares = deps.readTimeCompares;
+			entry.readGlobalCompares = deps.readGlobalCompares;
+			entry.readIniParams = deps.readIniParams;
 			entry.writtenShaderConstants = deps.writtenShaderConstants;
+			entry.readGlobalAliases = std::move(aliasObserver.observer.reads);
+			entry.writtenGlobalAliases = std::move(aliasObserver.observer.writes);
 			entry.readSrvProps.reserve(deps.readSrvProps.size());
 			const auto rootSig = (!deps.readSrvProps.empty() && runtime.graphicsRootSignature)
 				? DX12GetRootSignatureSummaryShared(runtime.graphicsRootSignature)
@@ -3447,7 +3580,16 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 					}
 				}
 			}
-			tlsIndependentCache.entries.insert_or_assign(cacheKey, std::move(entry));
+			auto &bucket = tlsIndependentCache.entries[cacheKey];
+			auto storedEntry = std::make_unique<IndependentDrawCacheEntry>(std::move(entry));
+			if (bucket.variants.size() < IndependentDrawCacheBucket::kMaxVariants) {
+				bucket.variants.push_back(std::move(storedEntry));
+			} else {
+				const size_t evictIdx = bucket.nextEvict++ & (IndependentDrawCacheBucket::kMaxVariants - 1);
+				if (tlsIndependentCache.boundEntry == bucket.variants[evictIdx].get())
+					tlsIndependentCache.boundEntry = nullptr;
+				bucket.variants[evictIdx] = std::move(storedEntry);
+			}
 			DX12_PROF_COUNT("Rm.IndependentDrawCacheStore");
 			DX12PerfDiag::indepCacheStores.fetch_add(1, std::memory_order_relaxed);
 		}
@@ -4163,7 +4305,7 @@ public:
 			it->second.vm = caller;
 			it->second.vm.branches.clear(); // Branch frames belong to the caller, never to the child.
 			if (isolateLocals)
-				it->second.vm.localScopes.clear();
+				it->second.vm.ClearLocalScopes();
 			it->second.vm.PushLocalScope();
 		}
 		return it->second;
@@ -4216,8 +4358,10 @@ public:
 			if (!locals.section && locals.branches.empty())
 				continue;
 			auto &frame = (*this)(*locals.body);
-			if (locals.section)
+			if (locals.section) {
 				frame.vm.localScopes.back() = *locals.section;
+				frame.vm.InvalidateLocalScopeBloom(frame.vm.localScopes.size() - 1);
+			}
 			frame.branchLocals = locals.branches;
 		}
 	}

@@ -28,6 +28,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 #include "MigotoIniCommandListUtils.hpp"
 
@@ -74,6 +75,7 @@ class DX12ResourceAliasStore
 		uint64_t revision = 0;
 		bool isIdentity = false;
 		std::wstring query;
+		std::wstring normalizedQuery;
 		std::wstring result;
 	};
 
@@ -112,6 +114,114 @@ class DX12ResourceAliasStore
 	}
 
 public:
+	struct AliasReadEntry
+	{
+		std::wstring query;
+		std::wstring result;
+	};
+
+	struct AliasWriteEntry
+	{
+		std::wstring normalizedName;
+		std::wstring target; // empty => RemoveNormalized
+		bool hasMatchFormat = false;
+		uint32_t matchFormat = UINT32_MAX;
+	};
+
+	struct AliasAccessObserver
+	{
+		static constexpr size_t kMaxEntries = 32;
+		std::vector<AliasReadEntry> reads;
+		std::vector<AliasWriteEntry> writes;
+		bool overflow = false;
+
+		void RecordRead(const std::wstring &query, std::wstring_view normalizedQuery, const std::wstring &result)
+		{
+			if (overflow)
+				return;
+			for (const auto &w : writes) {
+				if (w.normalizedName == normalizedQuery)
+					return; // live value came from this draw's own write
+			}
+			for (const auto &r : reads) {
+				if (r.query == query)
+					return;
+			}
+			if (reads.size() >= kMaxEntries) {
+				overflow = true;
+				return;
+			}
+			reads.push_back({ query, result });
+		}
+
+		void RecordWrite(const std::wstring &normalizedName, const std::wstring &target)
+		{
+			if (overflow)
+				return;
+			for (auto &w : writes) {
+				if (w.normalizedName == normalizedName) {
+					w.target = target;
+					w.hasMatchFormat = false;
+					w.matchFormat = UINT32_MAX;
+					return;
+				}
+			}
+			if (writes.size() >= kMaxEntries) {
+				overflow = true;
+				return;
+			}
+			writes.push_back({ normalizedName, target, false, UINT32_MAX });
+		}
+
+		void RecordWriteMatchFormat(const std::wstring &normalizedName, uint32_t matchFormat)
+		{
+			if (overflow)
+				return;
+			for (auto &w : writes) {
+				if (w.normalizedName == normalizedName) {
+					w.hasMatchFormat = true;
+					w.matchFormat = matchFormat;
+					return;
+				}
+			}
+			overflow = true;
+		}
+	};
+
+	class ScopedObserver
+	{
+	public:
+		AliasAccessObserver observer;
+		explicit ScopedObserver(bool enable)
+			: mPrev(tActiveObserver), mActive(enable)
+		{
+			if (mActive)
+				tActiveObserver = &observer;
+		}
+		~ScopedObserver()
+		{
+			if (mActive)
+				tActiveObserver = mPrev;
+		}
+		ScopedObserver(const ScopedObserver &) = delete;
+		ScopedObserver &operator=(const ScopedObserver &) = delete;
+	private:
+		AliasAccessObserver *mPrev = nullptr;
+		bool mActive = false;
+	};
+
+	static void MarkObserverOverflow() noexcept
+	{
+		if (tActiveObserver)
+			tActiveObserver->overflow = true;
+	}
+
+	static void RecordObserverMatchFormat(const std::wstring &normalizedName, uint32_t matchFormat)
+	{
+		if (tActiveObserver)
+			tActiveObserver->RecordWriteMatchFormat(normalizedName, matchFormat);
+	}
+
 	// Registers name -> target. Name keys are normalized to lower case so
 	// ini-style case differences cannot split an alias; the target keeps its
 	// original spelling because it is used verbatim for resource loading.
@@ -124,6 +234,8 @@ public:
 	{
 		if (name.empty() || target.empty())
 			return false;
+		if (tActiveObserver)
+			tActiveObserver->RecordWrite(name, target);
 		std::lock_guard<std::mutex> lock(mMutex);
 		auto [entry, inserted] = mAliases.try_emplace(name, target);
 		if (inserted) {
@@ -144,8 +256,13 @@ public:
 	// loading); a cycle or overlong chain reports the original query.
 	std::wstring Resolve(const std::wstring &name) const
 	{
-		if (name.empty() || !mHasAny.load(std::memory_order_acquire))
+		if (name.empty())
 			return name;
+		if (!mHasAny.load(std::memory_order_acquire)) {
+			if (tActiveObserver)
+				tActiveObserver->RecordRead(name, Normalize(name), name);
+			return name;
+		}
 		const bool cacheable = name.size() <= 256;
 		const uint64_t rev = cacheable ? mRevision.load(std::memory_order_acquire) : 0;
 		TlsCacheEntry *cacheSlot = nullptr;
@@ -154,7 +271,10 @@ public:
 			if (cacheSlot->revision == rev &&
 				cacheSlot->query.size() == name.size() &&
 				cacheSlot->query == name) {
-				return cacheSlot->isIdentity ? name : cacheSlot->result;
+				const std::wstring &hitResult = cacheSlot->isIdentity ? name : cacheSlot->result;
+				if (tActiveObserver)
+					tActiveObserver->RecordRead(name, cacheSlot->normalizedQuery, hitResult);
+				return hitResult;
 			}
 		}
 		const std::wstring_view trimmed = MigotoIniCommandListUtils::TrimView(name);
@@ -210,16 +330,21 @@ public:
 			cacheSlot->revision = lockedRev;
 			cacheSlot->isIdentity = isIdentity;
 			cacheSlot->query = name;
+			cacheSlot->normalizedQuery.assign(key.data(), key.size());
 			if (!isIdentity)
 				cacheSlot->result = resolved;
 			else
 				cacheSlot->result.clear();
 		}
+		if (tActiveObserver)
+			tActiveObserver->RecordRead(name, key, resolved);
 		return resolved;
 	}
 
 	void Clear()
 	{
+		if (tActiveObserver)
+			tActiveObserver->overflow = true;
 		std::lock_guard<std::mutex> lock(mMutex);
 		if (!mAliases.empty()) {
 			mAliases.clear();
@@ -230,12 +355,14 @@ public:
 
 	void Remove(const std::wstring &name)
 	{
-		if (mHasAny.load(std::memory_order_acquire))
+		if (tActiveObserver || mHasAny.load(std::memory_order_acquire))
 			RemoveNormalized(Normalize(name));
 	}
 
 	void RemoveNormalized(const std::wstring &name)
 	{
+		if (tActiveObserver && !name.empty())
+			tActiveObserver->RecordWrite(name, {});
 		if (!mHasAny.load(std::memory_order_acquire))
 			return;
 		std::lock_guard<std::mutex> lock(mMutex);
@@ -294,6 +421,7 @@ public:
 		return target.empty() ? value : std::wstring(target);
 	}
 
+	inline static thread_local AliasAccessObserver *tActiveObserver = nullptr;
 	mutable std::mutex mMutex; // const Resolve() locks
 	std::unordered_map<std::wstring, Destination, TransparentHash, TransparentEqual> mAliases;
 	std::atomic<bool> mHasAny{ false };

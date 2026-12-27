@@ -15289,10 +15289,10 @@ static void TestVramEvictionLifecycle(ID3D12Device *device)
 		Require(texAlive && aliasAlive, "active <captured> alias keeps underlying file texture alive");
 	}
 
-	// Once both file texture and <captured> alias go idle past normal 60s wall-clock limit, both are evicted cleanly.
+	// Once both file texture and <captured> alias go idle past normal 5-minute wall-clock limit, both are evicted cleanly.
 	extern void DX12AdvanceVramEvictTestClockMs(UINT64 deltaMs);
 	advancePresents(360);
-	DX12AdvanceVramEvictTestClockMs(61000ull);
+	DX12AdvanceVramEvictTestClockMs(301000ull);
 	RetireExpiredLoadedResources();
 	{
 		AcquireSRWLockShared(&gModLock);

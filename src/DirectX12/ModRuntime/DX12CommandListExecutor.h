@@ -473,7 +473,11 @@ public:
 		DX12TextureOverrideTargetCacheKey,
 		std::vector<DX12TextureOverrideMatch>,
 		DX12TextureOverrideTargetCacheKeyHash> targetTextureOverrideCache;
-	std::unordered_map<std::wstring, std::wstring> localResourceAliases;
+	std::unordered_map<
+		std::wstring,
+		std::wstring,
+		CaseInsensitiveWStringHash,
+		CaseInsensitiveWStringEqual> localResourceAliases;
 	std::unordered_map<UINT, std::wstring> pixelShaderResourceNames;
 	DX12IaHashState currentIaState;
 	DX12DispatchSlotMap computeResources;
@@ -507,7 +511,7 @@ public:
 			localResourceAliases.clear();
 		if (!pixelShaderResourceNames.empty())
 			pixelShaderResourceNames.clear();
-		vm.localScopes.clear();
+		vm.ClearLocalScopes();
 		vm.branches.clear();
 		vm.postAssignments.clear();
 		vm.call = {};
@@ -785,7 +789,8 @@ public:
 		};
 		mVm.targetIdentity = [](const void *context, std::wstring_view targetName, std::wstring_view iniNamespace) {
 			const auto &executor = *static_cast<const DX12CommandListExecutor *>(context);
-			executor.BlockIndependentCache();
+			if (!executor.AllowTargetIdentityForIndependentCache(targetName))
+				executor.BlockIndependentCache();
 			return executor.ReadTargetIdentity(targetName, iniNamespace);
 		};
 		mVm.regionHash = [](const void *context, std::wstring_view targetName, std::wstring_view iniNamespace,
@@ -961,8 +966,33 @@ public:
 			unsigned iniParamOffset = UINT_MAX;
 			float value = 0.0f;
 		};
+		enum class TimeCmpOp : uint8_t { Eq = 0, Ne = 1, Lt = 2, Le = 3, Gt = 4, Ge = 5 };
+		struct TimeGlobalCompare {
+			size_t slot = 0;
+			TimeCmpOp op = TimeCmpOp::Ne;
+			bool result = false;
+		};
+		struct GlobalGlobalCompare {
+			size_t lhsSlot = 0;
+			size_t rhsSlot = 0;
+			TimeCmpOp op = TimeCmpOp::Ne;
+			bool result = false;
+		};
+		struct GlobalCopyWrite {
+			size_t dstSlot = 0;
+			size_t srcSlot = 0;
+		};
+		struct IniParamRead {
+			unsigned offset = 0;
+			float value = 0.0f;
+		};
 		std::vector<GlobalEntry> readGlobals;
 		std::vector<GlobalEntry> writtenGlobals;
+		std::vector<size_t> writtenTimeGlobalSlots;
+		std::vector<GlobalCopyWrite> writtenGlobalCopies;
+		std::vector<TimeGlobalCompare> readTimeCompares;
+		std::vector<GlobalGlobalCompare> readGlobalCompares;
+		std::vector<IniParamRead> readIniParams;
 		std::vector<ShaderConstantWrite> writtenShaderConstants;
 		std::vector<SrvPropRead> readSrvProps;
 		std::vector<ResourcePropRead> readResourceProps;
@@ -1005,6 +1035,31 @@ public:
 	{
 		if (!mRecordIndependentCacheDeps || mIndependentCacheDeps.blocked)
 			return;
+		for (const size_t ts : mIndependentCacheDeps.writtenTimeGlobalSlots) {
+			if (ts == slot) {
+				BlockIndependentCache(__LINE__);
+				return;
+			}
+		}
+		for (size_t i = 0; i < mIndependentCacheDeps.writtenGlobalCopies.size(); ++i) {
+			if (mIndependentCacheDeps.writtenGlobalCopies[i].dstSlot == slot) {
+				const size_t srcSlot = mIndependentCacheDeps.writtenGlobalCopies[i].srcSlot;
+				mIndependentCacheDeps.writtenGlobalCopies.erase(
+					mIndependentCacheDeps.writtenGlobalCopies.begin() + static_cast<std::ptrdiff_t>(i));
+				bool foundWrite = false;
+				for (auto &w : mIndependentCacheDeps.writtenGlobals) {
+					if (w.slot == slot) {
+						w.value = value;
+						foundWrite = true;
+						break;
+					}
+				}
+				if (!foundWrite)
+					mIndependentCacheDeps.writtenGlobals.push_back({ slot, value });
+				RecordIndependentGlobalReadSlot(srcSlot, value);
+				return;
+			}
+		}
 		for (const auto &w : mIndependentCacheDeps.writtenGlobals) {
 			if (w.slot == slot)
 				return; // First access was a write: internal temporary, not external read dep.
@@ -1020,6 +1075,14 @@ public:
 	{
 		if (!mRecordIndependentCacheDeps || mIndependentCacheDeps.blocked)
 			return;
+		for (const auto &gc : mIndependentCacheDeps.writtenGlobalCopies) {
+			if (gc.srcSlot == slot) {
+				BlockIndependentCache(__LINE__);
+				return;
+			}
+		}
+		std::erase(mIndependentCacheDeps.writtenTimeGlobalSlots, slot);
+		std::erase_if(mIndependentCacheDeps.writtenGlobalCopies, [slot](const auto &gc) { return gc.dstSlot == slot; });
 		for (auto &w : mIndependentCacheDeps.writtenGlobals) {
 			if (w.slot == slot) {
 				w.value = value;
@@ -1027,6 +1090,103 @@ public:
 			}
 		}
 		mIndependentCacheDeps.writtenGlobals.push_back({ slot, value });
+	}
+
+	void RecordIndependentTimeGlobalWriteSlot(size_t slot)
+	{
+		if (!mRecordIndependentCacheDeps || mIndependentCacheDeps.blocked)
+			return;
+		for (const auto &gc : mIndependentCacheDeps.writtenGlobalCopies) {
+			if (gc.srcSlot == slot) {
+				BlockIndependentCache(__LINE__);
+				return;
+			}
+		}
+		std::erase_if(mIndependentCacheDeps.writtenGlobals, [slot](const auto &w) { return w.slot == slot; });
+		std::erase_if(mIndependentCacheDeps.writtenGlobalCopies, [slot](const auto &gc) { return gc.dstSlot == slot; });
+		for (const size_t ts : mIndependentCacheDeps.writtenTimeGlobalSlots) {
+			if (ts == slot)
+				return;
+		}
+		mIndependentCacheDeps.writtenTimeGlobalSlots.push_back(slot);
+	}
+
+	void RecordIndependentGlobalCopyWrite(size_t dstSlot, size_t srcSlot)
+	{
+		if (!mRecordIndependentCacheDeps || mIndependentCacheDeps.blocked)
+			return;
+		if (dstSlot == srcSlot)
+			return;
+		for (const auto &gc : mIndependentCacheDeps.writtenGlobalCopies) {
+			if (gc.srcSlot == dstSlot) {
+				BlockIndependentCache(__LINE__);
+				return;
+			}
+		}
+		std::erase_if(mIndependentCacheDeps.writtenGlobals, [dstSlot](const auto &w) { return w.slot == dstSlot; });
+		std::erase(mIndependentCacheDeps.writtenTimeGlobalSlots, dstSlot);
+		for (auto &gc : mIndependentCacheDeps.writtenGlobalCopies) {
+			if (gc.dstSlot == dstSlot) {
+				gc.srcSlot = srcSlot;
+				return;
+			}
+		}
+		mIndependentCacheDeps.writtenGlobalCopies.push_back({ dstSlot, srcSlot });
+	}
+
+	bool IsGlobalSlotWrittenInDraw(size_t slot) const noexcept
+	{
+		for (const size_t ts : mIndependentCacheDeps.writtenTimeGlobalSlots) {
+			if (ts == slot)
+				return true;
+		}
+		for (const auto &gc : mIndependentCacheDeps.writtenGlobalCopies) {
+			if (gc.dstSlot == slot)
+				return true;
+		}
+		for (const auto &w : mIndependentCacheDeps.writtenGlobals) {
+			if (w.slot == slot)
+				return true;
+		}
+		return false;
+	}
+
+	void RecordIndependentIniParamRead(unsigned offset, float value) const
+	{
+		if (!mRecordIndependentCacheDeps || mIndependentCacheDeps.blocked)
+			return;
+		for (const auto &w : mIndependentCacheDeps.writtenShaderConstants) {
+			if (w.iniParamOffset == offset)
+				return; // Already overwritten in this draw.
+		}
+		for (const auto &r : mIndependentCacheDeps.readIniParams) {
+			if (r.offset == offset)
+				return;
+		}
+		mIndependentCacheDeps.readIniParams.push_back({ offset, value });
+	}
+
+	bool AllowTargetIdentityForIndependentCache(std::wstring_view targetName) const noexcept
+	{
+		if (!mRecordIndependentCacheDeps)
+			return true;
+		if (MigotoCommandVmUtils::EqualsAsciiI(targetName, L"null"))
+			return true;
+		if (!mAllowNullIdentityInCurrentExpr)
+			return false;
+		if (targetName.size() == 2 && MigotoCommandVmUtils::LowerAsciiFast(targetName[0]) == L'o') {
+			const wchar_t c1 = MigotoCommandVmUtils::LowerAsciiFast(targetName[1]);
+			if (c1 == L'd' || (c1 >= L'0' && c1 <= L'7'))
+				return true;
+		}
+		if (targetName.size() > 4 && targetName[2] == L'-' &&
+			MigotoCommandVmUtils::LowerAsciiFast(targetName[1]) == L's' &&
+			MigotoCommandVmUtils::LowerAsciiFast(targetName[3]) == L't') {
+			const wchar_t s0 = MigotoCommandVmUtils::LowerAsciiFast(targetName[0]);
+			if (s0 == L'p' || s0 == L'v' || s0 == L'h' || s0 == L'd' || s0 == L'g')
+				return true;
+		}
+		return false;
 	}
 
 	void RecordIndependentShaderConstantWrite(const std::wstring &name, float value, unsigned iniParamOffset = UINT_MAX)
@@ -1049,8 +1209,12 @@ public:
 		if (!mRecordIndependentCacheDeps || mIndependentCacheDeps.blocked)
 			return;
 		if (property == migoto::ResourceProperty::Identity) {
-			BlockIndependentCache(__LINE__);
-			return;
+			if (!mAllowNullIdentityInCurrentExpr) {
+				BlockIndependentCache(__LINE__);
+				return;
+			}
+			// Nullness-only check: collapse exact pointer identity to 0.0f vs 1.0f.
+			value = (value == 0.0f) ? 0.0f : 1.0f;
 		}
 		const uint32_t stageKey = static_cast<uint32_t>(stage);
 		const uint32_t propKey = static_cast<uint32_t>(property);
@@ -1077,6 +1241,120 @@ public:
 		mIndependentCacheDeps.readResourceProps.push_back({ name, std::wstring(iniNamespace), propKey, value.has_value(), value.value_or(0.0f) });
 	}
 
+	static bool EvalTimeCompare(double t, double g, IndependentCacheDeps::TimeCmpOp op) noexcept
+	{
+		using Op = IndependentCacheDeps::TimeCmpOp;
+		switch (op) {
+		case Op::Eq: return t == g;
+		case Op::Ne: return t != g;
+		case Op::Lt: return t < g;
+		case Op::Le: return t <= g;
+		case Op::Gt: return t > g;
+		case Op::Ge: return t >= g;
+		}
+		return false;
+	}
+
+	bool RecordIndependentTimeCompare(std::wstring_view rawVar, std::wstring_view iniNamespace,
+		IndependentCacheDeps::TimeCmpOp op) const
+	{
+		if (!mRecordIndependentCacheDeps || mIndependentCacheDeps.blocked)
+			return true;
+		if (mIndependentCacheDeps.readTimeCompares.size() >= 16) {
+			BlockIndependentCache(__LINE__);
+			return false;
+		}
+		std::wstring lower = MigotoCommandVmUtils::ToLowerFast(rawVar);
+		if (lower.size() < 2 || lower.front() != L'$' || lower.find(L'[') != std::wstring::npos ||
+			migoto::VariableTokenEnd(lower, 1, true) != lower.size()) {
+			BlockIndependentCache(__LINE__);
+			return false;
+		}
+		const std::wstring *qualPtr = nullptr;
+		if (lower[1] != L'\\' && !iniNamespace.empty()) {
+			const auto &q = MigotoCommandVmUtils::NamespacedVariableTls(lower, iniNamespace);
+			if (!q.empty())
+				qualPtr = &q;
+		}
+		const auto ctx = mVm.Context(iniNamespace);
+		if (MigotoCommandVmUtils::FindLocal(ctx, lower, qualPtr)) {
+			BlockIndependentCache(__LINE__);
+			return false;
+		}
+		const auto *ft = MigotoCommandVmUtils::GetThreadFastTable();
+		if (!ft || ft->revision != mIndependentCacheDeps.fastRevision) {
+			BlockIndependentCache(__LINE__);
+			return false;
+		}
+		MigotoCommandVmUtils::CachedGlobalSlot tmpSlot;
+		const size_t idx = MigotoCommandVmUtils::ResolveFastSlot(*ft, lower, iniNamespace, qualPtr, tmpSlot);
+		if (idx >= ft->count) {
+			BlockIndependentCache(__LINE__);
+			return false;
+		}
+		if (IsGlobalSlotWrittenInDraw(idx)) {
+			BlockIndependentCache(__LINE__);
+			return false;
+		}
+		const double nowTime = static_cast<double>(
+			MigotoCommandVmUtils::frameTiming.load(std::memory_order_relaxed).time);
+		const double curVal = ft->values[idx].load(std::memory_order_relaxed);
+		const bool result = EvalTimeCompare(nowTime, curVal, op);
+		for (const auto &existing : mIndependentCacheDeps.readTimeCompares) {
+			if (existing.slot == idx && existing.op == op && existing.result == result)
+				return true;
+		}
+		mIndependentCacheDeps.readTimeCompares.push_back({ idx, op, result });
+		return true;
+	}
+
+	bool TryRecordIndependentGlobalCompare(std::wstring_view rawLhs, std::wstring_view rawRhs,
+		std::wstring_view iniNamespace, IndependentCacheDeps::TimeCmpOp op) const
+	{
+		if (!mRecordIndependentCacheDeps || mIndependentCacheDeps.blocked)
+			return false;
+		if (mIndependentCacheDeps.readGlobalCompares.size() >= 16)
+			return false;
+		auto resolveFast = [&](std::wstring_view raw, size_t &outSlot) -> bool {
+			std::wstring lower = MigotoCommandVmUtils::ToLowerFast(raw);
+			if (lower.size() < 2 || lower.front() != L'$' || lower.find(L'[') != std::wstring::npos ||
+				migoto::VariableTokenEnd(lower, 1, true) != lower.size())
+				return false;
+			const std::wstring *qualPtr = nullptr;
+			if (lower[1] != L'\\' && !iniNamespace.empty()) {
+				const auto &q = MigotoCommandVmUtils::NamespacedVariableTls(lower, iniNamespace);
+				if (!q.empty())
+					qualPtr = &q;
+			}
+			const auto ctx = mVm.Context(iniNamespace);
+			if (MigotoCommandVmUtils::FindLocal(ctx, lower, qualPtr))
+				return false;
+			const auto *ft = MigotoCommandVmUtils::GetThreadFastTable();
+			if (!ft || ft->revision != mIndependentCacheDeps.fastRevision)
+				return false;
+			MigotoCommandVmUtils::CachedGlobalSlot tmpSlot;
+			const size_t idx = MigotoCommandVmUtils::ResolveFastSlot(*ft, lower, iniNamespace, qualPtr, tmpSlot);
+			if (idx >= ft->count || IsGlobalSlotWrittenInDraw(idx))
+				return false;
+			outSlot = idx;
+			return true;
+		};
+		size_t lhsSlot = 0, rhsSlot = 0;
+		if (!resolveFast(rawLhs, lhsSlot) || !resolveFast(rawRhs, rhsSlot))
+			return false;
+		const auto *ft = MigotoCommandVmUtils::GetThreadFastTable();
+		const double lhsVal = ft->values[lhsSlot].load(std::memory_order_relaxed);
+		const double rhsVal = ft->values[rhsSlot].load(std::memory_order_relaxed);
+		const bool result = EvalTimeCompare(lhsVal, rhsVal, op);
+		for (const auto &existing : mIndependentCacheDeps.readGlobalCompares) {
+			if (existing.lhsSlot == lhsSlot && existing.rhsSlot == rhsSlot &&
+				existing.op == op && existing.result == result)
+				return true;
+		}
+		mIndependentCacheDeps.readGlobalCompares.push_back({ lhsSlot, rhsSlot, op, result });
+		return true;
+	}
+
 	bool RecordIndependentGlobalReadName(std::wstring_view rawName, std::wstring_view iniNamespace) const
 	{
 		if (!mRecordIndependentCacheDeps || mIndependentCacheDeps.blocked)
@@ -1087,10 +1365,12 @@ public:
 			BlockIndependentCache(__LINE__);
 			return false;
 		}
-		std::wstring qual;
-		if (lower[1] != L'\\' && !iniNamespace.empty())
-			qual = migoto::NamespacedVariable(lower, iniNamespace);
-		const std::wstring *qualPtr = qual.empty() ? nullptr : &qual;
+		const std::wstring *qualPtr = nullptr;
+		if (lower[1] != L'\\' && !iniNamespace.empty()) {
+			const auto &q = MigotoCommandVmUtils::NamespacedVariableTls(lower, iniNamespace);
+			if (!q.empty())
+				qualPtr = &q;
+		}
 		const auto ctx = mVm.Context(iniNamespace);
 		if (MigotoCommandVmUtils::FindLocal(ctx, lower, qualPtr))
 			return true; // Draw-local variable: its initializer/assignments are scanned within this execution.
@@ -1111,57 +1391,208 @@ public:
 
 	bool ScanIndependentCacheExpr(std::wstring_view expr, std::wstring_view iniNamespace) const
 	{
+		mAllowNullIdentityInCurrentExpr = false;
 		if (!mRecordIndependentCacheDeps || mIndependentCacheDeps.blocked)
 			return true;
+		bool sawNullIdentity = false;
 		size_t i = 0;
 		const size_t n = expr.size();
 		auto skipWs = [&] {
 			while (i < n && (expr[i] == L' ' || expr[i] == L'\t' || expr[i] == L'\r' || expr[i] == L'\n'))
 				++i;
 		};
+		auto consumeEqOp = [&]() -> bool {
+			skipWs();
+			if (i + 3 <= n && ((expr[i] == L'=' && expr[i + 1] == L'=' && expr[i + 2] == L'=') ||
+				(expr[i] == L'!' && expr[i + 1] == L'=' && expr[i + 2] == L'='))) {
+				i += 3;
+				return true;
+			}
+			if (i + 2 <= n && ((expr[i] == L'=' && expr[i + 1] == L'=') ||
+				(expr[i] == L'!' && expr[i + 1] == L'='))) {
+				i += 2;
+				return true;
+			}
+			return false;
+		};
+		auto isDigitFast = [](wchar_t ch) noexcept -> bool {
+			return ch >= L'0' && ch <= L'9';
+		};
+		auto isXDigitFast = [](wchar_t ch) noexcept -> bool {
+			return (ch >= L'0' && ch <= L'9') || (ch >= L'a' && ch <= L'f') || (ch >= L'A' && ch <= L'F');
+		};
+		auto isAlphaFast = [](wchar_t ch) noexcept -> bool {
+			return (ch >= L'a' && ch <= L'z') || (ch >= L'A' && ch <= L'Z');
+		};
+		auto isAlnumFast = [](wchar_t ch) noexcept -> bool {
+			return (ch >= L'a' && ch <= L'z') || (ch >= L'A' && ch <= L'Z') || (ch >= L'0' && ch <= L'9');
+		};
+		auto isOpCharFast = [](wchar_t ch) noexcept -> bool {
+			switch (ch) {
+			case L'+': case L'-': case L'*': case L'/': case L'%':
+			case L'=': case L'!': case L'<': case L'>': case L'|':
+			case L'&': case L'^': case L'~': case L'(': case L')': case L',':
+				return true;
+			default:
+				return false;
+			}
+		};
+		auto consumeNullIdent = [&]() -> bool {
+			skipWs();
+			if (i + 4 <= n && MigotoCommandVmUtils::EqualsAsciiI(expr.substr(i, 4), L"null") &&
+				(i + 4 == n || !(isAlnumFast(expr[i + 4]) || expr[i + 4] == L'_'))) {
+				i += 4;
+				return true;
+			}
+			return false;
+		};
+		auto isSafeTimeCmpBoundaryBefore = [&](size_t tokStart) -> bool {
+			size_t p = tokStart;
+			while (p > 0 && (expr[p - 1] == L' ' || expr[p - 1] == L'\t' || expr[p - 1] == L'\r' || expr[p - 1] == L'\n'))
+				--p;
+			if (p == 0)
+				return true;
+			const wchar_t prev = expr[p - 1];
+			return prev == L'(' || prev == L'&' || prev == L'|' || prev == L'!' || prev == L',';
+		};
+		auto isSafeTimeCmpBoundaryAfter = [&](size_t pos) -> bool {
+			while (pos < n && (expr[pos] == L' ' || expr[pos] == L'\t' || expr[pos] == L'\r' || expr[pos] == L'\n'))
+				++pos;
+			if (pos >= n)
+				return true;
+			const wchar_t next = expr[pos];
+			return next == L')' || next == L'&' || next == L'|' || next == L',';
+		};
+		auto consumeCmpOpAt = [&](size_t &pos, IndependentCacheDeps::TimeCmpOp &outOp) -> bool {
+			using Op = IndependentCacheDeps::TimeCmpOp;
+			while (pos < n && (expr[pos] == L' ' || expr[pos] == L'\t' || expr[pos] == L'\r' || expr[pos] == L'\n'))
+				++pos;
+			if (pos + 3 <= n) {
+				if (expr[pos] == L'=' && expr[pos + 1] == L'=' && expr[pos + 2] == L'=') {
+					outOp = Op::Eq; pos += 3; return true;
+				}
+				if (expr[pos] == L'!' && expr[pos + 1] == L'=' && expr[pos + 2] == L'=') {
+					outOp = Op::Ne; pos += 3; return true;
+				}
+			}
+			if (pos + 2 <= n) {
+				if (expr[pos] == L'=' && expr[pos + 1] == L'=') { outOp = Op::Eq; pos += 2; return true; }
+				if (expr[pos] == L'!' && expr[pos + 1] == L'=') { outOp = Op::Ne; pos += 2; return true; }
+				if (expr[pos] == L'<' && expr[pos + 1] == L'=') { outOp = Op::Le; pos += 2; return true; }
+				if (expr[pos] == L'>' && expr[pos + 1] == L'=') { outOp = Op::Ge; pos += 2; return true; }
+			}
+			if (pos < n) {
+				if (expr[pos] == L'<') { outOp = Op::Lt; ++pos; return true; }
+				if (expr[pos] == L'>') { outOp = Op::Gt; ++pos; return true; }
+			}
+			return false;
+		};
 		while (i < n) {
 			skipWs();
 			if (i >= n)
 				break;
 			const wchar_t c = expr[i];
-			if (wcschr(L"+-*/%=!<>|&^~(),", c)) {
+			if (isOpCharFast(c)) {
 				++i;
 				continue;
 			}
-			if (iswdigit(c) || c == L'.') {
+			if (isDigitFast(c) || c == L'.') {
 				if (c == L'0' && i + 1 < n && (expr[i + 1] == L'x' || expr[i + 1] == L'X')) {
 					i += 2;
-					while (i < n && iswxdigit(expr[i]))
+					while (i < n && isXDigitFast(expr[i]))
 						++i;
 				} else {
-					while (i < n && (iswdigit(expr[i]) || expr[i] == L'.'))
+					while (i < n && (isDigitFast(expr[i]) || expr[i] == L'.'))
 						++i;
 					if (i < n && (expr[i] == L'e' || expr[i] == L'E')) {
 						++i;
 						if (i < n && (expr[i] == L'+' || expr[i] == L'-'))
 							++i;
-						while (i < n && iswdigit(expr[i]))
+						while (i < n && isDigitFast(expr[i]))
 							++i;
 					}
 				}
 				continue;
 			}
 			if (c == L'$') {
+				const size_t varStart = i;
 				const size_t end = migoto::VariableTokenEnd(expr, i + 1, true);
 				if (end <= i + 1 || (end < n && expr[end] == L'[')) {
 					BlockIndependentCache(__LINE__);
 					return false;
+				}
+				if (isSafeTimeCmpBoundaryBefore(varStart)) {
+					size_t probe = end;
+					IndependentCacheDeps::TimeCmpOp rawOp{};
+					if (consumeCmpOpAt(probe, rawOp)) {
+						while (probe < n && (expr[probe] == L' ' || expr[probe] == L'\t' || expr[probe] == L'\r' || expr[probe] == L'\n'))
+							++probe;
+						if (probe + 4 <= n && MigotoCommandVmUtils::EqualsAsciiI(expr.substr(probe, 4), L"time") &&
+							(probe + 4 == n || !(isAlnumFast(expr[probe + 4]) || expr[probe + 4] == L'_')) &&
+							isSafeTimeCmpBoundaryAfter(probe + 4)) {
+							using Op = IndependentCacheDeps::TimeCmpOp;
+							Op flipped = rawOp;
+							if (rawOp == Op::Lt) flipped = Op::Gt;
+							else if (rawOp == Op::Le) flipped = Op::Ge;
+							else if (rawOp == Op::Gt) flipped = Op::Lt;
+							else if (rawOp == Op::Ge) flipped = Op::Le;
+							if (!RecordIndependentTimeCompare(expr.substr(varStart, end - varStart), iniNamespace, flipped))
+								return false;
+							i = probe + 4;
+							continue;
+						}
+						if (probe < n && expr[probe] == L'$') {
+							const size_t rhsEnd = migoto::VariableTokenEnd(expr, probe + 1, true);
+							if (rhsEnd > probe + 1 && (rhsEnd == n || expr[rhsEnd] != L'[') &&
+								isSafeTimeCmpBoundaryAfter(rhsEnd) &&
+								TryRecordIndependentGlobalCompare(
+									expr.substr(varStart, end - varStart),
+									expr.substr(probe, rhsEnd - probe),
+									iniNamespace, rawOp)) {
+								i = rhsEnd;
+								continue;
+							}
+						}
+					}
 				}
 				if (!RecordIndependentGlobalReadName(expr.substr(i, end - i), iniNamespace))
 					return false;
 				i = end;
 				continue;
 			}
-			if (iswalpha(c) || c == L'_') {
+			if (isAlphaFast(c) || c == L'_') {
 				const size_t start = i;
-				while (i < n && (iswalnum(expr[i]) || expr[i] == L'_'))
+				while (i < n && (isAlnumFast(expr[i]) || expr[i] == L'_'))
 					++i;
 				const std::wstring_view ident = expr.substr(start, i - start);
+				if (MigotoCommandVmUtils::EqualsAsciiI(ident, L"time") && isSafeTimeCmpBoundaryBefore(start)) {
+					size_t probe = i;
+					IndependentCacheDeps::TimeCmpOp cmpOp{};
+					if (consumeCmpOpAt(probe, cmpOp)) {
+						while (probe < n && (expr[probe] == L' ' || expr[probe] == L'\t' || expr[probe] == L'\r' || expr[probe] == L'\n'))
+							++probe;
+						if (probe < n && expr[probe] == L'$') {
+							const size_t vEnd = migoto::VariableTokenEnd(expr, probe + 1, true);
+							if (vEnd > probe + 1 && (vEnd == n || expr[vEnd] != L'[') && isSafeTimeCmpBoundaryAfter(vEnd)) {
+								if (!RecordIndependentTimeCompare(expr.substr(probe, vEnd - probe), iniNamespace, cmpOp))
+									return false;
+								i = vEnd;
+								continue;
+							}
+						}
+					}
+				}
+				if (MigotoCommandVmUtils::EqualsAsciiI(ident, L"true") ||
+					MigotoCommandVmUtils::EqualsAsciiI(ident, L"false") ||
+					MigotoCommandVmUtils::EqualsAsciiI(ident, L"index_count") ||
+					MigotoCommandVmUtils::EqualsAsciiI(ident, L"instance_count") ||
+					MigotoCommandVmUtils::EqualsAsciiI(ident, L"first_index") ||
+					MigotoCommandVmUtils::EqualsAsciiI(ident, L"first_vertex") ||
+					MigotoCommandVmUtils::EqualsAsciiI(ident, L"first_instance") ||
+					MigotoCommandVmUtils::StartsWithAsciiI(ident, L"dxgi_format_") ||
+					MigotoCommandVmUtils::StartsWithAsciiI(ident, L"d3d11_bind_")) {
+					continue;
+				}
 				if (MigotoCommandVmUtils::EqualsAsciiI(ident, L"draw_rt_count")) {
 					skipWs();
 					if (i + 1 >= n || expr[i] != L'(') {
@@ -1186,7 +1617,7 @@ public:
 					++i;
 					skipWs();
 					const size_t dStart = i;
-					while (i < n && iswdigit(expr[i]))
+					while (i < n && isDigitFast(expr[i]))
 						++i;
 					if (i == dStart) {
 						BlockIndependentCache(__LINE__);
@@ -1200,31 +1631,73 @@ public:
 					++i;
 					continue;
 				}
-				if (MigotoCommandVmUtils::EqualsAsciiI(ident, L"o0")) {
-					skipWs();
-					if (i + 2 > n || expr[i] != L'-' || expr[i + 1] != L'>') {
+				if (ident.size() == 2 && MigotoCommandVmUtils::LowerAsciiFast(ident[0]) == L'o') {
+					const wchar_t o1 = MigotoCommandVmUtils::LowerAsciiFast(ident[1]);
+					if (o1 == L'd' || (o1 >= L'0' && o1 <= L'7')) {
+						skipWs();
+						if (o1 == L'0' && i + 2 <= n && expr[i] == L'-' && expr[i + 1] == L'>') {
+							i += 2;
+							skipWs();
+							const size_t pStart = i;
+							while (i < n && (isAlnumFast(expr[i]) || expr[i] == L'_'))
+								++i;
+							const std::wstring_view prop = expr.substr(pStart, i - pStart);
+							if (!MigotoCommandVmUtils::EqualsAsciiI(prop, L"width") &&
+								!MigotoCommandVmUtils::EqualsAsciiI(prop, L"height") &&
+								!MigotoCommandVmUtils::EqualsAsciiI(prop, L"format") &&
+								!MigotoCommandVmUtils::EqualsAsciiI(prop, L"mips") &&
+								!MigotoCommandVmUtils::EqualsAsciiI(prop, L"depth") &&
+								!MigotoCommandVmUtils::EqualsAsciiI(prop, L"array") &&
+								!MigotoCommandVmUtils::EqualsAsciiI(prop, L"array_size") &&
+								!MigotoCommandVmUtils::EqualsAsciiI(prop, L"sample_count") &&
+								!MigotoCommandVmUtils::EqualsAsciiI(prop, L"bind_flags")) {
+								BlockIndependentCache(__LINE__);
+								return false;
+							}
+							mIndependentCacheDeps.readOutputMetadata = true;
+							continue;
+						}
+						if (consumeEqOp() && consumeNullIdent()) {
+							mIndependentCacheDeps.readOutputMetadata = true;
+							sawNullIdentity = true;
+							continue;
+						}
 						BlockIndependentCache(__LINE__);
 						return false;
 					}
-					i += 2;
-					skipWs();
-					const size_t pStart = i;
-					while (i < n && (iswalnum(expr[i]) || expr[i] == L'_'))
-						++i;
-					const std::wstring_view prop = expr.substr(pStart, i - pStart);
-					if (!MigotoCommandVmUtils::EqualsAsciiI(prop, L"width") &&
-						!MigotoCommandVmUtils::EqualsAsciiI(prop, L"height") &&
-						!MigotoCommandVmUtils::EqualsAsciiI(prop, L"format") &&
-						!MigotoCommandVmUtils::EqualsAsciiI(prop, L"mips") &&
-						!MigotoCommandVmUtils::EqualsAsciiI(prop, L"depth") &&
-						!MigotoCommandVmUtils::EqualsAsciiI(prop, L"array_size") &&
-						!MigotoCommandVmUtils::EqualsAsciiI(prop, L"sample_count") &&
-						!MigotoCommandVmUtils::EqualsAsciiI(prop, L"bind_flags")) {
-						BlockIndependentCache(__LINE__);
-						return false;
+				}
+				if (MigotoCommandVmUtils::EqualsAsciiI(ident, L"null")) {
+					if (consumeEqOp()) {
+						skipWs();
+						const size_t rStart = i;
+						while (i < n && (isAlnumFast(expr[i]) || expr[i] == L'_'))
+							++i;
+						const std::wstring_view rIdent = expr.substr(rStart, i - rStart);
+						if (rIdent.size() == 2 && MigotoCommandVmUtils::LowerAsciiFast(rIdent[0]) == L'o') {
+							const wchar_t o1 = MigotoCommandVmUtils::LowerAsciiFast(rIdent[1]);
+							if (o1 == L'd' || (o1 >= L'0' && o1 <= L'7')) {
+								mIndependentCacheDeps.readOutputMetadata = true;
+								sawNullIdentity = true;
+								continue;
+							}
+						}
+						if (rIdent.size() == 2 && MigotoCommandVmUtils::LowerAsciiFast(rIdent[1]) == L's') {
+							const wchar_t s0 = MigotoCommandVmUtils::LowerAsciiFast(rIdent[0]);
+							if ((s0 == L'p' || s0 == L'v' || s0 == L'h' || s0 == L'd' || s0 == L'g') &&
+								i + 2 < n && expr[i] == L'-' && (expr[i + 1] == L't' || expr[i + 1] == L'T')) {
+								i += 2;
+								const size_t dStart = i;
+								while (i < n && isDigitFast(expr[i]))
+									++i;
+								if (i > dStart) {
+									sawNullIdentity = true;
+									continue;
+								}
+							}
+						}
 					}
-					mIndependentCacheDeps.readOutputMetadata = true;
-					continue;
+					BlockIndependentCache(__LINE__);
+					return false;
 				}
 				if (ident.size() == 2 && MigotoCommandVmUtils::LowerAsciiFast(ident[1]) == L's') {
 					const wchar_t s0 = MigotoCommandVmUtils::LowerAsciiFast(ident[0]);
@@ -1239,41 +1712,46 @@ public:
 						}
 						i += 2;
 						const size_t dStart = i;
-						while (i < n && iswdigit(expr[i]))
+						while (i < n && isDigitFast(expr[i]))
 							++i;
 						if (i == dStart) {
 							BlockIndependentCache(__LINE__);
 							return false;
 						}
 						skipWs();
-						if (i + 2 > n || expr[i] != L'-' || expr[i + 1] != L'>') {
-							BlockIndependentCache(__LINE__);
-							return false;
+						if (i + 2 <= n && expr[i] == L'-' && expr[i + 1] == L'>') {
+							i += 2;
+							skipWs();
+							const size_t pStart = i;
+							while (i < n && (isAlnumFast(expr[i]) || expr[i] == L'_'))
+								++i;
+							const std::wstring_view prop = expr.substr(pStart, i - pStart);
+							if (!MigotoCommandVmUtils::EqualsAsciiI(prop, L"width") &&
+								!MigotoCommandVmUtils::EqualsAsciiI(prop, L"height") &&
+								!MigotoCommandVmUtils::EqualsAsciiI(prop, L"format") &&
+								!MigotoCommandVmUtils::EqualsAsciiI(prop, L"mips") &&
+								!MigotoCommandVmUtils::EqualsAsciiI(prop, L"depth") &&
+								!MigotoCommandVmUtils::EqualsAsciiI(prop, L"array") &&
+								!MigotoCommandVmUtils::EqualsAsciiI(prop, L"array_size") &&
+								!MigotoCommandVmUtils::EqualsAsciiI(prop, L"sample_count") &&
+								!MigotoCommandVmUtils::EqualsAsciiI(prop, L"bind_flags") &&
+								!MigotoCommandVmUtils::EqualsAsciiI(prop, L"byte_size") &&
+								!MigotoCommandVmUtils::EqualsAsciiI(prop, L"stride")) {
+								BlockIndependentCache(__LINE__);
+								return false;
+							}
+							continue;
 						}
-						i += 2;
-						skipWs();
-						const size_t pStart = i;
-						while (i < n && (iswalnum(expr[i]) || expr[i] == L'_'))
-							++i;
-						const std::wstring_view prop = expr.substr(pStart, i - pStart);
-						if (!MigotoCommandVmUtils::EqualsAsciiI(prop, L"width") &&
-							!MigotoCommandVmUtils::EqualsAsciiI(prop, L"height") &&
-							!MigotoCommandVmUtils::EqualsAsciiI(prop, L"format") &&
-							!MigotoCommandVmUtils::EqualsAsciiI(prop, L"mips") &&
-							!MigotoCommandVmUtils::EqualsAsciiI(prop, L"depth") &&
-							!MigotoCommandVmUtils::EqualsAsciiI(prop, L"array_size") &&
-							!MigotoCommandVmUtils::EqualsAsciiI(prop, L"sample_count") &&
-							!MigotoCommandVmUtils::EqualsAsciiI(prop, L"bind_flags") &&
-							!MigotoCommandVmUtils::EqualsAsciiI(prop, L"byte_size") &&
-							!MigotoCommandVmUtils::EqualsAsciiI(prop, L"stride")) {
-							BlockIndependentCache(__LINE__);
-							return false;
+						if (consumeEqOp() && consumeNullIdent()) {
+							sawNullIdentity = true;
+							continue;
 						}
-						continue;
+						BlockIndependentCache(__LINE__);
+						return false;
 					}
 				}
 				if (MigotoCommandVmUtils::StartsWithAsciiI(ident, L"resource")) {
-					while (i < n && (iswalnum(expr[i]) || expr[i] == L'_' || expr[i] == L'\\'))
+					while (i < n && (isAlnumFast(expr[i]) || expr[i] == L'_' || expr[i] == L'\\'))
 						++i;
 					skipWs();
 					if (i + 2 > n || expr[i] != L'-' || expr[i + 1] != L'>') {
@@ -1291,6 +1769,7 @@ public:
 						!MigotoCommandVmUtils::EqualsAsciiI(prop, L"format") &&
 						!MigotoCommandVmUtils::EqualsAsciiI(prop, L"mips") &&
 						!MigotoCommandVmUtils::EqualsAsciiI(prop, L"depth") &&
+						!MigotoCommandVmUtils::EqualsAsciiI(prop, L"array") &&
 						!MigotoCommandVmUtils::EqualsAsciiI(prop, L"array_size") &&
 						!MigotoCommandVmUtils::EqualsAsciiI(prop, L"sample_count") &&
 						!MigotoCommandVmUtils::EqualsAsciiI(prop, L"bind_flags") &&
@@ -1301,12 +1780,38 @@ public:
 					}
 					continue;
 				}
+				if (!mVm.localIniParams && ident.size() >= 1 && ident.size() <= 8) {
+					const wchar_t c0 = MigotoCommandVmUtils::LowerAsciiFast(ident[0]);
+					if (c0 == L'x' || c0 == L'y' || c0 == L'z' || c0 == L'w') {
+						wchar_t tmpReg[12];
+						for (size_t k = 0; k < ident.size(); ++k)
+							tmpReg[k] = MigotoCommandVmUtils::LowerAsciiFast(ident[k]);
+						tmpReg[ident.size()] = L'\0';
+						migoto::IniParameterName reg{};
+						if (migoto::ParseIniParameterName(tmpReg, reg) && reg.index >= 0 && reg.index < 512) {
+							const auto *iniTbl = MigotoCommandVmUtils::GetThreadFastIniParamsTable();
+							if (!iniTbl) {
+								BlockIndependentCache(__LINE__);
+								return false;
+							}
+							const unsigned off = MigotoCommandVmUtils::IniParamComponentOffset(reg);
+							const size_t wIdx = off >> 6;
+							const std::uint64_t bit = std::uint64_t{1} << (off & 63u);
+							const float val = (iniTbl->present[wIdx].load(std::memory_order_acquire) & bit)
+								? iniTbl->values[off].load(std::memory_order_relaxed)
+								: 0.0f;
+							RecordIndependentIniParamRead(off, val);
+							continue;
+						}
+					}
+				}
 				BlockIndependentCache(__LINE__);
 				return false;
 			}
 			BlockIndependentCache(__LINE__);
 			return false;
 		}
+		mAllowNullIdentityInCurrentExpr = sawNullIdentity;
 		return true;
 	}
 
@@ -1885,7 +2390,8 @@ public:
 			return;
 		}
 		observedDynamicCommandState = true;
-		BlockIndependentCache();
+		if (!mReplacement->uavIaBarriers.empty() || !mGameVertexBuffers.empty())
+			BlockIndependentCache();
 		if (!mReplacement->hasPerDrawIaOverride) {
 			if (mPendingResourceViews && !mPendingResourceViews->empty()) {
 				mChanged |= ApplyPendingResourceViewsForCommandList(mDevice, mCommandList, mCurrentIaState,
@@ -5543,6 +6049,9 @@ public:
 		if (mRecordIndependentCacheDeps) {
 			if (key == L"o0" && property != migoto::ResourceProperty::Identity)
 				mIndependentCacheDeps.readOutputMetadata = true;
+			else if (property == migoto::ResourceProperty::Identity && mAllowNullIdentityInCurrentExpr &&
+				(key == L"od" || (key.size() == 2 && key[0] == L'o' && key[1] >= L'0' && key[1] <= L'7')))
+				mIndependentCacheDeps.readOutputMetadata = true;
 			else
 				BlockIndependentCache();
 		}
@@ -6302,7 +6811,7 @@ public:
 	static bool AssignNamedReference(const Bunny::CommandListAction &action, ID3D12Device *device = nullptr,
 		ID3D12GraphicsCommandList *list = nullptr, DX12CustomComputeSession *session = nullptr,
 		std::optional<UINT64> generation = {}, Bunny::ResourceCopyAdmission *admission = nullptr,
-		MigotoCommandVmUtils::State *vm = nullptr);
+		MigotoCommandVmUtils::State *vm = nullptr, bool *outCacheableAliasOnly = nullptr);
 
 	void ApplyUavClear(const Bunny::CommandListAction &action, UINT64 generation,
 		const DX12ThisTargetInfo *explicitThisInfo = nullptr)
@@ -6404,10 +6913,18 @@ public:
 		if (!mExecuteCommands)
 			return;
 		// Draw-local alias assignments (alias_scope = draw, e.g. Resource\PB\Diffuse = ref ...)
-		// only mutate executor-local state and must not block the IndependentDraw cache.
-		if (!sample && !action.bufferRegion && !action.sourceTarget && !action.poolReference &&
-			TryAssignDrawLocalAlias(action)) {
-			return;
+		// and pure global buffer-alias assignments (e.g. Resource_V4_CurIb = ref ResourceX,
+		// tracked by DX12ResourceAliasStore::ScopedObserver) must not block IndependentDrawCache.
+		if (!sample && !action.bufferRegion && !action.sourceTarget && !action.poolReference) {
+			if (TryAssignDrawLocalAlias(action))
+				return;
+			bool cacheableAliasOnly = false;
+			if (AssignNamedReference(action, mDevice, mCommandList, mComputeSession.get(),
+					mReloadGeneration, &admission, &vm, &cacheableAliasOnly)) {
+				if (!cacheableAliasOnly)
+					BlockIndependentCache();
+				return;
+			}
 		}
 		BlockIndependentCache();
 		if (sample) {
@@ -7491,10 +8008,12 @@ public:
 				continue;
 			if (!postOnly && mRecordIndependentCacheDeps && action.kind == Bunny::CommandListActionKind::ControlFlow)
 				RecordIndependentCacheControlFlow(action, actionPlan, index);
-			if (ApplyRecordingCondition(actionPlan, index, action.iniNamespace) ||
+			const bool vmHandled = ApplyRecordingCondition(actionPlan, index, action.iniNamespace) ||
 				(!postOnly && ApplyPreparedAssignment(actionPlan, index, action.iniNamespace)) ||
 				(!postOnly && ApplyPreparedParameter(actionPlan, index, action)) ||
-				ApplyVmAction(action, includePost, postOnly)) {
+				ApplyVmAction(action, includePost, postOnly);
+			mAllowNullIdentityInCurrentExpr = false;
+			if (vmHandled) {
 				if (actionPlan && !actionPlan->inactiveBranchTargets.empty() && !mVm.Active() &&
 						actionPlan->inactiveBranchTargets[index] > index)
 					index = actionPlan->inactiveBranchTargets[index] - 1;
@@ -7559,20 +8078,33 @@ public:
 			if (std::any_of(commandList.actions.begin(), commandList.actions.end(),
 				[](const auto &action) { return Bunny::IsIndirectGraphicsDraw(action.kind); }))
 				return true;
-			if (spec->deferredPresetBody) {
+			const bool hasVmActions = std::any_of(commandList.actions.begin(), commandList.actions.end(),
+				[](const auto &action) {
+					using Kind = Bunny::CommandListActionKind;
+					return action.kind == Kind::ControlFlow ||
+						action.kind == Kind::VariableAssignment ||
+						action.kind == Kind::PostVariableAssignment ||
+						action.kind == Kind::LocalVariableAssignment ||
+						action.kind == Kind::SetShaderConstant ||
+						action.kind == Kind::HandlingAbort;
+				});
+			if (spec->deferredPresetBody || hasVmActions) {
 				observedDynamicCommandState = true;
 				if (!mExecuteCommands || !mExecuteDrawActions)
 					return true;
 			}
-			DX12ModIaReplacement::CustomElementRecord record;
-			record.generation = DX12ModGetReloadGenerationFast();
-			record.spec = *spec;
-			auto addSlot = [&](UINT slot, const std::wstring &resource, bool caller) {
-				if (resource.empty())
+			std::vector<std::pair<UINT, std::shared_ptr<const DX12TextureView>>> activeSlots;
+			auto setSlot = [&](UINT slot, const std::wstring &resource, bool caller, bool preserveOnNull) {
+				auto existing = std::find_if(activeSlots.begin(), activeSlots.end(),
+					[slot](const auto &e) { return e.first == slot; });
+				if (resource.empty() || _wcsicmp(resource.c_str(), L"null") == 0) {
+					if (!preserveOnNull) {
+						if (existing != activeSlots.end())
+							activeSlots.erase(existing);
+						if (!caller)
+							mPixelShaderResourceNames.erase(slot);
+					}
 					return;
-				for (const auto &existing : record.textureSlots) {
-					if (existing.first == slot)
-						return;
 				}
 				std::shared_ptr<const DX12TextureView> view;
 				Bunny::CommandListTarget target;
@@ -7581,42 +8113,110 @@ public:
 				target.slot = slot;
 				if (!caller || !ReadGraphicsTexture(target, view))
 					view = DX12DdsTextureLoadUtils::LoadDrawTextureView(mDevice, mCommandList, resource);
-				record.textureSlots.emplace_back(slot, std::move(view));
+				if (existing != activeSlots.end())
+					existing->second = std::move(view);
+				else
+					activeSlots.emplace_back(slot, std::move(view));
 			};
 			for (const auto &entry : mPixelShaderResourceNames)
-				addSlot(entry.first, entry.second, true);
-			for (const Bunny::CommandListAction &action : commandList.actions) {
-				if (action.kind != Bunny::CommandListActionKind::SetShaderResource ||
-				    action.target.stage != Bunny::CommandListShaderStage::Pixel)
-					continue;
-				addSlot(action.target.slot, action.resource, false);
-			}
+				setSlot(entry.first, entry.second, true, false);
 			if (spec->deferredPresetBody) {
+				DX12ModIaReplacement::CustomElementRecord record;
+				record.generation = DX12ModGetReloadGenerationFast();
+				record.spec = *spec;
+				for (const Bunny::CommandListAction &action : commandList.actions) {
+					if (action.kind != Bunny::CommandListActionKind::SetShaderResource ||
+					    action.target.stage != Bunny::CommandListShaderStage::Pixel)
+						continue;
+					setSlot(action.target.slot, action.resource, false, action.preserveSrvOnNull);
+				}
+				record.textureSlots = std::move(activeSlots);
 				if (!PrepareDeferredPresetDraw(*spec->deferredPresetBody, record))
 					return true;
+				if (spec->iniParamsRegister >= 0 || spec->cacheOnIniParams)
+					record.iniParams = SnapshotDx12ElementIniParams();
+				mReplacement->AddCustomElementRecord(record);
+				recorded = true;
 			} else {
-				for (const Bunny::CommandListAction &action : commandList.actions) {
-					if (Bunny::IsAutomaticDraw(action.kind))
-						return true;
-					if (action.kind == Bunny::CommandListActionKind::DrawIndexed)
-						return true;
-					if (action.kind == Bunny::CommandListActionKind::Draw &&
-					    action.argCount >= 2) {
-						DX12ModIaReplacement::DrawCall draw;
-						if (!ResolveDraw(action, draw))
+				const bool hasExplicitDraw = std::any_of(commandList.actions.begin(), commandList.actions.end(),
+					[](const auto &action) {
+						return action.kind == Bunny::CommandListActionKind::Draw ||
+							action.kind == Bunny::CommandListActionKind::DrawIndexed ||
+							Bunny::IsAutomaticDraw(action.kind);
+					});
+				bool aborted = false;
+				{
+					CommandVmRunScope vmScope(&mVm, false, mReloadGeneration);
+					for (const Bunny::CommandListAction &action : commandList.actions) {
+						if (action.phase == Bunny::CommandListActionPhase::PostOnly)
+							continue;
+						if (ApplyVmAction(action, false, false))
+							continue;
+						if (!mVm.Active())
+							continue;
+						if (action.kind == Bunny::CommandListActionKind::HandlingAbort) {
+							aborted = true;
+							break;
+						}
+						if (action.kind == Bunny::CommandListActionKind::SetShaderResource &&
+						    action.target.stage == Bunny::CommandListShaderStage::Pixel) {
+							setSlot(action.target.slot, action.resource, false, action.preserveSrvOnNull);
+							continue;
+						}
+						if (Bunny::IsAutomaticDraw(action.kind) ||
+						    action.kind == Bunny::CommandListActionKind::DrawIndexed)
 							return true;
-						record.drawCount = draw.count;
-						record.drawStart = draw.start;
-						record.drawInstanceCount = draw.explicitInstances ? draw.instanceCount : 1;
-						record.drawFirstInstance = draw.firstInstance;
-						break;
+						if (action.kind == Bunny::CommandListActionKind::Draw &&
+						    action.argCount >= 2) {
+							DX12ModIaReplacement::DrawCall draw;
+							if (!ResolveDraw(action, draw))
+								return true;
+							DX12ModIaReplacement::CustomElementRecord drawRecord;
+							drawRecord.generation = DX12ModGetReloadGenerationFast();
+							drawRecord.spec = *spec;
+							drawRecord.textureSlots = activeSlots;
+							drawRecord.drawCount = draw.count;
+							drawRecord.drawStart = draw.start;
+							drawRecord.drawInstanceCount = draw.explicitInstances ? draw.instanceCount : 1;
+							drawRecord.drawFirstInstance = draw.firstInstance;
+							if (spec->iniParamsRegister >= 0 || spec->cacheOnIniParams)
+								drawRecord.iniParams = SnapshotDx12ElementIniParams();
+							mReplacement->AddCustomElementRecord(drawRecord);
+							recorded = true;
+						}
+					}
+					if (!hasExplicitDraw && !aborted) {
+						DX12ModIaReplacement::CustomElementRecord drawRecord;
+						drawRecord.generation = DX12ModGetReloadGenerationFast();
+						drawRecord.spec = *spec;
+						drawRecord.textureSlots = activeSlots;
+						if (spec->iniParamsRegister >= 0 || spec->cacheOnIniParams)
+							drawRecord.iniParams = SnapshotDx12ElementIniParams();
+						mReplacement->AddCustomElementRecord(drawRecord);
+						recorded = true;
+					}
+				}
+				if (!aborted) {
+					CommandVmRunScope postScope(&mVm, false, mReloadGeneration);
+					for (const Bunny::CommandListAction &action : commandList.actions) {
+						if (action.kind == Bunny::CommandListActionKind::ControlFlow) {
+							ApplyVmAction(action, false, true);
+							continue;
+						}
+						if (action.kind != Bunny::CommandListActionKind::PostVariableAssignment &&
+						    action.phase != Bunny::CommandListActionPhase::PostOnly)
+							continue;
+						if (!mVm.Active())
+							continue;
+						if (ApplyVmAction(action, false, true))
+							continue;
+						if (action.kind == Bunny::CommandListActionKind::SetShaderResource &&
+						    action.target.stage == Bunny::CommandListShaderStage::Pixel) {
+							setSlot(action.target.slot, action.resource, false, action.preserveSrvOnNull);
+						}
 					}
 				}
 			}
-			if (spec->iniParamsRegister >= 0)
-				record.iniParams = SnapshotDx12ElementIniParams();
-			mReplacement->AddCustomElementRecord(record);
-			recorded = true;
 		}
 		DX12_LOG_FLUSH("DX12CustomShaderDiag",
 			"event=element_deferred section=%S depth=%d recorded=%d spec=%d",
@@ -7759,9 +8359,7 @@ public:
 			mVm.PushLocalScope();
 			if (!mVm.branches.empty() && mVm.branches.back().section)
 				++mVm.branches.back().localLayers;
-			auto &locals = mVm.localScopes.back();
-			for (const auto &[k, v] : *seedChildLocals)
-				locals[k] = v;
+			mVm.SeedTopLocalScope(*seedChildLocals);
 		}
 		bool completed = true;
 		if (includePost && !postOnly) {
@@ -7800,11 +8398,8 @@ public:
 		const bool needsEagerLocals = (seedLocals && !seedLocals->empty()) || outSavedLocals != nullptr;
 		CommandVmRunScope vmScope(&mVm, includePost && !postOnly, mReloadGeneration, needsEagerLocals);
 		const size_t baseLocalDepth = mVm.localScopes.size();
-		if (seedLocals && !seedLocals->empty() && !mVm.localScopes.empty()) {
-			auto &locals = mVm.localScopes.back();
-			for (const auto &[k, v] : *seedLocals)
-				locals[k] = v;
-		}
+		if (seedLocals && !seedLocals->empty() && !mVm.localScopes.empty())
+			mVm.SeedTopLocalScope(*seedLocals);
 		auto captureBranchLocals = [&]() {
 			if (!outSavedLocals || postOnly || mVm.localScopes.size() <= baseLocalDepth)
 				return;
@@ -7829,10 +8424,12 @@ public:
 				captureBranchLocals();
 			if (!postOnly && mRecordIndependentCacheDeps && action.kind == Bunny::CommandListActionKind::ControlFlow)
 				RecordIndependentCacheControlFlow(action, plan, index);
-			if ((!postOnly && ApplyRecordingCondition(plan, index, action.iniNamespace)) ||
+			const bool vmHandled = (!postOnly && ApplyRecordingCondition(plan, index, action.iniNamespace)) ||
 				(!postOnly && ApplyPreparedAssignment(plan, index, action.iniNamespace)) ||
 				(!postOnly && ApplyPreparedParameter(plan, index, action)) ||
-				ApplyVmAction(action, includePost, postOnly)) {
+				ApplyVmAction(action, includePost, postOnly);
+			mAllowNullIdentityInCurrentExpr = false;
+			if (vmHandled) {
 				if (profileCommands) {
 					const std::wstring_view secLabel =
 						action.iniNamespace.empty() ? DX12CommandListProfileScope::CurrentSection() : std::wstring_view(action.iniNamespace);
@@ -8148,6 +8745,8 @@ public:
 					return true;
 				}
 				const auto ctx = mVm.Context(iniNamespace);
+				size_t copySrcIdx = MigotoCommandVmUtils::CachedGlobalSlot::kUnresolved;
+				bool rhsIsGlobal = false;
 				if (!assign.literal) {
 					const std::wstring *rhsQual = assign.rhsQualifiedName.empty() ? nullptr : &assign.rhsQualifiedName;
 					if (!MigotoCommandVmUtils::FindLocal(ctx, assign.rhsName, rhsQual)) {
@@ -8158,11 +8757,14 @@ public:
 							assign.Apply(mVm, iniNamespace);
 							return true;
 						}
-						RecordIndependentGlobalReadSlot(rhsIdx, ft->values[rhsIdx].load(std::memory_order_relaxed));
+						rhsIsGlobal = true;
+						copySrcIdx = rhsIdx;
 					}
 				}
 				const std::wstring *lhsQual = assign.qualifiedName.empty() ? nullptr : &assign.qualifiedName;
 				if (MigotoCommandVmUtils::FindLocal(ctx, assign.name, lhsQual)) {
+					if (rhsIsGlobal)
+						RecordIndependentGlobalReadSlot(copySrcIdx, ft->values[copySrcIdx].load(std::memory_order_relaxed));
 					assign.Apply(mVm, iniNamespace);
 					return true;
 				}
@@ -8173,11 +8775,20 @@ public:
 					assign.Apply(mVm, iniNamespace);
 					return true;
 				}
+				const bool canRecordCopy = rhsIsGlobal &&
+					!(ft->flags[lhsIdx] & MigotoCommandVmUtils::FastGlobalTable::kPersistent) &&
+					!IsGlobalSlotWrittenInDraw(copySrcIdx);
+				if (rhsIsGlobal && !canRecordCopy)
+					RecordIndependentGlobalReadSlot(copySrcIdx, ft->values[copySrcIdx].load(std::memory_order_relaxed));
 				const double oldVal = ft->values[lhsIdx].load(std::memory_order_relaxed);
 				assign.Apply(mVm, iniNamespace);
 				const auto *ftAfter = MigotoCommandVmUtils::GetThreadFastTable();
 				if (!ftAfter || ftAfter->revision != mIndependentCacheDeps.fastRevision) {
 					BlockIndependentCache();
+					return true;
+				}
+				if (canRecordCopy) {
+					RecordIndependentGlobalCopyWrite(lhsIdx, copySrcIdx);
 					return true;
 				}
 				const double newVal = ftAfter->values[lhsIdx].load(std::memory_order_relaxed);
@@ -10042,32 +10653,42 @@ public:
 			size_t lhsIdx = MigotoCommandVmUtils::CachedGlobalSlot::kUnresolved;
 			double oldVal = 0.0;
 			bool trackWrite = false;
+			bool trackTimeWrite = false;
 			bool isLocalWrite = false;
+			const std::wstring_view rhsTrim = MigotoIniCommandListUtils::TrimView(action.value);
+			const bool isPureTimeRhs = MigotoCommandVmUtils::EqualsAsciiI(rhsTrim, L"time");
 			if (ft && ft->revision == mIndependentCacheDeps.fastRevision &&
 				lhs.size() > 1 && lhs.front() == L'$' && lhs.find(L'[') == std::wstring::npos &&
 				migoto::ValidScalarVariableName(lhs) &&
-				ScanIndependentCacheExpr(action.value, action.iniNamespace)) {
-				std::wstring qual;
-				if (lhs[1] != L'\\' && !action.iniNamespace.empty())
-					qual = migoto::NamespacedVariable(lhs, action.iniNamespace);
-				const std::wstring *qualPtr = qual.empty() ? nullptr : &qual;
+				(isPureTimeRhs || ScanIndependentCacheExpr(action.value, action.iniNamespace))) {
+				const std::wstring *qualPtr = (lhs[1] != L'\\' && !action.iniNamespace.empty())
+					? &MigotoCommandVmUtils::NamespacedVariableTls(lhs, action.iniNamespace)
+					: nullptr;
 				const auto ctx = mVm.Context(action.iniNamespace);
 				MigotoCommandVmUtils::CachedGlobalSlot tmpSlot;
 				if (MigotoCommandVmUtils::FindLocal(ctx, lhs, qualPtr)) {
-					isLocalWrite = true;
+					if (!isPureTimeRhs)
+						isLocalWrite = true;
 				} else {
 					lhsIdx = MigotoCommandVmUtils::ResolveFastSlot(*ft, lhs, action.iniNamespace, qualPtr, tmpSlot);
 					if (lhsIdx < ft->count && !(ft->flags[lhsIdx] & MigotoCommandVmUtils::FastGlobalTable::kLocked)) {
-						oldVal = ft->values[lhsIdx].load(std::memory_order_relaxed);
-						trackWrite = true;
+						if (isPureTimeRhs) {
+							if (!(ft->flags[lhsIdx] & MigotoCommandVmUtils::FastGlobalTable::kPersistent))
+								trackTimeWrite = true;
+						} else {
+							oldVal = ft->values[lhsIdx].load(std::memory_order_relaxed);
+							trackWrite = true;
+						}
 					}
 				}
 			}
-			if (!trackWrite && !isLocalWrite)
+			if (!trackWrite && !trackTimeWrite && !isLocalWrite)
 				BlockIndependentCache();
 			if (!ApplyDx12CommandVmAction(mVm, action, includePost, nullptr, mReloadGeneration))
 				return false;
-			if (trackWrite) {
+			if (trackTimeWrite) {
+				RecordIndependentTimeGlobalWriteSlot(lhsIdx);
+			} else if (trackWrite) {
 				const auto *ftAfter = MigotoCommandVmUtils::GetThreadFastTable();
 				if (!ftAfter || ftAfter->revision != mIndependentCacheDeps.fastRevision) {
 					BlockIndependentCache();
@@ -10259,8 +10880,7 @@ public:
 				return current;
 			if (wasDrawLocal)
 				*wasDrawLocal = true;
-			const auto key = MigotoCommandVmUtils::ToLowerFast(current);
-			const auto it = mLocalResourceAliases.find(key);
+			const auto it = mLocalResourceAliases.find(std::wstring_view(current));
 			if (it == mLocalResourceAliases.end() || it->second.empty())
 				return L"null";
 			current = it->second;
@@ -10376,7 +10996,11 @@ public:
 		DX12TextureOverrideTargetCacheKey,
 		std::vector<DX12TextureOverrideMatch>,
 		DX12TextureOverrideTargetCacheKeyHash> &mTargetTextureOverrideCache;
-	std::unordered_map<std::wstring, std::wstring> &mLocalResourceAliases;
+	std::unordered_map<
+		std::wstring,
+		std::wstring,
+		CaseInsensitiveWStringHash,
+		CaseInsensitiveWStringEqual> &mLocalResourceAliases;
 	std::shared_ptr<const DX12CommandExecutionRuntimeSnapshot>
 		mTextureOverrideRuntimeSnapshot;
 	// Current pixel shader-resource assignments by slot ("ps-t100 = X" seen
@@ -10402,6 +11026,7 @@ public:
 	const Bunny::TextureOverridePostLocalsMap *mDynamicTextureOverridePostLocalsRead = nullptr;
 	std::unordered_map<const Bunny::TextureOverrideConfig *, size_t> *mDynamicTextureOverridePostLocalCursors = nullptr;
 	bool mRecordIndependentCacheDeps = false;
+	mutable bool mAllowNullIdentityInCurrentExpr = false;
 	mutable IndependentCacheDeps mIndependentCacheDeps;
 	MigotoCommandVmUtils::State &mVm;
 };
