@@ -4927,6 +4927,8 @@ void TestPr34IndepCacheParserAndAuditFixes(IDXGIFactory4 *factory, ID3D12Device 
 			"Texture1D<float4> IniParams : register(t120);\n"
 			"float4 main() : SV_Target { return IniParams.Load(int2(0,0)); }\n");
 
+		const auto canonical = DX12HashIaBufferCanonicalFallback(ibAliasView.SizeInBytes, 0, ibAliasView.Format, 0);
+		H8Require(canonical && canonical != hAlias, "PR34 exercise fallback separately from the actual hash");
 		char iniBuf[8192];
 		std::snprintf(iniBuf, sizeof(iniBuf),
 			"[Constants]\n"
@@ -5045,8 +5047,17 @@ void TestPr34IndepCacheParserAndAuditFixes(IDXGIFactory4 *factory, ID3D12Device 
 			"match_indexed_draw = 1\n"
 			"match_first_index = 0\n"
 			"match_index_count = 6\n"
-			"run = CustomShaderCondElement\n",
-			hAlias, hEqTrap, hCopy, hSave, hCustomEl);
+			"run = CustomShaderCondElement\n"
+			"[TextureOverrideCanonicalView]\n"
+			"hash = %08x\nmatch_indexed_draw = 1\nmatch_first_index = 0\nmatch_index_count = 3\n"
+			"handling = skip\ndrawindexed = 3, 0, 0\n"
+			"[TextureOverrideCanonicalOverlap]\n"
+			"hash = %08x\nmatch_indexed_draw = 1\nmatch_first_index = 3\nmatch_index_count = 3\n"
+			"handling = skip\ndrawindexed = 3, 0, 0\n"
+			"[TextureOverrideExactOverlap]\n"
+			"hash = %08x\nmatch_indexed_draw = 1\nmatch_first_index = 3\nmatch_index_count = 3\n"
+			"handling = skip\ndrawindexed = 3, 3, 0\n",
+			hAlias, hEqTrap, hCopy, hSave, hCustomEl, canonical, canonical, hAlias);
 		const auto iniPath = dir / L"pr34_audit.ini";
 		WriteH8TextFile(iniPath, iniBuf);
 		LoadH8Ini(iniPath, "PR34 load audit ini");
@@ -5089,6 +5100,41 @@ void TestPr34IndepCacheParserAndAuditFixes(IDXGIFactory4 *factory, ID3D12Device 
 		auto *runtime = DX12CommandListRuntime::GetStatePtrFast(nativeCl);
 		H8Require(runtime != nullptr, "PR34 runtime state exists");
 		const auto drawCall = DX12IaDrawInvocation::ForDrawIndexedInstanced(6, 1, 0, 0, 0).Parameters();
+
+		// Repeated fallback hits, a format-only change, and a different size
+		// mapping to the same cache slot must each use the current view.
+		ComPtr<ID3D12Resource> wideIb;
+		{
+			const auto call = DX12IaDrawInvocation::ForDrawIndexedInstanced(3, 1, 0, 0, 0).Parameters();
+			const auto check = [&](const D3D12_INDEX_BUFFER_VIEW &view, bool expected) {
+				ctx.list->IASetIndexBuffer(&view);
+				DX12ModIaReplacement *result = nullptr;
+				const bool matched = DX12ModPrepareIndependentIndexedDraw(nativeCl, *runtime, call, result);
+				H8Require(matched == expected && (!expected || (result && result->skip &&
+					result->draws.size() == 1 && result->draws[0].count == 3)), "canonical index view lookup");
+				DX12ModReleaseIndependentDrawTransientRefs();
+			};
+			D3D12_INDEX_BUFFER_VIEW wideView{};
+			makeIb(0, 1, 2, 16, wideIb, wideView);
+			auto otherFormat = ibAliasView;
+			otherFormat.Format = DXGI_FORMAT_R32_UINT;
+			check(ibAliasView, true);
+			check(ibAliasView, true);
+			check(otherFormat, false);
+			check(ibAliasView, true);
+			check(wideView, false);
+			auto slice = wideView;
+			slice.BufferLocation += 4;
+			slice.SizeInBytes = ibAliasView.SizeInBytes;
+			check(slice, true);
+			check(ibAliasView, true);
+			const auto overlap = DX12IaDrawInvocation::ForDrawIndexedInstanced(3, 1, 3, 0, 0).Parameters();
+			DX12ModIaReplacement *exact = nullptr;
+			H8Require(DX12ModPrepareIndependentIndexedDraw(nativeCl, *runtime, overlap, exact) &&
+				exact && exact->draws.size() == 1 && exact->draws.front().start == 3,
+				"exact hash still wins over canonical fallback");
+			DX12ModReleaseIndependentDrawTransientRefs();
+		}
 
 		// 3A: Self-read-then-write buffer alias (`ib = ResourceCurIb; ResourceCurIb = ref ResourceIb2`)
 		gResourceAliases.Add(L"ResourceCurIb", L"ResourceIb1");

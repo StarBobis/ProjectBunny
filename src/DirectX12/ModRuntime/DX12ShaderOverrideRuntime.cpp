@@ -2465,6 +2465,30 @@ struct IndependentDrawFallbackDiagKeyHasher
 	}
 };
 
+// Only the canonical index-view calculation has constant stride and slot.
+// Never retain a resource, an override bucket, or a match across draws.
+struct IndependentIndexFallback
+{
+	UINT bytes = 0;
+	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+	uint32_t canonicalHash = 0;
+	bool checkedDiagnostic = false;
+	IndependentDrawFallbackDiagKey diagnostic;
+
+	static IndependentIndexFallback &For(const D3D12_INDEX_BUFFER_VIEW &view, UINT first)
+	{
+		static thread_local IndependentIndexFallback entries[8]{};
+		const UINT bytes = view.SizeInBytes;
+		auto &entry = entries[((bytes >> 2) ^ (bytes >> 10) ^ first) % std::size(entries)];
+		if (entry.bytes != bytes || entry.format != view.Format) {
+			entry.bytes = bytes;
+			entry.format = view.Format;
+			entry.canonicalHash = DX12HashIaBufferCanonicalFallback(bytes, 0, view.Format, 0);
+		}
+		return entry;
+	}
+};
+
 bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 	const DX12SimulateContext &runtime, const DrawCallParameters &call,
 	DX12ModIaReplacement *&replacementOut, bool *matchedIndependentNoEffectOut)
@@ -2491,19 +2515,27 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 	const auto hash = DX12CommandListRuntime::GetOrBuildCachedIndexViewHash(&mutableIa);
 	auto found = range->second.find(hash);
 	if (found == range->second.end()) {
-		const uint32_t canonicalHash = DX12HashIaBufferCanonicalFallback(
-			ib.SizeInBytes, 0, static_cast<UINT>(ib.Format), 0);
+		auto *fallback = DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawIndexFallbackCache)
+			? &IndependentIndexFallback::For(ib, call.FirstIndex) : nullptr;
+		const uint32_t canonicalHash = fallback ? fallback->canonicalHash :
+			DX12HashIaBufferCanonicalFallback(ib.SizeInBytes, 0, ib.Format, 0);
 		if (canonicalHash && canonicalHash != hash)
 			found = range->second.find(canonicalHash);
-		if (DX12DiagLog::DebugEnabled() || found != range->second.end()) {
+		const IndependentDrawFallbackDiagKey diagnostic{generation, call.FirstIndex, call.IndexCount, hash};
+		// The process-wide set only grows, up to 64 entries. Once checked,
+		// this exact key cannot cause another log, even from another thread.
+		if ((!fallback || !fallback->checkedDiagnostic || !(fallback->diagnostic == diagnostic)) &&
+			(DX12DiagLog::DebugEnabled() || found != range->second.end())) {
 			static std::mutex sDiagMutex;
 			static std::unordered_set<IndependentDrawFallbackDiagKey, IndependentDrawFallbackDiagKeyHasher> sDiagLogged;
 			bool shouldLog = false;
 			{
 				std::lock_guard<std::mutex> lock(sDiagMutex);
-				if (sDiagLogged.size() < 64) {
-					shouldLog = sDiagLogged.insert(
-						IndependentDrawFallbackDiagKey{generation, call.FirstIndex, call.IndexCount, hash}).second;
+				if (sDiagLogged.size() < 64)
+					shouldLog = sDiagLogged.insert(diagnostic).second;
+				if (fallback) {
+					fallback->diagnostic = diagnostic;
+					fallback->checkedDiagnostic = true;
 				}
 			}
 			if (shouldLog) {
