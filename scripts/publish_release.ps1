@@ -285,6 +285,38 @@ Write-Host "===== Publishing $tag to $releaseRepoUrl =====" -ForegroundColor Cya
 # the version never requires touching this switch.
 $releaseBody = "ProjectBunny $tag - DirectX 11 + DirectX 12, Release x64."
 switch ($tag) {
+    'v1.3.52' {
+        $releaseBody = @'
+## DX12 2D UI 待决 SRV 锁风暴修复与运行时热点优化（PR #35）
+
+审核、修复并合并 PR #35，消除 2D UI 静态贴图替换路径在 GPU 描述符堆上的 `SRWLOCK` 争用，并引入 5 项 DX12 运行时性能与退出持久化可靠性优化（保留原作者提交署名）：
+
+### 1. 2D UI 待决静态贴图 SRV 锁风暴消除（`DX12ResourceTrackerHooks.cpp` / `DX12ModRuntimeLoad.cpp`）
+- **GPU 描述符堆无锁旁路与 CPU 堆过滤**：`gPendingStaticTextureSrv` 仅追踪 CPU 暂存堆（`gpuStart == 0`），在 `RecordConstantBufferView`、`DX12RecordCreatedShaderResourceViewFast`、`DX12RecordCreatedUnorderedAccessViewFast` 与 `PropagatePendingStaticTextureSrvCopySimple` 中新增 `gpuStart != 0` 无锁跳过与 32 槽位 CPU 堆过滤，避免每次向着色器可见主堆写入/拷贝描述符都争用排他 `SRWLOCK`。
+- **防止无关贴图持续堆积**：跳过已知且不匹配任何静态替换哈希的贴图登记；在 `DX12NotifyStaticTextureHashReady` 未命中时及时清理该资源的待决条目；F10 重载禁用静态贴图替换时自动清空待决表。
+
+### 2. 五项 DX12 运行时性能与可靠性优化
+- **512 KiB 原生骨骼调色板上传页与 64 KiB 降级（`DX12PreSkinRuntime.cpp` / `DX12UploadPageAllocator.h`）**：`AllocateNativePaletteUploadLocked` 优先使用 512 KiB `UPLOAD` 页降低频繁姿态上传的翻页开销，创建失败且尺寸小于 512 KiB 时自动回退原有 64 KiB 策略。
+- **每线程 64 字节缓存行录制计数器（`DX12RecordingCounters.h` / `DX12CommandListRuntime.h` / `DX12ModState.h`）**：将 `Draw`/`Dispatch` 与 7 项热点 `DX12PerfDiag` 计数器迁移至 128 路 64B 对齐独立线程槽（溢出回退共享槽），通过读侧基线保持诊断清零语义无写入干扰。
+- **小型静态 `.ib` 索引缓冲共享 `GPU_UPLOAD` 放置页（`DX12StaticIndexPages.h` / `DX12LoadedResources.cpp`）**：在支持 `D3D12_OPTIONS16::GPUUploadHeapSupported` 的显卡上，将未填充的小型只读 `.ib` 缓冲（`<= 256 KiB`、`R16_UINT`/`R32_UINT`）按需放置到共享 `D3D12_HEAP_TYPE_GPU_UPLOAD` 页并由 `SetPrivateDataInterface` 跨重载固定堆生命周期；不支持或竞争/失败时回退原上传路径。
+- **静态精确索引绘制规则 O(1) 常量时间查找（`DX12CommandRuntimeSnapshot.h` / `DX12TextureOverrideMatching.cpp` / `DX12ShaderOverrideRuntime.cpp`）**：为无运行时谓词的 `independentIndexedOverrides` 桶预构建单条目/稠密 `FirstInstance` 查找表，重叠/稀疏及依赖 VB1、PreSkin 输出标签或命名空间 PreSkin 活跃度的规则保持原顺序优先级扫描。
+- **退出持久化预留一次性文件名（`SSMTPersistentSettings.h/.cpp` / `DX12RuntimeControl.h`）**：DX12 在注册 `std::atexit` 前预生成 2 个 128 位随机文件名后缀，避免进程退出阶段系统 RNG 已卸载导致 `d3dx_user.ini` 退出保存失败；同时保持与 DX11 C++17 隔离兼容。
+
+### 3. 审核修复与加固
+- **修复待决静态贴图 SRV 过滤器的并发与边界缺陷（`DX12ResourceTrackerHooks.cpp`）**：
+  - 将 `gPendingStaticTextureSrv.epoch` 改为标准奇偶 Seqlock 并在读侧 `HeapMayHavePendingStaticTextureSrv` 补齐 `std::atomic_thread_fence(acquire)`，消除并发清表时的乱序与漏检窗口。
+  - 在待决表排空（`byResource` 与 `ownerByDest` 归零）时通过 `ResetTrackedCpuHeapsLocked` 重置 32 槽位 CPU 堆过滤器，防止长时间游玩创建/销毁超过 32 个瞬态 CPU 堆后 `trackedCpuHeapOverflow` 永久粘滞；补齐无堆记录时的保守溢出保护与空指针防护。
+  - 修复 `TryWriteStaticShaderResourceView` 立即覆写已有待决槽位时未清除旧资源待决记录导致旧贴图哈希晚到反覆写新替换的缺陷；修复 `RecordPendingStaticTextureSrv` 超过 16 槽位时遗留孤儿 `ownerByDest` 键的缺陷，并在锁外补做已知匹配哈希立即重写与解锁后复检闭合异步哈希到达 TOCTOU 窗口。
+- **回归测试与文档**：新增 `dx12_pr35_pending_srv_and_audit_fixes` 端到端 WARP 渲染像素回读 + D3D12 Debug Layer 回归测试，同步更新 `usage/dx12/resources.md`。
+
+## 验证
+
+- DX11 Release x64（C++17）与 DX12 Release x64（C++20）全量构建及全套 CTest（`-j 1`）**176/176 全部通过**（DX11 **20/20** + DX12 **156/156**，含新增 `dx12_pr35_pending_srv_and_audit_fixes`、`dx12_recording_counters`、`dx12_static_index_pages`、`dx12_gpu_static_index_pages`、`dx12_indexed_selector`、`dx12_exit_settings_{create,replace,unavailable}`、`dx12_native_palette_uploads`、`dx12_gpu_native_palette_uploads`、`dx12_pr33_*`、`dx12_pr34_*` 及完整 H1–H8 套件，WARP + D3D12 Debug Layer 0 报错）。
+- 实卡 GPU 硬件审计（NVIDIA GeForce RTX 5070 + D3D12 Debug Layer）：`dx12_runtime_audit --gpu-static-index-pages-hardware`（共享 `GPU_UPLOAD` 页 + 重载回读）与 `--gpu-native-palette-uploads-hardware` 均通过且 0 报错。
+- VitePress 2 文档构建通过（`scripts/build-docs.ps1`）。
+- 目标游戏内实机帧率收益、2D UI 贴图包与复杂多 Mod 长时间游玩表现尚待目标环境实测验证。
+'@
+    }
     'v1.3.51' {
         $releaseBody = @'
 ## DX12 战斗/切人卡顿优化、裸 `null` 表达式修复与 `IndependentDrawCache` 全面解锁（PR #34）

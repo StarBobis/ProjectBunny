@@ -5338,10 +5338,344 @@ void TestPr34IndepCacheParserAndAuditFixes(IDXGIFactory4 *factory, ID3D12Device 
 	std::printf("PASS parity-pr34-indep-cache-parser-and-audit-fixes\n");
 }
 
+void TestPr35PendingSrvAndAuditFixes(IDXGIFactory4 *factory, ID3D12Device *device)
+{
+	(void)factory;
+	H8GpuContext ctx(device);
+	const auto dir = std::filesystem::temp_directory_path() /
+		(L"pb_pr35_audit_" + std::to_wstring(GetCurrentProcessId()));
+	std::error_code ec;
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	const uint64_t prevGateReq = DX12StageGates::requested.load(std::memory_order_relaxed);
+	const uint64_t prevGateEff = DX12StageGates::effective.load(std::memory_order_relaxed);
+	{
+		Bunny::IniDocument npGates;
+		H8Require(npGates.Parse(
+			L"[DX12Gates]\n"
+			L"descriptor_native_palette_views = 1\n"
+			L"descriptor_logical = 0\n"
+			L"descriptor_mirror = 0\n"),
+			"PR35 parse NativePaletteViews gates");
+		DX12StageGates::Configure(npGates, false, false);
+	}
+	H8Require(!DX12StageGates::Enabled(DX12StageGates::Gate::DescriptorSrv) &&
+		DX12StageGates::Enabled(DX12StageGates::Gate::NativePaletteViews),
+		"PR35 NativePaletteViews active with DescriptorSrv disabled");
+
+	const auto redPath = dir / L"pr35_red.dds";
+	const auto greenPath = dir / L"pr35_green.dds";
+	const auto bluePath = dir / L"pr35_blue.dds";
+	WriteH8SinglePixelDds(redPath, 0xff0000ffu);   // RGBA = (255, 0, 0, 255)
+	WriteH8SinglePixelDds(greenPath, 0xff00ff00u); // RGBA = (0, 255, 0, 255)
+	WriteH8SinglePixelDds(bluePath, 0xffff0000u);  // RGBA = (0, 0, 255, 255)
+
+	constexpr uint32_t kHashRed = 0x35000001u;
+	constexpr uint32_t kHashGreen = 0x35000002u;
+	constexpr uint32_t kHashBlue = 0x35000003u;
+	constexpr uint32_t kHashMiss = 0x35009999u;
+
+	const auto iniPath = dir / L"d3dx.ini";
+	WriteH8TextFile(iniPath,
+		"[ResourceRepRed]\n"
+		"filename = pr35_red.dds\n"
+		"[ResourceRepGreen]\n"
+		"filename = pr35_green.dds\n"
+		"[ResourceRepBlue]\n"
+		"filename = pr35_blue.dds\n"
+		"[TextureOverrideRed]\n"
+		"hash = 35000001\n"
+		"this = ResourceRepRed\n"
+		"[TextureOverrideGreen]\n"
+		"hash = 35000002\n"
+		"this = ResourceRepGreen\n"
+		"[TextureOverrideBlue]\n"
+		"hash = 35000003\n"
+		"this = ResourceRepBlue\n");
+	LoadH8Ini(iniPath, "PR35 load static texture replacements");
+	DX12HotPathState::Update();
+	H8Require(DX12HasStaticTextureReplacements(), "PR35 static texture replacements enabled");
+
+	// Build a minimal WARP sampling pipeline to read back the exact RGBA pixel bound in any CPU staging SRV slot.
+	const D3D12_DESCRIPTOR_RANGE srvRange{ D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0 };
+	D3D12_ROOT_PARAMETER rootParam{};
+	rootParam.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	rootParam.DescriptorTable = { 1, &srvRange };
+	rootParam.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+	D3D12_ROOT_SIGNATURE_DESC rootDesc{ 1, &rootParam, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+	ComPtr<ID3DBlob> sigBlob, sigErr;
+	H8CheckHr(D3D12SerializeRootSignature(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &sigBlob, &sigErr), "PR35 ser RS");
+	ComPtr<ID3D12RootSignature> rootSig;
+	H8CheckHr(ctx.wrappedDevice->CreateRootSignature(0, sigBlob->GetBufferPointer(), sigBlob->GetBufferSize(),
+		IID_PPV_ARGS(&rootSig)), "PR35 create RS");
+
+	constexpr char vsSrc[] =
+		"float4 main(uint id : SV_VertexID) : SV_Position {\n"
+		"  float2 p = float2((id == 1) ? 3.0 : -1.0, (id == 2) ? 3.0 : -1.0);\n"
+		"  return float4(p, 0.0, 1.0);\n"
+		"}";
+	constexpr char psSrc[] =
+		"Texture2D<float4> t0 : register(t0);\n"
+		"float4 main() : SV_Target { return t0.Load(int3(0, 0, 0)); }";
+	auto vs = CompileH8Shader(vsSrc, "main", "vs_5_0");
+	auto ps = CompileH8Shader(psSrc, "main", "ps_5_0");
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC psoDesc{};
+	Bunny::DX12CustomShaderPipelineAssembler::FillGraphicsPipelineDesc({}, DXGI_FORMAT_R8G8B8A8_UNORM, nullptr, nullptr, &psoDesc);
+	psoDesc.pRootSignature = rootSig.Get();
+	psoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+	psoDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+	psoDesc.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
+	psoDesc.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
+	ComPtr<ID3D12PipelineState> pso;
+	H8CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&pso)), "PR35 create PSO");
+
+	auto rt = CreateH8Texture2D(ctx.wrappedDevice.Get(), 4, 4, DXGI_FORMAT_R8G8B8A8_UNORM,
+		D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+	D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	ComPtr<ID3D12DescriptorHeap> rtvHeap;
+	H8CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHeapDesc, IID_PPV_ARGS(&rtvHeap)), "PR35 RTV heap");
+	ctx.wrappedDevice->CreateRenderTargetView(rt.Get(), nullptr, rtvHeap->GetCPUDescriptorHandleForHeapStart());
+
+	D3D12_DESCRIPTOR_HEAP_DESC gpuHeapDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 8, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+	ComPtr<ID3D12DescriptorHeap> gpuHeap;
+	H8CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&gpuHeapDesc, IID_PPV_ARGS(&gpuHeap)), "PR35 GPU heap");
+	const UINT srvInc = ctx.wrappedDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+
+	D3D12_HEAP_PROPERTIES rbHp{ D3D12_HEAP_TYPE_READBACK };
+	D3D12_RESOURCE_DESC rbDesc{};
+	rbDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+	rbDesc.Width = 256 * 4;
+	rbDesc.Height = 1;
+	rbDesc.DepthOrArraySize = 1;
+	rbDesc.MipLevels = 1;
+	rbDesc.SampleDesc.Count = 1;
+	rbDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+	ComPtr<ID3D12Resource> rbBuf;
+	H8CheckHr(ctx.wrappedDevice->CreateCommittedResource(&rbHp, D3D12_HEAP_FLAG_NONE, &rbDesc,
+		D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rbBuf)), "PR35 readback buffer");
+
+	D3D12_HEAP_PROPERTIES cbHp{ D3D12_HEAP_TYPE_UPLOAD };
+	D3D12_RESOURCE_DESC cbDesc = rbDesc;
+	cbDesc.Width = 256;
+	ComPtr<ID3D12Resource> cbBuf;
+	H8CheckHr(ctx.wrappedDevice->CreateCommittedResource(&cbHp, D3D12_HEAP_FLAG_NONE, &cbDesc,
+		D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&cbBuf)), "PR35 CBV buffer");
+
+	const auto sampleCpuSrvPixel = [&](D3D12_CPU_DESCRIPTOR_HANDLE srcCpuSrv) -> uint32_t {
+		const D3D12_CPU_DESCRIPTOR_HANDLE gpuCpu = gpuHeap->GetCPUDescriptorHandleForHeapStart();
+		ctx.wrappedDevice->CopyDescriptorsSimple(1, gpuCpu, srcCpuSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+		ctx.Reset();
+		ID3D12DescriptorHeap *heaps[] = { gpuHeap.Get() };
+		const D3D12_CPU_DESCRIPTOR_HANDLE rtvH = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+		const float clearBlack[4] = { 0, 0, 0, 0 };
+		const D3D12_VIEWPORT vp{ 0, 0, 4, 4, 0, 1 };
+		const D3D12_RECT sc{ 0, 0, 4, 4 };
+		ctx.list->SetPipelineState(pso.Get());
+		ctx.list->SetGraphicsRootSignature(rootSig.Get());
+		ctx.list->SetDescriptorHeaps(1, heaps);
+		ctx.list->SetGraphicsRootDescriptorTable(0, gpuHeap->GetGPUDescriptorHandleForHeapStart());
+		ctx.list->RSSetViewports(1, &vp);
+		ctx.list->RSSetScissorRects(1, &sc);
+		ctx.list->OMSetRenderTargets(1, &rtvH, FALSE, nullptr);
+		ctx.list->ClearRenderTargetView(rtvH, clearBlack, 0, nullptr);
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		D3D12_RESOURCE_BARRIER toCopy{};
+		toCopy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		toCopy.Transition = { rt.Get(), 0, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE };
+		ctx.list->ResourceBarrier(1, &toCopy);
+		D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+		dstLoc.pResource = rbBuf.Get();
+		dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+		dstLoc.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, 4, 4, 1, 256 };
+		D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+		srcLoc.pResource = rt.Get();
+		srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+		srcLoc.SubresourceIndex = 0;
+		ctx.list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+		D3D12_RESOURCE_BARRIER toRt{};
+		toRt.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		toRt.Transition = { rt.Get(), 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET };
+		ctx.list->ResourceBarrier(1, &toRt);
+		ctx.ExecuteAndWait();
+		void *mapped = nullptr;
+		const D3D12_RANGE readRng{ 0, 4 };
+		const D3D12_RANGE noWrite{ 0, 0 };
+		H8CheckHr(rbBuf->Map(0, &readRng, &mapped), "PR35 map readback");
+		uint32_t pixel = 0;
+		std::memcpy(&pixel, mapped, sizeof(pixel));
+		rbBuf->Unmap(0, &noWrite);
+		return pixel;
+	};
+
+	const auto makeClearedGameTex = [&](const float rgba[4]) -> ComPtr<ID3D12Resource> {
+		auto tex = CreateH8Texture2D(ctx.wrappedDevice.Get(), 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM,
+			D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+		D3D12_DESCRIPTOR_HEAP_DESC tmpRtvDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+		ComPtr<ID3D12DescriptorHeap> tmpRtv;
+		H8CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&tmpRtvDesc, IID_PPV_ARGS(&tmpRtv)), "PR35 tex RTV");
+		const auto h = tmpRtv->GetCPUDescriptorHandleForHeapStart();
+		ctx.wrappedDevice->CreateRenderTargetView(tex.Get(), nullptr, h);
+		ctx.Reset();
+		ctx.list->ClearRenderTargetView(h, rgba, 0, nullptr);
+		D3D12_RESOURCE_BARRIER b{};
+		b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		b.Transition = { tex.Get(), 0, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE };
+		ctx.list->ResourceBarrier(1, &b);
+		ctx.ExecuteAndWait();
+		return tex;
+	};
+
+	const float kGray[4] = { 0.5f, 0.5f, 0.5f, 1.0f };
+	D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+	srvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+	srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	srvDesc.Texture2D.MipLevels = 1;
+
+	D3D12_DESCRIPTOR_HEAP_DESC cpuHeapDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 24, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	ComPtr<ID3D12DescriptorHeap> cpuHeap;
+	H8CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&cpuHeapDesc, IID_PPV_ARGS(&cpuHeap)), "PR35 CPU heap");
+	const auto cpuSlot = [&](UINT i) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+		return { cpuHeap->GetCPUDescriptorHandleForHeapStart().ptr + static_cast<SIZE_T>(i) * srvInc };
+	};
+
+	// 1. Overwriting a pending CPU SRV slot with an immediately-matching texture (TryWriteStaticShaderResourceView)
+	//    must clear the stale pending entry so late hash arrival for the old texture cannot clobber the slot.
+	{
+		auto oldTex = makeClearedGameTex(kGray);
+		auto newTex = makeClearedGameTex(kGray);
+		ID3D12Resource *rawOld = DX12WrapperRuntimeUtils::UnwrapResource(oldTex.Get());
+		ID3D12Resource *rawNew = DX12WrapperRuntimeUtils::UnwrapResource(newTex.Get());
+		const D3D12_RESOURCE_DESC td = rawNew->GetDesc();
+		H8Require(DX12CacheTextureHash(rawNew, kHashGreen, &td, "pr35_new_prehashed"), "PR35-1 seed newTex hash");
+
+		ctx.wrappedDevice->CreateShaderResourceView(oldTex.Get(), &srvDesc, cpuSlot(0));
+		ctx.wrappedDevice->CreateShaderResourceView(newTex.Get(), &srvDesc, cpuSlot(0));
+		H8Require(sampleCpuSrvPixel(cpuSlot(0)) == 0xff00ff00u,
+			"PR35-1 slot 0 immediately holds green replacement for newTex");
+
+		// Now oldTex hash arrives (matching RED): slot 0 MUST NOT be overwritten with RED!
+		H8Require(DX12CacheTextureHash(rawOld, kHashRed, &td, "pr35_old_late"), "PR35-1 publish oldTex hash");
+		H8Require(sampleCpuSrvPixel(cpuSlot(0)) == 0xff00ff00u,
+			"PR35-1 late hash for overwritten oldTex did NOT clobber newTex green replacement");
+	}
+
+	// 2. Pending CPU->CPU CopyDescriptorsSimple propagation + GPU heap CBV/SRV/UAV writes stay lock-free/safe.
+	{
+		auto tex = makeClearedGameTex(kGray);
+		ID3D12Resource *rawTex = DX12WrapperRuntimeUtils::UnwrapResource(tex.Get());
+		const D3D12_RESOURCE_DESC td = rawTex->GetDesc();
+		ctx.wrappedDevice->CreateShaderResourceView(tex.Get(), &srvDesc, cpuSlot(1));
+		ctx.wrappedDevice->CopyDescriptorsSimple(1, cpuSlot(2), cpuSlot(1), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+
+		// Writing CBV/SRV/UAV onto shader-visible GPU heap must not interfere with CPU pending entries.
+		const D3D12_CPU_DESCRIPTOR_HANDLE gpuSlot1{ gpuHeap->GetCPUDescriptorHandleForHeapStart().ptr + srvInc };
+		const D3D12_CONSTANT_BUFFER_VIEW_DESC cbvDesc{ cbBuf->GetGPUVirtualAddress(), 256 };
+		ctx.wrappedDevice->CreateConstantBufferView(&cbvDesc, gpuSlot1);
+		ctx.wrappedDevice->CreateShaderResourceView(tex.Get(), &srvDesc, gpuSlot1);
+
+		H8Require(DX12CacheTextureHash(rawTex, kHashBlue, &td, "pr35_prop_blue"), "PR35-2 publish blue hash");
+		H8Require(sampleCpuSrvPixel(cpuSlot(1)) == 0xffff0000u && sampleCpuSrvPixel(cpuSlot(2)) == 0xffff0000u,
+			"PR35-2 pending CPU->CPU copy propagated and rewrote both source and destination slots to blue");
+	}
+
+	// 3. Hash-arrival race simulation: if a matching hash was already published right before
+	//    DX12RecordCreatedShaderResourceViewFast ran, RecordPendingStaticTextureSrv rewrites immediately.
+	{
+		auto tex = makeClearedGameTex(kGray);
+		ID3D12Resource *rawTex = DX12WrapperRuntimeUtils::UnwrapResource(tex.Get());
+		const D3D12_RESOURCE_DESC td = rawTex->GetDesc();
+		device->CreateShaderResourceView(rawTex, &srvDesc, cpuSlot(3));
+		H8Require(DX12CacheTextureHash(rawTex, kHashRed, &td, "pr35_race_red"), "PR35-3 publish red hash before record");
+		DX12ResourceTrackerHookRuntime::RecordCreatedShaderResourceView(device, rawTex, &srvDesc, cpuSlot(3));
+		H8Require(sampleCpuSrvPixel(cpuSlot(3)) == 0xff0000ffu,
+			"PR35-3 RecordPendingStaticTextureSrv immediately rewrote slot when matching hash was already ready");
+	}
+
+	// 4. Draining > 32 transient CPU staging heaps resets the 32-slot CPU heap filter instead of sticking overflow,
+	//    and > 16 pending SRV slots for one resource do not orphan ownerByDest on unmatched hash miss.
+	{
+		auto manySlotsTex = makeClearedGameTex(kGray);
+		ID3D12Resource *rawMany = DX12WrapperRuntimeUtils::UnwrapResource(manySlotsTex.Get());
+		const D3D12_RESOURCE_DESC td = rawMany->GetDesc();
+		for (UINT i = 4; i < 24; ++i)
+			ctx.wrappedDevice->CreateShaderResourceView(manySlotsTex.Get(), &srvDesc, cpuSlot(i));
+		H8Require(DX12CacheTextureHash(rawMany, kHashMiss, &td, "pr35_many_miss"), "PR35-4 publish unmatched hash");
+
+		for (int h = 0; h < 40; ++h) {
+			D3D12_DESCRIPTOR_HEAP_DESC transientDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+			ComPtr<ID3D12DescriptorHeap> transientHeap;
+			H8CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&transientDesc, IID_PPV_ARGS(&transientHeap)), "PR35 transient heap");
+			auto tTex = makeClearedGameTex(kGray);
+			ID3D12Resource *rawT = DX12WrapperRuntimeUtils::UnwrapResource(tTex.Get());
+			ctx.wrappedDevice->CreateShaderResourceView(tTex.Get(), &srvDesc, transientHeap->GetCPUDescriptorHandleForHeapStart());
+			H8Require(DX12CacheTextureHash(rawT, kHashMiss + 1u + static_cast<uint32_t>(h), &td, "pr35_transient_miss"),
+				"PR35-4 transient miss drains pending table");
+		}
+
+		// Heap #41: verify both pending rewrite AND CBV-overwrite cancellation work cleanly.
+		D3D12_DESCRIPTOR_HEAP_DESC heap41Desc{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+		ComPtr<ID3D12DescriptorHeap> heap41;
+		H8CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&heap41Desc, IID_PPV_ARGS(&heap41)), "PR35 heap 41");
+		const D3D12_CPU_DESCRIPTOR_HANDLE h41s0 = heap41->GetCPUDescriptorHandleForHeapStart();
+		const D3D12_CPU_DESCRIPTOR_HANDLE h41s1{ h41s0.ptr + srvInc };
+		auto texKeep = makeClearedGameTex(kGray);
+		auto texCancel = makeClearedGameTex(kGray);
+		ID3D12Resource *rawKeep = DX12WrapperRuntimeUtils::UnwrapResource(texKeep.Get());
+		ID3D12Resource *rawCancel = DX12WrapperRuntimeUtils::UnwrapResource(texCancel.Get());
+		ctx.wrappedDevice->CreateShaderResourceView(texKeep.Get(), &srvDesc, h41s0);
+		ctx.wrappedDevice->CreateShaderResourceView(texCancel.Get(), &srvDesc, h41s1);
+		const D3D12_CONSTANT_BUFFER_VIEW_DESC cbvDesc{ cbBuf->GetGPUVirtualAddress(), 256 };
+		ctx.wrappedDevice->CreateConstantBufferView(&cbvDesc, h41s1);
+		ctx.wrappedDevice->CreateShaderResourceView(manySlotsTex.Get(), &srvDesc, h41s1);
+
+		H8Require(DX12CacheTextureHash(rawKeep, kHashGreen, &td, "pr35_h41_green"), "PR35-4 heap41 keep hash");
+		H8Require(DX12CacheTextureHash(rawCancel, kHashRed, &td, "pr35_h41_cancel_red"), "PR35-4 heap41 cancel hash");
+		H8Require(sampleCpuSrvPixel(h41s0) == 0xff00ff00u,
+			"PR35-4 heap #41 pending slot rewritten to green after 40 transient heaps");
+		H8Require(sampleCpuSrvPixel(h41s1) != 0xff0000ffu,
+			"PR35-4 heap #41 overwritten slot was NOT clobbered by cancelled pending texture");
+	}
+
+	// 5. F10 reload disabling static texture replacements clears pending entries.
+	{
+		auto texPending = makeClearedGameTex(kGray);
+		ID3D12Resource *rawPending = DX12WrapperRuntimeUtils::UnwrapResource(texPending.Get());
+		const D3D12_RESOURCE_DESC td = rawPending->GetDesc();
+		ctx.wrappedDevice->CreateShaderResourceView(texPending.Get(), &srvDesc, cpuSlot(4));
+
+		const auto emptyIni = dir / L"empty.ini";
+		WriteH8TextFile(emptyIni, "[Constants]\n");
+		LoadH8Ini(emptyIni, "PR35-5 reload empty ini disabling static texture replacements");
+		DX12HotPathState::Update();
+		H8Require(!DX12HasStaticTextureReplacements(), "PR35-5 static texture replacements disabled after reload");
+
+		H8Require(DX12CacheTextureHash(rawPending, kHashRed, &td, "pr35_after_disable"), "PR35-5 publish hash after disable");
+		H8Require(sampleCpuSrvPixel(cpuSlot(4)) != 0xff0000ffu,
+			"PR35-5 slot recorded before disable reload was NOT rewritten after reload");
+	}
+
+	ctx.WaitIdle();
+	DX12StageGates::requested.store(prevGateReq, std::memory_order_relaxed);
+	DX12StageGates::effective.store(prevGateEff, std::memory_order_relaxed);
+
+	ctx.DumpDebugMessages();
+	H8Require(ctx.debugErrorCount == 0, "PR35 WARP regression test had 0 D3D12 Debug Layer errors");
+
+	std::filesystem::remove_all(dir, ec);
+	std::printf("PASS parity-pr35-pending-srv-and-audit-fixes\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH8AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
 {
+	if (argc == 2 && std::strcmp(argv[1], "--pr35-pending-srv-and-audit-fixes") == 0) {
+		TestPr35PendingSrvAndAuditFixes(factory, device);
+		return true;
+	}
 	if (argc == 2 && std::strcmp(argv[1], "--pr34-indep-cache-parser-and-audit-fixes") == 0) {
 		TestPr34IndepCacheParserAndAuditFixes(factory, device);
 		return true;
