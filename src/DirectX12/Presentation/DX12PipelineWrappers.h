@@ -538,31 +538,84 @@ namespace DX12WrapperDetail
 			return hr;
 		}
 
+		struct PendingChild
+		{
+			IUnknown *key;
+			Microsoft::WRL::ComPtr<IUnknown> owned;
+			WrapperBase *wrapper;
+			decltype(gIdentityMap)::node_type identity;
+
+			PendingChild(IUnknown *key, IUnknown *owned)
+				: key(key), owned(owned), wrapper(dynamic_cast<WrapperBase*>(owned)) {}
+		};
+
 		HRESULT STDMETHODCALLTYPE DestroyOwnedObject(ID3D12DeviceChild *pObject) override
 		{
 			ID3D12DeviceChild *nativeChild =
 				reinterpret_cast<ID3D12DeviceChild*>(DX12Wrapper::Unwrap(pObject));
 			IUnknown *identity = nativeChild ? GetIdentity(nativeChild) : nullptr;
 			IUnknown *key = identity ? identity : static_cast<IUnknown*>(nativeChild);
-			const HRESULT hr = mTracker->DestroyOwnedObject(nativeChild);
-			if (SUCCEEDED(hr)) {
-				if (!nativeChild) {
-					ReleaseAllOwnedWrappers();
-				} else if (key) {
-					Microsoft::WRL::ComPtr<IUnknown> releasedWrapper;
-					{
-						std::lock_guard<std::mutex> lock(mOwnedWrappersMutex);
-						auto it = mOwnedWrappers.find(key);
-						if (it != mOwnedWrappers.end()) {
-							releasedWrapper = std::move(it->second);
-							mOwnedWrappers.erase(it);
-						}
-					}
-					releasedWrapper.Reset();
-				}
-			}
+			// Keep the address only as a key. Even a temporary QI reference
+			// cannot be released safely after a successful native destruction.
 			if (identity)
 				identity->Release();
+
+			// Pin only the wrappers present on entry. The driver may call back
+			// into the tracker, so neither lock can span the native call.
+			std::vector<PendingChild> pending;
+			{
+				std::lock_guard<std::mutex> lock(mOwnedWrappersMutex);
+				if (key) {
+					auto it = mOwnedWrappers.find(key);
+					if (it != mOwnedWrappers.end())
+						pending.emplace_back(key, it->second.Get());
+				} else {
+					pending.reserve(mOwnedWrappers.size());
+					for (const auto &entry : mOwnedWrappers)
+						pending.emplace_back(entry.first, entry.second.Get());
+				}
+			}
+			if (pending.empty())
+				return mTracker->DestroyOwnedObject(nativeChild);
+
+			// A new resource may reuse the address before the call returns.
+			// Hide only the native lookup, leaving the wrapper pointers intact.
+			{
+				DX12ScopedSrwExclusiveLock lock(&gWrapperLock, "gWrapperLock");
+				for (auto &child : pending) {
+					auto it = gIdentityMap.find(child.key);
+					if (it != gIdentityMap.end() && it->second == child.wrapper)
+						child.identity = gIdentityMap.extract(it);
+				}
+			}
+
+			const HRESULT hr = mTracker->DestroyOwnedObject(nativeChild);
+			{
+				DX12ScopedSrwExclusiveLock lock(&gWrapperLock, "gWrapperLock");
+				for (auto &child : pending) {
+					auto *wrapper = child.wrapper;
+					if (!wrapper || wrapper->mRegistryEntriesRemoved)
+						continue;
+					if (FAILED(hr)) {
+						// Restore for retry without overwriting a reentrant registration.
+						if (!child.identity.empty())
+							gIdentityMap.insert(std::move(child.identity));
+						continue;
+					}
+					// A later wrapper Release must not call COM on the dead child.
+					wrapper->RemoveRegistryEntriesLocked();
+					wrapper->mIdentity = nullptr;
+					wrapper->mObject = nullptr;
+				}
+			}
+			if (SUCCEEDED(hr)) {
+				std::lock_guard<std::mutex> lock(mOwnedWrappersMutex);
+				for (const auto &child : pending) {
+					auto it = mOwnedWrappers.find(child.key);
+					if (it != mOwnedWrappers.end() && it->second.Get() == child.owned.Get())
+						mOwnedWrappers.erase(it); // pending keeps the last release outside the lock.
+				}
+			}
 			return hr;
 		}
 

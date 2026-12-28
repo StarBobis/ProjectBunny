@@ -16468,9 +16468,15 @@ void TestPerfBatch20261219(ID3D12Device *device)
 	puts("PASS TestPerfBatch20261219 (namespaced writes, Present, patch pool, IndependentDraw cache, offscreen tail-batching, mirror-free DirectDraw)");
 }
 
+#include "lifetime_tracker.inc"
+
 int main(int argc, char **argv)
 {
 	try {
+		if (argc == 2 && !strcmp(argv[1], "--lifetime-tracker")) {
+			TestLifetimeTracker();
+			return 0;
+		}
 		if (argc == 2 && !strcmp(argv[1], "--indexed-selector")) {
 			TestIndexedSelector();
 			puts("PASS independent indexed draw selector");
