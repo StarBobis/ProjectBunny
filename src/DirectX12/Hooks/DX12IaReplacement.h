@@ -1320,6 +1320,13 @@ public:
 		return true;
 	}
 
+	void IssueIndexed(UINT count, UINT instances, UINT start, INT base, UINT firstInstance) const
+	{
+		if (callbacks->recordReplacementDraw)
+			callbacks->recordReplacementDraw(true);
+		callbacks->drawIndexedInstanced(commandList, count, instances, start, base, firstInstance);
+	}
+
 	void ExecuteReplacementDraws(
 		const DX12ModIaReplacement &replacement,
 		const DX12ActiveIaState &activeIa, const DX12IaDrawInvocation *originalDraw,
@@ -1392,10 +1399,7 @@ public:
 				if (callbacks->drawIndexedInstanced) {
 					if (directGroupDraw)
 						DX12_PROF_COUNT("Rm.DirectDrawGroupDraws");
-					if (callbacks->recordReplacementDraw)
-						callbacks->recordReplacementDraw(true);
-					callbacks->drawIndexedInstanced(
-						commandList, count, instanceCount, start, baseVertex, firstInstance);
+					IssueIndexed(count, instanceCount, start, baseVertex, firstInstance);
 				}
 			} else if (callbacks->drawInstanced) {
 				if (callbacks->recordReplacementDraw)
@@ -2135,6 +2139,18 @@ public:
 		std::copy_n(source.vertexBuffers, std::size(source.vertexBuffers), saved.vertexBuffers);
 	}
 
+	void SetIndex(const D3D12_INDEX_BUFFER_VIEW *view) const
+	{
+		DX12CommandListRuntime::RememberIndexBuffer(commandList, view);
+		callbacks->setIndexBuffer(commandList, view);
+	}
+
+	void SetVertices(UINT start, UINT count, const D3D12_VERTEX_BUFFER_VIEW *views) const
+	{
+		DX12CommandListRuntime::RememberVertexBuffers(commandList, start, count, views);
+		callbacks->setVertexBuffers(commandList, start, count, views);
+	}
+
 	void Apply(const DX12ModIaReplacement &replacement) const
 	{
 		if (!commandList || !callbacks || replacement.hasPerDrawIaOverride)
@@ -2143,9 +2159,7 @@ public:
 		DX12IaReplacementDrawExecutor::ApplyUavIaBarriers(commandList, replacement.uavIaBarriers, true);
 
 		if (replacement.hasIndexBuffer && callbacks->setIndexBuffer) {
-			const D3D12_INDEX_BUFFER_VIEW *ibPtr = replacement.indexBuffer.BufferLocation ? &replacement.indexBuffer : nullptr;
-			DX12CommandListRuntime::RememberIndexBuffer(commandList, ibPtr);
-			callbacks->setIndexBuffer(commandList, ibPtr);
+			SetIndex(replacement.indexBuffer.BufferLocation ? &replacement.indexBuffer : nullptr);
 		}
 
 		if ((!replacement.vertexBuffers.empty() || replacement.nullVertexBufferMask != 0) && callbacks->setVertexBuffers) {
@@ -2169,8 +2183,7 @@ public:
 				const UINT runCount = runEnd - runStart;
 				const D3D12_VERTEX_BUFFER_VIEW *views =
 					replacement.vertexBuffers.data() + runStart;
-				DX12CommandListRuntime::RememberVertexBuffers(commandList, slot, runCount, views);
-				callbacks->setVertexBuffers(commandList, slot, runCount, views);
+				SetVertices(slot, runCount, views);
 				runStart = runEnd;
 			}
 			for (uint32_t mask = replacement.nullVertexBufferMask; mask; mask &= mask - 1) {
@@ -2190,10 +2203,7 @@ public:
 			return;
 
 		if (replacement.hasIndexBuffer && callbacks->setIndexBuffer) {
-			DX12CommandListRuntime::RememberIndexBuffer(commandList,
-				originalState.hasIndexBuffer ? &originalState.indexBuffer : nullptr);
-			callbacks->setIndexBuffer(commandList,
-				originalState.hasIndexBuffer ? &originalState.indexBuffer : nullptr);
+			SetIndex(originalState.hasIndexBuffer ? &originalState.indexBuffer : nullptr);
 		}
 
 		if ((!replacement.vertexBuffers.empty() || replacement.nullVertexBufferMask != 0) && callbacks->setVertexBuffers) {
@@ -2204,8 +2214,7 @@ public:
 				for (UINT i = 0; i < count && start + i < ARRAYSIZE(originalState.vertexBuffers); ++i)
 					restore[i] = originalState.hasVertexBuffer[start + i] ?
 						originalState.vertexBuffers[start + i] : D3D12_VERTEX_BUFFER_VIEW();
-				DX12CommandListRuntime::RememberVertexBuffers(commandList, start, count, restore);
-				callbacks->setVertexBuffers(commandList, start, count, restore);
+				SetVertices(start, count, restore);
 			}
 			for (uint32_t mask = replacement.nullVertexBufferMask; mask; mask &= mask - 1) {
 				const UINT slot = static_cast<UINT>(std::countr_zero(mask));
@@ -3233,6 +3242,98 @@ public:
 		// resident draw can be fast-forwarded. Do only this small one-time
 		// operation here; the draw itself can still use the resident fast path.
 		ExecutePresent(commandList, *runtimeState, callbacks);
+	}
+
+	// Only after independent matching, variant checks and resource resolution.
+	// Validate the entire sequence before changing IA. No decision or view is
+	// reused on a later draw, even when the prepared replacement is cached.
+	static bool TryExecuteFixedIndexed(
+		ID3D12GraphicsCommandList *list, const DX12IaDrawInvocation &original,
+		const DX12ModIaReplacement &r, const DX12SimulateContext &runtime,
+		const DX12IaReplacementExecutorCallbacks &callbacks)
+	{
+#if DX12_TIMING_BUILD
+		if (DX12DiagLog::DebugEnabled())
+			return false; // Keep the per-draw IA replay log in ApplyAndExecute.
+#endif
+		if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawFixedIndexed) ||
+			!list || !original.indexed || original.indirectIssuer || original.indirectType != DrawCall::Invalid ||
+			!callbacks.drawIndexedInstanced || !r.skip || r.draws.empty() || r.hasBeforeDraws ||
+			r.gpuDrawGate || r.indirectDrawPreparationFailed || r.HasPostDrawCommands() ||
+			!r.queuedPostTextureOverrides.empty() || !r.dispatches.empty() || !r.gameShaders.empty() ||
+			!r.customElementRecords.empty() || r.originalDraw.orderedSrvPatches || !r.drawSrvPatches.empty() ||
+			r.outputOverride || r.streamOutputOverride || r.viewportOverride || !r.graphicsRootCbvPatches.empty() ||
+			r.hasPerDrawIaOverride || r.nullVertexBufferMask || !r.uavIaBarriers.empty() ||
+			(r.hasIndexBuffer && (!callbacks.setIndexBuffer || !r.indexBuffer.BufferLocation)))
+			return false;
+		const UINT start = r.vertexBufferStartSlot;
+		const auto count = r.vertexBuffers.size();
+		if (count) {
+			// A pending VB1/VB2 pair is stored relative to slot 1. Reject holes,
+			// null bindings and any span other than this pair or a single VB0.
+			if (!callbacks.setVertexBuffers || !((start == 0 && count == 1) ||
+				(start == 1 && count == 2 && r.hasIndexBuffer)) ||
+				!std::all_of(r.vertexBuffers.begin(), r.vertexBuffers.end(), DX12IaBufferViewUtils::IsVertexBufferBound))
+				return false;
+		}
+		for (const auto &d : r.draws) {
+			if (!d.indexed || !d.count || d.autoCount || d.fromCaller || d.indirect || d.beforeOriginal ||
+				d.iaOverride || d.deferToRenderPassEnd || d.clearRenderTarget || d.inlineCustomDraw ||
+				d.orderedSrvPatches || d.directBatchDrawCount || d.batchWithNext || d.preferDirectBatch ||
+				d.requiresCallerPipeline || d.callerPipeline || d.callerRootSignature ||
+				d.callerTopology != D3D_PRIMITIVE_TOPOLOGY_UNDEFINED || d.hasSamplerTableOverride ||
+				!d.callerIniParams.empty() || d.blendFactorMask || d.stencilRef || d.scissorEnable ||
+				d.unbindRenderTargets || d.outputOverride || d.streamOutputOverride ||
+				d.viewportOverride || !d.graphicsRootCbvPatches.empty())
+				return false;
+		}
+		const auto &ia = runtime.ia;
+		if (runtime.staticTemplateIaApplied || ia.indexBufferStaticReplaced || ia.vertexBufferStaticReplacedMask ||
+			DX12FrameAnalysisState::IsCaptureRequested() || DX12FrameAnalysisState::IsCapturing() ||
+			// Hunt Skip has no marking PSO. The generic executor preserves non-draw work.
+			DX12HuntActiveMarkingScope::Active() || DX12HuntActiveMarkingScope::IsSkippingDraw() ||
+			DX12ModHasPreSkinOutputResizeBindings() ||
+			DX12ModHasPreSkinOutputResizeCacheEntries() ||
+			DX12ModMayNeedPreSkinIaViewExpansion(ia.vertexBuffers, ia.hasVertexBuffer,
+				D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT))
+			return false;
+
+		// The tracker changes together with the native list. Save just the
+		// affected views and let the normal setters invalidate resolved hashes.
+		const bool bound = ia.hasIndexBuffer;
+		const auto ib = ia.indexBuffer;
+		// Restore() binds a zero view for an absent slot. Keep the same
+		// tracked state: subsequent match_vb1_hash rules observe this.
+		D3D12_VERTEX_BUFFER_VIEW saved[2]{};
+		for (UINT i = 0; i < count; ++i) {
+			if (ia.hasVertexBuffer[start + i])
+				saved[i] = ia.vertexBuffers[start + i];
+		}
+		const DX12IaReplacementBindingExecutor bindings(list, callbacks);
+		if (r.hasIndexBuffer)
+			bindings.SetIndex(&r.indexBuffer);
+		if (count)
+			bindings.SetVertices(start, static_cast<UINT>(count), r.vertexBuffers.data());
+		DX12ModFlushDrawSrvReplacement(list);
+		{
+			const DX12GpuTimeline::Scope gpu(list, DX12GpuTimeline::Kind::ModDraw, L"replacement draws",
+				original.indexCount, r.draws.size());
+			const DX12IaReplacementDrawExecutor executor(list, callbacks);
+			for (const auto &d : r.draws) {
+				if (auto *state = DX12CommandListRuntime::GetStatePtrFast(list))
+					++state->depthWriteVersion;
+				DX12IaReplacementDrawScope scope;
+				executor.IssueIndexed(d.count, d.explicitInstances ? d.instanceCount : original.instanceCount,
+					d.start, d.baseVertex, d.explicitInstances ? d.firstInstance : original.firstInstance);
+			}
+		}
+		if (r.hasIndexBuffer)
+			bindings.SetIndex(bound ? &ib : nullptr);
+		if (count)
+			bindings.SetVertices(start, static_cast<UINT>(count), saved);
+		DX12_PROF_COUNT("Rm.FixedIndexedReplays");
+		DX12_PROF_COUNT("IaApplied");
+		return true;
 	}
 
 	static bool ApplyAndExecute(

@@ -5834,6 +5834,8 @@ DX12IaReplacementExecutorCallbacks RecordingDrawCallbacks()
 	return callbacks;
 }
 
+#include "fixed_indexed_replay.inc"
+
 void TestLatencyCaches(ID3D12Device *device)
 {
 	const auto upload = Buffer(device, D3D12_HEAP_TYPE_UPLOAD);
@@ -16663,6 +16665,10 @@ int main(int argc, char **argv)
 		if (argc == 2 && (!strcmp(argv[1], "--gpu-draw-arguments") || !strcmp(argv[1], "--gpu-indexed-draw-arguments"))) {
 			TestGpuDrawArguments(device.Get(), !strcmp(argv[1], "--gpu-indexed-draw-arguments"));
 			puts("PASS WARP same-list GPU-written indirect graphics arguments, F10 and replay");
+			return FinishGpuAudit(device.Get(), debug != nullptr);
+		}
+		if (argc == 2 && !strcmp(argv[1], "--fixed-indexed-replay")) {
+			TestFixedIndexedReplay(device.Get());
 			return FinishGpuAudit(device.Get(), debug != nullptr);
 		}
 		if (argc == 2 && !strcmp(argv[1], "--static-draw-abort")) {
