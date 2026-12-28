@@ -2,6 +2,7 @@
 // Split from DX12ModRuntime.cpp; implementation unit for its module.
 #include "DX12ModRuntimeInternal.h"
 #include "DX12StaticIndexPages.h"
+#include "DX12VramPressure.h"
 #include "Runtime/DX12IndirectCommand.h"
 #include "Resources/Dump/DX12PsoInputLayoutUtils.h"
 #include "IaBufferElementCount.h"
@@ -1188,10 +1189,10 @@ std::atomic<UINT64> gLoadedResourcesEraseEpoch{1};
 std::atomic<UINT64> gVramEvictionVersion{1};
 std::atomic<bool> gHasEvictableFileTextures{false};
 std::atomic<UINT64> gLastEvictCheckPresent{0};
-std::atomic<UINT64> gLastVramQueryTickMs{0};
+std::mutex gVramScanMutex;
+DX12VramPressureCache gVramPressureCache;
 
 constexpr UINT64 kVramEvictCheckIntervalPresents = 120ull;
-constexpr UINT64 kVramQueryIntervalMs = 5000ull; // throttle CreateDXGIFactory1 + QueryVideoMemoryInfo to once per 5s
 constexpr UINT64 kVramEvictNormalIdleMs = 300000ull; // 5 minutes when not under VRAM pressure (avoids combat squad eviction)
 constexpr UINT64 kVramEvictPressureIdlePresents = 1200ull; // ~12-20s under soft-cap/moderate VRAM pressure
 constexpr UINT64 kVramEvictPressureIdleMs = 20000ull;
@@ -2419,8 +2420,8 @@ void DX12AdvanceVramEvictTestClockMs(UINT64 deltaMs)
 
 
 static void EvictIdleLoadedResourcesLocked(
-	UINT64 currentPresent, UINT64 currentTickMs, bool memPressure, bool criticalMemPressure,
-	UINT64 memBytesToFree, UINT64 softCapBytes, bool *outUnderPressure)
+	UINT64 currentPresent, UINT64 currentTickMs, DX12VramPressure pressure,
+	UINT64 softCapBytes, bool *outUnderPressure)
 {
 	// Count <captured> aliases per primaryTextureView and track each alias's latest
 	// usage so we never evict a file texture that is still pinned externally (e.g.,
@@ -2489,6 +2490,7 @@ static void EvictIdleLoadedResourcesLocked(
 			candidates.push_back({key, lastUsed, idlePresents, idleMs, rec.estimatedVramBytes});
 	}
 	const bool softCapExceeded = totalEvictableBytes > softCapBytes;
+	const bool memPressure = pressure.bytesToFree != 0;
 	const bool underPressure = memPressure || softCapExceeded;
 	if (outUnderPressure)
 		*outUnderPressure = underPressure;
@@ -2505,15 +2507,12 @@ static void EvictIdleLoadedResourcesLocked(
 	std::vector<const EvictCandidate *> toEvict;
 	UINT64 evictedBytes = 0;
 	const UINT64 softCapExcess = softCapExceeded ? (totalEvictableBytes - softCapBytes) : 0ull;
-	const UINT64 pressureTargetBytes = (std::max)(memBytesToFree, softCapExcess);
 	for (const auto &cand : candidates) {
 		const bool expiredNormal = cand.idleMs >= kVramEvictNormalIdleMs;
-		const bool idleEnoughForPressure = criticalMemPressure
+		const bool idleEnoughForPressure = pressure.critical
 			? (cand.idlePresents >= kVramEvictCriticalIdlePresents)
 			: (cand.idlePresents >= kVramEvictPressureIdlePresents && cand.idleMs >= kVramEvictPressureIdleMs);
-		const bool neededForPressure = underPressure &&
-			idleEnoughForPressure &&
-			((memPressure && memBytesToFree == 0) || evictedBytes < pressureTargetBytes);
+		const bool neededForPressure = idleEnoughForPressure && pressure.NeedsMoreBytes(evictedBytes, softCapExcess);
 		if (!expiredNormal && !neededForPressure)
 			continue;
 		toEvict.push_back(&cand);
@@ -2576,7 +2575,7 @@ static void EvictIdleLoadedResourcesLocked(
 		sHasRetiredLoadedResources.store(true, std::memory_order_relaxed);
 		// Force the next eviction check to re-query DXGI VRAM usage rather than
 		// repeatedly over-evicting for up to 5 seconds on stale pressure readings.
-		gLastVramQueryTickMs.store(0, std::memory_order_relaxed);
+		gVramPressureCache = {};
 		// Bump dedicated VRAM eviction epoch instead of DX12PipelineRetirementGeneration
 		// so DX12PipelineLifetime's ring-ticket invariant (ticket == gen + 1) stays intact.
 		DX12BumpVramEvictionVersion();
@@ -2625,23 +2624,20 @@ void RetireExpiredLoadedResources()
 	}
 	if (currentPresent - lastCheck < kVramEvictCheckIntervalPresents)
 		return;
-	if (!gLastEvictCheckPresent.compare_exchange_strong(lastCheck, currentPresent, std::memory_order_relaxed))
-		return;
 
-	const UINT64 currentTickMs = CurrentVramEvictTickMs();
-	bool memPressure = false;
-	bool criticalMemPressure = false;
-	UINT64 memBytesToFree = 0;
-	UINT64 lastUsage = gVramDiagLastProcessUsageBytes.load(std::memory_order_relaxed);
-	UINT64 lastBudget = gVramDiagLastBudgetBytes.load(std::memory_order_relaxed);
-	UINT64 softCapBytes = ComputeEffectiveVramSoftCapBytes(lastBudget);
+	// A slow DXGI call can overlap a later check. Never block a present or
+	// let two scans consume the same sample. A busy scanner must not move
+	// the check deadline for the next present.
+	std::unique_lock scanLock(gVramScanMutex, std::try_to_lock);
+	if (!scanLock || !gLastEvictCheckPresent.compare_exchange_strong(
+			lastCheck, currentPresent, std::memory_order_relaxed))
+		return;
 	bool underPressure = false;
 	if (gHasEvictableFileTextures.load(std::memory_order_acquire)) {
-		const UINT64 lastQueryTick = gLastVramQueryTickMs.load(std::memory_order_relaxed);
-		const bool shouldQueryDxgi = lastQueryTick == 0 || currentTickMs < lastQueryTick ||
-			(currentTickMs - lastQueryTick) >= kVramQueryIntervalMs;
-		if (shouldQueryDxgi) {
-			gLastVramQueryTickMs.store(currentTickMs, std::memory_order_relaxed);
+		const UINT64 currentTickMs = CurrentVramEvictTickMs();
+		if (gVramPressureCache.QueryDue(currentTickMs)) {
+			// A missed device lookup leaves the next scan free to retry.
+			gVramPressureCache = {};
 			Microsoft::WRL::ComPtr<ID3D12Device> device;
 			if (TryAcquireSRWLockShared(&gModLock)) {
 				for (const auto &[key, rec] : gLoadedResources) {
@@ -2654,32 +2650,24 @@ void RetireExpiredLoadedResources()
 			}
 			if (device) {
 				DXGI_QUERY_VIDEO_MEMORY_INFO memInfo{};
-				if (QueryProcessLocalVram(device.Get(), &memInfo) && memInfo.Budget > 0) {
-					lastUsage = memInfo.CurrentUsage;
-					lastBudget = memInfo.Budget;
-					gVramDiagLastProcessUsageBytes.store(lastUsage, std::memory_order_relaxed);
-					gVramDiagLastBudgetBytes.store(lastBudget, std::memory_order_relaxed);
+				const bool success = QueryProcessLocalVram(device.Get(), &memInfo) && memInfo.Budget > 0;
+				gVramPressureCache.Record(currentTickMs, success, memInfo.CurrentUsage, memInfo.Budget);
+				if (success) {
+					gVramDiagLastProcessUsageBytes.store(memInfo.CurrentUsage, std::memory_order_relaxed);
+					gVramDiagLastBudgetBytes.store(memInfo.Budget, std::memory_order_relaxed);
 				}
 			}
 		}
-		if (lastBudget > 0) {
-			softCapBytes = ComputeEffectiveVramSoftCapBytes(lastBudget);
-			const UINT64 targetBytes = (lastBudget * 78ull) / 100ull;
-			const UINT64 criticalBytes = (lastBudget * 86ull) / 100ull;
-			if (lastUsage >= targetBytes) {
-				memPressure = true;
-				memBytesToFree = lastUsage - targetBytes;
-				criticalMemPressure = lastUsage >= criticalBytes;
-			}
-		}
+		const auto pressure = gVramPressureCache.Read(CurrentVramEvictTickMs());
+		underPressure = pressure.bytesToFree != 0;
 		if (TryAcquireSRWLockExclusive(&gModLock)) {
-			EvictIdleLoadedResourcesLocked(
-				currentPresent, currentTickMs, memPressure, criticalMemPressure,
-				memBytesToFree, softCapBytes, &underPressure);
+			const UINT64 lastBudget = gVramDiagLastBudgetBytes.load(std::memory_order_relaxed);
+			const UINT64 softCapBytes = ComputeEffectiveVramSoftCapBytes(lastBudget);
+			EvictIdleLoadedResourcesLocked(currentPresent, currentTickMs, pressure, softCapBytes, &underPressure);
 			ReleaseSRWLockExclusive(&gModLock);
 		}
 	}
-	DX12EvictIdleTextureCopyReusePool(currentPresent, memPressure || underPressure);
+	DX12EvictIdleTextureCopyReusePool(currentPresent, underPressure);
 }
 
 void DX12AppendVramDiagJson(std::string &json)

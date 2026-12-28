@@ -203,6 +203,7 @@ add_library(DirectX12 SHARED
     ModRuntime/DX12PreSkinRuntime.cpp
     ModRuntime/DX12LoadedResources.cpp
     ModRuntime/DX12StaticIndexPages.h
+    ModRuntime/DX12VramPressure.h
     ModRuntime/DX12DrawSrvReplacement.cpp
     ModRuntime/DX12DirectDrawSrv.cpp
     ModRuntime/DX12BundleSrvMirror.cpp
@@ -385,6 +386,14 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
             set_tests_properties(dx12_enhanced_frame_rtv PROPERTIES RUN_SERIAL TRUE TIMEOUT 60 SKIP_RETURN_CODE 77)
         endif()
     endif()
+
+    add_executable(dx12_vram_pressure tests/vram_pressure.cpp)
+    target_compile_features(dx12_vram_pressure PRIVATE cxx_std_20)
+    set_target_msvc_options(dx12_vram_pressure)
+    set_target_common_definitions(dx12_vram_pressure)
+    set_target_properties(dx12_vram_pressure PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/audit")
+    add_test(NAME dx12_vram_pressure COMMAND dx12_vram_pressure)
+    set_tests_properties(dx12_vram_pressure PROPERTIES TIMEOUT 30)
 
     add_executable(dx12_exit_settings tests/exit_settings.cpp ../common/SSMTPersistentSettings.cpp)
     target_compile_features(dx12_exit_settings PRIVATE cxx_std_20)
