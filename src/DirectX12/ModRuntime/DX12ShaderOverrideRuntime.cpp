@@ -2613,19 +2613,16 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 		}
 		return std::binary_search(tlsActiveIds.sectionIds.begin(), tlsActiveIds.sectionIds.end(), sectionId);
 	};
-	const DX12TriggeredTextureOverride *selected = nullptr;
-	for (const auto &candidate : found->second) {
-		if ((!selected || candidate.config->matchPriority > selected->config->matchPriority) &&
-			DX12ModTextureOverrideMatchesPreSkinIdentity(*candidate.config, runtime.ia.vb0PreSkinProducerTag) &&
+	const auto *selected = found->second.Select(call, [&](const DX12TriggeredTextureOverride &candidate) {
+		return DX12ModTextureOverrideMatchesPreSkinIdentity(*candidate.config, runtime.ia.vb0PreSkinProducerTag) &&
 			(!candidate.config->hasMatchVb1Hash ||
 				(runtime.ia.hasVertexBuffer[1] &&
 					DX12CommandListRuntime::GetOrBuildCachedVertexViewHash(&mutableIa, 1) == candidate.config->matchVb1Hash)) &&
 			TextureOverrideMatchesDrawContext(*candidate.config, 0, call.IndexCount, call.InstanceCount,
 				call.FirstVertex, call.FirstIndex, call.FirstInstance) &&
 			(!TextureOverrideDependsOnActivePreSkin(*candidate.config) ||
-				isActivePreSkinSectionFast(candidate.sectionId, *candidate.config)))
-			selected = &candidate;
-	}
+				isActivePreSkinSectionFast(candidate.sectionId, *candidate.config));
+	});
 	if (!selected)
 		return false;
 	Microsoft::WRL::ComPtr<ID3D12Device> queried;

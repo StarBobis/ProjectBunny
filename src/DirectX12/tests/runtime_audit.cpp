@@ -7687,6 +7687,7 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 #include "texture_subresource_matching.inc"
 #include "gpu_draw_arguments.inc"
 #include "gpu_index_gate.inc"
+#include "indexed_selector.inc"
 
 void TestOrderedGraphicsSrv(ID3D12Device *device, bool dimensionMatch = false)
 {
@@ -16468,6 +16469,11 @@ void TestPerfBatch20261219(ID3D12Device *device)
 int main(int argc, char **argv)
 {
 	try {
+		if (argc == 2 && !strcmp(argv[1], "--indexed-selector")) {
+			TestIndexedSelector();
+			puts("PASS independent indexed draw selector");
+			return 0;
+		}
 		if (argc == 2 && !strcmp(argv[1], "--json-fields")) {
 			char value[10];
 			Require(DX12JsonUtils::EscapeString(value, 4, "a") && !strcmp(value, "\"a\""), "exact-fit ASCII field");

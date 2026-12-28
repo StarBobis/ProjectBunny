@@ -3,6 +3,59 @@
 #include "DX12ModRuntimeInternal.h"
 #include "../Core/Models/DX12ShaderStageAccess.h"
 #include <bit>
+#include <new>
+
+
+void DX12IndependentIndexedBucket::BuildSelector() noexcept
+{
+	lookup = Lookup::Scan;
+	positions.reset();
+	if (candidates.empty() || candidates.size() > UINT32_MAX)
+		return;
+
+	firstInstance = UINT32_MAX;
+	uint32_t lastInstance = 0;
+	bool ordered = true;
+	for (size_t i = 0; i < candidates.size(); ++i) {
+		const auto &cfg = *candidates[i].config;
+		// Indexed draws pass vertexCount=0 to TextureOverrideMatchesDrawContext.
+		if (cfg.hasMatchVb1Hash || cfg.hasMatchPreSkinOutput || cfg.matchNamespacePreSkinIndex >= 0 ||
+			TextureOverrideDependsOnActivePreSkin(cfg) ||
+			(cfg.hasMatchVertexCount && (!cfg.matchVertexCount.IsExactConstant() || cfg.matchVertexCount.value)) ||
+			(cfg.hasMatchInstanceCount && !cfg.matchInstanceCount.IsExactConstant()) ||
+			(cfg.hasMatchFirstVertex && !cfg.matchFirstVertex.IsExactConstant()))
+			return;
+		if (!cfg.hasMatchFirstInstance) {
+			if (candidates.size() == 1)
+				lookup = Lookup::Single;
+			return;
+		}
+		if (!cfg.matchFirstInstance.IsExactConstant())
+			return;
+		const uint32_t value = cfg.matchFirstInstance.value;
+		ordered &= i == 0 || value > lastInstance;
+		firstInstance = (std::min)(firstInstance, value);
+		lastInstance = (std::max)(lastInstance, value);
+	}
+
+	// Never allocate by an untrusted instance number. A permutation of a
+	// dense range needs at most one index per rule, in-order ranges need none.
+	if (lastInstance - firstInstance != candidates.size() - 1)
+		return;
+	if (!ordered) {
+		auto order = std::unique_ptr<uint32_t[]>(new (std::nothrow) uint32_t[candidates.size()]{});
+		if (!order)
+			return;
+		for (uint32_t i = 0; i < candidates.size(); ++i) {
+			auto &position = order[candidates[i].config->matchFirstInstance.value - firstInstance];
+			if (position)
+				return;
+			position = i + 1;
+		}
+		positions = std::move(order);
+	}
+	lookup = Lookup::Dense;
+}
 
 
 bool NumericMatchSatisfied(const Bunny::NumericMatch &match, uint32_t actual)

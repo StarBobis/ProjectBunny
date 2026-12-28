@@ -2232,7 +2232,7 @@ BuildDx12CommandExecutionRuntimeSnapshot(
 					config.matchIndexCount.IsExactConstant() && config.matchIndexCount.value) {
 					triggered.indexBuffer = true;
 					const auto range = snapshot->IndexedRangeKey(config.matchFirstIndex.value, config.matchIndexCount.value);
-					snapshot->independentIndexedOverrides[range][config.hash].push_back(triggered);
+					snapshot->independentIndexedOverrides[range][config.hash].Add(triggered);
 					const UINT rangeSlot = DX12IndependentIndexedDrawRangeSlot(
 						config.matchFirstIndex.value, config.matchIndexCount.value);
 					snapshot->independentIndexedRanges[rangeSlot >> 6] |= UINT64{1} << (rangeSlot & 63u);
@@ -2270,6 +2270,10 @@ BuildDx12CommandExecutionRuntimeSnapshot(
 			}
 		}
 	}
+	for (auto &[range, byHash] : snapshot->independentIndexedOverrides)
+		for (auto &[hash, bucket] : byHash)
+			bucket.BuildSelector();
+
 	// DX11 appends fuzzy sections after exact hash matches, lower priority first.
 	for (auto &rules : snapshot->textureOverridesByUsage) {
 		std::sort(rules.begin(), rules.end(), [](const DX12TriggeredTextureOverride &left, const DX12TriggeredTextureOverride &right) {
