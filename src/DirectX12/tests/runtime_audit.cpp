@@ -8705,6 +8705,101 @@ void TestSkinProbeAndReflection(ID3D12Device *device)
 	Configure(ordinary, false);
 }
 
+void TestNativePalettePageFallback(ID3D12Device *device, ID3D12Device *wrapped, ID3D12CommandQueue *queue,
+	const DX12DescriptorSummary &output, const D3D12_VERTEX_BUFFER_VIEW &view)
+{
+	constexpr UINT page = 512 * 1024;
+	constexpr UINT row = 48, fullPose = 1024 * row, tail = 2 * row;
+	const auto generation = DX12ModGetReloadGenerationFast();
+	const auto publish = [&](UINT stride, UINT rows, unsigned char value) {
+		DX12PublishNativeDrawPalette(output, generation, stride, std::vector<unsigned char>(stride * rows, value));
+	};
+	auto &failures = DX12UploadPageAllocator::failPageCreationsForAudit;
+	DX12NativeDrawPaletteUpload current;
+	publish(512, 1024, 0x10);
+	failures = 1;
+	Require(!DX12AcquireNativeDrawPalette(device, view, &current) && !failures,
+		"a full-page failure does not retry an identical allocation");
+	Require(DX12AcquireNativeDrawPalette(device, view, &current) && !current.resourceOffset &&
+		current.byteWidth == page && current.resource->GetDesc().Width == page,
+		"a later draw can retry the same pose and fill a page exactly");
+
+	List delayed(wrapped, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	const auto readback = Buffer(device, D3D12_HEAP_TYPE_READBACK, fullPose + tail);
+	static std::atomic<bool> retired;
+	retired = false;
+	{
+		publish(row, 1024, 0x21);
+		failures = 1;
+		DX12NativeDrawPaletteUpload first;
+		Require(DX12AcquireNativeDrawPalette(device, view, &first) && !failures &&
+			first.resource->GetDesc().Width == 64 * 1024 && !first.resourceOffset &&
+			first.byteWidth == fullPose && first.stride == row, "failed large page falls back to a 64 KiB upload");
+		ComPtr<ID3DDestructionNotifier> notifier;
+		Check(first.resource.As(&notifier));
+		UINT callback = 0;
+		Check(notifier->RegisterDestructionCallback([](void *) { retired = true; }, nullptr, &callback));
+		delayed.list->CopyBufferRegion(readback.Get(), 0, first.resource.Get(), 0, fullPose);
+
+		publish(row, 1024, 0x32);
+		failures = 2;
+		DX12NativeDrawPaletteUpload missing;
+		Require(!DX12AcquireNativeDrawPalette(device, view, &missing) && !missing.resource && !failures,
+			"failure of both pages does not return a stale pose");
+		publish(row, 2, 0x43);
+		DX12CustomComputeSession session;
+		Require(DX12CopyCustomComputeNativePalette(device, delayed.list.Get(), L"DelayedPose", view, session),
+			"the remaining space is still usable after a failed rollover");
+		const auto &slice = session.snapshots.at(L"delayedpose");
+		Require(slice.resource.Get() == first.resource.Get() && slice.resourceOffset == fullPose &&
+			slice.byteWidth == tail && slice.stride == row, "append without overwriting the first pose");
+		delayed.list->CopyBufferRegion(readback.Get(), fullPose, slice.resource.Get(), slice.resourceOffset, tail);
+		Check(delayed.list->Close());
+	}
+
+	DX12RuntimeState::IncrementPresentCount(0);
+	publish(96, 1024, 0x54);
+	failures = 1;
+	Require(DX12AcquireNativeDrawPalette(device, view, &current) && !failures && !current.resourceOffset &&
+		current.byteWidth == 96 * 1024 && current.resource->GetDesc().Width == current.byteWidth,
+		"a fallback larger than 64 KiB fits the whole pose");
+	{
+		DX12NativeDrawPaletteUpload previous;
+		Require(DX12AcquireNativeDrawPalette(device, view, &previous, true) &&
+			previous.resource.Get() != current.resource.Get() && previous.resourceOffset == fullPose &&
+			previous.byteWidth == tail, "the previous frame still resolves its original slice across pages");
+	}
+	DX12RuntimeState::IncrementPresentCount(0);
+	publish(1024, 1024, 0x65);
+	failures = 1;
+	Require(!DX12AcquireNativeDrawPalette(device, view, &current) && !failures,
+		"oversized poses do not retry an identical allocation");
+	Require(DX12AcquireNativeDrawPalette(device, view, &current) && !current.resourceOffset &&
+		current.byteWidth == 2 * page && current.resource->GetDesc().Width == current.byteWidth,
+		"an oversized pose stays in one allocation");
+	DX12RuntimeState::IncrementPresentCount(0);
+	DX12RuntimeState::IncrementPresentCount(0);
+	Require(!DX12AcquireNativeDrawPalette(device, view, &current, true), "frame gaps invalidate palette history");
+
+	// Both frame caches, the allocator's active page and all local snapshots have
+	// moved on. Only the recorded work should still own the fallback page.
+	Require(!retired, "the delayed command allocator retains the old page");
+	ID3D12CommandList *commands[] = {delayed.list.Get()};
+	queue->ExecuteCommandLists(1, commands);
+	Drain(wrapped, queue);
+	std::vector<unsigned char> expected(fullPose, 0x21);
+	expected.resize(fullPose + tail, 0x43);
+	void *data = nullptr;
+	const D3D12_RANGE range{0, expected.size()}, noWrite{};
+	Check(readback->Map(0, &range, &data));
+	const bool intact = !memcmp(data, expected.data(), expected.size());
+	readback->Unmap(0, &noWrite);
+	Require(intact, "delayed WARP copies preserve both old-page slices after multiple frame changes");
+	Check(delayed.allocator->Reset());
+	Require(retired, "allocator reset after the fence releases the old page");
+	puts("PASS native palette page failures, exact and oversized poses, delayed readback and retirement");
+}
+
 void TestNativePaletteUploads(ID3D12Device *device)
 {
 	using Bytes = std::vector<unsigned char>;
@@ -8913,6 +9008,40 @@ void TestNativePaletteUploads(ID3D12Device *device)
 	drawRecording.list->ResourceBarrier(2, toReadback);
 	Check(recording.list->Close());
 	Check(drawRecording.list->Close());
+	// Force a page rollover before executing the recorded copies and shader.
+	// Both still have to see the original pose after the allocator releases its page.
+	Require(snapshot.resource->GetDesc().Width == 512 * 1024, "native pose snapshots use the palette page size");
+	auto activePage = snapshot.resource;
+	UINT64 nextOffset = snapshot.resourceOffset + snapshot.byteWidth;
+	UINT rollovers = 0;
+	DX12NativeDrawPaletteUpload rotated;
+	for (unsigned i = 0; i < 12; ++i) {
+		DX12PublishNativeDrawPalette(outputDescriptor, generation, row, Bytes(row * 1024, static_cast<unsigned char>(i)));
+		Require(DX12AcquireNativeDrawPalette(device, vertexView, &rotated) &&
+			rotated.stride == row && rotated.byteWidth == row * 1024 &&
+			rotated.resourceOffset % row == 0 && rotated.resourceOffset + rotated.byteWidth <= rotated.resource->GetDesc().Width,
+			"every full palette stays within one page on a structured-buffer boundary");
+		if (rotated.resource.Get() != activePage.Get()) {
+			Require(nextOffset + rotated.byteWidth > activePage->GetDesc().Width &&
+				rotated.resource->GetDesc().Width == 512 * 1024, "roll over only when the next pose cannot fit");
+			activePage = rotated.resource;
+			nextOffset = 0;
+			++rollovers;
+		}
+		Require(rotated.resourceOffset == nextOffset, "append each pose without overlap or gaps");
+		nextOffset += rotated.byteWidth;
+	}
+	Require(rollovers == 1 && rotated.resource.Get() != snapshot.resource.Get(),
+		"twelve full 48-byte-row poses require only one rollover");
+	// The new page has two 48 KiB poses. Its next free byte is not an 80-byte boundary.
+	constexpr UINT otherStride = 80;
+	DX12PublishNativeDrawPalette(outputDescriptor, generation, otherStride, Bytes(otherStride, 0x76));
+	Require(DX12AcquireNativeDrawPalette(device, vertexView, &rotated) && rotated.resource.Get() == activePage.Get() &&
+		rotated.stride == otherStride && rotated.byteWidth == otherStride &&
+		rotated.resourceOffset > nextOffset && rotated.resourceOffset - nextOffset < otherStride &&
+		rotated.resourceOffset % otherStride == 0, "a different stride starts on the next complete row");
+	printf("Native palette: 12 x 48 KiB, 512 KiB pages, %u rollover(s) before submission, mixed stride aligned\n", rollovers);
+	DX12PublishNativeDrawPalette(outputDescriptor, generation, row, result);
 	const auto queue = Queue(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
 	ID3D12CommandList *const batch[]{recording.list.Get(), drawRecording.list.Get()};
 	queue->ExecuteCommandLists(2, batch);
@@ -9013,6 +9142,7 @@ void TestNativePaletteUploads(ID3D12Device *device)
 	DX12RuntimeState::IncrementPresentCount(0);
 	Require(!DX12AcquireNativeDrawPalette(device, vertexView, &drawUpload, true),
 		"an explicit previous lookup cannot use a palette after a frame gap");
+	TestNativePalettePageFallback(device, wrapped.Get(), queue.Get(), outputDescriptor, vertexView);
 	DX12ConfigureNativePaletteTracking(false);
 }
 
@@ -12365,6 +12495,10 @@ void TestImmutableUploadAllocator(ID3D12Device *device)
 		uploads.Allocate(device, vertices.data(), 80, second.GetAddressOf(), &secondAddress, 40, 128 * 1024) &&
 		first.Get() == second.Get() && firstAddress == first->GetGPUVirtualAddress() &&
 		secondAddress == firstAddress + 80, "append immutable vertex packets at structured-buffer row offsets");
+	uploads.Reset();
+	Require(uploads.Allocate(device, vertices.data(), 80, first.ReleaseAndGetAddressOf(), &firstAddress) &&
+		first->GetDesc().Width == 64 * 1024 && firstAddress == first->GetGPUVirtualAddress(),
+		"non-palette uploads keep the original 64 KiB default");
 }
 
 struct ComputePipelineStream

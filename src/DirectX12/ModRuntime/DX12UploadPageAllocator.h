@@ -14,6 +14,12 @@ public:
     static constexpr UINT64 PageBytes = 64 * 1024;
     static constexpr UINT64 Alignment = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
 
+#ifdef PROJECTBUNNY_DX12_AUDIT
+    // Fail only new pages on the calling thread. Existing slices and page
+    // capacity checks still go through the real allocator.
+    inline static thread_local UINT failPageCreationsForAudit = 0;
+#endif
+
     DX12UploadPageAllocator() = default;
     DX12UploadPageAllocator(const DX12UploadPageAllocator &) = delete;
     DX12UploadPageAllocator &operator=(const DX12UploadPageAllocator &) = delete;
@@ -71,6 +77,12 @@ public:
 private:
     bool CreatePage(ID3D12Device *device, UINT64 capacity)
     {
+#ifdef PROJECTBUNNY_DX12_AUDIT
+        if (failPageCreationsForAudit) {
+            --failPageCreationsForAudit;
+            return false;
+        }
+#endif
         D3D12_HEAP_PROPERTIES heap{};
         heap.Type = D3D12_HEAP_TYPE_UPLOAD;
         heap.CreationNodeMask = 1;

@@ -21,6 +21,9 @@ struct NativePaletteTag
 };
 
 static constexpr UINT NativePaletteMaxRows = 1024;
+// Frequent pose uploads share this page under gNativePaletteLock. Larger pages
+// reduced allocation frequency further but increased rollover latency.
+static constexpr UINT64 NativePalettePageBytes = 512ull * 1024;
 static std::atomic<bool> gNativePaletteEnabled{false};
 static std::mutex gNativePaletteLock;
 static std::unordered_map<ID3D12Resource *, NativePaletteTag> gNativePaletteTags;
@@ -4046,7 +4049,11 @@ static DX12NativeDrawPaletteUpload AllocateNativePaletteUploadLocked(ID3D12Devic
 	D3D12_GPU_VIRTUAL_ADDRESS address = 0;
 	ID3D12Resource *resource = nullptr;
 	const auto byteWidth = static_cast<UINT>(bytes.size());
-	if (!gNativePaletteStorage.Allocate(device, bytes.data(), byteWidth, &resource, &address, stride))
+	// The published byte count is a whole number of rows. If the preferred
+	// page cannot be created, allow the smaller, legacy allocation to succeed.
+	if (!gNativePaletteStorage.Allocate(device, bytes.data(), byteWidth, &resource, &address, stride, NativePalettePageBytes) &&
+		(byteWidth >= NativePalettePageBytes ||
+		 !gNativePaletteStorage.Allocate(device, bytes.data(), byteWidth, &resource, &address, stride)))
 		return {};
 	DX12NativeDrawPaletteUpload upload;
 	upload.resource.Attach(resource);
