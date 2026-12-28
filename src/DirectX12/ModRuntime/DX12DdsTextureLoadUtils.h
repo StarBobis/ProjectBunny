@@ -124,7 +124,7 @@ public:
 	// Created lazily on first upload and reused for the mod's lifetime.
 	// A small allocator ring allows several uploads per frame to overlap:
 	// slot i is only reused after its fence value completes.
-	inline static constexpr UINT kUploadChannelSlots = 4;
+	inline static constexpr UINT kUploadChannelSlots = 32;
 	struct UploadChannelSlot
 	{
 		ID3D12CommandAllocator *allocator = nullptr;
@@ -882,18 +882,25 @@ public:
 				hr, resource->name.c_str());
 			return false;
 		}
-		memset(mapped, 0, static_cast<size_t>(uploadBytes));
 		unsigned char *uploadBase = static_cast<unsigned char*>(mapped);
 		for (UINT index = 0; index < subresourceCount; ++index) {
 			const DX12DdsSubresourceInfo &subresource = info.subresources[index];
 			const unsigned char *src = pixels + subresource.dataOffset;
 			unsigned char *dst = uploadBase + layouts[index].Offset;
 			const UINT64 dstRowPitch = layouts[index].Footprint.RowPitch;
-			for (UINT64 row = 0; row < subresource.numRows * subresource.depth; ++row) {
-				memcpy(
-					dst + row * dstRowPitch,
-					src + row * subresource.rowBytes,
-					static_cast<size_t>(subresource.rowBytes));
+			const UINT64 rowCount = subresource.numRows * subresource.depth;
+			if (dstRowPitch == subresource.rowBytes) {
+				memcpy(dst, src, static_cast<size_t>(subresource.rowBytes * rowCount));
+			} else {
+				const size_t padBytes = dstRowPitch > subresource.rowBytes
+					? static_cast<size_t>(dstRowPitch - subresource.rowBytes)
+					: 0;
+				for (UINT64 row = 0; row < rowCount; ++row) {
+					unsigned char *rowDst = dst + row * dstRowPitch;
+					memcpy(rowDst, src + row * subresource.rowBytes, static_cast<size_t>(subresource.rowBytes));
+					if (padBytes)
+						memset(rowDst + subresource.rowBytes, 0, padBytes);
+				}
 			}
 		}
 		upload->Unmap(0, nullptr);
@@ -1010,7 +1017,7 @@ public:
 #endif
 			}
 		}
-		DX12_LOG_FLUSH("DX12DrawSrvReplacement",
+		DX12_LOG("DX12DrawSrvReplacement",
 			"stage=dds_loaded,resource=%S,path=%S,width=%u,height=%u,mips=%u,format=%u,uploadBytes=%llu",
 			resource->name.c_str(), path.c_str(), info.width, info.height,
 			info.mipLevels, static_cast<UINT>(info.format),

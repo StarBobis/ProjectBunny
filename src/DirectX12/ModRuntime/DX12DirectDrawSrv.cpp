@@ -1772,6 +1772,31 @@ bool DX12PrepareDirectDrawBatch(ID3D12Device *device, ID3D12GraphicsCommandList 
 	return true;
 }
 
+namespace {
+	std::mutex gIndepBlockDetailMutex;
+	std::string gIndepBlockDetail;
+}
+
+void DX12PerfDiagSetIndepCacheBlockDetail(std::wstring_view detail)
+{
+	std::string utf8;
+	utf8.reserve((std::min)(detail.size(), size_t(128)));
+	const size_t start = detail.size() > 120 ? detail.size() - 120 : 0;
+	for (size_t i = start; i < detail.size(); ++i) {
+		const wchar_t c = detail[i];
+		if (c >= 0x20 && c <= 0x7e) {
+			if (c == L'\\' || c == L'"')
+				utf8.push_back('/');
+			else
+				utf8.push_back(static_cast<char>(c));
+		} else {
+			utf8.push_back('?');
+		}
+	}
+	std::lock_guard lock(gIndepBlockDetailMutex);
+	gIndepBlockDetail = std::move(utf8);
+}
+
 std::string DX12ModDirectDrawDiagJson(bool reset)
 {
 	std::string json = "{";
@@ -1790,6 +1815,12 @@ std::string DX12ModDirectDrawDiagJson(bool reset)
 	json += ",\"rebind_fails\":" + std::to_string(loadCounter(DX12PerfDiag::indepCacheRebindFails));
 	json += ",\"blocked\":" + std::to_string(loadCounter(DX12PerfDiag::indepCacheBlocked));
 	json += ",\"last_block_line\":" + std::to_string(loadCounter(DX12PerfDiag::indepCacheLastBlockLine));
+	{
+		std::lock_guard lock(gIndepBlockDetailMutex);
+		json += ",\"last_block_detail\":\"" + gIndepBlockDetail + "\"";
+		if (reset)
+			gIndepBlockDetail.clear();
+	}
 	json += ",\"outer_skip\":" + std::to_string(loadCounter(DX12PerfDiag::indepCacheOuterSkip));
 	json += ",\"last_skip_mask\":" + std::to_string(loadCounter(DX12PerfDiag::indepCacheLastSkipMask));
 	json += "}";

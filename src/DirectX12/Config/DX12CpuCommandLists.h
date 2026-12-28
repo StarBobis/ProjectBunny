@@ -68,8 +68,10 @@ class PhasedBranchLocals {
 
 		void Save(State &vm)
 		{
-			if (depth < vm.localScopes.size())
+			if (depth < vm.localScopes.size()) {
 				values.emplace(std::move(vm.localScopes[depth]));
+				vm.InvalidateLocalScopeBloom(depth);
+			}
 			depth = SIZE_MAX;
 		}
 	};
@@ -116,6 +118,7 @@ public:
 			slots.resize(slot);
 		slots[slot - 1].values.emplace(std::move(vm.localScopes.back()));
 		vm.localScopes.back().clear();
+		vm.InvalidateLocalScopeBloom(vm.localScopes.size() - 1);
 	}
 
 	void SaveOpen(State &vm)
@@ -428,6 +431,7 @@ public:
 		section = scopes.size() - 1;
 		pending.emplace(std::move(scopes.back()));
 		scopes.back().clear();
+		body.vm.InvalidateLocalScopeBloom(section);
 	}
 
 	void BindLocal(const CommandListAction &action)

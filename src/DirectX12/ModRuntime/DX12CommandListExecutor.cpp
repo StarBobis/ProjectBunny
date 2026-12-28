@@ -4009,8 +4009,10 @@ bool DX12CommandListExecutor::HasAliasOrTextureView(const std::wstring &name)
 // A named texture reference keeps the current view even if the source name is rebound.
 bool DX12CommandListExecutor::AssignNamedReference(const Bunny::CommandListAction &action, ID3D12Device *device,
 	ID3D12GraphicsCommandList *list, DX12CustomComputeSession *session, std::optional<UINT64> generation,
-	Bunny::ResourceCopyAdmission *admission, MigotoCommandVmUtils::State *vm)
+	Bunny::ResourceCopyAdmission *admission, MigotoCommandVmUtils::State *vm, bool *outCacheableAliasOnly)
 {
+	if (outCacheableAliasOnly)
+		*outCacheableAliasOnly = false;
 	const auto current = generation.value_or(DX12ModGetReloadGenerationFast());
 	if (action.poolReference) {
 		if (!vm)
@@ -4030,6 +4032,7 @@ bool DX12CommandListExecutor::AssignNamedReference(const Bunny::CommandListActio
 		DX12DrawTextureCaptureUtils::ReadNamedView(device, list, session, name, view, &matchFormat, &reference->target);
 	if (result == DX12NamedTextureResult::Unavailable)
 		return true;
+	bool cacheableAliasOnly = false;
 	if (result != DX12NamedTextureResult::OtherResource) {
 		if (!clear && !view && reference->unlessNull)
 			return true;
@@ -4052,14 +4055,22 @@ bool DX12CommandListExecutor::AssignNamedReference(const Bunny::CommandListActio
 			 (session && !session->writtenTextures.empty() && session->writtenTextures.contains(MigotoCommandVmUtils::ToLowerFast(name))) ||
 			 EnsureLoadedResourceForCommandList(device, name));
 		if (!exists) {
-			if (reference->unlessNull || !DX12DrawTextureCaptureUtils::Save(action.resource, {}, current))
+			if (reference->unlessNull) {
+				if (outCacheableAliasOnly && !limited)
+					*outCacheableAliasOnly = true;
+				return true;
+			}
+			if (!DX12DrawTextureCaptureUtils::Save(action.resource, {}, current))
 				return true;
 		} else {
 			if (limited && !admission->Enter())
 				return true;
 			// A self-reference keeps the current binding and its snapshot after quota admission.
-			if (!_wcsicmp(reference->target.c_str(), action.resource.c_str()))
+			if (!_wcsicmp(reference->target.c_str(), action.resource.c_str())) {
+				if (outCacheableAliasOnly && !limited)
+					*outCacheableAliasOnly = true;
 				return true;
+			}
 			const auto properties = DX12MatchFormatSnapshot();
 			const bool publishFormat = properties &&
 				(checkSource ? available : DX12NamedBufferReferenceExists(device, list, name, session));
@@ -4071,15 +4082,22 @@ bool DX12CommandListExecutor::AssignNamedReference(const Bunny::CommandListActio
 				return true;
 			}
 			gResourceAliases.AddNormalized(reference->normalizedName, reference->target);
-			if (publishFormat)
+			if (publishFormat) {
+				Bunny::DX12ResourceAliasStore::RecordObserverMatchFormat(reference->normalizedName, matchFormat);
 				properties->SetMatchFormat(reference->normalizedName, matchFormat);
+			}
 			ReleaseSRWLockExclusive(&gModLock);
+			if (!limited)
+				cacheableAliasOnly = true;
 		}
 	}
-	if (session)
-		session->snapshots.erase(reference->normalizedName);
+	bool erasedSnapshot = false;
+	if (session && !session->snapshots.empty())
+		erasedSnapshot |= session->snapshots.erase(reference->normalizedName) != 0;
 	if (list)
-		DX12ForgetRecordingBufferSnapshot(list, reference->normalizedName, true);
+		erasedSnapshot |= DX12ForgetRecordingBufferSnapshot(list, reference->normalizedName, true);
+	if (outCacheableAliasOnly)
+		*outCacheableAliasOnly = cacheableAliasOnly && !erasedSnapshot;
 	return true;
 }
 
