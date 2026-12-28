@@ -29,6 +29,14 @@ struct Result {
     std::wstring temporary_path;
 };
 
+#if defined(MIGOTO_DX) && MIGOTO_DX == 12
+// Reserve once before registering the DX12 normal-exit callback.
+// BeginExitSave permanently switches the calling thread to the reserved
+// names. A missing or exhausted reservation fails without a late RNG call.
+bool ReserveExitFilenames() noexcept;
+void BeginExitSave() noexcept;
+#endif
+
 // In-place merge into [Constants]: updates matching active keys, preserves
 // unknown keys, comments, non-[Constants] sections, and unparsed lines verbatim,
 // coordinates via the cross-process Local\SSMT.UserSettings.v1.<sha256> mutex,

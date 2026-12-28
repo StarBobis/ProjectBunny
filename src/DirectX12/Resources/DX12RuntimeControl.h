@@ -5,6 +5,7 @@
 #include "Config/DX12ShaderDirectory.h"
 
 #include "DX12ResourceHookRuntime.h"
+#include "SSMTPersistentSettings.h"
 #include "../Runtime/DX12Mcp.h"
 #include "../Runtime/DX12McpMonitor.h"
 #include "../Config/DX12HuntingHotkeys.h"
@@ -126,8 +127,10 @@ public:
 
 	static void OnNormalProcessExit()
 	{
-		if (Initialized && !NativePassthrough)
+		if (Initialized && !NativePassthrough) {
+			SSMTSettings::BeginExitSave();
 			DX12ModSavePersistStateOnExit();
+		}
 	}
 
 	static DX12DiagLog::Verbosity ResolveVerbosityFromDocument(const Bunny::IniDocument &ini)
@@ -338,8 +341,11 @@ public:
 			DX12_LOG_FLUSH("DX12NativePassthrough", "\"mode\":\"native\",\"config\":\"%S\"", Config.Path().c_str());
 			return;
 		}
-		if (!AtExitPersistRegistered.exchange(true, std::memory_order_acq_rel))
+		if (!AtExitPersistRegistered.exchange(true, std::memory_order_acq_rel)) {
+			if (!SSMTSettings::ReserveExitFilenames())
+				DX12_LOG("DX12UserConfig", "\"status\":\"exit_reservation_failed\"");
 			std::atexit(&DX12Runtime::OnNormalProcessExit);
+		}
 		DX12_LOG_TEXT(
 			"\n*** 3DMigoto DX12 runtime initialized - version %s (swapchain-boundary-v1+crash-code-v2+pso-owned-storage-v3) ***\n",
 			MigotoDx12FileVersionString());
