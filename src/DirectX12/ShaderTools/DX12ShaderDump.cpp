@@ -996,17 +996,15 @@ DxcCreateInstanceProc DX12DxilToolFactory(bool signingValidator)
 	return sign;
 }
 
-static IDxcCompiler3 *DxilDisassembler()
+static Microsoft::WRL::ComPtr<IDxcCompiler3> DxilDisassembler()
 {
-	// DXC objects are created and used on the same thread. F9 and different
-	// PSO recording threads can disassemble independently using the same DLL.
-	static thread_local Microsoft::WRL::ComPtr<IDxcCompiler3> compiler;
-	if (!compiler) {
-		const auto create = DX12DxilToolFactory();
-		if (!create || FAILED(create(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler))))
-			return nullptr;
-	}
-	return compiler.Get();
+	// The proxy's main-thread TLS destructors can run after DXC has started
+	// shutting down. Release the compiler on its calling thread before then.
+	Microsoft::WRL::ComPtr<IDxcCompiler3> compiler;
+	const auto create = DX12DxilToolFactory();
+	if (!create || FAILED(create(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler))))
+		return {};
+	return compiler;
 }
 
 static bool WriteDXBCDisassemblyFile(const std::filesystem::path &path, const ShaderRecord &record,
@@ -1041,8 +1039,10 @@ static bool WriteDXBCDisassemblyFile(const std::filesystem::path &path, const Sh
 
 Microsoft::WRL::ComPtr<IDxcBlobUtf8> DX12DisassembleDxil(std::span<const uint8_t> bytecode)
 {
-	auto *compiler = DxilDisassembler();
-	if (bytecode.empty() || !compiler)
+	if (bytecode.empty())
+		return {};
+	auto compiler = DxilDisassembler();
+	if (!compiler)
 		return {};
 	const DxcBuffer buffer{bytecode.data(), bytecode.size(), DXC_CP_ACP};
 	Microsoft::WRL::ComPtr<IDxcResult> result;
@@ -1063,12 +1063,16 @@ Microsoft::WRL::ComPtr<IDxcBlobUtf8> DX12DisassembleDxil(std::span<const uint8_t
 
 std::string_view DX12DxilDisassemblerVersion()
 {
-	auto *compiler = DxilDisassembler();
+	// Cache only the revision. A failed factory call must remain retryable.
+	static std::atomic<const std::string *> cached{nullptr};
+	if (const auto *known = cached.load(std::memory_order_acquire))
+		return *known;
+	auto compiler = DxilDisassembler();
 	if (!compiler)
 		return {};
 	// Text formatting can change with DXC. Use persistent matches only when
 	// the actual renderer identifies its build; otherwise keep process-local results.
-	static const std::string revision = [compiler] {
+	static const std::string revision = [&compiler] {
 		Microsoft::WRL::ComPtr<IDxcVersionInfo2> version;
 		UINT32 major = 0, minor = 0, count = 0, flags = 0;
 		char *commit = nullptr;
@@ -1081,6 +1085,7 @@ std::string_view DX12DxilDisassemblerVersion()
 		CoTaskMemFree(commit);
 		return key;
 	}();
+	cached.store(&revision, std::memory_order_release);
 	return revision;
 }
 

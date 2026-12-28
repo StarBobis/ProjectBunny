@@ -366,6 +366,13 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
     set_target_msvc_options(dx12_mcp_live)
     find_package(Python3 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
+        find_program(DX12_TEST_DXC dxc HINTS "$ENV{WindowsSdkDir}/bin/$ENV{WindowsSDKVersion}/x64")
+        if(DX12_TEST_DXC)
+            add_test(NAME dx12_dxc_proxy_exit
+                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/scripts/test-dx12-mcp.py"
+                    --dxc-exit-only "${DX12_TEST_DXC}" --dll $<TARGET_FILE:DirectX12> --workload $<TARGET_FILE:dx12_mcp_live>)
+            set_tests_properties(dx12_dxc_proxy_exit PROPERTIES RUN_SERIAL TRUE TIMEOUT 60)
+        endif()
         add_test(NAME dx12_analysis_options_capture
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/scripts/test-dx12-mcp.py" --analysis-options-only
             --dll $<TARGET_FILE:DirectX12> --workload $<TARGET_FILE:dx12_mcp_live>)
