@@ -1884,14 +1884,14 @@ public:
 							!draw.callerRootSignature &&
 							draw.graphicsRootCbvPatches.empty() &&
 							!(draw.streamOutputOverride && draw.streamOutputOverride->Any())) {
-							DX12PerfDiag::directScopedAttempts.fetch_add(1, std::memory_order_relaxed);
+							DX12PerfDiag::Counts::Mark<DX12PerfDiag::Counts::ScopedAttempts>();
 							coalescedDirectBatch.emplace();
 							if (!DX12PrepareDirectDrawRunForIndices(commandList, replacement,
 									std::span<const size_t>(order.data() + pos, scopeEnd - pos),
 									*coalescedDirectBatch, draw.callerPipeline.Get(), true)) {
 								coalescedDirectBatch.reset();
 							} else {
-								DX12PerfDiag::directScopedSuccess.fetch_add(1, std::memory_order_relaxed);
+								DX12PerfDiag::Counts::Mark<DX12PerfDiag::Counts::ScopedSuccess>();
 							}
 						}
 						bool activeSrvApplied = false;
@@ -1953,11 +1953,11 @@ public:
 						std::optional<DX12OrderedDrawBatch> scopedDirectBatch;
 						scopedDirectBatch.emplace();
 						const size_t singleIdx = index;
-						DX12PerfDiag::directScopedAttempts.fetch_add(1, std::memory_order_relaxed);
+						DX12PerfDiag::Counts::Mark<DX12PerfDiag::Counts::ScopedAttempts>();
 						if (DX12PrepareDirectDrawRunForIndices(commandList, replacement,
 								std::span<const size_t>(&singleIdx, 1),
 								*scopedDirectBatch, draw.callerPipeline.Get(), true)) {
-							DX12PerfDiag::directScopedSuccess.fetch_add(1, std::memory_order_relaxed);
+							DX12PerfDiag::Counts::Mark<DX12PerfDiag::Counts::ScopedSuccess>();
 							DX12ModBindOrderedDrawBatch(commandList, *scopedDirectBatch, 0);
 							if (auto *st = DX12CommandListRuntime::GetStatePtrFast(commandList))
 								++st->depthWriteVersion;

@@ -3,6 +3,7 @@
 // Command-list runtime shards, TLS caches, and state capture.
 // Split out of Core/DX12CommandState.h; include that umbrella header from existing code.
 #include "../DX12Diagnostics.h"
+#include "DX12RecordingCounters.h"
 
 class DX12CommandListRuntimeShard
 {
@@ -124,23 +125,23 @@ public:
 		const auto *state = commandList ? GetStatePtrFast(commandList) : nullptr;
 		return state ? state->callNumbers : std::nullopt;
 	}
+	using RecordingCounters = DX12GlobalRecordingCounters;
 	static void IncrementGlobalDrawCount() noexcept
 	{
-		sGlobalDrawCount.fetch_add(1, std::memory_order_relaxed);
+		RecordingCounters::Draw();
 	}
 	static void IncrementGlobalDispatchCount() noexcept
 	{
-		sGlobalDispatchCount.fetch_add(1, std::memory_order_relaxed);
+		RecordingCounters::Dispatch();
 	}
 	static DrawDispatchNumbers GetGlobalCallNumbers() noexcept
 	{
+		const auto totals = RecordingCounters::Read();
 		DrawDispatchNumbers out{};
-		out.draw = sGlobalDrawCount.load(std::memory_order_relaxed);
-		out.dispatch = sGlobalDispatchCount.load(std::memory_order_relaxed);
+		out.draw = totals.draw;
+		out.dispatch = totals.dispatch;
 		return out;
 	}
-	inline static std::atomic<uint32_t> sGlobalDrawCount{ 0 };
-	inline static std::atomic<uint32_t> sGlobalDispatchCount{ 0 };
 	static void TlsInvalidateIfMatch(ID3D12GraphicsCommandList *commandList);
 
 	static void Register(ID3D12GraphicsCommandList *commandList);

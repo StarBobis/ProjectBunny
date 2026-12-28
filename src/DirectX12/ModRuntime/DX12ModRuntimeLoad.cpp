@@ -5344,6 +5344,8 @@ bool DX12ModRuntimeLoad(
 	// and reload generation published just above it.
 	gHasStaticTextureReplacements.store(
 		staticTextureReplacements->enabled ? 1 : 0, std::memory_order_release);
+	if (!staticTextureReplacements->enabled)
+		DX12ClearPendingStaticTextureSrvs();
 	ReleaseLoadedResourcesLocked();
 	staticIaReplacements->resourceOwner = gLoadedResourceReadOwner;
 	gStaticIaReplacementSnapshot.store(

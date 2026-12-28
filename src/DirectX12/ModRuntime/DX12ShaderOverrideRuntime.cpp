@@ -2613,19 +2613,16 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 		}
 		return std::binary_search(tlsActiveIds.sectionIds.begin(), tlsActiveIds.sectionIds.end(), sectionId);
 	};
-	const DX12TriggeredTextureOverride *selected = nullptr;
-	for (const auto &candidate : found->second) {
-		if ((!selected || candidate.config->matchPriority > selected->config->matchPriority) &&
-			DX12ModTextureOverrideMatchesPreSkinIdentity(*candidate.config, runtime.ia.vb0PreSkinProducerTag) &&
+	const auto *selected = found->second.Select(call, [&](const DX12TriggeredTextureOverride &candidate) {
+		return DX12ModTextureOverrideMatchesPreSkinIdentity(*candidate.config, runtime.ia.vb0PreSkinProducerTag) &&
 			(!candidate.config->hasMatchVb1Hash ||
 				(runtime.ia.hasVertexBuffer[1] &&
 					DX12CommandListRuntime::GetOrBuildCachedVertexViewHash(&mutableIa, 1) == candidate.config->matchVb1Hash)) &&
 			TextureOverrideMatchesDrawContext(*candidate.config, 0, call.IndexCount, call.InstanceCount,
 				call.FirstVertex, call.FirstIndex, call.FirstInstance) &&
 			(!TextureOverrideDependsOnActivePreSkin(*candidate.config) ||
-				isActivePreSkinSectionFast(candidate.sectionId, *candidate.config)))
-			selected = &candidate;
-	}
+				isActivePreSkinSectionFast(candidate.sectionId, *candidate.config));
+	});
 	if (!selected)
 		return false;
 	Microsoft::WRL::ComPtr<ID3D12Device> queried;
@@ -3186,7 +3183,7 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 				if (!entry.hasEffect) {
 					replayEntryWrites();
 					DX12_PROF_COUNT("Rm.IndependentDrawCacheHit");
-					DX12PerfDiag::indepCacheHits.fetch_add(1, std::memory_order_relaxed);
+					DX12PerfDiag::Counts::Mark<DX12PerfDiag::Counts::IndependentHits>();
 					if (matchedIndependentNoEffectOut)
 						*matchedIndependentNoEffectOut = true;
 					return false;
@@ -3221,7 +3218,7 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 						tlsIndependentCache.boundEntry = &entry;
 						replayEntryWrites();
 						DX12_PROF_COUNT("Rm.IndependentDrawCacheHit");
-						DX12PerfDiag::indepCacheHits.fetch_add(1, std::memory_order_relaxed);
+						DX12PerfDiag::Counts::Mark<DX12PerfDiag::Counts::IndependentHits>();
 						replacementOut = &cachedOut;
 						return true;
 					}
@@ -3641,7 +3638,7 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 				bucket.variants[evictIdx] = std::move(storedEntry);
 			}
 			DX12_PROF_COUNT("Rm.IndependentDrawCacheStore");
-			DX12PerfDiag::indepCacheStores.fetch_add(1, std::memory_order_relaxed);
+			DX12PerfDiag::Counts::Mark<DX12PerfDiag::Counts::IndependentStores>();
 		}
 	} else {
 		if (skipDepRecording) {

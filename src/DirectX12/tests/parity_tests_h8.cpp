@@ -5107,25 +5107,25 @@ void TestPr34IndepCacheParserAndAuditFixes(IDXGIFactory4 *factory, ID3D12Device 
 			"PR34-3A Draw 2 MUST NOT hit stale Draw 1 entry; must bind updated ResourceIb2");
 		DX12ModReleaseIndependentDrawTransientRefs();
 
-		const UINT64 hitsBeforeAlias3 = DX12PerfDiag::indepCacheHits.load(std::memory_order_relaxed);
+		const UINT64 hitsBeforeAlias3 = DX12PerfDiag::Counts::ReadMetrics(false)[DX12PerfDiag::Counts::IndependentHits];
 		DX12ModIaReplacement *outAlias3 = nullptr;
 		H8Require(DX12ModPrepareIndependentIndexedDraw(nativeCl, *runtime, drawCall, outAlias3) &&
 			outAlias3 && outAlias3->hasIndexBuffer && outAlias3->indexBuffer.BufferLocation == ib2Va,
 			"PR34-3A Draw 3 steady-state binds ResourceIb2");
-		H8Require(DX12PerfDiag::indepCacheHits.load(std::memory_order_relaxed) == hitsBeforeAlias3 + 1,
+		H8Require(DX12PerfDiag::Counts::ReadMetrics(false)[DX12PerfDiag::Counts::IndependentHits] == hitsBeforeAlias3 + 1,
 			"PR34-3A Draw 3 hits IndependentDrawCache in steady state");
 		DX12ModReleaseIndependentDrawTransientRefs();
 
 		// 3B: `ps-t0 == null` MUST block IndependentDrawCache (only `===` / `!==` is nullness-only);
 		//     also test precedence traps via ScanIndependentCacheExpr directly.
 		ctx.list->IASetIndexBuffer(&ibEqTrapView);
-		const UINT64 hitsBeforeEq = DX12PerfDiag::indepCacheHits.load(std::memory_order_relaxed);
+		const UINT64 hitsBeforeEq = DX12PerfDiag::Counts::ReadMetrics(false)[DX12PerfDiag::Counts::IndependentHits];
 		DX12ModIaReplacement *outEq1 = nullptr, *outEq2 = nullptr;
 		H8Require(DX12ModPrepareIndependentIndexedDraw(nativeCl, *runtime, drawCall, outEq1), "PR34-3B EqTrap draw 1");
 		DX12ModReleaseIndependentDrawTransientRefs();
 		H8Require(DX12ModPrepareIndependentIndexedDraw(nativeCl, *runtime, drawCall, outEq2), "PR34-3B EqTrap draw 2");
 		DX12ModReleaseIndependentDrawTransientRefs();
-		H8Require(DX12PerfDiag::indepCacheHits.load(std::memory_order_relaxed) == hitsBeforeEq,
+		H8Require(DX12PerfDiag::Counts::ReadMetrics(false)[DX12PerfDiag::Counts::IndependentHits] == hitsBeforeEq,
 			"PR34-3B `ps-t0 == null` must NOT cache (only strict `===`/`!==` is nullness-only)");
 
 		{
@@ -5181,11 +5181,11 @@ void TestPr34IndepCacheParserAndAuditFixes(IDXGIFactory4 *factory, ID3D12Device 
 		MigotoCommandVmUtils::SetGlobal(L"$src", 456.25);
 		MigotoCommandVmUtils::SetGlobal(L"$dst", 0.0);
 		MigotoCommandVmUtils::SetGlobal(L"$hb", 0.0);
-		const UINT64 hitsBeforeC2 = DX12PerfDiag::indepCacheHits.load(std::memory_order_relaxed);
+		const UINT64 hitsBeforeC2 = DX12PerfDiag::Counts::ReadMetrics(false)[DX12PerfDiag::Counts::IndependentHits];
 		DX12ModIaReplacement *outC2 = nullptr;
 		H8Require(DX12ModPrepareIndependentIndexedDraw(nativeCl, *runtime, drawCall, outC2), "PR34-3C hit run");
 		DX12ModReleaseIndependentDrawTransientRefs();
-		H8Require(DX12PerfDiag::indepCacheHits.load(std::memory_order_relaxed) == hitsBeforeC2 + 1,
+		H8Require(DX12PerfDiag::Counts::ReadMetrics(false)[DX12PerfDiag::Counts::IndependentHits] == hitsBeforeC2 + 1,
 			"PR34-3C cache hit on time/$src update");
 		H8Require(readG(L"$hb") == 25.0 && readG(L"$dst") == 456.25,
 			"PR34-3C cache hit replayed $hb=25.0 and $dst=456.25");
@@ -5206,14 +5206,14 @@ void TestPr34IndepCacheParserAndAuditFixes(IDXGIFactory4 *factory, ID3D12Device 
 			H8Require(DX12ModPrepareIndependentIndexedDraw(nativeCl, *runtime, drawCall, outM), "PR34-3C warm variant");
 			DX12ModReleaseIndependentDrawTransientRefs();
 		}
-		const UINT64 hitsBefore8Way = DX12PerfDiag::indepCacheHits.load(std::memory_order_relaxed);
+		const UINT64 hitsBefore8Way = DX12PerfDiag::Counts::ReadMetrics(false)[DX12PerfDiag::Counts::IndependentHits];
 		for (int m = 0; m < 4; ++m) {
 			MigotoCommandVmUtils::SetGlobal(L"$mode", static_cast<double>(m));
 			DX12ModIaReplacement *outM = nullptr;
 			H8Require(DX12ModPrepareIndependentIndexedDraw(nativeCl, *runtime, drawCall, outM), "PR34-3C hit variant");
 			DX12ModReleaseIndependentDrawTransientRefs();
 		}
-		H8Require(DX12PerfDiag::indepCacheHits.load(std::memory_order_relaxed) == hitsBefore8Way + 4,
+		H8Require(DX12PerfDiag::Counts::ReadMetrics(false)[DX12PerfDiag::Counts::IndependentHits] == hitsBefore8Way + 4,
 			"PR34-3C all 4 variants hit 8-way IndependentDrawCache");
 
 		// 3D: DrawLocalSavedCallerSrv cacheable save/restore, unclosed flush, and static DDS clear guard.
@@ -5222,10 +5222,10 @@ void TestPr34IndepCacheParserAndAuditFixes(IDXGIFactory4 *factory, ID3D12Device 
 		DX12ModIaReplacement *outS1 = nullptr, *outS2 = nullptr;
 		H8Require(DX12ModPrepareIndependentIndexedDraw(nativeCl, *runtime, drawCall, outS1), "PR34-3D save/restore cold");
 		DX12ModReleaseIndependentDrawTransientRefs();
-		const UINT64 hitsBeforeS2 = DX12PerfDiag::indepCacheHits.load(std::memory_order_relaxed);
+		const UINT64 hitsBeforeS2 = DX12PerfDiag::Counts::ReadMetrics(false)[DX12PerfDiag::Counts::IndependentHits];
 		H8Require(DX12ModPrepareIndependentIndexedDraw(nativeCl, *runtime, drawCall, outS2), "PR34-3D save/restore hit");
 		DX12ModReleaseIndependentDrawTransientRefs();
-		H8Require(DX12PerfDiag::indepCacheHits.load(std::memory_order_relaxed) == hitsBeforeS2 + 1,
+		H8Require(DX12PerfDiag::Counts::ReadMetrics(false)[DX12PerfDiag::Counts::IndependentHits] == hitsBeforeS2 + 1,
 			"PR34-3D placeholder DrawLocalSavedCallerSrv caches and hits");
 
 		// Unclosed `ResourceUnclosedSrv = ref ps-t0` must flush into gLoadedResources and block caching.

@@ -109,6 +109,7 @@ add_library(DirectX12 SHARED
     Core/CommandState/DX12IaHashCaches.h
     Core/CommandState/DX12SimulateContext.h
     Core/CommandState/DX12CommandListRuntime.h
+    Core/CommandState/DX12RecordingCounters.h
     Core/CommandState/DX12CallerOutputs.h
     Core/CommandState/DX12FrameAnalysisState.h
     Core/DX12HotPath.h
@@ -200,6 +201,7 @@ add_library(DirectX12 SHARED
     ModRuntime/DX12ModRuntimeLoad.cpp
     ModRuntime/DX12PreSkinRuntime.cpp
     ModRuntime/DX12LoadedResources.cpp
+    ModRuntime/DX12StaticIndexPages.h
     ModRuntime/DX12DrawSrvReplacement.cpp
     ModRuntime/DX12DirectDrawSrv.cpp
     ModRuntime/DX12BundleSrvMirror.cpp
@@ -349,6 +351,13 @@ endif()
 option(DX12_AUDIT_TESTS "Build the DX12 audit test executables" OFF)
 
 if(BUILD_TESTING AND DX12_AUDIT_TESTS)
+    add_executable(dx12_static_index_pages tests/static_index_pages.cpp)
+    target_compile_features(dx12_static_index_pages PRIVATE cxx_std_20)
+    set_target_msvc_options(dx12_static_index_pages)
+    set_target_properties(dx12_static_index_pages PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/audit")
+    add_test(NAME dx12_static_index_pages COMMAND dx12_static_index_pages)
+    set_tests_properties(dx12_static_index_pages PROPERTIES TIMEOUT 30)
+
     add_executable(dx12_mcp_live tests/mcp_live.cpp)
     target_compile_features(dx12_mcp_live PRIVATE cxx_std_20)
     target_link_libraries(dx12_mcp_live PRIVATE dxgi.lib d3dcompiler.lib user32.lib)
@@ -376,6 +385,18 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
         endif()
     endif()
 
+    add_executable(dx12_exit_settings tests/exit_settings.cpp ../common/SSMTPersistentSettings.cpp)
+    target_compile_features(dx12_exit_settings PRIVATE cxx_std_20)
+    target_compile_definitions(dx12_exit_settings PRIVATE MIGOTO_DX=12)
+    target_link_libraries(dx12_exit_settings PRIVATE bcrypt.lib)
+    set_target_msvc_options(dx12_exit_settings)
+    set_target_common_definitions(dx12_exit_settings)
+    set_target_properties(dx12_exit_settings PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/audit")
+    foreach(mode IN ITEMS create replace unavailable)
+        add_test(NAME dx12_exit_settings_${mode} COMMAND dx12_exit_settings ${mode})
+        set_tests_properties(dx12_exit_settings_${mode} PROPERTIES TIMEOUT 30)
+    endforeach()
+
     add_executable(dx12_submitted_texture_layouts tests/submitted_texture_layouts.cpp Tracking/DX12SubmittedTextureLayouts.cpp)
     target_compile_features(dx12_submitted_texture_layouts PRIVATE cxx_std_20)
     target_compile_definitions(dx12_submitted_texture_layouts PRIVATE PROJECTBUNNY_DX12_AUDIT)
@@ -386,6 +407,14 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
     add_test(NAME dx12_preexisting_texture_queue COMMAND dx12_submitted_texture_layouts --preexisting-queue)
     add_test(NAME dx12_texture_handoff_timeout COMMAND dx12_submitted_texture_layouts --handoff-timeout)
     set_tests_properties(dx12_submitted_texture_layouts dx12_preexisting_texture_queue dx12_texture_handoff_timeout PROPERTIES TIMEOUT 60)
+
+    add_executable(dx12_recording_counters tests/recording_counters.cpp)
+    target_compile_features(dx12_recording_counters PRIVATE cxx_std_20)
+    set_target_msvc_options(dx12_recording_counters)
+    set_target_common_definitions(dx12_recording_counters)
+    set_target_properties(dx12_recording_counters PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/audit")
+    add_test(NAME dx12_recording_counters COMMAND dx12_recording_counters)
+    set_tests_properties(dx12_recording_counters PROPERTIES TIMEOUT 30)
 
     add_executable(dx12_shader_model_audit tests/shader_model_bounds_audit.cpp)
     target_include_directories(dx12_shader_model_audit PRIVATE
@@ -424,6 +453,8 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
             "${PROJECT_SOURCE_DIR}/third_party/dxc/dxil.dll" "$<TARGET_FILE_DIR:dx12_runtime_audit>"
         VERBATIM)
     add_test(NAME dx12_json_fields COMMAND dx12_runtime_audit --json-fields)
+    add_test(NAME dx12_indexed_selector COMMAND dx12_runtime_audit --indexed-selector)
+    set_tests_properties(dx12_indexed_selector PROPERTIES TIMEOUT 60)
     add_test(NAME dx12_runtime_audit COMMAND dx12_runtime_audit)
     add_test(NAME dx12_game_graphics_shaders COMMAND dx12_runtime_audit --game-graphics-shaders)
     add_test(NAME dx12_static_draw_abort COMMAND dx12_runtime_audit --static-draw-abort)
@@ -436,6 +467,7 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
     add_test(NAME dx12_gpu_indexed_draw_arguments COMMAND dx12_runtime_audit --gpu-indexed-draw-arguments)
     add_test(NAME dx12_gpu_index_gate COMMAND dx12_runtime_audit --gpu-index-gate)
     add_test(NAME dx12_gpu_index_gate_typed COMMAND dx12_runtime_audit --gpu-index-gate-typed)
+    add_test(NAME dx12_gpu_static_index_pages COMMAND dx12_runtime_audit --gpu-static-index-pages)
     add_test(NAME dx12_legacy_barrier_resources COMMAND dx12_runtime_audit --legacy-barrier-resources)
     add_test(NAME dx12_direct_srv_slot_lifetime COMMAND dx12_runtime_audit --direct-srv-slot-lifetime)
     add_test(NAME dx12_early_configuration COMMAND dx12_runtime_audit --early-config)

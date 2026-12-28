@@ -3,6 +3,7 @@
 #include <bcrypt.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cwctype>
 #include <iomanip>
@@ -121,8 +122,27 @@ std::wstring Hash(const void* data, size_t size)
     return Hex(digest, sizeof(digest));
 }
 
+#if defined(MIGOTO_DX) && MIGOTO_DX == 12
+// The final DX12 save may run after the system RNG has started teardown.
+// Reserve independent 128-bit names for WriteNew and ReplaceFileW. Only
+// the thread running the normal exit callback can use this one-shot pool.
+enum class PoolState { Empty, Filling, Ready, Claimed };
+std::atomic<PoolState> exitPool{PoolState::Empty};
+constexpr unsigned kSuffixCount = 2;
+unsigned char exitNames[kSuffixCount][16]{};
+thread_local unsigned nextExitName = 0; // zero denotes an ordinary save
+#endif
+
 std::wstring RandomHex()
 {
+#if defined(MIGOTO_DX) && MIGOTO_DX == 12
+    if (nextExitName != 0) {
+        Require(nextExitName <= kSuffixCount, ERROR_INVALID_FUNCTION);
+        const auto& name = exitNames[nextExitName - 1];
+        ++nextExitName;
+        return Hex(name, sizeof(name));
+    }
+#endif
     unsigned char bytes[16] = {};
     Require(
         BCryptGenRandom(nullptr, bytes, sizeof(bytes), BCRYPT_USE_SYSTEM_PREFERRED_RNG) >= 0,
@@ -715,6 +735,29 @@ Result Execute(
 }
 
 } // namespace
+
+#if defined(MIGOTO_DX) && MIGOTO_DX == 12
+bool ReserveExitFilenames() noexcept
+{
+    auto expected = PoolState::Empty;
+    if (!exitPool.compare_exchange_strong(expected, PoolState::Filling))
+        return false;
+    if (BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(exitNames), sizeof(exitNames),
+                        BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) {
+        exitPool.store(PoolState::Empty);
+        return false;
+    }
+    exitPool.store(PoolState::Ready);
+    return true;
+}
+
+void BeginExitSave() noexcept
+{
+    auto expected = PoolState::Ready;
+    nextExitName = exitPool.compare_exchange_strong(expected, PoolState::Claimed)
+        ? 1 : kSuffixCount + 1;
+}
+#endif
 
 Result Save(
     const std::wstring& path,

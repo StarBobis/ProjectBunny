@@ -11,6 +11,7 @@
 // Include Core/DX12ModState.h (or its umbrella Core/DX12Core.h).
 #include "../Config/DX12Config.h"
 #include "DX12CompiledPlans.h"
+#include "DrawCallParameters.h"
 
 #include <atomic>
 #include <array>
@@ -79,6 +80,51 @@ public:
 	uint32_t vertexSlot = 0;
 	bool executeCommands = false;
 	bool executeDrawActions = true;
+};
+
+// The enclosing maps already matched the exact index range and IB hash.
+// Keep the original order for overlapping rules and runtime predicates.
+class DX12IndependentIndexedBucket
+{
+public:
+	void Add(const DX12TriggeredTextureOverride &candidate)
+	{
+		candidates.push_back(candidate);
+		lookup = Lookup::Scan;
+	}
+
+	void BuildSelector() noexcept;
+
+	template<class Matches>
+	const DX12TriggeredTextureOverride *Select(const DrawCallParameters &call, Matches &&matches) const
+	{
+		if (lookup != Lookup::Scan) {
+			const uint32_t slot = lookup == Lookup::Single ? 0 : call.FirstInstance - firstInstance;
+			if (slot >= candidates.size())
+				return nullptr;
+			const auto &candidate = candidates[positions ? positions[slot] - 1 : slot];
+			const auto &cfg = *candidate.config;
+			if ((cfg.hasMatchInstanceCount && cfg.matchInstanceCount.value != call.InstanceCount) ||
+				(cfg.hasMatchFirstVertex && cfg.matchFirstVertex.value != call.FirstVertex))
+				return nullptr;
+			return &candidate;
+		}
+
+		const DX12TriggeredTextureOverride *selected = nullptr;
+		for (const auto &candidate : candidates) {
+			if ((!selected || candidate.config->matchPriority > selected->config->matchPriority) &&
+				matches(candidate))
+				selected = &candidate;
+		}
+		return selected;
+	}
+
+private:
+	enum class Lookup { Scan, Single, Dense };
+	std::vector<DX12TriggeredTextureOverride> candidates;
+	std::unique_ptr<uint32_t[]> positions;
+	uint32_t firstInstance = 0;
+	Lookup lookup = Lookup::Scan;
 };
 
 
@@ -167,7 +213,7 @@ public:
 	std::array<std::vector<DX12TriggeredTextureOverride>, Bunny::TextureDimensionMatch::UsageCount> textureOverridesByUsage;
 	bool hasAnyDimensionRules = false;
 	bool hasBufferDimensionRules = false;
-	using IndexedOverridesByHash = std::unordered_map<uint32_t, std::vector<DX12TriggeredTextureOverride>>;
+	using IndexedOverridesByHash = std::unordered_map<uint32_t, DX12IndependentIndexedBucket>;
 	static constexpr UINT64 IndexedRangeKey(UINT first, UINT count)
 	{
 		return (UINT64{first} << 32) | count;

@@ -82,6 +82,7 @@ public:
 	// Small static buffers (<= 64 KiB) keep an immutable CPU copy so CBV padding,
 	// inline root constants, and record-time dumps never stall on or map VRAM.
 	std::shared_ptr<const std::vector<unsigned char>> immutableCpuBytes;
+	std::shared_ptr<void> staticIndexPage;
 	D3D12_RESOURCE_STATES uavState = D3D12_RESOURCE_STATE_COPY_DEST;
 	uint32_t uavGpuSubmitted = 0;
 	const void *uavDirtyOnList = nullptr;
