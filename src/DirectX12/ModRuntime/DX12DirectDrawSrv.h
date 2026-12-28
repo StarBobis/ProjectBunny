@@ -54,6 +54,8 @@ bool DX12DirectDrawBatchBindsPipeline(const DX12DirectDrawBatch &batch);
 void DX12BindDirectDrawBatch(ID3D12GraphicsCommandList *list, const DX12DirectDrawBatch &batch, size_t draw);
 void DX12RestoreDirectDrawBatch(ID3D12GraphicsCommandList *list, const DX12DirectDrawBatch &batch);
 #ifdef PROJECTBUNNY_DX12_AUDIT
+std::span<const D3D12_GPU_DESCRIPTOR_HANDLE> DX12AuditDirectDrawRows(
+	const DX12DirectDrawBatch &batch, size_t &reused);
 void DX12AuditStoreDirectDrawPatch(std::shared_ptr<DX12DirectDrawPatchList> &patches,
 	DX12ModIaReplacement::DrawSrvTablePatch patch);
 Microsoft::WRL::ComPtr<ID3D12Resource> DX12AuditAcquireRecordedStreamBuffer(ID3D12Device *device,
