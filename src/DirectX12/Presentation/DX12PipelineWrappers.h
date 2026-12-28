@@ -3,6 +3,7 @@
 #pragma once
 
 #include "DX12WrapperCore.h"
+#include "DX12ResourceWrappers.h"
 #include <cstring>
 #include <wrl/client.h>
 
@@ -587,6 +588,8 @@ namespace DX12WrapperDetail
 					if (it != gIdentityMap.end() && it->second == child.wrapper)
 						child.identity = gIdentityMap.extract(it);
 				}
+				// IID support is cached by native address and registry generation.
+				gWrapperRegistryGeneration.fetch_add(1, std::memory_order_release);
 			}
 
 			const HRESULT hr = mTracker->DestroyOwnedObject(nativeChild);
@@ -594,8 +597,10 @@ namespace DX12WrapperDetail
 				DX12ScopedSrwExclusiveLock lock(&gWrapperLock, "gWrapperLock");
 				for (auto &child : pending) {
 					auto *wrapper = child.wrapper;
-					if (!wrapper || wrapper->mRegistryEntriesRemoved)
+					if (!wrapper || wrapper->mRegistryEntriesRemoved) {
+						child.wrapper = nullptr;
 						continue;
+					}
 					if (FAILED(hr)) {
 						// Restore for retry without overwriting a reentrant registration.
 						if (!child.identity.empty())
@@ -609,6 +614,15 @@ namespace DX12WrapperDetail
 				}
 			}
 			if (SUCCEEDED(hr)) {
+				// Extra client references can delay the destructor. Drain the VA
+				// shards before clearing their record, outside both registry locks.
+				for (const auto &child : pending) {
+					if (auto *resource = dynamic_cast<ResourceWrapper*>(child.wrapper)) {
+						resource->UnregisterResource();
+						resource->mRecord.resource = nullptr;
+						resource->mResource = nullptr;
+					}
+				}
 				std::lock_guard<std::mutex> lock(mOwnedWrappersMutex);
 				for (const auto &child : pending) {
 					auto it = mOwnedWrappers.find(child.key);

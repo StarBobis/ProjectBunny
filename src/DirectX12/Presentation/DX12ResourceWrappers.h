@@ -61,6 +61,12 @@ namespace DX12WrapperDetail
 
 		~ResourceWrapper()
 		{
+			if (mResource)
+				UnregisterResource();
+		}
+
+		void UnregisterResource()
+		{
 			if (DX12Mcp::Tracing.load(std::memory_order_relaxed))
 				DX12Mcp::Record(DX12Mcp::Operation::Destroy, nullptr, mResource);
 			if (mVaRegistered) {
