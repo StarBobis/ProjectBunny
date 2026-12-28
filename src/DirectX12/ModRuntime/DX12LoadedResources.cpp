@@ -2461,6 +2461,10 @@ static void EvictIdleLoadedResourcesLocked(
 		}
 	}
 	if (!evictedFileResources.empty()) {
+		// capturedLatestUsed already rolled every <captured> alias's latest usage into its
+		// backing file texture before eviction eligibility was decided, so any <captured>
+		// alias referencing an already-evicted file resource can be retired alongside it
+		// (including wall-clock evictions at low FPS where capIdle < 300 frames).
 		std::vector<std::wstring> staleCapturedKeys;
 		for (const auto &[key, rec] : gLoadedResources) {
 			if (rec.path == L"<captured>" &&
@@ -2468,10 +2472,7 @@ static void EvictIdleLoadedResourcesLocked(
 				rec.primaryTextureView->isFileTexture &&
 				rec.primaryTextureView->resource &&
 				evictedFileResources.contains(rec.primaryTextureView->resource.Get())) {
-				const UINT64 capUsed = (std::max)(rec.ReadLastUsedPresent(), rec.primaryTextureView->ReadLastUsedPresent());
-				const UINT64 capIdle = currentPresent >= capUsed ? (currentPresent - capUsed) : 0ull;
-				if (capIdle >= kVramEvictCriticalIdlePresents)
-					staleCapturedKeys.push_back(key);
+				staleCapturedKeys.push_back(key);
 			}
 		}
 		for (const auto &capKey : staleCapturedKeys) {
@@ -2485,6 +2486,9 @@ static void EvictIdleLoadedResourcesLocked(
 		gVramDiagEvictTotalBytes.fetch_add(evictedBytes, std::memory_order_relaxed);
 		gRetiredLoadedResources.push_back(std::move(retired));
 		sHasRetiredLoadedResources.store(true, std::memory_order_relaxed);
+		// Force the next eviction check to re-query DXGI VRAM usage rather than
+		// repeatedly over-evicting for up to 5 seconds on stale pressure readings.
+		gLastVramQueryTickMs.store(0, std::memory_order_relaxed);
 		// Bump dedicated VRAM eviction epoch instead of DX12PipelineRetirementGeneration
 		// so DX12PipelineLifetime's ring-ticket invariant (ticket == gen + 1) stays intact.
 		DX12BumpVramEvictionVersion();

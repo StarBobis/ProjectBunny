@@ -2557,6 +2557,8 @@ float DX12CommandListExecutor::ReadTargetTextureFilter(std::wstring_view targetN
 	if (MigotoIniCommandListUtils::StartsWithI(key, L"resource")) {
 		const auto scoped = Bunny::MigotoCommandListParserText::ResolveResourceReference(
 			std::wstring(targetName), std::wstring(iniNamespace));
+		if (!mSavedCallerSrvSlots.empty())
+			MaterializeSavedCallerSrvSlot(MigotoCommandVmUtils::ToLowerFast(scoped));
 		bool wasDrawLocal = false;
 		const auto resolved = ResolveLocalResourceAlias(scoped, &wasDrawLocal);
 		if (wasDrawLocal) {
@@ -4004,6 +4006,34 @@ bool DX12CommandListExecutor::HasAliasOrTextureView(const std::wstring &name)
 	const bool pinned = found != gLoadedResources.end() && found->second.primaryTextureView;
 	ReleaseSRWLockShared(&gModLock);
 	return pinned;
+}
+
+bool DX12CommandListExecutor::CanUseDrawLocalSavedCallerSrv(const std::wstring &name) const
+{
+	if (name.empty())
+		return false;
+	if (gResourceAliases.HasAny() && gResourceAliases.Resolve(name) != name)
+		return false;
+	if (mCommandList && DX12HasInputBufferSnapshot(mCommandList, name, mComputeSession.get()))
+		return false;
+	AcquireSRWLockShared(&gModLock);
+	bool ok = true;
+	if (const auto loaded = gLoadedResources.find(name); loaded != gLoadedResources.end()) {
+		const auto &r = loaded->second;
+		if (r.primaryTextureView || r.drawSrvTextureResource || r.resource ||
+			r.uavResource || r.srvResource || r.soBuffer)
+			ok = false;
+	}
+	if (ok) {
+		if (const auto cfgIt = gModResources.find(name); cfgIt != gModResources.end()) {
+			const auto &c = cfgIt->second;
+			if (!c.filename.empty() || !c.data.empty() || !c.type.empty() ||
+				c.hasByteWidth || c.hasStride || c.hasArraySize || c.recordingComputeResource)
+				ok = false;
+		}
+	}
+	ReleaseSRWLockShared(&gModLock);
+	return ok;
 }
 
 // A named texture reference keeps the current view even if the source name is rebound.

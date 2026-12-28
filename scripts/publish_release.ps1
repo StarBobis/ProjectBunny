@@ -285,6 +285,46 @@ Write-Host "===== Publishing $tag to $releaseRepoUrl =====" -ForegroundColor Cya
 # the version never requires touching this switch.
 $releaseBody = "ProjectBunny $tag - DirectX 11 + DirectX 12, Release x64."
 switch ($tag) {
+    'v1.3.51' {
+        $releaseBody = @'
+## DX12 战斗/切人卡顿优化、裸 `null` 表达式修复与 `IndependentDrawCache` 全面解锁（PR #34）
+
+审核、修复并合并 PR #34（Waves 1–5.6），面向高复杂度 V4 / RabbitFX Mod 显著扩展 DX12 `IndependentDrawCache` 覆盖范围、消除战斗与多角色切换期 CPU/显存抖动，并修复裸 `null` 表达式解析缺陷：
+
+### 1. 表达式解析与重型 V4 / RabbitFX 绘制缓存解锁（PR #34）
+- **修复共享表达式解析器裸 `null` 识别（`MigotoCommandVmUtils.hpp`）**：在 `ExpressionParser::ParsePrimaryValue` 中将运行时裸 `null`（`!dynSlot && lowerBare == "null"`）路由至 `ParseTextureFilter`，修复含 `oD !== null` / `ps-tN === null` 的变量赋值在加载期被静默丢弃的问题，同时保持非运行时校验拒绝语义与 DX11 C++17 兼容。
+- **8 路 `IndependentDrawCache` 与扩展依赖覆盖（`DX12ShaderOverrideRuntime.cpp` / `DX12CommandListExecutor.h/.cpp` / `DX12ResourceAliasStore.h`）**：
+  - TLS 绘制缓存扩容至 2048 键 × 8 路变体桶（`kMaxVariants = 8`），新增逐条目全局别名读写追踪（`ScopedObserver`）与 `matchFormat` 回放，消除 `Resource_V4_CurIb = ref ...` 导致的整表清空。
+  - 补齐 `IniParams`（`x0..w511`）、纯空值检查（`o0..o7`/`oD`/`[pvhdg]s-tN === null`，在缓存键引入 `omBoundMask`）、`$var = time` 心跳回放、`time <cmp> $global` / `$A <cmp> $B` 比较守卫、`$A = $B` 复制回放与自动降级（`DemoteGlobalCopiesReadingSlot`）、静态多 IB `hasPerDrawIaOverride`（补全 `DX12ModIaReplacement` 拷贝/移动语义）以及绘制内死分支跳过。
+  - 新增绘制内临时调用者 SRV 保存/恢复通道（`DrawLocalSavedCallerSrv`），对 `Resource = ref ps-tN` → 同槽 `ps-tN = ref Resource` → `Resource = null` 模式实现零热路径阻塞并自动在跨槽/属性/自定义着色器/未闭合路径回退物化；将 `readResourceProps` 上限由 16 提升至 256（时间/全局比较由 16 提升至 64），不可变 `.dds` 属性省略改为按资源名检查别名；移除 `vramEvictionVersion` 触发的整表清空（改为基于 `weak_ptr` 逐变体淘汰），并为持续不可缓存绘制增加 4 次阻塞后 64 次退避。
+  - 为 `DIRECT_DRAW_DIAG` 新增限频 `last_block_detail` 诊断字段。
+- **VM 热路径、堆分配与显存上传调度优化（`MigotoCommandVmUtils.hpp` / `DX12DdsTextureLoadUtils.h` / `DX12LoadedResources.cpp` / `DX12CustomCompute.cpp` / `DX12PreSkinRuntime.cpp` / `DX12GraphicsTextureCopy.cpp` / `DX12Presets.cpp`）**：
+  - 引入自同步 64 位 `LocalScopeBloom`、TLS `NamespacedVariableTls`、透明大小写不敏感 `mLocalResourceAliases`、内联 ASCII `ScanIndependentCacheExpr`、`HasAnyBufferSnapshotsFast` 快速守卫与 `ReadNamedView` 冗余查找跳过。
+  - DDS 上传通道槽位由 4 扩至 32（移除整块 WC 内存清零与逐文件刷盘日志）；DXGI 显存预算查询节流至 5 秒一次；常态空闲驱逐调整为 5 分钟、动态软上限为 `clamp(35% 预算, 2.5 GiB, 5.5 GiB)`（中度压力 1200 帧且满 20 秒、86% 紧急压力 300 帧），PreSkin 与 CopyPool 保留延长至 10,800 帧；`PrepareDeferredPresetDraw` 补齐 `SetShaderConstant` 执行。
+
+### 2. 审核修复与加固
+- **缓存表达式扫描与比较语义修复（`DX12CommandListExecutor.h` / `DX12ShaderOverrideRuntime.cpp`）**：
+  - 将 `o0..o7`/`oD`/`[pvhdg]s-tN` 的纯空值缓存判定严格限定为 `===`/`!==`（拒绝依赖 `filter_index` 的 `==`/`!=`），并补齐前后运算符优先级边界（移除不安全的 `!` 前边界，防止 `!a == b` 或 `ps-t0 === null + 1` 误缓存）；`EvalTimeCompare` 对齐 `ExpressionParser` 的 `float` 精度与 `StrictEq`/`StrictNe` 位等语义；`writtenGlobalCopies` 回放对齐 `float` 截断并重置 `ApplyDynamicBlendFactorRenderState` 后的空值允许标记。
+- **全局别名追踪与缓存一致性修复（`DX12ResourceAliasStore.h` / `DX12ShaderOverrideRuntime.cpp`）**：
+  - 修复 `entry.aliasRevision` 在缓存写入和回放阶段用写后修订号覆盖导致的自读后写（如 `ib = ResourceCurIb; ResourceCurIb = ref ResourceIb2`）及跨线程并发别名修改静默漏检问题。
+  - 缓存命中回放全局别名写入时调用 `DX12ForgetRecordingBufferSnapshot`，防止旧计算/录制缓冲快照遮蔽新别名。
+  - 修复 `DX12ResourceAliasStore::Resolve` 在 `ScopedObserver` 激活且经过本绘制自写别名时遗漏下游外部跳（如 `ResourceA = ref ResourceB` 后读取 `ResourceA -> ResourceB -> Leaf`）及循环别名溢出标记。
+- **绘制内 SRV 暂存与自定义着色器元素修复（`DX12CommandListExecutor.h/.cpp` / `DX12ShaderOverrideRuntime.cpp` / `DX12Presets.cpp`）**：
+  - 在 `~DX12CommandListExecutor()`、伴随覆盖循环之后及所有非简单资源读写入口补齐 `mSavedCallerSrvSlots` 物化/刷出；将 `DrawLocalSavedCallerSrv` 捕获限定为空占位资源（避免跳过静态 DDS/缓冲的 `= null` 清理），并修正 `ALL` 可见性表跨阶段补丁过滤。
+  - 修复 `RunRegisteredCustomShaderElement` 中 `pre`/`post` 拆成两个 `CommandVmRunScope` 导致 `local $saved = x0; ...; post x0 = $saved` 丢失局部变量的回归，并接入 `BlockIndependentCache()`、`MarkChanged()` 及 `ReplacementHasAnyEffect`/`ReplacementIsStaticTemplateCandidate` 对 `customElementRecords` 的判定。
+  - 修复 `PrepareDeferredPresetDraw` 在 `post` 阶段执行 `post x0 = 0` 之后才抓取 `record.iniParams` 的时机问题。
+- **显存驱逐与 `LocalScopeBloom` 加固（`DX12LoadedResources.cpp` / `MigotoCommandVmUtils.hpp` / `DX12CpuCommandLists.h`）**：
+  - 实际驱逐文件纹理后重置 `gLastVramQueryTickMs`，避免在 5 秒节流窗内基于陈旧压力读数反复过度驱逐；低帧率挂钟驱逐时同步退役指向已驱逐文件的 `<captured>` 别名。
+  - 补齐 `NamespacedVariableTls` 空命名空间保护、`LocalNameBloomMask` 非 ASCII 折叠与 `PhasedBranchLocals`/`CpuListCallScope`/`SavePostLocals` 的 bloom 失效同步。
+- **文档与测试**：同步更新 `usage/dx12/resources.md` 显存 LRU 策略说明；新增 `dx12_pr34_indep_cache_parser_and_audit_fixes` 端到端 WARP + D3D12 Debug Layer 回归测试。
+
+## 验证
+
+- DX11 Release x64（C++17）与 DX12 Release x64（C++20）全量构建及全套 CTest（`-j 1`）**168/168 全部通过**（DX11 **20/20** + DX12 **148/148**，含新增 `dx12_pr34_indep_cache_parser_and_audit_fixes`、`dx12_pr33_cbv_snapshot_and_preskin_suppress`、`dx12_d3d11on12_interop` 连续 5/5 稳定通过、`dx12_runtime_audit` 及 `dx12_analysis_options_capture`，WARP + D3D12 Debug Layer 0 报错）。
+- VitePress 2 文档构建通过（`scripts/build-docs.ps1`）。
+- 目标游戏与真实硬件显卡下的实机帧率收益、多角色战斗切换与重型 V4/RabbitFX Mod 兼容性尚待目标环境实测验证。
+'@
+    }
     'v1.3.50' {
         $releaseBody = @'
 ## DX11 `d3d11.dll` F10 配置重载失效与 Mod 自定义着色器加载失败修复

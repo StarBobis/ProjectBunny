@@ -44,6 +44,8 @@ extern bool DX12NativeOverlayProbeH752ForAudit(
 	UINT *outOverlappingNoticeQuads,
 	UINT *outDrawnIndices);
 
+extern void DX12AdvanceVramEvictTestClockMs(UINT64 deltaMs);
+
 namespace {
 
 void H8Require(bool ok, const char *message)
@@ -4716,10 +4718,634 @@ void TestPr33CbvSnapshotAndPreSkinSuppress(IDXGIFactory4 *, ID3D12Device *device
 	std::printf("PASS parity-pr33-cbv-snapshot-and-preskin-suppress\n");
 }
 
+void WriteH8SinglePixelDds(const std::filesystem::path &texturePath, uint32_t pixel)
+{
+	const uint32_t magic = DX12ResourceDumpDdsUtils::DDS_MAGIC;
+	DX12ResourceDumpDdsHeader header{};
+	header.size = sizeof(header);
+	header.flags = 0x100f;
+	header.width = header.height = header.mipMapCount = 1;
+	header.pitchOrLinearSize = 4;
+	header.caps = 0x1000;
+	header.ddspf = {sizeof(DX12ResourceDumpDdsPixelFormat), 0x41, 0, 32, 0xff, 0xff00, 0xff0000, 0xff000000};
+	std::ofstream image(texturePath, std::ios::binary | std::ios::trunc);
+	image.write(reinterpret_cast<const char *>(&magic), sizeof(magic));
+	image.write(reinterpret_cast<const char *>(&header), sizeof(header));
+	image.write(reinterpret_cast<const char *>(&pixel), sizeof(pixel));
+	H8Require(image.good(), "PR34 write test DDS");
+}
+
+void TestPr34IndepCacheParserAndAuditFixes(IDXGIFactory4 *factory, ID3D12Device *device)
+{
+	(void)factory;
+	H8GpuContext ctx(device);
+	const auto dir = std::filesystem::temp_directory_path() /
+		(L"pb_pr34_audit_" + std::to_wstring(GetCurrentProcessId()));
+	std::error_code ec;
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	// 1. Bare `null` expression parser (Runtime allowed, non-Runtime/dynamic rejected) +
+	//    NamespacedVariableTls empty-namespace guard + non-ASCII LocalNameBloomMask.
+	{
+		MigotoCommandVmUtils::State vm;
+		vm.targetTextureFilter = [](void *, std::wstring_view targetName, std::wstring_view, bool candidateOnly) -> float {
+			if (MigotoCommandVmUtils::EqualsAsciiI(targetName, L"od"))
+				return candidateOnly ? 1.0f : 0.0f; // bound (+0.0f)
+			return candidateOnly ? 0.0f : -0.0f; // unbound (-0.0f)
+		};
+		vm.textureFilter = [](void *, MigotoCommandVmUtils::SrvStage, unsigned slot, bool candidateOnly) -> float {
+			if (slot == 0)
+				return candidateOnly ? 1.0f : 0.0f; // bound (+0.0f)
+			return candidateOnly ? 0.0f : -0.0f; // unbound (-0.0f)
+		};
+		auto rtCtx = vm.Context();
+		{
+			const std::wstring expr = L"oD !== null";
+			MigotoCommandVmUtils::ExpressionParser p(expr, rtCtx, MigotoCommandVmUtils::ExpressionParser::Mode::Validated);
+			const float v = p.Parse();
+			H8Require(p.ok && v == 1.0f, "PR34-1 bound oD !== null validates and evaluates true");
+		}
+		{
+			const std::wstring expr = L"o0 === null";
+			MigotoCommandVmUtils::ExpressionParser p(expr, rtCtx, MigotoCommandVmUtils::ExpressionParser::Mode::Validated);
+			const float v = p.Parse();
+			H8Require(p.ok && v == 1.0f, "PR34-1 unbound o0 === null validates and evaluates true");
+		}
+		{
+			const std::wstring expr = L"ps-t0 !== null && ps-t1 === null";
+			MigotoCommandVmUtils::ExpressionParser p(expr, rtCtx, MigotoCommandVmUtils::ExpressionParser::Mode::Validated);
+			const float v = p.Parse();
+			H8Require(p.ok && v == 1.0f, "PR34-1 ps-t0 !== null && ps-t1 === null evaluates true");
+		}
+		{
+			auto fileCtx = rtCtx;
+			fileCtx.iniEvaluation = MigotoCommandVmUtils::IniEvaluation::FileCondition;
+			const std::wstring expr = L"null";
+			MigotoCommandVmUtils::ExpressionParser p(expr, fileCtx, MigotoCommandVmUtils::ExpressionParser::Mode::Validate);
+			p.Parse();
+			H8Require(!p.ok, "PR34-1 bare null rejected in non-runtime FileCondition mode");
+		}
+		{
+			const std::wstring expr = L"null[0]";
+			MigotoCommandVmUtils::ExpressionParser p(expr, rtCtx, MigotoCommandVmUtils::ExpressionParser::Mode::Validate);
+			p.Parse();
+			H8Require(!p.ok, "PR34-1 dynamic null[0] rejected");
+		}
+		H8Require(MigotoCommandVmUtils::NamespacedVariableTls(L"$Foo", L"") == L"$foo",
+			"PR34-1 NamespacedVariableTls handles empty namespace without stripping $");
+		H8Require(MigotoCommandVmUtils::NamespacedVariableTls(L"$Foo", L"NsA") == L"$\\nsa\\foo",
+			"PR34-1 NamespacedVariableTls qualifies non-empty namespace");
+		H8Require(MigotoCommandVmUtils::LocalNameBloomMask(L"$\\ns\\Foo_Val") ==
+			MigotoCommandVmUtils::LocalNameBloomMask(L"$foo_val"),
+			"PR34-1 LocalNameBloomMask folds ASCII case and strips namespace identically");
+		H8Require(MigotoCommandVmUtils::LocalNameBloomMask(L"$\\ns\\\u00C9_val") ==
+			MigotoCommandVmUtils::LocalNameBloomMask(MigotoCommandVmUtils::ToLowerFast(L"$\u00C9_val")),
+			"PR34-1 LocalNameBloomMask matches ToLowerFast for non-ASCII identifiers");
+		vm.PushLocalScope();
+		std::unordered_map<std::wstring, double> seed;
+		seed[L"$\u00E9_val"] = 42.0;
+		vm.SeedTopLocalScope(seed);
+		double *foundLocal = MigotoCommandVmUtils::FindLocal(vm.Context(), L"$\u00E9_val");
+		H8Require(foundLocal && *foundLocal == 42.0, "PR34-1 LocalScopeBloom finds seeded non-ASCII local");
+		vm.ClearLocalScopes();
+	}
+
+	// 2. DX12ResourceAliasStore::ScopedObserver transitive chain observation + cycle overflow.
+	{
+		Bunny::DX12ResourceAliasStore store;
+		store.Add(L"ResourceChainB", L"ResourceLeaf1");
+		{
+			Bunny::DX12ResourceAliasStore::ScopedObserver obs(true);
+			store.Add(L"ResourceChainA", L"ResourceChainB");
+			const std::wstring resolved = store.Resolve(L"ResourceChainA");
+			H8Require(resolved == L"ResourceLeaf1", "PR34-2 transitive chain resolves to ResourceLeaf1");
+			H8Require(!obs.observer.overflow, "PR34-2 transitive chain does not overflow");
+			const bool recordedExternalHop = std::any_of(obs.observer.reads.begin(), obs.observer.reads.end(),
+				[](const auto &r) { return r.query == L"ResourceChainB" && r.result == L"ResourceLeaf1"; });
+			H8Require(recordedExternalHop,
+				"PR34-2 ScopedObserver records external hop ResourceChainB -> ResourceLeaf1 through self-written ResourceChainA");
+		}
+		{
+			store.Clear();
+			store.Add(L"ResourceCyc1", L"ResourceCyc2");
+			store.Add(L"ResourceCyc2", L"ResourceCyc1");
+			Bunny::DX12ResourceAliasStore::ScopedObserver obs(true);
+			(void)store.Resolve(L"ResourceCyc1");
+			H8Require(obs.observer.overflow, "PR34-2 ScopedObserver marks overflow on cyclic alias chain");
+		}
+	}
+
+	// 3. IndependentDrawCache WARP end-to-end: self-read-then-write alias invalidation,
+	//    `=== null` vs `== null` & precedence traps, float32 `===`/`!==` compare,
+	//    `$var = time` + `$dst = $src` copy replay + 8-way variants + DrawLocalSavedCallerSrv +
+	//    RunRegisteredCustomShaderElement post locals & zero-draw cache block + PrepareDeferredPresetDraw IniParams!
+	{
+		const D3D12_DESCRIPTOR_RANGE srvRange{ D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 4, 0, 0, 0 };
+		D3D12_ROOT_PARAMETER rootParam{};
+		rootParam.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+		rootParam.DescriptorTable = { 1, &srvRange };
+		rootParam.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+		D3D12_ROOT_SIGNATURE_DESC rootDesc{ 1, &rootParam, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+		ComPtr<ID3DBlob> sigBlob, sigErr;
+		H8CheckHr(D3D12SerializeRootSignature(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &sigBlob, &sigErr), "PR34 ser RS");
+		ComPtr<ID3D12RootSignature> rootSig;
+		H8CheckHr(ctx.wrappedDevice->CreateRootSignature(0, sigBlob->GetBufferPointer(), sigBlob->GetBufferSize(),
+			IID_PPV_ARGS(&rootSig)), "PR34 create RS");
+
+		constexpr char vsSrc[] = "float4 main(uint id:SV_VertexID):SV_Position{return float4(0,0,0,1);}";
+		constexpr char psSrc[] = "Texture2D<float4> t0:register(t0); float4 main():SV_Target{return t0.Load(int3(0,0,0));}";
+		auto vs = CompileH8Shader(vsSrc, "main", "vs_5_0");
+		auto ps = CompileH8Shader(psSrc, "main", "ps_5_0");
+		D3D12_GRAPHICS_PIPELINE_STATE_DESC psoDesc{};
+		Bunny::DX12CustomShaderPipelineAssembler::FillGraphicsPipelineDesc({}, DXGI_FORMAT_R8G8B8A8_UNORM, nullptr, nullptr, &psoDesc);
+		psoDesc.pRootSignature = rootSig.Get();
+		psoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+		psoDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+		psoDesc.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
+		psoDesc.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
+		ComPtr<ID3D12PipelineState> pso;
+		H8CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&pso)), "PR34 create PSO");
+
+		const uint64_t prevGateReq = DX12StageGates::requested.load(std::memory_order_relaxed);
+		const uint64_t prevGateEff = DX12StageGates::effective.load(std::memory_order_relaxed);
+		{
+			Bunny::IniDocument defaultGates;
+			DX12StageGates::Configure(defaultGates, false);
+		}
+
+		const auto makeIb = [&](uint16_t a, uint16_t b, uint16_t c, size_t extraWords, ComPtr<ID3D12Resource> &bufOut, D3D12_INDEX_BUFFER_VIEW &viewOut) -> uint32_t {
+			std::vector<uint16_t> data{ a, b, c, a, b, c };
+			data.resize(6 + extraWords, static_cast<uint16_t>(a + 10));
+			const size_t byteSize = data.size() * sizeof(uint16_t);
+			D3D12_HEAP_PROPERTIES hp{};
+			hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+			D3D12_RESOURCE_DESC rd{};
+			rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+			rd.Width = byteSize;
+			rd.Height = 1;
+			rd.DepthOrArraySize = 1;
+			rd.MipLevels = 1;
+			rd.SampleDesc.Count = 1;
+			rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+			H8CheckHr(ctx.wrappedDevice->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+				D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&bufOut)), "PR34 create IB");
+			void *mapped = nullptr;
+			const D3D12_RANGE noRead{};
+			H8CheckHr(bufOut->Map(0, &noRead, &mapped), "PR34 map IB");
+			std::memcpy(mapped, data.data(), byteSize);
+			bufOut->Unmap(0, nullptr);
+			viewOut = { bufOut->GetGPUVirtualAddress(), static_cast<UINT>(byteSize), DXGI_FORMAT_R16_UINT };
+			return DX12HashIaBufferContentView(viewOut.BufferLocation, viewOut.SizeInBytes, 0, viewOut.Format, 0);
+		};
+
+		ComPtr<ID3D12Resource> ibAliasBuf, ibEqTrapBuf, ibCopyBuf, ibSaveBuf, ibCustomElBuf;
+		D3D12_INDEX_BUFFER_VIEW ibAliasView{}, ibEqTrapView{}, ibCopyView{}, ibSaveView{}, ibCustomElView{};
+		const uint32_t hAlias = makeIb(0, 1, 2, 0, ibAliasBuf, ibAliasView);
+		const uint32_t hEqTrap = makeIb(1, 2, 3, 2, ibEqTrapBuf, ibEqTrapView);
+		const uint32_t hCopy = makeIb(2, 3, 4, 4, ibCopyBuf, ibCopyView);
+		const uint32_t hSave = makeIb(3, 4, 5, 6, ibSaveBuf, ibSaveView);
+		const uint32_t hCustomEl = makeIb(4, 5, 6, 8, ibCustomElBuf, ibCustomElView);
+		H8Require(hAlias != hEqTrap && hAlias != hCopy && hAlias != hSave && hAlias != hCustomEl &&
+			hEqTrap != hCopy && hEqTrap != hSave && hEqTrap != hCustomEl &&
+			hCopy != hSave && hCopy != hCustomEl && hSave != hCustomEl,
+			"PR34 all 5 test IB hashes are pairwise distinct");
+
+		const auto tex1Path = dir / L"pr34_t1.dds";
+		const auto tex2Path = dir / L"pr34_t2.dds";
+		const auto staticTexPath = dir / L"pr34_static.dds";
+		WriteH8SinglePixelDds(tex1Path, 0xff112233u);
+		WriteH8SinglePixelDds(tex2Path, 0xff445566u);
+		WriteH8SinglePixelDds(staticTexPath, 0xff778899u);
+
+		// Write simple custom shader HLSL for element tests
+		const auto elVsPath = dir / L"pr34_vs.hlsl";
+		const auto elPsPath = dir / L"pr34_ps.hlsl";
+		WriteH8TextFile(elVsPath,
+			"float4 main(uint id : SV_VertexID) : SV_Position { return float4(0,0,0,1); }\n");
+		WriteH8TextFile(elPsPath,
+			"Texture1D<float4> IniParams : register(t120);\n"
+			"float4 main() : SV_Target { return IniParams.Load(int2(0,0)); }\n");
+
+		char iniBuf[8192];
+		std::snprintf(iniBuf, sizeof(iniBuf),
+			"[Constants]\n"
+			"global $mode = 0\n"
+			"global $src = 10\n"
+			"global $dst = 0\n"
+			"global $hb = 0\n"
+			"global $cmp_a = 0\n"
+			"global $cmp_b = 0\n"
+			"global $cmp_res = 0\n"
+			"global $show_el = 0\n"
+			"global $save_mode = 0\n"
+			"global $eq_branch = 0\n"
+			"[ResourceTex1]\n"
+			"filename = pr34_t1.dds\n"
+			"[ResourceTex2]\n"
+			"filename = pr34_t2.dds\n"
+			"[ResourceStaticTex]\n"
+			"filename = pr34_static.dds\n"
+			"[ResourceIb1]\n"
+			"type = Buffer\n"
+			"format = R16_UINT\n"
+			"data = 00 00 01 00 02 00 00 00 01 00 02 00\n"
+			"[ResourceIb2]\n"
+			"type = Buffer\n"
+			"format = R16_UINT\n"
+			"data = 02 00 01 00 00 00 02 00 01 00 00 00\n"
+			"[ResourceCurIb]\n"
+			"[ResourceTmpSrv]\n"
+			"[ResourceUnclosedSrv]\n"
+			"[TextureOverrideAliasPingPong]\n"
+			"hash = %08x\n"
+			"match_indexed_draw = 1\n"
+			"match_first_index = 0\n"
+			"match_index_count = 6\n"
+			"handling = skip\n"
+			"ib = ResourceCurIb\n"
+			"ResourceCurIb = ref ResourceIb2\n"
+			"drawindexed = 6, 0, 0\n"
+			"[TextureOverrideEqTrap]\n"
+			"hash = %08x\n"
+			"match_indexed_draw = 1\n"
+			"match_first_index = 0\n"
+			"match_index_count = 6\n"
+			"handling = skip\n"
+			"if ps-t0 == null\n"
+			"  $eq_branch = 1\n"
+			"else\n"
+			"  $eq_branch = 2\n"
+			"endif\n"
+			"drawindexed = 6, 0, 0\n"
+			"[TextureOverrideCopyAndStrictCmp]\n"
+			"hash = %08x\n"
+			"match_indexed_draw = 1\n"
+			"match_first_index = 0\n"
+			"match_index_count = 6\n"
+			"handling = skip\n"
+			"$hb = time\n"
+			"$dst = $src\n"
+			"if $cmp_a === $cmp_b\n"
+			"  $cmp_res = 1\n"
+			"else\n"
+			"  $cmp_res = 2\n"
+			"endif\n"
+			"if $mode == 0\n"
+			"  ps-t0 = ResourceTex1\n"
+			"elif $mode == 1\n"
+			"  ps-t0 = ResourceTex2\n"
+			"elif $mode == 2\n"
+			"  ps-t0 = ResourceTex1\n"
+			"else\n"
+			"  ps-t0 = ResourceTex2\n"
+			"endif\n"
+			"drawindexed = 6, 0, 0\n"
+			"[TextureOverrideSaveRestore]\n"
+			"hash = %08x\n"
+			"match_indexed_draw = 1\n"
+			"match_first_index = 0\n"
+			"match_index_count = 6\n"
+			"handling = skip\n"
+			"if $save_mode == 0\n"
+			"  ResourceTmpSrv = ref ps-t0\n"
+			"  ps-t0 = ResourceTex1\n"
+			"  drawindexed = 6, 0, 0\n"
+			"  ps-t0 = ref ResourceTmpSrv\n"
+			"  ResourceTmpSrv = null\n"
+			"elif $save_mode == 1\n"
+			"  ResourceUnclosedSrv = ref ps-t0\n"
+			"  drawindexed = 6, 0, 0\n"
+			"else\n"
+			"  ResourceStaticTex = ref ps-t0\n"
+			"  ps-t0 = ResourceTex1\n"
+			"  drawindexed = 6, 0, 0\n"
+			"  ps-t0 = ref ResourceStaticTex\n"
+			"  ResourceStaticTex = null\n"
+			"endif\n"
+			"[CustomShaderCondElement]\n"
+			"vs = pr34_vs.hlsl\n"
+			"ps = pr34_ps.hlsl\n"
+			"local $saved_x0 = x0\n"
+			"if $show_el == 1\n"
+			"  x0 = 77\n"
+			"  draw = 4, 0\n"
+			"endif\n"
+			"post x0 = $saved_x0\n"
+			"[PresetDummy]\n"
+			"[CustomShaderDeferredPresetEl]\n"
+			"vs = pr34_vs.hlsl\n"
+			"ps = pr34_ps.hlsl\n"
+			"x0 = 55\n"
+			"preset = PresetDummy\n"
+			"draw = 4, 0\n"
+			"post x0 = 0\n"
+			"[TextureOverrideCondElement]\n"
+			"hash = %08x\n"
+			"match_indexed_draw = 1\n"
+			"match_first_index = 0\n"
+			"match_index_count = 6\n"
+			"run = CustomShaderCondElement\n",
+			hAlias, hEqTrap, hCopy, hSave, hCustomEl);
+		const auto iniPath = dir / L"pr34_audit.ini";
+		WriteH8TextFile(iniPath, iniBuf);
+		LoadH8Ini(iniPath, "PR34 load audit ini");
+
+		// Preload ResourceIb1 & ResourceIb2 so their GPU VAs are known
+		const auto ib1Loaded = EnsureLoadedResourceForPreSkin(device, L"ResourceIb1");
+		const auto ib2Loaded = EnsureLoadedResourceForPreSkin(device, L"ResourceIb2");
+		H8Require(ib1Loaded && ib1Loaded->resource && ib2Loaded && ib2Loaded->resource,
+			"PR34 preload ResourceIb1 and ResourceIb2");
+		const D3D12_GPU_VIRTUAL_ADDRESS ib1Va = ib1Loaded->resource->GetGPUVirtualAddress();
+		const D3D12_GPU_VIRTUAL_ADDRESS ib2Va = ib2Loaded->resource->GetGPUVirtualAddress();
+		H8Require(ib1Va != 0 && ib2Va != 0 && ib1Va != ib2Va, "PR34 ib1Va != ib2Va");
+
+		D3D12_DESCRIPTOR_HEAP_DESC heapDesc{};
+		heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+		heapDesc.NumDescriptors = 4;
+		heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+		ComPtr<ID3D12DescriptorHeap> srvHeap;
+		H8CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&srvHeap)), "PR34 create SRV heap");
+		const UINT inc = ctx.wrappedDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+		auto gameTex = CreateH8Texture2D(ctx.wrappedDevice.Get(), 4, 4, DXGI_FORMAT_R8G8B8A8_UNORM,
+			D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+		for (UINT s = 0; s < 4; ++s) {
+			D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
+			sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+			sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+			sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+			sd.Texture2D.MipLevels = 1;
+			ctx.wrappedDevice->CreateShaderResourceView(gameTex.Get(), &sd,
+				{ srvHeap->GetCPUDescriptorHandleForHeapStart().ptr + SIZE_T(s) * inc });
+		}
+
+		ctx.Reset();
+		ID3D12DescriptorHeap *heaps[] = { srvHeap.Get() };
+		ctx.list->SetDescriptorHeaps(1, heaps);
+		ctx.list->SetGraphicsRootSignature(rootSig.Get());
+		ctx.list->SetPipelineState(pso.Get());
+		ctx.list->SetGraphicsRootDescriptorTable(0, srvHeap->GetGPUDescriptorHandleForHeapStart());
+		auto *nativeCl = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(ctx.list.Get()));
+		auto *runtime = DX12CommandListRuntime::GetStatePtrFast(nativeCl);
+		H8Require(runtime != nullptr, "PR34 runtime state exists");
+		const auto drawCall = DX12IaDrawInvocation::ForDrawIndexedInstanced(6, 1, 0, 0, 0).Parameters();
+
+		// 3A: Self-read-then-write buffer alias (`ib = ResourceCurIb; ResourceCurIb = ref ResourceIb2`)
+		gResourceAliases.Add(L"ResourceCurIb", L"ResourceIb1");
+		ctx.list->IASetIndexBuffer(&ibAliasView);
+		DX12ModIaReplacement *outAlias1 = nullptr;
+		H8Require(DX12ModPrepareIndependentIndexedDraw(nativeCl, *runtime, drawCall, outAlias1) &&
+			outAlias1 && outAlias1->hasIndexBuffer && outAlias1->indexBuffer.BufferLocation == ib1Va,
+			"PR34-3A Draw 1 binds initial ResourceIb1 via ResourceCurIb");
+		DX12ModReleaseIndependentDrawTransientRefs();
+		H8Require(gResourceAliases.Resolve(L"ResourceCurIb") == L"ResourceIb2",
+			"PR34-3A Draw 1 updated ResourceCurIb -> ResourceIb2");
+
+		DX12ModIaReplacement *outAlias2 = nullptr;
+		H8Require(DX12ModPrepareIndependentIndexedDraw(nativeCl, *runtime, drawCall, outAlias2) &&
+			outAlias2 && outAlias2->hasIndexBuffer && outAlias2->indexBuffer.BufferLocation == ib2Va,
+			"PR34-3A Draw 2 MUST NOT hit stale Draw 1 entry; must bind updated ResourceIb2");
+		DX12ModReleaseIndependentDrawTransientRefs();
+
+		const UINT64 hitsBeforeAlias3 = DX12PerfDiag::indepCacheHits.load(std::memory_order_relaxed);
+		DX12ModIaReplacement *outAlias3 = nullptr;
+		H8Require(DX12ModPrepareIndependentIndexedDraw(nativeCl, *runtime, drawCall, outAlias3) &&
+			outAlias3 && outAlias3->hasIndexBuffer && outAlias3->indexBuffer.BufferLocation == ib2Va,
+			"PR34-3A Draw 3 steady-state binds ResourceIb2");
+		H8Require(DX12PerfDiag::indepCacheHits.load(std::memory_order_relaxed) == hitsBeforeAlias3 + 1,
+			"PR34-3A Draw 3 hits IndependentDrawCache in steady state");
+		DX12ModReleaseIndependentDrawTransientRefs();
+
+		// 3B: `ps-t0 == null` MUST block IndependentDrawCache (only `===` / `!==` is nullness-only);
+		//     also test precedence traps via ScanIndependentCacheExpr directly.
+		ctx.list->IASetIndexBuffer(&ibEqTrapView);
+		const UINT64 hitsBeforeEq = DX12PerfDiag::indepCacheHits.load(std::memory_order_relaxed);
+		DX12ModIaReplacement *outEq1 = nullptr, *outEq2 = nullptr;
+		H8Require(DX12ModPrepareIndependentIndexedDraw(nativeCl, *runtime, drawCall, outEq1), "PR34-3B EqTrap draw 1");
+		DX12ModReleaseIndependentDrawTransientRefs();
+		H8Require(DX12ModPrepareIndependentIndexedDraw(nativeCl, *runtime, drawCall, outEq2), "PR34-3B EqTrap draw 2");
+		DX12ModReleaseIndependentDrawTransientRefs();
+		H8Require(DX12PerfDiag::indepCacheHits.load(std::memory_order_relaxed) == hitsBeforeEq,
+			"PR34-3B `ps-t0 == null` must NOT cache (only strict `===`/`!==` is nullness-only)");
+
+		{
+			DX12IaHashState ia{};
+			DX12ModIaReplacement rep{};
+			auto checkScanBlocked = [&](const wchar_t *expr, bool expectBlocked, const char *label) {
+				DX12CommandListExecutor exec(device, nativeCl, ia, drawCall, &rep);
+				exec.EnableIndependentCacheDepRecording();
+				exec.ScanIndependentCacheExpr(expr, L"");
+				H8Require(exec.IndependentCacheBlocked() == expectBlocked, label);
+			};
+			checkScanBlocked(L"ps-t0 === null", false, "PR34-3B `ps-t0 === null` allowed");
+			checkScanBlocked(L"oD !== null && ps-t1 === null", false, "PR34-3B `oD !== null && ps-t1 === null` allowed");
+			checkScanBlocked(L"ps-t0 == null", true, "PR34-3B `ps-t0 == null` blocked");
+			checkScanBlocked(L"oD != null", true, "PR34-3B `oD != null` blocked");
+			checkScanBlocked(L"ps-t0 === null + 1", true, "PR34-3B `ps-t0 === null + 1` precedence trap blocked");
+			checkScanBlocked(L"!ps-t0 === null", true, "PR34-3B `!ps-t0 === null` unary precedence trap blocked");
+			checkScanBlocked(L"!time != $hb", true, "PR34-3B `!time != $hb` unary precedence trap blocked");
+			{
+				DX12CommandListExecutor exec(device, nativeCl, ia, drawCall, &rep);
+				exec.EnableIndependentCacheDepRecording();
+				exec.ScanIndependentCacheExpr(L"!$cmp_a == $cmp_b", L"");
+				H8Require(!exec.IndependentCacheBlocked() &&
+					exec.GetIndependentCacheDeps().readGlobalCompares.empty() &&
+					exec.GetIndependentCacheDeps().readGlobals.size() == 2,
+					"PR34-3B `!$cmp_a == $cmp_b` avoids unsafe GlobalCompare and falls back to exact readGlobals");
+			}
+			checkScanBlocked(L"!(time != $hb)", false, "PR34-3B `!(time != $hb)` parenthesized negation allowed");
+		}
+
+		// 3C: `$hb = time`, `$dst = $src` copy replay (float32), `$cmp_a === $cmp_b` (+0.0 vs -0.0 strict bit compare),
+		//     and 4 variants coexisting in 8-way bucket without eviction.
+		ctx.list->IASetIndexBuffer(&ibCopyView);
+		MigotoCommandVmUtils::frameTiming.store({ 12.5f, 0.016f }, std::memory_order_relaxed);
+		MigotoCommandVmUtils::SetGlobal(L"$src", 123.5);
+		MigotoCommandVmUtils::SetGlobal(L"$dst", 0.0);
+		MigotoCommandVmUtils::SetGlobal(L"$hb", 0.0);
+		MigotoCommandVmUtils::SetGlobal(L"$cmp_a", 0.0);
+		MigotoCommandVmUtils::SetGlobal(L"$cmp_b", 0.0);
+		MigotoCommandVmUtils::SetGlobal(L"$mode", 0.0);
+		DX12ModIaReplacement *outC1 = nullptr;
+		H8Require(DX12ModPrepareIndependentIndexedDraw(nativeCl, *runtime, drawCall, outC1), "PR34-3C cold run");
+		DX12ModReleaseIndependentDrawTransientRefs();
+		auto readG = [](const wchar_t *name) {
+			MigotoCommandVmUtils::State s;
+			return s.Evaluate(name);
+		};
+		H8Require(readG(L"$hb") == 12.5 && readG(L"$dst") == 123.5 && readG(L"$cmp_res") == 1.0,
+			"PR34-3C cold run sets $hb=12.5, $dst=123.5, $cmp_res=1");
+
+		// Advance time and change $src while keeping $cmp_a === $cmp_b -> MUST HIT cache and replay both!
+		MigotoCommandVmUtils::frameTiming.store({ 25.0f, 0.016f }, std::memory_order_relaxed);
+		MigotoCommandVmUtils::SetGlobal(L"$src", 456.25);
+		MigotoCommandVmUtils::SetGlobal(L"$dst", 0.0);
+		MigotoCommandVmUtils::SetGlobal(L"$hb", 0.0);
+		const UINT64 hitsBeforeC2 = DX12PerfDiag::indepCacheHits.load(std::memory_order_relaxed);
+		DX12ModIaReplacement *outC2 = nullptr;
+		H8Require(DX12ModPrepareIndependentIndexedDraw(nativeCl, *runtime, drawCall, outC2), "PR34-3C hit run");
+		DX12ModReleaseIndependentDrawTransientRefs();
+		H8Require(DX12PerfDiag::indepCacheHits.load(std::memory_order_relaxed) == hitsBeforeC2 + 1,
+			"PR34-3C cache hit on time/$src update");
+		H8Require(readG(L"$hb") == 25.0 && readG(L"$dst") == 456.25,
+			"PR34-3C cache hit replayed $hb=25.0 and $dst=456.25");
+
+		// Flip $cmp_b to -0.0: `+0.0f === -0.0f` is FALSE (strict bit compare), so cache MUST miss and set $cmp_res = 2!
+		MigotoCommandVmUtils::SetGlobal(L"$cmp_b", -0.0);
+		DX12ModIaReplacement *outC3 = nullptr;
+		H8Require(DX12ModPrepareIndependentIndexedDraw(nativeCl, *runtime, drawCall, outC3), "PR34-3C strict -0.0 run");
+		DX12ModReleaseIndependentDrawTransientRefs();
+		H8Require(readG(L"$cmp_res") == 2.0,
+			"PR34-3C `+0.0 === -0.0` misses cache and evaluates false ($cmp_res=2)");
+
+		// Populate 4 `$mode` variants (0..3) and verify all 4 hit cleanly in 8-way bucket.
+		MigotoCommandVmUtils::SetGlobal(L"$cmp_b", 0.0);
+		for (int m = 0; m < 4; ++m) {
+			MigotoCommandVmUtils::SetGlobal(L"$mode", static_cast<double>(m));
+			DX12ModIaReplacement *outM = nullptr;
+			H8Require(DX12ModPrepareIndependentIndexedDraw(nativeCl, *runtime, drawCall, outM), "PR34-3C warm variant");
+			DX12ModReleaseIndependentDrawTransientRefs();
+		}
+		const UINT64 hitsBefore8Way = DX12PerfDiag::indepCacheHits.load(std::memory_order_relaxed);
+		for (int m = 0; m < 4; ++m) {
+			MigotoCommandVmUtils::SetGlobal(L"$mode", static_cast<double>(m));
+			DX12ModIaReplacement *outM = nullptr;
+			H8Require(DX12ModPrepareIndependentIndexedDraw(nativeCl, *runtime, drawCall, outM), "PR34-3C hit variant");
+			DX12ModReleaseIndependentDrawTransientRefs();
+		}
+		H8Require(DX12PerfDiag::indepCacheHits.load(std::memory_order_relaxed) == hitsBefore8Way + 4,
+			"PR34-3C all 4 variants hit 8-way IndependentDrawCache");
+
+		// 3D: DrawLocalSavedCallerSrv cacheable save/restore, unclosed flush, and static DDS clear guard.
+		ctx.list->IASetIndexBuffer(&ibSaveView);
+		MigotoCommandVmUtils::SetGlobal(L"$save_mode", 0.0);
+		DX12ModIaReplacement *outS1 = nullptr, *outS2 = nullptr;
+		H8Require(DX12ModPrepareIndependentIndexedDraw(nativeCl, *runtime, drawCall, outS1), "PR34-3D save/restore cold");
+		DX12ModReleaseIndependentDrawTransientRefs();
+		const UINT64 hitsBeforeS2 = DX12PerfDiag::indepCacheHits.load(std::memory_order_relaxed);
+		H8Require(DX12ModPrepareIndependentIndexedDraw(nativeCl, *runtime, drawCall, outS2), "PR34-3D save/restore hit");
+		DX12ModReleaseIndependentDrawTransientRefs();
+		H8Require(DX12PerfDiag::indepCacheHits.load(std::memory_order_relaxed) == hitsBeforeS2 + 1,
+			"PR34-3D placeholder DrawLocalSavedCallerSrv caches and hits");
+
+		// Unclosed `ResourceUnclosedSrv = ref ps-t0` must flush into gLoadedResources and block caching.
+		MigotoCommandVmUtils::SetGlobal(L"$save_mode", 1.0);
+		DX12ModIaReplacement *outSUnclosed = nullptr;
+		H8Require(DX12ModPrepareIndependentIndexedDraw(nativeCl, *runtime, drawCall, outSUnclosed), "PR34-3D unclosed save");
+		DX12ModReleaseIndependentDrawTransientRefs();
+		{
+			std::shared_ptr<const DX12TextureView> savedView;
+			H8Require(DX12DrawTextureCaptureUtils::ReadNamedView(device, nativeCl, nullptr, L"ResourceUnclosedSrv", savedView) ==
+				DX12NamedTextureResult::Resolved && savedView && savedView->resource,
+				"PR34-3D unclosed ResourceUnclosedSrv flushed to gLoadedResources");
+		}
+
+		// Declared static DDS `ResourceStaticTex` must NOT use DrawLocalSavedCallerSrv shortcut:
+		// `ResourceStaticTex = null` must actually clear it to `null`!
+		MigotoCommandVmUtils::SetGlobal(L"$save_mode", 2.0);
+		DX12ModIaReplacement *outSStatic = nullptr;
+		H8Require(DX12ModPrepareIndependentIndexedDraw(nativeCl, *runtime, drawCall, outSStatic), "PR34-3D static DDS guard");
+		DX12ModReleaseIndependentDrawTransientRefs();
+		H8Require(gResourceAliases.Resolve(L"ResourceStaticTex") == L"null",
+			"PR34-3D declared static DDS ResourceStaticTex cleared to null rather than elided");
+
+		// 3E: RunRegisteredCustomShaderElement:
+		//     (1) conditional 0-draw custom element MUST block IndependentDrawCache;
+		//     (2) `local $saved_x0 = x0; x0 = 77; draw = 4, 0; post x0 = $saved_x0` preserves $saved_x0 into post!
+		ctx.list->IASetIndexBuffer(&ibCustomElView);
+		MigotoCommandVmUtils::SetGlobal(L"x0", 12.5);
+		MigotoCommandVmUtils::SetGlobal(L"$show_el", 0.0);
+		DX12ModIaReplacement *outEl0 = nullptr;
+		bool noEff0 = false;
+		(void)DX12ModPrepareIndependentIndexedDraw(nativeCl, *runtime, drawCall, outEl0, &noEff0);
+		DX12ModReleaseIndependentDrawTransientRefs();
+		H8Require(readG(L"x0") == 12.5, "PR34-3E 0-draw custom element preserves x0 = 12.5 via post local restore");
+
+		MigotoCommandVmUtils::SetGlobal(L"$show_el", 1.0);
+		DX12ModIaReplacement *outEl1 = nullptr;
+		H8Require(DX12ModPrepareIndependentIndexedDraw(nativeCl, *runtime, drawCall, outEl1) &&
+			outEl1 && outEl1->customElementRecords.size() == 1,
+			"PR34-3E flipping $show_el = 1 runs custom element (0-draw call did not poison IndependentDrawCache)");
+		H8Require(!outEl1->customElementRecords[0].iniParams.empty() &&
+			outEl1->customElementRecords[0].iniParams[0] == 77.0f,
+			"PR34-3E custom element captured x0 = 77 at draw");
+		H8Require(readG(L"x0") == 12.5,
+			"PR34-3E post phase restored x0 = 12.5 from pre local $saved_x0 (not clobbered to 0)");
+		DX12ModReleaseIndependentDrawTransientRefs();
+
+		// 3F: PrepareDeferredPresetDraw snapshots IniParams BEFORE `post x0 = 0` runs!
+		{
+			MigotoCommandVmUtils::SetGlobal(L"x0", 9.0);
+			DX12IaHashState ia{};
+			DX12ModIaReplacement rep{};
+			DX12CommandListExecutor exec(device, nativeCl, ia, drawCall, &rep);
+			const auto snap = CommandExecutionRuntimeSnapshotTlsRef();
+			H8Require(snap != nullptr, "PR34-3F runtime snapshot exists");
+			const auto it = snap->commandLists.find(L"CustomShaderDeferredPresetEl");
+			H8Require(it != snap->commandLists.end() && it->second, "PR34-3F CustomShaderDeferredPresetEl present");
+			exec.RunCommandList(*it->second, 0, true, nullptr);
+			H8Require(rep.customElementRecords.size() == 1, "PR34-3F deferred preset custom element recorded");
+			H8Require(!rep.customElementRecords[0].iniParams.empty() &&
+				rep.customElementRecords[0].iniParams[0] == 55.0f,
+				"PR34-3F PrepareDeferredPresetDraw captured x0 = 55 before post x0 = 0");
+			H8Require(readG(L"x0") == 0.0, "PR34-3F post x0 = 0 applied after draw snapshot");
+		}
+
+		H8CheckHr(ctx.list->Close(), "PR34 close list");
+		ctx.WaitIdle();
+		DX12StageGates::requested.store(prevGateReq, std::memory_order_relaxed);
+		DX12StageGates::effective.store(prevGateEff, std::memory_order_relaxed);
+	}
+
+	// 4. VRAM eviction: low-FPS wall-clock eviction (120 presents < 300 + 301s elapsed)
+	//    must retire BOTH the file texture and any <captured> alias referencing it.
+	{
+		const UINT64 gen = DX12ModGetReloadGenerationFast();
+		std::shared_ptr<const DX12TextureView> pinnedView;
+		H8Require(DX12DdsTextureLoadUtils::EnsureResidentTexture(device, L"ResourceTex1", false, &pinnedView) &&
+			pinnedView && pinnedView->resource, "PR34-4 load ResourceTex1");
+		H8Require(DX12DrawTextureCaptureUtils::Save(L"ResourcePr34LowFpsAlias", pinnedView, gen, 0),
+			"PR34-4 save <captured> alias to ResourceTex1");
+		pinnedView.reset();
+
+		// First check (120 presents) establishes baseline wall-clock timestamp in gEvictLastActiveState.
+		for (int i = 0; i < 120; ++i)
+			DX12RuntimeState::presentCount.fetch_add(1, std::memory_order_relaxed);
+		RetireExpiredLoadedResources();
+		// Advance another 120 presents (total 240 < 300 critical frame threshold) + 301s wall clock (> 5 min normal idle).
+		for (int i = 0; i < 120; ++i)
+			DX12RuntimeState::presentCount.fetch_add(1, std::memory_order_relaxed);
+		DX12AdvanceVramEvictTestClockMs(301000ull);
+		RetireExpiredLoadedResources();
+		{
+			AcquireSRWLockShared(&gModLock);
+			const bool texAlive = gLoadedResources.find(L"ResourceTex1") != gLoadedResources.end();
+			const bool aliasAlive = gLoadedResources.find(L"ResourcePr34LowFpsAlias") != gLoadedResources.end();
+			ReleaseSRWLockShared(&gModLock);
+			H8Require(!texAlive && !aliasAlive,
+				"PR34-4 low-FPS wall-clock eviction retires both ResourceTex1 and <captured> alias");
+		}
+	}
+
+	ctx.DumpDebugMessages();
+	H8Require(ctx.debugErrorCount == 0, "PR34 WARP regression test had 0 D3D12 Debug Layer errors");
+
+	const auto emptyIni = dir / L"empty.ini";
+	WriteH8TextFile(emptyIni, "[Constants]\n");
+	LoadH8Ini(emptyIni, "PR34 reload empty ini");
+	DX12HotPathState::Update();
+	std::filesystem::remove_all(dir, ec);
+	std::printf("PASS parity-pr34-indep-cache-parser-and-audit-fixes\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH8AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
 {
+	if (argc == 2 && std::strcmp(argv[1], "--pr34-indep-cache-parser-and-audit-fixes") == 0) {
+		TestPr34IndepCacheParserAndAuditFixes(factory, device);
+		return true;
+	}
 	if (argc == 2 && std::strcmp(argv[1], "--pr33-cbv-snapshot-and-preskin-suppress") == 0) {
 		TestPr33CbvSnapshotAndPreSkinSuppress(factory, device);
 		return true;

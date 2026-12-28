@@ -2160,7 +2160,8 @@ public:
 					}
 					if (name.front() != L'$') {
 						const std::wstring lowerBare = MigotoIniCommandListUtils::ToLower(name);
-						bool isIb, isVb, isStageSlot, isResource, isOutputOrSpecial, isCbv, isUav, isSrv;
+						bool isIb = false, isVb = false, isStageSlot = false, isResource = false,
+							isOutputOrSpecial = false, isCbv = false, isUav = false, isSrv = false;
 						uint32_t bareSlot = 0;
 						SrvStage bareStage = SrvStage::Unknown;
 						if ((!dynSlot && lowerBare == L"null") ||
@@ -3124,6 +3125,7 @@ public:
 
 	static const std::wstring &NamespacedVariableTls(std::wstring_view name, std::wstring_view iniNamespace)
 	{
+		static thread_local bool tlsNsInit = false;
 		static thread_local std::wstring tlsNsRaw;
 		static thread_local std::wstring tlsNsPrefix;
 		static thread_local std::wstring tlsQualified;
@@ -3131,7 +3133,12 @@ public:
 			tlsQualified.clear();
 			return tlsQualified;
 		}
-		if (tlsNsRaw != iniNamespace) {
+		if (iniNamespace.empty()) {
+			tlsQualified = ToLowerFast(name);
+			return tlsQualified;
+		}
+		if (!tlsNsInit || tlsNsRaw != iniNamespace) {
+			tlsNsInit = true;
 			tlsNsRaw.assign(iniNamespace.data(), iniNamespace.size());
 			tlsNsPrefix.clear();
 			tlsNsPrefix.reserve(3 + iniNamespace.size());
@@ -3164,9 +3171,9 @@ public:
 			: (key[0] == L'$' ? key.substr(1) : key);
 		std::uint64_t h = 14695981039346656037ull;
 		for (wchar_t c : tail) {
-			const std::uint32_t lc = (c >= L'A' && c <= L'Z')
-				? static_cast<std::uint32_t>(c + (L'a' - L'A'))
-				: static_cast<std::uint32_t>(c);
+			const std::uint32_t lc = (c < 128)
+				? static_cast<std::uint32_t>((c >= L'A' && c <= L'Z') ? (c + (L'a' - L'A')) : c)
+				: static_cast<std::uint32_t>(std::towlower(c));
 			h ^= lc;
 			h *= 1099511628211ull;
 		}

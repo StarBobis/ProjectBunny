@@ -95,6 +95,7 @@ class PhasedBranchLocals {
 		// Post can enter an arm skipped by pre. Its uninitialised local must
 		// still shadow a same-named global without running the initializer.
 		auto &value = vm.localScopes.back()[action.key];
+		vm.InvalidateLocalScopeBloom(vm.localScopes.size() - 1);
 		const auto index = action.branchLocalSlot - 1;
 		if (index < slots.size() && slots[index].values) {
 			const auto &locals = *slots[index].values;
@@ -417,8 +418,10 @@ public:
 	~CpuListCallScope()
 	{
 		// An abort may skip declarations whose values a later post still needs.
-		if (pending && !pending->empty())
+		if (pending && !pending->empty()) {
 			body.vm.localScopes[section].merge(*pending);
+			body.vm.InvalidateLocalScopeBloom(section);
+		}
 		body.running = false;
 	}
 
@@ -441,8 +444,10 @@ public:
 		auto name = MigotoCommandVmUtils::ExtractVariableName(action.key);
 		if (!action.iniNamespace.empty())
 			name = migoto::NamespacedVariable(name, action.iniNamespace);
-		if (auto node = pending->extract(name))
+		if (auto node = pending->extract(name)) {
 			body.vm.localScopes[section].insert(std::move(node));
+			body.vm.InvalidateLocalScopeBloom(section);
+		}
 	}
 
 private:

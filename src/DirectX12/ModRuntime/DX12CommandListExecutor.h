@@ -907,6 +907,7 @@ public:
 
 	~DX12CommandListExecutor()
 	{
+		FlushAllSavedCallerSrvSlots();
 		mScratch->Reset();
 		if (mScratchPooled)
 			--ScratchDepth;
@@ -986,7 +987,7 @@ public:
 			unsigned iniParamOffset = UINT_MAX;
 			float value = 0.0f;
 		};
-		enum class TimeCmpOp : uint8_t { Eq = 0, Ne = 1, Lt = 2, Le = 3, Gt = 4, Ge = 5 };
+		enum class TimeCmpOp : uint8_t { Eq = 0, Ne = 1, Lt = 2, Le = 3, Gt = 4, Ge = 5, StrictEq = 6, StrictNe = 7 };
 		struct TimeGlobalCompare {
 			size_t slot = 0;
 			TimeCmpOp op = TimeCmpOp::Ne;
@@ -1295,13 +1296,17 @@ public:
 	static bool EvalTimeCompare(double t, double g, IndependentCacheDeps::TimeCmpOp op) noexcept
 	{
 		using Op = IndependentCacheDeps::TimeCmpOp;
+		const float lf = static_cast<float>(t);
+		const float rf = static_cast<float>(g);
 		switch (op) {
-		case Op::Eq: return t == g;
-		case Op::Ne: return t != g;
-		case Op::Lt: return t < g;
-		case Op::Le: return t <= g;
-		case Op::Gt: return t > g;
-		case Op::Ge: return t >= g;
+		case Op::Eq: return lf == rf;
+		case Op::Ne: return lf != rf;
+		case Op::StrictEq: return migoto::EqualFloatBits(lf, rf);
+		case Op::StrictNe: return !migoto::EqualFloatBits(lf, rf);
+		case Op::Lt: return lf < rf;
+		case Op::Le: return lf <= rf;
+		case Op::Gt: return lf > rf;
+		case Op::Ge: return lf >= rf;
 		}
 		return false;
 	}
@@ -1452,16 +1457,11 @@ public:
 			while (i < n && (expr[i] == L' ' || expr[i] == L'\t' || expr[i] == L'\r' || expr[i] == L'\n'))
 				++i;
 		};
-		auto consumeEqOp = [&]() -> bool {
+		auto consumeStrictEqOp = [&]() -> bool {
 			skipWs();
 			if (i + 3 <= n && ((expr[i] == L'=' && expr[i + 1] == L'=' && expr[i + 2] == L'=') ||
 				(expr[i] == L'!' && expr[i + 1] == L'=' && expr[i + 2] == L'='))) {
 				i += 3;
-				return true;
-			}
-			if (i + 2 <= n && ((expr[i] == L'=' && expr[i + 1] == L'=') ||
-				(expr[i] == L'!' && expr[i + 1] == L'='))) {
-				i += 2;
 				return true;
 			}
 			return false;
@@ -1504,7 +1504,8 @@ public:
 			if (p == 0)
 				return true;
 			const wchar_t prev = expr[p - 1];
-			return prev == L'(' || prev == L'&' || prev == L'|' || prev == L'!' || prev == L',';
+			// Unary '!' binds tighter than relational/equality operators (!a == b parses as (!a) == b).
+			return prev == L'(' || prev == L'&' || prev == L'|' || prev == L'^' || prev == L',';
 		};
 		auto isSafeTimeCmpBoundaryAfter = [&](size_t pos) -> bool {
 			while (pos < n && (expr[pos] == L' ' || expr[pos] == L'\t' || expr[pos] == L'\r' || expr[pos] == L'\n'))
@@ -1512,7 +1513,7 @@ public:
 			if (pos >= n)
 				return true;
 			const wchar_t next = expr[pos];
-			return next == L')' || next == L'&' || next == L'|' || next == L',';
+			return next == L')' || next == L'&' || next == L'|' || next == L'^' || next == L',';
 		};
 		auto consumeCmpOpAt = [&](size_t &pos, IndependentCacheDeps::TimeCmpOp &outOp) -> bool {
 			using Op = IndependentCacheDeps::TimeCmpOp;
@@ -1520,10 +1521,10 @@ public:
 				++pos;
 			if (pos + 3 <= n) {
 				if (expr[pos] == L'=' && expr[pos + 1] == L'=' && expr[pos + 2] == L'=') {
-					outOp = Op::Eq; pos += 3; return true;
+					outOp = Op::StrictEq; pos += 3; return true;
 				}
 				if (expr[pos] == L'!' && expr[pos + 1] == L'=' && expr[pos + 2] == L'=') {
-					outOp = Op::Ne; pos += 3; return true;
+					outOp = Op::StrictNe; pos += 3; return true;
 				}
 			}
 			if (pos + 2 <= n) {
@@ -1708,7 +1709,8 @@ public:
 							mIndependentCacheDeps.readOutputMetadata = true;
 							continue;
 						}
-						if (consumeEqOp() && consumeNullIdent()) {
+						if (isSafeTimeCmpBoundaryBefore(start) && consumeStrictEqOp() && consumeNullIdent() &&
+							isSafeTimeCmpBoundaryAfter(i)) {
 							mIndependentCacheDeps.readOutputMetadata = true;
 							sawNullIdentity = true;
 							continue;
@@ -1718,7 +1720,7 @@ public:
 					}
 				}
 				if (MigotoCommandVmUtils::EqualsAsciiI(ident, L"null")) {
-					if (consumeEqOp()) {
+					if (isSafeTimeCmpBoundaryBefore(start) && consumeStrictEqOp()) {
 						skipWs();
 						const size_t rStart = i;
 						while (i < n && (isAlnumFast(expr[i]) || expr[i] == L'_'))
@@ -1726,7 +1728,7 @@ public:
 						const std::wstring_view rIdent = expr.substr(rStart, i - rStart);
 						if (rIdent.size() == 2 && MigotoCommandVmUtils::LowerAsciiFast(rIdent[0]) == L'o') {
 							const wchar_t o1 = MigotoCommandVmUtils::LowerAsciiFast(rIdent[1]);
-							if (o1 == L'd' || (o1 >= L'0' && o1 <= L'7')) {
+							if ((o1 == L'd' || (o1 >= L'0' && o1 <= L'7')) && isSafeTimeCmpBoundaryAfter(i)) {
 								mIndependentCacheDeps.readOutputMetadata = true;
 								sawNullIdentity = true;
 								continue;
@@ -1740,7 +1742,7 @@ public:
 								const size_t dStart = i;
 								while (i < n && isDigitFast(expr[i]))
 									++i;
-								if (i > dStart) {
+								if (i > dStart && isSafeTimeCmpBoundaryAfter(i)) {
 									sawNullIdentity = true;
 									continue;
 								}
@@ -1793,7 +1795,8 @@ public:
 							}
 							continue;
 						}
-						if (consumeEqOp() && consumeNullIdent()) {
+						if (isSafeTimeCmpBoundaryBefore(start) && consumeStrictEqOp() && consumeNullIdent() &&
+							isSafeTimeCmpBoundaryAfter(i)) {
 							sawNullIdentity = true;
 							continue;
 						}
@@ -5172,6 +5175,8 @@ public:
 		}
 		if (!specPtr || !specPtr->IsComputeOnly())
 			return false;
+		if (!mSavedCallerSrvSlots.empty())
+			FlushAllSavedCallerSrvSlots();
 		BlockIndependentCache();
 		mVm.computeDispatchSucceeded = false;
 		const auto generation = DX12ModGetReloadGenerationFast();
@@ -6222,6 +6227,8 @@ public:
 	float ReadHammingDistance(std::wstring_view targetName, std::wstring_view iniNamespace,
 		std::wstring_view argName) const
 	{
+		if (!mSavedCallerSrvSlots.empty())
+			const_cast<DX12CommandListExecutor *>(this)->FlushAllSavedCallerSrvSlots();
 		if (targetName.empty())
 			return ResourcePropertyResult::RESOURCE_NOT_FOUND;
 		wchar_t stackLower[64];
@@ -6485,6 +6492,8 @@ public:
 	{
 		if (!action.textureMatch || !mDevice || !mCommandList || !mReplacement)
 			return;
+		if (!mSavedCallerSrvSlots.empty())
+			FlushAllSavedCallerSrvSlots();
 		observedDynamicCommandState = true;
 		BlockIndependentCache();
 		const auto &tm = *action.textureMatch;
@@ -6913,6 +6922,7 @@ public:
 		const std::shared_ptr<const DX12TextureView> &view, bool unlessNull);
 
 	static bool HasAliasOrTextureView(const std::wstring &name);
+	bool CanUseDrawLocalSavedCallerSrv(const std::wstring &name) const;
 	static bool AssignNamedReference(const Bunny::CommandListAction &action, ID3D12Device *device = nullptr,
 		ID3D12GraphicsCommandList *list = nullptr, DX12CustomComputeSession *session = nullptr,
 		std::optional<UINT64> generation = {}, Bunny::ResourceCopyAdmission *admission = nullptr,
@@ -7052,7 +7062,7 @@ public:
 						texSrc->target.kind == Bunny::CommandListTargetKind::ShaderResource &&
 						Bunny::IsGraphicsShaderStage(texSrc->target.stage) &&
 						!texSrc->target.IsDynamicSlot() && !texSrc->target.IsRange() &&
-						!HasAliasOrTextureView(action.resource)) {
+						CanUseDrawLocalSavedCallerSrv(action.resource)) {
 						if (HasInDrawGraphicsSrvOverride(texSrc->target)) {
 							DrawLocalSavedCallerSrv entry{};
 							entry.originalName = action.resource;
@@ -7060,7 +7070,7 @@ public:
 							entry.hadInDrawOverride = true;
 							if (mOrderedGraphicsSrvPatches) {
 								for (const auto &p : *mOrderedGraphicsSrvPatches) {
-									if (OrderedPatchMatches(p, texSrc->target)) {
+									if (OrderedPatchMatchesStageSlot(p, texSrc->target)) {
 										entry.savedPatches.push_back(p);
 										if (!entry.savedView && p.textureView && p.textureView->resource)
 											entry.savedView = p.textureView;
@@ -7114,7 +7124,7 @@ public:
 			}
 		}
 		if (!mSavedCallerSrvSlots.empty()) {
-			EraseSavedCallerSrvSlot(MigotoCommandVmUtils::ToLowerFast(action.resource));
+			FlushAllSavedCallerSrvSlots();
 		}
 		BlockIndependentCache(__LINE__, action.resource + L"=" + action.value);
 		if (sample) {
@@ -8253,6 +8263,9 @@ public:
 		}
 		bool recorded = false;
 		if (mReplacement && spec) {
+			if (!mSavedCallerSrvSlots.empty())
+				FlushAllSavedCallerSrvSlots();
+			BlockIndependentCache();
 			if (mGameShaderOverrides) {
 				observedDynamicCommandState = true;
 				if (spec->gameDrawBody) {
@@ -8325,7 +8338,7 @@ public:
 				record.textureSlots = std::move(activeSlots);
 				if (!PrepareDeferredPresetDraw(*spec->deferredPresetBody, record))
 					return true;
-				if (spec->iniParamsRegister >= 0 || spec->cacheOnIniParams)
+				if ((spec->iniParamsRegister >= 0 || spec->cacheOnIniParams) && record.iniParams.empty())
 					record.iniParams = SnapshotDx12ElementIniParams();
 				mReplacement->AddCustomElementRecord(record);
 				recorded = true;
@@ -8337,59 +8350,57 @@ public:
 							Bunny::IsAutomaticDraw(action.kind);
 					});
 				bool aborted = false;
-				{
-					CommandVmRunScope vmScope(&mVm, false, mReloadGeneration);
-					for (const Bunny::CommandListAction &action : commandList.actions) {
-						if (action.phase == Bunny::CommandListActionPhase::PostOnly)
-							continue;
-						if (ApplyVmAction(action, false, false))
-							continue;
-						if (!mVm.Active())
-							continue;
-						if (action.kind == Bunny::CommandListActionKind::HandlingAbort) {
-							aborted = true;
-							break;
-						}
-						if (action.kind == Bunny::CommandListActionKind::SetShaderResource &&
-						    action.target.stage == Bunny::CommandListShaderStage::Pixel) {
-							setSlot(action.target.slot, action.resource, false, action.preserveSrvOnNull);
-							continue;
-						}
-						if (Bunny::IsAutomaticDraw(action.kind) ||
-						    action.kind == Bunny::CommandListActionKind::DrawIndexed)
-							return true;
-						if (action.kind == Bunny::CommandListActionKind::Draw &&
-						    action.argCount >= 2) {
-							DX12ModIaReplacement::DrawCall draw;
-							if (!ResolveDraw(action, draw))
-								return true;
-							DX12ModIaReplacement::CustomElementRecord drawRecord;
-							drawRecord.generation = DX12ModGetReloadGenerationFast();
-							drawRecord.spec = *spec;
-							drawRecord.textureSlots = activeSlots;
-							drawRecord.drawCount = draw.count;
-							drawRecord.drawStart = draw.start;
-							drawRecord.drawInstanceCount = draw.explicitInstances ? draw.instanceCount : 1;
-							drawRecord.drawFirstInstance = draw.firstInstance;
-							if (spec->iniParamsRegister >= 0 || spec->cacheOnIniParams)
-								drawRecord.iniParams = SnapshotDx12ElementIniParams();
-							mReplacement->AddCustomElementRecord(drawRecord);
-							recorded = true;
-						}
+				CommandVmRunScope vmScope(&mVm, false, mReloadGeneration);
+				for (const Bunny::CommandListAction &action : commandList.actions) {
+					if (action.phase == Bunny::CommandListActionPhase::PostOnly)
+						continue;
+					if (ApplyVmAction(action, false, false))
+						continue;
+					if (!mVm.Active())
+						continue;
+					if (action.kind == Bunny::CommandListActionKind::HandlingAbort) {
+						aborted = true;
+						break;
 					}
-					if (!hasExplicitDraw && !aborted) {
+					if (action.kind == Bunny::CommandListActionKind::SetShaderResource &&
+					    action.target.stage == Bunny::CommandListShaderStage::Pixel) {
+						setSlot(action.target.slot, action.resource, false, action.preserveSrvOnNull);
+						continue;
+					}
+					if (Bunny::IsAutomaticDraw(action.kind) ||
+					    action.kind == Bunny::CommandListActionKind::DrawIndexed)
+						return true;
+					if (action.kind == Bunny::CommandListActionKind::Draw &&
+					    action.argCount >= 2) {
+						DX12ModIaReplacement::DrawCall draw;
+						if (!ResolveDraw(action, draw))
+							return true;
 						DX12ModIaReplacement::CustomElementRecord drawRecord;
 						drawRecord.generation = DX12ModGetReloadGenerationFast();
 						drawRecord.spec = *spec;
 						drawRecord.textureSlots = activeSlots;
+						drawRecord.drawCount = draw.count;
+						drawRecord.drawStart = draw.start;
+						drawRecord.drawInstanceCount = draw.explicitInstances ? draw.instanceCount : 1;
+						drawRecord.drawFirstInstance = draw.firstInstance;
 						if (spec->iniParamsRegister >= 0 || spec->cacheOnIniParams)
 							drawRecord.iniParams = SnapshotDx12ElementIniParams();
 						mReplacement->AddCustomElementRecord(drawRecord);
 						recorded = true;
 					}
 				}
+				if (!hasExplicitDraw && !aborted) {
+					DX12ModIaReplacement::CustomElementRecord drawRecord;
+					drawRecord.generation = DX12ModGetReloadGenerationFast();
+					drawRecord.spec = *spec;
+					drawRecord.textureSlots = activeSlots;
+					if (spec->iniParamsRegister >= 0 || spec->cacheOnIniParams)
+						drawRecord.iniParams = SnapshotDx12ElementIniParams();
+					mReplacement->AddCustomElementRecord(drawRecord);
+					recorded = true;
+				}
 				if (!aborted) {
-					CommandVmRunScope postScope(&mVm, false, mReloadGeneration);
+					mVm.UnwindBranches(vmScope.bodyBranchDepth);
 					for (const Bunny::CommandListAction &action : commandList.actions) {
 						if (action.kind == Bunny::CommandListActionKind::ControlFlow) {
 							ApplyVmAction(action, false, true);
@@ -8410,6 +8421,8 @@ public:
 				}
 			}
 		}
+		if (recorded)
+			MarkChanged();
 		DX12_LOG_FLUSH("DX12CustomShaderDiag",
 			"event=element_deferred section=%S depth=%d recorded=%d spec=%d",
 			commandList.section.c_str(), depth, recorded ? 1 : 0, spec ? 1 : 0);
@@ -9107,8 +9120,10 @@ public:
 		if (!parser.ok || !std::isfinite(value))
 			return;
 		const unsigned component = static_cast<unsigned>(k[13] - L'0');
-		if (mRecordIndependentCacheDeps && !mIndependentCacheDeps.blocked)
+		if (mRecordIndependentCacheDeps && !mIndependentCacheDeps.blocked) {
 			ScanIndependentCacheExpr(action.value, action.iniNamespace);
+			mAllowNullIdentityInCurrentExpr = false;
+		}
 		mDynamicBlendFactor[component] = static_cast<float>(value);
 		mDynamicBlendFactorMask |= 1u << component;
 		observedDynamicCommandState = true;
@@ -9217,6 +9232,8 @@ public:
 		bool explicitPostBoth)
 	{
 		observedDynamicCommandState |= action.target.HasDynamicTarget();
+		if (!mSavedCallerSrvSlots.empty())
+			FlushAllSavedCallerSrvSlots();
 		BlockIndependentCache();
 		if (action.target.kind == Bunny::CommandListTargetKind::NamedResource) {
 			return RunCheckTextureOverrideForNamedResource(action.resource, depth, includePost, explicitPostBoth);
@@ -10294,6 +10311,8 @@ public:
 	{
 		if (!mReplacement)
 			return;
+		if (!mSavedCallerSrvSlots.empty())
+			FlushAllSavedCallerSrvSlots();
 		observedDynamicCommandState = true;
 		if (mRecordIndependentCacheDeps && (action.poolReference || action.target.IsDynamicSlot() ||
 			Bunny::HasCopyOption(action.copyOptions, Bunny::ResourceCopyOptionFlags::SetViewport)))
@@ -10414,6 +10433,8 @@ public:
 	{
 		if (!mReplacement)
 			return;
+		if (!mSavedCallerSrvSlots.empty())
+			FlushAllSavedCallerSrvSlots();
 		observedDynamicCommandState = true;
 		if (mRecordIndependentCacheDeps && (action.sourceTarget || action.poolReference || action.target.IsDynamicSlot() ||
 			Bunny::HasCopyOption(action.copyOptions, Bunny::ResourceCopyOptionFlags::SetViewport)))
@@ -10710,6 +10731,8 @@ public:
 			return true;
 		}
 		if (action.kind == Bunny::CommandListActionKind::DumpResource) {
+			if (!mSavedCallerSrvSlots.empty())
+				FlushAllSavedCallerSrvSlots();
 			observedDynamicCommandState = true;
 			if (mRecordIndependentCacheDeps && mVm.Active())
 				BlockIndependentCache();
@@ -11181,6 +11204,17 @@ public:
 		mSavedCallerSrvSlots.push_back(std::move(entry));
 	}
 
+	bool OrderedPatchMatchesStageSlot(
+		const DX12ModIaReplacement::DrawSrvTablePatch &p,
+		const Bunny::CommandListTarget &target) const
+	{
+		if (p.binding.shaderVisibility == D3D12_SHADER_VISIBILITY_ALL &&
+			p.layoutOnlyStage == D3D12_SHADER_VISIBILITY_ALL &&
+			p.source != GraphicsSrvPatchSource(target))
+			return false;
+		return OrderedPatchMatches(p, target);
+	}
+
 	bool HasInDrawGraphicsSrvOverride(const Bunny::CommandListTarget &target) const
 	{
 		const DX12TextureOverrideTargetCacheKey key{
@@ -11192,7 +11226,7 @@ public:
 			return true;
 		if (mOrderedGraphicsSrvPatches) {
 			for (const auto &p : *mOrderedGraphicsSrvPatches) {
-				if (OrderedPatchMatches(p, target))
+				if (OrderedPatchMatchesStageSlot(p, target))
 					return true;
 			}
 		}

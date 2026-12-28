@@ -135,14 +135,21 @@ public:
 		std::vector<AliasWriteEntry> writes;
 		bool overflow = false;
 
+		bool HasWrite(std::wstring_view normalizedName) const noexcept
+		{
+			for (const auto &w : writes) {
+				if (w.normalizedName == normalizedName)
+					return true;
+			}
+			return false;
+		}
+
 		void RecordRead(const std::wstring &query, std::wstring_view normalizedQuery, const std::wstring &result)
 		{
 			if (overflow)
 				return;
-			for (const auto &w : writes) {
-				if (w.normalizedName == normalizedQuery)
-					return; // live value came from this draw's own write
-			}
+			if (HasWrite(normalizedQuery))
+				return; // live value came from this draw's own write
 			for (const auto &r : reads) {
 				if (r.query == query)
 					return;
@@ -272,9 +279,14 @@ public:
 				cacheSlot->query.size() == name.size() &&
 				cacheSlot->query == name) {
 				const std::wstring &hitResult = cacheSlot->isIdentity ? name : cacheSlot->result;
-				if (tActiveObserver)
+				if (!tActiveObserver)
+					return hitResult;
+				// If this query starts on an alias written earlier in the same draw,
+				// bypass the TLS shortcut so we walk the chain and observe any external hop.
+				if (!tActiveObserver->HasWrite(cacheSlot->normalizedQuery)) {
 					tActiveObserver->RecordRead(name, cacheSlot->normalizedQuery, hitResult);
-				return hitResult;
+					return hitResult;
+				}
 			}
 		}
 		const std::wstring_view trimmed = MigotoIniCommandListUtils::TrimView(name);
@@ -306,13 +318,25 @@ public:
 		std::wstring resolved = name;
 		bool isIdentity = true;
 		uint64_t lockedRev = 0;
+		const bool observeSelfChain = tActiveObserver && tActiveObserver->HasWrite(key);
+		bool hasExternalHop = false;
+		bool hitCycle = false;
+		std::wstring externalHopQuery;
+		std::wstring externalHopNorm;
 		{
 			std::lock_guard<std::mutex> lock(mMutex);
 			lockedRev = mRevision.load(std::memory_order_relaxed);
 			if (mHasAny.load(std::memory_order_relaxed)) {
 				std::wstring_view current = key;
 				const Destination *last = nullptr;
-				for (unsigned depth = 0; depth < 16; ++depth) {
+				unsigned depth = 0;
+				for (; depth < 16; ++depth) {
+					if (observeSelfChain && !hasExternalHop && depth > 0 && last &&
+						!tActiveObserver->HasWrite(current)) {
+						hasExternalHop = true;
+						externalHopQuery = last->name;
+						externalHopNorm = last->normalizedName;
+					}
 					auto found = mAliases.find(current);
 					if (found == mAliases.end()) {
 						if (last) {
@@ -324,6 +348,8 @@ public:
 					last = &found->second;
 					current = last->normalizedName;
 				}
+				if (depth == 16)
+					hitCycle = true;
 			}
 		}
 		if (cacheSlot) {
@@ -336,8 +362,14 @@ public:
 			else
 				cacheSlot->result.clear();
 		}
-		if (tActiveObserver)
-			tActiveObserver->RecordRead(name, key, resolved);
+		if (tActiveObserver) {
+			if (hitCycle)
+				tActiveObserver->overflow = true;
+			else if (!observeSelfChain)
+				tActiveObserver->RecordRead(name, key, resolved);
+			else if (hasExternalHop)
+				tActiveObserver->RecordRead(externalHopQuery, externalHopNorm, resolved);
+		}
 		return resolved;
 	}
 

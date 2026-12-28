@@ -136,6 +136,7 @@ bool DX12CommandListExecutor::PrepareDeferredPresetDraw(const Bunny::PhasedComma
 	CommandVmRunScope scope(&mVm, false);
 	Bunny::PhasedBranchLocals locals;
 	bool drew = false;
+	const bool captureIniParams = record.spec.iniParamsRegister >= 0 || record.spec.cacheOnIniParams;
 	const auto runPhase = [&](bool post) {
 		if (post)
 			locals.BeginPost(mVm, body);
@@ -163,10 +164,14 @@ bool DX12CommandListExecutor::PrepareDeferredPresetDraw(const Bunny::PhasedComma
 					record.drawStart = draw.start;
 					record.drawInstanceCount = draw.explicitInstances ? draw.instanceCount : 1;
 					record.drawFirstInstance = draw.firstInstance;
+					if (captureIniParams)
+						record.iniParams = SnapshotDx12ElementIniParams();
 					drew = true;
 				}
 			}
 		}
+		if (!post && !drew && !record.spec.hasDrawCommand && captureIniParams)
+			record.iniParams = SnapshotDx12ElementIniParams();
 		return true;
 	};
 	const bool completed = runPhase(false) && runPhase(true);
