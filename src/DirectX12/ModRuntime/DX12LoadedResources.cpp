@@ -1,6 +1,7 @@
 // DX12LoadedResources.cpp: mod resource upload channel, GPU resource construction and static replacement resolve.
 // Split from DX12ModRuntime.cpp; implementation unit for its module.
 #include "DX12ModRuntimeInternal.h"
+#include "DX12StaticIndexPages.h"
 #include "Runtime/DX12IndirectCommand.h"
 #include "Resources/Dump/DX12PsoInputLayoutUtils.h"
 #include "IaBufferElementCount.h"
@@ -357,6 +358,69 @@ ID3D12Device *AcquireModDeviceFast(ID3D12GraphicsCommandList *commandList, ID3D1
 }
 
 
+namespace {
+struct StaticIndexBackend {
+	using Device = ID3D12Device;
+	using Owner = Microsoft::WRL::ComPtr<Device>;
+	using Heap = Microsoft::WRL::ComPtr<ID3D12Heap>;
+	using Resource = ID3D12Resource;
+	using Desc = D3D12_RESOURCE_DESC;
+
+	static auto Layout(Device *device, const Desc &desc)
+	{
+		return device->GetResourceAllocationInfo(0, 1, &desc);
+	}
+
+	static bool Create(Device *device, UINT64 bytes, Heap &heap)
+	{
+		D3D12_FEATURE_DATA_D3D12_OPTIONS16 options{};
+		if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, &options, sizeof(options))) ||
+			!options.GPUUploadHeapSupported)
+			return false;
+		D3D12_HEAP_DESC desc{};
+		desc.Properties.Type = D3D12_HEAP_TYPE_GPU_UPLOAD;
+		desc.Properties.CreationNodeMask = desc.Properties.VisibleNodeMask = 1;
+		desc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+		desc.SizeInBytes = bytes;
+		return SUCCEEDED(device->CreateHeap(&desc, IID_PPV_ARGS(&heap))) && heap;
+	}
+
+	static Resource *Place(Device *device, const Heap &heap, UINT64 offset, const Desc &desc, void *&mapped)
+	{
+		// Command lists can retain a buffer beyond eviction of its resident record.
+		static constexpr GUID pin = {0x34731b4e,0x894d,0x4d3a,{0x83,0x03,0xb9,0x27,0x85,0xdf,0x5c,0x3b}};
+		Microsoft::WRL::ComPtr<Resource> buffer;
+		if (FAILED(device->CreatePlacedResource(heap.Get(), offset, &desc,
+				D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&buffer))) ||
+			!buffer || buffer->GetDesc().Width != desc.Width || !buffer->GetGPUVirtualAddress() ||
+			FAILED(buffer->SetPrivateDataInterface(pin, heap.Get())))
+			return nullptr;
+		D3D12_RANGE noRead{};
+		if (FAILED(buffer->Map(0, &noRead, &mapped)) || !mapped)
+			return nullptr;
+		return buffer.Detach();
+	}
+};
+DX12StaticIndexPages<StaticIndexBackend> gStaticIndexPages;
+
+bool IsStaticIndexFile(const Bunny::ResourceConfig &config)
+{
+	const auto &file = config.filename;
+	return file.size() > 3 && _wcsicmp(file.c_str() + file.size() - 3, L".ib") == 0 &&
+		config.data.empty() && !config.modeUav && !config.bufferUavBinding.value_or(false) &&
+		!config.recordingComputeResource && !config.publishRecordingComputeBuffer &&
+		!config.fullWriteComputeBuffer && !config.drawLocalAlias && !config.miscFlagsMask &&
+		!(config.bindFlagsMask & ~static_cast<uint32_t>(CustomResourceBindFlags::INDEX_BUFFER));
+}
+
+unsigned StaticIndexStride(const std::wstring &type, DXGI_FORMAT format)
+{
+	if (_wcsicmp(type.c_str(), L"buffer") && _wcsicmp(type.c_str(), L"indexbuffer"))
+		return 0;
+	return format == DXGI_FORMAT_R16_UINT ? 2 : format == DXGI_FORMAT_R32_UINT ? 4 : 0;
+}
+}
+
 void BuildLoadedBufferResource(
 	ID3D12Device *device,
 	const std::wstring &name,
@@ -418,9 +482,18 @@ void BuildLoadedBufferResource(
 	desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
 
 	ID3D12Resource *stagingUpload = nullptr;
-	HRESULT hr = device->CreateCommittedResource(
-		&uploadHeap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ,
-		nullptr, IID_PPV_ARGS(&stagingUpload));
+	void *mapped = nullptr;
+	if (result->generation && byteWidth == bytes.size() && IsStaticIndexFile(config)) {
+		const unsigned stride = StaticIndexStride(config.type, layout.format);
+		if (stride && byteWidth % stride == 0)
+			stagingUpload = gStaticIndexPages.Try(device, desc, result->generation, result->resource.staticIndexPage, mapped);
+	}
+	const bool placed = stagingUpload != nullptr;
+	HRESULT hr = S_OK;
+	if (!placed)
+		hr = device->CreateCommittedResource(
+			&uploadHeap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ,
+			nullptr, IID_PPV_ARGS(&stagingUpload));
 	if (FAILED(hr) || !stagingUpload) {
 		result->resource.failed = true;
 		result->resource.path = path;
@@ -435,9 +508,9 @@ void BuildLoadedBufferResource(
 	}
 
 	const size_t copied = (std::min)(bytes.size(), static_cast<size_t>(byteWidth));
-	void *mapped = nullptr;
 	D3D12_RANGE readRange = {};
-	hr = stagingUpload->Map(0, &readRange, &mapped);
+	if (!placed)
+		hr = stagingUpload->Map(0, &readRange, &mapped);
 	if (SUCCEEDED(hr) && mapped) {
 		if (copied)
 			memcpy(mapped, bytes.data(), copied);
@@ -474,8 +547,8 @@ void BuildLoadedBufferResource(
 		result->resource.immutableCpuBytes = std::move(shadow);
 	}
 
-	// Upload static Mod buffers into GPU-local DEFAULT heap (VRAM) in
-	// GENERIC_READ so PreSkin/IA/CS reads run at VRAM bandwidth instead of PCIe.
+	// Placed indices are already GPU-local. Upload other static Mod buffers into
+	// DEFAULT in GENERIC_READ so PreSkin/IA/CS reads run at VRAM bandwidth.
 	// Fall back to keeping stagingUpload only if the upload channel rejects a
 	// foreign device or allocation fails.
 	ID3D12Resource *resource = stagingUpload;
@@ -484,7 +557,7 @@ void BuildLoadedBufferResource(
 	defaultHeap.CreationNodeMask = 1;
 	defaultHeap.VisibleNodeMask = 1;
 	ID3D12Resource *defaultBuffer = nullptr;
-	if (SUCCEEDED(device->CreateCommittedResource(
+	if (!placed && SUCCEEDED(device->CreateCommittedResource(
 			&defaultHeap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
 			nullptr, IID_PPV_ARGS(&defaultBuffer))) && defaultBuffer) {
 		if (DX12DdsTextureLoadUtils::ExecuteBufferUpload(
@@ -2298,6 +2371,21 @@ static void CollectRetiredStaticViews()
 
 void ReleaseLoadedResourcesLocked()
 {
+	// The new config has been published under gModLock. Ignore in-flight loads
+	// from the retiring generation even if there were no resident buffers yet.
+	unsigned candidates = 0;
+	for (const auto &[name, cfg] : gModResources) {
+		if (!IsStaticIndexFile(cfg))
+			continue;
+		const auto layout = ResolveModBufferLayout(cfg, 0);
+		const unsigned stride = StaticIndexStride(cfg.type, layout.format);
+		if (!stride || ((cfg.hasByteWidth || cfg.hasArraySize) && (!layout.byteWidth ||
+			layout.byteWidth > gStaticIndexPages.MaxAllocation || layout.byteWidth % stride)))
+			continue;
+		if (++candidates == 17)
+			break;
+	}
+	gStaticIndexPages.Reset(candidates, gReloadGeneration);
 	DX12DrawTextureCaptureUtils::ClearNullViewsLocked();
 	DX12DrawTextureCaptureUtils::ClearCopyReusePool();
 	if (gLoadedResources.empty())
@@ -2707,6 +2795,7 @@ void ReleaseLoadedResourceObjects(DX12LoadedResource *resource)
 	RetireStaticViews(*resource);
 	resource->primaryTextureView.reset();
 	resource->immutableCpuBytes.reset();
+	resource->staticIndexPage.reset();
 	resource->drawSrvCpu = {};
 	resource->evictableFileTexture = false;
 	resource->estimatedVramBytes = 0;

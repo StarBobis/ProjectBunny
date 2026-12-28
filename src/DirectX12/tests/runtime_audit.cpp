@@ -9147,6 +9147,7 @@ void TestNativePaletteUploads(ID3D12Device *device)
 }
 
 #include "gpu_palette_uploads.inc"
+#include "gpu_static_index_pages.inc"
 
 void TestDeclaredModBufferArrays(ID3D12Device *device)
 {
@@ -16615,6 +16616,7 @@ int main(int argc, char **argv)
 		const bool hardwareSkin = argc == 3 && !strcmp(argv[1], "--recorded-skin-fixture-hardware");
 		const bool hardwareGpuPalette = argc == 2 && !strcmp(argv[1], "--gpu-native-palette-uploads-hardware");
 		const bool hardwareTypedIb = argc == 2 && !strcmp(argv[1], "--gpu-index-gate-typed-hardware");
+		const bool hardwareIndexPages = argc == 2 && !strcmp(argv[1], "--gpu-static-index-pages-hardware");
 		if (textureCopies && argc == 3 && !strcmp(argv[2], "--hardware")) {
 			DXGI_ADAPTER_DESC1 desc{};
 			for (UINT index = 0; ; ++index) {
@@ -16624,7 +16626,7 @@ int main(int argc, char **argv)
 					break;
 			}
 			printf("Texture copy adapter: %ls\n", desc.Description);
-		} else if (hardwareSkin || hardwareGpuPalette || hardwareTypedIb || hardwareDescriptors || barrierProfile) {
+		} else if (hardwareSkin || hardwareGpuPalette || hardwareTypedIb || hardwareIndexPages || hardwareDescriptors || barrierProfile) {
 			ComPtr<IDXGIFactory6> adapterFactory;
 			Check(factory.As(&adapterFactory));
 			Check(adapterFactory->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&adapter)));
@@ -16637,6 +16639,10 @@ int main(int argc, char **argv)
 		}
 		ComPtr<ID3D12Device> device;
 		Check(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
+		if (hardwareIndexPages || (argc == 2 && !strcmp(argv[1], "--gpu-static-index-pages"))) {
+			TestGpuStaticIndexPages(device.Get());
+			return FinishGpuAudit(device.Get(), debug != nullptr);
+		}
 		if (textureCopies) {
 			TestNamedTextureCopies(device.Get());
 			return FinishGpuAudit(device.Get(), debug != nullptr);

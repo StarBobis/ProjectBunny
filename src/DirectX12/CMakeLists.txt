@@ -201,6 +201,7 @@ add_library(DirectX12 SHARED
     ModRuntime/DX12ModRuntimeLoad.cpp
     ModRuntime/DX12PreSkinRuntime.cpp
     ModRuntime/DX12LoadedResources.cpp
+    ModRuntime/DX12StaticIndexPages.h
     ModRuntime/DX12DrawSrvReplacement.cpp
     ModRuntime/DX12DirectDrawSrv.cpp
     ModRuntime/DX12BundleSrvMirror.cpp
@@ -350,6 +351,13 @@ endif()
 option(DX12_AUDIT_TESTS "Build the DX12 audit test executables" OFF)
 
 if(BUILD_TESTING AND DX12_AUDIT_TESTS)
+    add_executable(dx12_static_index_pages tests/static_index_pages.cpp)
+    target_compile_features(dx12_static_index_pages PRIVATE cxx_std_20)
+    set_target_msvc_options(dx12_static_index_pages)
+    set_target_properties(dx12_static_index_pages PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/audit")
+    add_test(NAME dx12_static_index_pages COMMAND dx12_static_index_pages)
+    set_tests_properties(dx12_static_index_pages PROPERTIES TIMEOUT 30)
+
     add_executable(dx12_mcp_live tests/mcp_live.cpp)
     target_compile_features(dx12_mcp_live PRIVATE cxx_std_20)
     target_link_libraries(dx12_mcp_live PRIVATE dxgi.lib d3dcompiler.lib user32.lib)
@@ -445,6 +453,7 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
     add_test(NAME dx12_gpu_indexed_draw_arguments COMMAND dx12_runtime_audit --gpu-indexed-draw-arguments)
     add_test(NAME dx12_gpu_index_gate COMMAND dx12_runtime_audit --gpu-index-gate)
     add_test(NAME dx12_gpu_index_gate_typed COMMAND dx12_runtime_audit --gpu-index-gate-typed)
+    add_test(NAME dx12_gpu_static_index_pages COMMAND dx12_runtime_audit --gpu-static-index-pages)
     add_test(NAME dx12_legacy_barrier_resources COMMAND dx12_runtime_audit --legacy-barrier-resources)
     add_test(NAME dx12_direct_srv_slot_lifetime COMMAND dx12_runtime_audit --direct-srv-slot-lifetime)
     add_test(NAME dx12_early_configuration COMMAND dx12_runtime_audit --early-config)
