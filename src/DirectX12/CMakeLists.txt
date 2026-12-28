@@ -109,6 +109,7 @@ add_library(DirectX12 SHARED
     Core/CommandState/DX12IaHashCaches.h
     Core/CommandState/DX12SimulateContext.h
     Core/CommandState/DX12CommandListRuntime.h
+    Core/CommandState/DX12RecordingCounters.h
     Core/CommandState/DX12CallerOutputs.h
     Core/CommandState/DX12FrameAnalysisState.h
     Core/DX12HotPath.h
@@ -386,6 +387,14 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
     add_test(NAME dx12_preexisting_texture_queue COMMAND dx12_submitted_texture_layouts --preexisting-queue)
     add_test(NAME dx12_texture_handoff_timeout COMMAND dx12_submitted_texture_layouts --handoff-timeout)
     set_tests_properties(dx12_submitted_texture_layouts dx12_preexisting_texture_queue dx12_texture_handoff_timeout PROPERTIES TIMEOUT 60)
+
+    add_executable(dx12_recording_counters tests/recording_counters.cpp)
+    target_compile_features(dx12_recording_counters PRIVATE cxx_std_20)
+    set_target_msvc_options(dx12_recording_counters)
+    set_target_common_definitions(dx12_recording_counters)
+    set_target_properties(dx12_recording_counters PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/audit")
+    add_test(NAME dx12_recording_counters COMMAND dx12_recording_counters)
+    set_tests_properties(dx12_recording_counters PROPERTIES TIMEOUT 30)
 
     add_executable(dx12_shader_model_audit tests/shader_model_bounds_audit.cpp)
     target_include_directories(dx12_shader_model_audit PRIVATE

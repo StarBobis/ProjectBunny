@@ -1762,9 +1762,9 @@ bool DX12PrepareDirectDrawBatch(ID3D12Device *device, ID3D12GraphicsCommandList 
 		DX12RetainRecordedPipelineObject(list, runtime, pipeline->pso.Get());
 	}
 	batch.direct = std::move(result);
-	DX12PerfDiag::directBatches.fetch_add(1, std::memory_order_relaxed);
+	DX12PerfDiag::Counts::Mark<DX12PerfDiag::Counts::DirectBatches>();
 	if (isDerivedCallerPso)
-		DX12PerfDiag::directDerivedBatches.fetch_add(1, std::memory_order_relaxed);
+		DX12PerfDiag::Counts::Mark<DX12PerfDiag::Counts::DerivedBatches>();
 #ifdef PROJECTBUNNY_DX12_AUDIT
 	DX12DirectDraw::auditedBatches.fetch_add(1, std::memory_order_relaxed);
 #endif
@@ -1803,14 +1803,15 @@ std::string DX12ModDirectDrawDiagJson(bool reset)
 	auto loadCounter = [reset](std::atomic<UINT64> &a) -> UINT64 {
 		return reset ? a.exchange(0, std::memory_order_relaxed) : a.load(std::memory_order_relaxed);
 	};
-	json += "\"direct_batches\":" + std::to_string(loadCounter(DX12PerfDiag::directBatches));
-	json += ",\"direct_derived_batches\":" + std::to_string(loadCounter(DX12PerfDiag::directDerivedBatches));
-	json += ",\"direct_scoped_attempts\":" + std::to_string(loadCounter(DX12PerfDiag::directScopedAttempts));
-	json += ",\"direct_scoped_success\":" + std::to_string(loadCounter(DX12PerfDiag::directScopedSuccess));
-	json += ",\"legacy_ordered_calls\":" + std::to_string(loadCounter(DX12PerfDiag::legacyOrderedCalls));
+	const auto metrics = DX12PerfDiag::Counts::ReadMetrics(reset);
+	json += "\"direct_batches\":" + std::to_string(metrics[DX12PerfDiag::Counts::DirectBatches]);
+	json += ",\"direct_derived_batches\":" + std::to_string(metrics[DX12PerfDiag::Counts::DerivedBatches]);
+	json += ",\"direct_scoped_attempts\":" + std::to_string(metrics[DX12PerfDiag::Counts::ScopedAttempts]);
+	json += ",\"direct_scoped_success\":" + std::to_string(metrics[DX12PerfDiag::Counts::ScopedSuccess]);
+	json += ",\"legacy_ordered_calls\":" + std::to_string(metrics[DX12PerfDiag::Counts::LegacyOrdered]);
 	json += ",\"indep_cache\":{";
-	json += "\"hits\":" + std::to_string(loadCounter(DX12PerfDiag::indepCacheHits));
-	json += ",\"stores\":" + std::to_string(loadCounter(DX12PerfDiag::indepCacheStores));
+	json += "\"hits\":" + std::to_string(metrics[DX12PerfDiag::Counts::IndependentHits]);
+	json += ",\"stores\":" + std::to_string(metrics[DX12PerfDiag::Counts::IndependentStores]);
 	json += ",\"valid_fails\":" + std::to_string(loadCounter(DX12PerfDiag::indepCacheValidFails));
 	json += ",\"rebind_fails\":" + std::to_string(loadCounter(DX12PerfDiag::indepCacheRebindFails));
 	json += ",\"blocked\":" + std::to_string(loadCounter(DX12PerfDiag::indepCacheBlocked));

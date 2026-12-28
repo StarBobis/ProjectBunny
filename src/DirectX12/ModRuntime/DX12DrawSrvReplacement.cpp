@@ -128,7 +128,7 @@ bool DX12ModApplyOrderedDrawSrvReplacement(
 	const DX12ModIaReplacement::DrawCall &draw,
 	DX12ModIaReplacement::DrawSrvApplyState *applyState)
 {
-	DX12PerfDiag::legacyOrderedCalls.fetch_add(1, std::memory_order_relaxed);
+	DX12PerfDiag::Counts::Mark<DX12PerfDiag::Counts::LegacyOrdered>();
 	if (!commandList || !applyState ||
 		!DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvLegacy))
 		return false;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "CommandState/DX12RecordingCounters.h"
 #include "DX12CommandFlow.h"
 #include "Config/DX12FrameInput.h"
 #include <functional>
@@ -172,13 +173,7 @@ void DX12ModBindOrderedDrawBatch(ID3D12GraphicsCommandList *commandList,
 void DX12ModRestoreOrderedDrawBatch(ID3D12GraphicsCommandList *commandList,
 	const DX12OrderedDrawBatch &batch);
 namespace DX12PerfDiag {
-	inline std::atomic<UINT64> directBatches{0};
-	inline std::atomic<UINT64> directDerivedBatches{0};
-	inline std::atomic<UINT64> directScopedAttempts{0};
-	inline std::atomic<UINT64> directScopedSuccess{0};
-	inline std::atomic<UINT64> legacyOrderedCalls{0};
-	inline std::atomic<UINT64> indepCacheHits{0};
-	inline std::atomic<UINT64> indepCacheStores{0};
+	using Counts = DX12GlobalRecordingCounters;
 	inline std::atomic<UINT64> indepCacheValidFails{0};
 	inline std::atomic<UINT64> indepCacheRebindFails{0};
 	inline std::atomic<UINT64> indepCacheBlocked{0};

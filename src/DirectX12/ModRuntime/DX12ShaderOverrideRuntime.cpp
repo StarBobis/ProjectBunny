@@ -3186,7 +3186,7 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 				if (!entry.hasEffect) {
 					replayEntryWrites();
 					DX12_PROF_COUNT("Rm.IndependentDrawCacheHit");
-					DX12PerfDiag::indepCacheHits.fetch_add(1, std::memory_order_relaxed);
+					DX12PerfDiag::Counts::Mark<DX12PerfDiag::Counts::IndependentHits>();
 					if (matchedIndependentNoEffectOut)
 						*matchedIndependentNoEffectOut = true;
 					return false;
@@ -3221,7 +3221,7 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 						tlsIndependentCache.boundEntry = &entry;
 						replayEntryWrites();
 						DX12_PROF_COUNT("Rm.IndependentDrawCacheHit");
-						DX12PerfDiag::indepCacheHits.fetch_add(1, std::memory_order_relaxed);
+						DX12PerfDiag::Counts::Mark<DX12PerfDiag::Counts::IndependentHits>();
 						replacementOut = &cachedOut;
 						return true;
 					}
@@ -3641,7 +3641,7 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 				bucket.variants[evictIdx] = std::move(storedEntry);
 			}
 			DX12_PROF_COUNT("Rm.IndependentDrawCacheStore");
-			DX12PerfDiag::indepCacheStores.fetch_add(1, std::memory_order_relaxed);
+			DX12PerfDiag::Counts::Mark<DX12PerfDiag::Counts::IndependentStores>();
 		}
 	} else {
 		if (skipDepRecording) {
