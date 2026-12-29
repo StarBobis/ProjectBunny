@@ -1347,6 +1347,9 @@ public:
 	std::vector<RootDescriptorState> originalDescriptors;
 	std::vector<RootConstantsState> originalConstants;
 	std::vector<D3D12_GPU_DESCRIPTOR_HANDLE> replacements;
+#ifdef PROJECTBUNNY_DX12_AUDIT
+	size_t reusedRows = 0;
+#endif
 
 	void ResetForReuse()
 	{
@@ -1358,6 +1361,9 @@ public:
 		originalDescriptors.clear();
 		originalConstants.clear();
 		replacements.clear();
+#ifdef PROJECTBUNNY_DX12_AUDIT
+		reusedRows = 0;
+#endif
 	}
 
 	void CaptureOriginalArguments(const CommandListBindingState &snapshot)
@@ -1663,8 +1669,17 @@ bool DX12PrepareDirectDrawBatch(ID3D12Device *device, ID3D12GraphicsCommandList 
 	}
 	static thread_local std::vector<SlotKey> keys;
 	keys.clear();
-	for (const auto &variant : patches) {
-		for (const auto &patch : variant) {
+	// Consecutive draws can share an immutable ordered patch list. Compare
+	// the exact span only inside this preparation, never across batches.
+	const bool allowReuse = DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawReuseSrvRows);
+	const auto repeatsPrevious = [&](size_t draw) {
+		return allowReuse && draw && patches[draw].data() == patches[draw - 1].data() &&
+			patches[draw].size() == patches[draw - 1].size();
+	};
+	for (size_t draw = 0; draw < patches.size(); ++draw) {
+		if (repeatsPrevious(draw))
+			continue;
+		for (const auto &patch : patches[draw]) {
 			if (patch.compute || patch.binding.rootDescriptor ||
 				patch.binding.rootParameterIndex >= MaxRootParameters)
 				return reject("Rm.DirectDrawSrvUnsupportedBinding");
@@ -1730,6 +1745,16 @@ bool DX12PrepareDirectDrawBatch(ID3D12Device *device, ID3D12GraphicsCommandList 
 	const UINT stride = reserved->Stride(device);
 	for (size_t draw = 0; draw < patches.size(); ++draw) {
 		const size_t rowBase = draw * slotCount;
+		if (slotCount && repeatsPrevious(draw)) {
+			// slotLeases keeps the previous row's descriptors live until
+			// ownership is transferred to the recording below.
+			auto *row = result->replacements.data() + rowBase;
+			std::copy_n(row - slotCount, slotCount, row);
+#ifdef PROJECTBUNNY_DX12_AUDIT
+			++result->reusedRows;
+#endif
+			continue;
+		}
 		for (size_t s = 0; s < slotCount; ++s) {
 			const auto &slot = pipeline->slots[s];
 			if (slot.targetRoot == UINT_MAX) {
@@ -1983,6 +2008,13 @@ bool DX12PrepareDirectDrawRunForIndices(ID3D12GraphicsCommandList *commandList,
 }
 
 #ifdef PROJECTBUNNY_DX12_AUDIT
+std::span<const D3D12_GPU_DESCRIPTOR_HANDLE> DX12AuditDirectDrawRows(
+	const DX12DirectDrawBatch &batch, size_t &reused)
+{
+	reused = batch.reusedRows;
+	return batch.replacements;
+}
+
 void DX12AuditStoreDirectDrawPatch(std::shared_ptr<DX12DirectDrawPatchList> &patches, Patch patch)
 {
 	StoreDirectDrawTexturePatch(patches, std::move(patch), false);

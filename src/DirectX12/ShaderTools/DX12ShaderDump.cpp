@@ -996,17 +996,39 @@ DxcCreateInstanceProc DX12DxilToolFactory(bool signingValidator)
 	return sign;
 }
 
+static bool IsProcessDllShutdownInProgress() noexcept
+{
+	using Fn = BOOLEAN(NTAPI *)(void);
+	static const Fn fn = []() noexcept -> Fn {
+		HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+		return ntdll ? reinterpret_cast<Fn>(GetProcAddress(ntdll, "RtlDllShutdownInProgress")) : nullptr;
+	}();
+	return fn && fn() != FALSE;
+}
+
+struct ThreadLocalDxilCompiler
+{
+	Microsoft::WRL::ComPtr<IDxcCompiler3> compiler;
+	~ThreadLocalDxilCompiler()
+	{
+		// During ExitProcess / LdrShutdownProcess, dxcompiler.dll (loaded on
+		// demand after the proxy) can detach before the proxy's TLS destructors
+		// run. Detach without COM Release during process teardown while still
+		// releasing normally when worker threads exit during gameplay.
+		if (IsProcessDllShutdownInProgress())
+			(void)compiler.Detach();
+	}
+};
+
 static IDxcCompiler3 *DxilDisassembler()
 {
-	// DXC objects are created and used on the same thread. F9 and different
-	// PSO recording threads can disassemble independently using the same DLL.
-	static thread_local Microsoft::WRL::ComPtr<IDxcCompiler3> compiler;
-	if (!compiler) {
+	static thread_local ThreadLocalDxilCompiler tlsCompiler;
+	if (!tlsCompiler.compiler) {
 		const auto create = DX12DxilToolFactory();
-		if (!create || FAILED(create(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler))))
+		if (!create || FAILED(create(CLSID_DxcCompiler, IID_PPV_ARGS(&tlsCompiler.compiler))))
 			return nullptr;
 	}
-	return compiler.Get();
+	return tlsCompiler.compiler.Get();
 }
 
 static bool WriteDXBCDisassemblyFile(const std::filesystem::path &path, const ShaderRecord &record,
@@ -1041,8 +1063,10 @@ static bool WriteDXBCDisassemblyFile(const std::filesystem::path &path, const Sh
 
 Microsoft::WRL::ComPtr<IDxcBlobUtf8> DX12DisassembleDxil(std::span<const uint8_t> bytecode)
 {
+	if (bytecode.empty())
+		return {};
 	auto *compiler = DxilDisassembler();
-	if (bytecode.empty() || !compiler)
+	if (!compiler)
 		return {};
 	const DxcBuffer buffer{bytecode.data(), bytecode.size(), DXC_CP_ACP};
 	Microsoft::WRL::ComPtr<IDxcResult> result;
@@ -1063,12 +1087,16 @@ Microsoft::WRL::ComPtr<IDxcBlobUtf8> DX12DisassembleDxil(std::span<const uint8_t
 
 std::string_view DX12DxilDisassemblerVersion()
 {
+	// Cache only the revision. A failed factory call must remain retryable.
+	static std::atomic<const std::string *> cached{nullptr};
+	if (const auto *known = cached.load(std::memory_order_acquire))
+		return *known;
 	auto *compiler = DxilDisassembler();
 	if (!compiler)
 		return {};
 	// Text formatting can change with DXC. Use persistent matches only when
 	// the actual renderer identifies its build; otherwise keep process-local results.
-	static const std::string revision = [compiler] {
+	static const std::string revision = [&compiler] {
 		Microsoft::WRL::ComPtr<IDxcVersionInfo2> version;
 		UINT32 major = 0, minor = 0, count = 0, flags = 0;
 		char *commit = nullptr;
@@ -1081,6 +1109,7 @@ std::string_view DX12DxilDisassemblerVersion()
 		CoTaskMemFree(commit);
 		return key;
 	}();
+	cached.store(&revision, std::memory_order_release);
 	return revision;
 }
 

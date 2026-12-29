@@ -288,6 +288,28 @@ int main()
 		return 1;
 	}
 
+	if (Requested(L"exit.dxil")) {
+		// Reading b0 triggers DXIL reflection on this thread. Return through
+		// normal process teardown with the proxy still loaded.
+		ComPtr<ID3DBlob> code;
+		Require(D3DReadFileToBlob(L"exit.dxil", &code), "read DXIL");
+		D3D12_ROOT_PARAMETER params[2]{};
+		params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+		params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+		params[1].Constants.Num32BitValues = 1;
+		const auto root = Root(device.Get(), {2, params}, serialize);
+		D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+		desc.pRootSignature = root.Get();
+		desc.CS = {code->GetBufferPointer(), code->GetBufferSize()};
+		ComPtr<ID3D12PipelineState> pipeline;
+		Require(device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pipeline)), "DXIL compute PSO");
+		if (!GetModuleHandleW(L"dxcompiler.dll"))
+			return 1;
+		std::puts("DXIL PSO created");
+		std::fflush(stdout);
+		return 0;
+	}
+
 	ComPtr<ID3D12InfoQueue1> messages;
 	DWORD cookie = 0;
 	if (SUCCEEDED(device.As(&messages)))

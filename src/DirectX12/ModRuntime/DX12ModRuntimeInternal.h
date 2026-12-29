@@ -2274,6 +2274,23 @@ BuildDx12CommandExecutionRuntimeSnapshot(
 		for (auto &[hash, bucket] : byHash)
 			bucket.BuildSelector();
 
+	{
+		auto &baseIds = snapshot->baseDescriptorPrefilterSectionIds;
+		baseIds.reserve(
+			snapshot->textureOverridesWithoutDrawContext.size() +
+			snapshot->textureOverridesGenericDrawContext.size());
+		for (const auto &triggered : snapshot->textureOverridesWithoutDrawContext) {
+			if (triggered.config && triggered.sectionId)
+				baseIds.push_back(triggered.sectionId);
+		}
+		for (const auto &triggered : snapshot->textureOverridesGenericDrawContext) {
+			if (triggered.config && triggered.sectionId)
+				baseIds.push_back(triggered.sectionId);
+		}
+		std::sort(baseIds.begin(), baseIds.end());
+		baseIds.erase(std::unique(baseIds.begin(), baseIds.end()), baseIds.end());
+	}
+
 	// DX11 appends fuzzy sections after exact hash matches, lower priority first.
 	for (auto &rules : snapshot->textureOverridesByUsage) {
 		std::sort(rules.begin(), rules.end(), [](const DX12TriggeredTextureOverride &left, const DX12TriggeredTextureOverride &right) {
@@ -3089,6 +3106,17 @@ void DX12EvictIdlePersistentCopyBuffers(UINT64 currentPresent);
 void DX12AppendVramDiagJson(std::string &json);
 UINT64 DX12VramEvictionVersion();
 void DX12BumpVramEvictionVersion();
+UINT64 DX12DynamicRtPayloadVersion();
+std::shared_ptr<const DX12TextureView> DX12TryAcquireNamedCopyDescVariant(
+	ID3D12Device *device, const std::wstring &name, UINT64 generation,
+	const D3D12_RESOURCE_DESC &desc, const D3D12_SHADER_RESOURCE_VIEW_DESC &srvView);
+bool DX12HasNamedCopyDescVariants(const std::wstring &name);
+bool DX12BuildCopyDescSpecsForCallerRt0(
+	ID3D12Resource *rt0Res, UINT rt0ViewFormat, const std::wstring &destinationName,
+	D3D12_RESOURCE_DESC &outDesc, D3D12_SHADER_RESOURCE_VIEW_DESC &outSrvView);
+bool DX12ReplayCopyDescFromCallerRt0(
+	ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	const DX12SimulateContext &runtime, const std::wstring &name, UINT64 generation);
 
 
 DX12IaHashState EmptyIaHashState();
@@ -4089,12 +4117,21 @@ public:
 
 inline constexpr size_t kMaxPreSkinNamespaces = 1024;
 inline std::atomic<LONG> gPreSkinNamespaceLastPresent[kMaxPreSkinNamespaces];
+inline std::atomic<uint8_t> gPreSkinNamespacePreloadQueued[kMaxPreSkinNamespaces];
 
 inline void DX12ModResetPreSkinNamespaceActivity() noexcept
 {
-	for (size_t i = 0; i < kMaxPreSkinNamespaces; ++i)
+	for (size_t i = 0; i < kMaxPreSkinNamespaces; ++i) {
 		gPreSkinNamespaceLastPresent[i].store(-1000, std::memory_order_relaxed);
+		gPreSkinNamespacePreloadQueued[i].store(0, std::memory_order_relaxed);
+	}
 }
+
+void DX12ModScheduleActiveNamespacePreload(
+	ID3D12Device *device,
+	int32_t nsIndex,
+	const std::wstring &iniNamespace,
+	UINT64 generation);
 
 inline void DX12ModMarkNamespacePreSkinActive(int32_t nsIndex, LONG curPresent) noexcept
 {

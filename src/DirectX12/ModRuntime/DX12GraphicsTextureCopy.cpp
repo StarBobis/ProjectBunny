@@ -487,6 +487,35 @@ static bool ApplyDestinationTextureOverrides(D3D12_RESOURCE_DESC &desc, DXGI_FOR
 	return true;
 }
 
+bool DX12BuildCopyDescSpecsForCallerRt0(
+	ID3D12Resource *rt0Res, UINT rt0ViewFormat, const std::wstring &destinationName,
+	D3D12_RESOURCE_DESC &outDesc, D3D12_SHADER_RESOURCE_VIEW_DESC &outSrvView)
+{
+	if (!rt0Res)
+		return false;
+	auto desc = rt0Res->GetDesc();
+	auto srcSrvDesc = DX12DefaultTextureSrv(desc);
+	if (rt0ViewFormat)
+		srcSrvDesc.Format = static_cast<DXGI_FORMAT>(rt0ViewFormat);
+	desc.Alignment = 0;
+	desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+	const bool srcDepth = (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0 || DirectX::IsDepthStencil(desc.Format);
+	desc.Flags = srcDepth ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL :
+		(desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
+	if (srcDepth)
+		desc.Format = CopyDescDepthToTypeless(desc.Format);
+	else if (const DXGI_FORMAT typeless = DirectX::MakeTypeless(desc.Format); typeless != DXGI_FORMAT_UNKNOWN)
+		desc.Format = typeless;
+	DXGI_FORMAT srvFormat = srcDepth ? CopyDescDepthToSrvFormat(desc.Format) : srcSrvDesc.Format;
+	ApplyDestinationTextureOverrides(desc, srvFormat, &destinationName);
+	auto view = FullTextureView(desc, srcSrvDesc);
+	if (srvFormat != DXGI_FORMAT_UNKNOWN)
+		view.Format = srvFormat;
+	outDesc = desc;
+	outSrvView = view;
+	return true;
+}
+
 std::shared_ptr<const DX12TextureView> DX12DrawTextureCaptureUtils::Copy(ID3D12Device *device,
 	ID3D12GraphicsCommandList *list, const DX12TextureView &source, UINT64 generation,
 	DX12GraphicsTextureSource::Operation operation, const std::wstring *destinationName)
@@ -515,6 +544,15 @@ std::shared_ptr<const DX12TextureView> DX12DrawTextureCaptureUtils::Copy(ID3D12D
 			desc.Format = typeless;
 		DXGI_FORMAT srvFormat = srcDepth ? CopyDescDepthToSrvFormat(desc.Format) : source.desc.Format;
 		ApplyDestinationTextureOverrides(desc, srvFormat, destinationName);
+		auto view = FullTextureView(desc, source.desc);
+		if (srvFormat != DXGI_FORMAT_UNKNOWN)
+			view.Format = srvFormat;
+		if (destinationName && !destinationName->empty()) {
+			if (auto pooled = DX12TryAcquireNamedCopyDescVariant(device, *destinationName, generation, desc, view)) {
+				DX12RetainRecordedPipelineObject(list, state, pooled->resource.Get());
+				return pooled;
+			}
+		}
 		D3D12_HEAP_PROPERTIES props{D3D12_HEAP_TYPE_DEFAULT};
 		props.CreationNodeMask = props.VisibleNodeMask = 1;
 		Microsoft::WRL::ComPtr<ID3D12Resource> texture;
@@ -524,12 +562,11 @@ std::shared_ptr<const DX12TextureView> DX12DrawTextureCaptureUtils::Copy(ID3D12D
 		if (FAILED(device->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, readState,
 			nullptr, IID_PPV_ARGS(&texture))) || !DX12DrawTextureSrvViewUtils::CreateSrvHeap(device, heap.GetAddressOf()))
 			return {};
-		auto view = FullTextureView(desc, source.desc);
-		if (srvFormat != DXGI_FORMAT_UNKNOWN)
-			view.Format = srvFormat;
 		device->CreateShaderResourceView(texture.Get(), &view, heap->GetCPUDescriptorHandleForHeapStart());
 		DX12RetainRecordedPipelineObject(list, state, texture.Get());
-		return std::make_shared<DX12TextureView>(device, texture.Get(), view, heap.Get(), 0);
+		auto created = std::make_shared<DX12TextureView>(device, texture.Get(), view, heap.Get(), 0);
+		created->isCopyDescTexture = true;
+		return created;
 	}
 	const bool resolve = operation == DX12GraphicsTextureSource::Operation::ResolveMsaa;
 	const DXGI_FORMAT overrideResolveFmt = resolve ? LookupDestinationOverrideFormat(destinationName) : DXGI_FORMAT_UNKNOWN;

@@ -3534,6 +3534,99 @@ void TestWrapperState(ID3D12Device *device)
 		"Present-only configuration skipped");
 }
 
+void TestTextureStagingReuse(ID3D12Device *device)
+{
+	using Upload = DX12DdsTextureLoadUtils;
+	Require(Upload::EnsureUploadChannel(device), "texture staging channel");
+	D3D12_RESOURCE_DESC desc = {};
+	desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+	desc.Width = 65;
+	desc.Height = 8;
+	desc.DepthOrArraySize = desc.MipLevels = desc.SampleDesc.Count = 1;
+	desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> layouts(1);
+	UINT64 bytes = 0;
+	device->GetCopyableFootprints(&desc, 0, 1, 0, layouts.data(), nullptr, nullptr, &bytes);
+	D3D12_HEAP_PROPERTIES heap = {};
+	heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+
+	ComPtr<ID3D12Device> wrapped = device;
+	void *pointer = wrapped.Detach();
+	Require(DX12Wrapper::WrapD3D12DeviceResult(__uuidof(ID3D12Device), &pointer), "wrap staging test device");
+	wrapped.Attach(static_cast<ID3D12Device *>(pointer));
+	const D3D12_RANGE empty = {};
+	auto fill = [&](ID3D12Resource *buffer, BYTE value) {
+		void *mapped = nullptr;
+		Check(buffer->Map(0, &empty, &mapped));
+		memset(mapped, value, static_cast<size_t>(bytes));
+		buffer->Unmap(0, nullptr);
+	};
+
+	for (bool owned : {false, true}) {
+		ComPtr<ID3D12Resource> texture;
+		Check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+			D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&texture)));
+		auto staging = Buffer(device, D3D12_HEAP_TYPE_UPLOAD, bytes);
+		fill(staging.Get(), 0x34);
+		auto *original = staging.Get();
+		ComPtr<ID3D12Fence> gate;
+		Check(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate)));
+		Check(Upload::s_uploadQueue->Wait(gate.Get(), 1));
+		const bool submitted = Upload::ExecuteTextureUpload(device, texture.Get(), staging.Get(),
+			1, layouts, owned ? bytes : 0);
+		staging.Reset();
+		const auto early = Upload::TryTakeTextureUpload(device, bytes);
+		Check(gate->Signal(1));
+		Require(submitted && !early, "incomplete upload must never be reused");
+		Require(Upload::WaitUploadFence(Upload::s_uploadPendingFenceValue, 10000), "upload fence");
+		Require(!Upload::TryTakeTextureUpload(device, bytes + 1), "staging size mismatch");
+		Require(!Upload::TryTakeTextureUpload(wrapped.Get(), bytes), "wrapped device must allocate");
+		ComPtr<ID3D12Resource> taken;
+		taken.Attach(Upload::TryTakeTextureUpload(device, bytes));
+		Require(taken.Get() == (owned ? original : nullptr), "private texture staging only");
+		Require(!Upload::TryTakeTextureUpload(device, bytes), "staging handed out twice");
+		if (owned) {
+			ComPtr<ID3D12Resource> second;
+			Check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+				D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&second)));
+			fill(taken.Get(), 0xa5);
+			Require(Upload::ExecuteTextureUpload(device, second.Get(), taken.Get(), 1, layouts, bytes),
+				"resubmit private staging");
+			taken.Reset();
+			auto queue = Queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+			auto back = Buffer(device, D3D12_HEAP_TYPE_READBACK, 1024);
+			List copy(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+			const D3D12_BOX corner = {64, 7, 0, 65, 8, 1};
+			for (UINT i = 0; i != 2; ++i) {
+				D3D12_TEXTURE_COPY_LOCATION src = {}, dst = {};
+				src.pResource = i ? second.Get() : texture.Get();
+				src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+				dst.pResource = back.Get();
+				dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+				dst.PlacedFootprint.Offset = i * D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
+				dst.PlacedFootprint.Footprint = {desc.Format, 1, 1, 1, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT};
+				copy.list->CopyTextureRegion(&dst, 0, 0, 0, &src, &corner);
+			}
+			Check(copy.list->Close());
+			DX12UploadChannelWaitOnQueue(queue.Get());
+			copy.Submit(queue.Get());
+			Drain(device, queue.Get());
+			void *mapped = nullptr;
+			Check(back->Map(0, nullptr, &mapped));
+			const auto *pixels = static_cast<const BYTE *>(mapped);
+			const bool correct = pixels[0] == 0x34 && pixels[D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT] == 0xa5;
+			back->Unmap(0, &empty);
+			Require(correct, "staging reuse changed texture contents");
+		}
+		DX12UploadChannelDrainCompleted();
+		Require(!Upload::s_uploadHasInFlightResources.load() && !DX12UploadChannelHasPendingWork(),
+			"staging reuse must not interfere with retirement");
+		for (const auto &slot : Upload::s_uploadSlots)
+			Require(!slot.privateTextureUploadBytes && !slot.inFlightSrc && !slot.inFlightDst,
+				"retired slot still marked reusable");
+	}
+}
+
 void TestUploadFailure(ID3D12Device *device)
 {
 	using Upload = DX12DdsTextureLoadUtils;
@@ -3542,8 +3635,9 @@ void TestUploadFailure(ID3D12Device *device)
 	Upload::UploadChannelSlot slot;
 	Require(Upload::FinishUploadLocked(slot, texture.Get(), staging.Get(), 1, S_OK),
 		"successful upload publication");
+	slot.privateTextureUploadBytes = 256;
 	Require(!Upload::FinishUploadLocked(slot, texture.Get(), staging.Get(), 2, E_FAIL) &&
-		Upload::s_uploadPendingFenceValue == 1 && slot.busyUntilFence == 2,
+		Upload::s_uploadPendingFenceValue == 1 && slot.busyUntilFence == 2 && !slot.privateTextureUploadBytes,
 		"failed signal advertised or released its slot");
 	texture.Reset();
 	staging.Reset();
@@ -5833,6 +5927,8 @@ DX12IaReplacementExecutorCallbacks RecordingDrawCallbacks()
 	};
 	return callbacks;
 }
+
+#include "fixed_indexed_replay.inc"
 
 void TestLatencyCaches(ID3D12Device *device)
 {
@@ -15425,10 +15521,22 @@ static void TestVramEvictionLifecycle(ID3D12Device *device)
 		Require(texAlive && aliasAlive, "active <captured> alias keeps underlying file texture alive");
 	}
 
-	// Once both file texture and <captured> alias go idle past normal 5-minute wall-clock limit, both are evicted cleanly.
+	// Under ample VRAM headroom (< 70% budget), a 5-minute dungeon idle window
+	// must keep squad textures resident, then evict cleanly past the 20-minute limit.
 	extern void DX12AdvanceVramEvictTestClockMs(UINT64 deltaMs);
 	advancePresents(360);
 	DX12AdvanceVramEvictTestClockMs(301000ull);
+	RetireExpiredLoadedResources();
+	{
+		AcquireSRWLockShared(&gModLock);
+		const bool texStillResident = gLoadedResources.contains(L"ResourceEvictTex");
+		const bool aliasStillResident = gLoadedResources.contains(L"ResourceEvictAlias");
+		ReleaseSRWLockShared(&gModLock);
+		Require(texStillResident && aliasStillResident,
+			"ample VRAM headroom keeps squad file texture resident across 5-minute combat window");
+	}
+	advancePresents(120);
+	DX12AdvanceVramEvictTestClockMs(900000ull);
 	RetireExpiredLoadedResources();
 	{
 		AcquireSRWLockShared(&gModLock);
@@ -15620,6 +15728,63 @@ static void TestPreSkinVb0ResizeTagPropagation(ID3D12Device *device)
 		resizedHeap->Release();
 	DX12ModClearPreSkinOutputResizeMap();
 	ClearPreSkinOutputResizeCache();
+
+	// Verify active-namespace async background preload warms secondary skill
+	// buffers and textures in the activated namespace without touching other mods.
+	{
+		const auto preloadDir = CreateAuditFixtureDirectory(L"ns-preload-", "create namespace preload fixture");
+		const auto rootPath = preloadDir / L"d3dx.ini";
+		const auto activeIni = preloadDir / L"active_char.ini";
+		const auto idleIni = preloadDir / L"idle_char.ini";
+		const auto skillIb = preloadDir / L"skill.ib";
+		const auto idleIb = preloadDir / L"idle.ib";
+		const auto skillDds = preloadDir / L"skill.dds";
+		{
+			const uint16_t indices[6] = {0, 1, 2, 2, 1, 3};
+			std::ofstream ib1(skillIb, std::ios::binary);
+			ib1.write(reinterpret_cast<const char *>(indices), sizeof(indices));
+			std::ofstream ib2(idleIb, std::ios::binary);
+			ib2.write(reinterpret_cast<const char *>(indices), sizeof(indices));
+			WriteSinglePixelDds(skillDds, 0xff804020u);
+
+			std::ofstream rootOut(rootPath);
+			rootOut << "[Include]\ninclude = active_char.ini\ninclude = idle_char.ini\n";
+			std::ofstream actOut(activeIni);
+			actOut << "namespace = TestActiveCharNs\n"
+				<< "[ResourceSkillIb]\ntype = Buffer\nformat = DXGI_FORMAT_R16_UINT\nfilename = skill.ib\n"
+				<< "[ResourceSkillTex]\nfilename = skill.dds\n";
+			std::ofstream idleOut(idleIni);
+			idleOut << "namespace = TestIdleCharNs\n"
+				<< "[ResourceIdleIb]\ntype = Buffer\nformat = DXGI_FORMAT_R16_UINT\nfilename = idle.ib\n";
+		}
+		Require(DX12ModRuntimeLoad(rootPath.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload),
+			"load active namespace preload fixture");
+		DX12ModRefreshRuntimeStateAfterReload();
+		DX12SetAuditActiveNamespacePreloadEnabled(true);
+		DX12ModScheduleActiveNamespacePreload(device, 0, L"TestActiveCharNs", DX12ModGetReloadGenerationFast());
+		DX12WaitActiveNamespacePreloadForAudit();
+		DX12SetAuditActiveNamespacePreloadEnabled(false);
+		if (DX12DdsTextureLoadUtils::s_uploadPendingFenceValue)
+			Require(DX12DdsTextureLoadUtils::WaitUploadFence(
+				DX12DdsTextureLoadUtils::s_uploadPendingFenceValue, 10000), "wait preloaded texture upload");
+		DX12UploadChannelDrainCompleted();
+		{
+			DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+			const auto itSkillIb = gLoadedResources.find(L"Resource\\TestActiveCharNs\\SkillIb");
+			const auto itSkillTex = gLoadedResources.find(L"Resource\\TestActiveCharNs\\SkillTex");
+			const auto itIdleIb = gLoadedResources.find(L"Resource\\TestIdleCharNs\\IdleIb");
+			const bool skillIbReady = itSkillIb != gLoadedResources.end() && itSkillIb->second.resource != nullptr;
+			const bool skillTexReady = itSkillTex != gLoadedResources.end() && itSkillTex->second.drawSrvTextureResource != nullptr;
+			const bool idleIbUntouched = itIdleIb == gLoadedResources.end() || itIdleIb->second.resource == nullptr;
+			ReleaseSRWLockShared(&gModLock);
+			Require(skillIbReady && skillTexReady && idleIbUntouched,
+				"active namespace background preload warms skill IB + DDS without loading inactive mod namespaces");
+		}
+		DX12ShutdownActiveNamespacePreload();
+		std::error_code ec;
+		std::filesystem::remove_all(preloadDir, ec);
+	}
+
 	puts("PASS DX12 PreSkin VB0 resize tag propagation");
 }
 
@@ -16466,9 +16631,15 @@ void TestPerfBatch20261219(ID3D12Device *device)
 	puts("PASS TestPerfBatch20261219 (namespaced writes, Present, patch pool, IndependentDraw cache, offscreen tail-batching, mirror-free DirectDraw)");
 }
 
+#include "lifetime_tracker.inc"
+
 int main(int argc, char **argv)
 {
 	try {
+		if (argc == 2 && !strcmp(argv[1], "--lifetime-tracker")) {
+			TestLifetimeTracker();
+			return 0;
+		}
 		if (argc == 2 && !strcmp(argv[1], "--indexed-selector")) {
 			TestIndexedSelector();
 			puts("PASS independent indexed draw selector");
@@ -16665,6 +16836,10 @@ int main(int argc, char **argv)
 			puts("PASS WARP same-list GPU-written indirect graphics arguments, F10 and replay");
 			return FinishGpuAudit(device.Get(), debug != nullptr);
 		}
+		if (argc == 2 && !strcmp(argv[1], "--fixed-indexed-replay")) {
+			TestFixedIndexedReplay(device.Get());
+			return FinishGpuAudit(device.Get(), debug != nullptr);
+		}
 		if (argc == 2 && !strcmp(argv[1], "--static-draw-abort")) {
 			TestStaticDrawAbort(device.Get());
 			return FinishGpuAudit(device.Get(), debug != nullptr);
@@ -16697,6 +16872,11 @@ int main(int argc, char **argv)
 		if (argc == 2 && !strcmp(argv[1], "--graphics-preset-signals")) {
 			TestSwapChain(factory.Get(), device.Get(), SwapChainAudit::PresentPresets);
 			puts("PASS DX12 drawn graphics preset signals");
+			return FinishGpuAudit(device.Get(), debug != nullptr);
+		}
+		if (argc == 2 && !strcmp(argv[1], "--texture-staging-reuse")) {
+			TestTextureStagingReuse(device.Get());
+			puts("PASS DX12 texture staging reuse");
 			return FinishGpuAudit(device.Get(), debug != nullptr);
 		}
 		if (argc == 2 && !strcmp(argv[1], "--sparse-draw-scene")) {

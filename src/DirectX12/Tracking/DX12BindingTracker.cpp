@@ -899,6 +899,55 @@ static UINT64 GetRuntimeDescriptorQuerySerial(
 	return serial ? serial : 1;
 }
 
+// Minimal descriptor-only view of runtimeState for GetCurrentDescriptors:
+// avoids zero-initializing ~60KB of CommandListBindingState arrays + copying
+// ~40KB of unused constants, IA buffers, and opposite-stage root tables.
+static bool BuildRuntimeDescriptorQuerySnapshot(
+	const DX12SimulateContext *runtimeState,
+	bool compute,
+	CommandListBindingState *snapshot,
+	bool includeComputeConstants = false)
+{
+	if (!runtimeState || !snapshot)
+		return false;
+	snapshot->pipelineState = runtimeState->pipelineState;
+	snapshot->graphicsRootSignature = runtimeState->graphicsRootSignature;
+	snapshot->computeRootSignature = runtimeState->computeRootSignature;
+	snapshot->pipelineShaderInfo = {};
+	snapshot->pipelineShaderInfoValid = false;
+	snapshot->cbvSrvUavHeap = runtimeState->cbvSrvUavHeap;
+	snapshot->samplerHeap = runtimeState->samplerHeap;
+	snapshot->runtimeCbvSrvUavHeapResolved = runtimeState->runtimeCbvSrvUavHeapResolved;
+	snapshot->runtimeCbvSrvUavHeap = runtimeState->runtimeCbvSrvUavHeap;
+	snapshot->runtimeSamplerHeapResolved = runtimeState->runtimeSamplerHeapResolved;
+	snapshot->runtimeSamplerHeap = runtimeState->runtimeSamplerHeap;
+	snapshot->computeBindingSerial = runtimeState->computeBindingSerial;
+	snapshot->bindingQuerySerial = runtimeState->bindingQuerySerial;
+	if (compute) {
+		snapshot->computeTableValidCount = runtimeState->computeRootTableValidCount;
+		memcpy(snapshot->computeTables,
+			runtimeState->computeRootTables,
+			sizeof(snapshot->computeTables));
+		memcpy(snapshot->computeRootDescriptors,
+			runtimeState->computeRootDescriptors,
+			sizeof(snapshot->computeRootDescriptors));
+		if (includeComputeConstants) {
+			memcpy(snapshot->computeRootConstants,
+				runtimeState->computeRootConstants,
+				sizeof(snapshot->computeRootConstants));
+		}
+	} else {
+		snapshot->graphicsTableValidCount = runtimeState->graphicsRootTableValidCount;
+		memcpy(snapshot->graphicsTables,
+			runtimeState->graphicsRootTables,
+			sizeof(snapshot->graphicsTables));
+		memcpy(snapshot->graphicsRootDescriptors,
+			runtimeState->graphicsRootDescriptors,
+			sizeof(snapshot->graphicsRootDescriptors));
+	}
+	return true;
+}
+
 static bool BuildRuntimeBindingSnapshot(
 	const DX12SimulateContext *runtimeState,
 	CommandListBindingState *snapshot)
@@ -1178,6 +1227,22 @@ public:
 			snapshot, compute, event);
 	}
 
+	static std::shared_ptr<const DX12RootSignatureSummary> ResolveQueryRootSignatureShared(
+		const CommandListBindingState &snapshot,
+		bool compute)
+	{
+		ID3D12RootSignature *rootSignature = compute ?
+			snapshot.computeRootSignature : snapshot.graphicsRootSignature;
+		if (!rootSignature && snapshot.pipelineState) {
+			DX12PsoShaderInfo shaderInfo = snapshot.pipelineShaderInfo;
+			if (shaderInfo.psoIndex == 0)
+				DX12GetPipelineStateShaderInfo(snapshot.pipelineState, &shaderInfo);
+			if (shaderInfo.psoIndex != 0)
+				DX12GetPsoRootSignature(shaderInfo.psoIndex, &rootSignature);
+		}
+		return rootSignature ? DX12GetRootSignatureSummaryShared(rootSignature) : nullptr;
+	}
+
 	static bool CollectDescriptorBindings(
 		const CommandListBindingState &snapshot,
 		bool compute,
@@ -1196,22 +1261,21 @@ public:
 			*observedSlotHeap = nullptr;
 		if (observedSlots)
 			observedSlots->clear();
-		BindingEvent event;
-		BuildEventForQuery(snapshot, compute, &event);
-		DX12RootSignatureSummary rootSignature;
-		const bool hasRootSignature =
-			DX12BindingTrackerQuery::GetRootSignatureForEvent(
-				event, compute, &rootSignature);
+		const auto rootSignatureShared = ResolveQueryRootSignatureShared(snapshot, compute);
+		const bool hasRootSignature = rootSignatureShared != nullptr;
 		const bool completeDescriptorResourceInfo =
 			rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_CBV ||
 			rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV ||
 			rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+		static thread_local std::vector<SIZE_T> tlsCpuHandles;
+		static thread_local std::vector<DX12DescriptorSummary> tlsDescriptors;
+		static thread_local std::vector<uint8_t> tlsFound;
 		for (UINT root = 0; root < MaxRootParameters; ++root) {
 			const RootTableState &table = compute ?
 				snapshot.computeTables[root] : snapshot.graphicsTables[root];
 			if (table.valid) {
 				const DX12RootParameterSummary *parameter =
-					hasRootSignature ? DX12BindingTrackerQuery::FindRootParameter(rootSignature, root) : nullptr;
+					hasRootSignature ? DX12BindingTrackerQuery::FindRootParameter(*rootSignatureShared, root) : nullptr;
 						if (parameter && parameter->parameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
 					for (const DX12RootDescriptorRangeSummary &range : parameter->ranges) {
 						if (range.rangeType != rangeType)
@@ -1224,12 +1288,10 @@ public:
 							(table.baseDescriptor.ptr - heap.gpuStart) / heap.increment;
 						const UINT count = DX12BindingTrackerQuery::DescriptorCountForRange(
 							heap, tableBaseIndex, range);
-						std::vector<SIZE_T> cpuHandles;
-						std::vector<DX12DescriptorSummary> descriptors;
-						std::vector<uint8_t> found;
 						if (observedSlotHeap && heap.heap && !*observedSlotHeap)
 							*observedSlotHeap = heap.heap;
-						cpuHandles.reserve(count);
+						tlsCpuHandles.clear();
+						tlsCpuHandles.reserve(count);
 						for (UINT offset = 0; offset < count; ++offset) {
 							const UINT64 descriptorIndex =
 								tableBaseIndex + range.effectiveOffset + offset;
@@ -1239,29 +1301,80 @@ public:
 								observedSlots->push_back(static_cast<UINT>(descriptorIndex));
 							const SIZE_T cpuHandle =
 								heap.cpuStart + static_cast<SIZE_T>(descriptorIndex) * heap.increment;
-							cpuHandles.push_back(cpuHandle);
+							tlsCpuHandles.push_back(cpuHandle);
 						}
-						descriptors.resize(cpuHandles.size());
-						found.resize(cpuHandles.size());
-						DX12FindDescriptorSummariesByCpuHandle(
-							cpuHandles.data(), cpuHandles.size(),
-							descriptors.data(), found.data(),
-							completeDescriptorResourceInfo);
+						if (tlsCpuHandles.empty())
+							continue;
+						const bool completeLogicalViews = DX12StageGates::CompleteLogicalViews();
 						const bool nativePaletteViews =
 							DX12StageGates::Enabled(DX12StageGates::Gate::NativePaletteViews);
 						const bool tryNativeTex2DSrv =
 							rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV && nativePaletteViews;
 						const bool tryNativeCbv =
 							rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_CBV && nativePaletteViews;
-						for (UINT offset = 0; offset < cpuHandles.size(); ++offset) {
-							if (!found[offset] && tryNativeTex2DSrv) {
-								found[offset] = DX12FindNativeTexture2DSrv(
-									cpuHandles[offset], &descriptors[offset]) ? 1 : 0;
-							} else if (!found[offset] && tryNativeCbv) {
-								found[offset] = DX12FindNativeCbv(
-									cpuHandles[offset], &descriptors[offset]) ? 1 : 0;
+						if (!completeLogicalViews) {
+							if (!tryNativeTex2DSrv && !tryNativeCbv)
+								continue;
+							DX12DescriptorHeapShadowUtils::ResolvedHeapSlotRaw rawBase{};
+							if (!DX12DescriptorHeapShadowUtils::ResolveHeapSlotFastRaw(
+									tlsCpuHandles[0], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, &rawBase) ||
+								!rawBase.heap ||
+								!rawBase.heap->hasNativeTexture2DSrvs.load(std::memory_order_acquire))
+								continue;
+							const UINT rangeSlots = static_cast<UINT>(tlsCpuHandles.size());
+							if (tryNativeTex2DSrv &&
+								!rawBase.heap->HasAnyNativeTex2DSrvBitInRange(rawBase.slot, rangeSlots))
+								continue;
+							if (tryNativeCbv &&
+								!rawBase.heap->HasAnyNativeSlotInRange(rawBase.slot, rangeSlots, true))
+								continue;
+							for (UINT offset = 0; offset < rangeSlots; ++offset) {
+								const UINT slotIdx = rawBase.slot + offset;
+								if (tryNativeTex2DSrv && !rawBase.heap->HasNativeTex2DSrvBit(slotIdx))
+									continue;
+								if (tryNativeCbv && !rawBase.heap->HasNativeCbvBit(slotIdx))
+									continue;
+								DX12DescriptorSummary descSummary{};
+								const bool ok = tryNativeTex2DSrv
+									? DX12FindNativeTexture2DSrv(tlsCpuHandles[offset], &descSummary)
+									: DX12FindNativeCbv(tlsCpuHandles[offset], &descSummary);
+								if (!ok || descSummary.kind != descriptorKind)
+									continue;
+								DX12CurrentComputeUavBinding binding;
+								binding.rootParameterIndex = root;
+								binding.rangeIndex = range.rangeIndex;
+								binding.shaderVisibility = range.shaderVisibility;
+								binding.shaderRegister = range.baseShaderRegister + offset;
+								binding.registerSpace = range.registerSpace;
+								binding.descriptorOffset = range.effectiveOffset + offset;
+								binding.descriptorIncrement = heap.increment;
+								binding.tableCopyCount = count;
+								binding.tableCpuStart =
+									heap.cpuStart + static_cast<SIZE_T>(tableBaseIndex) * heap.increment;
+								binding.tableGpuStart.ptr =
+									heap.gpuStart + tableBaseIndex * heap.increment;
+								binding.tableHeap = heap.heap;
+								binding.descriptor = std::move(descSummary);
+								binding.hasDescriptor = true;
+								outBindings->push_back(std::move(binding));
 							}
-							if (!found[offset] || descriptors[offset].kind != descriptorKind)
+							continue;
+						}
+						tlsDescriptors.resize(tlsCpuHandles.size());
+						tlsFound.resize(tlsCpuHandles.size());
+						DX12FindDescriptorSummariesByCpuHandle(
+							tlsCpuHandles.data(), tlsCpuHandles.size(),
+							tlsDescriptors.data(), tlsFound.data(),
+							completeDescriptorResourceInfo);
+						for (UINT offset = 0; offset < tlsCpuHandles.size(); ++offset) {
+							if (!tlsFound[offset] && tryNativeTex2DSrv) {
+								tlsFound[offset] = DX12FindNativeTexture2DSrv(
+									tlsCpuHandles[offset], &tlsDescriptors[offset]) ? 1 : 0;
+							} else if (!tlsFound[offset] && tryNativeCbv) {
+								tlsFound[offset] = DX12FindNativeCbv(
+									tlsCpuHandles[offset], &tlsDescriptors[offset]) ? 1 : 0;
+							}
+							if (!tlsFound[offset] || tlsDescriptors[offset].kind != descriptorKind)
 								continue;
 							DX12CurrentComputeUavBinding binding;
 							binding.rootParameterIndex = root;
@@ -1277,7 +1390,7 @@ public:
 							binding.tableGpuStart.ptr =
 								heap.gpuStart + tableBaseIndex * heap.increment;
 							binding.tableHeap = heap.heap;
-							binding.descriptor = descriptors[offset];
+							binding.descriptor = tlsDescriptors[offset];
 							binding.hasDescriptor = true;
 							outBindings->push_back(std::move(binding));
 						}
@@ -1330,7 +1443,7 @@ public:
 				binding.rootParameterIndex = root;
 				if (hasRootSignature) {
 					const DX12RootParameterSummary *parameter =
-						DX12BindingTrackerQuery::FindRootParameter(rootSignature, root);
+						DX12BindingTrackerQuery::FindRootParameter(*rootSignatureShared, root);
 					if (parameter) {
 						binding.shaderVisibility = parameter->shaderVisibility;
 						binding.shaderRegister = parameter->shaderRegister;
@@ -1361,13 +1474,9 @@ public:
 			return false;
 
 		outBindings->clear();
-		BindingEvent event;
-		BuildEventForQuery(snapshot, compute, &event);
-		DX12RootSignatureSummary rootSignature;
-		const bool hasRootSignature =
-			DX12BindingTrackerQuery::GetRootSignatureForEvent(
-				event, compute, &rootSignature);
-		if ((requireParsedSignature || denied) && (!hasRootSignature || !rootSignature.parsed || (rootSignature.flags & denied)))
+		const auto rootSignatureShared = ResolveQueryRootSignatureShared(snapshot, compute);
+		const bool hasRootSignature = rootSignatureShared != nullptr;
+		if ((requireParsedSignature || denied) && (!hasRootSignature || !rootSignatureShared->parsed || (rootSignatureShared->flags & denied)))
 			return false;
 		if (!hasRootSignature) {
 			std::vector<DX12CurrentComputeUavBinding> allBindings;
@@ -1392,7 +1501,7 @@ public:
 			const RootTableState &table = compute ?
 				snapshot.computeTables[root] : snapshot.graphicsTables[root];
 			const DX12RootParameterSummary *parameter =
-				DX12BindingTrackerQuery::FindRootParameter(rootSignature, root);
+				DX12BindingTrackerQuery::FindRootParameter(*rootSignatureShared, root);
 			if (table.valid && parameter &&
 			    parameter->parameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
 				for (const DX12RootDescriptorRangeSummary &range : parameter->ranges) {
@@ -1482,15 +1591,12 @@ public:
 		if (cbvs) cbvs->clear();
 		if (constants) constants->clear();
 
-		BindingEvent event;
-		BuildEventForQuery(snapshot, true, &event);
-		DX12RootSignatureSummary rootSignature;
-		const bool hasRootSignature =
-			DX12BindingTrackerQuery::GetRootSignatureForEvent(event, true, &rootSignature);
+		const auto rootSignatureShared = ResolveQueryRootSignatureShared(snapshot, true);
+		const bool hasRootSignature = rootSignatureShared != nullptr;
 
 		// Root-signature-driven iteration: use declared parameter count as upper bound.
 		const UINT maxRoot = hasRootSignature
-			? static_cast<UINT>(rootSignature.parameters.size())
+			? static_cast<UINT>(rootSignatureShared->parameters.size())
 			: MaxRootParameters;
 
 		static thread_local std::vector<SIZE_T> tlsCpuHandles;
@@ -1501,7 +1607,7 @@ public:
 			const RootTableState &table = snapshot.computeTables[root];
 			if (table.valid) {
 				const DX12RootParameterSummary *parameter =
-					hasRootSignature ? DX12BindingTrackerQuery::FindRootParameter(rootSignature, root) : nullptr;
+					hasRootSignature ? DX12BindingTrackerQuery::FindRootParameter(*rootSignatureShared, root) : nullptr;
 				if (parameter && parameter->parameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
 					DX12DescriptorHeapSummary heap = {};
 					if (!DX12BindingTrackerQueryCacheUtils::ResolveTableHeap(
@@ -1611,7 +1717,7 @@ public:
 					DX12CurrentComputeUavBinding binding;
 					binding.rootParameterIndex = root;
 					if (hasRootSignature) {
-						const DX12RootParameterSummary *p = DX12BindingTrackerQuery::FindRootParameter(rootSignature, root);
+						const DX12RootParameterSummary *p = DX12BindingTrackerQuery::FindRootParameter(*rootSignatureShared, root);
 						if (p) {
 							binding.shaderVisibility = p->shaderVisibility;
 							binding.shaderRegister = p->shaderRegister;
@@ -4019,7 +4125,7 @@ bool DX12BindingTracker::GetCurrentDescriptors(
 	static thread_local CommandListBindingState snapshot;
 	UINT64 bindingQuerySerial = 0;
 	const bool snapshotReady = preferRuntimeSnapshot ?
-		BuildRuntimeBindingSnapshot(runtimeState, &snapshot) :
+		BuildRuntimeDescriptorQuerySnapshot(runtimeState, compute, &snapshot) :
 		DX12BindingTracker::SnapshotBindingState(
 			commandList, &snapshot, &bindingQuerySerial);
 	if (!snapshotReady)
@@ -4053,7 +4159,8 @@ bool DX12BindingTracker::GetCurrentDescriptors(
 	}
 
 	ID3D12DescriptorHeap *observedSlotHeap = nullptr;
-	std::vector<UINT> observedSlots;
+	static thread_local std::vector<UINT> observedSlots;
+	observedSlots.clear();
 	const bool foundAny = DX12BindingTrackerQueryCacheUtils::CollectDescriptorBindings(
 		snapshot,
 		compute,
@@ -4082,8 +4189,10 @@ bool DX12BindingTracker::GetCurrentDescriptors(
 	if (preferRuntimeSnapshot &&
 			runtimeState &&
 			bindingQuerySerial != 0 && stable) {
-		std::vector<UINT64> observedSlotVersions(observedSlots.size());
-		std::vector<UINT64> observedSlotValueIds(observedSlots.size());
+		static thread_local std::vector<UINT64> observedSlotVersions;
+		static thread_local std::vector<UINT64> observedSlotValueIds;
+		observedSlotVersions.resize(observedSlots.size());
+		observedSlotValueIds.resize(observedSlots.size());
 		bool observedSlotsValid = true;
 		if (!observedSlots.empty()) {
 			observedSlotsValid =
@@ -4132,11 +4241,23 @@ bool DX12BindingTracker::GetCurrentComputeAll(
 	// thread_local: see the note in SnapshotBindingState's pre-skin caller.
 	static thread_local CommandListBindingState snapshot;
 	UINT64 bindingQuerySerial = 0;
+	DX12SimulateContext *runtimeState =
+		DX12CommandListRuntime::GetStatePtrFast(commandList);
+	const DX12CommandListTrackingState tracking =
+		runtimeState ?
+			DX12CommandListRuntime::GetTrackingState(runtimeState) :
+			DX12CommandListTrackingState();
+	const bool preferRuntimeSnapshot = runtimeState && !tracking.trackBindings;
 	DX12_PROF_STAGE_BEGIN(BindSnapshot);
-	if (!DX12BindingTracker::SnapshotBindingState(commandList, &snapshot, &bindingQuerySerial)) {
+	const bool snapshotOk = preferRuntimeSnapshot
+		? BuildRuntimeDescriptorQuerySnapshot(runtimeState, true, &snapshot, constants != nullptr)
+		: DX12BindingTracker::SnapshotBindingState(commandList, &snapshot, &bindingQuerySerial);
+	if (!snapshotOk) {
 		DX12_PROF_STAGE_END(BindSnapshot);
 		return false;
 	}
+	if (preferRuntimeSnapshot)
+		bindingQuerySerial = snapshot.bindingQuerySerial ? snapshot.bindingQuerySerial : 1;
 	DX12_PROF_STAGE_END(BindSnapshot);
 	const ID3D12DescriptorHeap *cbvSrvUavHeap = snapshot.cbvSrvUavHeap;
 	const UINT64 cbvSrvUavHeapVersion = DX12GetDescriptorHeapVersion(

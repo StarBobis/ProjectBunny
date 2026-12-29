@@ -134,11 +134,13 @@ public:
 		bool everUsed = false;     // first use skips Reset (see below)
 		ID3D12Resource *inFlightDst = nullptr;
 		ID3D12Resource *inFlightSrc = nullptr;
+		UINT64 privateTextureUploadBytes = 0;
 		ID3D12Resource *unfencedTexture = nullptr;
 		ID3D12Resource *unfencedUpload = nullptr;
 
 		void ReleaseInFlightResources()
 		{
+			privateTextureUploadBytes = 0;
 			if (inFlightSrc) {
 				inFlightSrc->Release();
 				inFlightSrc = nullptr;
@@ -513,12 +515,46 @@ public:
 		return submitted;
 	}
 
+	// Reuse only a private file-load buffer that has finished GPU work but
+	// has not been drained yet. Never retain spare resources or wait for one.
+	static ID3D12Resource *TryTakeTextureUpload(ID3D12Device *device, UINT64 bytes)
+	{
+		if (!device || !bytes || t_uploadSubmitInLock ||
+		    !s_uploadHasInFlightResources.load(std::memory_order_acquire))
+			return nullptr;
+		if (!TryAcquireSRWLockExclusive(&s_uploadLock))
+			return nullptr;
+
+		ID3D12Resource *upload = nullptr;
+		// Wrapped devices must still observe the original creation and map calls.
+		if (s_uploadDevice == device && s_uploadFence) {
+			const UINT64 completed = s_uploadFence->GetCompletedValue();
+			if (completed != UINT64_MAX) {
+				for (auto &slot : s_uploadSlots) {
+					if (slot.privateTextureUploadBytes != bytes || !slot.inFlightSrc ||
+					    slot.unfencedUpload || !slot.busyUntilFence || slot.busyUntilFence > completed)
+						continue;
+					upload = slot.inFlightSrc;
+					slot.inFlightSrc = nullptr;
+					slot.privateTextureUploadBytes = 0;
+					// inFlightDst stays live for normal allocator/list retirement.
+					break;
+				}
+			}
+		}
+		ReleaseSRWLockExclusive(&s_uploadLock);
+		return upload;
+	}
+
+	// A nonzero privateUploadBytes transfers exclusive use of an exact-size
+	// staging buffer after submission. Borrowed uploads must leave it zero.
 	static bool ExecuteTextureUpload(
 		ID3D12Device *device,
 		ID3D12Resource *texture,
 		ID3D12Resource *upload,
 		UINT subresourceCount,
-		const std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> &layouts)
+		const std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> &layouts,
+		UINT64 privateUploadBytes = 0)
 	{
 		if (!device || !texture || !upload || subresourceCount == 0) {
 			DX12_LOG_FLUSH("DX12TextureUpload",
@@ -588,6 +624,8 @@ public:
 		DX12InternalReplayState::Leave();
 		t_uploadSubmitInLock = false;
 		const bool submitted = FinishUploadLocked(slot, rawTexture, rawUpload, fenceValue, signalHr);
+		if (submitted && device == s_uploadDevice && upload == rawUpload)
+			slot.privateTextureUploadBytes = privateUploadBytes;
 		ReleaseSRWLockExclusive(&s_uploadLock);
 		if (!submitted)
 			DX12_LOG_FLUSH("DX12TextureUpload", "stage=signal_failed,hr=0x%lx", signalHr);
@@ -835,21 +873,30 @@ public:
 		uploadHeap.CreationNodeMask = 1;
 		uploadHeap.VisibleNodeMask = 1;
 
-		ID3D12Resource *upload = nullptr;
-		hr = device->CreateCommittedResource(
-			&uploadHeap, D3D12_HEAP_FLAG_NONE, &uploadDesc,
-			D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&upload));
-		if (FAILED(hr) || !upload) {
-			texture->Release();
-			DX12_LOG_FLUSH("DX12DrawSrvReplacement",
-				"stage=texture_load_fail,reason=create_upload_failed,hr=0x%lx,resource=%S,bytes=%llu",
-				hr, resource->name.c_str(), static_cast<unsigned long long>(uploadBytes));
-			return false;
-		}
-
+		ID3D12Resource *upload = TryTakeTextureUpload(device, uploadBytes);
 		void *mapped = nullptr;
 		D3D12_RANGE readRange = {};
-		hr = upload->Map(0, &readRange, &mapped);
+		if (upload) {
+			hr = upload->Map(0, &readRange, &mapped);
+			if (FAILED(hr) || !mapped) {
+				upload->Release();
+				upload = nullptr;
+				mapped = nullptr;
+			}
+		}
+		if (!upload) {
+			hr = device->CreateCommittedResource(
+				&uploadHeap, D3D12_HEAP_FLAG_NONE, &uploadDesc,
+				D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&upload));
+			if (FAILED(hr) || !upload) {
+				texture->Release();
+				DX12_LOG_FLUSH("DX12DrawSrvReplacement",
+					"stage=texture_load_fail,reason=create_upload_failed,hr=0x%lx,resource=%S,bytes=%llu",
+					hr, resource->name.c_str(), static_cast<unsigned long long>(uploadBytes));
+				return false;
+			}
+			hr = upload->Map(0, &readRange, &mapped);
+		}
 		if (FAILED(hr) || !mapped) {
 			upload->Release();
 			texture->Release();
@@ -874,7 +921,8 @@ public:
 				for (UINT64 row = 0; row < rowCount; ++row) {
 					unsigned char *rowDst = dst + row * dstRowPitch;
 					memcpy(rowDst, src + row * subresource.rowBytes, static_cast<size_t>(subresource.rowBytes));
-					if (padBytes)
+					// The final row of a footprint need not include trailing padding.
+					if (padBytes && row + 1 < rowCount)
 						memset(rowDst + subresource.rowBytes, 0, padBytes);
 				}
 			}
@@ -900,7 +948,7 @@ public:
 		// queue waits on the upload fence before it executes work using the SRV.
 		DX12MarkStage("tex_upload");
 		if (!ExecuteTextureUpload(
-				device, texture, upload, subresourceCount, layouts)) {
+				device, texture, upload, subresourceCount, layouts, uploadBytes)) {
 			upload->Release();
 			texture->Release();
 			srvHeap->Release();

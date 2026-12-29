@@ -1397,14 +1397,14 @@ struct TlsPreSkinResizeResolveSlot
 
 struct TlsPreSkinResizeResolveTable
 {
-	static constexpr size_t kSlotCount = 32;
+	static constexpr size_t kSlotCount = 512;
 	static constexpr size_t kSlotMask = kSlotCount - 1;
 	std::array<TlsPreSkinResizeResolveSlot, kSlotCount> slots = {};
 
 	static size_t SlotIndex(UINT64 gpuVa)
 	{
 		const UINT64 key = gpuVa >> 6;
-		return static_cast<size_t>(key ^ (key >> 5) ^ (key >> 10)) & kSlotMask;
+		return static_cast<size_t>(key ^ (key >> 9) ^ (key >> 18)) & kSlotMask;
 	}
 
 	void Clear()
@@ -5154,8 +5154,15 @@ static bool ExecuteNativePreSkinCommandList(
 		? config->preSkinOutputProducerTag
 		: DX12HashPreSkinResourceTag(memo.outputBindingKey);
 	if (config->preSkinNamespaceIndex >= 0) {
+		const int32_t nsIdx = config->preSkinNamespaceIndex;
 		DX12ModMarkNamespacePreSkinActive(
-			config->preSkinNamespaceIndex, DX12RuntimeState::GetPresentCount());
+			nsIdx, DX12RuntimeState::GetPresentCount());
+		if (static_cast<size_t>(nsIdx) < kMaxPreSkinNamespaces &&
+			gPreSkinNamespacePreloadQueued[static_cast<size_t>(nsIdx)].load(std::memory_order_relaxed) == 0 &&
+			DX12StageGates::Enabled(DX12StageGates::Gate::ModActiveNamespacePreload)) {
+			DX12ModScheduleActiveNamespacePreload(
+				unwrappedDevice, nsIdx, config->iniNamespace, generation);
+		}
 	}
 
 	if (wroteDirectlyToResized) {

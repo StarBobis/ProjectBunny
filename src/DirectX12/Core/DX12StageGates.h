@@ -56,7 +56,11 @@
 	X(MirrorCopySimple, mirror_copy_simple, Bit(Gate::DescriptorMirror)) \
 	X(MirrorDeferCbv, mirror_defer_cbv, Bit(Gate::MirrorCbv) | Bit(Gate::DescriptorCbv)) \
 	X(TextureHashEager, texture_hash_eager, 0) \
-	X(NativePaletteViews, descriptor_native_palette_views, Bit(Gate::DescriptorHeap))
+	X(NativePaletteViews, descriptor_native_palette_views, Bit(Gate::DescriptorHeap)) \
+	X(ModDrawFixedIndexed, mod_draw_fixed_indexed, Bit(Gate::ModDrawApply)) \
+	X(ModDrawReuseSrvRows, mod_draw_reuse_srv_rows, Bit(Gate::ModDrawApply)) \
+	X(ModDrawIndexFallbackCache, mod_draw_index_fallback_cache, Bit(Gate::ModDrawMatch)) \
+	X(ModActiveNamespacePreload, mod_active_namespace_preload, Bit(Gate::ModExecute))
 
 namespace DX12StageGates
 {

@@ -2880,6 +2880,7 @@ if __name__ == "__main__":
     parser.add_argument("--dll", required=True, type=Path)
     parser.add_argument("--workload", required=True, type=Path)
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--dxc-exit-only", type=Path, metavar="DXC")
     modes.add_argument("--regex-cache-only", action="store_true")
     modes.add_argument("--analysis-options-only", action="store_true")
     modes.add_argument("--submit-wake-only", action="store_true")
@@ -2890,7 +2891,6 @@ if __name__ == "__main__":
     check_incomplete_dump()
     check_draw_plan_visibility()
     root = args.dll.resolve().parent
-    client = Client()
     with TemporaryDirectory(prefix="mcp-live-", dir=root) as directory:
         work = Path(directory)
         workload = work / ("analysis_options_workload.exe" if args.analysis_options_only else args.workload.name)
@@ -2901,6 +2901,22 @@ if __name__ == "__main__":
             dxc = Path(__file__).resolve().parents[1] / "third_party" / "dxc"
             for dependency in ("dxcompiler.dll", "dxil.dll"):
                 shutil.copyfile(dxc / dependency, work / dependency)
+        if args.dxc_exit_only:
+            # Compile out of process so the proxy loads DXC during main-thread PSO creation.
+            (work / "exit.hlsl").write_text(
+                "cbuffer Input : register(b0) { uint value; };\n"
+                "RWByteAddressBuffer output : register(u0);\n"
+                "[numthreads(1,1,1)] void main() { output.Store(0, value); }\n", encoding="ascii")
+            subprocess.run([args.dxc_exit_only, "-T", "cs_6_0", "-Fo", "exit.dxil", "exit.hlsl"],
+                           cwd=work, check=True, timeout=15)
+            (work / "d3dx.ini").write_text(
+                "[System]\nconfig_initialization_delay = -1\nnative_passthrough = 0\nmcp_enabled = 0\n",
+                encoding="ascii")
+            result = subprocess.run([workload], cwd=work, stdout=subprocess.PIPE, timeout=30)
+            require(b"DXIL PSO created" in result.stdout, "proxy DXIL path not reached")
+            require(result.returncode == 0, f"DXIL proxy exit 0x{result.returncode & 0xffffffff:08x}")
+            sys.exit(0)
+        client = Client()
         if args.debug_layer:
             (work / "debug-layer").touch()
         if args.regex_cache_only:

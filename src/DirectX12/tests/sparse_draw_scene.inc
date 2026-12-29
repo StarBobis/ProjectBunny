@@ -296,7 +296,10 @@ void TestSparseDrawScene(ID3D12Device *device)
 						"[ResourceSparseSkinned]\ntype=RWStructuredBuffer\nstride=4\narray=6\ncompute_scope=recording\n"
 						"[ResourceBonesSecond]\nfilename=" << name << "-second.dds\n"
 						"[CommandListSparseDrawPair]\nvs-t0=ResourceBones\ndrawindexed=3,0,0\n"
-						"vs-t0=ResourceBonesSecond\ndrawindexed=3,0,0\n";
+						"vs-t0=ResourceBonesSecond\ndrawindexed=3,0,0\n"
+						"[CommandListSparseTwo]\nvs-t0=ResourceBones\nvs-t1=ResourceBonesSecond\ndrawindexed=3,0,0\n"
+						"[CommandListSparseShared]\nvs-t0=ResourceBones\ndrawindexed=3,0,0\n"
+						"vs-t0=ResourceBonesSecond\ndrawindexed=3,0,0\ndrawindexed=3,0,0\n";
 				}
 				for (UINT object = 0; object < drawCount; object += interval) {
 					ini << "[TextureOverrideObject" << std::dec << object << "]\nhash=" << std::hex << indexHashes[object]
@@ -396,14 +399,62 @@ void TestSparseDrawScene(ID3D12Device *device)
 						runtime->ia.vertexBuffers[0].BufferLocation == originalVertex.BufferLocation,
 						"the matched draw can read the resident original vertex view");
 					if (object == 0) {
+						const UINT before = DX12DirectDraw::auditedBatches.load(std::memory_order_relaxed);
 						DX12ModIaReplacement largeGroup;
-						Require(RunNamedCommandList(device, native, L"CommandListSparseDrawPair", &largeGroup, nullptr) &&
-							largeGroup.draws.size() == 2, "record a pair with distinct texture bindings");
+						Require(RunNamedCommandList(device, native, L"CommandListSparseShared", &largeGroup, nullptr) &&
+							largeGroup.draws.size() == 3 && largeGroup.draws[1].orderedSrvPatches &&
+							largeGroup.draws[1].orderedSrvPatches == largeGroup.draws[2].orderedSrvPatches,
+							"consecutive draws share the current immutable patch list");
 						const auto second = largeGroup.draws.back();
 						largeGroup.draws.resize(128, second);
+						// Equal contents in a separate allocation start a new run on both sides.
+						largeGroup.draws[32].orderedSrvPatches =
+							std::make_shared<DX12DirectDrawPatchList>(*second.orderedSrvPatches);
+						largeGroup.draws[64] = largeGroup.draws.front();
 						DX12OrderedDrawBatch batch;
 						Require(DX12ModPrepareDirectDrawGroup(native, largeGroup, 0, largeGroup.draws.size(), batch) &&
 							static_cast<bool>(batch.direct), "prepare a 128-draw direct batch with both texture bindings");
+						size_t reused = 0;
+						const auto handles = DX12AuditDirectDrawRows(*batch.direct, reused);
+						Require(handles.size() == 128 && reused == 122 && handles[0].ptr && handles[1].ptr &&
+							handles[0].ptr != handles[1].ptr, "resolve six runs and keep both descriptors live");
+						for (size_t i = 0; i < handles.size(); ++i)
+							Require(handles[i].ptr == handles[i == 0 || i == 64 ? 0 : 1].ptr,
+								"reuse handles only within each run of shared patches");
+
+						// Missing patches fall back to the original table, never to the
+						// previous row's replacement for that slot.
+						DX12ModIaReplacement two;
+						Require(RunNamedCommandList(device, native, L"CommandListSparseTwo", &two, nullptr) &&
+							two.draws.size() == 1 && two.draws.front().orderedSrvPatches &&
+							two.draws.front().orderedSrvPatches->size() == 2, "two direct SRV patches");
+						const DX12DirectDrawPatches both = *two.draws.front().orderedSrvPatches;
+						const DX12DirectDrawPatches one = *second.orderedSrvPatches;
+						const DX12DirectDrawPatches none{};
+						const std::array<DX12DirectDrawPatches, 6> rows{both, one, one, none, none, both};
+						DX12OrderedDrawBatch partial;
+						Require(DX12PrepareDirectDrawBatch(device, native, rows, partial) && partial.direct,
+							"prepare mixed patch coverage");
+						const auto table = DX12AuditDirectDrawRows(*partial.direct, reused);
+						Require(table.size() == 12 && reused == 2 && table[0].ptr && table[1].ptr &&
+							table[0].ptr != table[2].ptr && table[2].ptr == table[4].ptr &&
+							table[3].ptr == srvGpu.ptr + srvStride && table[5].ptr == table[3].ptr &&
+							table[6].ptr == srvGpu.ptr && table[7].ptr == table[3].ptr &&
+							table[8].ptr == table[6].ptr && table[9].ptr == table[7].ptr &&
+							table[10].ptr == table[0].ptr && table[11].ptr == table[1].ptr,
+							"full, partial, repeated, original and restored descriptor rows");
+
+						// Same start address with a longer span must still validate its tail.
+						auto invalid = *second.orderedSrvPatches;
+						invalid.push_back(invalid.front());
+						invalid.back().binding.tableHeap = nullptr;
+						const DX12DirectDrawPatches full = invalid;
+						const std::array<DX12DirectDrawPatches, 2> spans{full.first(1), full};
+						DX12OrderedDrawBatch rejected;
+						Require(!DX12PrepareDirectDrawBatch(device, native, spans, rejected) && !rejected.direct,
+							"a changed patch count cannot bypass heap validation");
+						Require(DX12DirectDraw::auditedBatches.load(std::memory_order_relaxed) == before + 2,
+							"only the two valid preparation probes add batches");
 					}
 				}
 				if (validate) {
@@ -517,8 +568,9 @@ void TestSparseDrawScene(ID3D12Device *device)
 			Require(stats.CSInvocations == selected * 6, "one skin dispatch per matching object");
 			const UINT direct = DX12DirectDraw::auditedBatches.load(std::memory_order_relaxed) - directBefore;
 			const UINT writes = DX12DirectDraw::auditedSlotWrites.load(std::memory_order_relaxed) - writesBefore;
-			printf("10 targets per frame, %u direct pairs, %u Mod slot writes; 2990 untouched\n", direct, writes);
-			Require(direct == 28 * selected + 1 && writes == 2, "all groups use direct binding and reuse two initialized slots");
+			// The large and partial table probes prepare batches without issuing draws.
+			Require(direct == 28 * selected + 2 && writes == 2, "all groups use direct binding and reuse two initialized slots");
+			printf("10 targets per frame, %u direct pairs, %u Mod slot writes; 2990 untouched\n", direct - 2, writes);
 		}
 		if (directCaller) {
 			const UINT direct = DX12DirectDraw::auditedBatches.load(std::memory_order_relaxed) - directBefore;

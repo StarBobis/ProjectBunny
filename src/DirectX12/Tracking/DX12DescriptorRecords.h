@@ -1074,6 +1074,10 @@ struct DescriptorHeapRecord
 		return bytes;
 	}
 
+	static constexpr uint8_t kNativeSlotEmpty = 0;
+	static constexpr uint8_t kNativeSlotTex2DSrv = 1;
+	static constexpr uint8_t kNativeSlotCbv = 2;
+
 	void SetNativeTex2DSrvBit(UINT slot)
 	{
 		if (slot >= desc.NumDescriptors)
@@ -1081,8 +1085,19 @@ struct DescriptorHeapRecord
 		auto *bytes = EnsureNativeTex2DSrvBits();
 		if (!bytes || slot >= nativeTex2DSrvByteCount.load(std::memory_order_relaxed))
 			return;
-		if (bytes[slot].load(std::memory_order_relaxed) == 0)
-			bytes[slot].store(1, std::memory_order_release);
+		if (bytes[slot].load(std::memory_order_relaxed) != kNativeSlotTex2DSrv)
+			bytes[slot].store(kNativeSlotTex2DSrv, std::memory_order_release);
+	}
+
+	void SetNativeCbvBit(UINT slot)
+	{
+		if (slot >= desc.NumDescriptors)
+			return;
+		auto *bytes = EnsureNativeTex2DSrvBits();
+		if (!bytes || slot >= nativeTex2DSrvByteCount.load(std::memory_order_relaxed))
+			return;
+		if (bytes[slot].load(std::memory_order_relaxed) != kNativeSlotCbv)
+			bytes[slot].store(kNativeSlotCbv, std::memory_order_release);
 	}
 
 	void ClearNativeTex2DSrvBit(UINT slot)
@@ -1090,8 +1105,8 @@ struct DescriptorHeapRecord
 		auto *bytes = nativeTex2DSrvBits.load(std::memory_order_acquire);
 		if (!bytes || slot >= nativeTex2DSrvByteCount.load(std::memory_order_relaxed))
 			return;
-		if (bytes[slot].load(std::memory_order_relaxed) != 0)
-			bytes[slot].store(0, std::memory_order_release);
+		if (bytes[slot].load(std::memory_order_relaxed) != kNativeSlotEmpty)
+			bytes[slot].store(kNativeSlotEmpty, std::memory_order_release);
 	}
 
 	bool HasNativeTex2DSrvBit(UINT slot) const
@@ -1099,7 +1114,23 @@ struct DescriptorHeapRecord
 		const auto *bytes = nativeTex2DSrvBits.load(std::memory_order_acquire);
 		if (!bytes || slot >= nativeTex2DSrvByteCount.load(std::memory_order_relaxed))
 			return false;
-		return bytes[slot].load(std::memory_order_acquire) != 0;
+		return bytes[slot].load(std::memory_order_acquire) == kNativeSlotTex2DSrv;
+	}
+
+	bool HasNativeCbvBit(UINT slot) const
+	{
+		const auto *bytes = nativeTex2DSrvBits.load(std::memory_order_acquire);
+		if (!bytes || slot >= nativeTex2DSrvByteCount.load(std::memory_order_relaxed))
+			return false;
+		return bytes[slot].load(std::memory_order_acquire) == kNativeSlotCbv;
+	}
+
+	bool HasAnyNativeSlotBit(UINT slot) const
+	{
+		const auto *bytes = nativeTex2DSrvBits.load(std::memory_order_acquire);
+		if (!bytes || slot >= nativeTex2DSrvByteCount.load(std::memory_order_relaxed))
+			return false;
+		return bytes[slot].load(std::memory_order_acquire) != kNativeSlotEmpty;
 	}
 
 	bool HasAnyNativeTex2DSrvBitInRange(UINT startSlot, UINT count) const
@@ -1117,8 +1148,34 @@ struct DescriptorHeapRecord
 		if (clampedCount > maxAvail)
 			clampedCount = maxAvail;
 		if (clampedCount == 1u)
-			return bytes[startSlot].load(std::memory_order_acquire) != 0;
-		const bool found = std::memchr(bytes + startSlot, 1, clampedCount) != nullptr;
+			return bytes[startSlot].load(std::memory_order_acquire) == kNativeSlotTex2DSrv;
+		const bool found = std::memchr(bytes + startSlot, kNativeSlotTex2DSrv, clampedCount) != nullptr;
+		if (found)
+			std::atomic_thread_fence(std::memory_order_acquire);
+		return found;
+	}
+
+	bool HasAnyNativeSlotInRange(UINT startSlot, UINT count, bool includeCbv) const
+	{
+		if (!includeCbv)
+			return HasAnyNativeTex2DSrvBitInRange(startSlot, count);
+		const auto *bytes = nativeTex2DSrvBits.load(std::memory_order_acquire);
+		if (!bytes || !count || startSlot >= desc.NumDescriptors)
+			return false;
+		const UINT byteCount = nativeTex2DSrvByteCount.load(std::memory_order_relaxed);
+		if (startSlot >= byteCount)
+			return false;
+		UINT clampedCount = (count > desc.NumDescriptors - startSlot)
+			? (desc.NumDescriptors - startSlot)
+			: count;
+		const UINT maxAvail = byteCount - startSlot;
+		if (clampedCount > maxAvail)
+			clampedCount = maxAvail;
+		if (clampedCount == 1u)
+			return bytes[startSlot].load(std::memory_order_acquire) != kNativeSlotEmpty;
+		const bool found =
+			std::memchr(bytes + startSlot, kNativeSlotTex2DSrv, clampedCount) != nullptr ||
+			std::memchr(bytes + startSlot, kNativeSlotCbv, clampedCount) != nullptr;
 		if (found)
 			std::atomic_thread_fence(std::memory_order_acquire);
 		return found;
@@ -1152,7 +1209,7 @@ struct DescriptorHeapRecord
 		if (!outRec || !stateLocks || !stateLocks->IsActive() ||
 			!hasNativeTexture2DSrvs.load(std::memory_order_acquire))
 			return false;
-		if (!HasNativeTex2DSrvBit(slot))
+		if (!HasNativeCbvBit(slot))
 			return false;
 		const auto *chunk = nativeTexture2DSrvs.ChunkForSlot(slot);
 		if (!chunk)

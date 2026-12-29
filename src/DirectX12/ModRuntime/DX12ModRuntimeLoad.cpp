@@ -5534,6 +5534,30 @@ bool DX12ModRuntimeLoad(
 	const bool callerOutputTracking = hasCallerOutputAction || gateNeedsCallerOutputs || std::any_of(gCustomShaderElements.begin(), gCustomShaderElements.end(),
 		[](const auto &entry) { return !entry.second.IsComputeOnly() && (entry.second.hasOutputAssignment || entry.second.inlineGraphics); });
 	gDX12CallerOutputGeneration.store(callerOutputTracking ? gReloadGeneration : 0, std::memory_order_release);
+	const bool hasCallerCbvSlotGate =
+		std::any_of(autoCheckGraphicsSlots.begin(), autoCheckGraphicsSlots.end(),
+			[](const Bunny::CommandListTarget &t) { return t.kind == Bunny::CommandListTargetKind::ConstantBuffer; }) ||
+		std::any_of(autoCheckComputeSlots.begin(), autoCheckComputeSlots.end(),
+			[](const Bunny::CommandListTarget &t) { return t.kind == Bunny::CommandListTargetKind::ConstantBuffer; });
+	const bool hasCallerCbvAction = storeCbv || hasCallerCbvSlotGate ||
+		std::any_of(iniLoad.document.Sections().begin(), iniLoad.document.Sections().end(),
+			[](const Bunny::IniSection &section) {
+				if (section.sourcePath == L"<builtin>")
+					return false;
+				return std::any_of(section.entries.begin(), section.entries.end(), [](const Bunny::IniEntry &entry) {
+					const std::wstring rawLower = Bunny::IniDocumentText::ToLower(entry.rawLine);
+					if (rawLower.find(L"-cb") != rawLower.npos)
+						return true;
+					for (size_t pos = 0; (pos = rawLower.find(L"cb", pos)) != rawLower.npos; pos += 2) {
+						const bool boundaryBefore = (pos == 0) ||
+							(!iswalnum(rawLower[pos - 1]) && rawLower[pos - 1] != L'_');
+						if (boundaryBefore && pos + 2 < rawLower.size() && iswdigit(rawLower[pos + 2]))
+							return true;
+					}
+					return false;
+				});
+			});
+	gDX12IniNeedsNativeCbv.store(hasCallerCbvAction, std::memory_order_release);
 	const bool hasAnyShaderFix = std::any_of(gShaderFixIndex.hashes.begin(), gShaderFixIndex.hashes.end(),
 		[](const auto &set) { return !set.empty(); });
 	const bool hasAnyShaderRegexEdit = std::any_of(gShaderRegexes.begin(), gShaderRegexes.end(),

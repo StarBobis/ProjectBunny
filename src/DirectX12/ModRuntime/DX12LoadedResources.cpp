@@ -2,6 +2,7 @@
 // Split from DX12ModRuntime.cpp; implementation unit for its module.
 #include "DX12ModRuntimeInternal.h"
 #include "DX12StaticIndexPages.h"
+#include "DX12VramPressure.h"
 #include "Runtime/DX12IndirectCommand.h"
 #include "Resources/Dump/DX12PsoInputLayoutUtils.h"
 #include "IaBufferElementCount.h"
@@ -1089,6 +1090,246 @@ bool EnsureResourceSrvLocked(
 }
 
 static void RetireStaticViews(DX12LoadedResource &resource);
+namespace { inline UINT64 CurrentPresentCountU64() noexcept; }
+static std::atomic<UINT64> gDynamicRtPayloadVersion{1};
+
+static void ReleaseCopyDescVariantObjects(DX12CopyDescVariant &v)
+{
+	if (v.rtvHeap) {
+		RetirePreSkinDescriptorHeap(v.rtvHeap);
+		v.rtvHeap = nullptr;
+	}
+	v.rtvCpu = {};
+	if (v.dsvHeap) {
+		RetirePreSkinDescriptorHeap(v.dsvHeap);
+		v.dsvHeap = nullptr;
+	}
+	v.dsvCpu = {};
+	if (v.primaryTextureView) {
+		if (ID3D12Resource *res = v.primaryTextureView->resource.Get()) {
+			res->AddRef();
+			RetirePreSkinResource(res);
+		}
+		if (ID3D12DescriptorHeap *hp = v.primaryTextureView->heap.Get()) {
+			hp->AddRef();
+			RetirePreSkinDescriptorHeap(hp);
+		}
+		v.primaryTextureView.reset();
+	}
+}
+
+static void SyncActiveHeapsToCopyDescVariantLocked(DX12LoadedResource &entry)
+{
+	if (entry.copyDescVariants.empty() || !entry.primaryTextureView)
+		return;
+	for (auto &v : entry.copyDescVariants) {
+		if (v.primaryTextureView == entry.primaryTextureView) {
+			if (!v.rtvHeap && entry.rtvHeap) {
+				entry.rtvHeap->AddRef();
+				v.rtvHeap = entry.rtvHeap;
+				v.rtvCpu = entry.rtvCpu;
+			}
+			if (!v.dsvHeap && entry.dsvHeap) {
+				entry.dsvHeap->AddRef();
+				v.dsvHeap = entry.dsvHeap;
+				v.dsvCpu = entry.dsvCpu;
+			}
+			break;
+		}
+	}
+}
+
+static void ActivateCopyDescVariantLocked(
+	DX12LoadedResource &entry,
+	DX12CopyDescVariant &v,
+	const DX12CapturedTextureRange &range,
+	UINT64 savePresent)
+{
+	SyncActiveHeapsToCopyDescVariantLocked(entry);
+	for (auto &heapIt : entry.drawSrvCompatibleHeaps) {
+		if (heapIt.second)
+			RetirePreSkinDescriptorHeap(heapIt.second);
+	}
+	entry.drawSrvCompatibleHeaps.clear();
+	entry.drawSrvCompatibleCpus.clear();
+	RetireStaticViews(entry);
+
+	// Drop entry's borrowed COM refs; the pooled variants inside copyDescVariants
+	// retain their own live references so switching resolutions retires 0 GPU objects.
+	if (entry.drawSrvTextureResource) {
+		entry.drawSrvTextureResource->Release();
+		entry.drawSrvTextureResource = nullptr;
+	}
+	if (entry.drawSrvHeap) {
+		entry.drawSrvHeap->Release();
+		entry.drawSrvHeap = nullptr;
+	}
+	if (entry.rtvHeap) {
+		entry.rtvHeap->Release();
+		entry.rtvHeap = nullptr;
+	}
+	if (entry.dsvHeap) {
+		entry.dsvHeap->Release();
+		entry.dsvHeap = nullptr;
+	}
+	entry.rtvCpu = {};
+	entry.dsvCpu = {};
+	entry.drawSrvCpu = {};
+
+	entry.path = L"<captured>";
+	entry.drawSrvWidth = static_cast<UINT>(v.width);
+	entry.drawSrvHeight = v.height;
+	entry.drawSrvMipLevels = v.mipLevels;
+	entry.drawSrvFormat = v.srvFormat;
+	entry.drawSrvDimension = v.srvDimension;
+	entry.capturedTexture = range;
+	entry.primaryTextureView = v.primaryTextureView;
+	v.lastUsedPresent = savePresent;
+	entry.TouchLastUsedPresent(savePresent);
+	if (v.primaryTextureView) {
+		v.primaryTextureView->TouchLastUsedPresent(savePresent);
+		v.primaryTextureView->resource.CopyTo(&entry.drawSrvTextureResource);
+		v.primaryTextureView->heap.CopyTo(&entry.drawSrvHeap);
+		entry.drawSrvCpu = v.primaryTextureView->cpu;
+	}
+	if (v.rtvHeap) {
+		v.rtvHeap->AddRef();
+		entry.rtvHeap = v.rtvHeap;
+		entry.rtvCpu = v.rtvCpu;
+	}
+	if (v.dsvHeap) {
+		v.dsvHeap->AddRef();
+		entry.dsvHeap = v.dsvHeap;
+		entry.dsvCpu = v.dsvCpu;
+	}
+}
+
+static bool CopyDescVariantMatches(
+	const DX12CopyDescVariant &v,
+	ID3D12Device *device,
+	const D3D12_RESOURCE_DESC &desc,
+	const D3D12_SHADER_RESOURCE_VIEW_DESC &srvView)
+{
+	return v.primaryTextureView &&
+		v.primaryTextureView->resource &&
+		v.device == device &&
+		v.width == desc.Width &&
+		v.height == desc.Height &&
+		v.depthOrArraySize == desc.DepthOrArraySize &&
+		v.mipLevels == desc.MipLevels &&
+		v.resourceFormat == desc.Format &&
+		v.srvFormat == srvView.Format &&
+		v.srvDimension == srvView.ViewDimension &&
+		v.sampleCount == desc.SampleDesc.Count &&
+		v.sampleQuality == desc.SampleDesc.Quality &&
+		v.flags == desc.Flags;
+}
+
+std::shared_ptr<const DX12TextureView> DX12TryAcquireNamedCopyDescVariant(
+	ID3D12Device *device, const std::wstring &name, UINT64 generation,
+	const D3D12_RESOURCE_DESC &desc, const D3D12_SHADER_RESOURCE_VIEW_DESC &srvView)
+{
+	if (!device || name.empty())
+		return {};
+	const UINT64 curPresent = CurrentPresentCountU64();
+	std::shared_ptr<const DX12TextureView> matched;
+	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+	if (generation == gReloadGeneration) {
+		const auto it = gLoadedResources.find(name);
+		if (it != gLoadedResources.end()) {
+			for (const auto &v : it->second.copyDescVariants) {
+				if (CopyDescVariantMatches(v, device, desc, srvView)) {
+					matched = v.primaryTextureView;
+					matched->TouchLastUsedPresent(curPresent);
+					break;
+				}
+			}
+		}
+	}
+	ReleaseSRWLockShared(&gModLock);
+	return matched;
+}
+
+bool DX12HasNamedCopyDescVariants(const std::wstring &name)
+{
+	if (name.empty())
+		return false;
+	bool hasAny = false;
+	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+	const auto it = gLoadedResources.find(name);
+	if (it != gLoadedResources.end())
+		hasAny = !it->second.copyDescVariants.empty();
+	ReleaseSRWLockShared(&gModLock);
+	return hasAny;
+}
+
+bool DX12ReplayCopyDescFromCallerRt0(
+	ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	const DX12SimulateContext &runtime, const std::wstring &name, UINT64 generation)
+{
+	if (!device || !list || name.empty())
+		return false;
+	const auto meta = runtime.callerOutputs.Metadata();
+	if (!meta || meta->empty() || !(*meta)[0].tracked || !(*meta)[0].retainedResource)
+		return false;
+	ID3D12Resource *rt0Res = (*meta)[0].retainedResource.get();
+	D3D12_RESOURCE_DESC desc{};
+	D3D12_SHADER_RESOURCE_VIEW_DESC srvView{};
+	if (!DX12BuildCopyDescSpecsForCallerRt0(rt0Res, (*meta)[0].descriptor.viewFormat, name, desc, srvView))
+		return false;
+
+	const UINT64 curPresent = CurrentPresentCountU64();
+	std::shared_ptr<const DX12TextureView> activatedView;
+	{
+		DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
+		if (generation != gReloadGeneration) {
+			ReleaseSRWLockExclusive(&gModLock);
+			return false;
+		}
+		auto it = gLoadedResources.find(name);
+		if (it == gLoadedResources.end() || it->second.copyDescVariants.empty()) {
+			ReleaseSRWLockExclusive(&gModLock);
+			return false;
+		}
+		auto &entry = it->second;
+		DX12CopyDescVariant *matchedVar = nullptr;
+		for (auto &v : entry.copyDescVariants) {
+			if (CopyDescVariantMatches(v, device, desc, srvView)) {
+				matchedVar = &v;
+				break;
+			}
+		}
+		if (!matchedVar || !matchedVar->primaryTextureView || !matchedVar->primaryTextureView->resource) {
+			ReleaseSRWLockExclusive(&gModLock);
+			return false;
+		}
+		if (entry.primaryTextureView != matchedVar->primaryTextureView) {
+			const auto physical = matchedVar->primaryTextureView->resource->GetDesc();
+			DX12CapturedTextureRange range;
+			if (matchedVar->primaryTextureView->desc.Format == DXGI_FORMAT_UNKNOWN ||
+				!range.Set(physical, matchedVar->primaryTextureView->desc, matchedVar->primaryTextureView->gameAllocation)) {
+				ReleaseSRWLockExclusive(&gModLock);
+				return false;
+			}
+			ActivateCopyDescVariantLocked(entry, *matchedVar, range, curPresent);
+		} else {
+			matchedVar->lastUsedPresent = curPresent;
+			entry.TouchLastUsedPresent(curPresent);
+			matchedVar->primaryTextureView->TouchLastUsedPresent(curPresent);
+		}
+		if (gResourceAliases.HasAny())
+			gResourceAliases.Remove(name);
+		activatedView = matchedVar->primaryTextureView;
+		ReleaseSRWLockExclusive(&gModLock);
+	}
+	if (activatedView && activatedView->resource) {
+		DX12BumpResourceContentGeneration(activatedView->resource.Get());
+		auto *mutState = const_cast<DX12SimulateContext *>(&runtime);
+		DX12RetainRecordedPipelineObject(list, mutState, activatedView->resource.Get());
+		DX12ForgetRecordingBufferSnapshot(list, name);
+	}
+	return true;
+}
 
 void DX12InvalidateLoadedResourceViews(const std::wstring &name)
 {
@@ -1122,6 +1363,12 @@ void DX12InvalidateLoadedResourceViews(const std::wstring &name)
 		res.drawSrvCompatibleHeaps.clear();
 		res.drawSrvCompatibleCpus.clear();
 		RetireStaticViews(res);
+		if (!res.copyDescVariants.empty()) {
+			gDynamicRtPayloadVersion.fetch_add(1, std::memory_order_release);
+			for (auto &v : res.copyDescVariants)
+				ReleaseCopyDescVariantObjects(v);
+			res.copyDescVariants.clear();
+		}
 	}
 	ReleaseSRWLockExclusive(&gModLock);
 }
@@ -1188,22 +1435,25 @@ std::atomic<UINT64> gLoadedResourcesEraseEpoch{1};
 std::atomic<UINT64> gVramEvictionVersion{1};
 std::atomic<bool> gHasEvictableFileTextures{false};
 std::atomic<UINT64> gLastEvictCheckPresent{0};
-std::atomic<UINT64> gLastVramQueryTickMs{0};
+std::mutex gVramScanMutex;
+DX12VramPressureCache gVramPressureCache;
 
 constexpr UINT64 kVramEvictCheckIntervalPresents = 120ull;
-constexpr UINT64 kVramQueryIntervalMs = 5000ull; // throttle CreateDXGIFactory1 + QueryVideoMemoryInfo to once per 5s
-constexpr UINT64 kVramEvictNormalIdleMs = 300000ull; // 5 minutes when not under VRAM pressure (avoids combat squad eviction)
-constexpr UINT64 kVramEvictPressureIdlePresents = 1200ull; // ~12-20s under soft-cap/moderate VRAM pressure
+constexpr UINT64 kVramEvictNormalIdleMs = 1200000ull; // 20 minutes when VRAM has ample headroom (keeps entire dungeon squad & skill forms resident)
+constexpr UINT64 kVramEvictAmpleSoftCapIdleMs = 300000ull; // 5 minutes for soft-cap trim when process VRAM < 70% budget
+constexpr UINT64 kVramEvictModerateIdlePresents = 3600ull; // ~45-60s under 70%-78% moderate VRAM band or unknown DXGI budget
+constexpr UINT64 kVramEvictModerateIdleMs = 60000ull;
+constexpr UINT64 kVramEvictPressureIdlePresents = 1200ull; // ~15-20s under >=78% DXGI VRAM pressure
 constexpr UINT64 kVramEvictPressureIdleMs = 20000ull;
 constexpr UINT64 kVramEvictCriticalIdlePresents = 300ull; // fast eviction only under >=86% GPU budget emergency
 constexpr UINT64 kVramEvictableSoftCapMinBytes = 2560ull * 1024ull * 1024ull; // 2.5 GiB floor
-constexpr UINT64 kVramEvictableSoftCapMaxBytes = 5632ull * 1024ull * 1024ull; // 5.5 GiB ceiling
+constexpr UINT64 kVramEvictableSoftCapMaxBytes = 6656ull * 1024ull * 1024ull; // 6.5 GiB ceiling
 
 inline UINT64 ComputeEffectiveVramSoftCapBytes(UINT64 budgetBytes) noexcept
 {
 	if (budgetBytes == 0)
 		return kVramEvictableSoftCapMinBytes;
-	const UINT64 scaled = (budgetBytes * 35ull) / 100ull;
+	const UINT64 scaled = (budgetBytes * 45ull) / 100ull;
 	return (std::clamp)(scaled, kVramEvictableSoftCapMinBytes, kVramEvictableSoftCapMaxBytes);
 }
 
@@ -1872,7 +2122,59 @@ bool DX12DrawTextureCaptureUtils::Save(const std::wstring &name, const std::shar
 	if (entry.primaryTextureView == pinned) {
 		entry.TouchLastUsedPresent(savePresent);
 		pinned->TouchLastUsedPresent(savePresent);
-		gResourceAliases.Remove(name);
+		if (gResourceAliases.HasAny())
+			gResourceAliases.Remove(name);
+		ReleaseSRWLockExclusive(&gModLock);
+		return true;
+	}
+	if (pinned->isCopyDescTexture) {
+		if (entry.copyDescVariants.empty() &&
+			(entry.resource || entry.uavResource || entry.srvResource ||
+			 entry.drawSrvTextureResource || entry.rtvHeap || entry.dsvHeap)) {
+			ReleaseLoadedResourceObjects(&entry);
+			entry = DX12LoadedResource();
+		} else {
+			SyncActiveHeapsToCopyDescVariantLocked(entry);
+		}
+		entry.name = name;
+		DX12CopyDescVariant *targetVar = nullptr;
+		for (auto &v : entry.copyDescVariants) {
+			if (v.primaryTextureView == pinned) {
+				targetVar = &v;
+				break;
+			}
+		}
+		if (!targetVar) {
+			if (entry.copyDescVariants.size() >= DX12LoadedResource::kMaxCopyDescVariants) {
+				size_t oldestIdx = 0;
+				for (size_t i = 1; i < entry.copyDescVariants.size(); ++i) {
+					if (entry.copyDescVariants[i].lastUsedPresent < entry.copyDescVariants[oldestIdx].lastUsedPresent)
+						oldestIdx = i;
+				}
+				gDynamicRtPayloadVersion.fetch_add(1, std::memory_order_release);
+				ReleaseCopyDescVariantObjects(entry.copyDescVariants[oldestIdx]);
+				entry.copyDescVariants.erase(entry.copyDescVariants.begin() + static_cast<std::ptrdiff_t>(oldestIdx));
+			}
+			DX12CopyDescVariant nv{};
+			nv.device = pinned->device;
+			nv.width = physical.Width;
+			nv.height = physical.Height;
+			nv.depthOrArraySize = physical.DepthOrArraySize;
+			nv.mipLevels = physical.MipLevels;
+			nv.resourceFormat = physical.Format;
+			nv.srvFormat = view.Format;
+			nv.srvDimension = view.ViewDimension;
+			nv.sampleCount = physical.SampleDesc.Count;
+			nv.sampleQuality = physical.SampleDesc.Quality;
+			nv.flags = physical.Flags;
+			nv.primaryTextureView = pinned;
+			nv.lastUsedPresent = savePresent;
+			entry.copyDescVariants.push_back(std::move(nv));
+			targetVar = &entry.copyDescVariants.back();
+		}
+		ActivateCopyDescVariantLocked(entry, *targetVar, range, savePresent);
+		if (gResourceAliases.HasAny())
+			gResourceAliases.Remove(name);
 		ReleaseSRWLockExclusive(&gModLock);
 		return true;
 	}
@@ -2369,8 +2671,218 @@ static void CollectRetiredStaticViews()
 	hasRetiredViews.store(!retiredViews.empty(), std::memory_order_release);
 }
 
+namespace {
+struct ActiveNamespacePreloadJob {
+	Microsoft::WRL::ComPtr<ID3D12Device> device;
+	std::wstring iniNamespace;
+	UINT64 generation = 0;
+};
+
+std::mutex gNamespacePreloadMutex;
+std::vector<ActiveNamespacePreloadJob> gNamespacePreloadQueue;
+PTP_WORK gNamespacePreloadWork = nullptr;
+std::atomic<bool> gNamespacePreloadShuttingDown{false};
+#ifdef PROJECTBUNNY_DX12_AUDIT
+std::atomic<bool> gAuditNamespacePreloadEnabled{false};
+#endif
+
+bool IsNamespacePreloadProcessTerminating() noexcept
+{
+	using Fn = BOOLEAN(NTAPI *)(void);
+	static const Fn fn = []() noexcept -> Fn {
+		HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+		return ntdll ? reinterpret_cast<Fn>(GetProcAddress(ntdll, "RtlDllShutdownInProgress")) : nullptr;
+	}();
+	return fn && fn() != FALSE;
+}
+
+bool HasVramHeadroomForNamespacePreload(UINT64 maxBudgetPercent) noexcept
+{
+#ifdef PROJECTBUNNY_DX12_AUDIT
+	if (gAuditNamespacePreloadEnabled.load(std::memory_order_relaxed))
+		return true;
+#endif
+	const UINT64 budget = gVramDiagLastBudgetBytes.load(std::memory_order_relaxed);
+	if (budget == 0)
+		return true;
+	const UINT64 usage = gVramDiagLastProcessUsageBytes.load(std::memory_order_relaxed);
+	return usage < (budget * maxBudgetPercent) / 100ull;
+}
+
+void ClearPendingNamespacePreloadQueue() noexcept
+{
+	std::vector<ActiveNamespacePreloadJob> dropped;
+	{
+		std::lock_guard lock(gNamespacePreloadMutex);
+		dropped.swap(gNamespacePreloadQueue);
+	}
+}
+
+VOID CALLBACK ActiveNamespacePreloadWorkCallback(PTP_CALLBACK_INSTANCE, PVOID, PTP_WORK)
+{
+	for (;;) {
+		if (gNamespacePreloadShuttingDown.load(std::memory_order_acquire) ||
+			IsNamespacePreloadProcessTerminating())
+			return;
+
+		ActiveNamespacePreloadJob job;
+		{
+			std::lock_guard lock(gNamespacePreloadMutex);
+			if (gNamespacePreloadQueue.empty())
+				return;
+			job = std::move(gNamespacePreloadQueue.front());
+			gNamespacePreloadQueue.erase(gNamespacePreloadQueue.begin());
+		}
+		if (!job.device || job.iniNamespace.empty() ||
+			job.generation != DX12ModGetReloadGenerationFast() ||
+			!HasVramHeadroomForNamespacePreload(76))
+			continue;
+
+		std::vector<std::wstring> pendingBuffers;
+		std::vector<std::wstring> pendingTextures;
+		{
+			DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+			if (job.generation == gReloadGeneration) {
+				for (const auto &[resName, cfg] : gModResources) {
+					if (cfg.filename.empty() || !cfg.data.empty() ||
+						cfg.recordingComputeResource || cfg.drawLocalAlias ||
+						cfg.iniNamespace.empty() ||
+						_wcsicmp(cfg.iniNamespace.c_str(), job.iniNamespace.c_str()) != 0)
+						continue;
+					const bool isPersistentRw = IsPersistentRwTextureConfig(cfg);
+					if (isPersistentRw)
+						continue;
+					const bool isTex = DX12DdsTextureLoadUtils::ResourceConfigLooksLikeTexture(cfg);
+					const auto loadedIt = gLoadedResources.find(resName);
+					if (isTex) {
+						const bool alreadyLoaded = loadedIt != gLoadedResources.end() &&
+							(loadedIt->second.failed ||
+							 (loadedIt->second.drawSrvTextureResource && loadedIt->second.drawSrvCpu.ptr));
+						if (!alreadyLoaded)
+							pendingTextures.push_back(resName);
+					} else if (ResourceConfigLooksLikeBuffer(cfg)) {
+						const bool alreadyLoaded = loadedIt != gLoadedResources.end() &&
+							(loadedIt->second.failed || loadedIt->second.resource);
+						if (!alreadyLoaded)
+							pendingBuffers.push_back(resName);
+					}
+				}
+			}
+			ReleaseSRWLockShared(&gModLock);
+		}
+
+		std::sort(pendingBuffers.begin(), pendingBuffers.end());
+		std::sort(pendingTextures.begin(), pendingTextures.end());
+
+		for (const auto &bufName : pendingBuffers) {
+			if (gNamespacePreloadShuttingDown.load(std::memory_order_acquire) ||
+				IsNamespacePreloadProcessTerminating() ||
+				job.generation != DX12ModGetReloadGenerationFast())
+				break;
+			EnsureLoadedResourceForCommandList(job.device.Get(), bufName);
+		}
+		for (const auto &texName : pendingTextures) {
+			if (gNamespacePreloadShuttingDown.load(std::memory_order_acquire) ||
+				IsNamespacePreloadProcessTerminating() ||
+				job.generation != DX12ModGetReloadGenerationFast() ||
+				!HasVramHeadroomForNamespacePreload(76))
+				break;
+			DX12DdsTextureLoadUtils::EnsureResidentTexture(job.device.Get(), texName, false, nullptr);
+		}
+	}
+}
+} // namespace
+
+void DX12ModScheduleActiveNamespacePreload(
+	ID3D12Device *device,
+	int32_t nsIndex,
+	const std::wstring &iniNamespace,
+	UINT64 generation)
+{
+	if (!device || nsIndex < 0 || static_cast<size_t>(nsIndex) >= kMaxPreSkinNamespaces ||
+		iniNamespace.empty() || !DX12StageGates::Enabled(DX12StageGates::Gate::ModActiveNamespacePreload))
+		return;
+#ifdef PROJECTBUNNY_DX12_AUDIT
+	if (!gAuditNamespacePreloadEnabled.load(std::memory_order_acquire))
+		return;
+#endif
+	if (gNamespacePreloadShuttingDown.load(std::memory_order_acquire) ||
+		IsNamespacePreloadProcessTerminating())
+		return;
+	if (gPreSkinNamespacePreloadQueued[static_cast<size_t>(nsIndex)].exchange(1, std::memory_order_acq_rel) != 0)
+		return;
+	if (!HasVramHeadroomForNamespacePreload(74))
+		return;
+
+	auto *rawDevice = static_cast<ID3D12Device *>(DX12Wrapper::Unwrap(device));
+	if (!rawDevice)
+		rawDevice = device;
+
+	PTP_WORK workToSubmit = nullptr;
+	{
+		std::lock_guard lock(gNamespacePreloadMutex);
+		if (gNamespacePreloadShuttingDown.load(std::memory_order_relaxed))
+			return;
+		if (!gNamespacePreloadWork) {
+			gNamespacePreloadWork = CreateThreadpoolWork(ActiveNamespacePreloadWorkCallback, nullptr, nullptr);
+			if (!gNamespacePreloadWork)
+				return;
+		}
+		if (gNamespacePreloadQueue.size() < 16) {
+			ActiveNamespacePreloadJob job;
+			job.device = rawDevice;
+			job.iniNamespace = iniNamespace;
+			job.generation = generation;
+			gNamespacePreloadQueue.push_back(std::move(job));
+			workToSubmit = gNamespacePreloadWork;
+		}
+	}
+	if (workToSubmit)
+		SubmitThreadpoolWork(workToSubmit);
+}
+
+void DX12ShutdownActiveNamespacePreload()
+{
+	gNamespacePreloadShuttingDown.store(true, std::memory_order_release);
+	PTP_WORK work = nullptr;
+	std::vector<ActiveNamespacePreloadJob> dropped;
+	{
+		std::lock_guard lock(gNamespacePreloadMutex);
+		dropped.swap(gNamespacePreloadQueue);
+		work = std::exchange(gNamespacePreloadWork, nullptr);
+	}
+	dropped.clear();
+	if (work) {
+		if (!IsNamespacePreloadProcessTerminating())
+			WaitForThreadpoolWorkCallbacks(work, TRUE);
+		CloseThreadpoolWork(work);
+	}
+	gNamespacePreloadShuttingDown.store(false, std::memory_order_release);
+}
+
+#ifdef PROJECTBUNNY_DX12_AUDIT
+void DX12SetAuditActiveNamespacePreloadEnabled(bool enabled)
+{
+	gAuditNamespacePreloadEnabled.store(enabled, std::memory_order_release);
+	if (!enabled)
+		ClearPendingNamespacePreloadQueue();
+}
+
+void DX12WaitActiveNamespacePreloadForAudit()
+{
+	PTP_WORK work = nullptr;
+	{
+		std::lock_guard lock(gNamespacePreloadMutex);
+		work = gNamespacePreloadWork;
+	}
+	if (work)
+		WaitForThreadpoolWorkCallbacks(work, FALSE);
+}
+#endif
+
 void ReleaseLoadedResourcesLocked()
 {
+	ClearPendingNamespacePreloadQueue();
 	// The new config has been published under gModLock. Ignore in-flight loads
 	// from the retiring generation even if there were no resident buffers yet.
 	unsigned candidates = 0;
@@ -2407,6 +2919,11 @@ UINT64 DX12VramEvictionVersion()
 	return gVramEvictionVersion.load(std::memory_order_acquire);
 }
 
+UINT64 DX12DynamicRtPayloadVersion()
+{
+	return gDynamicRtPayloadVersion.load(std::memory_order_acquire);
+}
+
 void DX12BumpVramEvictionVersion()
 {
 	gVramEvictionVersion.fetch_add(1, std::memory_order_release);
@@ -2419,8 +2936,8 @@ void DX12AdvanceVramEvictTestClockMs(UINT64 deltaMs)
 
 
 static void EvictIdleLoadedResourcesLocked(
-	UINT64 currentPresent, UINT64 currentTickMs, bool memPressure, bool criticalMemPressure,
-	UINT64 memBytesToFree, UINT64 softCapBytes, bool *outUnderPressure)
+	UINT64 currentPresent, UINT64 currentTickMs, DX12VramPressure pressure,
+	UINT64 softCapBytes, bool *outUnderPressure)
 {
 	// Count <captured> aliases per primaryTextureView and track each alias's latest
 	// usage so we never evict a file texture that is still pinned externally (e.g.,
@@ -2489,7 +3006,8 @@ static void EvictIdleLoadedResourcesLocked(
 			candidates.push_back({key, lastUsed, idlePresents, idleMs, rec.estimatedVramBytes});
 	}
 	const bool softCapExceeded = totalEvictableBytes > softCapBytes;
-	const bool underPressure = memPressure || softCapExceeded;
+	const bool memPressure = pressure.bytesToFree != 0;
+	const bool underPressure = memPressure || (softCapExceeded && !pressure.ampleHeadroom);
 	if (outUnderPressure)
 		*outUnderPressure = underPressure;
 	if (candidates.empty()) {
@@ -2505,15 +3023,18 @@ static void EvictIdleLoadedResourcesLocked(
 	std::vector<const EvictCandidate *> toEvict;
 	UINT64 evictedBytes = 0;
 	const UINT64 softCapExcess = softCapExceeded ? (totalEvictableBytes - softCapBytes) : 0ull;
-	const UINT64 pressureTargetBytes = (std::max)(memBytesToFree, softCapExcess);
+	const UINT64 pressureIdleMs = memPressure
+		? kVramEvictPressureIdleMs
+		: (pressure.ampleHeadroom ? kVramEvictAmpleSoftCapIdleMs : kVramEvictModerateIdleMs);
+	const UINT64 pressureIdlePresents = memPressure
+		? kVramEvictPressureIdlePresents
+		: kVramEvictModerateIdlePresents;
 	for (const auto &cand : candidates) {
 		const bool expiredNormal = cand.idleMs >= kVramEvictNormalIdleMs;
-		const bool idleEnoughForPressure = criticalMemPressure
+		const bool idleEnoughForPressure = pressure.critical
 			? (cand.idlePresents >= kVramEvictCriticalIdlePresents)
-			: (cand.idlePresents >= kVramEvictPressureIdlePresents && cand.idleMs >= kVramEvictPressureIdleMs);
-		const bool neededForPressure = underPressure &&
-			idleEnoughForPressure &&
-			((memPressure && memBytesToFree == 0) || evictedBytes < pressureTargetBytes);
+			: (cand.idlePresents >= pressureIdlePresents && cand.idleMs >= pressureIdleMs);
+		const bool neededForPressure = idleEnoughForPressure && pressure.NeedsMoreBytes(evictedBytes, softCapExcess);
 		if (!expiredNormal && !neededForPressure)
 			continue;
 		toEvict.push_back(&cand);
@@ -2576,7 +3097,7 @@ static void EvictIdleLoadedResourcesLocked(
 		sHasRetiredLoadedResources.store(true, std::memory_order_relaxed);
 		// Force the next eviction check to re-query DXGI VRAM usage rather than
 		// repeatedly over-evicting for up to 5 seconds on stale pressure readings.
-		gLastVramQueryTickMs.store(0, std::memory_order_relaxed);
+		gVramPressureCache = {};
 		// Bump dedicated VRAM eviction epoch instead of DX12PipelineRetirementGeneration
 		// so DX12PipelineLifetime's ring-ticket invariant (ticket == gen + 1) stays intact.
 		DX12BumpVramEvictionVersion();
@@ -2625,23 +3146,20 @@ void RetireExpiredLoadedResources()
 	}
 	if (currentPresent - lastCheck < kVramEvictCheckIntervalPresents)
 		return;
-	if (!gLastEvictCheckPresent.compare_exchange_strong(lastCheck, currentPresent, std::memory_order_relaxed))
-		return;
 
-	const UINT64 currentTickMs = CurrentVramEvictTickMs();
-	bool memPressure = false;
-	bool criticalMemPressure = false;
-	UINT64 memBytesToFree = 0;
-	UINT64 lastUsage = gVramDiagLastProcessUsageBytes.load(std::memory_order_relaxed);
-	UINT64 lastBudget = gVramDiagLastBudgetBytes.load(std::memory_order_relaxed);
-	UINT64 softCapBytes = ComputeEffectiveVramSoftCapBytes(lastBudget);
+	// A slow DXGI call can overlap a later check. Never block a present or
+	// let two scans consume the same sample. A busy scanner must not move
+	// the check deadline for the next present.
+	std::unique_lock scanLock(gVramScanMutex, std::try_to_lock);
+	if (!scanLock || !gLastEvictCheckPresent.compare_exchange_strong(
+			lastCheck, currentPresent, std::memory_order_relaxed))
+		return;
 	bool underPressure = false;
 	if (gHasEvictableFileTextures.load(std::memory_order_acquire)) {
-		const UINT64 lastQueryTick = gLastVramQueryTickMs.load(std::memory_order_relaxed);
-		const bool shouldQueryDxgi = lastQueryTick == 0 || currentTickMs < lastQueryTick ||
-			(currentTickMs - lastQueryTick) >= kVramQueryIntervalMs;
-		if (shouldQueryDxgi) {
-			gLastVramQueryTickMs.store(currentTickMs, std::memory_order_relaxed);
+		const UINT64 currentTickMs = CurrentVramEvictTickMs();
+		if (gVramPressureCache.QueryDue(currentTickMs)) {
+			// A missed device lookup leaves the next scan free to retry.
+			gVramPressureCache = {};
 			Microsoft::WRL::ComPtr<ID3D12Device> device;
 			if (TryAcquireSRWLockShared(&gModLock)) {
 				for (const auto &[key, rec] : gLoadedResources) {
@@ -2654,32 +3172,24 @@ void RetireExpiredLoadedResources()
 			}
 			if (device) {
 				DXGI_QUERY_VIDEO_MEMORY_INFO memInfo{};
-				if (QueryProcessLocalVram(device.Get(), &memInfo) && memInfo.Budget > 0) {
-					lastUsage = memInfo.CurrentUsage;
-					lastBudget = memInfo.Budget;
-					gVramDiagLastProcessUsageBytes.store(lastUsage, std::memory_order_relaxed);
-					gVramDiagLastBudgetBytes.store(lastBudget, std::memory_order_relaxed);
+				const bool success = QueryProcessLocalVram(device.Get(), &memInfo) && memInfo.Budget > 0;
+				gVramPressureCache.Record(currentTickMs, success, memInfo.CurrentUsage, memInfo.Budget);
+				if (success) {
+					gVramDiagLastProcessUsageBytes.store(memInfo.CurrentUsage, std::memory_order_relaxed);
+					gVramDiagLastBudgetBytes.store(memInfo.Budget, std::memory_order_relaxed);
 				}
 			}
 		}
-		if (lastBudget > 0) {
-			softCapBytes = ComputeEffectiveVramSoftCapBytes(lastBudget);
-			const UINT64 targetBytes = (lastBudget * 78ull) / 100ull;
-			const UINT64 criticalBytes = (lastBudget * 86ull) / 100ull;
-			if (lastUsage >= targetBytes) {
-				memPressure = true;
-				memBytesToFree = lastUsage - targetBytes;
-				criticalMemPressure = lastUsage >= criticalBytes;
-			}
-		}
+		const auto pressure = gVramPressureCache.Read(CurrentVramEvictTickMs());
+		underPressure = pressure.bytesToFree != 0;
 		if (TryAcquireSRWLockExclusive(&gModLock)) {
-			EvictIdleLoadedResourcesLocked(
-				currentPresent, currentTickMs, memPressure, criticalMemPressure,
-				memBytesToFree, softCapBytes, &underPressure);
+			const UINT64 lastBudget = gVramDiagLastBudgetBytes.load(std::memory_order_relaxed);
+			const UINT64 softCapBytes = ComputeEffectiveVramSoftCapBytes(lastBudget);
+			EvictIdleLoadedResourcesLocked(currentPresent, currentTickMs, pressure, softCapBytes, &underPressure);
 			ReleaseSRWLockExclusive(&gModLock);
 		}
 	}
-	DX12EvictIdleTextureCopyReusePool(currentPresent, memPressure || underPressure);
+	DX12EvictIdleTextureCopyReusePool(currentPresent, underPressure);
 }
 
 void DX12AppendVramDiagJson(std::string &json)
@@ -2741,6 +3251,14 @@ void ReleaseLoadedResourceObjects(DX12LoadedResource *resource)
 	}
 	std::atomic_ref(resource->uavGpuSubmitted).store(0u, std::memory_order_release);
 	std::atomic_ref(resource->uavDirtyOnList).store(nullptr, std::memory_order_release);
+	if (!resource->evictableFileTexture &&
+		(resource->rtvHeap || resource->dsvHeap || resource->uavHeap ||
+		 resource->drawSrvTextureResource || !resource->copyDescVariants.empty())) {
+		gDynamicRtPayloadVersion.fetch_add(1, std::memory_order_release);
+	}
+	for (auto &v : resource->copyDescVariants)
+		ReleaseCopyDescVariantObjects(v);
+	resource->copyDescVariants.clear();
 	if (resource->uavHeap) {
 		RetirePreSkinDescriptorHeap(resource->uavHeap);
 		resource->uavHeap = nullptr;
@@ -2853,7 +3371,7 @@ bool DX12EnsureNamedRenderTargetView(ID3D12Device *device, const std::wstring &n
 {
 	if (!device || name.empty())
 		return false;
-	const std::wstring resolved = gResourceAliases.HasAny() ? gResourceAliases.Resolve(name) : name;
+	const std::wstring resolved = gResourceAliases.Resolve(name);
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
 	auto entryIt = gLoadedResources.find(resolved);
 	if (entryIt != gLoadedResources.end()) {
@@ -2918,6 +3436,7 @@ bool DX12EnsureNamedRenderTargetView(ID3D12Device *device, const std::wstring &n
 						existingTex->AddRef();
 						entry.drawSrvTextureResource = existingTex;
 					}
+					SyncActiveHeapsToCopyDescVariantLocked(entry);
 					outResource = existingTex;
 					outRtv = cpu;
 					outHeap = entry.rtvHeap;
@@ -3095,7 +3614,7 @@ bool DX12EnsureNamedDepthStencilView(ID3D12Device *device, const std::wstring &n
 {
 	if (!device || name.empty())
 		return false;
-	const std::wstring resolved = gResourceAliases.HasAny() ? gResourceAliases.Resolve(name) : name;
+	const std::wstring resolved = gResourceAliases.Resolve(name);
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
 	auto &entry = gLoadedResources[resolved];
 	if (entry.dsvHeap && entry.dsvCpu.ptr && entry.drawSrvTextureResource) {
@@ -3153,6 +3672,7 @@ bool DX12EnsureNamedDepthStencilView(ID3D12Device *device, const std::wstring &n
 					existingDs->AddRef();
 					entry.drawSrvTextureResource = existingDs;
 				}
+				SyncActiveHeapsToCopyDescVariantLocked(entry);
 				outResource = existingDs;
 				outDsv = cpu;
 				outHeap = entry.dsvHeap;

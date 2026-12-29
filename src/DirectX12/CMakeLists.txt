@@ -203,6 +203,7 @@ add_library(DirectX12 SHARED
     ModRuntime/DX12PreSkinRuntime.cpp
     ModRuntime/DX12LoadedResources.cpp
     ModRuntime/DX12StaticIndexPages.h
+    ModRuntime/DX12VramPressure.h
     ModRuntime/DX12DrawSrvReplacement.cpp
     ModRuntime/DX12DirectDrawSrv.cpp
     ModRuntime/DX12BundleSrvMirror.cpp
@@ -365,6 +366,13 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
     set_target_msvc_options(dx12_mcp_live)
     find_package(Python3 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
+        find_program(DX12_TEST_DXC dxc HINTS "$ENV{WindowsSdkDir}/bin/$ENV{WindowsSDKVersion}/x64")
+        if(DX12_TEST_DXC)
+            add_test(NAME dx12_dxc_proxy_exit
+                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/scripts/test-dx12-mcp.py"
+                    --dxc-exit-only "${DX12_TEST_DXC}" --dll $<TARGET_FILE:DirectX12> --workload $<TARGET_FILE:dx12_mcp_live>)
+            set_tests_properties(dx12_dxc_proxy_exit PROPERTIES RUN_SERIAL TRUE TIMEOUT 60)
+        endif()
         add_test(NAME dx12_analysis_options_capture
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/scripts/test-dx12-mcp.py" --analysis-options-only
             --dll $<TARGET_FILE:DirectX12> --workload $<TARGET_FILE:dx12_mcp_live>)
@@ -385,6 +393,14 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
             set_tests_properties(dx12_enhanced_frame_rtv PROPERTIES RUN_SERIAL TRUE TIMEOUT 60 SKIP_RETURN_CODE 77)
         endif()
     endif()
+
+    add_executable(dx12_vram_pressure tests/vram_pressure.cpp)
+    target_compile_features(dx12_vram_pressure PRIVATE cxx_std_20)
+    set_target_msvc_options(dx12_vram_pressure)
+    set_target_common_definitions(dx12_vram_pressure)
+    set_target_properties(dx12_vram_pressure PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/audit")
+    add_test(NAME dx12_vram_pressure COMMAND dx12_vram_pressure)
+    set_tests_properties(dx12_vram_pressure PROPERTIES TIMEOUT 30)
 
     add_executable(dx12_exit_settings tests/exit_settings.cpp ../common/SSMTPersistentSettings.cpp)
     target_compile_features(dx12_exit_settings PRIVATE cxx_std_20)
@@ -460,6 +476,8 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
     add_test(NAME dx12_runtime_audit COMMAND dx12_runtime_audit)
     add_test(NAME dx12_game_graphics_shaders COMMAND dx12_runtime_audit --game-graphics-shaders)
     add_test(NAME dx12_static_draw_abort COMMAND dx12_runtime_audit --static-draw-abort)
+    add_test(NAME dx12_fixed_indexed_replay COMMAND dx12_runtime_audit --fixed-indexed-replay)
+    set_tests_properties(dx12_fixed_indexed_replay PROPERTIES TIMEOUT 60)
     add_test(NAME dx12_graphics_preset_signals COMMAND dx12_runtime_audit --graphics-preset-signals)
     add_test(NAME dx12_random_expression COMMAND dx12_runtime_audit --random-expression)
     add_test(NAME dx12_recording_conditions COMMAND dx12_runtime_audit --recording-conditions)
@@ -484,6 +502,8 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
     add_test(NAME dx12_graphics_stream COMMAND dx12_runtime_audit --graphics-stream)
     add_test(NAME dx12_library_graphics_stream COMMAND dx12_runtime_audit --library-graphics-stream)
     add_test(NAME dx12_sparse_draw_scene COMMAND dx12_runtime_audit --sparse-draw-scene)
+    add_test(NAME dx12_texture_staging_reuse COMMAND dx12_runtime_audit --texture-staging-reuse)
+    set_tests_properties(dx12_texture_staging_reuse PROPERTIES TIMEOUT 60)
     add_test(NAME dx12_preskin_reload_retirement COMMAND dx12_runtime_audit --preskin-reload-retirement)
     add_test(NAME dx12_physical_descriptor_shadow COMMAND dx12_runtime_audit --physical-descriptor-shadow)
     add_test(NAME dx12_logical_views_without_cbv COMMAND dx12_runtime_audit --logical-without-cbv)
@@ -516,6 +536,8 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
 	add_test(NAME dx12_customshader_indirect_parity COMMAND dx12_runtime_audit --customshader-indirect-parity)
 	add_test(NAME dx12_hunting_full_parity COMMAND dx12_runtime_audit --hunting-full-parity)
 	add_test(NAME dx12_frame_analysis_full_parity COMMAND dx12_runtime_audit --frame-analysis-full-parity)
+	add_test(NAME dx12_lifetime_tracker COMMAND dx12_runtime_audit --lifetime-tracker)
+	set_tests_properties(dx12_lifetime_tracker PROPERTIES TIMEOUT 30)
 	add_test(NAME dx12_d3d11on12_interop COMMAND dx12_runtime_audit --d3d11on12-interop)
 	add_test(NAME dx12_device_controls_parity COMMAND dx12_runtime_audit --device-controls-parity)
 	add_test(NAME dx12_shader_override_rendering_parity COMMAND dx12_runtime_audit --shader-override-rendering-parity)

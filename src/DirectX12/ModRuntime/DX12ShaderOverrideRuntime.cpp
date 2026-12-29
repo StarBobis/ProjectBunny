@@ -1929,6 +1929,21 @@ bool DX12ModHasAnyDirectDescriptorTextureOverrideCandidate(
 	const bool matchRootBuffers = snapshot && snapshot->hasBufferDimensionRules;
 	const auto bindingsKey = runtimeState ? GetGraphicsSrvCacheKey(*runtimeState, matchRootBuffers) : DX12GraphicsSrvCacheKey{};
 	const UINT64 targetPlanFingerprint = targetPlan.Fingerprint();
+	if (tlsDirectDescriptorPrefilterCache.evaluated &&
+		tlsDirectDescriptorPrefilterCache.MatchesInvocation(
+			reloadGeneration,
+			commandList,
+			runtimeState,
+			bindingsKey,
+			targetPlanFingerprint,
+			vertexCount,
+			indexCount,
+			instanceCount,
+			firstVertex,
+			firstIndex,
+			firstInstance)) {
+		return tlsDirectDescriptorPrefilterCache.hasCandidate;
+	}
 	tlsDirectDescriptorPrefilterCache.SetInvocation(
 		reloadGeneration,
 		commandList,
@@ -1941,54 +1956,55 @@ bool DX12ModHasAnyDirectDescriptorTextureOverrideCandidate(
 		firstVertex,
 		firstIndex,
 		firstInstance);
-	if (!tlsDirectDescriptorPrefilterCache.matchesByTarget.empty() ||
-		!tlsDirectDescriptorPrefilterCache.hasCandidate) {
-		const bool cacheMatches = tlsDirectDescriptorPrefilterCache.MatchesInvocation(
-			reloadGeneration,
-			commandList,
-			runtimeState,
-			bindingsKey,
-			targetPlanFingerprint,
-			vertexCount,
-			indexCount,
-			instanceCount,
-			firstVertex,
-			firstIndex,
-			firstInstance);
-		if (cacheMatches &&
-			(!tlsDirectDescriptorPrefilterCache.matchesByTarget.empty() ||
-			 tlsDirectDescriptorPrefilterCache.hasCandidate)) {
-			return tlsDirectDescriptorPrefilterCache.hasCandidate;
-		}
-	}
 
 	if (!snapshot ||
 		!HasPotentialResolvedDescriptorPrefilterCandidates(
 			*snapshot,
 			vertexCount,
 			indexCount)) {
+		tlsDirectDescriptorPrefilterCache.evaluated = true;
 		return false;
 	}
 
-	thread_local std::vector<uint32_t> tlsAllowedSectionIds;
-	CollectResolvedDescriptorPrefilterSectionIds(
-		*snapshot,
-		vertexCount,
-		indexCount,
-		&tlsAllowedSectionIds);
-	if (tlsAllowedSectionIds.empty())
+	static thread_local std::vector<uint32_t> tlsAllowedSectionIds;
+	const bool hasCountSpecificRules =
+		(indexCount && !snapshot->textureOverridesByIndexCount.empty() &&
+		 snapshot->textureOverridesByIndexCount.contains(indexCount)) ||
+		(vertexCount && !snapshot->textureOverridesByVertexCount.empty() &&
+		 snapshot->textureOverridesByVertexCount.contains(vertexCount));
+	const std::vector<uint32_t> *allowedSectionIdsPtr = &snapshot->baseDescriptorPrefilterSectionIds;
+	if (hasCountSpecificRules) {
+		CollectResolvedDescriptorPrefilterSectionIds(
+			*snapshot,
+			vertexCount,
+			indexCount,
+			&tlsAllowedSectionIds);
+		allowedSectionIdsPtr = &tlsAllowedSectionIds;
+	}
+	const auto &allowedSectionIds = *allowedSectionIdsPtr;
+	if (allowedSectionIds.empty()) {
+		tlsDirectDescriptorPrefilterCache.evaluated = true;
 		return false;
+	}
 
 	ID3D12Device *cachedDevice = runtimeState ? runtimeState->device : nullptr;
-	std::unordered_map<
+	static thread_local std::unordered_map<
 		DX12TextureOverrideTargetCacheKey,
 		std::vector<DX12TextureOverrideMatch>,
 		DX12TextureOverrideTargetCacheKeyHash> candidateMatchesByTarget;
-	std::vector<DX12CurrentShaderResourceBinding> resolvedBindings[2][3];
-	std::vector<DX12ResolvedGraphicsSrvBinding> hashedBindings[2][3];
+	candidateMatchesByTarget.clear();
+	static thread_local std::vector<DX12CurrentShaderResourceBinding> resolvedBindings[2][3];
+	static thread_local std::vector<DX12ResolvedGraphicsSrvBinding> hashedBindings[2][3];
+	for (int s = 0; s < 2; ++s) {
+		for (int r = 0; r < 3; ++r) {
+			resolvedBindings[s][r].clear();
+			hashedBindings[s][r].clear();
+		}
+	}
 	bool resolvedBindingsLoaded[2][3] = {};
 	bool resolvedBindingsFound[2][3] = {};
-	std::vector<DX12TextureOverrideMatch> matches;
+	static thread_local std::vector<DX12TextureOverrideMatch> matches;
+	matches.clear();
 	bool hasCandidate = false;
 	for (const DX12IaHashTargetPlan::DescriptorTarget &descriptorTarget :
 	     targetPlan.descriptorTargets) {
@@ -2036,7 +2052,7 @@ bool DX12ModHasAnyDirectDescriptorTextureOverrideCandidate(
 						hashedBindings[stageIndex][rangeIndex],
 						target.kind,
 						compute,
-						tlsAllowedSectionIds,
+						allowedSectionIds,
 						&candidateMatchesByTarget);
 				}
 			} else {
@@ -2065,7 +2081,7 @@ bool DX12ModHasAnyDirectDescriptorTextureOverrideCandidate(
 						hashedBindings[stageIndex][rangeIndex],
 						target.kind,
 						compute,
-						tlsAllowedSectionIds,
+						allowedSectionIds,
 						&candidateMatchesByTarget);
 				}
 			}
@@ -2105,6 +2121,7 @@ bool DX12ModHasAnyDirectDescriptorTextureOverrideCandidate(
 		tlsDirectDescriptorPrefilterCache.matchesByTarget[cacheKey] = matches;
 	}
 
+	tlsDirectDescriptorPrefilterCache.evaluated = true;
 	return hasCandidate;
 }
 
@@ -2312,9 +2329,11 @@ struct IndependentDrawCacheEntry
 	UINT64 reloadGeneration = 0;
 	UINT64 retirementVersion = 0;
 	UINT64 vramEvictionVersion = 0;
+	UINT64 dynamicRtPayloadVersion = 0;
 	std::uint64_t fastRevision = 0;
 	std::uint64_t aliasRevision = 0;
 	bool hasEffect = false;
+	bool hasDynamicRtTargets = false;
 	bool outputMatchesRt0 = false;
 	UINT64 outputRt0Width = 0;
 	UINT outputRt0Height = 0;
@@ -2328,6 +2347,7 @@ struct IndependentDrawCacheEntry
 	std::vector<DX12CommandListExecutor::IndependentCacheDeps::ShaderConstantWrite> writtenShaderConstants;
 	std::vector<Bunny::DX12ResourceAliasStore::AliasReadEntry> readGlobalAliases;
 	std::vector<Bunny::DX12ResourceAliasStore::AliasWriteEntry> writtenGlobalAliases;
+	std::vector<std::wstring> copyDescRt0Targets;
 	std::vector<CachedSrvPropCheck> readSrvProps;
 	std::vector<CachedResourcePropCheck> readResourceProps;
 	std::vector<TrackedRt0SizedResource> trackedRt0SizedResources;
@@ -2465,6 +2485,30 @@ struct IndependentDrawFallbackDiagKeyHasher
 	}
 };
 
+// Only the canonical index-view calculation has constant stride and slot.
+// Never retain a resource, an override bucket, or a match across draws.
+struct IndependentIndexFallback
+{
+	UINT bytes = 0;
+	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+	uint32_t canonicalHash = 0;
+	bool checkedDiagnostic = false;
+	IndependentDrawFallbackDiagKey diagnostic;
+
+	static IndependentIndexFallback &For(const D3D12_INDEX_BUFFER_VIEW &view, UINT first)
+	{
+		static thread_local IndependentIndexFallback entries[8]{};
+		const UINT bytes = view.SizeInBytes;
+		auto &entry = entries[((bytes >> 2) ^ (bytes >> 10) ^ first) % std::size(entries)];
+		if (entry.bytes != bytes || entry.format != view.Format) {
+			entry.bytes = bytes;
+			entry.format = view.Format;
+			entry.canonicalHash = DX12HashIaBufferCanonicalFallback(bytes, 0, view.Format, 0);
+		}
+		return entry;
+	}
+};
+
 bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 	const DX12SimulateContext &runtime, const DrawCallParameters &call,
 	DX12ModIaReplacement *&replacementOut, bool *matchedIndependentNoEffectOut)
@@ -2491,19 +2535,27 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 	const auto hash = DX12CommandListRuntime::GetOrBuildCachedIndexViewHash(&mutableIa);
 	auto found = range->second.find(hash);
 	if (found == range->second.end()) {
-		const uint32_t canonicalHash = DX12HashIaBufferCanonicalFallback(
-			ib.SizeInBytes, 0, static_cast<UINT>(ib.Format), 0);
+		auto *fallback = DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawIndexFallbackCache)
+			? &IndependentIndexFallback::For(ib, call.FirstIndex) : nullptr;
+		const uint32_t canonicalHash = fallback ? fallback->canonicalHash :
+			DX12HashIaBufferCanonicalFallback(ib.SizeInBytes, 0, ib.Format, 0);
 		if (canonicalHash && canonicalHash != hash)
 			found = range->second.find(canonicalHash);
-		if (DX12DiagLog::DebugEnabled() || found != range->second.end()) {
+		const IndependentDrawFallbackDiagKey diagnostic{generation, call.FirstIndex, call.IndexCount, hash};
+		// The process-wide set only grows, up to 64 entries. Once checked,
+		// this exact key cannot cause another log, even from another thread.
+		if ((!fallback || !fallback->checkedDiagnostic || !(fallback->diagnostic == diagnostic)) &&
+			(DX12DiagLog::DebugEnabled() || found != range->second.end())) {
 			static std::mutex sDiagMutex;
 			static std::unordered_set<IndependentDrawFallbackDiagKey, IndependentDrawFallbackDiagKeyHasher> sDiagLogged;
 			bool shouldLog = false;
 			{
 				std::lock_guard<std::mutex> lock(sDiagMutex);
-				if (sDiagLogged.size() < 64) {
-					shouldLog = sDiagLogged.insert(
-						IndependentDrawFallbackDiagKey{generation, call.FirstIndex, call.IndexCount, hash}).second;
+				if (sDiagLogged.size() < 64)
+					shouldLog = sDiagLogged.insert(diagnostic).second;
+				if (fallback) {
+					fallback->diagnostic = diagnostic;
+					fallback->checkedDiagnostic = true;
 				}
 			}
 			if (shouldLog) {
@@ -2590,6 +2642,7 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 
 	const UINT64 retirementVersion = DX12PipelineRetirementVersion();
 	const UINT64 vramEvictionVersion = DX12VramEvictionVersion();
+	const UINT64 dynamicRtPayloadVersion = DX12DynamicRtPayloadVersion();
 	const auto *fastTable = MigotoCommandVmUtils::GetThreadFastTable();
 	const std::uint64_t fastRevision = fastTable ? fastTable->revision : 0;
 	const std::uint64_t aliasRevision = gResourceAliases.Revision();
@@ -2743,7 +2796,8 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 			auto &entry = *variants[vi];
 			bool valid = entry.reloadGeneration == generation &&
 				entry.retirementVersion == retirementVersion &&
-				entry.fastRevision == fastRevision;
+				entry.fastRevision == fastRevision &&
+				(!entry.hasDynamicRtTargets || entry.dynamicRtPayloadVersion == dynamicRtPayloadVersion);
 			if (valid && entry.aliasRevision != aliasRevision) {
 				if (!entry.readGlobalAliases.empty()) {
 					for (const auto &ra : entry.readGlobalAliases) {
@@ -3125,7 +3179,24 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 						}
 					}
 				};
+				auto replayCopyDescTargets = [&]() -> bool {
+					if (entry.copyDescRt0Targets.empty())
+						return true;
+					ID3D12Device *dev = ensureDevice();
+					if (!dev)
+						return false;
+					for (const auto &targetName : entry.copyDescRt0Targets) {
+						if (!DX12ReplayCopyDescFromCallerRt0(dev, list, runtime, targetName, generation))
+							return false;
+					}
+					return true;
+				};
 				if (!entry.hasEffect) {
+					if (!replayCopyDescTargets()) {
+						anyRebindFailed = true;
+						++vi;
+						continue;
+					}
 					replayEntryWrites();
 					DX12_PROF_COUNT("Rm.IndependentDrawCacheHit");
 					DX12PerfDiag::Counts::Mark<DX12PerfDiag::Counts::IndependentHits>();
@@ -3160,6 +3231,12 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 					const UINT64 touchPresent = static_cast<UINT64>(
 						static_cast<uint32_t>(DX12RuntimeState::GetPresentCount()));
 					if (entry.LockTransientViewPins(touchPresent)) {
+						if (!replayCopyDescTargets()) {
+							entry.ClearTransientViewPins();
+							anyRebindFailed = true;
+							++vi;
+							continue;
+						}
 						tlsIndependentCache.boundEntry = &entry;
 						replayEntryWrites();
 						DX12_PROF_COUNT("Rm.IndependentDrawCacheHit");
@@ -3335,6 +3412,7 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 			entry.writtenShaderConstants = deps.writtenShaderConstants;
 			entry.readGlobalAliases = std::move(aliasObserver.observer.reads);
 			entry.writtenGlobalAliases = std::move(aliasObserver.observer.writes);
+			entry.copyDescRt0Targets = deps.copyDescRt0Targets;
 			entry.readSrvProps.reserve(deps.readSrvProps.size());
 			const auto rootSig = (!deps.readSrvProps.empty() && runtime.graphicsRootSignature)
 				? DX12GetRootSignatureSummaryShared(runtime.graphicsRootSignature)
@@ -3502,15 +3580,19 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 				adoptPatchList(entry.templateReplacement.originalDraw.orderedSrvPatches);
 				for (auto &draw : entry.templateReplacement.draws)
 					adoptPatchList(draw.orderedSrvPatches);
-				if (output.outputOverride && output.outputOverride->rtResources[0]) {
-					const auto desc = output.outputOverride->rtResources[0]->GetDesc();
-					entry.outputRt0Width = desc.Width;
-					entry.outputRt0Height = desc.Height;
-					entry.outputMatchesRt0 = (desc.Width == cacheKey.rt0Width && desc.Height == cacheKey.rt0Height);
+				if (output.outputOverride) {
+					entry.hasDynamicRtTargets = true;
+					if (output.outputOverride->rtResources[0]) {
+						const auto desc = output.outputOverride->rtResources[0]->GetDesc();
+						entry.outputRt0Width = desc.Width;
+						entry.outputRt0Height = desc.Height;
+						entry.outputMatchesRt0 = (desc.Width == cacheKey.rt0Width && desc.Height == cacheKey.rt0Height);
+					}
 				}
 				auto trackRt0Sized = [&](ID3D12Resource *res) {
 					if (!res)
 						return;
+					entry.hasDynamicRtTargets = true;
 					for (const auto &existing : entry.trackedRt0SizedResources) {
 						if (existing.resource == res)
 							return;
@@ -3520,10 +3602,14 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 						entry.trackedRt0SizedResources.push_back({ res, desc.Width, desc.Height });
 				};
 				for (const auto &draw : output.draws) {
-					if (draw.outputOverride)
+					if (draw.outputOverride) {
+						entry.hasDynamicRtTargets = true;
 						trackRt0Sized(draw.outputOverride->rtResources[0].Get());
-					if (draw.clearRenderTarget)
+					}
+					if (draw.clearRenderTarget) {
+						entry.hasDynamicRtTargets = true;
 						trackRt0Sized(draw.clearRenderTarget->resource.Get());
+					}
 					if (draw.inlineCustomDraw) {
 						for (const auto &[slotIdx, slotView] : draw.inlineCustomDraw->textureSlots) {
 							(void)slotIdx;
@@ -3532,6 +3618,8 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 						}
 					}
 				}
+				if (entry.hasDynamicRtTargets)
+					entry.dynamicRtPayloadVersion = dynamicRtPayloadVersion;
 				// Demote cached texture views to weak_ptr so TLS draw cache entries never
 				// pin VRAM textures against LRU auto-eviction across frames.
 				for (size_t i = 0; i < entry.templateReplacement.drawSrvPatches.size(); ++i) {

@@ -395,7 +395,9 @@ public:
 			if (DX12ModPrepareIndependentIndexedDraw(
 					commandList, *runtimeState, draw.Parameters(), replacement, &matchedIndependentNoEffect)) {
 				if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawApply) ||
-					!DX12IaReplacementExecutor::ApplyAndExecute(commandList, draw, {}, replacement, *runtimeState, callbacks)) {
+					!replacement ||
+					(!DX12IaReplacementExecutor::TryExecuteFixedIndexed(commandList, draw, *replacement, *runtimeState, callbacks) &&
+					 !DX12IaReplacementExecutor::ApplyAndExecute(commandList, draw, {}, replacement, *runtimeState, callbacks))) {
 					if ((flagsWord & DX12HotPathState::FLAG_FRAME_ANALYSIS_ACTIVE) &&
 						DX12FrameAnalysisState::IsCapturing() &&
 						(DX12AnalysisOptions::CurrentCallOptionsFast() & DX12AnalysisOptions::ClearRt)) {
