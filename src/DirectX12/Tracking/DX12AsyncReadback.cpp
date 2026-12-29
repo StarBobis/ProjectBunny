@@ -21,6 +21,7 @@ namespace
 using Microsoft::WRL::ComPtr;
 constexpr UINT64 MaxCapture = 64ull << 20;
 constexpr UINT64 PageBudget = 512ull << 20;
+constexpr UINT64 SparePageBudget = 32ull << 20;
 constexpr UINT64 PageAlignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
 
 struct Page
@@ -40,13 +41,35 @@ auto &wantedCount = gDX12ReadbackWantedCount;
 std::mutex pageLock;
 std::vector<std::unique_ptr<Page>> sparePages;
 UINT64 allocatedBytes = 0;
+UINT64 spareBytes = 0;
 
 size_t ReclaimOrphanedPendingStrips(bool forceAll);
 
 void ReturnPage(Page *page)
 {
-	std::lock_guard lock(pageLock);
-	sparePages.emplace_back(page);
+	if (!page)
+		return;
+	std::unique_ptr<Page> owned(page);
+	std::vector<std::unique_ptr<Page>> trimmed;
+	{
+		std::lock_guard lock(pageLock);
+		if (owned->capacity > SparePageBudget) {
+			allocatedBytes = allocatedBytes >= owned->capacity ? (allocatedBytes - owned->capacity) : 0;
+			DX12StaticTexDiag::readbackAllocBytes.store(allocatedBytes, std::memory_order_relaxed);
+		} else {
+			while (spareBytes + owned->capacity > SparePageBudget && !sparePages.empty()) {
+				auto victim = std::move(sparePages.front());
+				sparePages.erase(sparePages.begin());
+				spareBytes = spareBytes >= victim->capacity ? (spareBytes - victim->capacity) : 0;
+				allocatedBytes = allocatedBytes >= victim->capacity ? (allocatedBytes - victim->capacity) : 0;
+				trimmed.push_back(std::move(victim));
+			}
+			spareBytes += owned->capacity;
+			sparePages.push_back(std::move(owned));
+			DX12StaticTexDiag::readbackAllocBytes.store(allocatedBytes, std::memory_order_relaxed);
+		}
+	}
+	// owned / trimmed release D3D12 readback buffers outside pageLock.
 }
 
 std::shared_ptr<Page> AcquirePage(ID3D12Device *device, UINT64 bytes)
@@ -56,6 +79,7 @@ std::shared_ptr<Page> AcquirePage(ID3D12Device *device, UINT64 bytes)
 	for (int attempt = 0; attempt < 3; ++attempt) {
 		bool needHarvest = false;
 		bool tryReclaimStrips = false;
+		std::vector<std::unique_ptr<Page>> evictedSpares;
 		{
 			std::lock_guard lock(pageLock);
 			auto best = sparePages.end();
@@ -66,12 +90,16 @@ std::shared_ptr<Page> AcquirePage(ID3D12Device *device, UINT64 bytes)
 			}
 			if (best != sparePages.end()) {
 				page = std::move(*best);
+				spareBytes = spareBytes >= page->capacity ? (spareBytes - page->capacity) : 0;
 				sparePages.erase(best);
 				break;
 			}
 			while (allocatedBytes + capacity > PageBudget && !sparePages.empty()) {
-				allocatedBytes -= sparePages.back()->capacity;
+				auto victim = std::move(sparePages.back());
 				sparePages.pop_back();
+				spareBytes = spareBytes >= victim->capacity ? (spareBytes - victim->capacity) : 0;
+				allocatedBytes = allocatedBytes >= victim->capacity ? (allocatedBytes - victim->capacity) : 0;
+				evictedSpares.push_back(std::move(victim));
 			}
 			if (allocatedBytes + capacity <= PageBudget) {
 				allocatedBytes += capacity;
@@ -804,9 +832,37 @@ void DX12ReadbackRecordTextureCopy(ID3D12GraphicsCommandList *list, ID3D12Resour
 		D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
 		D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
 		D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+	const bool isNonUiNormalOrHdrFormat = [](DXGI_FORMAT fmt) noexcept -> bool {
+		switch (fmt) {
+		case DXGI_FORMAT_BC4_TYPELESS:
+		case DXGI_FORMAT_BC4_UNORM:
+		case DXGI_FORMAT_BC4_SNORM:
+		case DXGI_FORMAT_BC5_TYPELESS:
+		case DXGI_FORMAT_BC5_UNORM:
+		case DXGI_FORMAT_BC5_SNORM:
+		case DXGI_FORMAT_BC6H_TYPELESS:
+		case DXGI_FORMAT_BC6H_UF16:
+		case DXGI_FORMAT_BC6H_SF16:
+		case DXGI_FORMAT_R16G16B16A16_FLOAT:
+		case DXGI_FORMAT_R32G32B32A32_FLOAT:
+		case DXGI_FORMAT_R32G32B32_FLOAT:
+		case DXGI_FORMAT_R32G32_FLOAT:
+		case DXGI_FORMAT_R32_FLOAT:
+		case DXGI_FORMAT_R16G16_FLOAT:
+		case DXGI_FORMAT_R16_FLOAT:
+		case DXGI_FORMAT_R11G11B10_FLOAT:
+		case DXGI_FORMAT_R9G9B9E5_SHAREDEXP:
+			return true;
+		default:
+			return false;
+		}
+	}(desc.Format);
 	const bool isStaticTextureAsset =
+		desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+		desc.DepthOrArraySize == 1 &&
 		(desc.Flags & kDynamicGpuWriteFlags) == 0 &&
-		desc.Width <= 8192 && desc.Height <= 8192;
+		!isNonUiNormalOrHdrFormat &&
+		desc.Width <= 4096 && desc.Height <= 4096;
 	const bool isEligibleStrip2dAsset = isStaticTextureAsset;
 	// Auto-gate eager texture readback: unfiltered consumers (capture/hunt/FA/dump,
 	// deny_cpu_read/expand_region_copy, filter_index hash, skin probe, shader

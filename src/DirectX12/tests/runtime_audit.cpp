@@ -15521,10 +15521,22 @@ static void TestVramEvictionLifecycle(ID3D12Device *device)
 		Require(texAlive && aliasAlive, "active <captured> alias keeps underlying file texture alive");
 	}
 
-	// Once both file texture and <captured> alias go idle past normal 5-minute wall-clock limit, both are evicted cleanly.
+	// Under ample VRAM headroom (< 70% budget), a 5-minute dungeon idle window
+	// must keep squad textures resident, then evict cleanly past the 20-minute limit.
 	extern void DX12AdvanceVramEvictTestClockMs(UINT64 deltaMs);
 	advancePresents(360);
 	DX12AdvanceVramEvictTestClockMs(301000ull);
+	RetireExpiredLoadedResources();
+	{
+		AcquireSRWLockShared(&gModLock);
+		const bool texStillResident = gLoadedResources.contains(L"ResourceEvictTex");
+		const bool aliasStillResident = gLoadedResources.contains(L"ResourceEvictAlias");
+		ReleaseSRWLockShared(&gModLock);
+		Require(texStillResident && aliasStillResident,
+			"ample VRAM headroom keeps squad file texture resident across 5-minute combat window");
+	}
+	advancePresents(120);
+	DX12AdvanceVramEvictTestClockMs(900000ull);
 	RetireExpiredLoadedResources();
 	{
 		AcquireSRWLockShared(&gModLock);
@@ -15716,6 +15728,63 @@ static void TestPreSkinVb0ResizeTagPropagation(ID3D12Device *device)
 		resizedHeap->Release();
 	DX12ModClearPreSkinOutputResizeMap();
 	ClearPreSkinOutputResizeCache();
+
+	// Verify active-namespace async background preload warms secondary skill
+	// buffers and textures in the activated namespace without touching other mods.
+	{
+		const auto preloadDir = CreateAuditFixtureDirectory(L"ns-preload-", "create namespace preload fixture");
+		const auto rootPath = preloadDir / L"d3dx.ini";
+		const auto activeIni = preloadDir / L"active_char.ini";
+		const auto idleIni = preloadDir / L"idle_char.ini";
+		const auto skillIb = preloadDir / L"skill.ib";
+		const auto idleIb = preloadDir / L"idle.ib";
+		const auto skillDds = preloadDir / L"skill.dds";
+		{
+			const uint16_t indices[6] = {0, 1, 2, 2, 1, 3};
+			std::ofstream ib1(skillIb, std::ios::binary);
+			ib1.write(reinterpret_cast<const char *>(indices), sizeof(indices));
+			std::ofstream ib2(idleIb, std::ios::binary);
+			ib2.write(reinterpret_cast<const char *>(indices), sizeof(indices));
+			WriteSinglePixelDds(skillDds, 0xff804020u);
+
+			std::ofstream rootOut(rootPath);
+			rootOut << "[Include]\ninclude = active_char.ini\ninclude = idle_char.ini\n";
+			std::ofstream actOut(activeIni);
+			actOut << "namespace = TestActiveCharNs\n"
+				<< "[ResourceSkillIb]\ntype = Buffer\nformat = DXGI_FORMAT_R16_UINT\nfilename = skill.ib\n"
+				<< "[ResourceSkillTex]\nfilename = skill.dds\n";
+			std::ofstream idleOut(idleIni);
+			idleOut << "namespace = TestIdleCharNs\n"
+				<< "[ResourceIdleIb]\ntype = Buffer\nformat = DXGI_FORMAT_R16_UINT\nfilename = idle.ib\n";
+		}
+		Require(DX12ModRuntimeLoad(rootPath.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload),
+			"load active namespace preload fixture");
+		DX12ModRefreshRuntimeStateAfterReload();
+		DX12SetAuditActiveNamespacePreloadEnabled(true);
+		DX12ModScheduleActiveNamespacePreload(device, 0, L"TestActiveCharNs", DX12ModGetReloadGenerationFast());
+		DX12WaitActiveNamespacePreloadForAudit();
+		DX12SetAuditActiveNamespacePreloadEnabled(false);
+		if (DX12DdsTextureLoadUtils::s_uploadPendingFenceValue)
+			Require(DX12DdsTextureLoadUtils::WaitUploadFence(
+				DX12DdsTextureLoadUtils::s_uploadPendingFenceValue, 10000), "wait preloaded texture upload");
+		DX12UploadChannelDrainCompleted();
+		{
+			DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+			const auto itSkillIb = gLoadedResources.find(L"Resource\\TestActiveCharNs\\SkillIb");
+			const auto itSkillTex = gLoadedResources.find(L"Resource\\TestActiveCharNs\\SkillTex");
+			const auto itIdleIb = gLoadedResources.find(L"Resource\\TestIdleCharNs\\IdleIb");
+			const bool skillIbReady = itSkillIb != gLoadedResources.end() && itSkillIb->second.resource != nullptr;
+			const bool skillTexReady = itSkillTex != gLoadedResources.end() && itSkillTex->second.drawSrvTextureResource != nullptr;
+			const bool idleIbUntouched = itIdleIb == gLoadedResources.end() || itIdleIb->second.resource == nullptr;
+			ReleaseSRWLockShared(&gModLock);
+			Require(skillIbReady && skillTexReady && idleIbUntouched,
+				"active namespace background preload warms skill IB + DDS without loading inactive mod namespaces");
+		}
+		DX12ShutdownActiveNamespacePreload();
+		std::error_code ec;
+		std::filesystem::remove_all(preloadDir, ec);
+	}
+
 	puts("PASS DX12 PreSkin VB0 resize tag propagation");
 }
 

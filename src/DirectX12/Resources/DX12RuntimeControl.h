@@ -477,6 +477,7 @@ public:
 			return;
 		}
 		DX12Mcp::Close();
+		DX12ShutdownActiveNamespacePreload();
 		DX12NativeOverlayShutdown();
 		DX12DeviceWindowHooks::Shutdown();
 #if DX12_TIMING_BUILD

@@ -5154,8 +5154,15 @@ static bool ExecuteNativePreSkinCommandList(
 		? config->preSkinOutputProducerTag
 		: DX12HashPreSkinResourceTag(memo.outputBindingKey);
 	if (config->preSkinNamespaceIndex >= 0) {
+		const int32_t nsIdx = config->preSkinNamespaceIndex;
 		DX12ModMarkNamespacePreSkinActive(
-			config->preSkinNamespaceIndex, DX12RuntimeState::GetPresentCount());
+			nsIdx, DX12RuntimeState::GetPresentCount());
+		if (static_cast<size_t>(nsIdx) < kMaxPreSkinNamespaces &&
+			gPreSkinNamespacePreloadQueued[static_cast<size_t>(nsIdx)].load(std::memory_order_relaxed) == 0 &&
+			DX12StageGates::Enabled(DX12StageGates::Gate::ModActiveNamespacePreload)) {
+			DX12ModScheduleActiveNamespacePreload(
+				unwrappedDevice, nsIdx, config->iniNamespace, generation);
+		}
 	}
 
 	if (wroteDirectlyToResized) {

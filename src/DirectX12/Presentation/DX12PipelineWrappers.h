@@ -582,14 +582,18 @@ namespace DX12WrapperDetail
 			// A new resource may reuse the address before the call returns.
 			// Hide only the native lookup, leaving the wrapper pointers intact.
 			{
+				bool extractedAny = false;
 				DX12ScopedSrwExclusiveLock lock(&gWrapperLock, "gWrapperLock");
 				for (auto &child : pending) {
 					auto it = gIdentityMap.find(child.key);
-					if (it != gIdentityMap.end() && it->second == child.wrapper)
+					if (it != gIdentityMap.end() && it->second == child.wrapper) {
 						child.identity = gIdentityMap.extract(it);
+						extractedAny = true;
+					}
 				}
 				// IID support is cached by native address and registry generation.
-				gWrapperRegistryGeneration.fetch_add(1, std::memory_order_release);
+				if (extractedAny)
+					gWrapperRegistryGeneration.fetch_add(1, std::memory_order_release);
 			}
 
 			const HRESULT hr = mTracker->DestroyOwnedObject(nativeChild);

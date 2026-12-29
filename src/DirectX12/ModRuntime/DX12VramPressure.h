@@ -5,6 +5,7 @@
 struct DX12VramPressure {
 	uint64_t bytesToFree = 0;
 	bool critical = false;
+	bool ampleHeadroom = false;
 
 	bool NeedsMoreBytes(uint64_t evictedBytes, uint64_t softCapExcess) const noexcept
 	{
@@ -33,6 +34,7 @@ public:
 		pressure = {};
 		if (!success || !budget)
 			return;
+		pressure.ampleHeadroom = usage < (budget * 70 / 100);
 		const uint64_t target = budget * 78 / 100;
 		if (usage >= target) {
 			// Equality triggers pressure too. Stop after the first positive-size eviction.

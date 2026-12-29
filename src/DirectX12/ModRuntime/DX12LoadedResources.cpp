@@ -1193,18 +1193,21 @@ std::mutex gVramScanMutex;
 DX12VramPressureCache gVramPressureCache;
 
 constexpr UINT64 kVramEvictCheckIntervalPresents = 120ull;
-constexpr UINT64 kVramEvictNormalIdleMs = 300000ull; // 5 minutes when not under VRAM pressure (avoids combat squad eviction)
-constexpr UINT64 kVramEvictPressureIdlePresents = 1200ull; // ~12-20s under soft-cap/moderate VRAM pressure
+constexpr UINT64 kVramEvictNormalIdleMs = 1200000ull; // 20 minutes when VRAM has ample headroom (keeps entire dungeon squad & skill forms resident)
+constexpr UINT64 kVramEvictAmpleSoftCapIdleMs = 300000ull; // 5 minutes for soft-cap trim when process VRAM < 70% budget
+constexpr UINT64 kVramEvictModerateIdlePresents = 3600ull; // ~45-60s under 70%-78% moderate VRAM band or unknown DXGI budget
+constexpr UINT64 kVramEvictModerateIdleMs = 60000ull;
+constexpr UINT64 kVramEvictPressureIdlePresents = 1200ull; // ~15-20s under >=78% DXGI VRAM pressure
 constexpr UINT64 kVramEvictPressureIdleMs = 20000ull;
 constexpr UINT64 kVramEvictCriticalIdlePresents = 300ull; // fast eviction only under >=86% GPU budget emergency
 constexpr UINT64 kVramEvictableSoftCapMinBytes = 2560ull * 1024ull * 1024ull; // 2.5 GiB floor
-constexpr UINT64 kVramEvictableSoftCapMaxBytes = 5632ull * 1024ull * 1024ull; // 5.5 GiB ceiling
+constexpr UINT64 kVramEvictableSoftCapMaxBytes = 6656ull * 1024ull * 1024ull; // 6.5 GiB ceiling
 
 inline UINT64 ComputeEffectiveVramSoftCapBytes(UINT64 budgetBytes) noexcept
 {
 	if (budgetBytes == 0)
 		return kVramEvictableSoftCapMinBytes;
-	const UINT64 scaled = (budgetBytes * 35ull) / 100ull;
+	const UINT64 scaled = (budgetBytes * 45ull) / 100ull;
 	return (std::clamp)(scaled, kVramEvictableSoftCapMinBytes, kVramEvictableSoftCapMaxBytes);
 }
 
@@ -2370,8 +2373,218 @@ static void CollectRetiredStaticViews()
 	hasRetiredViews.store(!retiredViews.empty(), std::memory_order_release);
 }
 
+namespace {
+struct ActiveNamespacePreloadJob {
+	Microsoft::WRL::ComPtr<ID3D12Device> device;
+	std::wstring iniNamespace;
+	UINT64 generation = 0;
+};
+
+std::mutex gNamespacePreloadMutex;
+std::vector<ActiveNamespacePreloadJob> gNamespacePreloadQueue;
+PTP_WORK gNamespacePreloadWork = nullptr;
+std::atomic<bool> gNamespacePreloadShuttingDown{false};
+#ifdef PROJECTBUNNY_DX12_AUDIT
+std::atomic<bool> gAuditNamespacePreloadEnabled{false};
+#endif
+
+bool IsNamespacePreloadProcessTerminating() noexcept
+{
+	using Fn = BOOLEAN(NTAPI *)(void);
+	static const Fn fn = []() noexcept -> Fn {
+		HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+		return ntdll ? reinterpret_cast<Fn>(GetProcAddress(ntdll, "RtlDllShutdownInProgress")) : nullptr;
+	}();
+	return fn && fn() != FALSE;
+}
+
+bool HasVramHeadroomForNamespacePreload(UINT64 maxBudgetPercent) noexcept
+{
+#ifdef PROJECTBUNNY_DX12_AUDIT
+	if (gAuditNamespacePreloadEnabled.load(std::memory_order_relaxed))
+		return true;
+#endif
+	const UINT64 budget = gVramDiagLastBudgetBytes.load(std::memory_order_relaxed);
+	if (budget == 0)
+		return true;
+	const UINT64 usage = gVramDiagLastProcessUsageBytes.load(std::memory_order_relaxed);
+	return usage < (budget * maxBudgetPercent) / 100ull;
+}
+
+void ClearPendingNamespacePreloadQueue() noexcept
+{
+	std::vector<ActiveNamespacePreloadJob> dropped;
+	{
+		std::lock_guard lock(gNamespacePreloadMutex);
+		dropped.swap(gNamespacePreloadQueue);
+	}
+}
+
+VOID CALLBACK ActiveNamespacePreloadWorkCallback(PTP_CALLBACK_INSTANCE, PVOID, PTP_WORK)
+{
+	for (;;) {
+		if (gNamespacePreloadShuttingDown.load(std::memory_order_acquire) ||
+			IsNamespacePreloadProcessTerminating())
+			return;
+
+		ActiveNamespacePreloadJob job;
+		{
+			std::lock_guard lock(gNamespacePreloadMutex);
+			if (gNamespacePreloadQueue.empty())
+				return;
+			job = std::move(gNamespacePreloadQueue.front());
+			gNamespacePreloadQueue.erase(gNamespacePreloadQueue.begin());
+		}
+		if (!job.device || job.iniNamespace.empty() ||
+			job.generation != DX12ModGetReloadGenerationFast() ||
+			!HasVramHeadroomForNamespacePreload(76))
+			continue;
+
+		std::vector<std::wstring> pendingBuffers;
+		std::vector<std::wstring> pendingTextures;
+		{
+			DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+			if (job.generation == gReloadGeneration) {
+				for (const auto &[resName, cfg] : gModResources) {
+					if (cfg.filename.empty() || !cfg.data.empty() ||
+						cfg.recordingComputeResource || cfg.drawLocalAlias ||
+						cfg.iniNamespace.empty() ||
+						_wcsicmp(cfg.iniNamespace.c_str(), job.iniNamespace.c_str()) != 0)
+						continue;
+					const bool isPersistentRw = IsPersistentRwTextureConfig(cfg);
+					if (isPersistentRw)
+						continue;
+					const bool isTex = DX12DdsTextureLoadUtils::ResourceConfigLooksLikeTexture(cfg);
+					const auto loadedIt = gLoadedResources.find(resName);
+					if (isTex) {
+						const bool alreadyLoaded = loadedIt != gLoadedResources.end() &&
+							(loadedIt->second.failed ||
+							 (loadedIt->second.drawSrvTextureResource && loadedIt->second.drawSrvCpu.ptr));
+						if (!alreadyLoaded)
+							pendingTextures.push_back(resName);
+					} else if (ResourceConfigLooksLikeBuffer(cfg)) {
+						const bool alreadyLoaded = loadedIt != gLoadedResources.end() &&
+							(loadedIt->second.failed || loadedIt->second.resource);
+						if (!alreadyLoaded)
+							pendingBuffers.push_back(resName);
+					}
+				}
+			}
+			ReleaseSRWLockShared(&gModLock);
+		}
+
+		std::sort(pendingBuffers.begin(), pendingBuffers.end());
+		std::sort(pendingTextures.begin(), pendingTextures.end());
+
+		for (const auto &bufName : pendingBuffers) {
+			if (gNamespacePreloadShuttingDown.load(std::memory_order_acquire) ||
+				IsNamespacePreloadProcessTerminating() ||
+				job.generation != DX12ModGetReloadGenerationFast())
+				break;
+			EnsureLoadedResourceForCommandList(job.device.Get(), bufName);
+		}
+		for (const auto &texName : pendingTextures) {
+			if (gNamespacePreloadShuttingDown.load(std::memory_order_acquire) ||
+				IsNamespacePreloadProcessTerminating() ||
+				job.generation != DX12ModGetReloadGenerationFast() ||
+				!HasVramHeadroomForNamespacePreload(76))
+				break;
+			DX12DdsTextureLoadUtils::EnsureResidentTexture(job.device.Get(), texName, false, nullptr);
+		}
+	}
+}
+} // namespace
+
+void DX12ModScheduleActiveNamespacePreload(
+	ID3D12Device *device,
+	int32_t nsIndex,
+	const std::wstring &iniNamespace,
+	UINT64 generation)
+{
+	if (!device || nsIndex < 0 || static_cast<size_t>(nsIndex) >= kMaxPreSkinNamespaces ||
+		iniNamespace.empty() || !DX12StageGates::Enabled(DX12StageGates::Gate::ModActiveNamespacePreload))
+		return;
+#ifdef PROJECTBUNNY_DX12_AUDIT
+	if (!gAuditNamespacePreloadEnabled.load(std::memory_order_acquire))
+		return;
+#endif
+	if (gNamespacePreloadShuttingDown.load(std::memory_order_acquire) ||
+		IsNamespacePreloadProcessTerminating())
+		return;
+	if (gPreSkinNamespacePreloadQueued[static_cast<size_t>(nsIndex)].exchange(1, std::memory_order_acq_rel) != 0)
+		return;
+	if (!HasVramHeadroomForNamespacePreload(74))
+		return;
+
+	auto *rawDevice = static_cast<ID3D12Device *>(DX12Wrapper::Unwrap(device));
+	if (!rawDevice)
+		rawDevice = device;
+
+	PTP_WORK workToSubmit = nullptr;
+	{
+		std::lock_guard lock(gNamespacePreloadMutex);
+		if (gNamespacePreloadShuttingDown.load(std::memory_order_relaxed))
+			return;
+		if (!gNamespacePreloadWork) {
+			gNamespacePreloadWork = CreateThreadpoolWork(ActiveNamespacePreloadWorkCallback, nullptr, nullptr);
+			if (!gNamespacePreloadWork)
+				return;
+		}
+		if (gNamespacePreloadQueue.size() < 16) {
+			ActiveNamespacePreloadJob job;
+			job.device = rawDevice;
+			job.iniNamespace = iniNamespace;
+			job.generation = generation;
+			gNamespacePreloadQueue.push_back(std::move(job));
+			workToSubmit = gNamespacePreloadWork;
+		}
+	}
+	if (workToSubmit)
+		SubmitThreadpoolWork(workToSubmit);
+}
+
+void DX12ShutdownActiveNamespacePreload()
+{
+	gNamespacePreloadShuttingDown.store(true, std::memory_order_release);
+	PTP_WORK work = nullptr;
+	std::vector<ActiveNamespacePreloadJob> dropped;
+	{
+		std::lock_guard lock(gNamespacePreloadMutex);
+		dropped.swap(gNamespacePreloadQueue);
+		work = std::exchange(gNamespacePreloadWork, nullptr);
+	}
+	dropped.clear();
+	if (work) {
+		if (!IsNamespacePreloadProcessTerminating())
+			WaitForThreadpoolWorkCallbacks(work, TRUE);
+		CloseThreadpoolWork(work);
+	}
+	gNamespacePreloadShuttingDown.store(false, std::memory_order_release);
+}
+
+#ifdef PROJECTBUNNY_DX12_AUDIT
+void DX12SetAuditActiveNamespacePreloadEnabled(bool enabled)
+{
+	gAuditNamespacePreloadEnabled.store(enabled, std::memory_order_release);
+	if (!enabled)
+		ClearPendingNamespacePreloadQueue();
+}
+
+void DX12WaitActiveNamespacePreloadForAudit()
+{
+	PTP_WORK work = nullptr;
+	{
+		std::lock_guard lock(gNamespacePreloadMutex);
+		work = gNamespacePreloadWork;
+	}
+	if (work)
+		WaitForThreadpoolWorkCallbacks(work, FALSE);
+}
+#endif
+
 void ReleaseLoadedResourcesLocked()
 {
+	ClearPendingNamespacePreloadQueue();
 	// The new config has been published under gModLock. Ignore in-flight loads
 	// from the retiring generation even if there were no resident buffers yet.
 	unsigned candidates = 0;
@@ -2491,7 +2704,7 @@ static void EvictIdleLoadedResourcesLocked(
 	}
 	const bool softCapExceeded = totalEvictableBytes > softCapBytes;
 	const bool memPressure = pressure.bytesToFree != 0;
-	const bool underPressure = memPressure || softCapExceeded;
+	const bool underPressure = memPressure || (softCapExceeded && !pressure.ampleHeadroom);
 	if (outUnderPressure)
 		*outUnderPressure = underPressure;
 	if (candidates.empty()) {
@@ -2507,11 +2720,17 @@ static void EvictIdleLoadedResourcesLocked(
 	std::vector<const EvictCandidate *> toEvict;
 	UINT64 evictedBytes = 0;
 	const UINT64 softCapExcess = softCapExceeded ? (totalEvictableBytes - softCapBytes) : 0ull;
+	const UINT64 pressureIdleMs = memPressure
+		? kVramEvictPressureIdleMs
+		: (pressure.ampleHeadroom ? kVramEvictAmpleSoftCapIdleMs : kVramEvictModerateIdleMs);
+	const UINT64 pressureIdlePresents = memPressure
+		? kVramEvictPressureIdlePresents
+		: kVramEvictModerateIdlePresents;
 	for (const auto &cand : candidates) {
 		const bool expiredNormal = cand.idleMs >= kVramEvictNormalIdleMs;
 		const bool idleEnoughForPressure = pressure.critical
 			? (cand.idlePresents >= kVramEvictCriticalIdlePresents)
-			: (cand.idlePresents >= kVramEvictPressureIdlePresents && cand.idleMs >= kVramEvictPressureIdleMs);
+			: (cand.idlePresents >= pressureIdlePresents && cand.idleMs >= pressureIdleMs);
 		const bool neededForPressure = idleEnoughForPressure && pressure.NeedsMoreBytes(evictedBytes, softCapExcess);
 		if (!expiredNormal && !neededForPressure)
 			continue;

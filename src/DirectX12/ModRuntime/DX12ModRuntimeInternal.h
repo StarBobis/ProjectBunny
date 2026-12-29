@@ -4089,12 +4089,21 @@ public:
 
 inline constexpr size_t kMaxPreSkinNamespaces = 1024;
 inline std::atomic<LONG> gPreSkinNamespaceLastPresent[kMaxPreSkinNamespaces];
+inline std::atomic<uint8_t> gPreSkinNamespacePreloadQueued[kMaxPreSkinNamespaces];
 
 inline void DX12ModResetPreSkinNamespaceActivity() noexcept
 {
-	for (size_t i = 0; i < kMaxPreSkinNamespaces; ++i)
+	for (size_t i = 0; i < kMaxPreSkinNamespaces; ++i) {
 		gPreSkinNamespaceLastPresent[i].store(-1000, std::memory_order_relaxed);
+		gPreSkinNamespacePreloadQueued[i].store(0, std::memory_order_relaxed);
+	}
 }
+
+void DX12ModScheduleActiveNamespacePreload(
+	ID3D12Device *device,
+	int32_t nsIndex,
+	const std::wstring &iniNamespace,
+	UINT64 generation);
 
 inline void DX12ModMarkNamespacePreSkinActive(int32_t nsIndex, LONG curPresent) noexcept
 {

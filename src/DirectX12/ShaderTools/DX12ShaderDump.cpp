@@ -996,15 +996,39 @@ DxcCreateInstanceProc DX12DxilToolFactory(bool signingValidator)
 	return sign;
 }
 
-static Microsoft::WRL::ComPtr<IDxcCompiler3> DxilDisassembler()
+static bool IsProcessDllShutdownInProgress() noexcept
 {
-	// The proxy's main-thread TLS destructors can run after DXC has started
-	// shutting down. Release the compiler on its calling thread before then.
+	using Fn = BOOLEAN(NTAPI *)(void);
+	static const Fn fn = []() noexcept -> Fn {
+		HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+		return ntdll ? reinterpret_cast<Fn>(GetProcAddress(ntdll, "RtlDllShutdownInProgress")) : nullptr;
+	}();
+	return fn && fn() != FALSE;
+}
+
+struct ThreadLocalDxilCompiler
+{
 	Microsoft::WRL::ComPtr<IDxcCompiler3> compiler;
-	const auto create = DX12DxilToolFactory();
-	if (!create || FAILED(create(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler))))
-		return {};
-	return compiler;
+	~ThreadLocalDxilCompiler()
+	{
+		// During ExitProcess / LdrShutdownProcess, dxcompiler.dll (loaded on
+		// demand after the proxy) can detach before the proxy's TLS destructors
+		// run. Detach without COM Release during process teardown while still
+		// releasing normally when worker threads exit during gameplay.
+		if (IsProcessDllShutdownInProgress())
+			(void)compiler.Detach();
+	}
+};
+
+static IDxcCompiler3 *DxilDisassembler()
+{
+	static thread_local ThreadLocalDxilCompiler tlsCompiler;
+	if (!tlsCompiler.compiler) {
+		const auto create = DX12DxilToolFactory();
+		if (!create || FAILED(create(CLSID_DxcCompiler, IID_PPV_ARGS(&tlsCompiler.compiler))))
+			return nullptr;
+	}
+	return tlsCompiler.compiler.Get();
 }
 
 static bool WriteDXBCDisassemblyFile(const std::filesystem::path &path, const ShaderRecord &record,
@@ -1041,7 +1065,7 @@ Microsoft::WRL::ComPtr<IDxcBlobUtf8> DX12DisassembleDxil(std::span<const uint8_t
 {
 	if (bytecode.empty())
 		return {};
-	auto compiler = DxilDisassembler();
+	auto *compiler = DxilDisassembler();
 	if (!compiler)
 		return {};
 	const DxcBuffer buffer{bytecode.data(), bytecode.size(), DXC_CP_ACP};
@@ -1067,7 +1091,7 @@ std::string_view DX12DxilDisassemblerVersion()
 	static std::atomic<const std::string *> cached{nullptr};
 	if (const auto *known = cached.load(std::memory_order_acquire))
 		return *known;
-	auto compiler = DxilDisassembler();
+	auto *compiler = DxilDisassembler();
 	if (!compiler)
 		return {};
 	// Text formatting can change with DXC. Use persistent matches only when

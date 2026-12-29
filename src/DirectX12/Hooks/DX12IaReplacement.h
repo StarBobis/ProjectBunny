@@ -3256,12 +3256,16 @@ public:
 		if (DX12DiagLog::DebugEnabled())
 			return false; // Keep the per-draw IA replay log in ApplyAndExecute.
 #endif
+		// Fast-reject textured draws (99% of 3D character draws) on the first check
+		// before scanning replacement fields, draw segments, or PreSkin state.
 		if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawFixedIndexed) ||
+			!r.drawSrvPatches.empty() || r.originalDraw.orderedSrvPatches ||
+			!r.skip || r.draws.empty() || r.draws.front().orderedSrvPatches ||
 			!list || !original.indexed || original.indirectIssuer || original.indirectType != DrawCall::Invalid ||
-			!callbacks.drawIndexedInstanced || !r.skip || r.draws.empty() || r.hasBeforeDraws ||
+			!callbacks.drawIndexedInstanced || r.hasBeforeDraws ||
 			r.gpuDrawGate || r.indirectDrawPreparationFailed || r.HasPostDrawCommands() ||
 			!r.queuedPostTextureOverrides.empty() || !r.dispatches.empty() || !r.gameShaders.empty() ||
-			!r.customElementRecords.empty() || r.originalDraw.orderedSrvPatches || !r.drawSrvPatches.empty() ||
+			!r.customElementRecords.empty() ||
 			r.outputOverride || r.streamOutputOverride || r.viewportOverride || !r.graphicsRootCbvPatches.empty() ||
 			r.hasPerDrawIaOverride || r.nullVertexBufferMask || !r.uavIaBarriers.empty() ||
 			(r.hasIndexBuffer && (!callbacks.setIndexBuffer || !r.indexBuffer.BufferLocation)))
@@ -3291,11 +3295,20 @@ public:
 		if (runtime.staticTemplateIaApplied || ia.indexBufferStaticReplaced || ia.vertexBufferStaticReplacedMask ||
 			DX12FrameAnalysisState::IsCaptureRequested() || DX12FrameAnalysisState::IsCapturing() ||
 			// Hunt Skip has no marking PSO. The generic executor preserves non-draw work.
-			DX12HuntActiveMarkingScope::Active() || DX12HuntActiveMarkingScope::IsSkippingDraw() ||
-			DX12ModHasPreSkinOutputResizeBindings() ||
-			DX12ModHasPreSkinOutputResizeCacheEntries() ||
-			DX12ModMayNeedPreSkinIaViewExpansion(ia.vertexBuffers, ia.hasVertexBuffer,
-				D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT))
+			DX12HuntActiveMarkingScope::Active() || DX12HuntActiveMarkingScope::IsSkippingDraw())
+			return false;
+		const UINT64 replayGeneration = DX12ModGetPreSkinOutputResizeGeneration() ^
+			(DX12ModGetPreSkinActiveGenerationFast() * 0x9e3779b97f4a7c15ull);
+		const bool alreadyReplayed =
+			ia.preSkinReplayApplied &&
+			ia.preSkinReplayGeneration == replayGeneration &&
+			ia.preSkinReplayIaFingerprint ==
+				DX12PreSkinIaRedirectUtils::ComputeIaViewFingerprint(ia);
+		if (!alreadyReplayed &&
+			(DX12ModHasPreSkinOutputResizeBindings() ||
+			 DX12ModHasPreSkinOutputResizeCacheEntries() ||
+			 DX12ModMayNeedPreSkinIaViewExpansion(ia.vertexBuffers, ia.hasVertexBuffer,
+				D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT)))
 			return false;
 
 		// The tracker changes together with the native list. Save just the

@@ -14,12 +14,17 @@ static void Check(bool condition, const char *message)
 int main()
 {
 	constexpr uint64_t budget = 128ull << 20;
+	constexpr uint64_t ampleLimit = budget * 70 / 100;
 	constexpr uint64_t target = budget * 78 / 100;
 	constexpr uint64_t critical = budget * 86 / 100;
 	DX12VramPressureCache cache;
 	Check(cache.QueryDue(0), "no initial query");
+	cache.Record(0, true, ampleLimit - 1, budget);
+	Check(cache.Read(0).ampleHeadroom && !cache.Read(0).NeedsMoreBytes(0, 0), "ample headroom below 70%");
+	cache.Record(0, true, ampleLimit, budget);
+	Check(!cache.Read(0).ampleHeadroom && !cache.Read(0).NeedsMoreBytes(0, 0), "moderate band at 70%");
 	cache.Record(0, true, target - 1, budget);
-	Check(!cache.Read(0).NeedsMoreBytes(0, 0), "pressure below 78%");
+	Check(!cache.Read(0).ampleHeadroom && !cache.Read(0).NeedsMoreBytes(0, 0), "pressure below 78%");
 	for (uint64_t usage = target; usage <= target + 1; ++usage) {
 		cache.Record(100, true, usage, budget);
 		const auto p = cache.Read(100);
@@ -38,7 +43,7 @@ int main()
 	Check(cache.QueryDue(99) && !cache.Read(99).critical, "clock rollback");
 	cache.Record(5100, false, critical, budget);
 	const auto failed = cache.Read(5101);
-	Check(!failed.critical && !failed.NeedsMoreBytes(0, 0) && failed.NeedsMoreBytes(0, 1), "failed refresh");
+	Check(!failed.ampleHeadroom && !failed.critical && !failed.NeedsMoreBytes(0, 0) && failed.NeedsMoreBytes(0, 1), "failed refresh");
 	Check(!cache.QueryDue(10099) && cache.QueryDue(10100), "failed query throttle");
 	cache.Record(10100, true, critical, 0);
 	Check(!cache.Read(10101).bytesToFree, "zero budget accepted");
