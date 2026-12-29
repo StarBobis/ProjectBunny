@@ -1,5 +1,7 @@
 #include "DX12DHashGpu.h"
 
+#include "DHash64Shader.h"
+#include "DxgiFormatInfo.h"
 #include "../Core/DX12ModState.h"
 #include "../Presentation/DX12WrapperRuntimeUtils.h"
 #include "../Tracking/DX12CommandQueueExecution.h"
@@ -18,76 +20,6 @@
 using Microsoft::WRL::ComPtr;
 
 namespace {
-
-constexpr char kDx12DHashShader[] = R"(
-	Texture2D<float4> Source : register(t0);
-	SamplerState LinearClamp : register(s0);
-	RWStructuredBuffer<uint> Bits : register(u0);
-
-	groupshared float SampleValue[72];
-	groupshared uint HashBits[64];
-
-	static const float4 ChannelWeights = float4(0.25f, 0.25f, 0.25f, 0.25f);
-
-	uint Thermometer16(uint value)
-	{
-		return (1u << value) - 1u;
-	}
-
-	[numthreads(64, 1, 1)]
-	void main(uint3 GroupThreadID : SV_GroupThreadID)
-	{
-		uint i = GroupThreadID.x;
-		uint x = i & 7u;
-		uint y = i >> 3u;
-
-		float2 uv = float2(((float)x + 0.5f) / 9.0f, ((float)y + 0.5f) / 8.0f);
-		float4 color = Source.SampleLevel(LinearClamp, uv, 0);
-		SampleValue[i + y] = dot(color, ChannelWeights);
-
-		if (i < 8u)
-		{
-			float2 uv_last = float2(8.5f / 9.0f, ((float)i + 0.5f) / 8.0f);
-			float4 last = Source.SampleLevel(LinearClamp, uv_last, 0);
-			SampleValue[i * 9u + 8u] = dot(last, ChannelWeights);
-		}
-
-		GroupMemoryBarrierWithGroupSync();
-
-		uint sample_index = i + y;
-		HashBits[i] = SampleValue[sample_index] > SampleValue[sample_index + 1u] ? 1u : 0u;
-
-		GroupMemoryBarrierWithGroupSync();
-
-		if (i == 0u)
-		{
-			uint hash_low = 0u;
-			uint hash_high = 0u;
-
-			[unroll]
-			for (uint b = 0u; b < 32u; ++b)
-			{
-				hash_low |= HashBits[b] << b;
-				hash_high |= HashBits[b + 32u] << b;
-			}
-
-			if ((hash_low | hash_high) == 0u)
-			{
-				float4 center = Source.SampleLevel(LinearClamp, float2(0.5f, 0.5f), 0);
-				uint4 q = (uint4)floor(saturate(center) * 16.0f + 0.5f);
-				uint r = Thermometer16(q.r);
-				uint g = Thermometer16(q.g);
-				uint b = Thermometer16(q.b);
-				uint a = Thermometer16(q.a);
-				hash_low = (b << 16u) | a;
-				hash_high = (r << 16u) | g;
-			}
-
-			Bits[0] = hash_low;
-			Bits[1] = hash_high;
-		}
-	}
-)";
 
 struct DHashDeviceContext
 {
@@ -242,29 +174,20 @@ struct DHashDeviceContext
 			!(support.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D))
 			return false;
 
+		const auto layout = migoto::ComputeDHashSnapshotLayout(
+			desc.Width, desc.Height, mipLevel, migoto::IsBlockCompressedFormat(desc.Format));
 		D3D12_RESOURCE_DESC sampleDesc{};
 		sampleDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-		sampleDesc.Width = (std::max)(UINT64{1}, desc.Width >> mipLevel);
-		sampleDesc.Height = (std::max)(UINT{1}, desc.Height >> mipLevel);
+		sampleDesc.Width = layout.width;
+		sampleDesc.Height = layout.height;
 		sampleDesc.DepthOrArraySize = 1;
 		sampleDesc.Format = desc.Format;
 		sampleDesc.SampleDesc.Count = 1;
 		sampleDesc.SampleDesc.Quality = 0;
 		sampleDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
 		sampleDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
-
-		UINT sampleMip = 0;
-		const bool compressed =
-			(desc.Format >= DXGI_FORMAT_BC1_TYPELESS && desc.Format <= DXGI_FORMAT_BC5_SNORM) ||
-			(desc.Format >= DXGI_FORMAT_BC6H_TYPELESS && desc.Format <= DXGI_FORMAT_BC7_UNORM_SRGB);
-		if (compressed) {
-			while ((sampleDesc.Width % 4) != 0 || (sampleDesc.Height % 4) != 0) {
-				sampleDesc.Width *= 2;
-				sampleDesc.Height *= 2;
-				++sampleMip;
-			}
-		}
-		sampleDesc.MipLevels = static_cast<UINT16>(sampleMip + 1);
+		const UINT sampleMip = layout.sampleMip;
+		sampleDesc.MipLevels = static_cast<UINT16>(layout.mipLevels);
 
 		D3D12_HEAP_PROPERTIES defaultHeap{};
 		defaultHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -385,7 +308,7 @@ struct DHashDeviceContext
 		D3D12_RANGE emptyRange{ 0, 0 };
 		readbackBuffer->Unmap(0, &emptyRange);
 
-		outHash = static_cast<uint64_t>(words[0]) | (static_cast<uint64_t>(words[1]) << 32);
+		outHash = migoto::PackDHashWords(words[0], words[1]);
 		return true;
 	}
 };
@@ -1087,8 +1010,9 @@ bool DX12DHashGetForTexture(
 		std::lock_guard devLock(gDHashDeviceMutex);
 		if (!gDHashCompiledShader) {
 			ComPtr<ID3DBlob> errBlob;
-			if (FAILED(D3DCompile(kDx12DHashShader, sizeof(kDx12DHashShader) - 1, "DX12DHash64CS.hlsl",
-					nullptr, nullptr, "main", "cs_5_0", D3DCOMPILE_ENABLE_STRICTNESS, 0, &gDHashCompiledShader, &errBlob)))
+			if (FAILED(D3DCompile(migoto::kDHash64ComputeShaderHlsl.data(), migoto::kDHash64ComputeShaderHlsl.size(),
+					"DX12DHash64CS.hlsl", nullptr, nullptr, "main", "cs_5_0", D3DCOMPILE_ENABLE_STRICTNESS, 0,
+					&gDHashCompiledShader, &errBlob)))
 				return false;
 		}
 		if (!gDHashDeviceContext || gDHashDeviceContext->device.Get() != nativeDevice) {

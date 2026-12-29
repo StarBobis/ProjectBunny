@@ -1,5 +1,8 @@
 #include "ResourceHash.h"
+#include "DxgiFormatInfo.h"
 #include "IaBufferElementCount.h"
+#include "IniSpatialPool.h"
+#include "ResourcePropertyResult.h"
 #include "HackerContext.h"
 #include <algorithm>
 #include <cmath>
@@ -477,32 +480,14 @@ void LogViewDesc(const D3D11_UNORDERED_ACCESS_VIEW_DESC *desc)
 
 static void AdjustForConstResolution(UINT *hashWidth, UINT *hashHeight)
 {
-	int width = *hashWidth;
-	int height = *hashHeight;
-
-	if (G->mResolutionInfo.from == GetResolutionFrom::INVALID)
+	if (G->mResolutionInfo.from == GetResolutionFrom::INVALID ||
+		G->mResolutionInfo.width <= 0 || G->mResolutionInfo.height <= 0)
 		return;
 
-	if (width == G->mResolutionInfo.width && height == G->mResolutionInfo.height) {
-		*hashWidth = 'SRES';
-		*hashHeight = 'SRES';
-	}
-	else if (width == G->mResolutionInfo.width * 2 && height == G->mResolutionInfo.height * 2) {
-		*hashWidth = 'SR*2';
-		*hashHeight = 'SR*2';
-	}
-	else if (width == G->mResolutionInfo.width * 4 && height == G->mResolutionInfo.height * 4) {
-		*hashWidth = 'SR*4';
-		*hashHeight = 'SR*4';
-	}
-	else if (width == G->mResolutionInfo.width * 8 && height == G->mResolutionInfo.height * 8) {
-		*hashWidth = 'SR*8';
-		*hashHeight = 'SR*8';
-	}
-	else if (width == G->mResolutionInfo.width / 2 && height == G->mResolutionInfo.height / 2) {
-		*hashWidth = 'SR/2';
-		*hashHeight = 'SR/2';
-	}
+	migoto::AdjustResolutionForConstHash(
+		static_cast<uint32_t>(G->mResolutionInfo.width),
+		static_cast<uint32_t>(G->mResolutionInfo.height),
+		*hashWidth, *hashHeight);
 }
 
 uint32_t CalcTexture2DDescHash(uint32_t initial_hash, const D3D11_TEXTURE2D_DESC *const_desc)
@@ -559,34 +544,7 @@ uint32_t CalcTexture3DDescHash(uint32_t initial_hash, const D3D11_TEXTURE3D_DESC
 
 static UINT CompressedFormatBlockSize(DXGI_FORMAT Format)
 {
-	switch (Format) {
-		case DXGI_FORMAT_BC1_TYPELESS:
-		case DXGI_FORMAT_BC1_UNORM:
-		case DXGI_FORMAT_BC1_UNORM_SRGB:
-		case DXGI_FORMAT_BC4_TYPELESS:
-		case DXGI_FORMAT_BC4_UNORM:
-		case DXGI_FORMAT_BC4_SNORM:
-			return 8;
-
-		case DXGI_FORMAT_BC2_TYPELESS:
-		case DXGI_FORMAT_BC2_UNORM:
-		case DXGI_FORMAT_BC2_UNORM_SRGB:
-		case DXGI_FORMAT_BC3_TYPELESS:
-		case DXGI_FORMAT_BC3_UNORM:
-		case DXGI_FORMAT_BC3_UNORM_SRGB:
-		case DXGI_FORMAT_BC5_TYPELESS:
-		case DXGI_FORMAT_BC5_UNORM:
-		case DXGI_FORMAT_BC5_SNORM:
-		case DXGI_FORMAT_BC6H_TYPELESS:
-		case DXGI_FORMAT_BC6H_UF16:
-		case DXGI_FORMAT_BC6H_SF16:
-		case DXGI_FORMAT_BC7_TYPELESS:
-		case DXGI_FORMAT_BC7_UNORM:
-		case DXGI_FORMAT_BC7_UNORM_SRGB:
-			return 16;
-	}
-
-	return 0;
+	return migoto::CompressedFormatBlockBytes(Format);
 }
 
 static size_t Texture1DLength(
@@ -2671,119 +2629,43 @@ uint32_t GetRegionHash(HackerContext* context, ID3D11Buffer* buffer, UINT offset
 
 float BitCastToFloat(uint32_t bits)
 {
-	float value;
-	memcpy(&value, &bits, sizeof(value));
-	return value;
+	return migoto::UInt32BitsToFloat(bits);
 }
 
 uint32_t BitCastToUint(float bits)
 {
-	uint32_t value;
-	memcpy(&value, &bits, sizeof(value));
-	return value;
+	return migoto::FloatToUInt32Bits(bits);
 }
 
 float EncodeFloat30(const uint32_t hash)
 {
-	// IEEE-754 float layout:
-	//   [ sign:1 ][ exponent:8 ][ mantissa:23 ]
-	//
-	// We encode 30 bits as:
-	//   [ exponent payload:7 ][ mantissa payload:23 ]
-	//
-	// The sign bit is always zero, and the exponent range is limited to [1, 128] so we never produce:
-	//   exponent == 0   -> zero / subnormal values
-	//   exponent == 255 -> infinity / NaN values
-	//
-	// This guarantees that float equality behaves exactly like integer equality for all encoded values.
-
-	// Keep 30 bits.
-	constexpr uint32_t payload_mask = 0x3FFFFFFFu; // Lower 30 bits
-	uint32_t payload = hash & payload_mask;
-
-	// Upper 7 bits become the exponent.
-	// Add 1 so the exponent range is [1, 128] instead of [0, 127].
-	uint32_t exponent = 1u + (payload >> 23);
-
-	// Lower 23 bits become the mantissa.
-	constexpr uint32_t mantissa_mask = 0x007FFFFFu; // Lower 23 bits
-	uint32_t mantissa = payload & mantissa_mask;
-
-	// Construct the final IEEE-754 bit pattern.
-	uint32_t float_bits = (exponent << 23) | mantissa;
-
-	// TODO: Replace with std::bit_cast<float> after C++20 upgrade
-	return BitCastToFloat(float_bits);
+	return migoto::EncodeFloat30(hash);
 }
 
 uint64_t HashPointer(const void* p)
 {
-	uint64_t x = reinterpret_cast<uint64_t>(p);
-
-	x ^= x >> 33;
-	x *= 0xff51afd7ed558ccdULL;  // Murmur finalizer for better bit-mixing
-	x ^= x >> 33;
-
-	return x;
+	return migoto::HashPointer(p);
 }
 
 uint32_t HashUnsigned32(uint32_t u)
 {
-	u ^= u >> 16;
-	u *= 0x85ebca6b; // Murmur finalizer for better bit-mixing
-	u ^= u >> 13;
-
-	return u;
-}
-
-// Spatial hash layout: [X:12][Y:8][Z:12], matching upstream's
-// 4096 x 256 x 4096 toroidal grid.
-static constexpr uint32_t SpatialXSize = 4096;
-static constexpr uint32_t SpatialYSize = 256;
-static constexpr uint32_t SpatialZSize = 4096;
-
-static uint32_t WorldToCell(float value, float cell_size, uint32_t axis_size)
-{
-    // The public grid contract uses float division. Widening before division
-    // moves valid rounded boundaries (0.5f / 0.1f) into the preceding cell.
-    const float quotient = value / cell_size;
-    double cell = std::floor(static_cast<double>(quotient));
-    if (cell >= INT32_MIN && cell <= INT32_MAX)
-        return static_cast<uint32_t>(static_cast<int32_t>(cell)) & (axis_size - 1);
-    // Keep very large finite coordinates defined without narrowing an
-    // out-of-range float to a signed integer. Each axis has its own modulus.
-    cell = std::floor(static_cast<double>(value) / cell_size);
-    double wrapped = std::fmod(cell, static_cast<double>(axis_size));
-    if (wrapped < 0)
-        wrapped += axis_size;
-    return static_cast<uint32_t>(wrapped);
+	return migoto::HashUnsigned32(u);
 }
 
 uint32_t PackCellCoords(float x, float y, float z, float cell_size)
 {
-    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
-        !std::isfinite(cell_size) || cell_size <= 0)
-        return 0;
-    return (WorldToCell(x, cell_size, SpatialXSize) << 20) |
-        (WorldToCell(y, cell_size, SpatialYSize) << 12) |
-        WorldToCell(z, cell_size, SpatialZSize);
+	return migoto::PackSpatialCellCoords(x, y, z, cell_size);
 }
 
 GridPos UnpackCellCoords(uint32_t packed)
 {
-    return { (packed >> 20) & 4095, (packed >> 12) & 255, packed & 4095 };
-}
-
-static uint32_t AxisDistance(uint32_t a, uint32_t b, uint32_t size)
-{
-    const uint32_t distance = a > b ? a - b : b - a;
-    return (std::min)(distance, size - distance);
+	const migoto::SpatialGridPos pos = migoto::UnpackSpatialCellCoords(packed);
+	return { pos.x, pos.y, pos.z };
 }
 
 uint32_t SpatialDistanceChebyshev(const GridPos& a, const GridPos& b)
 {
-    return (std::max)(AxisDistance(a.x, b.x, SpatialXSize),
-        (std::max)(AxisDistance(a.y, b.y, SpatialYSize), AxisDistance(a.z, b.z, SpatialZSize)));
+	return migoto::SpatialDistanceChebyshev({ a.x, a.y, a.z }, { b.x, b.y, b.z });
 }
 
 // Returns a spatial hash of world position in the packed 12/8/12-bit grid.
@@ -3461,8 +3343,5 @@ bool GetLiveDhash(HackerContext* context, ID3D11Resource* resource, UINT prefer_
 
 unsigned HammingDistance(uint64_t a, uint64_t b)
 {
-    if ((a == 0) != (b == 0)) return 64;
-    unsigned distance = 0;
-    for (uint64_t bits = a ^ b; bits; bits &= bits - 1) ++distance;
-    return distance;
+    return migoto::HammingDistance64(a, b);
 }

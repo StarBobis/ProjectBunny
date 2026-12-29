@@ -6,7 +6,7 @@
 #include "IniVariableNames.h"
 #include "DxgiFormatNames.h"
 #include "IniResourceData.h"
-#include "DirectX11/SSMTOverlayText.h"
+#include "SSMTOverlayText.h"
 #include "DX12ModRuntimeInternal.h"
 #include "../Proxy/DX12LoadLibraryRedirect.h"
 #include "DX12PoolResources.h"

@@ -1,10 +1,10 @@
 #pragma once
 
 #include <algorithm>
+#include <bit>
 #include <climits>
 #include <cmath>
 #include <cstdint>
-#include <cstring>
 
 namespace migoto {
 
@@ -19,18 +19,14 @@ struct SpatialGridPos {
 	uint32_t z = 0;
 };
 
-inline uint32_t FloatToUInt32Bits(float value) noexcept
+inline constexpr uint32_t FloatToUInt32Bits(float value) noexcept
 {
-	uint32_t bits = 0;
-	std::memcpy(&bits, &value, sizeof(bits));
-	return bits;
+	return std::bit_cast<uint32_t>(value);
 }
 
-inline float UInt32BitsToFloat(uint32_t bits) noexcept
+inline constexpr float UInt32BitsToFloat(uint32_t bits) noexcept
 {
-	float value = 0.0f;
-	std::memcpy(&value, &bits, sizeof(value));
-	return value;
+	return std::bit_cast<float>(bits);
 }
 
 // Murmur3 64-bit / 32-bit finalizers and float30 encoding matching DX11 ResourceHash.cpp.

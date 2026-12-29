@@ -12,7 +12,8 @@ add_custom_target(dx11_version_header
         "-DFALLBACK_VERSION=${PROJECT_VERSION}"
         "-DGIT_EXECUTABLE=${GIT_EXECUTABLE}"
         "-DVERSION_TAG=${DX11_VERSION_TAG}"
-        -P "${CMAKE_SOURCE_DIR}/cmake/GenerateDX11Version.cmake"
+        "-DRELEASE_MACRO=DX11_VERSION_IS_RELEASE"
+        -P "${CMAKE_SOURCE_DIR}/cmake/GenerateMigotoVersion.cmake"
     BYPRODUCTS "${DX11_VERSION_HEADER}"
     VERBATIM
 )
@@ -45,8 +46,6 @@ add_library(DirectX11 SHARED
     HackerContext.cpp
     TextureUploadTracking.cpp
     TextureUploadTracking.h
-    DHash64Gpu.cpp
-    DHash64Gpu.h
     HackerDevice.cpp
     ShaderHeader.h
     HackerDXGI.cpp
@@ -85,11 +84,13 @@ add_library(DirectX11 SHARED
     ShaderBindings.h
     SSMTBridge.cpp
     SSMTBridge.h
-    SSMTOverlayText.cpp
-    SSMTOverlayText.h
     d3d11TokenizedProgramFormat.hpp
 
     # 从外部项目编译的源文件 (直接包含编译)
+    ${CMAKE_SOURCE_DIR}/src/common/DHash64Gpu.cpp
+    ${CMAKE_SOURCE_DIR}/src/common/DHash64Gpu.h
+    ${CMAKE_SOURCE_DIR}/src/common/SSMTOverlayText.cpp
+    ${CMAKE_SOURCE_DIR}/src/common/SSMTOverlayText.h
     ${CMAKE_SOURCE_DIR}/src/common/iid.cpp
     ${CMAKE_SOURCE_DIR}/src/common/ini_parser_lite.cpp
     ${CMAKE_SOURCE_DIR}/src/common/ExpressionFunctions.cpp

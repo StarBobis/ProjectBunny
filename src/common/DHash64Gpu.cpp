@@ -1,109 +1,12 @@
 #include "DHash64Gpu.h"
+#include "DHash64Shader.h"
+#include "DxgiFormatInfo.h"
 #include <d3dcompiler.h>
 #include <cstring>
 #include <algorithm>
 
 using Microsoft::WRL::ComPtr;
 namespace {
-    constexpr char kDHashShader[] = R"(
-        Texture2D<float4> Source : register(t0);
-        SamplerState LinearClamp : register(s0);
-        RWStructuredBuffer<uint> Bits : register(u0);
-
-        // 9 samples per row, 8 rows.
-        groupshared float SampleValue[72];
-
-        // One bit per comparison.
-        groupshared uint HashBits[64];
-
-        // Equal contribution from all four channels.
-        static const float4 ChannelWeights = float4(0.25f, 0.25f, 0.25f, 0.25f);
-
-        // Encode a value from 0..16 into a 16-bit thermometer code.
-        uint Thermometer16(uint value)
-        {
-            return (1u << value) - 1u;
-        }
-
-        [numthreads(64, 1, 1)]
-        void main(uint3 GroupThreadID : SV_GroupThreadID)
-        {
-            uint i = GroupThreadID.x;
-
-            uint x = i & 7u;
-            uint y = i >> 3u;
-
-            // Sample the left position for each comparison.
-            float2 uv = float2(((float)x + 0.5f) / 9.0f, ((float)y + 0.5f) / 8.0f);
-
-            float4 color = Source.SampleLevel(LinearClamp, uv, 0);
-            SampleValue[i + y] = dot(color, ChannelWeights);
-
-            // Sample the rightmost column. The other right-hand samples
-            // are already covered by the next thread's left-hand sample.
-            if (i < 8u)
-            {
-                float2 uv_last = float2(8.5f / 9.0f, ((float)i + 0.5f) / 8.0f);
-
-                float4 last = Source.SampleLevel(LinearClamp, uv_last, 0);
-                SampleValue[i * 9u + 8u] = dot(last, ChannelWeights);
-            }
-
-            // All 72 samples must be available before comparison.
-            GroupMemoryBarrierWithGroupSync();
-
-            // Calculate one dHash bit per thread.
-            uint sample_index = i + y;
-
-            HashBits[i] = SampleValue[sample_index] > SampleValue[sample_index + 1u] ? 1u : 0u;
-
-            // All 64 comparison bits must be available before packing.
-            GroupMemoryBarrierWithGroupSync();
-
-            // Pack the hash into two 32-bit words.
-            if (i == 0u)
-            {
-                uint hash_low = 0u;
-                uint hash_high = 0u;
-
-                [unroll]
-                for (uint b = 0u; b < 32u; ++b)
-                {
-                    hash_low |= HashBits[b] << b;
-                    hash_high |= HashBits[b + 32u] << b;
-                }
-
-                // Zero dHash fallback: encode RGBA using thermometer codes.
-                if ((hash_low | hash_high) == 0u)
-                {
-                    float4 color = Source.SampleLevel(LinearClamp, float2(0.5f, 0.5f), 0);
-
-                    // Quantize each channel to 17 levels (0..16).
-                    // Explicit floor(+0.5) matches Python's half-up rounding.
-                    uint4 q = (uint4)floor(saturate(color) * 16.0f + 0.5f);
-
-                    // Generate 16-bit thermometer codes.
-                    uint r = Thermometer16(q.r);
-                    uint g = Thermometer16(q.g);
-                    uint b = Thermometer16(q.b);
-                    uint a = Thermometer16(q.a);
-
-                    // Pack four 16-bit channels into 64 bits.
-                    // Bits[0] = lower 32 bits (B, A)
-                    // Bits[1] = upper 32 bits (R, G)
-                    hash_low = (b << 16u) | a;
-                    hash_high = (r << 16u) | g;
-                }
-
-                // Output layout:
-                // Bits[0] = hash bits  0..31
-                // Bits[1] = hash bits 32..63
-                Bits[0] = hash_low;
-                Bits[1] = hash_high;
-            }
-        }
-    )";
-
 bool SameDHashDevice(ID3D11Device* a, ID3D11Device* b)
 {
     if (!a || !b) return false;
@@ -164,8 +67,8 @@ HRESULT DHash64Gpu::Initialize(ID3D11Device* device)
     if (device->GetFeatureLevel() < D3D_FEATURE_LEVEL_11_0) return E_NOTIMPL;
     mOrigDevice1 = device;
     ComPtr<ID3DBlob> code, errors;
-    HRESULT hr = D3DCompile(kDHashShader, sizeof(kDHashShader) - 1, "DHash64CS.hlsl",
-        nullptr, nullptr, "main", "cs_5_0", D3DCOMPILE_ENABLE_STRICTNESS, 0, &code, &errors);
+    HRESULT hr = D3DCompile(migoto::kDHash64ComputeShaderHlsl.data(), migoto::kDHash64ComputeShaderHlsl.size(),
+        "DHash64CS.hlsl", nullptr, nullptr, "main", "cs_5_0", D3DCOMPILE_ENABLE_STRICTNESS, 0, &code, &errors);
     if (SUCCEEDED(hr)) hr = device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &mComputeShader);
     D3D11_SAMPLER_DESC sampler{};
     sampler.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
@@ -214,24 +117,13 @@ HRESULT DHash64Gpu::ComputeHash(ID3D11DeviceContext* context, ID3D11Texture2D* t
     // Sampling the application's texture directly could silently unbind an
     // alias from any CS UAV or OM output slot. Copy just the selected mip into
     // private storage, so no other pipeline stage is changed by binding it.
+    const auto layout = migoto::ComputeDHashSnapshotLayout(
+        desc.Width, desc.Height, mipLevel, migoto::IsBlockCompressedFormat(desc.Format));
     D3D11_TEXTURE2D_DESC sample_desc = desc;
-    sample_desc.Width = (std::max)(1u, desc.Width >> mipLevel);
-    sample_desc.Height = (std::max)(1u, desc.Height >> mipLevel);
-    UINT sample_mip = 0;
-    const bool compressed = (desc.Format >= DXGI_FORMAT_BC1_TYPELESS && desc.Format <= DXGI_FORMAT_BC5_SNORM) ||
-        (desc.Format >= DXGI_FORMAT_BC6H_TYPELESS && desc.Format <= DXGI_FORMAT_BC7_UNORM_SRGB);
-    // BC top levels must have block-aligned dimensions, although their lower
-    // mips may be smaller than a block. Preserve the selected mip dimensions
-    // by placing it below an aligned private top level, rather than padding
-    // the sampled image and changing its normalized sampling coordinates.
-    if (compressed) {
-        while (sample_desc.Width % 4 || sample_desc.Height % 4) {
-            sample_desc.Width *= 2;
-            sample_desc.Height *= 2;
-            ++sample_mip;
-        }
-    }
-    sample_desc.MipLevels = sample_mip + 1;
+    sample_desc.Width = static_cast<UINT>(layout.width);
+    sample_desc.Height = layout.height;
+    const UINT sample_mip = layout.sampleMip;
+    sample_desc.MipLevels = layout.mipLevels;
     sample_desc.ArraySize = 1;
     sample_desc.Usage = D3D11_USAGE_DEFAULT;
     sample_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
@@ -266,6 +158,6 @@ HRESULT DHash64Gpu::ComputeHash(ID3D11DeviceContext* context, ID3D11Texture2D* t
     uint32_t words[2]{};
     std::memcpy(words, mapped.pData, sizeof(words));
     context->Unmap(mStagingBuffer.Get(), 0);
-    outHash = uint64_t(words[0]) | (uint64_t(words[1]) << 32);
+    outHash = migoto::PackDHashWords(words[0], words[1]);
     return S_OK;
 }

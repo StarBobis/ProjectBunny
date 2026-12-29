@@ -4,6 +4,7 @@
 // Split out of Resources/DX12ResourceDump.h; include that umbrella header from existing code.
 #include "../DX12Runtime.h"
 #include "../Config/DX12ShaderDirectory.h"
+#include "DxgiFormatInfo.h"
 #include <d3d11.h>
 
 class DX12TextureHashUtils
@@ -11,165 +12,12 @@ class DX12TextureHashUtils
 public:
 	static bool IsBlockCompressedFormat(DXGI_FORMAT format)
 	{
-		switch (format) {
-		case DXGI_FORMAT_BC1_TYPELESS:
-		case DXGI_FORMAT_BC1_UNORM:
-		case DXGI_FORMAT_BC1_UNORM_SRGB:
-		case DXGI_FORMAT_BC2_TYPELESS:
-		case DXGI_FORMAT_BC2_UNORM:
-		case DXGI_FORMAT_BC2_UNORM_SRGB:
-		case DXGI_FORMAT_BC3_TYPELESS:
-		case DXGI_FORMAT_BC3_UNORM:
-		case DXGI_FORMAT_BC3_UNORM_SRGB:
-		case DXGI_FORMAT_BC4_TYPELESS:
-		case DXGI_FORMAT_BC4_UNORM:
-		case DXGI_FORMAT_BC4_SNORM:
-		case DXGI_FORMAT_BC5_TYPELESS:
-		case DXGI_FORMAT_BC5_UNORM:
-		case DXGI_FORMAT_BC5_SNORM:
-		case DXGI_FORMAT_BC6H_TYPELESS:
-		case DXGI_FORMAT_BC6H_UF16:
-		case DXGI_FORMAT_BC6H_SF16:
-		case DXGI_FORMAT_BC7_TYPELESS:
-		case DXGI_FORMAT_BC7_UNORM:
-		case DXGI_FORMAT_BC7_UNORM_SRGB:
-			return true;
-		default:
-			return false;
-		}
+		return migoto::IsBlockCompressedFormat(format);
 	}
 
 	static uint32_t BitsPerPixel(DXGI_FORMAT format)
 	{
-		switch (format) {
-		case DXGI_FORMAT_R32G32B32A32_TYPELESS:
-		case DXGI_FORMAT_R32G32B32A32_FLOAT:
-		case DXGI_FORMAT_R32G32B32A32_UINT:
-		case DXGI_FORMAT_R32G32B32A32_SINT:
-			return 128;
-		case DXGI_FORMAT_R32G32B32_TYPELESS:
-		case DXGI_FORMAT_R32G32B32_FLOAT:
-		case DXGI_FORMAT_R32G32B32_UINT:
-		case DXGI_FORMAT_R32G32B32_SINT:
-			return 96;
-		case DXGI_FORMAT_R16G16B16A16_TYPELESS:
-		case DXGI_FORMAT_R16G16B16A16_FLOAT:
-		case DXGI_FORMAT_R16G16B16A16_UNORM:
-		case DXGI_FORMAT_R16G16B16A16_UINT:
-		case DXGI_FORMAT_R16G16B16A16_SNORM:
-		case DXGI_FORMAT_R16G16B16A16_SINT:
-		case DXGI_FORMAT_R32G32_TYPELESS:
-		case DXGI_FORMAT_R32G32_FLOAT:
-		case DXGI_FORMAT_R32G32_UINT:
-		case DXGI_FORMAT_R32G32_SINT:
-		case DXGI_FORMAT_R32G8X24_TYPELESS:
-		case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
-		case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
-		case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
-		case DXGI_FORMAT_Y416:
-		case DXGI_FORMAT_Y210:
-		case DXGI_FORMAT_Y216:
-			return 64;
-		case DXGI_FORMAT_R10G10B10A2_TYPELESS:
-		case DXGI_FORMAT_R10G10B10A2_UNORM:
-		case DXGI_FORMAT_R10G10B10A2_UINT:
-		case DXGI_FORMAT_R11G11B10_FLOAT:
-		case DXGI_FORMAT_R8G8B8A8_TYPELESS:
-		case DXGI_FORMAT_R8G8B8A8_UNORM:
-		case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
-		case DXGI_FORMAT_R8G8B8A8_UINT:
-		case DXGI_FORMAT_R8G8B8A8_SNORM:
-		case DXGI_FORMAT_R8G8B8A8_SINT:
-		case DXGI_FORMAT_R16G16_TYPELESS:
-		case DXGI_FORMAT_R16G16_FLOAT:
-		case DXGI_FORMAT_R16G16_UNORM:
-		case DXGI_FORMAT_R16G16_UINT:
-		case DXGI_FORMAT_R16G16_SNORM:
-		case DXGI_FORMAT_R16G16_SINT:
-		case DXGI_FORMAT_R32_TYPELESS:
-		case DXGI_FORMAT_D32_FLOAT:
-		case DXGI_FORMAT_R32_FLOAT:
-		case DXGI_FORMAT_R32_UINT:
-		case DXGI_FORMAT_R32_SINT:
-		case DXGI_FORMAT_R24G8_TYPELESS:
-		case DXGI_FORMAT_D24_UNORM_S8_UINT:
-		case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
-		case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
-		case DXGI_FORMAT_R9G9B9E5_SHAREDEXP:
-		case DXGI_FORMAT_R8G8_B8G8_UNORM:
-		case DXGI_FORMAT_G8R8_G8B8_UNORM:
-		case DXGI_FORMAT_B8G8R8A8_UNORM:
-		case DXGI_FORMAT_B8G8R8X8_UNORM:
-		case DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM:
-		case DXGI_FORMAT_B8G8R8A8_TYPELESS:
-		case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
-		case DXGI_FORMAT_B8G8R8X8_TYPELESS:
-		case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
-		case DXGI_FORMAT_AYUV:
-		case DXGI_FORMAT_Y410:
-		case DXGI_FORMAT_YUY2:
-			return 32;
-		case DXGI_FORMAT_P010:
-		case DXGI_FORMAT_P016:
-			return 24;
-		case DXGI_FORMAT_R8G8_TYPELESS:
-		case DXGI_FORMAT_R8G8_UNORM:
-		case DXGI_FORMAT_R8G8_UINT:
-		case DXGI_FORMAT_R8G8_SNORM:
-		case DXGI_FORMAT_R8G8_SINT:
-		case DXGI_FORMAT_R16_TYPELESS:
-		case DXGI_FORMAT_R16_FLOAT:
-		case DXGI_FORMAT_D16_UNORM:
-		case DXGI_FORMAT_R16_UNORM:
-		case DXGI_FORMAT_R16_UINT:
-		case DXGI_FORMAT_R16_SNORM:
-		case DXGI_FORMAT_R16_SINT:
-		case DXGI_FORMAT_B5G6R5_UNORM:
-		case DXGI_FORMAT_B5G5R5A1_UNORM:
-		case DXGI_FORMAT_B4G4R4A4_UNORM:
-			return 16;
-		case DXGI_FORMAT_NV12:
-		case DXGI_FORMAT_420_OPAQUE:
-		case DXGI_FORMAT_NV11:
-			return 12;
-		case DXGI_FORMAT_R8_TYPELESS:
-		case DXGI_FORMAT_R8_UNORM:
-		case DXGI_FORMAT_R8_UINT:
-		case DXGI_FORMAT_R8_SNORM:
-		case DXGI_FORMAT_R8_SINT:
-		case DXGI_FORMAT_A8_UNORM:
-		case DXGI_FORMAT_AI44:
-		case DXGI_FORMAT_IA44:
-		case DXGI_FORMAT_P8:
-			return 8;
-		case DXGI_FORMAT_R1_UNORM:
-			return 1;
-		case DXGI_FORMAT_BC1_TYPELESS:
-		case DXGI_FORMAT_BC1_UNORM:
-		case DXGI_FORMAT_BC1_UNORM_SRGB:
-		case DXGI_FORMAT_BC4_TYPELESS:
-		case DXGI_FORMAT_BC4_UNORM:
-		case DXGI_FORMAT_BC4_SNORM:
-			return 4;
-		case DXGI_FORMAT_BC2_TYPELESS:
-		case DXGI_FORMAT_BC2_UNORM:
-		case DXGI_FORMAT_BC2_UNORM_SRGB:
-		case DXGI_FORMAT_BC3_TYPELESS:
-		case DXGI_FORMAT_BC3_UNORM:
-		case DXGI_FORMAT_BC3_UNORM_SRGB:
-		case DXGI_FORMAT_BC5_TYPELESS:
-		case DXGI_FORMAT_BC5_UNORM:
-		case DXGI_FORMAT_BC5_SNORM:
-		case DXGI_FORMAT_BC6H_TYPELESS:
-		case DXGI_FORMAT_BC6H_UF16:
-		case DXGI_FORMAT_BC6H_SF16:
-		case DXGI_FORMAT_BC7_TYPELESS:
-		case DXGI_FORMAT_BC7_UNORM:
-		case DXGI_FORMAT_BC7_UNORM_SRGB:
-			return 8;
-		default:
-			return 0;
-		}
+		return migoto::DxgiFormatBitsPerPixel(format);
 	}
 
 	static UINT Texture2DTopMipRowCount(DXGI_FORMAT format, UINT height)
@@ -186,8 +34,7 @@ public:
 		if (!width)
 			return 0;
 		if (IsBlockCompressedFormat(format)) {
-			const uint32_t bpp = BitsPerPixel(format);
-			const UINT blockBytes = bpp == 4 ? 8 : 16;
+			const UINT blockBytes = migoto::CompressedFormatBlockBytes(format);
 			const UINT blocksWide = (std::max<UINT>)(1, (width + 3) / 4);
 			return static_cast<UINT64>(blocksWide) * blockBytes;
 		}
@@ -576,28 +423,7 @@ public:
 			resWidthU = static_cast<UINT>(resolution >> 32);
 			resHeightU = static_cast<UINT>(resolution & 0xFFFFFFFFu);
 		}
-		const UINT64 resWidth = resWidthU;
-		const UINT64 resHeight = resHeightU;
-		if (!resWidth || !resHeight)
-			return;
-		const UINT64 width = *hashWidth;
-		const UINT64 height = *hashHeight;
-		if (width == resWidth && height == resHeight) {
-			*hashWidth = 'SRES';
-			*hashHeight = 'SRES';
-		} else if (width == resWidth * 2 && height == resHeight * 2) {
-			*hashWidth = 'SR*2';
-			*hashHeight = 'SR*2';
-		} else if (width == resWidth * 4 && height == resHeight * 4) {
-			*hashWidth = 'SR*4';
-			*hashHeight = 'SR*4';
-		} else if (width == resWidth * 8 && height == resHeight * 8) {
-			*hashWidth = 'SR*8';
-			*hashHeight = 'SR*8';
-		} else if (width == resWidth / 2 && height == resHeight / 2) {
-			*hashWidth = 'SR/2';
-			*hashHeight = 'SR/2';
-		}
+		migoto::AdjustResolutionForConstHash(resWidthU, resHeightU, *hashWidth, *hashHeight);
 	}
 
 	static bool FillD3D11BufferDesc(
@@ -770,81 +596,22 @@ public:
 
 	static bool IsSrgbFormat(DXGI_FORMAT format)
 	{
-		switch (format) {
-		case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
-		case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
-		case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
-		case DXGI_FORMAT_BC1_UNORM_SRGB:
-		case DXGI_FORMAT_BC2_UNORM_SRGB:
-		case DXGI_FORMAT_BC3_UNORM_SRGB:
-		case DXGI_FORMAT_BC7_UNORM_SRGB:
-			return true;
-		default:
-			return false;
-		}
+		return migoto::IsSrgbFormat(format);
 	}
 
 	static DXGI_FORMAT MakeSrgbFormat(DXGI_FORMAT format)
 	{
-		switch (format) {
-		case DXGI_FORMAT_R8G8B8A8_UNORM:
-		case DXGI_FORMAT_R8G8B8A8_TYPELESS:
-			return DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
-		case DXGI_FORMAT_B8G8R8A8_UNORM:
-		case DXGI_FORMAT_B8G8R8A8_TYPELESS:
-			return DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
-		case DXGI_FORMAT_B8G8R8X8_UNORM:
-		case DXGI_FORMAT_B8G8R8X8_TYPELESS:
-			return DXGI_FORMAT_B8G8R8X8_UNORM_SRGB;
-		case DXGI_FORMAT_BC1_UNORM:
-		case DXGI_FORMAT_BC1_TYPELESS:
-			return DXGI_FORMAT_BC1_UNORM_SRGB;
-		case DXGI_FORMAT_BC2_UNORM:
-		case DXGI_FORMAT_BC2_TYPELESS:
-			return DXGI_FORMAT_BC2_UNORM_SRGB;
-		case DXGI_FORMAT_BC3_UNORM:
-		case DXGI_FORMAT_BC3_TYPELESS:
-			return DXGI_FORMAT_BC3_UNORM_SRGB;
-		case DXGI_FORMAT_BC7_UNORM:
-		case DXGI_FORMAT_BC7_TYPELESS:
-			return DXGI_FORMAT_BC7_UNORM_SRGB;
-		default:
-			return format;
-		}
+		return migoto::MakeSrgbFormat(format);
 	}
 
 	static DXGI_FORMAT MakeUnormFormat(DXGI_FORMAT format)
 	{
-		switch (format) {
-		case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
-		case DXGI_FORMAT_R8G8B8A8_TYPELESS:
-			return DXGI_FORMAT_R8G8B8A8_UNORM;
-		case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
-		case DXGI_FORMAT_B8G8R8A8_TYPELESS:
-			return DXGI_FORMAT_B8G8R8A8_UNORM;
-		case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
-		case DXGI_FORMAT_B8G8R8X8_TYPELESS:
-			return DXGI_FORMAT_B8G8R8X8_UNORM;
-		case DXGI_FORMAT_BC1_UNORM_SRGB:
-		case DXGI_FORMAT_BC1_TYPELESS:
-			return DXGI_FORMAT_BC1_UNORM;
-		case DXGI_FORMAT_BC2_UNORM_SRGB:
-		case DXGI_FORMAT_BC2_TYPELESS:
-			return DXGI_FORMAT_BC2_UNORM;
-		case DXGI_FORMAT_BC3_UNORM_SRGB:
-		case DXGI_FORMAT_BC3_TYPELESS:
-			return DXGI_FORMAT_BC3_UNORM;
-		case DXGI_FORMAT_BC7_UNORM_SRGB:
-		case DXGI_FORMAT_BC7_TYPELESS:
-			return DXGI_FORMAT_BC7_UNORM;
-		default:
-			return format;
-		}
+		return migoto::MakeUnormFormat(format);
 	}
 
 	static bool FormatsDifferOnlyBySrgb(DXGI_FORMAT lhs, DXGI_FORMAT rhs)
 	{
-		return MakeUnormFormat(lhs) == MakeUnormFormat(rhs);
+		return migoto::FormatsDifferOnlyBySrgb(lhs, rhs);
 	}
 
 	static DXGI_FORMAT CompatibleReplacementSrvFormat(

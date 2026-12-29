@@ -4,7 +4,7 @@
 #include "DX12Runtime.h"
 #include "DX12Resources.h"
 #include "DX12Presentation.h"
-#include "DirectX11/SSMTOverlayText.h"
+#include "SSMTOverlayText.h"
 #include "ModRuntime/DX12CustomShaderDevice.h"
 #include "ModRuntime/DX12DerivedRootSignature.h"
 #include "ModRuntime/DX12ModRuntimeInternal.h"

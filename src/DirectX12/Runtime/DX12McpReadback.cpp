@@ -1,7 +1,7 @@
 #include "DX12Presentation.h"
 #include "Runtime/DX12Mcp.h"
 #include "Runtime/DX12McpReadback.h"
-#include "DirectX11/DHash64Gpu.h"
+#include "DHash64Gpu.h"
 
 #include <algorithm>
 #include <mutex>

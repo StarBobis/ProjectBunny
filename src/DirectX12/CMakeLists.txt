@@ -12,7 +12,8 @@ add_custom_target(dx12_version_header
         "-DFALLBACK_VERSION=${PROJECT_VERSION}"
         "-DGIT_EXECUTABLE=${GIT_EXECUTABLE}"
         "-DVERSION_TAG=${DX12_VERSION_TAG}"
-        -P "${CMAKE_SOURCE_DIR}/cmake/GenerateDX11Version.cmake"
+        "-DRELEASE_MACRO=DX12_VERSION_IS_RELEASE"
+        -P "${CMAKE_SOURCE_DIR}/cmake/GenerateMigotoVersion.cmake"
     BYPRODUCTS "${DX12_VERSION_HEADER}"
     VERBATIM
 )
@@ -62,7 +63,7 @@ add_library(DirectX12 SHARED
     Runtime/DX12SkinProbe.cpp
     Runtime/DX12McpReadback.h
     Runtime/DX12McpReadback.cpp
-    ${CMAKE_SOURCE_DIR}/src/DirectX11/DHash64Gpu.cpp
+    ${CMAKE_SOURCE_DIR}/src/common/DHash64Gpu.cpp
     Runtime/DX12McpMonitor.cpp
     Runtime/DX12McpMonitor.h
     ModRuntime/DX12McpMod.cpp
@@ -249,8 +250,8 @@ add_library(DirectX12 SHARED
     ${CMAKE_SOURCE_DIR}/src/common/FrameRate.cpp
     ${CMAKE_SOURCE_DIR}/src/common/SSMTPersistentSettings.cpp
     ${CMAKE_SOURCE_DIR}/src/common/SSMTPersistentSettings.h
-    ${CMAKE_SOURCE_DIR}/src/DirectX11/SSMTOverlayText.cpp
-    ${CMAKE_SOURCE_DIR}/src/DirectX11/SSMTOverlayText.h
+    ${CMAKE_SOURCE_DIR}/src/common/SSMTOverlayText.cpp
+    ${CMAKE_SOURCE_DIR}/src/common/SSMTOverlayText.h
 
     DirectX12.rc
 )

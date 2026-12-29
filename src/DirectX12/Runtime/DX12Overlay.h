@@ -4,7 +4,7 @@
 #pragma once
 
 #include "DX12VmFrameVariablesUtils.h"
-#include "DirectX11/SSMTOverlayText.h"
+#include "SSMTOverlayText.h"
 
 #include <array>
 #include <atomic>

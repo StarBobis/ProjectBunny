@@ -30,6 +30,7 @@ def main():
         'bool NeedsResourceResolution()', 'bool ResourceCopyTarget::NeedsResourceResolution()', 1) + '\n' + methods
     harness = r'''
 #include <d3d11.h>
+#include "IniSpatialPool.h"
 #include "ResourcePropertyResult.h"
 #include <cassert>
 #include <cstdint>

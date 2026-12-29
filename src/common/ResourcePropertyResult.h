@@ -1,5 +1,6 @@
 #pragma once
 
+#include <bit>
 #include <cstdint>
 #include "DxgiFormatSize.h"
 
@@ -44,13 +45,10 @@ struct BufferHashQuery {
 };
 enum class FilterProperty : std::uint8_t { Identity = 0, Format = 1, Confidence = 2 };
 
-inline unsigned HammingDistance64(std::uint64_t a, std::uint64_t b)
+inline constexpr unsigned HammingDistance64(std::uint64_t a, std::uint64_t b) noexcept
 {
 	if ((a == 0) != (b == 0))
 		return 64u;
-	unsigned distance = 0;
-	for (std::uint64_t bits = a ^ b; bits; bits &= bits - 1)
-		++distance;
-	return distance;
+	return static_cast<unsigned>(std::popcount(a ^ b));
 }
 }
