@@ -1018,11 +1018,21 @@ public:
 		std::vector<ShaderConstantWrite> writtenShaderConstants;
 		std::vector<SrvPropRead> readSrvProps;
 		std::vector<ResourcePropRead> readResourceProps;
+		std::vector<std::wstring> copyDescRt0Targets;
 		std::uint64_t fastRevision = 0;
 		bool readOutputMetadata = false;
 		bool blocked = false;
 		int blockLine = 0;
 		std::wstring blockDetail;
+
+		bool HasCopyDescRt0Write(std::wstring_view scopedName) const
+		{
+			for (const auto &t : copyDescRt0Targets) {
+				if (MigotoCommandVmUtils::EqualsAsciiI(t, scopedName))
+					return true;
+			}
+			return false;
+		}
 	};
 
 	void EnableIndependentCacheDepRecording()
@@ -1273,6 +1283,13 @@ public:
 	{
 		if (!mRecordIndependentCacheDeps || mIndependentCacheDeps.blocked)
 			return;
+		if (!mIndependentCacheDeps.copyDescRt0Targets.empty()) {
+			const auto scoped = iniNamespace.empty()
+				? name
+				: Bunny::MigotoCommandListParserText::ResolveResourceReference(name, std::wstring(iniNamespace));
+			if (mIndependentCacheDeps.HasCopyDescRt0Write(scoped))
+				return;
+		}
 		if (property == migoto::ResourceProperty::Identity) {
 			if (!mAllowNullIdentityInCurrentExpr) {
 				BlockIndependentCache(__LINE__);
@@ -7130,6 +7147,22 @@ public:
 		}
 		if (!mSavedCallerSrvSlots.empty()) {
 			FlushAllSavedCallerSrvSlots();
+		}
+		if (mRecordIndependentCacheDeps && !mIndependentCacheDeps.blocked && !admission.limit &&
+			!sample && !action.bufferRegion && !action.poolReference) {
+			if (const auto texSrc = DX12GraphicsTextureSource::Parse(action.value);
+				texSrc && texSrc->resource.empty() &&
+				texSrc->operation == DX12GraphicsTextureSource::Operation::CopyDesc &&
+				!texSrc->unlessNull && !texSrc->NoViewCache() && !texSrc->SetViewport() &&
+				texSrc->target.kind == Bunny::CommandListTargetKind::RenderTarget &&
+				texSrc->target.slot == 0 && !texSrc->target.IsDynamicSlot() &&
+				!IsDrawLocalAliasResource(Bunny::IniDocumentText::ToLower(action.resource))) {
+				if (TryAssignTexture(action, admission) && DX12HasNamedCopyDescVariants(action.resource)) {
+					if (!mIndependentCacheDeps.HasCopyDescRt0Write(action.resource))
+						mIndependentCacheDeps.copyDescRt0Targets.push_back(action.resource);
+					return;
+				}
+			}
 		}
 		BlockIndependentCache(__LINE__, action.resource + L"=" + action.value);
 		if (sample) {

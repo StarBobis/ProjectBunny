@@ -5061,8 +5061,8 @@ void TestPr34IndepCacheParserAndAuditFixes(IDXGIFactory4 *factory, ID3D12Device 
 			"hash = %08x\nmatch_indexed_draw = 1\nmatch_first_index = 3\nmatch_index_count = 3\n"
 			"handling = skip\ndrawindexed = 3, 3, 0\n"
 			"[ResourceGlowRT]\n"
-			"[CommandListRecreateGlowRT]\n"
-			"ResourceGlowRT = copy_desc o0\n"
+			"[CommandListClearGlowRT]\n"
+			"ResourceGlowRT = null\n"
 			"[TextureOverrideGlowClear]\n"
 			"hash = %08x\n"
 			"match_indexed_draw = 1\n"
@@ -5356,95 +5356,120 @@ void TestPr34IndepCacheParserAndAuditFixes(IDXGIFactory4 *factory, ID3D12Device 
 			H8Require(readG(L"x0") == 0.0, "PR34-3F post x0 = 0 applied after draw snapshot");
 		}
 
-		// 3G: Declarative offscreen RTV `clear = ResourceGlowRT ...` caches in IndependentDrawCache
-		//     (0 blocked after Frame 1 copy_desc) and invalidates cleanly on same-size RT recreation.
+		// 3G: Declarative offscreen RTV `clear = ResourceGlowRT ...` + multi-resolution `copy_desc o0`
+		//     pool caches in IndependentDrawCache across alternating RT sizes (4x4 <-> 8x8) with 0 blocked
+		//     and 0 dynamicRtPayloadVersion thrash, while explicit `ResourceGlowRT = null` invalidates cleanly.
 		{
-			auto callerRt = CreateH8Texture2D(ctx.wrappedDevice.Get(), 4, 4, DXGI_FORMAT_R8G8B8A8_UNORM,
+			auto callerRt4 = CreateH8Texture2D(ctx.wrappedDevice.Get(), 4, 4, DXGI_FORMAT_R8G8B8A8_UNORM,
 				D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
-			D3D12_DESCRIPTOR_HEAP_DESC rtvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+			auto callerRt8 = CreateH8Texture2D(ctx.wrappedDevice.Get(), 8, 8, DXGI_FORMAT_R8G8B8A8_UNORM,
+				D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+			D3D12_DESCRIPTOR_HEAP_DESC rtvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
 			ComPtr<ID3D12DescriptorHeap> callerRtvHeap;
 			H8CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHd, IID_PPV_ARGS(&callerRtvHeap)), "PR34-3G create caller RTV heap");
-			const auto callerRtvCpu = callerRtvHeap->GetCPUDescriptorHandleForHeapStart();
-			ctx.wrappedDevice->CreateRenderTargetView(callerRt.Get(), nullptr, callerRtvCpu);
-			ctx.list->OMSetRenderTargets(1, &callerRtvCpu, FALSE, nullptr);
+			const UINT rtvInc = ctx.wrappedDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+			const D3D12_CPU_DESCRIPTOR_HANDLE rtv4 = callerRtvHeap->GetCPUDescriptorHandleForHeapStart();
+			const D3D12_CPU_DESCRIPTOR_HANDLE rtv8{ rtv4.ptr + rtvInc };
+			ctx.wrappedDevice->CreateRenderTargetView(callerRt4.Get(), nullptr, rtv4);
+			ctx.wrappedDevice->CreateRenderTargetView(callerRt8.Get(), nullptr, rtv8);
 			ctx.list->IASetIndexBuffer(&ibGlowClearView);
 
-			// Frame 1: `copy_desc o0` initializes ResourceGlowRT (blocks cache once).
-			DX12ModIaReplacement *outG1 = nullptr;
-			H8Require(DX12ModPrepareIndependentIndexedDraw(nativeCl, *runtime, drawCall, outG1) &&
-				outG1 && outG1->draws.size() == 2 && outG1->draws[1].clearRenderTarget != nullptr,
-				"PR34-3G Frame 1 initializes ResourceGlowRT and records declarative clearRenderTarget");
+			const UINT64 blkBeforeAll = DX12PerfDiag::indepCacheBlocked.load(std::memory_order_relaxed);
+			const UINT64 rtVerInitial = DX12DynamicRtPayloadVersion();
+
+			// Frame 1 Pass A (4x4): allocates 4x4 variant and stores initial 4x4 cache entry (0 blocked!).
+			ctx.list->OMSetRenderTargets(1, &rtv4, FALSE, nullptr);
+			DX12ModIaReplacement *out4A = nullptr;
+			H8Require(DX12ModPrepareIndependentIndexedDraw(nativeCl, *runtime, drawCall, out4A) &&
+				out4A && out4A->draws.size() == 2 && out4A->draws[1].clearRenderTarget != nullptr,
+				"PR34-3G Frame 1 Pass A (4x4) prepares clearRenderTarget");
+			ID3D12Resource *const glowRes4 = out4A->draws[1].clearRenderTarget->resource.Get();
+			H8Require(glowRes4 != nullptr && glowRes4->GetDesc().Width == 4, "PR34-3G 4x4 ResourceGlowRT created");
 			DX12ModReleaseIndependentDrawTransientRefs();
 
-			// Frame 2: `ResourceGlowRT->width == o0->width` -> stores into IndependentDrawCache with 0 blocked!
-			const auto mBeforeG2 = DX12PerfDiag::Counts::ReadMetrics(false);
-			const UINT64 blkBeforeG2 = DX12PerfDiag::indepCacheBlocked.load(std::memory_order_relaxed);
-			DX12ModIaReplacement *outG2 = nullptr;
-			H8Require(DX12ModPrepareIndependentIndexedDraw(nativeCl, *runtime, drawCall, outG2) &&
-				outG2 && outG2->draws.size() == 2 && outG2->draws[1].clearRenderTarget != nullptr,
-				"PR34-3G Frame 2 prepares declarative clearRenderTarget");
-			ID3D12Resource *const glowResGen1 = outG2->draws[1].clearRenderTarget->resource.Get();
-			H8Require(glowResGen1 != nullptr, "PR34-3G Frame 2 clearRenderTarget resource valid");
+			// Frame 1 Pass B (8x8): allocates 8x8 variant in pool WITHOUT retiring 4x4 or bumping rtPayloadVersion!
+			ctx.list->OMSetRenderTargets(1, &rtv8, FALSE, nullptr);
+			DX12ModIaReplacement *out8A = nullptr;
+			H8Require(DX12ModPrepareIndependentIndexedDraw(nativeCl, *runtime, drawCall, out8A) &&
+				out8A && out8A->draws.size() == 2 && out8A->draws[1].clearRenderTarget != nullptr,
+				"PR34-3G Frame 1 Pass B (8x8) prepares clearRenderTarget");
+			ID3D12Resource *const glowRes8 = out8A->draws[1].clearRenderTarget->resource.Get();
+			H8Require(glowRes8 != nullptr && glowRes8 != glowRes4 && glowRes8->GetDesc().Width == 8,
+				"PR34-3G 8x8 ResourceGlowRT created as distinct pooled variant");
 			DX12ModReleaseIndependentDrawTransientRefs();
-			const auto mAfterG2 = DX12PerfDiag::Counts::ReadMetrics(false);
-			const UINT64 blkAfterG2 = DX12PerfDiag::indepCacheBlocked.load(std::memory_order_relaxed);
-			H8Require(mAfterG2[DX12PerfDiag::Counts::IndependentStores] == mBeforeG2[DX12PerfDiag::Counts::IndependentStores] + 1 &&
-				blkAfterG2 == blkBeforeG2,
-				"PR34-3G Frame 2 stores declarative RTV clear into IndependentDrawCache without blocking");
+			H8Require(DX12DynamicRtPayloadVersion() == rtVerInitial,
+				"PR34-3G multi-resolution copy_desc pool does NOT bump DX12DynamicRtPayloadVersion");
 
-			// Frame 3: hits IndependentDrawCache directly and preserves clear color & RT pointer!
-			DX12ModIaReplacement *outG3 = nullptr;
-			H8Require(DX12ModPrepareIndependentIndexedDraw(nativeCl, *runtime, drawCall, outG3) &&
-				outG3 && outG3->draws.size() == 2 && outG3->draws[1].clearRenderTarget != nullptr &&
-				outG3->draws[1].clearRenderTarget->resource.Get() == glowResGen1 &&
-				outG3->draws[1].clearRenderTarget->color[0] == 0.25f &&
-				outG3->draws[1].clearRenderTarget->color[1] == 0.5f &&
-				outG3->draws[1].clearRenderTarget->color[2] == 0.75f &&
-				outG3->draws[1].clearRenderTarget->color[3] == 1.0f,
-				"PR34-3G Frame 3 hits IndependentDrawCache with exact clearRenderTarget op");
+			// Frame 2 Pass A (4x4, entering with 8x8 active): warms the 8x8->4x4 transition variant in pool.
+			ctx.list->OMSetRenderTargets(1, &rtv4, FALSE, nullptr);
+			DX12ModIaReplacement *out4B = nullptr;
+			H8Require(DX12ModPrepareIndependentIndexedDraw(nativeCl, *runtime, drawCall, out4B) &&
+				out4B && out4B->draws[1].clearRenderTarget->resource.Get() == glowRes4,
+				"PR34-3G Frame 2 Pass A (4x4) reuses pooled glowRes4 COM object");
 			DX12ModReleaseIndependentDrawTransientRefs();
-			const auto mAfterG3 = DX12PerfDiag::Counts::ReadMetrics(false);
-			const UINT64 blkAfterG3 = DX12PerfDiag::indepCacheBlocked.load(std::memory_order_relaxed);
-			H8Require(mAfterG3[DX12PerfDiag::Counts::IndependentHits] == mAfterG2[DX12PerfDiag::Counts::IndependentHits] + 1 &&
-				blkAfterG3 == blkAfterG2,
-				"PR34-3G Frame 3 increments IndependentHits with 0 IndependentBlocked");
 
-			// Recreate ResourceGlowRT at the SAME 4x4 dimensions via CommandListRecreateGlowRT:
-			// DX12DynamicRtPayloadVersion() must invalidate the cached entry so it never replays a retired RTV/resource.
-			const UINT64 rtVerBefore = DX12DynamicRtPayloadVersion();
+			// Frame 2 Pass B (8x8, entering with 4x4 active): MUST HIT IndependentDrawCache!
+			const auto mBeforePingPong = DX12PerfDiag::Counts::ReadMetrics(false);
+			ctx.list->OMSetRenderTargets(1, &rtv8, FALSE, nullptr);
+			DX12ModIaReplacement *out8B = nullptr;
+			H8Require(DX12ModPrepareIndependentIndexedDraw(nativeCl, *runtime, drawCall, out8B) &&
+				out8B && out8B->draws[1].clearRenderTarget->resource.Get() == glowRes8,
+				"PR34-3G Frame 2 Pass B (8x8) hits cache and activates glowRes8");
+			DX12ModReleaseIndependentDrawTransientRefs();
+
+			// Frame 3 Pass A (4x4) + Pass B (8x8): BOTH MUST HIT IndependentDrawCache with 0 blocked & 0 stores!
+			ctx.list->OMSetRenderTargets(1, &rtv4, FALSE, nullptr);
+			DX12ModIaReplacement *out4C = nullptr;
+			H8Require(DX12ModPrepareIndependentIndexedDraw(nativeCl, *runtime, drawCall, out4C) &&
+				out4C && out4C->draws[1].clearRenderTarget->resource.Get() == glowRes4 &&
+				out4C->draws[1].clearRenderTarget->color[0] == 0.25f &&
+				out4C->draws[1].clearRenderTarget->color[1] == 0.5f &&
+				out4C->draws[1].clearRenderTarget->color[2] == 0.75f &&
+				out4C->draws[1].clearRenderTarget->color[3] == 1.0f,
+				"PR34-3G Frame 3 Pass A (4x4) hits IndependentDrawCache with exact clearRenderTarget op");
+			DX12ModReleaseIndependentDrawTransientRefs();
+
+			ctx.list->OMSetRenderTargets(1, &rtv8, FALSE, nullptr);
+			DX12ModIaReplacement *out8C = nullptr;
+			H8Require(DX12ModPrepareIndependentIndexedDraw(nativeCl, *runtime, drawCall, out8C) &&
+				out8C && out8C->draws[1].clearRenderTarget->resource.Get() == glowRes8,
+				"PR34-3G Frame 3 Pass B (8x8) hits IndependentDrawCache with exact glowRes8");
+			DX12ModReleaseIndependentDrawTransientRefs();
+
+			const auto mAfterPingPong = DX12PerfDiag::Counts::ReadMetrics(false);
+			H8Require(mAfterPingPong[DX12PerfDiag::Counts::IndependentHits] ==
+					mBeforePingPong[DX12PerfDiag::Counts::IndependentHits] + 3 &&
+				mAfterPingPong[DX12PerfDiag::Counts::IndependentStores] ==
+					mBeforePingPong[DX12PerfDiag::Counts::IndependentStores] &&
+				DX12PerfDiag::indepCacheBlocked.load(std::memory_order_relaxed) == blkBeforeAll &&
+				DX12DynamicRtPayloadVersion() == rtVerInitial,
+				"PR34-3G alternating 4x4<->8x8 passes achieve 100% cache hits, 0 stores, 0 blocked, 0 version thrash");
+
+			// Explicit `ResourceGlowRT = null` destroys the pooled variants, bumps DX12DynamicRtPayloadVersion,
+			// and invalidates the cached entries cleanly!
 			{
 				DX12IaHashState ia{};
 				DX12ModIaReplacement rep{};
 				DX12CommandListExecutor exec(device, nativeCl, ia, drawCall, &rep);
 				const auto snap = CommandExecutionRuntimeSnapshotTlsRef();
-				const auto clIt = snap->commandLists.find(L"CommandListRecreateGlowRT");
-				H8Require(clIt != snap->commandLists.end() && clIt->second, "PR34-3G CommandListRecreateGlowRT exists");
+				const auto clIt = snap->commandLists.find(L"CommandListClearGlowRT");
+				H8Require(clIt != snap->commandLists.end() && clIt->second, "PR34-3G CommandListClearGlowRT exists");
 				exec.RunCommandList(*clIt->second, 0, true, nullptr);
 			}
-			H8Require(DX12DynamicRtPayloadVersion() > rtVerBefore,
-				"PR34-3G same-size copy_desc bumps DX12DynamicRtPayloadVersion");
+			H8Require(DX12DynamicRtPayloadVersion() > rtVerInitial,
+				"PR34-3G explicit ResourceGlowRT = null bumps DX12DynamicRtPayloadVersion");
 
-			DX12ModIaReplacement *outG4 = nullptr;
-			H8Require(DX12ModPrepareIndependentIndexedDraw(nativeCl, *runtime, drawCall, outG4) &&
-				outG4 && outG4->draws.size() == 2 && outG4->draws[1].clearRenderTarget != nullptr,
-				"PR34-3G Frame 4 re-evaluates after same-size RT recreation");
-			ID3D12Resource *const glowResGen2 = outG4->draws[1].clearRenderTarget->resource.Get();
-			H8Require(glowResGen2 != nullptr, "PR34-3G recreated clearRenderTarget resource non-null");
+			ctx.list->OMSetRenderTargets(1, &rtv4, FALSE, nullptr);
+			const auto mBeforeRebuild = DX12PerfDiag::Counts::ReadMetrics(false);
+			DX12ModIaReplacement *out4Rebuilt = nullptr;
+			H8Require(DX12ModPrepareIndependentIndexedDraw(nativeCl, *runtime, drawCall, out4Rebuilt) &&
+				out4Rebuilt && out4Rebuilt->draws.size() == 2 && out4Rebuilt->draws[1].clearRenderTarget != nullptr,
+				"PR34-3G re-evaluates after ResourceGlowRT = null");
 			DX12ModReleaseIndependentDrawTransientRefs();
-			const auto mAfterG4 = DX12PerfDiag::Counts::ReadMetrics(false);
-			H8Require(mAfterG4[DX12PerfDiag::Counts::IndependentHits] == mAfterG3[DX12PerfDiag::Counts::IndependentHits] &&
-				mAfterG4[DX12PerfDiag::Counts::IndependentStores] == mAfterG3[DX12PerfDiag::Counts::IndependentStores] + 1,
-				"PR34-3G stale cached RTV invalidated and re-stored on same-size copy_desc recreation");
-
-			DX12ModIaReplacement *outG5 = nullptr;
-			H8Require(DX12ModPrepareIndependentIndexedDraw(nativeCl, *runtime, drawCall, outG5) &&
-				outG5 && outG5->draws.size() == 2 && outG5->draws[1].clearRenderTarget != nullptr &&
-				outG5->draws[1].clearRenderTarget->resource.Get() == glowResGen2,
-				"PR34-3G Frame 5 hits IndependentDrawCache again on recreated ResourceGlowRT");
-			DX12ModReleaseIndependentDrawTransientRefs();
-			const auto mAfterG5 = DX12PerfDiag::Counts::ReadMetrics(false);
-			H8Require(mAfterG5[DX12PerfDiag::Counts::IndependentHits] == mAfterG4[DX12PerfDiag::Counts::IndependentHits] + 1,
-				"PR34-3G Frame 5 increments IndependentHits");
+			const auto mAfterRebuild = DX12PerfDiag::Counts::ReadMetrics(false);
+			H8Require(mAfterRebuild[DX12PerfDiag::Counts::IndependentHits] == mBeforeRebuild[DX12PerfDiag::Counts::IndependentHits] &&
+				mAfterRebuild[DX12PerfDiag::Counts::IndependentStores] == mBeforeRebuild[DX12PerfDiag::Counts::IndependentStores] + 1,
+				"PR34-3G stale cached RTV invalidated and re-stored after ResourceGlowRT = null");
 		}
 
 		H8CheckHr(ctx.list->Close(), "PR34 close list");

@@ -3107,6 +3107,16 @@ void DX12AppendVramDiagJson(std::string &json);
 UINT64 DX12VramEvictionVersion();
 void DX12BumpVramEvictionVersion();
 UINT64 DX12DynamicRtPayloadVersion();
+std::shared_ptr<const DX12TextureView> DX12TryAcquireNamedCopyDescVariant(
+	ID3D12Device *device, const std::wstring &name, UINT64 generation,
+	const D3D12_RESOURCE_DESC &desc, const D3D12_SHADER_RESOURCE_VIEW_DESC &srvView);
+bool DX12HasNamedCopyDescVariants(const std::wstring &name);
+bool DX12BuildCopyDescSpecsForCallerRt0(
+	ID3D12Resource *rt0Res, UINT rt0ViewFormat, const std::wstring &destinationName,
+	D3D12_RESOURCE_DESC &outDesc, D3D12_SHADER_RESOURCE_VIEW_DESC &outSrvView);
+bool DX12ReplayCopyDescFromCallerRt0(
+	ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	const DX12SimulateContext &runtime, const std::wstring &name, UINT64 generation);
 
 
 DX12IaHashState EmptyIaHashState();

@@ -2347,6 +2347,7 @@ struct IndependentDrawCacheEntry
 	std::vector<DX12CommandListExecutor::IndependentCacheDeps::ShaderConstantWrite> writtenShaderConstants;
 	std::vector<Bunny::DX12ResourceAliasStore::AliasReadEntry> readGlobalAliases;
 	std::vector<Bunny::DX12ResourceAliasStore::AliasWriteEntry> writtenGlobalAliases;
+	std::vector<std::wstring> copyDescRt0Targets;
 	std::vector<CachedSrvPropCheck> readSrvProps;
 	std::vector<CachedResourcePropCheck> readResourceProps;
 	std::vector<TrackedRt0SizedResource> trackedRt0SizedResources;
@@ -3178,7 +3179,24 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 						}
 					}
 				};
+				auto replayCopyDescTargets = [&]() -> bool {
+					if (entry.copyDescRt0Targets.empty())
+						return true;
+					ID3D12Device *dev = ensureDevice();
+					if (!dev)
+						return false;
+					for (const auto &targetName : entry.copyDescRt0Targets) {
+						if (!DX12ReplayCopyDescFromCallerRt0(dev, list, runtime, targetName, generation))
+							return false;
+					}
+					return true;
+				};
 				if (!entry.hasEffect) {
+					if (!replayCopyDescTargets()) {
+						anyRebindFailed = true;
+						++vi;
+						continue;
+					}
 					replayEntryWrites();
 					DX12_PROF_COUNT("Rm.IndependentDrawCacheHit");
 					DX12PerfDiag::Counts::Mark<DX12PerfDiag::Counts::IndependentHits>();
@@ -3213,6 +3231,12 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 					const UINT64 touchPresent = static_cast<UINT64>(
 						static_cast<uint32_t>(DX12RuntimeState::GetPresentCount()));
 					if (entry.LockTransientViewPins(touchPresent)) {
+						if (!replayCopyDescTargets()) {
+							entry.ClearTransientViewPins();
+							anyRebindFailed = true;
+							++vi;
+							continue;
+						}
 						tlsIndependentCache.boundEntry = &entry;
 						replayEntryWrites();
 						DX12_PROF_COUNT("Rm.IndependentDrawCacheHit");
@@ -3388,6 +3412,7 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 			entry.writtenShaderConstants = deps.writtenShaderConstants;
 			entry.readGlobalAliases = std::move(aliasObserver.observer.reads);
 			entry.writtenGlobalAliases = std::move(aliasObserver.observer.writes);
+			entry.copyDescRt0Targets = deps.copyDescRt0Targets;
 			entry.readSrvProps.reserve(deps.readSrvProps.size());
 			const auto rootSig = (!deps.readSrvProps.empty() && runtime.graphicsRootSignature)
 				? DX12GetRootSignatureSummaryShared(runtime.graphicsRootSignature)

@@ -1090,6 +1090,246 @@ bool EnsureResourceSrvLocked(
 }
 
 static void RetireStaticViews(DX12LoadedResource &resource);
+namespace { inline UINT64 CurrentPresentCountU64() noexcept; }
+static std::atomic<UINT64> gDynamicRtPayloadVersion{1};
+
+static void ReleaseCopyDescVariantObjects(DX12CopyDescVariant &v)
+{
+	if (v.rtvHeap) {
+		RetirePreSkinDescriptorHeap(v.rtvHeap);
+		v.rtvHeap = nullptr;
+	}
+	v.rtvCpu = {};
+	if (v.dsvHeap) {
+		RetirePreSkinDescriptorHeap(v.dsvHeap);
+		v.dsvHeap = nullptr;
+	}
+	v.dsvCpu = {};
+	if (v.primaryTextureView) {
+		if (ID3D12Resource *res = v.primaryTextureView->resource.Get()) {
+			res->AddRef();
+			RetirePreSkinResource(res);
+		}
+		if (ID3D12DescriptorHeap *hp = v.primaryTextureView->heap.Get()) {
+			hp->AddRef();
+			RetirePreSkinDescriptorHeap(hp);
+		}
+		v.primaryTextureView.reset();
+	}
+}
+
+static void SyncActiveHeapsToCopyDescVariantLocked(DX12LoadedResource &entry)
+{
+	if (entry.copyDescVariants.empty() || !entry.primaryTextureView)
+		return;
+	for (auto &v : entry.copyDescVariants) {
+		if (v.primaryTextureView == entry.primaryTextureView) {
+			if (!v.rtvHeap && entry.rtvHeap) {
+				entry.rtvHeap->AddRef();
+				v.rtvHeap = entry.rtvHeap;
+				v.rtvCpu = entry.rtvCpu;
+			}
+			if (!v.dsvHeap && entry.dsvHeap) {
+				entry.dsvHeap->AddRef();
+				v.dsvHeap = entry.dsvHeap;
+				v.dsvCpu = entry.dsvCpu;
+			}
+			break;
+		}
+	}
+}
+
+static void ActivateCopyDescVariantLocked(
+	DX12LoadedResource &entry,
+	DX12CopyDescVariant &v,
+	const DX12CapturedTextureRange &range,
+	UINT64 savePresent)
+{
+	SyncActiveHeapsToCopyDescVariantLocked(entry);
+	for (auto &heapIt : entry.drawSrvCompatibleHeaps) {
+		if (heapIt.second)
+			RetirePreSkinDescriptorHeap(heapIt.second);
+	}
+	entry.drawSrvCompatibleHeaps.clear();
+	entry.drawSrvCompatibleCpus.clear();
+	RetireStaticViews(entry);
+
+	// Drop entry's borrowed COM refs; the pooled variants inside copyDescVariants
+	// retain their own live references so switching resolutions retires 0 GPU objects.
+	if (entry.drawSrvTextureResource) {
+		entry.drawSrvTextureResource->Release();
+		entry.drawSrvTextureResource = nullptr;
+	}
+	if (entry.drawSrvHeap) {
+		entry.drawSrvHeap->Release();
+		entry.drawSrvHeap = nullptr;
+	}
+	if (entry.rtvHeap) {
+		entry.rtvHeap->Release();
+		entry.rtvHeap = nullptr;
+	}
+	if (entry.dsvHeap) {
+		entry.dsvHeap->Release();
+		entry.dsvHeap = nullptr;
+	}
+	entry.rtvCpu = {};
+	entry.dsvCpu = {};
+	entry.drawSrvCpu = {};
+
+	entry.path = L"<captured>";
+	entry.drawSrvWidth = static_cast<UINT>(v.width);
+	entry.drawSrvHeight = v.height;
+	entry.drawSrvMipLevels = v.mipLevels;
+	entry.drawSrvFormat = v.srvFormat;
+	entry.drawSrvDimension = v.srvDimension;
+	entry.capturedTexture = range;
+	entry.primaryTextureView = v.primaryTextureView;
+	v.lastUsedPresent = savePresent;
+	entry.TouchLastUsedPresent(savePresent);
+	if (v.primaryTextureView) {
+		v.primaryTextureView->TouchLastUsedPresent(savePresent);
+		v.primaryTextureView->resource.CopyTo(&entry.drawSrvTextureResource);
+		v.primaryTextureView->heap.CopyTo(&entry.drawSrvHeap);
+		entry.drawSrvCpu = v.primaryTextureView->cpu;
+	}
+	if (v.rtvHeap) {
+		v.rtvHeap->AddRef();
+		entry.rtvHeap = v.rtvHeap;
+		entry.rtvCpu = v.rtvCpu;
+	}
+	if (v.dsvHeap) {
+		v.dsvHeap->AddRef();
+		entry.dsvHeap = v.dsvHeap;
+		entry.dsvCpu = v.dsvCpu;
+	}
+}
+
+static bool CopyDescVariantMatches(
+	const DX12CopyDescVariant &v,
+	ID3D12Device *device,
+	const D3D12_RESOURCE_DESC &desc,
+	const D3D12_SHADER_RESOURCE_VIEW_DESC &srvView)
+{
+	return v.primaryTextureView &&
+		v.primaryTextureView->resource &&
+		v.device == device &&
+		v.width == desc.Width &&
+		v.height == desc.Height &&
+		v.depthOrArraySize == desc.DepthOrArraySize &&
+		v.mipLevels == desc.MipLevels &&
+		v.resourceFormat == desc.Format &&
+		v.srvFormat == srvView.Format &&
+		v.srvDimension == srvView.ViewDimension &&
+		v.sampleCount == desc.SampleDesc.Count &&
+		v.sampleQuality == desc.SampleDesc.Quality &&
+		v.flags == desc.Flags;
+}
+
+std::shared_ptr<const DX12TextureView> DX12TryAcquireNamedCopyDescVariant(
+	ID3D12Device *device, const std::wstring &name, UINT64 generation,
+	const D3D12_RESOURCE_DESC &desc, const D3D12_SHADER_RESOURCE_VIEW_DESC &srvView)
+{
+	if (!device || name.empty())
+		return {};
+	const UINT64 curPresent = CurrentPresentCountU64();
+	std::shared_ptr<const DX12TextureView> matched;
+	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+	if (generation == gReloadGeneration) {
+		const auto it = gLoadedResources.find(name);
+		if (it != gLoadedResources.end()) {
+			for (const auto &v : it->second.copyDescVariants) {
+				if (CopyDescVariantMatches(v, device, desc, srvView)) {
+					matched = v.primaryTextureView;
+					matched->TouchLastUsedPresent(curPresent);
+					break;
+				}
+			}
+		}
+	}
+	ReleaseSRWLockShared(&gModLock);
+	return matched;
+}
+
+bool DX12HasNamedCopyDescVariants(const std::wstring &name)
+{
+	if (name.empty())
+		return false;
+	bool hasAny = false;
+	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+	const auto it = gLoadedResources.find(name);
+	if (it != gLoadedResources.end())
+		hasAny = !it->second.copyDescVariants.empty();
+	ReleaseSRWLockShared(&gModLock);
+	return hasAny;
+}
+
+bool DX12ReplayCopyDescFromCallerRt0(
+	ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	const DX12SimulateContext &runtime, const std::wstring &name, UINT64 generation)
+{
+	if (!device || !list || name.empty())
+		return false;
+	const auto meta = runtime.callerOutputs.Metadata();
+	if (!meta || meta->empty() || !(*meta)[0].tracked || !(*meta)[0].retainedResource)
+		return false;
+	ID3D12Resource *rt0Res = (*meta)[0].retainedResource.get();
+	D3D12_RESOURCE_DESC desc{};
+	D3D12_SHADER_RESOURCE_VIEW_DESC srvView{};
+	if (!DX12BuildCopyDescSpecsForCallerRt0(rt0Res, (*meta)[0].descriptor.viewFormat, name, desc, srvView))
+		return false;
+
+	const UINT64 curPresent = CurrentPresentCountU64();
+	std::shared_ptr<const DX12TextureView> activatedView;
+	{
+		DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
+		if (generation != gReloadGeneration) {
+			ReleaseSRWLockExclusive(&gModLock);
+			return false;
+		}
+		auto it = gLoadedResources.find(name);
+		if (it == gLoadedResources.end() || it->second.copyDescVariants.empty()) {
+			ReleaseSRWLockExclusive(&gModLock);
+			return false;
+		}
+		auto &entry = it->second;
+		DX12CopyDescVariant *matchedVar = nullptr;
+		for (auto &v : entry.copyDescVariants) {
+			if (CopyDescVariantMatches(v, device, desc, srvView)) {
+				matchedVar = &v;
+				break;
+			}
+		}
+		if (!matchedVar || !matchedVar->primaryTextureView || !matchedVar->primaryTextureView->resource) {
+			ReleaseSRWLockExclusive(&gModLock);
+			return false;
+		}
+		if (entry.primaryTextureView != matchedVar->primaryTextureView) {
+			const auto physical = matchedVar->primaryTextureView->resource->GetDesc();
+			DX12CapturedTextureRange range;
+			if (matchedVar->primaryTextureView->desc.Format == DXGI_FORMAT_UNKNOWN ||
+				!range.Set(physical, matchedVar->primaryTextureView->desc, matchedVar->primaryTextureView->gameAllocation)) {
+				ReleaseSRWLockExclusive(&gModLock);
+				return false;
+			}
+			ActivateCopyDescVariantLocked(entry, *matchedVar, range, curPresent);
+		} else {
+			matchedVar->lastUsedPresent = curPresent;
+			entry.TouchLastUsedPresent(curPresent);
+			matchedVar->primaryTextureView->TouchLastUsedPresent(curPresent);
+		}
+		if (gResourceAliases.HasAny())
+			gResourceAliases.Remove(name);
+		activatedView = matchedVar->primaryTextureView;
+		ReleaseSRWLockExclusive(&gModLock);
+	}
+	if (activatedView && activatedView->resource) {
+		DX12BumpResourceContentGeneration(activatedView->resource.Get());
+		auto *mutState = const_cast<DX12SimulateContext *>(&runtime);
+		DX12RetainRecordedPipelineObject(list, mutState, activatedView->resource.Get());
+		DX12ForgetRecordingBufferSnapshot(list, name);
+	}
+	return true;
+}
 
 void DX12InvalidateLoadedResourceViews(const std::wstring &name)
 {
@@ -1123,6 +1363,12 @@ void DX12InvalidateLoadedResourceViews(const std::wstring &name)
 		res.drawSrvCompatibleHeaps.clear();
 		res.drawSrvCompatibleCpus.clear();
 		RetireStaticViews(res);
+		if (!res.copyDescVariants.empty()) {
+			gDynamicRtPayloadVersion.fetch_add(1, std::memory_order_release);
+			for (auto &v : res.copyDescVariants)
+				ReleaseCopyDescVariantObjects(v);
+			res.copyDescVariants.clear();
+		}
 	}
 	ReleaseSRWLockExclusive(&gModLock);
 }
@@ -1876,7 +2122,59 @@ bool DX12DrawTextureCaptureUtils::Save(const std::wstring &name, const std::shar
 	if (entry.primaryTextureView == pinned) {
 		entry.TouchLastUsedPresent(savePresent);
 		pinned->TouchLastUsedPresent(savePresent);
-		gResourceAliases.Remove(name);
+		if (gResourceAliases.HasAny())
+			gResourceAliases.Remove(name);
+		ReleaseSRWLockExclusive(&gModLock);
+		return true;
+	}
+	if (pinned->isCopyDescTexture) {
+		if (entry.copyDescVariants.empty() &&
+			(entry.resource || entry.uavResource || entry.srvResource ||
+			 entry.drawSrvTextureResource || entry.rtvHeap || entry.dsvHeap)) {
+			ReleaseLoadedResourceObjects(&entry);
+			entry = DX12LoadedResource();
+		} else {
+			SyncActiveHeapsToCopyDescVariantLocked(entry);
+		}
+		entry.name = name;
+		DX12CopyDescVariant *targetVar = nullptr;
+		for (auto &v : entry.copyDescVariants) {
+			if (v.primaryTextureView == pinned) {
+				targetVar = &v;
+				break;
+			}
+		}
+		if (!targetVar) {
+			if (entry.copyDescVariants.size() >= DX12LoadedResource::kMaxCopyDescVariants) {
+				size_t oldestIdx = 0;
+				for (size_t i = 1; i < entry.copyDescVariants.size(); ++i) {
+					if (entry.copyDescVariants[i].lastUsedPresent < entry.copyDescVariants[oldestIdx].lastUsedPresent)
+						oldestIdx = i;
+				}
+				gDynamicRtPayloadVersion.fetch_add(1, std::memory_order_release);
+				ReleaseCopyDescVariantObjects(entry.copyDescVariants[oldestIdx]);
+				entry.copyDescVariants.erase(entry.copyDescVariants.begin() + static_cast<std::ptrdiff_t>(oldestIdx));
+			}
+			DX12CopyDescVariant nv{};
+			nv.device = pinned->device;
+			nv.width = physical.Width;
+			nv.height = physical.Height;
+			nv.depthOrArraySize = physical.DepthOrArraySize;
+			nv.mipLevels = physical.MipLevels;
+			nv.resourceFormat = physical.Format;
+			nv.srvFormat = view.Format;
+			nv.srvDimension = view.ViewDimension;
+			nv.sampleCount = physical.SampleDesc.Count;
+			nv.sampleQuality = physical.SampleDesc.Quality;
+			nv.flags = physical.Flags;
+			nv.primaryTextureView = pinned;
+			nv.lastUsedPresent = savePresent;
+			entry.copyDescVariants.push_back(std::move(nv));
+			targetVar = &entry.copyDescVariants.back();
+		}
+		ActivateCopyDescVariantLocked(entry, *targetVar, range, savePresent);
+		if (gResourceAliases.HasAny())
+			gResourceAliases.Remove(name);
 		ReleaseSRWLockExclusive(&gModLock);
 		return true;
 	}
@@ -2616,8 +2914,6 @@ void ReleaseLoadedResourcesLocked()
 	gEvictLastActiveState.clear();
 }
 
-static std::atomic<UINT64> gDynamicRtPayloadVersion{1};
-
 UINT64 DX12VramEvictionVersion()
 {
 	return gVramEvictionVersion.load(std::memory_order_acquire);
@@ -2956,9 +3252,13 @@ void ReleaseLoadedResourceObjects(DX12LoadedResource *resource)
 	std::atomic_ref(resource->uavGpuSubmitted).store(0u, std::memory_order_release);
 	std::atomic_ref(resource->uavDirtyOnList).store(nullptr, std::memory_order_release);
 	if (!resource->evictableFileTexture &&
-		(resource->rtvHeap || resource->dsvHeap || resource->uavHeap || resource->drawSrvTextureResource)) {
+		(resource->rtvHeap || resource->dsvHeap || resource->uavHeap ||
+		 resource->drawSrvTextureResource || !resource->copyDescVariants.empty())) {
 		gDynamicRtPayloadVersion.fetch_add(1, std::memory_order_release);
 	}
+	for (auto &v : resource->copyDescVariants)
+		ReleaseCopyDescVariantObjects(v);
+	resource->copyDescVariants.clear();
 	if (resource->uavHeap) {
 		RetirePreSkinDescriptorHeap(resource->uavHeap);
 		resource->uavHeap = nullptr;
@@ -3136,6 +3436,7 @@ bool DX12EnsureNamedRenderTargetView(ID3D12Device *device, const std::wstring &n
 						existingTex->AddRef();
 						entry.drawSrvTextureResource = existingTex;
 					}
+					SyncActiveHeapsToCopyDescVariantLocked(entry);
 					outResource = existingTex;
 					outRtv = cpu;
 					outHeap = entry.rtvHeap;
@@ -3371,6 +3672,7 @@ bool DX12EnsureNamedDepthStencilView(ID3D12Device *device, const std::wstring &n
 					existingDs->AddRef();
 					entry.drawSrvTextureResource = existingDs;
 				}
+				SyncActiveHeapsToCopyDescVariantLocked(entry);
 				outResource = existingDs;
 				outDsv = cpu;
 				outHeap = entry.dsvHeap;

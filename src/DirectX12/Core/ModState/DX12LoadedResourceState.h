@@ -30,6 +30,27 @@ struct DX12BufferProperties
 	UINT structureStride = 0;
 };
 
+struct DX12CopyDescVariant
+{
+	ID3D12Device *device = nullptr;
+	UINT64 width = 0;
+	UINT height = 0;
+	UINT16 depthOrArraySize = 0;
+	UINT16 mipLevels = 0;
+	DXGI_FORMAT resourceFormat = DXGI_FORMAT_UNKNOWN;
+	DXGI_FORMAT srvFormat = DXGI_FORMAT_UNKNOWN;
+	D3D12_SRV_DIMENSION srvDimension = D3D12_SRV_DIMENSION_UNKNOWN;
+	UINT sampleCount = 0;
+	UINT sampleQuality = 0;
+	D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE;
+	std::shared_ptr<const DX12TextureView> primaryTextureView;
+	ID3D12DescriptorHeap *rtvHeap = nullptr;
+	D3D12_CPU_DESCRIPTOR_HANDLE rtvCpu = {};
+	ID3D12DescriptorHeap *dsvHeap = nullptr;
+	D3D12_CPU_DESCRIPTOR_HANDLE dsvCpu = {};
+	UINT64 lastUsedPresent = 0;
+};
+
 class DX12LoadedResource
 {
 public:
@@ -91,6 +112,8 @@ public:
 	mutable UINT64 lastUsedPresent = 0;
 	UINT64 estimatedVramBytes = 0;
 	bool evictableFileTexture = false;
+	static constexpr size_t kMaxCopyDescVariants = 6;
+	std::vector<DX12CopyDescVariant> copyDescVariants;
 
 	void TouchLastUsedPresent(UINT64 present) const noexcept
 	{
@@ -125,6 +148,7 @@ inline auto gLoadedResourceReadOwner = std::make_shared<DX12LoadedResourceMap>()
 // DX12LoadedResource and needs to drop its contents can say so with an include,
 // rather than depending on where it happens to be spliced into a larger header.
 void ReleaseLoadedResourceObjects(DX12LoadedResource *resource);
+bool DX12HasNamedCopyDescVariants(const std::wstring &name);
 
 
 inline volatile LONG gActiveLoadedResourceSnapshots = 0;
