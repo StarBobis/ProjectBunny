@@ -388,6 +388,7 @@ public:
 	uint32_t firstVertex = 0;
 	uint32_t firstIndex = 0;
 	uint32_t firstInstance = 0;
+	bool evaluated = false;
 	bool hasCandidate = false;
 	std::unordered_map<
 		DX12TextureOverrideTargetCacheKey,
@@ -407,6 +408,7 @@ public:
 		firstVertex = 0;
 		firstIndex = 0;
 		firstInstance = 0;
+		evaluated = false;
 		hasCandidate = false;
 		matchesByTarget.clear();
 	}
@@ -449,6 +451,7 @@ public:
 		firstVertex = drawFirstVertex;
 		firstIndex = drawFirstIndex;
 		firstInstance = drawFirstInstance;
+		evaluated = false;
 		hasCandidate = false;
 		matchesByTarget.clear();
 	}

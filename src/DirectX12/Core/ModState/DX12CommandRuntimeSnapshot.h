@@ -226,6 +226,8 @@ public:
 		textureOverridesWithoutDrawContext;
 	std::vector<DX12TriggeredTextureOverride>
 		textureOverridesGenericDrawContext;
+	std::vector<uint32_t>
+		baseDescriptorPrefilterSectionIds;
 	std::unordered_map<uint32_t, std::vector<DX12TriggeredTextureOverride>>
 		textureOverridesByIndexCount;
 	std::unordered_map<uint32_t, std::vector<DX12TriggeredTextureOverride>>

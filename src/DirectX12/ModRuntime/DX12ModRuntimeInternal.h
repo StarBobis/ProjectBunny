@@ -2274,6 +2274,23 @@ BuildDx12CommandExecutionRuntimeSnapshot(
 		for (auto &[hash, bucket] : byHash)
 			bucket.BuildSelector();
 
+	{
+		auto &baseIds = snapshot->baseDescriptorPrefilterSectionIds;
+		baseIds.reserve(
+			snapshot->textureOverridesWithoutDrawContext.size() +
+			snapshot->textureOverridesGenericDrawContext.size());
+		for (const auto &triggered : snapshot->textureOverridesWithoutDrawContext) {
+			if (triggered.config && triggered.sectionId)
+				baseIds.push_back(triggered.sectionId);
+		}
+		for (const auto &triggered : snapshot->textureOverridesGenericDrawContext) {
+			if (triggered.config && triggered.sectionId)
+				baseIds.push_back(triggered.sectionId);
+		}
+		std::sort(baseIds.begin(), baseIds.end());
+		baseIds.erase(std::unique(baseIds.begin(), baseIds.end()), baseIds.end());
+	}
+
 	// DX11 appends fuzzy sections after exact hash matches, lower priority first.
 	for (auto &rules : snapshot->textureOverridesByUsage) {
 		std::sort(rules.begin(), rules.end(), [](const DX12TriggeredTextureOverride &left, const DX12TriggeredTextureOverride &right) {

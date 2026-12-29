@@ -1929,6 +1929,21 @@ bool DX12ModHasAnyDirectDescriptorTextureOverrideCandidate(
 	const bool matchRootBuffers = snapshot && snapshot->hasBufferDimensionRules;
 	const auto bindingsKey = runtimeState ? GetGraphicsSrvCacheKey(*runtimeState, matchRootBuffers) : DX12GraphicsSrvCacheKey{};
 	const UINT64 targetPlanFingerprint = targetPlan.Fingerprint();
+	if (tlsDirectDescriptorPrefilterCache.evaluated &&
+		tlsDirectDescriptorPrefilterCache.MatchesInvocation(
+			reloadGeneration,
+			commandList,
+			runtimeState,
+			bindingsKey,
+			targetPlanFingerprint,
+			vertexCount,
+			indexCount,
+			instanceCount,
+			firstVertex,
+			firstIndex,
+			firstInstance)) {
+		return tlsDirectDescriptorPrefilterCache.hasCandidate;
+	}
 	tlsDirectDescriptorPrefilterCache.SetInvocation(
 		reloadGeneration,
 		commandList,
@@ -1941,54 +1956,55 @@ bool DX12ModHasAnyDirectDescriptorTextureOverrideCandidate(
 		firstVertex,
 		firstIndex,
 		firstInstance);
-	if (!tlsDirectDescriptorPrefilterCache.matchesByTarget.empty() ||
-		!tlsDirectDescriptorPrefilterCache.hasCandidate) {
-		const bool cacheMatches = tlsDirectDescriptorPrefilterCache.MatchesInvocation(
-			reloadGeneration,
-			commandList,
-			runtimeState,
-			bindingsKey,
-			targetPlanFingerprint,
-			vertexCount,
-			indexCount,
-			instanceCount,
-			firstVertex,
-			firstIndex,
-			firstInstance);
-		if (cacheMatches &&
-			(!tlsDirectDescriptorPrefilterCache.matchesByTarget.empty() ||
-			 tlsDirectDescriptorPrefilterCache.hasCandidate)) {
-			return tlsDirectDescriptorPrefilterCache.hasCandidate;
-		}
-	}
 
 	if (!snapshot ||
 		!HasPotentialResolvedDescriptorPrefilterCandidates(
 			*snapshot,
 			vertexCount,
 			indexCount)) {
+		tlsDirectDescriptorPrefilterCache.evaluated = true;
 		return false;
 	}
 
-	thread_local std::vector<uint32_t> tlsAllowedSectionIds;
-	CollectResolvedDescriptorPrefilterSectionIds(
-		*snapshot,
-		vertexCount,
-		indexCount,
-		&tlsAllowedSectionIds);
-	if (tlsAllowedSectionIds.empty())
+	static thread_local std::vector<uint32_t> tlsAllowedSectionIds;
+	const bool hasCountSpecificRules =
+		(indexCount && !snapshot->textureOverridesByIndexCount.empty() &&
+		 snapshot->textureOverridesByIndexCount.contains(indexCount)) ||
+		(vertexCount && !snapshot->textureOverridesByVertexCount.empty() &&
+		 snapshot->textureOverridesByVertexCount.contains(vertexCount));
+	const std::vector<uint32_t> *allowedSectionIdsPtr = &snapshot->baseDescriptorPrefilterSectionIds;
+	if (hasCountSpecificRules) {
+		CollectResolvedDescriptorPrefilterSectionIds(
+			*snapshot,
+			vertexCount,
+			indexCount,
+			&tlsAllowedSectionIds);
+		allowedSectionIdsPtr = &tlsAllowedSectionIds;
+	}
+	const auto &allowedSectionIds = *allowedSectionIdsPtr;
+	if (allowedSectionIds.empty()) {
+		tlsDirectDescriptorPrefilterCache.evaluated = true;
 		return false;
+	}
 
 	ID3D12Device *cachedDevice = runtimeState ? runtimeState->device : nullptr;
-	std::unordered_map<
+	static thread_local std::unordered_map<
 		DX12TextureOverrideTargetCacheKey,
 		std::vector<DX12TextureOverrideMatch>,
 		DX12TextureOverrideTargetCacheKeyHash> candidateMatchesByTarget;
-	std::vector<DX12CurrentShaderResourceBinding> resolvedBindings[2][3];
-	std::vector<DX12ResolvedGraphicsSrvBinding> hashedBindings[2][3];
+	candidateMatchesByTarget.clear();
+	static thread_local std::vector<DX12CurrentShaderResourceBinding> resolvedBindings[2][3];
+	static thread_local std::vector<DX12ResolvedGraphicsSrvBinding> hashedBindings[2][3];
+	for (int s = 0; s < 2; ++s) {
+		for (int r = 0; r < 3; ++r) {
+			resolvedBindings[s][r].clear();
+			hashedBindings[s][r].clear();
+		}
+	}
 	bool resolvedBindingsLoaded[2][3] = {};
 	bool resolvedBindingsFound[2][3] = {};
-	std::vector<DX12TextureOverrideMatch> matches;
+	static thread_local std::vector<DX12TextureOverrideMatch> matches;
+	matches.clear();
 	bool hasCandidate = false;
 	for (const DX12IaHashTargetPlan::DescriptorTarget &descriptorTarget :
 	     targetPlan.descriptorTargets) {
@@ -2036,7 +2052,7 @@ bool DX12ModHasAnyDirectDescriptorTextureOverrideCandidate(
 						hashedBindings[stageIndex][rangeIndex],
 						target.kind,
 						compute,
-						tlsAllowedSectionIds,
+						allowedSectionIds,
 						&candidateMatchesByTarget);
 				}
 			} else {
@@ -2065,7 +2081,7 @@ bool DX12ModHasAnyDirectDescriptorTextureOverrideCandidate(
 						hashedBindings[stageIndex][rangeIndex],
 						target.kind,
 						compute,
-						tlsAllowedSectionIds,
+						allowedSectionIds,
 						&candidateMatchesByTarget);
 				}
 			}
@@ -2105,6 +2121,7 @@ bool DX12ModHasAnyDirectDescriptorTextureOverrideCandidate(
 		tlsDirectDescriptorPrefilterCache.matchesByTarget[cacheKey] = matches;
 	}
 
+	tlsDirectDescriptorPrefilterCache.evaluated = true;
 	return hasCandidate;
 }
 

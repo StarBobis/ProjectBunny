@@ -125,23 +125,22 @@ void CollectDescriptorTriggeredPrefilterSectionIds(
 {
 	if (!sectionIds)
 		return;
-	sectionIds->clear();
-	AppendDescriptorTriggeredPrefilterSectionIds(
-		snapshot.textureOverridesWithoutDrawContext,
-		sectionIds);
-	AppendDescriptorTriggeredPrefilterSectionIds(
-		snapshot.textureOverridesGenericDrawContext,
-		sectionIds);
-	if (indexCount) {
-		auto indexed = snapshot.textureOverridesByIndexCount.find(indexCount);
-		if (indexed != snapshot.textureOverridesByIndexCount.end())
-			AppendDescriptorTriggeredPrefilterSectionIds(indexed->second, sectionIds);
+	const auto indexed = (indexCount && !snapshot.textureOverridesByIndexCount.empty())
+		? snapshot.textureOverridesByIndexCount.find(indexCount)
+		: snapshot.textureOverridesByIndexCount.end();
+	const auto vertex = (vertexCount && !snapshot.textureOverridesByVertexCount.empty())
+		? snapshot.textureOverridesByVertexCount.find(vertexCount)
+		: snapshot.textureOverridesByVertexCount.end();
+	if (indexed == snapshot.textureOverridesByIndexCount.end() &&
+		vertex == snapshot.textureOverridesByVertexCount.end()) {
+		*sectionIds = snapshot.baseDescriptorPrefilterSectionIds;
+		return;
 	}
-	if (vertexCount) {
-		auto vertex = snapshot.textureOverridesByVertexCount.find(vertexCount);
-		if (vertex != snapshot.textureOverridesByVertexCount.end())
-			AppendDescriptorTriggeredPrefilterSectionIds(vertex->second, sectionIds);
-	}
+	*sectionIds = snapshot.baseDescriptorPrefilterSectionIds;
+	if (indexed != snapshot.textureOverridesByIndexCount.end())
+		AppendDescriptorTriggeredPrefilterSectionIds(indexed->second, sectionIds);
+	if (vertex != snapshot.textureOverridesByVertexCount.end())
+		AppendDescriptorTriggeredPrefilterSectionIds(vertex->second, sectionIds);
 	std::sort(sectionIds->begin(), sectionIds->end());
 	sectionIds->erase(std::unique(sectionIds->begin(), sectionIds->end()), sectionIds->end());
 }
