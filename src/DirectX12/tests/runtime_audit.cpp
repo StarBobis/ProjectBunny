@@ -3550,11 +3550,24 @@ void TestTextureStagingReuse(ID3D12Device *device)
 	D3D12_HEAP_PROPERTIES heap = {};
 	heap.Type = D3D12_HEAP_TYPE_DEFAULT;
 
+	ComPtr<ID3D12Device> wrapped = device;
+	void *pointer = wrapped.Detach();
+	Require(DX12Wrapper::WrapD3D12DeviceResult(__uuidof(ID3D12Device), &pointer), "wrap staging test device");
+	wrapped.Attach(static_cast<ID3D12Device *>(pointer));
+	const D3D12_RANGE empty = {};
+	auto fill = [&](ID3D12Resource *buffer, BYTE value) {
+		void *mapped = nullptr;
+		Check(buffer->Map(0, &empty, &mapped));
+		memset(mapped, value, static_cast<size_t>(bytes));
+		buffer->Unmap(0, nullptr);
+	};
+
 	for (bool owned : {false, true}) {
 		ComPtr<ID3D12Resource> texture;
 		Check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
 			D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&texture)));
 		auto staging = Buffer(device, D3D12_HEAP_TYPE_UPLOAD, bytes);
+		fill(staging.Get(), 0x34);
 		auto *original = staging.Get();
 		ComPtr<ID3D12Fence> gate;
 		Check(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate)));
@@ -3567,10 +3580,44 @@ void TestTextureStagingReuse(ID3D12Device *device)
 		Require(submitted && !early, "incomplete upload must never be reused");
 		Require(Upload::WaitUploadFence(Upload::s_uploadPendingFenceValue, 10000), "upload fence");
 		Require(!Upload::TryTakeTextureUpload(device, bytes + 1), "staging size mismatch");
+		Require(!Upload::TryTakeTextureUpload(wrapped.Get(), bytes), "wrapped device must allocate");
 		ComPtr<ID3D12Resource> taken;
 		taken.Attach(Upload::TryTakeTextureUpload(device, bytes));
 		Require(taken.Get() == (owned ? original : nullptr), "private texture staging only");
 		Require(!Upload::TryTakeTextureUpload(device, bytes), "staging handed out twice");
+		if (owned) {
+			ComPtr<ID3D12Resource> second;
+			Check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+				D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&second)));
+			fill(taken.Get(), 0xa5);
+			Require(Upload::ExecuteTextureUpload(device, second.Get(), taken.Get(), 1, layouts, bytes),
+				"resubmit private staging");
+			taken.Reset();
+			auto queue = Queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+			auto back = Buffer(device, D3D12_HEAP_TYPE_READBACK, 1024);
+			List copy(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+			const D3D12_BOX corner = {64, 7, 0, 65, 8, 1};
+			for (UINT i = 0; i != 2; ++i) {
+				D3D12_TEXTURE_COPY_LOCATION src = {}, dst = {};
+				src.pResource = i ? second.Get() : texture.Get();
+				src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+				dst.pResource = back.Get();
+				dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+				dst.PlacedFootprint.Offset = i * D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
+				dst.PlacedFootprint.Footprint = {desc.Format, 1, 1, 1, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT};
+				copy.list->CopyTextureRegion(&dst, 0, 0, 0, &src, &corner);
+			}
+			Check(copy.list->Close());
+			DX12UploadChannelWaitOnQueue(queue.Get());
+			copy.Submit(queue.Get());
+			Drain(device, queue.Get());
+			void *mapped = nullptr;
+			Check(back->Map(0, nullptr, &mapped));
+			const auto *pixels = static_cast<const BYTE *>(mapped);
+			const bool correct = pixels[0] == 0x34 && pixels[D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT] == 0xa5;
+			back->Unmap(0, &empty);
+			Require(correct, "staging reuse changed texture contents");
+		}
 		DX12UploadChannelDrainCompleted();
 		Require(!Upload::s_uploadHasInFlightResources.load() && !DX12UploadChannelHasPendingWork(),
 			"staging reuse must not interfere with retirement");
@@ -3588,8 +3635,9 @@ void TestUploadFailure(ID3D12Device *device)
 	Upload::UploadChannelSlot slot;
 	Require(Upload::FinishUploadLocked(slot, texture.Get(), staging.Get(), 1, S_OK),
 		"successful upload publication");
+	slot.privateTextureUploadBytes = 256;
 	Require(!Upload::FinishUploadLocked(slot, texture.Get(), staging.Get(), 2, E_FAIL) &&
-		Upload::s_uploadPendingFenceValue == 1 && slot.busyUntilFence == 2,
+		Upload::s_uploadPendingFenceValue == 1 && slot.busyUntilFence == 2 && !slot.privateTextureUploadBytes,
 		"failed signal advertised or released its slot");
 	texture.Reset();
 	staging.Reset();

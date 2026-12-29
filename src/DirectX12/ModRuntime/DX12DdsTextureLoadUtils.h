@@ -522,12 +522,12 @@ public:
 		if (!device || !bytes || t_uploadSubmitInLock ||
 		    !s_uploadHasInFlightResources.load(std::memory_order_acquire))
 			return nullptr;
-		IUnknown *identity = DX12Wrapper::Unwrap(device);
-		if (!identity || !TryAcquireSRWLockExclusive(&s_uploadLock))
+		if (!TryAcquireSRWLockExclusive(&s_uploadLock))
 			return nullptr;
 
 		ID3D12Resource *upload = nullptr;
-		if (s_uploadDevice == identity && s_uploadFence) {
+		// Wrapped devices must still observe the original creation and map calls.
+		if (s_uploadDevice == device && s_uploadFence) {
 			const UINT64 completed = s_uploadFence->GetCompletedValue();
 			if (completed != UINT64_MAX) {
 				for (auto &slot : s_uploadSlots) {
@@ -546,6 +546,8 @@ public:
 		return upload;
 	}
 
+	// A nonzero privateUploadBytes transfers exclusive use of an exact-size
+	// staging buffer after submission. Borrowed uploads must leave it zero.
 	static bool ExecuteTextureUpload(
 		ID3D12Device *device,
 		ID3D12Resource *texture,
@@ -622,7 +624,7 @@ public:
 		DX12InternalReplayState::Leave();
 		t_uploadSubmitInLock = false;
 		const bool submitted = FinishUploadLocked(slot, rawTexture, rawUpload, fenceValue, signalHr);
-		if (submitted)
+		if (submitted && device == s_uploadDevice && upload == rawUpload)
 			slot.privateTextureUploadBytes = privateUploadBytes;
 		ReleaseSRWLockExclusive(&s_uploadLock);
 		if (!submitted)
@@ -874,10 +876,13 @@ public:
 		ID3D12Resource *upload = TryTakeTextureUpload(device, uploadBytes);
 		void *mapped = nullptr;
 		D3D12_RANGE readRange = {};
-		if (upload && (FAILED(upload->Map(0, &readRange, &mapped)) || !mapped)) {
-			upload->Release();
-			upload = nullptr;
-			mapped = nullptr;
+		if (upload) {
+			hr = upload->Map(0, &readRange, &mapped);
+			if (FAILED(hr) || !mapped) {
+				upload->Release();
+				upload = nullptr;
+				mapped = nullptr;
+			}
 		}
 		if (!upload) {
 			hr = device->CreateCommittedResource(
@@ -916,7 +921,8 @@ public:
 				for (UINT64 row = 0; row < rowCount; ++row) {
 					unsigned char *rowDst = dst + row * dstRowPitch;
 					memcpy(rowDst, src + row * subresource.rowBytes, static_cast<size_t>(subresource.rowBytes));
-					if (padBytes)
+					// The final row of a footprint need not include trailing padding.
+					if (padBytes && row + 1 < rowCount)
 						memset(rowDst + subresource.rowBytes, 0, padBytes);
 				}
 			}
