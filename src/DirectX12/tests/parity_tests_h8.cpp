@@ -5849,10 +5849,379 @@ void TestPr35PendingSrvAndAuditFixes(IDXGIFactory4 *factory, ID3D12Device *devic
 	std::printf("PASS parity-pr35-pending-srv-and-audit-fixes\n");
 }
 
+void TestPr36AuditFixes(IDXGIFactory4 *factory, ID3D12Device *device)
+{
+	(void)factory;
+	const auto dir = std::filesystem::temp_directory_path() /
+		(L"pb_dx12_pr36_audit_fixes_" + std::to_wstring(GetCurrentProcessId()));
+	std::error_code ec;
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+
+	H8GpuContext ctx(device);
+	const uint64_t prevGateReq = DX12StageGates::requested.load(std::memory_order_relaxed);
+	const uint64_t prevGateEff = DX12StageGates::effective.load(std::memory_order_relaxed);
+
+	// 1. Consumer draw observing multi-res copy_desc RT switch on a fixed-size caller RT
+	//    must NOT bind a stale cached variant when a separate producer switches variants,
+	//    and must hit IndependentDrawCache once both variants are warm.
+	//    Also verify concurrent duplicate-spec Save deduplicates without bloating the pool.
+	{
+		const auto makeIb = [&](uint16_t a, uint16_t b, uint16_t c, UINT extraBytes,
+			ComPtr<ID3D12Resource> &bufOut, D3D12_INDEX_BUFFER_VIEW &viewOut) -> uint32_t {
+			const UINT sz = 12u + extraBytes;
+			D3D12_HEAP_PROPERTIES hp{ D3D12_HEAP_TYPE_UPLOAD };
+			D3D12_RESOURCE_DESC rd{};
+			rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+			rd.Width = (sz + 255u) & ~255u;
+			rd.Height = 1;
+			rd.DepthOrArraySize = 1;
+			rd.MipLevels = 1;
+			rd.SampleDesc.Count = 1;
+			rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+			H8CheckHr(ctx.wrappedDevice->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+				D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&bufOut)), "PR36 create IB");
+			void *mapped = nullptr;
+			D3D12_RANGE noRead{};
+			H8CheckHr(bufOut->Map(0, &noRead, &mapped), "PR36 map IB");
+			const uint16_t idx[6] = { a, b, c, a, b, c };
+			std::memset(mapped, 0, static_cast<size_t>(rd.Width));
+			std::memcpy(mapped, idx, sizeof(idx));
+			bufOut->Unmap(0, nullptr);
+			viewOut = { bufOut->GetGPUVirtualAddress(), sz, DXGI_FORMAT_R16_UINT };
+			return DX12HashIaBufferContentView(viewOut.BufferLocation, viewOut.SizeInBytes, 0, viewOut.Format, 0);
+		};
+
+		ComPtr<ID3D12Resource> ibProdBuf, ibConsBuf;
+		D3D12_INDEX_BUFFER_VIEW ibProdView{}, ibConsView{};
+		const uint32_t hProd = makeIb(0, 1, 2, 0, ibProdBuf, ibProdView);
+		const uint32_t hCons = makeIb(3, 4, 5, 256, ibConsBuf, ibConsView);
+		H8Require(hProd != hCons, "PR36 producer and consumer IB hashes are distinct");
+
+		const auto dummyDds = dir / L"pr36_dummy.dds";
+		WriteH8SinglePixelDds(dummyDds, 0xff112233u);
+
+		char iniBuf[4096];
+		std::snprintf(iniBuf, sizeof(iniBuf),
+			"[ResourceGlowRT]\n"
+			"[ResourceStaticDummy]\n"
+			"filename = pr36_dummy.dds\n"
+			"[TextureOverrideStaticDummy]\n"
+			"hash = 36000001\n"
+			"this = ResourceStaticDummy\n"
+			"[TextureOverrideGlowProducer]\n"
+			"hash = %08x\n"
+			"match_indexed_draw = 1\n"
+			"match_first_index = 0\n"
+			"match_index_count = 6\n"
+			"handling = skip\n"
+			"if ResourceGlowRT->width != o0->width || ResourceGlowRT->height != o0->height\n"
+			"  ResourceGlowRT = copy_desc o0\n"
+			"endif\n"
+			"drawindexed = 6, 0, 0\n"
+			"[TextureOverrideGlowConsumer]\n"
+			"hash = %08x\n"
+			"match_indexed_draw = 1\n"
+			"match_first_index = 0\n"
+			"match_index_count = 6\n"
+			"handling = skip\n"
+			"o0 = ResourceGlowRT\n"
+			"drawindexed = 6, 0, 0\n"
+			"o0 = caller\n"
+			"clear = ResourceGlowRT 0.1 0.2 0.3 1.0\n",
+			hProd, hCons);
+		const auto iniPath = dir / L"pr36_audit.ini";
+		WriteH8TextFile(iniPath, iniBuf);
+		LoadH8Ini(iniPath, "PR36 load audit ini");
+		DX12HotPathState::Update();
+
+		auto callerRt4 = CreateH8Texture2D(ctx.wrappedDevice.Get(), 4, 4, DXGI_FORMAT_R8G8B8A8_UNORM,
+			D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+		auto callerRt8 = CreateH8Texture2D(ctx.wrappedDevice.Get(), 8, 8, DXGI_FORMAT_R8G8B8A8_UNORM,
+			D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+		auto callerRt16 = CreateH8Texture2D(ctx.wrappedDevice.Get(), 16, 16, DXGI_FORMAT_R8G8B8A8_UNORM,
+			D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+		D3D12_DESCRIPTOR_HEAP_DESC rtvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 3, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+		ComPtr<ID3D12DescriptorHeap> rtvHeap;
+		H8CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHd, IID_PPV_ARGS(&rtvHeap)), "PR36 RTV heap");
+		const UINT rtvInc = ctx.wrappedDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+		const D3D12_CPU_DESCRIPTOR_HANDLE rtv4 = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+		const D3D12_CPU_DESCRIPTOR_HANDLE rtv8{ rtv4.ptr + rtvInc };
+		const D3D12_CPU_DESCRIPTOR_HANDLE rtv16{ rtv4.ptr + rtvInc * 2u };
+		ctx.wrappedDevice->CreateRenderTargetView(callerRt4.Get(), nullptr, rtv4);
+		ctx.wrappedDevice->CreateRenderTargetView(callerRt8.Get(), nullptr, rtv8);
+		ctx.wrappedDevice->CreateRenderTargetView(callerRt16.Get(), nullptr, rtv16);
+
+		ctx.Reset();
+		ID3D12GraphicsCommandList *nativeCl =
+			static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(ctx.list.Get()));
+		DX12SimulateContext *runtime = DX12CommandListRuntime::GetStatePtrFast(nativeCl);
+		H8Require(runtime != nullptr, "PR36 runtime state exists");
+		const auto drawCall = DX12IaDrawInvocation::ForDrawIndexedInstanced(6, 1, 0, 0, 0).Parameters();
+
+		// Producer activates 4x4 variant, consumer runs on fixed 16x16 RT.
+		ctx.list->IASetIndexBuffer(&ibProdView);
+		ctx.list->OMSetRenderTargets(1, &rtv4, FALSE, nullptr);
+		DX12ModIaReplacement *out = nullptr;
+		H8Require(DX12ModPrepareIndependentIndexedDraw(nativeCl, *runtime, drawCall, out) && out != nullptr,
+			"PR36-1 producer creates 4x4 ResourceGlowRT");
+		DX12ModReleaseIndependentDrawTransientRefs();
+		ID3D12Resource *const glow4 = DX12GetNamedActiveTextureResource(L"ResourceGlowRT");
+		H8Require(glow4 != nullptr && glow4->GetDesc().Width == 4, "PR36-1 glow4 active");
+
+		ctx.list->IASetIndexBuffer(&ibConsView);
+		ctx.list->OMSetRenderTargets(1, &rtv16, FALSE, nullptr);
+		H8Require(DX12ModPrepareIndependentIndexedDraw(nativeCl, *runtime, drawCall, out) &&
+			out && out->draws.size() == 2 &&
+			out->draws[0].outputOverride && out->draws[0].outputOverride->rtResources[0].Get() == glow4 &&
+			out->draws[1].clearRenderTarget && out->draws[1].clearRenderTarget->resource.Get() == glow4,
+			"PR36-1 consumer binds and clears glow4 on fixed 16x16 caller RT");
+		DX12ModReleaseIndependentDrawTransientRefs();
+
+		// Producer switches ResourceGlowRT to 8x8 WITHOUT bumping gDynamicRtPayloadVersion.
+		const UINT64 rtVerBeforeSwitch = DX12DynamicRtPayloadVersion();
+		ctx.list->IASetIndexBuffer(&ibProdView);
+		ctx.list->OMSetRenderTargets(1, &rtv8, FALSE, nullptr);
+		H8Require(DX12ModPrepareIndependentIndexedDraw(nativeCl, *runtime, drawCall, out) && out != nullptr,
+			"PR36-1 producer switches ResourceGlowRT to 8x8");
+		DX12ModReleaseIndependentDrawTransientRefs();
+		ID3D12Resource *const glow8 = DX12GetNamedActiveTextureResource(L"ResourceGlowRT");
+		H8Require(glow8 != nullptr && glow8 != glow4 && glow8->GetDesc().Width == 8 &&
+			DX12DynamicRtPayloadVersion() == rtVerBeforeSwitch,
+			"PR36-1 glow8 activated in pool without bumping dynamicRtPayloadVersion");
+
+		// Consumer runs again on the SAME fixed 16x16 caller RT: MUST observe glow8, NOT stale glow4!
+		ctx.list->IASetIndexBuffer(&ibConsView);
+		ctx.list->OMSetRenderTargets(1, &rtv16, FALSE, nullptr);
+		H8Require(DX12ModPrepareIndependentIndexedDraw(nativeCl, *runtime, drawCall, out) &&
+			out && out->draws.size() == 2 &&
+			out->draws[0].outputOverride && out->draws[0].outputOverride->rtResources[0].Get() == glow8 &&
+			out->draws[1].clearRenderTarget && out->draws[1].clearRenderTarget->resource.Get() == glow8,
+			"PR36-1 consumer detects active copy_desc variant switch and binds glow8 instead of stale glow4");
+		DX12ModReleaseIndependentDrawTransientRefs();
+
+		// Producer switches back to 4x4; consumer hits its cached glow4 variant with 0 stores!
+		ctx.list->IASetIndexBuffer(&ibProdView);
+		ctx.list->OMSetRenderTargets(1, &rtv4, FALSE, nullptr);
+		H8Require(DX12ModPrepareIndependentIndexedDraw(nativeCl, *runtime, drawCall, out) && out != nullptr,
+			"PR36-1 producer switches back to glow4");
+		DX12ModReleaseIndependentDrawTransientRefs();
+
+		const auto mBeforeConsHit = DX12PerfDiag::Counts::ReadMetrics(false);
+		ctx.list->IASetIndexBuffer(&ibConsView);
+		ctx.list->OMSetRenderTargets(1, &rtv16, FALSE, nullptr);
+		H8Require(DX12ModPrepareIndependentIndexedDraw(nativeCl, *runtime, drawCall, out) &&
+			out && out->draws.size() == 2 &&
+			out->draws[0].outputOverride && out->draws[0].outputOverride->rtResources[0].Get() == glow4 &&
+			out->draws[1].clearRenderTarget && out->draws[1].clearRenderTarget->resource.Get() == glow4,
+			"PR36-1 consumer hits cached glow4 variant cleanly");
+		DX12ModReleaseIndependentDrawTransientRefs();
+		const auto mAfterConsHit = DX12PerfDiag::Counts::ReadMetrics(false);
+		H8Require(mAfterConsHit[DX12PerfDiag::Counts::IndependentHits] ==
+				mBeforeConsHit[DX12PerfDiag::Counts::IndependentHits] + 1 &&
+			mAfterConsHit[DX12PerfDiag::Counts::IndependentStores] ==
+				mBeforeConsHit[DX12PerfDiag::Counts::IndependentStores],
+			"PR36-1 consumer achieved warm IndependentDrawCache hit on variant return");
+
+		// 2. Duplicate-spec Save deduplication: saving a fresh copy_desc view with identical 4x4 desc
+		//    must replace the existing 4x4 variant in-place, bump dynamicRtPayloadVersion, and keep count == 2.
+		{
+			auto dupTex = CreateH8Texture2D(device, 4, 4, DXGI_FORMAT_R8G8B8A8_TYPELESS,
+				D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, DX12ModTextureReadState);
+			D3D12_DESCRIPTOR_HEAP_DESC srvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+			ComPtr<ID3D12DescriptorHeap> dupHeap;
+			H8CheckHr(device->CreateDescriptorHeap(&srvHd, IID_PPV_ARGS(&dupHeap)), "PR36-2 dup SRV heap");
+			D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+			srvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+			srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+			srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+			srvDesc.Texture2D.MipLevels = 1;
+			device->CreateShaderResourceView(dupTex.Get(), &srvDesc, dupHeap->GetCPUDescriptorHandleForHeapStart());
+			auto dupView = std::make_shared<DX12TextureView>(device, dupTex.Get(), srvDesc, dupHeap.Get(), 0);
+			dupView->isCopyDescTexture = true;
+
+			const UINT64 rtVerBeforeDup = DX12DynamicRtPayloadVersion();
+			H8Require(DX12DrawTextureCaptureUtils::Save(L"ResourceGlowRT", dupView, DX12ModGetReloadGenerationFast()),
+				"PR36-2 save duplicate-spec copy_desc view");
+			size_t variantCount = 0;
+			{
+				AcquireSRWLockShared(&gModLock);
+				const auto it = gLoadedResources.find(L"ResourceGlowRT");
+				if (it != gLoadedResources.end())
+					variantCount = it->second.copyDescVariants.size();
+				ReleaseSRWLockShared(&gModLock);
+			}
+			H8Require(variantCount == 2 &&
+				DX12GetNamedActiveTextureResource(L"ResourceGlowRT") == dupTex.Get() &&
+				DX12DynamicRtPayloadVersion() > rtVerBeforeDup,
+				"PR36-2 concurrent same-spec copy_desc Save deduplicated in-place and bumped dynamicRtPayloadVersion");
+		}
+
+		// 3. Async readback eager hashing must still hash BC5 normal maps and Texture2DArray
+		//    when static texture replacements are enabled (preserving H8-09 & PR #31).
+		{
+			H8Require(DX12HasStaticTextureReplacements(), "PR36-3 static texture replacements active");
+			const auto uploadAndVerifyHash = [&](const D3D12_RESOURCE_DESC &texDesc, const char *label) {
+				D3D12_HEAP_PROPERTIES defHp{ D3D12_HEAP_TYPE_DEFAULT };
+				ComPtr<ID3D12Resource> dstTex;
+				H8CheckHr(ctx.wrappedDevice->CreateCommittedResource(&defHp, D3D12_HEAP_FLAG_NONE, &texDesc,
+					D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&dstTex)), label);
+				D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+				UINT numRows = 0;
+				UINT64 rowBytes = 0, totalBytes = 0;
+				device->GetCopyableFootprints(&texDesc, 0, 1, 0, &fp, &numRows, &rowBytes, &totalBytes);
+				D3D12_HEAP_PROPERTIES upHp{ D3D12_HEAP_TYPE_UPLOAD };
+				D3D12_RESOURCE_DESC upDesc{};
+				upDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+				upDesc.Width = (totalBytes + 255ull) & ~255ull;
+				upDesc.Height = 1;
+				upDesc.DepthOrArraySize = 1;
+				upDesc.MipLevels = 1;
+				upDesc.SampleDesc.Count = 1;
+				upDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+				ComPtr<ID3D12Resource> upBuf;
+				H8CheckHr(ctx.wrappedDevice->CreateCommittedResource(&upHp, D3D12_HEAP_FLAG_NONE, &upDesc,
+					D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&upBuf)), label);
+				void *mapped = nullptr;
+				D3D12_RANGE noRead{};
+				H8CheckHr(upBuf->Map(0, &noRead, &mapped), label);
+				std::memset(mapped, 0x5Au, static_cast<size_t>(totalBytes));
+				upBuf->Unmap(0, nullptr);
+
+				D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+				dstLoc.pResource = dstTex.Get();
+				dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+				dstLoc.SubresourceIndex = 0;
+				D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+				srcLoc.pResource = upBuf.Get();
+				srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+				srcLoc.PlacedFootprint = fp;
+				ctx.list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+				H8CheckHr(ctx.list->Close(), label);
+				ID3D12CommandList *lists[] = { ctx.list.Get() };
+				ctx.queue->ExecuteCommandLists(1, lists);
+				ctx.WaitIdle();
+				DX12ReadbackPublishReady();
+				ID3D12Resource *rawDst = DX12WrapperRuntimeUtils::UnwrapResource(dstTex.Get());
+				H8Require(DX12HasCachedTextureHash(rawDst), label);
+				ctx.Reset();
+			};
+
+			D3D12_RESOURCE_DESC bc5Desc{};
+			bc5Desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+			bc5Desc.Width = 16;
+			bc5Desc.Height = 16;
+			bc5Desc.DepthOrArraySize = 1;
+			bc5Desc.MipLevels = 1;
+			bc5Desc.Format = DXGI_FORMAT_BC5_UNORM;
+			bc5Desc.SampleDesc.Count = 1;
+			uploadAndVerifyHash(bc5Desc, "PR36-3 BC5_UNORM normal map eagerly hashed under static texture replacements");
+
+			D3D12_RESOURCE_DESC arrDesc = bc5Desc;
+			arrDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+			arrDesc.DepthOrArraySize = 2;
+			uploadAndVerifyHash(arrDesc, "PR36-3 Texture2DArray eagerly hashed under static texture replacements");
+		}
+
+		// 4. GetCurrentComputeAll root-constant TLS cache isolation under preferRuntimeSnapshot:
+		//    calling with constants == nullptr on CL2 after CL1 cached constants must NOT poison
+		//    a subsequent call with constants != nullptr on CL2.
+		{
+			const auto csIniPath = dir / L"pr36_compute.ini";
+			WriteH8TextFile(csIniPath,
+				"[ResourcePreSkinVb]\n"
+				"type = Buffer\n"
+				"stride = 16\n"
+				"data = 00000000000000000000000000000000\n"
+				"[ShaderOverridePreSkinCs]\n"
+				"hash = 3600000300000001\n"
+				"cs-cb0 = ResourcePreSkinVb\n");
+			LoadH8Ini(csIniPath, "PR36-4 load compute preskin ini");
+			DX12HotPathState::Update();
+			H8Require((DX12ModGetHotPathFlags() & DX12_MOD_HOT_DISPATCH_BINDINGS) != 0,
+				"PR36-4 dispatch bindings active");
+
+			D3D12_ROOT_PARAMETER csParam{};
+			csParam.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+			csParam.Constants = { 0, 0, 2 };
+			csParam.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+			D3D12_ROOT_SIGNATURE_DESC csRsDesc{ 1, &csParam, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+			ComPtr<ID3DBlob> csSigBlob, csSigErr;
+			H8CheckHr(D3D12SerializeRootSignature(&csRsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &csSigBlob, &csSigErr),
+				"PR36-4 ser compute RS");
+			ComPtr<ID3D12RootSignature> csRs;
+			H8CheckHr(ctx.wrappedDevice->CreateRootSignature(0, csSigBlob->GetBufferPointer(), csSigBlob->GetBufferSize(),
+				IID_PPV_ARGS(&csRs)), "PR36-4 create compute RS");
+
+			ComPtr<ID3D12CommandAllocator> alloc2;
+			ComPtr<ID3D12GraphicsCommandList> list2;
+			H8CheckHr(ctx.wrappedDevice->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc2)),
+				"PR36-4 alloc2");
+			H8CheckHr(ctx.wrappedDevice->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc2.Get(), nullptr,
+				IID_PPV_ARGS(&list2)), "PR36-4 list2");
+			ID3D12GraphicsCommandList *nativeCl2 =
+				static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(list2.Get()));
+			DX12SimulateContext *runtime2 = DX12CommandListRuntime::GetStatePtrFast(nativeCl2);
+			H8Require(runtime2 && !DX12CommandListRuntime::GetTrackingState(runtime2).trackBindings,
+				"PR36-4 exercises preferRuntimeSnapshot fast path");
+
+			const UINT vals1[2] = { 0x11223344u, 0x55667788u };
+			const UINT vals2[2] = { 0xAABBCCDDu, 0xEEFF0011u };
+			ctx.list->SetComputeRootSignature(csRs.Get());
+			ctx.list->SetComputeRoot32BitConstants(0, 2, vals1, 0);
+			list2->SetComputeRootSignature(csRs.Get());
+			list2->SetComputeRoot32BitConstants(0, 2, vals2, 0);
+
+			std::vector<DX12CurrentComputeUavBinding> uavs, srvs, cbvs;
+			std::vector<DX12CurrentRootConstants> c1, c2;
+			DX12BindingTracker::GetCurrentComputeAll(nativeCl, &uavs, &srvs, &cbvs, &c1);
+			H8Require(c1.size() == 1 && c1[0].values[0] == vals1[0] && c1[0].values[1] == vals1[1],
+				"PR36-4 CL1 root constants captured");
+
+			// Call CL2 with constants == nullptr first, then with constants != nullptr.
+			DX12BindingTracker::GetCurrentComputeAll(nativeCl2, &uavs, &srvs, &cbvs, nullptr);
+			DX12BindingTracker::GetCurrentComputeAll(nativeCl2, &uavs, &srvs, &cbvs, &c2);
+			H8Require(c2.size() == 1 && c2[0].values[0] == vals2[0] && c2[0].values[1] == vals2[1],
+				"PR36-4 CL2 root constants NOT poisoned by earlier constants==nullptr query or CL1 snapshot");
+			H8CheckHr(list2->Close(), "PR36-4 close list2");
+		}
+
+		// 5. Active namespace preload shutdown stays shut down until explicitly re-enabled,
+		//    and failed scheduling does not permanently latch gPreSkinNamespacePreloadQueued.
+		{
+			DX12ShutdownActiveNamespacePreload();
+			gPreSkinNamespacePreloadQueued[7].store(0, std::memory_order_relaxed);
+			DX12ModScheduleActiveNamespacePreload(device, 7, L"NonExistentNs", DX12ModGetReloadGenerationFast());
+			H8Require(gPreSkinNamespacePreloadQueued[7].load(std::memory_order_acquire) == 0,
+				"PR36-5 scheduling after shutdown does not latch preload flag or recreate work");
+			DX12SetAuditActiveNamespacePreloadEnabled(true);
+			DX12ModScheduleActiveNamespacePreload(device, 7, L"NonExistentNs", DX12ModGetReloadGenerationFast());
+			DX12WaitActiveNamespacePreloadForAudit();
+			DX12SetAuditActiveNamespacePreloadEnabled(false);
+			DX12ShutdownActiveNamespacePreload();
+		}
+
+		H8CheckHr(ctx.list->Close(), "PR36 close list");
+		ctx.WaitIdle();
+	}
+
+	DX12StageGates::requested.store(prevGateReq, std::memory_order_relaxed);
+	DX12StageGates::effective.store(prevGateEff, std::memory_order_relaxed);
+	ctx.DumpDebugMessages();
+	H8Require(ctx.debugErrorCount == 0, "PR36 WARP regression test had 0 D3D12 Debug Layer errors");
+
+	std::filesystem::remove_all(dir, ec);
+	std::printf("PASS parity-pr36-audit-fixes\n");
+}
+
 } // namespace
 
 bool RunDx12ParityH8AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
 {
+	if (argc == 2 && std::strcmp(argv[1], "--pr36-audit-fixes") == 0) {
+		TestPr36AuditFixes(factory, device);
+		return true;
+	}
 	if (argc == 2 && std::strcmp(argv[1], "--pr35-pending-srv-and-audit-fixes") == 0) {
 		TestPr35PendingSrvAndAuditFixes(factory, device);
 		return true;

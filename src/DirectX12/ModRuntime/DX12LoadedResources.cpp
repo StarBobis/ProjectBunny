@@ -1154,22 +1154,63 @@ static void ActivateCopyDescVariantLocked(
 	entry.drawSrvCompatibleCpus.clear();
 	RetireStaticViews(entry);
 
-	// Drop entry's borrowed COM refs; the pooled variants inside copyDescVariants
-	// retain their own live references so switching resolutions retires 0 GPU objects.
+	// Drop entry's COM refs safely: release directly only when a live pooled
+	// variant still retains the object; otherwise retire on the fence queue so
+	// switching away from a non-pooled or evicted object can never GPU-UAF.
+	auto variantRetainsTexture = [&](ID3D12Resource *res) {
+		for (const auto &pv : entry.copyDescVariants) {
+			if (pv.primaryTextureView && pv.primaryTextureView->resource.Get() == res)
+				return true;
+		}
+		return false;
+	};
+	auto variantRetainsSrvHeap = [&](ID3D12DescriptorHeap *hp) {
+		for (const auto &pv : entry.copyDescVariants) {
+			if (pv.primaryTextureView && pv.primaryTextureView->heap.Get() == hp)
+				return true;
+		}
+		return false;
+	};
+	auto variantRetainsRtvHeap = [&](ID3D12DescriptorHeap *hp) {
+		for (const auto &pv : entry.copyDescVariants) {
+			if (pv.rtvHeap == hp)
+				return true;
+		}
+		return false;
+	};
+	auto variantRetainsDsvHeap = [&](ID3D12DescriptorHeap *hp) {
+		for (const auto &pv : entry.copyDescVariants) {
+			if (pv.dsvHeap == hp)
+				return true;
+		}
+		return false;
+	};
 	if (entry.drawSrvTextureResource) {
-		entry.drawSrvTextureResource->Release();
+		if (variantRetainsTexture(entry.drawSrvTextureResource))
+			entry.drawSrvTextureResource->Release();
+		else
+			RetirePreSkinResource(entry.drawSrvTextureResource);
 		entry.drawSrvTextureResource = nullptr;
 	}
 	if (entry.drawSrvHeap) {
-		entry.drawSrvHeap->Release();
+		if (variantRetainsSrvHeap(entry.drawSrvHeap))
+			entry.drawSrvHeap->Release();
+		else
+			RetirePreSkinDescriptorHeap(entry.drawSrvHeap);
 		entry.drawSrvHeap = nullptr;
 	}
 	if (entry.rtvHeap) {
-		entry.rtvHeap->Release();
+		if (variantRetainsRtvHeap(entry.rtvHeap))
+			entry.rtvHeap->Release();
+		else
+			RetirePreSkinDescriptorHeap(entry.rtvHeap);
 		entry.rtvHeap = nullptr;
 	}
 	if (entry.dsvHeap) {
-		entry.dsvHeap->Release();
+		if (variantRetainsDsvHeap(entry.dsvHeap))
+			entry.dsvHeap->Release();
+		else
+			RetirePreSkinDescriptorHeap(entry.dsvHeap);
 		entry.dsvHeap = nullptr;
 	}
 	entry.rtvCpu = {};
@@ -1263,10 +1304,29 @@ bool DX12HasNamedCopyDescVariants(const std::wstring &name)
 	return hasAny;
 }
 
+ID3D12Resource *DX12GetNamedActiveTextureResource(const std::wstring &name)
+{
+	if (name.empty())
+		return nullptr;
+	ID3D12Resource *active = nullptr;
+	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+	const auto it = gLoadedResources.find(name);
+	if (it != gLoadedResources.end()) {
+		active = it->second.drawSrvTextureResource;
+		if (!active && it->second.primaryTextureView)
+			active = it->second.primaryTextureView->resource.Get();
+	}
+	ReleaseSRWLockShared(&gModLock);
+	return active;
+}
+
 bool DX12ReplayCopyDescFromCallerRt0(
 	ID3D12Device *device, ID3D12GraphicsCommandList *list,
-	const DX12SimulateContext &runtime, const std::wstring &name, UINT64 generation)
+	const DX12SimulateContext &runtime, const std::wstring &name, UINT64 generation,
+	ID3D12Resource **outActivatedResource)
 {
+	if (outActivatedResource)
+		*outActivatedResource = nullptr;
 	if (!device || !list || name.empty())
 		return false;
 	const auto meta = runtime.callerOutputs.Metadata();
@@ -1323,6 +1383,8 @@ bool DX12ReplayCopyDescFromCallerRt0(
 		ReleaseSRWLockExclusive(&gModLock);
 	}
 	if (activatedView && activatedView->resource) {
+		if (outActivatedResource)
+			*outActivatedResource = activatedView->resource.Get();
 		DX12BumpResourceContentGeneration(activatedView->resource.Get());
 		auto *mutState = const_cast<DX12SimulateContext *>(&runtime);
 		DX12RetainRecordedPipelineObject(list, mutState, activatedView->resource.Get());
@@ -1631,8 +1693,10 @@ DX12LoadedResource *DX12DdsTextureLoadUtils::EnsureResidentTexture(ID3D12Device 
 	if (view && record)
 		*view = record->primaryTextureView;
 	ReleaseSRWLockExclusive(&gModLock);
-	if (staged.drawSrvTextureResource)
+	if (staged.drawSrvTextureResource) {
+		staged.evictableFileTexture = true; // Never published; avoid bumping gDynamicRtPayloadVersion.
 		ReleaseLoadedResourceObjects(&staged);
+	}
 	return record;
 }
 
@@ -2145,12 +2209,31 @@ bool DX12DrawTextureCaptureUtils::Save(const std::wstring &name, const std::shar
 			}
 		}
 		if (!targetVar) {
+			// Deduplicate concurrent creations of the exact same descriptor spec so
+			// copyDescVariants never holds two entries matching the same RT spec.
+			for (auto &v : entry.copyDescVariants) {
+				if (CopyDescVariantMatches(v, pinned->device, physical, view)) {
+					gDynamicRtPayloadVersion.fetch_add(1, std::memory_order_release);
+					ReleaseCopyDescVariantObjects(v);
+					v.primaryTextureView = pinned;
+					v.lastUsedPresent = savePresent;
+					targetVar = &v;
+					break;
+				}
+			}
+		}
+		if (!targetVar) {
 			if (entry.copyDescVariants.size() >= DX12LoadedResource::kMaxCopyDescVariants) {
-				size_t oldestIdx = 0;
-				for (size_t i = 1; i < entry.copyDescVariants.size(); ++i) {
-					if (entry.copyDescVariants[i].lastUsedPresent < entry.copyDescVariants[oldestIdx].lastUsedPresent)
+				size_t oldestIdx = SIZE_MAX;
+				for (size_t i = 0; i < entry.copyDescVariants.size(); ++i) {
+					if (entry.copyDescVariants[i].primaryTextureView == entry.primaryTextureView)
+						continue;
+					if (oldestIdx == SIZE_MAX ||
+						entry.copyDescVariants[i].lastUsedPresent < entry.copyDescVariants[oldestIdx].lastUsedPresent)
 						oldestIdx = i;
 				}
+				if (oldestIdx == SIZE_MAX)
+					oldestIdx = 0;
 				gDynamicRtPayloadVersion.fetch_add(1, std::memory_order_release);
 				ReleaseCopyDescVariantObjects(entry.copyDescVariants[oldestIdx]);
 				entry.copyDescVariants.erase(entry.copyDescVariants.begin() + static_cast<std::ptrdiff_t>(oldestIdx));
@@ -2809,36 +2892,37 @@ void DX12ModScheduleActiveNamespacePreload(
 	if (gNamespacePreloadShuttingDown.load(std::memory_order_acquire) ||
 		IsNamespacePreloadProcessTerminating())
 		return;
-	if (gPreSkinNamespacePreloadQueued[static_cast<size_t>(nsIndex)].exchange(1, std::memory_order_acq_rel) != 0)
-		return;
 	if (!HasVramHeadroomForNamespacePreload(74))
+		return;
+	if (gPreSkinNamespacePreloadQueued[static_cast<size_t>(nsIndex)].exchange(1, std::memory_order_acq_rel) != 0)
 		return;
 
 	auto *rawDevice = static_cast<ID3D12Device *>(DX12Wrapper::Unwrap(device));
 	if (!rawDevice)
 		rawDevice = device;
 
-	PTP_WORK workToSubmit = nullptr;
+	bool queued = false;
 	{
 		std::lock_guard lock(gNamespacePreloadMutex);
-		if (gNamespacePreloadShuttingDown.load(std::memory_order_relaxed))
-			return;
-		if (!gNamespacePreloadWork) {
-			gNamespacePreloadWork = CreateThreadpoolWork(ActiveNamespacePreloadWorkCallback, nullptr, nullptr);
+		if (!gNamespacePreloadShuttingDown.load(std::memory_order_relaxed)) {
 			if (!gNamespacePreloadWork)
-				return;
-		}
-		if (gNamespacePreloadQueue.size() < 16) {
-			ActiveNamespacePreloadJob job;
-			job.device = rawDevice;
-			job.iniNamespace = iniNamespace;
-			job.generation = generation;
-			gNamespacePreloadQueue.push_back(std::move(job));
-			workToSubmit = gNamespacePreloadWork;
+				gNamespacePreloadWork = CreateThreadpoolWork(ActiveNamespacePreloadWorkCallback, nullptr, nullptr);
+			if (gNamespacePreloadWork && gNamespacePreloadQueue.size() < 16) {
+				ActiveNamespacePreloadJob job;
+				job.device = rawDevice;
+				job.iniNamespace = iniNamespace;
+				job.generation = generation;
+				gNamespacePreloadQueue.push_back(std::move(job));
+				// Submit while holding gNamespacePreloadMutex so concurrent
+				// DX12ShutdownActiveNamespacePreload cannot close gNamespacePreloadWork
+				// before SubmitThreadpoolWork observes it.
+				SubmitThreadpoolWork(gNamespacePreloadWork);
+				queued = true;
+			}
 		}
 	}
-	if (workToSubmit)
-		SubmitThreadpoolWork(workToSubmit);
+	if (!queued)
+		gPreSkinNamespacePreloadQueued[static_cast<size_t>(nsIndex)].store(0, std::memory_order_release);
 }
 
 void DX12ShutdownActiveNamespacePreload()
@@ -2852,17 +2936,17 @@ void DX12ShutdownActiveNamespacePreload()
 		work = std::exchange(gNamespacePreloadWork, nullptr);
 	}
 	dropped.clear();
-	if (work) {
-		if (!IsNamespacePreloadProcessTerminating())
-			WaitForThreadpoolWorkCallbacks(work, TRUE);
+	if (work && !IsNamespacePreloadProcessTerminating()) {
+		WaitForThreadpoolWorkCallbacks(work, TRUE);
 		CloseThreadpoolWork(work);
 	}
-	gNamespacePreloadShuttingDown.store(false, std::memory_order_release);
 }
 
 #ifdef PROJECTBUNNY_DX12_AUDIT
 void DX12SetAuditActiveNamespacePreloadEnabled(bool enabled)
 {
+	if (enabled)
+		gNamespacePreloadShuttingDown.store(false, std::memory_order_release);
 	gAuditNamespacePreloadEnabled.store(enabled, std::memory_order_release);
 	if (!enabled)
 		ClearPendingNamespacePreloadQueue();
@@ -3180,7 +3264,7 @@ void RetireExpiredLoadedResources()
 				}
 			}
 		}
-		const auto pressure = gVramPressureCache.Read(CurrentVramEvictTickMs());
+		const auto pressure = gVramPressureCache.Read(currentTickMs);
 		underPressure = pressure.bytesToFree != 0;
 		if (TryAcquireSRWLockExclusive(&gModLock)) {
 			const UINT64 lastBudget = gVramDiagLastBudgetBytes.load(std::memory_order_relaxed);

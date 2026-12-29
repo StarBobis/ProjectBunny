@@ -50,6 +50,20 @@ void write_bytes(const fs::path& path, const std::string& bytes)
     check(out.good(), "flush bytes to file");
 }
 
+struct ScopedModuleHandle {
+    HMODULE mod = nullptr;
+    explicit ScopedModuleHandle(HMODULE h) : mod(h) {}
+    ScopedModuleHandle(const ScopedModuleHandle&) = delete;
+    ScopedModuleHandle& operator=(const ScopedModuleHandle&) = delete;
+    ~ScopedModuleHandle()
+    {
+        if (mod) {
+            FreeLibrary(mod);
+        }
+    }
+    HMODULE get() const { return mod; }
+};
+
 struct ScopedTestDir {
     fs::path dir;
     ScopedTestDir()
@@ -280,9 +294,9 @@ void test_dx11_extended_interop_and_swapchain_getdevice()
 
     wchar_t sysDir[MAX_PATH] = {};
     check(GetSystemDirectoryW(sysDir, MAX_PATH) != 0, "GetSystemDirectoryW");
-    HMODULE d3d11Mod = LoadLibraryW((fs::path(sysDir) / L"d3d11.dll").c_str());
-    check(d3d11Mod != nullptr, "load system d3d11.dll");
-    auto createDevice = reinterpret_cast<decltype(&D3D11CreateDevice)>(GetProcAddress(d3d11Mod, "D3D11CreateDevice"));
+    ScopedModuleHandle d3d11Mod(LoadLibraryW((fs::path(sysDir) / L"d3d11.dll").c_str()));
+    check(d3d11Mod.get() != nullptr, "load system d3d11.dll");
+    auto createDevice = reinterpret_cast<decltype(&D3D11CreateDevice)>(GetProcAddress(d3d11Mod.get(), "D3D11CreateDevice"));
     check(createDevice != nullptr, "resolve D3D11CreateDevice");
 
     ComPtr<ID3D11Device> baseDev;
@@ -471,7 +485,13 @@ void test_dx11_extended_interop_and_swapchain_getdevice()
     dev3.Reset();
     wrappedCtx.Reset();
     wrappedDev.Reset();
-    FreeLibrary(d3d11Mod);
+    factory.Reset();
+    adapter.Reset();
+    dxgiDev.Reset();
+    nativeCtx1.Reset();
+    nativeDev1.Reset();
+    baseCtx.Reset();
+    baseDev.Reset();
 }
 
 void test_dx11_multi_device_iniparams_and_frame_commands()
@@ -479,10 +499,10 @@ void test_dx11_multi_device_iniparams_and_frame_commands()
     using Microsoft::WRL::ComPtr;
     wchar_t sysDir[MAX_PATH] = {};
     check(GetSystemDirectoryW(sysDir, MAX_PATH) != 0, "GetSystemDirectoryW for multi-device test");
-    HMODULE d3d11Mod = LoadLibraryW((fs::path(sysDir) / L"d3d11.dll").c_str());
-    check(d3d11Mod != nullptr, "load system d3d11.dll for multi-device test");
+    ScopedModuleHandle d3d11Mod(LoadLibraryW((fs::path(sysDir) / L"d3d11.dll").c_str()));
+    check(d3d11Mod.get() != nullptr, "load system d3d11.dll for multi-device test");
     auto createDevice = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(
-        GetProcAddress(d3d11Mod, "D3D11CreateDevice"));
+        GetProcAddress(d3d11Mod.get(), "D3D11CreateDevice"));
     check(createDevice != nullptr, "resolve D3D11CreateDevice for multi-device test");
 
     auto makeWarpPair = [&](ComPtr<ID3D11Device1>& outNativeDev, ComPtr<ID3D11DeviceContext1>& outNativeCtx,
@@ -596,7 +616,10 @@ void test_dx11_multi_device_iniparams_and_frame_commands()
     wrappedDevB.Reset();
     wrappedCtxA.Reset();
     wrappedDevA.Reset();
-    FreeLibrary(d3d11Mod);
+    nativeCtxB.Reset();
+    nativeDevB.Reset();
+    nativeCtxA.Reset();
+    nativeDevA.Reset();
 }
 
 void test_ssmt_settings_legacy_encodings_hardlink_and_equals_key(const fs::path& root)
@@ -705,10 +728,10 @@ void test_dx11_stale_swapchain_does_not_starve_f10_reload(const fs::path& root)
 
     wchar_t sysDir[MAX_PATH] = {};
     check(GetSystemDirectoryW(sysDir, MAX_PATH) != 0, "GetSystemDirectoryW for swapchain test");
-    HMODULE d3d11Mod = LoadLibraryW((fs::path(sysDir) / L"d3d11.dll").c_str());
-    check(d3d11Mod != nullptr, "load system d3d11.dll for swapchain test");
+    ScopedModuleHandle d3d11Mod(LoadLibraryW((fs::path(sysDir) / L"d3d11.dll").c_str()));
+    check(d3d11Mod.get() != nullptr, "load system d3d11.dll for swapchain test");
     auto createDevice = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(
-        GetProcAddress(d3d11Mod, "D3D11CreateDevice"));
+        GetProcAddress(d3d11Mod.get(), "D3D11CreateDevice"));
     check(createDevice != nullptr, "resolve D3D11CreateDevice for swapchain test");
 
     struct WarpSwapChainFixture {
@@ -828,7 +851,6 @@ void test_dx11_stale_swapchain_does_not_starve_f10_reload(const fs::path& root)
 
     G->frame_no = prevFrameNo;
     G->suppress_overlay = prevSuppress;
-    FreeLibrary(d3d11Mod);
 }
 
 void test_dx11_foreign_bin_cache_discarded_and_hlsl_compiled()
@@ -935,10 +957,10 @@ void test_dx11_foreign_bin_cache_discarded_and_hlsl_compiled()
 
     wchar_t sysDir[MAX_PATH] = {};
     check(GetSystemDirectoryW(sysDir, MAX_PATH) != 0, "GetSystemDirectoryW for shader substantiate test");
-    HMODULE d3d11Mod = LoadLibraryW((fs::path(sysDir) / L"d3d11.dll").c_str());
-    check(d3d11Mod != nullptr, "load system d3d11.dll for shader substantiate test");
+    ScopedModuleHandle d3d11Mod(LoadLibraryW((fs::path(sysDir) / L"d3d11.dll").c_str()));
+    check(d3d11Mod.get() != nullptr, "load system d3d11.dll for shader substantiate test");
     auto createDevice = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(
-        GetProcAddress(d3d11Mod, "D3D11CreateDevice"));
+        GetProcAddress(d3d11Mod.get(), "D3D11CreateDevice"));
     ComPtr<ID3D11Device> rawDev;
     ComPtr<ID3D11DeviceContext> rawCtx;
     check(createDevice && SUCCEEDED(createDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
@@ -974,7 +996,6 @@ void test_dx11_foreign_bin_cache_discarded_and_hlsl_compiled()
 
     rawCtx.Reset();
     rawDev.Reset();
-    FreeLibrary(d3d11Mod);
 }
 
 } // namespace

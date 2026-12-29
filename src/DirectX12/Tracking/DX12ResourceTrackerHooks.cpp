@@ -328,6 +328,8 @@ static __forceinline bool NeedsNativeCbvTracking(uint64_t gates)
 		return true;
 	if ((gates & DX12StageGates::Bit(DX12StageGates::Gate::DescriptorMirror)) == 0)
 		return true;
+	if (DX12Mcp::Tracing.load(std::memory_order_relaxed))
+		return true;
 	constexpr UINT64 kCbvWorkMask =
 		DX12HotPathState::FLAG_STORE_CBV |
 		DX12HotPathState::FLAG_HUNT_ENABLED |

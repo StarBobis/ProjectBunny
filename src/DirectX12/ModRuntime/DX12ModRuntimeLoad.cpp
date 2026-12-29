@@ -5551,7 +5551,8 @@ bool DX12ModRuntimeLoad(
 					for (size_t pos = 0; (pos = rawLower.find(L"cb", pos)) != rawLower.npos; pos += 2) {
 						const bool boundaryBefore = (pos == 0) ||
 							(!iswalnum(rawLower[pos - 1]) && rawLower[pos - 1] != L'_');
-						if (boundaryBefore && pos + 2 < rawLower.size() && iswdigit(rawLower[pos + 2]))
+						if (boundaryBefore && pos + 2 < rawLower.size() &&
+							(iswdigit(rawLower[pos + 2]) || rawLower[pos + 2] == L'['))
 							return true;
 					}
 					return false;

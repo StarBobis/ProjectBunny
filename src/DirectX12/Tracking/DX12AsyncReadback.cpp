@@ -832,37 +832,9 @@ void DX12ReadbackRecordTextureCopy(ID3D12GraphicsCommandList *list, ID3D12Resour
 		D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
 		D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
 		D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-	const bool isNonUiNormalOrHdrFormat = [](DXGI_FORMAT fmt) noexcept -> bool {
-		switch (fmt) {
-		case DXGI_FORMAT_BC4_TYPELESS:
-		case DXGI_FORMAT_BC4_UNORM:
-		case DXGI_FORMAT_BC4_SNORM:
-		case DXGI_FORMAT_BC5_TYPELESS:
-		case DXGI_FORMAT_BC5_UNORM:
-		case DXGI_FORMAT_BC5_SNORM:
-		case DXGI_FORMAT_BC6H_TYPELESS:
-		case DXGI_FORMAT_BC6H_UF16:
-		case DXGI_FORMAT_BC6H_SF16:
-		case DXGI_FORMAT_R16G16B16A16_FLOAT:
-		case DXGI_FORMAT_R32G32B32A32_FLOAT:
-		case DXGI_FORMAT_R32G32B32_FLOAT:
-		case DXGI_FORMAT_R32G32_FLOAT:
-		case DXGI_FORMAT_R32_FLOAT:
-		case DXGI_FORMAT_R16G16_FLOAT:
-		case DXGI_FORMAT_R16_FLOAT:
-		case DXGI_FORMAT_R11G11B10_FLOAT:
-		case DXGI_FORMAT_R9G9B9E5_SHAREDEXP:
-			return true;
-		default:
-			return false;
-		}
-	}(desc.Format);
 	const bool isStaticTextureAsset =
-		desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
-		desc.DepthOrArraySize == 1 &&
 		(desc.Flags & kDynamicGpuWriteFlags) == 0 &&
-		!isNonUiNormalOrHdrFormat &&
-		desc.Width <= 4096 && desc.Height <= 4096;
+		desc.Width <= 8192 && desc.Height <= 8192;
 	const bool isEligibleStrip2dAsset = isStaticTextureAsset;
 	// Auto-gate eager texture readback: unfiltered consumers (capture/hunt/FA/dump,
 	// deny_cpu_read/expand_region_copy, filter_index hash, skin probe, shader

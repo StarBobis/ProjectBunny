@@ -2347,7 +2347,8 @@ struct IndependentDrawCacheEntry
 	std::vector<DX12CommandListExecutor::IndependentCacheDeps::ShaderConstantWrite> writtenShaderConstants;
 	std::vector<Bunny::DX12ResourceAliasStore::AliasReadEntry> readGlobalAliases;
 	std::vector<Bunny::DX12ResourceAliasStore::AliasWriteEntry> writtenGlobalAliases;
-	std::vector<std::wstring> copyDescRt0Targets;
+	std::vector<DX12CommandListExecutor::IndependentCacheDeps::CopyDescRt0Target> copyDescRt0Targets;
+	std::vector<DX12CommandListExecutor::IndependentCacheDeps::NamedDynamicResourceCheck> readNamedDynamicResources;
 	std::vector<CachedSrvPropCheck> readSrvProps;
 	std::vector<CachedResourcePropCheck> readResourceProps;
 	std::vector<TrackedRt0SizedResource> trackedRt0SizedResources;
@@ -3077,6 +3078,14 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 					}
 				}
 			}
+			if (valid && !entry.readNamedDynamicResources.empty()) {
+				for (const auto &chk : entry.readNamedDynamicResources) {
+					if (DX12GetNamedActiveTextureResource(chk.name) != chk.expectedResource) {
+						valid = false;
+						break;
+					}
+				}
+			}
 			if (valid && entry.outputMatchesRt0 && entry.templateReplacement.outputOverride &&
 				entry.templateReplacement.outputOverride->rtResources[0]) {
 				if (entry.outputRt0Width != cacheKey.rt0Width || entry.outputRt0Height != cacheKey.rt0Height)
@@ -3185,8 +3194,11 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 					ID3D12Device *dev = ensureDevice();
 					if (!dev)
 						return false;
-					for (const auto &targetName : entry.copyDescRt0Targets) {
-						if (!DX12ReplayCopyDescFromCallerRt0(dev, list, runtime, targetName, generation))
+					for (const auto &target : entry.copyDescRt0Targets) {
+						ID3D12Resource *activatedRes = nullptr;
+						if (!DX12ReplayCopyDescFromCallerRt0(
+								dev, list, runtime, target.name, generation, &activatedRes) ||
+							(target.expectedResource && activatedRes != target.expectedResource))
 							return false;
 					}
 					return true;
@@ -3413,6 +3425,7 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 			entry.readGlobalAliases = std::move(aliasObserver.observer.reads);
 			entry.writtenGlobalAliases = std::move(aliasObserver.observer.writes);
 			entry.copyDescRt0Targets = deps.copyDescRt0Targets;
+			entry.readNamedDynamicResources = deps.readNamedDynamicResources;
 			entry.readSrvProps.reserve(deps.readSrvProps.size());
 			const auto rootSig = (!deps.readSrvProps.empty() && runtime.graphicsRootSignature)
 				? DX12GetRootSignatureSummaryShared(runtime.graphicsRootSignature)

@@ -738,7 +738,8 @@ void exercise_f113_swap_chain(unsigned scenarios)
             actual.BufferDesc.Width == 64 && actual.BufferDesc.Height == 64,
             "F113: normal GetDesc is unchanged");
         trace.phase("GetDesc done");
-        wrapper.Reset();
+        buffer.Reset();
+        require_batch(wrapper.Reset() == 0, "F113: normal wrapper releases to refcount 0");
         trace.phase("wrapper released");
     }
 
@@ -862,7 +863,8 @@ void exercise_f113_swap_chain(unsigned scenarios)
         require_batch(G->SCREEN_UPSCALING == 0,
             "F113: invalid upscaling mode falls back to the plain chain");
         trace.phase("GetDesc done");
-        wrapper.Reset();
+        buffer.Reset();
+        require_batch(wrapper.Reset() == 0, "F113: invalid-mode wrapper releases to refcount 0");
         trace.phase("wrapper released");
     }
 
@@ -906,7 +908,8 @@ void exercise_f113_swap_chain(unsigned scenarios)
         require_batch(G->SCREEN_UPSCALING == 0,
             "F113: CreateSwapChain failure falls back to the plain chain without an AV");
         trace.phase("GetDesc done");
-        wrapper.Reset();
+        buffer.Reset();
+        require_batch(wrapper.Reset() == 0, "F113: CreateSwapChain-failure wrapper releases to refcount 0");
         trace.phase("wrapper released");
     }
 }

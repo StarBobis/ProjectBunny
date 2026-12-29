@@ -1155,6 +1155,28 @@ struct DescriptorHeapRecord
 		return found;
 	}
 
+	bool HasAnyNativeCbvBitInRange(UINT startSlot, UINT count) const
+	{
+		const auto *bytes = nativeTex2DSrvBits.load(std::memory_order_acquire);
+		if (!bytes || !count || startSlot >= desc.NumDescriptors)
+			return false;
+		const UINT byteCount = nativeTex2DSrvByteCount.load(std::memory_order_relaxed);
+		if (startSlot >= byteCount)
+			return false;
+		UINT clampedCount = (count > desc.NumDescriptors - startSlot)
+			? (desc.NumDescriptors - startSlot)
+			: count;
+		const UINT maxAvail = byteCount - startSlot;
+		if (clampedCount > maxAvail)
+			clampedCount = maxAvail;
+		if (clampedCount == 1u)
+			return bytes[startSlot].load(std::memory_order_acquire) == kNativeSlotCbv;
+		const bool found = std::memchr(bytes + startSlot, kNativeSlotCbv, clampedCount) != nullptr;
+		if (found)
+			std::atomic_thread_fence(std::memory_order_acquire);
+		return found;
+	}
+
 	bool HasAnyNativeSlotInRange(UINT startSlot, UINT count, bool includeCbv) const
 	{
 		if (!includeCbv)

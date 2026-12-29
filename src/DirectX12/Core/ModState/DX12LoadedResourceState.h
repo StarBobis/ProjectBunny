@@ -149,6 +149,7 @@ inline auto gLoadedResourceReadOwner = std::make_shared<DX12LoadedResourceMap>()
 // rather than depending on where it happens to be spliced into a larger header.
 void ReleaseLoadedResourceObjects(DX12LoadedResource *resource);
 bool DX12HasNamedCopyDescVariants(const std::wstring &name);
+ID3D12Resource *DX12GetNamedActiveTextureResource(const std::wstring &name);
 
 
 inline volatile LONG gActiveLoadedResourceSnapshots = 0;

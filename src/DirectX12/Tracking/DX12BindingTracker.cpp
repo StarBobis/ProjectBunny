@@ -1319,6 +1319,8 @@ public:
 							if (!DX12DescriptorHeapShadowUtils::ResolveHeapSlotFastRaw(
 									tlsCpuHandles[0], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, &rawBase) ||
 								!rawBase.heap ||
+								!rawBase.heap->stateLocks ||
+								!rawBase.heap->stateLocks->IsActive() ||
 								!rawBase.heap->hasNativeTexture2DSrvs.load(std::memory_order_acquire))
 								continue;
 							const UINT rangeSlots = static_cast<UINT>(tlsCpuHandles.size());
@@ -1326,7 +1328,7 @@ public:
 								!rawBase.heap->HasAnyNativeTex2DSrvBitInRange(rawBase.slot, rangeSlots))
 								continue;
 							if (tryNativeCbv &&
-								!rawBase.heap->HasAnyNativeSlotInRange(rawBase.slot, rangeSlots, true))
+								!rawBase.heap->HasAnyNativeCbvBitInRange(rawBase.slot, rangeSlots))
 								continue;
 							for (UINT offset = 0; offset < rangeSlots; ++offset) {
 								const UINT slotIdx = rawBase.slot + offset;
@@ -4277,7 +4279,8 @@ bool DX12BindingTracker::GetCurrentComputeAll(
 		tlsComputeAllQueryCache.computeTableHash == tableHash &&
 		tlsComputeAllQueryCache.bindingQuerySerial == bindingQuerySerial &&
 		tlsComputeAllQueryCache.cbvSrvUavHeap == cbvSrvUavHeap &&
-		tlsComputeAllQueryCache.cbvSrvUavHeapVersion == cbvSrvUavHeapVersion) {
+		tlsComputeAllQueryCache.cbvSrvUavHeapVersion == cbvSrvUavHeapVersion &&
+		(!constants || tlsComputeAllQueryCache.constantsValid)) {
 		if (uavs) *uavs = tlsComputeAllQueryCache.uavs;
 		if (srvs) *srvs = tlsComputeAllQueryCache.srvs;
 		if (cbvs) *cbvs = tlsComputeAllQueryCache.cbvs;
@@ -4297,9 +4300,11 @@ bool DX12BindingTracker::GetCurrentComputeAll(
 	std::vector<DX12CurrentComputeUavBinding> cachedSrvs;
 	std::vector<DX12CurrentComputeUavBinding> cachedCbvs;
 	std::vector<DX12CurrentRootConstants> cachedConstants;
+	const bool captureConstants = constants != nullptr || !preferRuntimeSnapshot;
 	DX12_PROF_STAGE_BEGIN(BindCollect);
 	const bool foundAny = DX12BindingTrackerQueryCacheUtils::CollectComputeAll(
-		snapshot, &cachedUavs, &cachedSrvs, &cachedCbvs, &cachedConstants);
+		snapshot, &cachedUavs, &cachedSrvs, &cachedCbvs,
+		captureConstants ? &cachedConstants : nullptr);
 	DX12_PROF_STAGE_END(BindCollect);
 	const UINT64 cbvSrvUavHeapVersionAfter = DX12GetDescriptorHeapVersion(
 		snapshot.cbvSrvUavHeap);
@@ -4312,9 +4317,11 @@ bool DX12BindingTracker::GetCurrentComputeAll(
 		tlsComputeAllQueryCache.uavs = cachedUavs;
 		tlsComputeAllQueryCache.srvs = cachedSrvs;
 		tlsComputeAllQueryCache.cbvs = cachedCbvs;
-		tlsComputeAllQueryCache.constants = cachedConstants;
+		tlsComputeAllQueryCache.constants = captureConstants ? cachedConstants : std::vector<DX12CurrentRootConstants>{};
+		tlsComputeAllQueryCache.constantsValid = captureConstants;
 	} else {
 		tlsComputeAllQueryCache.commandList = nullptr;
+		tlsComputeAllQueryCache.constantsValid = false;
 	}
 	if (uavs) *uavs = cachedUavs;
 	if (srvs) *srvs = cachedSrvs;

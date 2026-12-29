@@ -1008,6 +1008,14 @@ public:
 			unsigned offset = 0;
 			float value = 0.0f;
 		};
+		struct CopyDescRt0Target {
+			std::wstring name;
+			ID3D12Resource *expectedResource = nullptr;
+		};
+		struct NamedDynamicResourceCheck {
+			std::wstring name;
+			ID3D12Resource *expectedResource = nullptr;
+		};
 		std::vector<GlobalEntry> readGlobals;
 		std::vector<GlobalEntry> writtenGlobals;
 		std::vector<size_t> writtenTimeGlobalSlots;
@@ -1018,7 +1026,8 @@ public:
 		std::vector<ShaderConstantWrite> writtenShaderConstants;
 		std::vector<SrvPropRead> readSrvProps;
 		std::vector<ResourcePropRead> readResourceProps;
-		std::vector<std::wstring> copyDescRt0Targets;
+		std::vector<CopyDescRt0Target> copyDescRt0Targets;
+		std::vector<NamedDynamicResourceCheck> readNamedDynamicResources;
 		std::uint64_t fastRevision = 0;
 		bool readOutputMetadata = false;
 		bool blocked = false;
@@ -1028,12 +1037,45 @@ public:
 		bool HasCopyDescRt0Write(std::wstring_view scopedName) const
 		{
 			for (const auto &t : copyDescRt0Targets) {
-				if (MigotoCommandVmUtils::EqualsAsciiI(t, scopedName))
+				if (MigotoCommandVmUtils::EqualsAsciiI(t.name, scopedName))
 					return true;
 			}
 			return false;
 		}
+
+		void RecordCopyDescRt0Write(const std::wstring &scopedName, ID3D12Resource *expectedResource)
+		{
+			for (auto &t : copyDescRt0Targets) {
+				if (MigotoCommandVmUtils::EqualsAsciiI(t.name, scopedName)) {
+					t.expectedResource = expectedResource;
+					return;
+				}
+			}
+			copyDescRt0Targets.push_back({ scopedName, expectedResource });
+		}
 	};
+
+	void RecordNamedDynamicResourceRead(const std::wstring &resolvedName, ID3D12Resource *res)
+	{
+		if (!mRecordIndependentCacheDeps || mIndependentCacheDeps.blocked || resolvedName.empty() || !res)
+			return;
+		if (mIndependentCacheDeps.HasCopyDescRt0Write(resolvedName))
+			return;
+		if (!DX12HasNamedCopyDescVariants(resolvedName))
+			return;
+		for (const auto &existing : mIndependentCacheDeps.readNamedDynamicResources) {
+			if (MigotoCommandVmUtils::EqualsAsciiI(existing.name, resolvedName)) {
+				if (existing.expectedResource != res)
+					BlockIndependentCache(__LINE__, resolvedName);
+				return;
+			}
+		}
+		if (mIndependentCacheDeps.readNamedDynamicResources.size() >= 16) {
+			BlockIndependentCache(__LINE__, resolvedName);
+			return;
+		}
+		mIndependentCacheDeps.readNamedDynamicResources.push_back({ resolvedName, res });
+	}
 
 	void EnableIndependentCacheDepRecording()
 	{
@@ -6969,6 +7011,8 @@ public:
 			D3D12_RESOURCE_STATES restoreState = DX12ModTextureReadState;
 			if (!MigotoIniCommandListUtils::EqualsI(stripped, L"null") &&
 				DX12EnsureNamedRenderTargetView(mDevice, stripped, res, rtv, heap, restoreState, true)) {
+				if (mRecordIndependentCacheDeps && !mIndependentCacheDeps.blocked)
+					RecordNamedDynamicResourceRead(gResourceAliases.Resolve(stripped), res.Get());
 				auto op = std::make_shared<DX12ModIaReplacement::DrawCall::ClearRenderTargetOp>();
 				op->resource = std::move(res);
 				op->rtv = rtv;
@@ -7157,9 +7201,13 @@ public:
 				texSrc->target.kind == Bunny::CommandListTargetKind::RenderTarget &&
 				texSrc->target.slot == 0 && !texSrc->target.IsDynamicSlot() &&
 				!IsDrawLocalAliasResource(Bunny::IniDocumentText::ToLower(action.resource))) {
-				if (TryAssignTexture(action, admission) && DX12HasNamedCopyDescVariants(action.resource)) {
-					if (!mIndependentCacheDeps.HasCopyDescRt0Write(action.resource))
-						mIndependentCacheDeps.copyDescRt0Targets.push_back(action.resource);
+				if (TryAssignTexture(action, admission)) {
+					if (ID3D12Resource *activeRes = DX12GetNamedActiveTextureResource(action.resource);
+						activeRes && DX12HasNamedCopyDescVariants(action.resource)) {
+						mIndependentCacheDeps.RecordCopyDescRt0Write(action.resource, activeRes);
+					} else {
+						BlockIndependentCache(__LINE__, action.resource + L"=" + action.value);
+					}
 					return;
 				}
 			}
@@ -7827,8 +7875,11 @@ public:
 			target.stage = Bunny::CommandListShaderStage::Pixel;
 			target.slot = slot;
 			bool boundBuffer = false;
+			std::wstring globalResolvedName;
 			if (!caller || !ReadGraphicsTexture(target, view)) {
-				const std::wstring globalResolved = gResourceAliases.HasAny() ? gResourceAliases.Resolve(resolvedName) : resolvedName;
+				const std::wstring globalResolved = (mRecordIndependentCacheDeps || gResourceAliases.HasAny())
+					? gResourceAliases.Resolve(resolvedName) : resolvedName;
+				globalResolvedName = globalResolved;
 				if (!mSavedCallerSrvSlots.empty())
 					MaterializeSavedCallerSrvSlot(MigotoCommandVmUtils::ToLowerFast(globalResolved));
 				const auto namedRes = DX12DrawTextureCaptureUtils::ReadNamedView(
@@ -7845,6 +7896,8 @@ public:
 			if (boundBuffer)
 				return;
 			if (view) {
+				if (view->isCopyDescTexture && view->resource && !globalResolvedName.empty())
+					RecordNamedDynamicResourceRead(globalResolvedName, view->resource.Get());
 				setSlotName(bufferSrvSlots, slot, L"null", false);
 				if (existing != textureSlots.end())
 					existing->second = view;
@@ -10437,8 +10490,11 @@ public:
 		}
 		if (!mDevice)
 			return;
-		if (noViewCache && !stripped.empty())
+		if (noViewCache && !stripped.empty()) {
+			if (mRecordIndependentCacheDeps)
+				BlockIndependentCache(__LINE__, stripped);
 			DX12InvalidateLoadedResourceViews(stripped);
+		}
 		Microsoft::WRL::ComPtr<ID3D12Resource> res;
 		D3D12_CPU_DESCRIPTOR_HANDLE rtv{};
 		Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
@@ -10453,6 +10509,8 @@ public:
 			}
 			return;
 		}
+		if (mRecordIndependentCacheDeps && !mIndependentCacheDeps.blocked)
+			RecordNamedDynamicResourceRead(gResourceAliases.Resolve(stripped), res.Get());
 		mUnbindRenderTargets = false;
 		mNullOutputMask &= ~(1u << slot);
 		mOutputOverride.rtMask |= (1u << slot);
@@ -10556,8 +10614,11 @@ public:
 		}
 		if (!mDevice)
 			return;
-		if (noViewCache && !stripped.empty())
+		if (noViewCache && !stripped.empty()) {
+			if (mRecordIndependentCacheDeps)
+				BlockIndependentCache(__LINE__, stripped);
 			DX12InvalidateLoadedResourceViews(stripped);
+		}
 		Microsoft::WRL::ComPtr<ID3D12Resource> res;
 		D3D12_CPU_DESCRIPTOR_HANDLE dsv{};
 		Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
@@ -10572,6 +10633,8 @@ public:
 			}
 			return;
 		}
+		if (mRecordIndependentCacheDeps && !mIndependentCacheDeps.blocked)
+			RecordNamedDynamicResourceRead(gResourceAliases.Resolve(stripped), res.Get());
 		mUnbindRenderTargets = false;
 		mNullOutputMask &= ~(1u << 8);
 		mOutputOverride.hasDepth = true;

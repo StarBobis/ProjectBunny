@@ -96,7 +96,7 @@ data = 01 00 00 00 02 00 00 00
 
 DDS 默认采用文件格式。对同时提供线性和 sRGB 视图的格式，例如 RGBA8、BGRA8、BC1 和 BC7，可以用 `color_space` 覆盖。R32_UINT 等只有一种取样方式的格式保留原类型。对宽高超过 4096 像素且包含多级 mip 链的非数组 `Texture2D` DDS 文件（例如 8K 贴图），加载器会自动跳过超出 4096 像素的顶部 mip 级以显著降低显存占用；单级无 mip 链或数组/3D 纹理保持原尺寸加载。
 
-此外，DX12 运行时会按挂钟空闲时长与显存压力对可回收的静态文件纹理及辅助 GPU 缓存池执行自动显存 LRU 回收（常态下空闲满 5 分钟自动淘汰，避免战斗切换角色期间频繁卸载重传；软上限按当前适配器 DXGI 显存预算的 35% 动态计算并钳位在 2.5 GiB–5.5 GiB 之间；超出软上限或显存占用达到 78% 时缩短至空闲 1200 帧且满 20 秒后触发淘汰，仅当显存占用达到 86% 紧急阈值时才启用 300 帧快速淘汰，同时保护仍被静态替换描述符或活跃 `<captured>` 别名引用的资源；被淘汰的文件纹理在下次绑定时自动按需重新加载）。
+此外，DX12 运行时会按三档显存水位与挂钟空闲时长对可回收的静态文件纹理及辅助 GPU 缓存池执行自动显存 LRU 回收：软上限按当前适配器 DXGI 显存预算的 45% 动态计算并钳位在 2.5 GiB–6.5 GiB 之间；显存占用低于 70%（充裕档）时常态保留 20 分钟、超出软上限部分在空闲满 3600 帧且 5 分钟后温和回收；70%–78%（中度档）或预算未知时对超软上限部分按 3600 帧且 60 秒回收；达到 78% 时按 1200 帧且 20 秒回收至水位线以下；仅达到 86% 紧急阈值时启用 300 帧快速淘汰，同时保护仍被静态替换描述符或活跃 `<captured>` 别名引用的资源；被淘汰的文件纹理在下次绑定时自动按需重新加载。
 
 PNG 默认读取 sRGB 标记或值为 45455 的 gAMA 块。其他 WIC 图像读取 Windows 提供的颜色空间元数据。缺少可识别标记时使用线性取样。在 `[System]` 中启用 `force_detect_color_space = 1` 后，加载器还会在第一个 IDAT 之前查找 PNG 的 sRGB 块。资源段显式填写的 `color_space` 优先。Alpha 始终按线性值读取。
 
@@ -254,7 +254,7 @@ cs-t7 = ResourceSlice
 
 资源赋值与管线槽绑定支持顺序无关的复制/绑定修饰选项：
 
-- **`copy_desc` / `copy_description`**：仅按源纹理或源缓冲的描述符创建全零新资源（不复制像素或字节），并叠加目标 `[Resource*]` 的 `width`/`height`/`depth`/`width_multiply`/`height_multiply`/`mips`/`array`/`format`/`msaa`/`msaa_quality`/`bind_flags`/`misc_flags` 覆写。例如 `ResourceHalfRt = copy_desc o0` 配合 `width_multiply = 0.5`、`height_multiply = 0.5`、`bind_flags = render_target shader_resource` 会创建半分辨率 RT 供离屏渲染。
+- **`copy_desc` / `copy_description`**：仅按源纹理或源缓冲的描述符创建全零新资源（不复制像素或字节），并叠加目标 `[Resource*]` 的 `width`/`height`/`depth`/`width_multiply`/`height_multiply`/`mips`/`array`/`format`/`msaa`/`msaa_quality`/`bind_flags`/`misc_flags` 覆写。例如 `ResourceHalfRt = copy_desc o0` 配合 `width_multiply = 0.5`、`height_multiply = 0.5`、`bind_flags = render_target shader_resource` 会创建半分辨率 RT 供离屏渲染；同一命名资源支持按 `(宽, 高, 格式, 采样数, 标志)` 缓存最多 6 个多分辨率 RT/DSV 变体池，在同帧高低分辨率通道间切换时零重建复用（显式置 `null` 或 `no_view_cache` 时释放全部变体）。
 - **`set_viewport`**：在绑定 `o0`–`o7`、`oD` 或图形 SRV 时（如 `o0 = ref ResourceHalfRt set_viewport`），同步将视口设为该纹理的 `(0, 0, width, height, 0, 1)`，绘制结束后自动恢复调用方原视口。
 - **`raw`**：以 `R32_TYPELESS` + `RAW` 标志（4 字节步长）建立 `ByteAddressBuffer` / `RWByteAddressBuffer` 视图，也可直接在 `[Resource*]` 上声明 `type = [RW]ByteAddressBuffer` 或 `misc_flags = buffer_allow_raw_views`。
 - **`no_view_cache`**：绑定或赋值前失效目标命名资源的已缓存 SRV/UAV/RTV/DSV 视图。

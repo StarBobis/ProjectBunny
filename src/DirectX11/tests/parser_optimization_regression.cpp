@@ -277,6 +277,7 @@ void early_draw_gate_tests()
 {
     const auto saved_params = G->iniParams;
     const int saved_reserved = G->iniParamsReserved;
+    dx11_slot_test::BatchDevice gpu;
     ParserFiles files;
     files.load("global $gate=1\nglobal $result=0\nglobal $after=0\n"
         "[Rendering]\ndraw_has_override_slots=ib vb[0:2] ps-t0\n"
@@ -295,7 +296,6 @@ void early_draw_gate_tests()
     check(G->draw_gate_early_reject && !G->profile_draw_gate,
         "draw gate: default on, opt-in detailed profiling");
 
-    dx11_slot_test::BatchDevice gpu;
     check(SUCCEEDED(gpu.device->CreateIniParamResources()) && G->iniParams.size() > 1,
         "draw gate: allocate IniParams through the normal device path");
     auto texture = dx11_slot_test::texture(gpu, 0xff33cc99);
@@ -356,6 +356,7 @@ void early_draw_gate_tests()
 
 void shader_regex_empty_link_tests()
 {
+    dx11_slot_test::BatchDevice gpu;
     ParserFiles files;
     files.load("global $dirty=0\nglobal $safe=1\nglobal $present=0\nglobal $sim=0\nglobal $runs=0\n"
         "[CommandListGuardedRegexFixture]\n"
@@ -382,7 +383,6 @@ void shader_regex_empty_link_tests()
     check(G->shader_regex_skip_empty_links && !G->profile_shader_regex_links,
         "shader regex link: enabled by default with diagnostics off");
 
-    dx11_slot_test::BatchDevice gpu;
     DrawCallInfo draw;
     draw.type = DrawCall::DrawIndexed;
     gpu.state.call_info = &draw;
@@ -441,6 +441,7 @@ void shader_regex_empty_link_tests()
 
 void empty_post_draw_link_tests()
 {
+    dx11_slot_test::BatchDevice gpu;
     ParserFiles files;
     files.load("global $post_fixture_enabled=1\nglobal $post_fixture_type=2\n"
         "global $post_fixture_saved=0\nglobal $post_fixture_matches=0\nglobal $post_fixture_effect=0\n"
@@ -470,7 +471,6 @@ void empty_post_draw_link_tests()
         "post draw: prove the phase-aware wrapper and reject an unrelated post effect");
     check(G->draw_gate_skip_empty_post && !G->profile_post_draw_entry, "post draw: enabled by default, diagnostics off");
 
-    dx11_slot_test::BatchDevice gpu;
     auto original = dx11_slot_test::texture(gpu, 0xff112233);
     auto changed = dx11_slot_test::texture(gpu, 0xffaabbcc);
     auto original_view = dx11_slot_test::srv(gpu, original.Get());

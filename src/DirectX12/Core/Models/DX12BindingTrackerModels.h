@@ -83,6 +83,7 @@ public:
 	std::vector<DX12CurrentComputeUavBinding> srvs;
 	std::vector<DX12CurrentComputeUavBinding> cbvs;
 	std::vector<DX12CurrentRootConstants> constants;
+	bool constantsValid = false;
 };
 
 // TLS cache for direct CommandListBindingState pointer lookup.
