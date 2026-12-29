@@ -285,6 +285,45 @@ Write-Host "===== Publishing $tag to $releaseRepoUrl =====" -ForegroundColor Cya
 # the version never requires touching this switch.
 $releaseBody = "ProjectBunny $tag - DirectX 11 + DirectX 12, Release x64."
 switch ($tag) {
+    'v1.3.54' {
+        $releaseBody = @'
+## DX12 多分辨率 `copy_desc` RT 池、RTV Clear/`copy_desc` 可缓存、4 路 IA 记忆化与运行时加固（PR #36）
+
+审核、修复并合并 PR #36（`@lsCoding666` 提交，整合 `@LEEziming2953` fork PR #6–#9，共 14 笔提交），显著降低战斗期多分辨率 RT 重建与绘制缓存失效开销，并补齐多处并发/内存与退出稳定性加固：
+
+### 1. DX12 多分辨率 `copy_desc` RT 池与热路径绘制优化（PR #36）
+- **每资源 6 槽多分辨率 `copy_desc` RT/DSV 池与可缓存回放（`DX12LoadedResources.cpp` / `DX12CommandListExecutor.h` / `DX12ShaderOverrideRuntime.cpp`）**：
+  - `[Resource*]` 的 `copy_desc` 渲染目标/深度模板槽由单实例升级为每资源最多 6 个分辨率/格式变体的 LRU 池，切换阴影图或 LOD 分辨率时按需复用池内变体，避免反复重建资源与描述符堆导致的战斗卡顿。
+  - 放行 `clear = Resource*`（已解析命名 RTV）与 RT0 `copy_desc` 的 `IndependentDrawCache` 录制与回放，并在命中时精确回放 RTV 清屏与 RT0 变体切换。
+- **4 路 IA 记忆化、CBV 条件旁路与三档显存压力策略（`DX12BindingTracker.cpp` / `DX12DescriptorRecords.h` / `DX12ResourceTrackerHooks.cpp` / `DX12ModRuntimeLoad.cpp` / `DX12VramPressure.h` / `DX12LoadedResources.cpp`）**：
+  - 图形管线 `IASetVertexBuffers`/`IASetIndexBuffer` 引入 4 路记忆化（带 `iaStateVersion` 版本校验），非 Mod 槽位或无静态替换时跳过多余记录与校验。
+  - 启动/重载期扫描 INI 指令并仅在配置确实使用原生 CBV、运行时 CBV 或计算绑定时开启完整追踪；`GetCurrentComputeAll` 增加 TLS 复用缓存。
+  - 显存 LRU 回收升级为挂钟 20 分钟（单步驱逐）+ 三档 DXGI 压力阈值（常态 5 分钟 / 70%–78% 中度 60 秒且满 3600 帧 / 78%–86% 20 秒且满 1200 帧 / ≥ 86% 紧急 300 帧），动态软上限调整为 `clamp(45% 预算, 2.5 GiB, 6.5 GiB)`；支持活跃命名空间后台线程池预加载，按显存余量节流；移除 `DX12AsyncReadback` 闲置备页无限增长并施加 32 MiB 上限。
+- **DXC 退出安全、资源布局清理与 MCP/静态分析加固**：
+  - 修复 `DX12CustomShaderCompile.h` 中 `dxcompiler.dll` 进程退出期代理卸载崩溃（新增 `dx12_dxc_proxy_exit` 回归）；清理提交贴图布局与预存贴图队列交接超时保护（新增 `dx12_vram_pressure`、`dx12_fixed_indexed_replay`、`dx12_sparse_draw_scene`、`dx12_texture_staging_reuse`、`dx12_lifetime_tracker` 等 5 项测试）。
+
+### 2. 审核修复与加固
+- **修复 `copy_desc` 池化双执行、并发去重与 `IndependentDrawCache` 陈旧变体缺陷（`DX12CommandListExecutor.h` / `DX12LoadedResources.cpp` / `DX12LoadedResourceState.h` / `DX12ModRuntimeInternal.h` / `DX12ShaderOverrideRuntime.cpp`）**：
+  - 修复 `ApplyResourceAssignment` 中 `TryAssignTexture` 成功返回 `true` 后仍落入下方分支被重复执行两次的缺陷，改为捕获返回值按池化状态记录 `copyDescRt0Targets` 或阻塞缓存并立即返回。
+  - 在 `DX12DrawTextureCaptureUtils::Save` 中对并发创建的同规格 `copy_desc` 变体做就地去重（退役旧 COM 对象并递增 `gDynamicRtPayloadVersion`），满 6 槽淘汰时优先驱逐最旧非活跃变体；`ActivateCopyDescVariantLocked` 仅对仍由池保留引用的指针调用 `Release()`，其余改走 GPU 安全延迟退役（`RetirePreSkinResource`/`RetirePreSkinDescriptorHeap`）。
+  - 为 `IndependentDrawCache` 补齐 `CopyDescRt0Target` 激活资源校验与 `NamedDynamicResourceCheck` 消费侧变体校验（覆盖 `ApplyUavClear`、`ApplySetRenderTargetAction`、`ApplySetDepthStencilAction` 及 `InlineCustomDrawOp` 贴图槽），并补全 `noViewCache` 阻塞标记，在保持生产者零未命中乒乓复用的同时防止固定 RT 消费者绑定到过期变体。
+- **恢复静态贴图替换的异步回读覆盖范围（`DX12AsyncReadback.cpp`）**：
+  - 保留 32 MiB 备页上限与锁外释放优化，同时恢复 `isStaticTextureAsset` / `isEligibleStrip2dAsset` 的广谱只读贴图资格，避免 BC4/BC5 法线/遮罩贴图、BC6H/HDR 贴图、`Texture2DArray` 与 8K 贴图被跳过哈希导致静态替换失效。
+- **修复活跃命名空间后台预加载竞态与进程退出隐患（`DX12LoadedResources.cpp`）**：
+  - 将 `SubmitThreadpoolWork` 移入 `gNamespacePreloadMutex` 锁内消除与 `DX12ShutdownActiveNamespacePreload` 的 `PTP_WORK` UAF 竞态；进程退出中跳过等待与关闭工作项且持久保持关闭标志；先检查显存余量再置位排队标记，入队失败时回滚；丢失竞态的临时纹理标记 `evictableFileTexture = true` 防止误递增动态 RT 世代；统一 `RetireExpiredLoadedResources` 节流时间戳。
+- **修复 `GetCurrentComputeAll` TLS 根常量缓存污染与原生 CBV 检测缺口（`DX12BindingTrackerModels.h` / `DX12BindingTracker.cpp` / `DX12DescriptorRecords.h` / `DX12ModRuntimeLoad.cpp` / `DX12ResourceTrackerHooks.cpp`）**：
+  - 为 `BindingTlsComputeAllQueryCache` 新增 `constantsValid` 标志，仅在调用方请求或缓存有效时读取/写入根常量，防止 `preferRuntimeSnapshot` 下空指针查询污染后续有效查询；补齐 `!completeLogicalViews` 路径的活动描述符堆校验、`cb[` 动态槽扫描与 `DX12Mcp::Tracing` 追踪门控。
+- **新增回归测试、DX11 测试清理修复与文档更新**：
+  - 新增 `dx12_pr36_audit_fixes`（WARP + D3D12 Debug Layer 0 报错），覆盖多分辨率 `copy_desc` 消费端缓存失效、并发同规格去重、BC5/`Texture2DArray` 异步回读、`GetCurrentComputeAll` TLS 常量隔离与预加载退出回滚；同步更新 VitePress 2 文档 [usage/dx12/resources.md](https://github.com/StarBobis/ProjectBunny/blob/v1.3.54/usage/dx12/resources.md)。
+  - 顺手修复 3 处既有 DX11 测试清理顺序缺陷（`hunting_present_audit.cpp` `F-113` 3 个用例先释放 backbuffer 再释放 swapchain 避免 `gFrameActionGroup` 悬空上下文、`ssmt_integration_regression.cpp` RAII `ScopedModuleHandle` 与 `parser_optimization_regression.cpp` 设备/配置析构顺序避免提前 `FreeLibrary(d3d11.dll)`）。
+
+## 验证
+
+- **全量构建与 CTest**：DX11 Release x64（C++20）与 DX12 Release x64（C++20，含非审计打包构建与 `DX12_AUDIT_TESTS=ON` 审计构建）均 0 报错通过；全套串行 CTest（`-j 1`）**182/182 全部通过**（DX11 **20/20** + DX12 **162/162**，含新增 `dx12_pr36_audit_fixes`、PR #36 新增 6 项审计测试及完整 H1–H8 套件，WARP + D3D12 Debug Layer 0 报错）。
+- **实卡硬件审计、上游与文档**：NVIDIA GeForce RTX 5070 Ti Laptop GPU 实卡硬件审计 `dx12_runtime_audit --gpu-static-index-pages-hardware` 与 `--gpu-native-palette-uploads-hardware` 均通过；DX11 上游检查无新增提交（`eee4e2af`，`new: 0`）；VitePress 2 文档构建通过（`scripts/build-docs.ps1`）。
+- **待目标环境验证**：目标游戏战斗场景多分辨率 `copy_desc` 池实测帧率收益、活跃命名空间预加载与复杂多 Mod 长时间游玩稳定性尚待目标环境实测验证。
+'@
+    }
     'v1.3.53' {
         $releaseBody = @'
 ## DX11 C++20 升级、上游词法同步与 DX11/DX12 公共层统一
