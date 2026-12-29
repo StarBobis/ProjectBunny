@@ -678,7 +678,7 @@ void Overlay::DrawShaderInfoLine(const char *type, UINT64 selectedShader, float 
 	strSize = mFont->MeasureString(osdString);
 
 	if (!G->verbose_overlay)
-		x = max(float(mResolution.x - strSize.x) / 2, 0);
+		x = std::max(float(mResolution.x - strSize.x) / 2.0f, 0.0f);
 
 	textPosition = Vector2(x, *y);
 	*y += strSize.y;

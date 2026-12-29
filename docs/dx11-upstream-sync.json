@@ -5941,7 +5941,7 @@
     },
     {
       "sha": "a530a7057b1fdc5342e37d1e6c21dfded98b9599",
-      "status": "skipped",
+      "status": "implemented-awaiting-validation",
       "subject": "Refactor: Replace min/max macros with std::min/std::max",
       "upstreamPaths": [
         "D3D_Shaders/SignatureParser.cpp",
@@ -5956,14 +5956,20 @@
         "DirectX11/ResourceHash.h",
         "DirectX11/input.cpp"
       ],
-      "adaptation": "Keep existing min/max calls and local build definitions; this upstream edit changes the spelling and macro handling, without introducing a feature or fixing a local execution path.",
+      "adaptation": "Defined NOMINMAX privately on DirectX11 in src/DirectX11/CMakeLists.txt (leaving root CMake, third-party static libraries, and DirectX12 untouched) and replaced all remaining bare min/max macro calls in DirectX11 sources/headers with std::min/std::max plus explicit <algorithm> includes while preserving exact operand types and signedness. D3D_Shaders/SignatureParser.cpp, Hunting.cpp, IniHandler.cpp, and input.cpp already used std::min/std::max.",
       "validation": {
-        "review": "Reviewed git show and the listed local code or build files. No runtime change to validate."
+        "upstream": "git show a530a705",
+        "local": "PASS: MSVC x64 C++20 Release (9 DX11 targets + DirectX12 Release) and Debug (9 DX11 targets) builds with 0 new warnings; build.ninja confirmed NOMINMAX applies only to DirectX11 and dx11_upstream_regression; ctest --test-dir build/dx11-cxx20-rel --output-on-failure -R ^dx11_ 20/20 PASS; P-01 digest ac7e6f03e557f587 unchanged.",
+        "runtime": "Target game and hardware driver runtime validation pending."
       },
       "files": [
-        "cmake",
+        "src/DirectX11/CMakeLists.txt",
         "src/DirectX11/CommandList.cpp",
-        "src/DirectX11/CMakeLists.txt"
+        "src/DirectX11/FrameAnalysis.cpp",
+        "src/DirectX11/Overlay.cpp",
+        "src/DirectX11/Override.cpp",
+        "src/DirectX11/ResourceHash.cpp",
+        "src/DirectX11/ResourceHash.h"
       ]
     },
     {
@@ -8007,19 +8013,20 @@
     {
       "sha": "b2037cac94ec1bd37dfb70ff9cecca6a3c249e37",
       "subject": "Chore: Remove unused nvprofile sources",
-      "status": "skipped",
+      "status": "implemented-awaiting-validation",
       "upstreamFiles": [
         "DirectX11/nvprofile.cpp",
         "DirectX11/nvprofile.h"
       ],
       "files": [
-        "src/DirectX11/CMakeLists.txt",
         "src/DirectX11/nvprofile.cpp",
         "src/DirectX11/nvprofile.h"
       ],
-      "adaptation": "The obsolete nvprofile translation unit is already excluded from the local CMake DX11 target. Removing historical unused source files adds no runtime fix.",
+      "adaptation": "Removed dead uncompiled src/DirectX11/nvprofile.cpp and src/DirectX11/nvprofile.h after verifying zero remaining code, CMake, or script references.",
       "validation": {
-        "review": "Reviewed git show and the listed local code or build files. No runtime change to validate."
+        "upstream": "git show b2037cac",
+        "local": "PASS: git grep -i nvprofile confirmed zero remaining source/build references; MSVC x64 C++20 Release (9 DX11 targets + DirectX12 Release) and Debug (9 DX11 targets) builds succeeded; ctest --test-dir build/dx11-cxx20-rel --output-on-failure -R ^dx11_ 20/20 PASS.",
+        "runtime": "Target game and hardware driver runtime validation pending."
       }
     },
     {
@@ -8273,16 +8280,20 @@
     },
     {
       "sha": "f0657f68704a29412a4baece115ceb64c6e0963a",
-      "status": "skipped",
+      "status": "implemented-awaiting-validation",
       "subject": "Use wstring_view in the command list tokeniser",
       "files": [
         "src/DirectX11/CommandList.cpp",
         "src/DirectX11/CommandList.h",
-        "src/common/IniExpressionNumbers.h"
+        "src/DirectX11/IniHandler.cpp",
+        "src/DirectX11/IniHandler.h",
+        "src/DirectX11/tests/tokenizer_regression.cpp"
       ],
-      "adaptation": "Local tokenise already walks a std::wstring_view of the expression and dispatches directly to the view-based float reader. Preserve local token masks and the shared number reader.",
+      "adaptation": "Adopted C++20 std::wstring_view::starts_with and constexpr std::wstring_view operator_tokens[] in CommandList.cpp, switched CommandListOperand::parse_float and ParseBinaryLiterals (IniHandler.h/.cpp, removing the stale extern in tokenizer_regression.cpp) to take std::wstring_view. Preserved local MatchExpressionFunction, OP_* operator_mask, shared src/common/IniExpressionNumbers.h reader, $pool handling, parse_resource_filter, and parse_shader.",
       "validation": {
-        "review": "git show f0657f68; compared with local view-based tokenization and numeric parsing. No runtime patch applied for this upstream SHA."
+        "upstream": "git show f0657f68",
+        "local": "PASS: MSVC x64 C++20 Release (9 DX11 targets + DirectX12 Release) and Debug (9 DX11 targets) builds with 0 new warnings; ctest --test-dir build/dx11-cxx20-rel --output-on-failure -R ^dx11_ 20/20 PASS (including dx11_ini_expression_regression and production tokenizer regression); P-01 digest ac7e6f03e557f587 unchanged.",
+        "runtime": "Target game and hardware driver runtime validation pending."
       }
     },
     {
@@ -8292,9 +8303,9 @@
       "files": [
         "docs/dx11-upstream-sync.json"
       ],
-      "adaptation": "The tokenizer adaptation was reviewed at f0657f68. No merge-only changes.",
+      "adaptation": "Merge commit for PR #92; the adapted implementation is tracked at f0657f68 with no merge-only changes.",
       "validation": {
-        "review": "git show --remerge-diff 001746ba; compared with local view-based tokenization and numeric parsing. No runtime patch applied for this upstream SHA."
+        "review": "git show --remerge-diff 001746ba confirmed no merge-only changes beyond f0657f68."
       }
     },
     {
@@ -8327,14 +8338,16 @@
     },
     {
       "sha": "b0ed4b5954e22b78995fbfa24e3c9f4bf26633f8",
-      "status": "skipped",
+      "status": "implemented-awaiting-validation",
       "subject": "Split operand lexing out of the expression tokeniser",
       "files": [
         "src/DirectX11/CommandList.cpp"
       ],
-      "adaptation": "An internal lexer extraction without an intended grammar change. The local view-based tokenizer already handles resource boundaries, condition scope, operator masks and shared number parsing.",
+      "adaptation": "Split lex_operator, lex_function (delegating to MatchExpressionFunction), and lex_operand out of tokenise() to remove the goto structure and match upstream's C++20 lexer layout while preserving 100% of local behavior: OP_* operator_mask, ASCII digit check, $pool temporary operand isolation, migoto::VariableTokenEnd, scope-guarded parse_resource_filter, parse_shader, and operand->token assignment.",
       "validation": {
-        "review": "git show b0ed4b59; compared with local view-based tokenization and numeric parsing. No runtime patch applied for this upstream SHA."
+        "upstream": "git show b0ed4b59",
+        "local": "PASS: MSVC x64 C++20 Release (9 DX11 targets + DirectX12 Release) and Debug (9 DX11 targets) builds with 0 new warnings; ctest --test-dir build/dx11-cxx20-rel --output-on-failure -R ^dx11_ 20/20 PASS (including dx11_ini_expression_regression and production tokenizer regression); P-01 digest ac7e6f03e557f587 unchanged.",
+        "runtime": "Target game and hardware driver runtime validation pending."
       }
     },
     {
@@ -8344,9 +8357,9 @@
       "files": [
         "docs/dx11-upstream-sync.json"
       ],
-      "adaptation": "The lexer extraction was reviewed at b0ed4b59. No merge-only changes.",
+      "adaptation": "Merge commit for PR #94; the adapted implementation is tracked at b0ed4b59 with no merge-only changes.",
       "validation": {
-        "review": "git show --remerge-diff 578ee04c; compared with local view-based tokenization and numeric parsing. No runtime patch applied for this upstream SHA."
+        "review": "git show --remerge-diff 578ee04c confirmed no merge-only changes beyond b0ed4b59."
       }
     },
     {

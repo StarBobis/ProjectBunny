@@ -575,7 +575,7 @@ powershell -File scripts\build-cmake.ps1 -Configuration Debug -Platform x64 -Rel
 ```
 
 - Debug 配置会定义 `_DEBUG_LAYER=1` 并链接 pcre2 调试库（`src/DirectX11/CMakeLists.txt:115-120`、`:147`）；`DX12_RELEASE_TIMING` 只影响 DX12，对 DX11 无效。
-- DX11 目标与配套测试使用 C++20（`src/DirectX11/CMakeLists.txt:148` 及各测试目标显式 `cxx_std_20`；根配置与第三方静态库保持 C++17，根 `CMakeLists.txt:10-13`）。
+- DX11 目标与配套测试使用 C++20（`src/DirectX11/CMakeLists.txt:149` 及各测试目标显式 `cxx_std_20`；根配置与第三方静态库保持 C++17，根 `CMakeLists.txt:10-13`）。
 
 ### 6.3 回归测试
 

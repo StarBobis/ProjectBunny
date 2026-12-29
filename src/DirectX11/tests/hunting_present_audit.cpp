@@ -761,8 +761,10 @@ void exercise_f113_swap_chain(unsigned scenarios)
         require_batch(wrapped != nullptr, "F113: upscaling success returns a wrapper");
         f113_log_chain_state(trace.label(), wrapped);
 
+        ComPtr<IDXGISwapChain> wrapper;
+        wrapper.Attach(wrapped);
         trace.phase("GetBuffer begin");
-        ComPtr<ID3D11Texture2D> buffer = f113_get_buffer(wrapped, trace.label(),
+        ComPtr<ID3D11Texture2D> buffer = f113_get_buffer(wrapper.Get(), trace.label(),
             "F113: successful upscaling still returns the fake back buffer");
         trace.phase("GetBuffer done");
         trace.phase("readback begin");
@@ -770,18 +772,15 @@ void exercise_f113_swap_chain(unsigned scenarios)
         trace.phase("readback done");
 
         DXGI_SWAP_CHAIN_DESC actual{};
-        require_batch(SUCCEEDED(wrapped->GetDesc(&actual)) &&
+        require_batch(SUCCEEDED(wrapper->GetDesc(&actual)) &&
             actual.BufferDesc.Width == 64 && actual.BufferDesc.Height == 64,
             "F113: successful upscaling keeps the fake-chain GetDesc");
         require_batch(G->SCREEN_UPSCALING == 1,
             "F113: a successful fake-resource creation must not disable upscaling");
         trace.phase("GetDesc done");
-        trace.phase("wrapper kept alive (F-006)");
-
-        // Deliberately not Release()d: HackerSwapChain::Release() does
-        // `delete this` through the base type, and F-006 (non-virtual
-        // destructor) is out of scope for this change.  The audit item runs
-        // in its own process, so the leak is bounded to this fixture.
+        buffer.Reset();
+        wrapper.Reset();
+        trace.phase("wrapper released");
     }
 
     // 2b. Upscaling success in fake-texture mode (UPSCALE_MODE 0).  This
@@ -803,8 +802,10 @@ void exercise_f113_swap_chain(unsigned scenarios)
         require_batch(wrapped != nullptr, "F113: fake-texture success returns a wrapper");
         f113_log_chain_state(trace.label(), wrapped);
 
+        ComPtr<IDXGISwapChain> wrapper;
+        wrapper.Attach(wrapped);
         trace.phase("GetBuffer begin");
-        ComPtr<ID3D11Texture2D> buffer = f113_get_buffer(wrapped, trace.label(),
+        ComPtr<ID3D11Texture2D> buffer = f113_get_buffer(wrapper.Get(), trace.label(),
             "F113: fake-texture mode still returns the fake back buffer");
         trace.phase("GetBuffer done");
         trace.phase("readback begin");
@@ -812,14 +813,15 @@ void exercise_f113_swap_chain(unsigned scenarios)
         trace.phase("readback done");
 
         DXGI_SWAP_CHAIN_DESC actual{};
-        require_batch(SUCCEEDED(wrapped->GetDesc(&actual)) &&
+        require_batch(SUCCEEDED(wrapper->GetDesc(&actual)) &&
             actual.BufferDesc.Width == 64 && actual.BufferDesc.Height == 64,
             "F113: fake-texture mode keeps the fake-texture GetDesc");
         require_batch(G->SCREEN_UPSCALING == 1,
             "F113: a successful fake-texture creation must not disable upscaling");
         trace.phase("GetDesc done");
-        trace.phase("wrapper kept alive (F-006)");
-        // Same F-006 caveat as the fake-swap-chain success block above.
+        buffer.Reset();
+        wrapper.Reset();
+        trace.phase("wrapper released");
     }
 
     // 3. Invalid UPSCALE_MODE: deterministic red before the fix (the object

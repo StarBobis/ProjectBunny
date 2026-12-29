@@ -24,6 +24,7 @@
 #include <shobjidl.h>
 #include <shlguid.h>
 
+#include <algorithm>
 #include <stdexcept>
 #include <array>
 #include <atomic>
@@ -939,7 +940,7 @@ HRESULT FrameAnalysisContext::ResolveMSAA(ID3D11Texture2D *src,
 
 	for (item = 0; item < srcDesc->ArraySize; item++) {
 		for (level = 0; level < srcDesc->MipLevels; level++) {
-			index = D3D11CalcSubresource(level, item, max(srcDesc->MipLevels, 1));
+			index = D3D11CalcSubresource(level, item, std::max(srcDesc->MipLevels, 1u));
 			GetDumpingContext()->ResolveSubresource(resolved, index, src, index, fmt);
 		}
 	}
@@ -1209,7 +1210,7 @@ static void dump_vb_unknown_layout(FILE *fd, D3D11_MAPPED_SUBRESOURCE *map,
 	start = offset / stride + first;
 	end = size / stride;
 	if (count)
-		end = min(end, start + count);
+		end = std::min(end, start + count);
 	end = limit_vb_text_preview(fd, start, end);
 
 	for (vertex = start; vertex < end; vertex++) {
@@ -1583,7 +1584,7 @@ static void dump_vb_known_layout(FILE *fd, D3D11_MAPPED_SUBRESOURCE *map,
 	start = offset / stride + first;
 	end = size / stride;
 	if (count)
-		end = min(end, start + count);
+		end = std::min(end, start + count);
 	end = limit_vb_text_preview(fd, start, end);
 
 	for (vertex = start; vertex < end; vertex++) {
@@ -1609,7 +1610,7 @@ static void dump_vb_instance_data(FILE *fd, D3D11_MAPPED_SUBRESOURCE *map,
 	start = offset / stride + first;
 	end = size / stride;
 	if (count)
-		end = min(end, start + count);
+		end = std::min(end, start + count);
 	end = limit_vb_text_preview(fd, start, end);
 
 	for (instance = start; instance < end; instance++) {
@@ -1775,7 +1776,7 @@ void FrameAnalysisContext::DumpIBTxt(wchar_t *filename, D3D11_MAPPED_SUBRESOURCE
 		start = offset / 2 + first;
 		end = size / 2;
 		if (count)
-			end = min(end, start + count);
+			end = std::min(end, start + count);
 
 		for (i = start; i < end; i++) {
 			fprintf(fd, "%c%u", (i-start) % grouping == 0 ? '\n' : ' ', buf16[i]);
@@ -1788,7 +1789,7 @@ void FrameAnalysisContext::DumpIBTxt(wchar_t *filename, D3D11_MAPPED_SUBRESOURCE
 		start = offset / 4 + first;
 		end = size / 4;
 		if (count)
-			end = min(end, start + count);
+			end = std::min(end, start + count);
 
 		for (i = start; i < end; i++) {
 			fprintf(fd, "%c%u", (i-start) % grouping == 0 ? '\n' : ' ', buf32[i]);
@@ -1984,20 +1985,20 @@ void FrameAnalysisContext::determine_vb_count(UINT *count, ID3D11Buffer *staged_
 		ib_start = ib_off_for_vb / 2 + call_info->FirstIndex;
 		ib_end = ib_desc.ByteWidth / 2;
 		if (call_info->IndexCount)
-			ib_end = min(ib_end, ib_start + call_info->IndexCount);
+			ib_end = std::min(ib_end, ib_start + call_info->IndexCount);
 
 		for (i = ib_start; i < ib_end; i++)
-			max_vertex = max(max_vertex, buf16[i]);
+			max_vertex = std::max(max_vertex, static_cast<UINT>(buf16[i]));
 		*count = max_vertex + 1;
 		break;
 	case DXGI_FORMAT_R32_UINT:
 		ib_start = ib_off_for_vb / 4 + call_info->FirstIndex;
 		ib_end = ib_desc.ByteWidth / 4;
 		if (call_info->IndexCount)
-			ib_end = min(ib_end, ib_start + call_info->IndexCount);
+			ib_end = std::min(ib_end, ib_start + call_info->IndexCount);
 
 		for (i = ib_start; i < ib_end; i++)
-			max_vertex = max(max_vertex, buf32[i]);
+			max_vertex = std::max(max_vertex, buf32[i]);
 		*count = max_vertex + 1;
 		break;
 	}

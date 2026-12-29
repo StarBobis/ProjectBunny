@@ -1,6 +1,7 @@
 #include "ResourceHash.h"
 #include "IaBufferElementCount.h"
 #include "HackerContext.h"
+#include <algorithm>
 #include <cmath>
 #include <mutex>
 #include <wrl/client.h>
@@ -595,7 +596,7 @@ static size_t Texture1DLength(
 {
 	// At the moment we are only using the first mip-map level, but this
 	// should work if we wanted to use another:
-	UINT mip_width = max(pDesc->Width >> level, 1);
+	UINT mip_width = std::max(pDesc->Width >> level, 1u);
 
 	// For Texture1Ds we can't use the row pitch, so we have to calculate
 	// the size ourselves based on the format size and mip-map width. This
@@ -621,8 +622,8 @@ static size_t Texture2DLength(
 
 	// At the moment we are only using the first mip-map level, but this
 	// should work if we wanted to use another:
-	UINT mip_width = max(pDesc->Width >> level, 1);
-	UINT mip_height = max(pDesc->Height >> level, 1);
+	UINT mip_width = std::max(pDesc->Width >> level, 1u);
+	UINT mip_height = std::max(pDesc->Height >> level, 1u);
 
 	block_size = CompressedFormatBlockSize(pDesc->Format);
 
@@ -652,9 +653,9 @@ static size_t Texture3DLength(
 
 	// At the moment we are only using the first mip-map level, but this
 	// should work if we wanted to use another:
-	UINT mip_width = max(pDesc->Width >> level, 1);
-	UINT mip_height = max(pDesc->Height >> level, 1);
-	UINT mip_depth = max(pDesc->Depth >> level, 1);
+	UINT mip_width = std::max(pDesc->Width >> level, 1u);
+	UINT mip_height = std::max(pDesc->Height >> level, 1u);
+	UINT mip_depth = std::max(pDesc->Depth >> level, 1u);
 
 	block_size = CompressedFormatBlockSize(pDesc->Format);
 
@@ -830,7 +831,7 @@ static uint32_t hash_tex2d_data(uint32_t hash, const void *data, size_t length,
 		return hash;
 
 	uint8_t *sptr = (uint8_t*)data;
-	size_t msize = min(row_pitch, static_cast<size_t>(mapped_row_pitch));
+	size_t msize = std::min(row_pitch, static_cast<size_t>(mapped_row_pitch));
 
 	size_t padding = mapped_row_pitch > row_pitch ? mapped_row_pitch - row_pitch : 0;
 	uint8_t *zeroes = NULL;
@@ -841,13 +842,13 @@ static uint32_t hash_tex2d_data(uint32_t hash, const void *data, size_t length,
 
 	size_t remaining = length;
 	for (size_t h = 0; h < row_count && remaining > 0; h++) {
-		const size_t row_bytes = min(msize, remaining);
+		const size_t row_bytes = std::min(msize, remaining);
 		hash = crc32c_hw(hash, sptr, row_bytes);
 		sptr += mapped_row_pitch;
 		remaining -= row_bytes;
 
 		if (zeroes && remaining > 0) {
-			const size_t padding_bytes = min(padding, remaining);
+			const size_t padding_bytes = std::min(padding, remaining);
 			hash = crc32c_hw(hash, zeroes, padding_bytes);
 			remaining -= padding_bytes;
 		}
@@ -1137,21 +1138,21 @@ static bool GetResourceInfoFields(struct ResourceHashInfo *info, UINT subresourc
 	UINT mips;
 	switch (info->type) {
 		case D3D11_RESOURCE_DIMENSION_TEXTURE2D:
-			mips = max(info->tex2d_desc.MipLevels, 1);
+			mips = std::max(info->tex2d_desc.MipLevels, 1u);
 			*idx = subresource / mips;
 			*mip = subresource % mips;
-			*width = max(info->tex2d_desc.Width >> *mip, 1);
-			*height = max(info->tex2d_desc.Height >> *mip, 1);
+			*width = std::max(info->tex2d_desc.Width >> *mip, 1u);
+			*height = std::max(info->tex2d_desc.Height >> *mip, 1u);
 			*depth = 1;
 			*array_size = info->tex2d_desc.ArraySize;
 			return true;
 		case D3D11_RESOURCE_DIMENSION_TEXTURE3D:
-			mips = max(info->tex3d_desc.MipLevels, 1);
+			mips = std::max(info->tex3d_desc.MipLevels, 1u);
 			*idx = subresource / mips;
 			*mip = subresource % mips;
-			*width = max(info->tex3d_desc.Width >> *mip, 1);
-			*height = max(info->tex3d_desc.Height >> *mip, 1);
-			*depth = max(info->tex3d_desc.Depth >> *mip, 1);
+			*width = std::max(info->tex3d_desc.Width >> *mip, 1u);
+			*height = std::max(info->tex3d_desc.Height >> *mip, 1u);
+			*depth = std::max(info->tex3d_desc.Depth >> *mip, 1u);
 			*array_size = 1;
 			return true;
 	}
@@ -2218,7 +2219,7 @@ void RegionHashesCache::Invalidate(UINT start, UINT end)
 		return;
 
 	UINT end_page = (end - 1) / PAGE_SIZE;
-	end_page = min(end_page, page_versions.size() - 1);
+	end_page = std::min(end_page, static_cast<UINT>(page_versions.size() - 1));
 
 	if (start_page > end_page)
 		return;

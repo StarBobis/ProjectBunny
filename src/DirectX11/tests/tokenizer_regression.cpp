@@ -14,7 +14,6 @@
 #include <string>
 #include <vector>
 
-extern bool ParseBinaryLiterals(const std::wstring&, size_t, uint64_t&, size_t&);
 extern bool ParseFloatValue(const wchar_t*, const wchar_t*, const std::wstring&, float&, bool, const std::wstring*);
 extern bool ParseIntValue(const wchar_t*, const wchar_t*, const std::wstring&, int&, bool, const std::wstring*);
 extern bool ParseBoolValue(const wchar_t*, const wchar_t*, const std::wstring&, bool&, bool, const std::wstring*);

@@ -2920,7 +2920,7 @@ static void FillInMissingInfo(ResourceCopyTargetType type, ID3D11Resource* resou
         physical_stride = desc.StructureByteStride;
         // Preserve explicit caller metadata (including CB bound length) while
         // retaining the existing whole-buffer fallback when no size was supplied.
-        *buf_size = *buf_size ? min(*buf_size, physical_bytes) : physical_bytes;
+        *buf_size = *buf_size ? std::min(*buf_size, physical_bytes) : physical_bytes;
         if (!*stride)
             *stride = desc.StructureByteStride;
     }
@@ -4978,7 +4978,7 @@ static std::wstring_view MatchExpressionFunction(std::wstring_view expression)
 	return {};
 }
 
-static const wchar_t *operator_tokens[] = {
+static constexpr std::wstring_view operator_tokens[] = {
 	// Three character tokens first:
 	L"===", L"!==",
 	// Two character tokens next:
@@ -5192,17 +5192,6 @@ static bool ReadDx11ExpressionNumber(std::wstring_view text, float& value, size_
     if (errno == ERANGE && std::abs(value) >= 1.0f)
         value = std::copysign(std::numeric_limits<float>::infinity(), value);
     return true;
-}
-
-// View-based counterpart of CommandListOperand::parse_float(): tokenise() reads
-// straight from the remaining expression instead of materialising a wstring.
-static bool parse_float_token(CommandListOperand* operand, std::wstring_view text, CommandListScope* scope, size_t& out_length)
-{
-	if (!ReadDx11ExpressionNumber(text, operand->val, out_length))
-		return false;
-
-	operand->type = ParamOverrideType::VALUE;
-	return operand_allowed_in_context(operand->type, scope);
 }
 
 #pragma region CommandArgumentReader
@@ -5457,7 +5446,7 @@ bool CommandArgumentReader::Fail() const
 		L"%*s^ %ls\n"
 		L"  [%ls] @ [%ls]\n",
 		prefix.c_str(), m_input.c_str(),
-		(int)(min(prefix.size() + m_error_pos, prefix.size() + m_input.size())), L"", error,
+		(int)(std::min(prefix.size() + m_error_pos, prefix.size() + m_input.size())), L"", error,
 		m_section, m_ini_namespace ? m_ini_namespace->c_str() : L"");
 
 	return false;
@@ -5695,24 +5684,191 @@ static uint32_t GetOperatorMask(const wchar_t* token, size_t length)
 	return 0;
 }
 
+// Returns the operator token at the start of `remain`, or an empty view when there is none.
+// The result aliases operator_tokens, so its data() remains null terminated.
+static std::wstring_view lex_operator(std::wstring_view remain)
+{
+	for (std::wstring_view op : operator_tokens)
+	{
+		if (remain.starts_with(op))
+			return op;
+	}
+
+	return {};
+}
+
+// Same for function names, which are only operators when applied to a
+// parenthesised argument. Delegates to MatchExpressionFunction so local
+// unary registry coverage and `random` stay in sync with common/DX12.
+static std::wstring_view lex_function(std::wstring_view remain)
+{
+	return MatchExpressionFunction(remain);
+}
+
+// Lexes and constructs the operand at the start of `remain`, which must not begin with whitespace.
+// Returns the number of characters consumed, and throws CommandListSyntaxError when nothing matches.
+//
+// Where a token ends cannot be decided before knowing what it is:
+// `vb0->stride` ends the identifier at the arrow,
+// while a target may itself contain hyphens, brackets and namespace separators.
+// The boundary search therefore stays paired with the parse_* chain,
+// instead of running as a separate lexing pass.
+//
+// `token` is the caller's working token, shared across calls:
+// it carries the candidate into each parse_* attempt,
+// and the "Unrecognised identifier" message shows the last candidate it held.
+static size_t lex_operand(std::wstring_view remain, shared_ptr<CommandListOperand>& operand, wstring& token, const wstring* ini_namespace, CommandListScope* scope)
+{
+	// Numeric Literal
+	if ((remain[0] >= L'0' && remain[0] <= L'9') || remain[0] == L'.')
+	{
+		// - Supported inputs: DECIMAL 0.0001, HEX 0x0001, BIN 0b0001.
+		// - Must tokenise subtraction operation first.
+		// - Static optimisation will merge unary negation.
+		// - Special literals (inf, nan, etc) are being parsed last.
+		size_t float_len = remain.size();
+
+		if (operand->parse_float(remain, ini_namespace, scope, float_len))
+		{
+			token.assign(remain.data(), float_len);
+			LogDebug("      Float: \"%S\"\n", token.c_str());
+			return float_len;
+		}
+
+		throw CommandListSyntaxError(L"Float not recognized: " + wstring(remain), operand->token_pos);
+	}
+
+	// Variable
+	if (remain[0] == L'$')
+	{
+		if (remain.size() >= 6 && remain.starts_with(L"$pool"))
+		{
+			const size_t pool_length = FindResourceCopyTargetTokenEnd(remain, 1);
+			if (pool_length)
+			{
+				token.assign(remain.data(), pool_length);
+				auto pool_operand = make_shared<CommandListOperand>(operand->token_pos);
+				if (pool_operand->parse_target(&token, ini_namespace, scope))
+				{
+					operand = std::move(pool_operand);
+					LogDebugW(L"      ResourceCopyTarget: \"%ls\"\n", token.c_str());
+					return pool_length;
+				}
+			}
+		}
+
+		size_t var_len = migoto::VariableTokenEnd(remain, 1);
+
+		if (var_len)
+		{
+			token.assign(remain.data(), var_len);
+
+			if (operand->parse_variable(&token, ini_namespace, scope))
+			{
+				LogDebug("      Variable: \"%S\"\n", token.c_str());
+				return var_len;
+			}
+		}
+
+		throw CommandListSyntaxError(L"Variable not recognized: " + wstring(remain), operand->token_pos);
+	}
+
+	const bool has_prefix = remain[0] == L'@' || remain[0] == L'#';
+
+	// Other Tokens
+	if (!has_prefix)
+	{
+		size_t len = FindIdentifierTokenEnd(remain, 0, OptionalChars::NONE);
+
+		// Do not match identifiers followed by `->` (e.g. `vb0->stride`).
+		if (len && len + 1 < remain.size() && remain[len] == '-' && remain[len + 1] == '>')
+			len = 0;
+
+		if (len)
+		{
+			token.assign(remain.data(), len);
+
+			// Parse target without hyphen (e.g. `ib`, `vb0`).
+			if (operand->parse_slot(&token, ini_namespace, scope))
+			{
+				LogDebug("      ResourceCopyTarget: \"%S\"\n", token.c_str());
+				return len;
+			}
+
+			// Parse ini params (e.g. `x`, `y0`, `z128`).
+			if (operand->parse_ini_param(&token, ini_namespace, scope))
+			{
+				LogDebug("      IniParam: \"%S\"\n", token.c_str());
+				return len;
+			}
+
+			// Parse INI "ParamOverride" value getters (e.g. `TIME`, `INDEX_COUNT`).
+			if (operand->parse_ini_keywords(&token, ini_namespace, scope))
+			{
+				LogDebug("      IniKeyword: \"%S\"\n", token.c_str());
+				return len;
+			}
+
+			// Parse special float (e.g. `inf`, `NaN`). Hyphen before `inf` is handled by operator.
+			if (operand->parse_float(remain, ini_namespace, scope, len))
+			{
+				token.assign(remain.data(), len);
+				LogDebug("      Float: \"%S\"\n", token.c_str());
+				return len;
+			}
+
+			// Parse scissor (e.g. `scissor0_top`).
+			if (operand->parse_scissor(&token, ini_namespace, scope))
+			{
+				LogDebug("      Scissor: \"%S\"\n", token.c_str());
+				return len;
+			}
+		}
+	}
+
+	// More loose match with hyphens, brackets and UTF-8.
+	// Allows strings like `Pool\path like\namespace\chars_UTF-8[$index]->Call($PoolFoo[$index], 1)`.
+	size_t len_target = FindResourceCopyTargetTokenEnd(remain, has_prefix ? 1 : 0);
+	if (len_target)
+	{
+		token.assign(remain.data(), len_target);
+
+		// Parse custom resource, pool or other target (e.g. `ResourceFoo`, `PoolFoo`, `cs-cb0`, `ib`).
+		if (operand->parse_target(&token, ini_namespace, scope))
+		{
+			LogDebugW(L"      ResourceCopyTarget: \"%ls\"\n", token.c_str());
+			return len_target;
+		}
+
+		// Parse Filter section value getters (e.g. `FilterA`).
+		if (scope && operand->parse_resource_filter(token, ini_namespace))
+		{
+			LogDebug("      Filter: \"%S\"\n", token.c_str());
+			return len_target;
+		}
+
+		// Shader members consume the complete token after resource targets have priority.
+		if (!has_prefix && operand->parse_shader(&token, ini_namespace, scope))
+		{
+			LogDebug("      Shader: \"%S\"\n", token.c_str());
+			return len_target;
+		}
+	}
+
+	// Operand parsing failed.
+	throw CommandListSyntaxError(L"Unrecognised identifier: " + token, operand->token_pos);
+}
+
 static void tokenise(const wstring* expression, CommandListSyntaxTree* tree, const wstring* ini_namespace, CommandListScope* scope, uint32_t& operator_mask)
 {
 	const wstring& expr = *expression;
 
-	ResourceCopyTarget texture_filter_target;
-	shared_ptr<CommandListOperand> operand;
 	wstring token;
-	std::wstring_view remain;
 	size_t pos = 0;
-	size_t friendly_pos = 0;
-	int i;
 	bool last_was_operand = false;
 
 	LogDebug("    Tokenising \"%S\"\n", expr.c_str());
 
-	// TODO: C++20 refactor.
-	// This rewrite stays close to the old (mostly missing) architecture to simplify transition.
-	// Proper refactor should implement Lexer and CommandParser classes.
 	while (true)
 	{
 		// Skip whitespace:
@@ -5720,200 +5876,44 @@ static void tokenise(const wstring* expression, CommandListSyntaxTree* tree, con
 		if (pos == wstring::npos)
 			return;
 
-		friendly_pos = pos;
+		size_t friendly_pos = pos;
 
-		// Non-owning view of the remaining expression; tokens copy their own text
-		// when they are stored in the syntax tree.
-		remain = std::wstring_view(expr.data(), expr.size()).substr(pos);
-
-		bool matched = false;
-		const bool has_variable_prefix = remain[0] == L'$';
-		const bool has_prefix = has_variable_prefix || remain[0] == L'@' || remain[0] == L'#';
-		size_t len = 0, len_target = 0;
+		// A suffix view of `expr` is still null-terminated,
+		// which the wcstof fallback in ReadDx11ExpressionNumber relies on.
+		// Tokens copy their own text when stored in the syntax tree.
+		std::wstring_view remain = std::wstring_view(expr).substr(pos);
 
 		// Operators:
-		for (i = 0; i < ARRAYSIZE(operator_tokens); i++)
+		if (std::wstring_view op = lex_operator(remain); !op.empty())
 		{
-			size_t len = wcslen(operator_tokens[i]);
+			operator_mask |= GetOperatorMask(op.data(), op.size());
 
-			if (remain.compare(0, len, operator_tokens[i]) == 0)
-			{
-                operator_mask |= GetOperatorMask(operator_tokens[i], len);
+			LogDebug("      Operator: \"%S\"\n", op.data());
 
-				// Operator tokens are owned by the syntax tree, so copy the view here.
-				wstring operator_token(remain.data(), len);
-				LogDebug("      Operator: \"%S\"\n", operator_token.c_str());
+			tree->tokens.emplace_back(make_shared<CommandListOperatorToken>(friendly_pos, wstring(op)));
 
-				tree->tokens.emplace_back(make_shared<CommandListOperatorToken>(friendly_pos, std::move(operator_token)));
-
-				pos += len;
-				last_was_operand = false;
-				matched = true;
-				break;
-			}
-		}
-
-		if (matched)
-			continue;
-
-		const auto function = MatchExpressionFunction(remain);
-		if (!function.empty()) {
-			operator_mask |= OP_UNARY;
-			LogDebug("      Function: \"%.*S\"\n", static_cast<int>(function.size()), function.data());
-			tree->tokens.emplace_back(make_shared<CommandListOperatorToken>(friendly_pos, wstring(function)));
-			pos += function.size();
+			pos += op.size();
 			last_was_operand = false;
 			continue;
 		}
 
-		operand = make_shared<CommandListOperand>(friendly_pos);
-
-		// Numeric Literal
-		if ((remain[0] >= L'0' && remain[0] <= L'9') || remain[0] == L'.')
+		// Functions:
+		if (std::wstring_view fn = lex_function(remain); !fn.empty())
 		{
-			// - Supported inputs: DECIMAL 0.0001, HEX 0x0001, BIN 0b0001.
-			// - Must tokenise subtraction operation first.
-			// - Static optimisation will merge unary negation.
-			// - Special literals (inf, nan, etc) are being parsed last.
-			size_t len = remain.size();
+			operator_mask |= OP_UNARY;
 
-			if (parse_float_token(operand.get(), remain, scope, len))
-			{
-				token.assign(remain.data(), len);
-				LogDebug("      Float: \"%S\"\n", token.c_str());
-				pos += len;
-				goto import_operand;
-			}
+			LogDebug("      Function: \"%.*S\"\n", static_cast<int>(fn.size()), fn.data());
 
-			throw CommandListSyntaxError(L"Float not recognized: " + wstring(remain), friendly_pos);
+			tree->tokens.emplace_back(make_shared<CommandListOperatorToken>(friendly_pos, wstring(fn)));
+
+			pos += fn.size();
+			last_was_operand = false;
+			continue;
 		}
 
+		auto operand = make_shared<CommandListOperand>(friendly_pos);
 
-
-		// Variable
-		if (has_variable_prefix)
-		{
-            if (remain.size() >= 6 && remain.compare(0, 5, L"$pool") == 0) {
-                const size_t pool_length = FindResourceCopyTargetTokenEnd(remain, 1);
-                if (pool_length) {
-                    token.assign(remain.data(), pool_length);
-                    auto pool_operand = make_shared<CommandListOperand>(friendly_pos);
-                    if (pool_operand->parse_target(&token, ini_namespace, scope)) {
-                        operand = std::move(pool_operand);
-                        pos += pool_length;
-                        goto import_operand;
-                    }
-                }
-            }
-
-			size_t len = migoto::VariableTokenEnd(remain, 1);
-
-			if (len)
-			{
-				token.assign(remain.data(), len);
-
-				if (operand->parse_variable( &token, ini_namespace, scope))
-				{
-					LogDebug("      Variable: \"%S\"\n", token.c_str());
-					pos += len;
-					goto import_operand;
-				}
-
-				throw CommandListSyntaxError(L"Variable not recognized: " + wstring(remain), friendly_pos);
-			}
-		}
-
-
-
-
-
-		// Other Tokens
-		if (!has_prefix)
-		{
-			len = FindIdentifierTokenEnd(remain, 0, OptionalChars::NONE);
-
-			// Do not match identifiers followed by `->` (e.g. `vb0->stride`).
-			if (len && len + 1 < remain.size() && remain[len] == '-' && remain[len + 1] == '>')
-				len = 0;
-
-			if (len)
-			{
-				token.assign(remain.data(), len);
-
-				// Parse target without hyphen (e.g. `ib`, `vb0`).
-				if (operand->parse_slot(&token, ini_namespace, scope))
-				{
-					LogDebug("      ResourceCopyTarget: \"%S\"\n", token.c_str());
-					pos += len;
-					goto import_operand;
-				}
-
-				// Parse ini params (e.g. `x`, `y0`, `z128`).
-				if (operand->parse_ini_param(&token, ini_namespace, scope))
-				{
-					LogDebug("      IniParam: \"%S\"\n", token.c_str());
-					pos += len;
-					goto import_operand;
-				}
-
-				// Parse INI "ParamOverride" value getters (e.g. `TIME`, `INDEX_COUNT`).
-				if (operand->parse_ini_keywords(&token, ini_namespace, scope))
-				{
-					LogDebug("      IniKeyword: \"%S\"\n", token.c_str());
-					pos += len;
-					goto import_operand;
-				}
-
-				// Parse special float (e.g. `inf`, `NaN`). Hyphen before `inf` is handled by operator.
-				if (parse_float_token(operand.get(), remain, scope, len))
-				{
-					token.assign(remain.data(), len);
-					LogDebug("      Float: \"%S\"\n", token.c_str());
-					pos += len;
-					goto import_operand;
-				}
-
-				// Parse scissor (e.g. `scissor0_top`).
-				if (operand->parse_scissor(&token, ini_namespace, scope))
-				{
-					LogDebug("      Scissor: \"%S\"\n", token.c_str());
-					pos += len;
-					goto import_operand;
-				}
-			}
-		}
-
-		// More loose match with hyphens, brackets and UTF-8.
-		// Allows strings like `Pool\path like\namespace\chars_UTF-8[$index]->Call($PoolFoo[$index], 1)`.
-		len_target = FindResourceCopyTargetTokenEnd(remain, has_prefix ? 1 : 0);
-		if (len_target)
-		{
-			token.assign(remain.data(), len_target);
-
-			// Parse custom resource, pool or other target (e.g. `ResourceFoo`, `PoolFoo`, `cs-cb0`, `ib`).
-			if (operand->parse_target(&token, ini_namespace, scope))
-			{
-				LogDebugW(L"      ResourceCopyTarget: \"%ls\"\n", token.c_str());
-				pos += len_target;
-				goto import_operand;
-			}
-		}
-
-        if (len_target && scope && operand->parse_resource_filter(token, ini_namespace)) {
-            pos += len_target;
-            goto import_operand;
-        }
-
-		// Shader members consume the complete token after resource targets have priority.
-		if (!has_prefix && len_target && operand->parse_shader(&token, ini_namespace, scope)) {
-			pos += len_target;
-			goto import_operand;
-		}
-
-		// Operand parsing failed.
-		throw CommandListSyntaxError(L"Unrecognised identifier: " + token, friendly_pos);
-
-import_operand:
+		pos += lex_operand(remain, operand, token, ini_namespace, scope);
 
 		operand->token = token;
 
@@ -6731,9 +6731,13 @@ bool parse_command_list_var_name(const wstring &name, const wstring *ini_namespa
 	return true;
 }
 
-bool CommandListOperand::parse_float(const wstring* operand, const wstring* ini_namespace, CommandListScope* scope, size_t& out_length)
+bool CommandListOperand::parse_float(std::wstring_view operand, const wstring* ini_namespace, CommandListScope* scope, size_t& out_length)
 {
-	return parse_float_token(this, *operand, scope, out_length);
+	if (!ReadDx11ExpressionNumber(operand, val, out_length))
+		return false;
+
+	type = ParamOverrideType::VALUE;
+	return operand_allowed_in_context(type, scope);
 }
 
 bool CommandListOperand::parse_ini_param(const wstring* operand, const wstring* ini_namespace, CommandListScope* scope)
@@ -6741,7 +6745,7 @@ bool CommandListOperand::parse_ini_param(const wstring* operand, const wstring* 
 	if (ParseIniParamName(operand->c_str(), &param_idx, &param_component)) {
 		type = ParamOverrideType::INI_PARAM;
 		// Reserve space in IniParams for this variable:
-		G->iniParamsReserved = max(G->iniParamsReserved, param_idx + 1);
+		G->iniParamsReserved = std::max(G->iniParamsReserved, param_idx + 1);
 		return operand_allowed_in_context(type, scope);
 	}
 	return false;
@@ -6839,7 +6843,7 @@ bool CommandListOperand::parse(const wstring* operand, const wstring* ini_namesp
 	if (!operand || operand->empty())
 		return false;
 	size_t length = 0;
-	if (parse_float(operand, ini_namespace, scope, length) && length == operand->size())
+	if (parse_float(*operand, ini_namespace, scope, length) && length == operand->size())
 		return true;
 	return parse_ini_param(operand, ini_namespace, scope) ||
 		parse_variable(operand, ini_namespace, scope) ||
@@ -6867,7 +6871,7 @@ bool ParseCommandListIniParamOverride(const wchar_t *section,
 		goto bail;
 
 	// Reserve space in IniParams for this variable:
-	G->iniParamsReserved = max(G->iniParamsReserved, param->param_idx + 1);
+	G->iniParamsReserved = std::max(G->iniParamsReserved, param->param_idx + 1);
 
 	param->ini_line = L"[" + wstring(section) + L"] " + wstring(key) + L" = " + *val;
 	command_list->commands.push_back(std::shared_ptr<CommandListCommand>(param));
@@ -7914,7 +7918,7 @@ static ID3D11Resource * inter_device_resource_transfer(ID3D11Device *dst_dev, ID
 
 			for (item = 0; item < tex1d_desc.ArraySize; item++) {
 				for (level = 0; level < tex1d_desc.MipLevels; level++) {
-					index = D3D11CalcSubresource(level, item, max(tex1d_desc.MipLevels, 1));
+					index = D3D11CalcSubresource(level, item, std::max(tex1d_desc.MipLevels, 1u));
 					reason = "Error mapping source staging Texture1D\n";
 					if (FAILED(src_ctx->Map(stg_res, index, D3D11_MAP_READ, 0, &src_map)))
 						goto err;
@@ -7978,7 +7982,7 @@ static ID3D11Resource * inter_device_resource_transfer(ID3D11Device *dst_dev, ID
 
 			for (item = 0; item < tex2d_desc.ArraySize; item++) {
 				for (level = 0; level < tex2d_desc.MipLevels; level++) {
-					index = D3D11CalcSubresource(level, item, max(tex2d_desc.MipLevels, 1));
+					index = D3D11CalcSubresource(level, item, std::max(tex2d_desc.MipLevels, 1u));
 					reason = "Error mapping source staging Texture2D\n";
 					if (FAILED(src_ctx->Map(stg_res, index, D3D11_MAP_READ, 0, &src_map)))
 						goto err;
@@ -12592,7 +12596,7 @@ static ID3D11Buffer *RecreateCompatibleBuffer(
 			// be a multiple of 16, so round up if necessary, and it cannot
 			// be larger than 4096 x 4 component x 4 byte constants.
 			dst_size = (new_desc.ByteWidth + 15) & ~0xf;
-			dst_size = min(dst_size, D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16);
+			dst_size = std::min(dst_size, static_cast<UINT>(D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16u));
 
 			// Constant buffers cannot be structured, so clear that flag:
 			new_desc.MiscFlags &= ~D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
@@ -13636,7 +13640,7 @@ static void ResolveMSAA(ID3D11Resource *dst_resource, ID3D11Resource *src_resour
 
 	for (item = 0; item < desc.ArraySize; item++) {
 		for (level = 0; level < desc.MipLevels; level++) {
-			index = D3D11CalcSubresource(level, item, max(desc.MipLevels, 1));
+			index = D3D11CalcSubresource(level, item, std::max(desc.MipLevels, 1u));
 			state->mOrigContext1->ResolveSubresource(dst, index, src, index, fmt);
 		}
 	}

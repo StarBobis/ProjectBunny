@@ -165,6 +165,7 @@ set_target_properties(DirectX11 PROPERTIES
 
 # 预处理器定义
 target_compile_definitions(DirectX11 PRIVATE
+    NOMINMAX
     UNICODE
     _UNICODE
     CRC32C_STATIC=1
