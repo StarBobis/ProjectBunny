@@ -3534,6 +3534,52 @@ void TestWrapperState(ID3D12Device *device)
 		"Present-only configuration skipped");
 }
 
+void TestTextureStagingReuse(ID3D12Device *device)
+{
+	using Upload = DX12DdsTextureLoadUtils;
+	Require(Upload::EnsureUploadChannel(device), "texture staging channel");
+	D3D12_RESOURCE_DESC desc = {};
+	desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+	desc.Width = 65;
+	desc.Height = 8;
+	desc.DepthOrArraySize = desc.MipLevels = desc.SampleDesc.Count = 1;
+	desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> layouts(1);
+	UINT64 bytes = 0;
+	device->GetCopyableFootprints(&desc, 0, 1, 0, layouts.data(), nullptr, nullptr, &bytes);
+	D3D12_HEAP_PROPERTIES heap = {};
+	heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+
+	for (bool owned : {false, true}) {
+		ComPtr<ID3D12Resource> texture;
+		Check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+			D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&texture)));
+		auto staging = Buffer(device, D3D12_HEAP_TYPE_UPLOAD, bytes);
+		auto *original = staging.Get();
+		ComPtr<ID3D12Fence> gate;
+		Check(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate)));
+		Check(Upload::s_uploadQueue->Wait(gate.Get(), 1));
+		const bool submitted = Upload::ExecuteTextureUpload(device, texture.Get(), staging.Get(),
+			1, layouts, owned ? bytes : 0);
+		staging.Reset();
+		const auto early = Upload::TryTakeTextureUpload(device, bytes);
+		Check(gate->Signal(1));
+		Require(submitted && !early, "incomplete upload must never be reused");
+		Require(Upload::WaitUploadFence(Upload::s_uploadPendingFenceValue, 10000), "upload fence");
+		Require(!Upload::TryTakeTextureUpload(device, bytes + 1), "staging size mismatch");
+		ComPtr<ID3D12Resource> taken;
+		taken.Attach(Upload::TryTakeTextureUpload(device, bytes));
+		Require(taken.Get() == (owned ? original : nullptr), "private texture staging only");
+		Require(!Upload::TryTakeTextureUpload(device, bytes), "staging handed out twice");
+		DX12UploadChannelDrainCompleted();
+		Require(!Upload::s_uploadHasInFlightResources.load() && !DX12UploadChannelHasPendingWork(),
+			"staging reuse must not interfere with retirement");
+		for (const auto &slot : Upload::s_uploadSlots)
+			Require(!slot.privateTextureUploadBytes && !slot.inFlightSrc && !slot.inFlightDst,
+				"retired slot still marked reusable");
+	}
+}
+
 void TestUploadFailure(ID3D12Device *device)
 {
 	using Upload = DX12DdsTextureLoadUtils;
@@ -16709,6 +16755,11 @@ int main(int argc, char **argv)
 		if (argc == 2 && !strcmp(argv[1], "--graphics-preset-signals")) {
 			TestSwapChain(factory.Get(), device.Get(), SwapChainAudit::PresentPresets);
 			puts("PASS DX12 drawn graphics preset signals");
+			return FinishGpuAudit(device.Get(), debug != nullptr);
+		}
+		if (argc == 2 && !strcmp(argv[1], "--texture-staging-reuse")) {
+			TestTextureStagingReuse(device.Get());
+			puts("PASS DX12 texture staging reuse");
 			return FinishGpuAudit(device.Get(), debug != nullptr);
 		}
 		if (argc == 2 && !strcmp(argv[1], "--sparse-draw-scene")) {
