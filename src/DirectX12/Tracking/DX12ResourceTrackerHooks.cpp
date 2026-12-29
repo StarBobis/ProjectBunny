@@ -322,13 +322,32 @@ static void WriteReadableView(D3D12_CPU_DESCRIPTOR_HANDLE dest, Gate mirrorGate,
 		WriteReadableViewRaw(slot, write);
 }
 
+static __forceinline bool NeedsNativeCbvTracking(uint64_t gates)
+{
+	if (gDX12IniNeedsNativeCbv.load(std::memory_order_relaxed))
+		return true;
+	if ((gates & DX12StageGates::Bit(DX12StageGates::Gate::DescriptorMirror)) == 0)
+		return true;
+	constexpr UINT64 kCbvWorkMask =
+		DX12HotPathState::FLAG_STORE_CBV |
+		DX12HotPathState::FLAG_HUNT_ENABLED |
+		DX12HotPathState::FLAG_FRAME_ANALYSIS_ACTIVE |
+		DX12HotPathState::FLAG_SHADER_DUMP_ACTIVE |
+		DX12HotPathState::FLAG_LIVE_READBACK |
+		DX12HotPathState::FLAG_SKIN_PROBE |
+		DX12HotPathState::FLAG_AUTO_CHECK_GRAPHICS |
+		DX12HotPathState::FLAG_AUTO_CHECK_COMPUTE |
+		DX12HotPathState::FLAG_DUMP_USAGE;
+	return (DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed) & kCbvWorkMask) != 0;
+}
+
 static void ClearNativeTexture2DSrvSlotRaw(DescriptorHeapRecord *heap, UINT slot)
 {
 	if (!heap || !heap->stateLocks || !heap->stateLocks->IsActive())
 		return;
 	if (!heap->hasNativeTexture2DSrvs.load(std::memory_order_acquire))
 		return;
-	if (!heap->HasNativeTex2DSrvBit(slot))
+	if (!heap->HasAnyNativeSlotBit(slot))
 		return;
 	auto *chunk = heap->nativeTexture2DSrvs.ChunkForSlot(slot);
 	if (chunk) {
@@ -407,7 +426,7 @@ static void StoreNativeCbvSlotRaw(
 		const uint32_t off = slot.slot & (TexStore::ChunkSlots - 1);
 		const auto packed = TexStore::PackFromCbvDesc(desc);
 		TexStore::WritePackedSlot(chunk->slots[off], packed);
-		slot.heap->SetNativeTex2DSrvBit(slot.slot);
+		slot.heap->SetNativeCbvBit(slot.slot);
 		if (!slot.heap->hasNativeTexture2DSrvs.load(std::memory_order_relaxed))
 			slot.heap->hasNativeTexture2DSrvs.store(true, std::memory_order_release);
 	}
@@ -433,8 +452,11 @@ static void CopyStagingNativeTexture2DSrvRangeRaw(
 	const UINT n = (std::min)(count, (std::min)(maxSrc, maxDst));
 	if (!n)
 		return;
-	const bool srcAny = srcHas && src.heap->HasAnyNativeTex2DSrvBitInRange(src.slot, n);
-	const bool dstAny = dstHas && dest.heap->HasAnyNativeTex2DSrvBitInRange(dest.slot, n);
+	const bool includeCbv = NeedsNativeCbvTracking(DX12StageGates::effective.load(std::memory_order_relaxed));
+	const uint8_t srcMaskByte = includeCbv ? 0x03u : DescriptorHeapRecord::kNativeSlotTex2DSrv;
+	const uint64_t srcMask64 = includeCbv ? 0x0303030303030303ull : 0x0101010101010101ull;
+	const bool srcAny = srcHas && src.heap->HasAnyNativeSlotInRange(src.slot, n, includeCbv);
+	const bool dstAny = dstHas && dest.heap->HasAnyNativeSlotInRange(dest.slot, n, true);
 	if (!srcAny && !dstAny)
 		return;
 	const auto *srcBytes = srcAny ? src.heap->nativeTex2DSrvBits.load(std::memory_order_acquire) : nullptr;
@@ -460,6 +482,8 @@ static void CopyStagingNativeTexture2DSrvRangeRaw(
 				curSrcChunk = src.heap->nativeTexture2DSrvs.ChunkForSlot(sSlot);
 			}
 			hasSrc = curSrcChunk && TexStore::ReadSlotPackedLockFree(curSrcChunk->slots[sSlot & kChunkMask], &copied);
+			if (hasSrc && !includeCbv && (copied.flagsAndOccupied & TexStore::kFlagIsCbv))
+				hasSrc = false;
 		}
 
 		if (hasSrc) {
@@ -474,9 +498,12 @@ static void CopyStagingNativeTexture2DSrvRangeRaw(
 					dstBytes = dest.heap->EnsureNativeTex2DSrvBits();
 					dstByteCount = dstBytes ? dest.heap->nativeTex2DSrvByteCount.load(std::memory_order_relaxed) : 0;
 				}
-				if (!dBit && dstBytes && dSlot < dstByteCount &&
-					dstBytes[dSlot].load(std::memory_order_relaxed) == 0)
-					dstBytes[dSlot].store(1, std::memory_order_release);
+				const uint8_t dstKind = (copied.flagsAndOccupied & TexStore::kFlagIsCbv)
+					? DescriptorHeapRecord::kNativeSlotCbv
+					: DescriptorHeapRecord::kNativeSlotTex2DSrv;
+				if (dstBytes && dSlot < dstByteCount &&
+					dstBytes[dSlot].load(std::memory_order_relaxed) != dstKind)
+					dstBytes[dSlot].store(dstKind, std::memory_order_release);
 				anyWrittenToDst = true;
 			}
 		} else if (dBit) {
@@ -503,8 +530,10 @@ static void CopyStagingNativeTexture2DSrvRangeRaw(
 			(!dstAny || !dstBytes || dSlot + 8u <= dstByteCount)) {
 			uint64_t s8 = 0;
 			uint64_t d8 = 0;
-			if (srcBytes)
+			if (srcBytes) {
 				std::memcpy(&s8, srcBytes + sSlot, 8);
+				s8 &= srcMask64;
+			}
 			if (dstAny && dstBytes)
 				std::memcpy(&d8, dstBytes + dSlot, 8);
 			uint64_t combined = s8 | d8;
@@ -523,7 +552,7 @@ static void CopyStagingNativeTexture2DSrvRangeRaw(
 			continue;
 		}
 		const bool sBit = srcBytes && sSlot < srcByteCount &&
-			srcBytes[sSlot].load(std::memory_order_acquire) != 0;
+			(srcBytes[sSlot].load(std::memory_order_acquire) & srcMaskByte) != 0;
 		const bool dBit = dstAny && dstBytes && dSlot < dstByteCount &&
 			dstBytes[dSlot].load(std::memory_order_acquire) != 0;
 		if (!sBit && !dBit)
@@ -679,7 +708,8 @@ static void RecordConstantBufferView(ID3D12Device *device, const D3D12_CONSTANT_
 				(rawSlot.slot < heap->liveSlotByteCount &&
 				 heap->liveSlotBits[rawSlot.slot].load(std::memory_order_acquire) != 0);
 		}
-		if (desc && desc->BufferLocation != 0 && desc->SizeInBytes != 0) [[likely]] {
+		if (desc && desc->BufferLocation != 0 && desc->SizeInBytes != 0 &&
+			NeedsNativeCbvTracking(gates)) [[unlikely]] {
 			StoreNativeCbvSlotRaw(rawSlot, *desc);
 			if (needPaletteClear) [[unlikely]]
 				ForgetOverwrittenNativePaletteSlotRaw(dest, rawSlot, true);
@@ -2237,10 +2267,14 @@ static bool TryRecordCopiedDescriptorsContiguousDest(
 	// Hoisted nativeTexture2DSrvs destination & source state across all source ranges.
 	constexpr UINT kTexChunkSlots = TexStore::ChunkSlots;
 	constexpr uint32_t kTexChunkMask = kTexChunkSlots - 1;
+	const bool includeCbv = scope.nativePaletteOnly &&
+		NeedsNativeCbvTracking(DX12StageGates::effective.load(std::memory_order_relaxed));
+	const uint8_t srcTexMaskByte = includeCbv ? 0x03u : DescriptorHeapRecord::kNativeSlotTex2DSrv;
+	const uint64_t srcTexMask64 = includeCbv ? 0x0303030303030303ull : 0x0101010101010101ull;
 	bool dstHasTex2D = scope.nativePaletteOnly &&
 		destHeap->hasNativeTexture2DSrvs.load(std::memory_order_acquire);
 	const bool dstAnyTex2D = dstHasTex2D &&
-		destHeap->HasAnyNativeTex2DSrvBitInRange(destBaseSlot, totalDestCount);
+		destHeap->HasAnyNativeSlotInRange(destBaseSlot, totalDestCount, true);
 	auto *dstTexBytes = dstHasTex2D ? destHeap->nativeTex2DSrvBits.load(std::memory_order_acquire) : nullptr;
 	UINT dstTexByteCount = dstTexBytes ? destHeap->nativeTex2DSrvByteCount.load(std::memory_order_relaxed) : 0;
 	UINT curDstTexChunkIdx = UINT_MAX;
@@ -2403,7 +2437,7 @@ static bool TryRecordCopiedDescriptorsContiguousDest(
 					? source.heap->desc.NumDescriptors - source.slot : 0;
 				const UINT nTex = (std::min)(subCount, maxSrc);
 				const bool runTexLoop = nTex <= 8u ||
-					(curSrcTexHeapHas && source.heap->HasAnyNativeTex2DSrvBitInRange(source.slot, nTex)) || dstAnyTex2D;
+					(curSrcTexHeapHas && source.heap->HasAnyNativeSlotInRange(source.slot, nTex, includeCbv)) || dstAnyTex2D;
 				if (runTexLoop) {
 					auto copyTexSlot = [&](UINT sSlot, UINT dSlot, bool sBit, bool dBit) {
 						TexStore::PackedSlot copied{};
@@ -2416,6 +2450,8 @@ static bool TryRecordCopiedDescriptorsContiguousDest(
 							}
 							hasSrc = curSrcTexChunk &&
 								TexStore::ReadSlotPackedLockFree(curSrcTexChunk->slots[sSlot & kTexChunkMask], &copied);
+							if (hasSrc && !includeCbv && (copied.flagsAndOccupied & TexStore::kFlagIsCbv))
+								hasSrc = false;
 						}
 						if (hasSrc) {
 							const UINT dChunkIdx = dSlot / kTexChunkSlots;
@@ -2429,9 +2465,12 @@ static bool TryRecordCopiedDescriptorsContiguousDest(
 									dstTexBytes = destHeap->EnsureNativeTex2DSrvBits();
 									dstTexByteCount = dstTexBytes ? destHeap->nativeTex2DSrvByteCount.load(std::memory_order_relaxed) : 0;
 								}
-								if (!dBit && dstTexBytes && dSlot < dstTexByteCount &&
-									dstTexBytes[dSlot].load(std::memory_order_relaxed) == 0)
-									dstTexBytes[dSlot].store(1, std::memory_order_release);
+								const uint8_t dstKind = (copied.flagsAndOccupied & TexStore::kFlagIsCbv)
+									? DescriptorHeapRecord::kNativeSlotCbv
+									: DescriptorHeapRecord::kNativeSlotTex2DSrv;
+								if (dstTexBytes && dSlot < dstTexByteCount &&
+									dstTexBytes[dSlot].load(std::memory_order_relaxed) != dstKind)
+									dstTexBytes[dSlot].store(dstKind, std::memory_order_release);
 								dstTexWritten = true;
 							}
 						} else if (dBit) {
@@ -2458,8 +2497,10 @@ static bool TryRecordCopiedDescriptorsContiguousDest(
 							(!dstAnyTex2D || !dstTexBytes || dSlot + 8u <= dstTexByteCount)) {
 							uint64_t s8 = 0;
 							uint64_t d8 = 0;
-							if (curSrcTexBytes)
+							if (curSrcTexBytes) {
 								std::memcpy(&s8, curSrcTexBytes + sSlot, 8);
+								s8 &= srcTexMask64;
+							}
 							if (dstAnyTex2D && dstTexBytes)
 								std::memcpy(&d8, dstTexBytes + dSlot, 8);
 							uint64_t combined = s8 | d8;
@@ -2478,7 +2519,7 @@ static bool TryRecordCopiedDescriptorsContiguousDest(
 							continue;
 						}
 						const bool sBit = curSrcTexBytes && sSlot < curSrcTexByteCount &&
-							curSrcTexBytes[sSlot].load(std::memory_order_acquire) != 0;
+							(curSrcTexBytes[sSlot].load(std::memory_order_acquire) & srcTexMaskByte) != 0;
 						const bool dBit = dstAnyTex2D && dstTexBytes && dSlot < dstTexByteCount &&
 							dstTexBytes[dSlot].load(std::memory_order_acquire) != 0;
 						if (!sBit && !dBit)

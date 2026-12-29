@@ -1303,18 +1303,69 @@ public:
 								heap.cpuStart + static_cast<SIZE_T>(descriptorIndex) * heap.increment;
 							tlsCpuHandles.push_back(cpuHandle);
 						}
-						tlsDescriptors.resize(tlsCpuHandles.size());
-						tlsFound.resize(tlsCpuHandles.size());
-						DX12FindDescriptorSummariesByCpuHandle(
-							tlsCpuHandles.data(), tlsCpuHandles.size(),
-							tlsDescriptors.data(), tlsFound.data(),
-							completeDescriptorResourceInfo);
+						if (tlsCpuHandles.empty())
+							continue;
+						const bool completeLogicalViews = DX12StageGates::CompleteLogicalViews();
 						const bool nativePaletteViews =
 							DX12StageGates::Enabled(DX12StageGates::Gate::NativePaletteViews);
 						const bool tryNativeTex2DSrv =
 							rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV && nativePaletteViews;
 						const bool tryNativeCbv =
 							rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_CBV && nativePaletteViews;
+						if (!completeLogicalViews) {
+							if (!tryNativeTex2DSrv && !tryNativeCbv)
+								continue;
+							DX12DescriptorHeapShadowUtils::ResolvedHeapSlotRaw rawBase{};
+							if (!DX12DescriptorHeapShadowUtils::ResolveHeapSlotFastRaw(
+									tlsCpuHandles[0], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, &rawBase) ||
+								!rawBase.heap ||
+								!rawBase.heap->hasNativeTexture2DSrvs.load(std::memory_order_acquire))
+								continue;
+							const UINT rangeSlots = static_cast<UINT>(tlsCpuHandles.size());
+							if (tryNativeTex2DSrv &&
+								!rawBase.heap->HasAnyNativeTex2DSrvBitInRange(rawBase.slot, rangeSlots))
+								continue;
+							if (tryNativeCbv &&
+								!rawBase.heap->HasAnyNativeSlotInRange(rawBase.slot, rangeSlots, true))
+								continue;
+							for (UINT offset = 0; offset < rangeSlots; ++offset) {
+								const UINT slotIdx = rawBase.slot + offset;
+								if (tryNativeTex2DSrv && !rawBase.heap->HasNativeTex2DSrvBit(slotIdx))
+									continue;
+								if (tryNativeCbv && !rawBase.heap->HasNativeCbvBit(slotIdx))
+									continue;
+								DX12DescriptorSummary descSummary{};
+								const bool ok = tryNativeTex2DSrv
+									? DX12FindNativeTexture2DSrv(tlsCpuHandles[offset], &descSummary)
+									: DX12FindNativeCbv(tlsCpuHandles[offset], &descSummary);
+								if (!ok || descSummary.kind != descriptorKind)
+									continue;
+								DX12CurrentComputeUavBinding binding;
+								binding.rootParameterIndex = root;
+								binding.rangeIndex = range.rangeIndex;
+								binding.shaderVisibility = range.shaderVisibility;
+								binding.shaderRegister = range.baseShaderRegister + offset;
+								binding.registerSpace = range.registerSpace;
+								binding.descriptorOffset = range.effectiveOffset + offset;
+								binding.descriptorIncrement = heap.increment;
+								binding.tableCopyCount = count;
+								binding.tableCpuStart =
+									heap.cpuStart + static_cast<SIZE_T>(tableBaseIndex) * heap.increment;
+								binding.tableGpuStart.ptr =
+									heap.gpuStart + tableBaseIndex * heap.increment;
+								binding.tableHeap = heap.heap;
+								binding.descriptor = std::move(descSummary);
+								binding.hasDescriptor = true;
+								outBindings->push_back(std::move(binding));
+							}
+							continue;
+						}
+						tlsDescriptors.resize(tlsCpuHandles.size());
+						tlsFound.resize(tlsCpuHandles.size());
+						DX12FindDescriptorSummariesByCpuHandle(
+							tlsCpuHandles.data(), tlsCpuHandles.size(),
+							tlsDescriptors.data(), tlsFound.data(),
+							completeDescriptorResourceInfo);
 						for (UINT offset = 0; offset < tlsCpuHandles.size(); ++offset) {
 							if (!tlsFound[offset] && tryNativeTex2DSrv) {
 								tlsFound[offset] = DX12FindNativeTexture2DSrv(

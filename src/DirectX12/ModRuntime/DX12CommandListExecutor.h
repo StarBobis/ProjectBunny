@@ -6932,8 +6932,11 @@ public:
 		const DX12ThisTargetInfo *explicitThisInfo = nullptr)
 	{
 		observedDynamicCommandState = true;
-		if (!mExecuteCommands || (!action.clearValues && !action.clearSpec) || !mDevice || !mCommandList)
+		if (!mExecuteCommands || (!action.clearValues && !action.clearSpec) || !mDevice || !mCommandList) {
+			if (mRecordIndependentCacheDeps)
+				BlockIndependentCache();
 			return;
+		}
 		const bool isGraphicsDrawContext = mReplacement && mExecuteDrawActions &&
 			mVm.call.type != DrawCall::Dispatch && mVm.call.type != DrawCall::DispatchIndirect;
 		const bool deferToPassEnd = std::any_of(mCallerGraphicsStates.begin(), mCallerGraphicsStates.end(),
@@ -6969,6 +6972,8 @@ public:
 				return;
 			}
 		}
+		if (mRecordIndependentCacheDeps)
+			BlockIndependentCache();
 		if (!mComputeSession)
 			mComputeSession = std::make_unique<DX12CustomComputeSession>();
 		Microsoft::WRL::ComPtr<ID3D12Resource> retainedThis;
@@ -10763,8 +10768,6 @@ public:
 			return true;
 		}
 		if (action.kind == Bunny::CommandListActionKind::ClearUav) {
-			if (mRecordIndependentCacheDeps && mVm.Active())
-				BlockIndependentCache();
 			if (mVm.Active())
 				ApplyUavClear(action, mReloadGeneration);
 			return true;

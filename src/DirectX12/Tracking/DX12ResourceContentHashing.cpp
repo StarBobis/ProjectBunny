@@ -1759,7 +1759,8 @@ public:
 	// heaviest observed scene and still leave room for a larger one; the table
 	// is heap-owned per resolving thread and only allocated once it is used.
 	static constexpr size_t kSetCount = 4096;
-	static constexpr size_t kWayCount = 2;
+	static constexpr size_t kWayCount = 4;
+	static constexpr size_t kPersistentWays = 3; // ways 0..2 for DEFAULT/non-upload; way 3 for transient UPLOAD
 
 	struct Entry
 	{
@@ -1831,23 +1832,41 @@ public:
 	static void Publish(
 		UINT64 gpuVa, UINT64 size, UINT stride, UINT format, UINT slot,
 		UINT32 hash, UINT64 resolveGeneration, UINT64 resourceGeneration,
-		ID3D12Resource *resource, DX12ResourcePublishedState *publishedState)
+		ID3D12Resource *resource, DX12ResourcePublishedState *publishedState,
+		bool isTransientUpload = false)
 	{
 		if (!hash)
 			return;
-		Entry *set = SetFor(gpuVa, size, stride, format, slot);
-		// A way already holding this key is refreshed in place; otherwise the
-		// first way holding a different key is replaced. Two ways keep the
-		// frame-to-frame working set of one recording thread resident without a
-		// recency update on the hot path.
-		Entry *target = &set[0];
+		size_t setIdx = 0;
+		Entry *set = SetFor(gpuVa, size, stride, format, slot, &setIdx);
+		Entry *target = nullptr;
 		for (size_t way = 0; way < kWayCount; ++way) {
 			const Entry &entry = set[way];
-			if (!entry.hash || (entry.gpuVa == gpuVa && entry.size == size &&
-					entry.stride == stride && entry.format == format &&
-					entry.slot == slot)) {
+			if (entry.hash && entry.gpuVa == gpuVa && entry.size == size &&
+				entry.stride == stride && entry.format == format &&
+				entry.slot == slot) {
 				target = &set[way];
 				break;
+			}
+		}
+		if (!target) {
+			if (isTransientUpload) {
+				// Confine streaming UPLOAD ring-buffer slices to the last way so
+				// per-frame particle/UI ring offsets never evict DEFAULT-heap meshes.
+				target = &set[kWayCount - 1];
+			} else {
+				for (size_t way = 0; way < kPersistentWays; ++way) {
+					if (!set[way].hash) {
+						target = &set[way];
+						break;
+					}
+				}
+				if (!target) {
+					uint8_t &hand = ClockHands()[setIdx];
+					const size_t victim = hand < kPersistentWays ? hand : 0u;
+					hand = static_cast<uint8_t>((victim + 1u) == kPersistentWays ? 0u : (victim + 1u));
+					target = &set[victim];
+				}
 			}
 		}
 		target->gpuVa = gpuVa;
@@ -1885,7 +1904,8 @@ private:
 	// after a full avalanche (the same splitmix64 finalizer the IA signature
 	// uses), because a partial mix left neighbouring views of one buffer sharing
 	// a set - 512 views landed in 64 sets and thrashed two ways.
-	static Entry *SetFor(UINT64 gpuVa, UINT64 size, UINT stride, UINT format, UINT slot)
+	static Entry *SetFor(UINT64 gpuVa, UINT64 size, UINT stride, UINT format, UINT slot,
+		size_t *outSetIdx = nullptr)
 	{
 		UINT64 key = gpuVa ^ (size * 0x9e3779b97f4a7c15ull);
 		key ^= static_cast<UINT64>(stride) << 32;
@@ -1897,6 +1917,8 @@ private:
 		key *= 0x94d049bb133111ebull;
 		key ^= key >> 31;
 		const size_t set = static_cast<size_t>(key) & (kSetCount - 1);
+		if (outSetIdx)
+			*outSetIdx = set;
 		return &Table()[set * kWayCount];
 	}
 
@@ -1909,6 +1931,14 @@ private:
 			table = std::make_unique<Entry[]>(kSetCount * kWayCount);
 		return table.get();
 	}
+
+	static uint8_t *ClockHands()
+	{
+		static thread_local std::unique_ptr<uint8_t[]> hands;
+		if (!hands)
+			hands = std::make_unique<uint8_t[]>(kSetCount);
+		return hands.get();
+	}
 };
 
 
@@ -1918,183 +1948,18 @@ uint32_t DX12HashIaBufferContentView(
 	if (!gpuVirtualAddress || !size)
 		return 0;
 
-	// L1 uses GPUVA to exploit temporal locality.
-	// L2 uses resource identity, offset, and size for stable reuse.
-	// This matches the DX11 resource, offset, and size key model.
-	// Resource-generation invalidation:
-	// - Resolved resources publish identity through a stable lock-free token.
-	// - Unresolved GPUVA ranges fall back to gBufferResolveGeneration.
-	// - CPU-upload content changes bump gBufferContentGeneration.
-	// This keeps IA region hashes reusable across frames without keeping stale
-	// content-derived hashes after upload buffers are rewritten.
-	struct IaHashCacheValue {
-		uint32_t hash = 0;
-		UINT64 resolveGeneration = 0;
-		UINT64 contentGeneration = 0;
-		UINT64 observedGlobalContentGeneration = 0;
-		UINT64 gpuVa = 0;
-		UINT64 size = 0;
-		ID3D12Resource *resource = nullptr;
-		UINT64 resourceGeneration = 0;
-		DX12ResourcePublishedState *publishedState = nullptr;
-		bool tracksContent = false;
-	};
-
-	// -- L1 key (gpuVa-based) --
-	struct IaHashKeyL1 {
-		UINT64 gpuVa; UINT64 sz; UINT str; UINT fmt; UINT sl;
-		bool operator==(const IaHashKeyL1 &o) const {
-			return gpuVa == o.gpuVa && sz == o.sz && str == o.str && fmt == o.fmt && sl == o.sl;
-		}
-	};
-	struct IaHashKeyL1Hasher {
-		size_t operator()(const IaHashKeyL1 &k) const {
-			return static_cast<size_t>(k.gpuVa ^ (k.gpuVa >> 32) ^ k.sz ^ (k.sz >> 32) ^
-				(static_cast<UINT64>(k.str) << 20) ^ (static_cast<UINT64>(k.fmt) << 28) ^
-				(static_cast<UINT64>(k.sl) << 36));
-		}
-	};
-
-	// -- L2 key (resource-based, aligns with DX11) --
-	struct IaHashKeyL2 {
-		void *resource; UINT64 offset; UINT64 viewSz; UINT str; UINT fmt; UINT sl;
-		bool operator==(const IaHashKeyL2 &o) const {
-			return resource == o.resource && offset == o.offset && viewSz == o.viewSz &&
-				str == o.str && fmt == o.fmt && sl == o.sl;
-		}
-	};
-	struct IaHashKeyL2Hasher {
-		size_t operator()(const IaHashKeyL2 &k) const {
-			UINT64 h = reinterpret_cast<UINT64>(k.resource);
-			return static_cast<size_t>(h ^ (h >> 32) ^ k.offset ^ (k.offset >> 32) ^
-				k.viewSz ^ (k.viewSz >> 32) ^
-				(static_cast<UINT64>(k.str) << 20) ^ (static_cast<UINT64>(k.fmt) << 28) ^
-				(static_cast<UINT64>(k.sl) << 36));
-		}
-	};
-
-	struct IaHashKeyL3Resolved {
-		UINT dimension; UINT64 width; UINT height; UINT depthOrArraySize;
-		UINT mipLevels; UINT resourceFormat; UINT sampleCount; UINT sampleQuality;
-		UINT layout; UINT flags; UINT heapType;
-		UINT64 resourceOffset; UINT64 viewSize;
-		UINT str; UINT fmt; UINT sl;
-		bool operator==(const IaHashKeyL3Resolved &o) const {
-			return dimension == o.dimension &&
-				width == o.width &&
-				height == o.height &&
-				depthOrArraySize == o.depthOrArraySize &&
-				mipLevels == o.mipLevels &&
-				resourceFormat == o.resourceFormat &&
-				sampleCount == o.sampleCount &&
-				sampleQuality == o.sampleQuality &&
-				layout == o.layout &&
-				flags == o.flags &&
-				heapType == o.heapType &&
-				resourceOffset == o.resourceOffset &&
-				viewSize == o.viewSize &&
-				str == o.str &&
-				fmt == o.fmt &&
-				sl == o.sl;
-		}
-	};
-	struct IaHashKeyL3ResolvedHasher {
-		size_t operator()(const IaHashKeyL3Resolved &k) const {
-			size_t hash = 0x84222325a9582d75ull;
-			auto mix = [&hash](UINT64 value) {
-				hash ^= static_cast<size_t>(value) + 0x9e3779b97f4a7c15ull +
-					(hash << 6) + (hash >> 2);
-			};
-			mix(k.dimension);
-			mix(k.width);
-			mix(k.height);
-			mix(k.depthOrArraySize);
-			mix(k.mipLevels);
-			mix(k.resourceFormat);
-			mix(k.sampleCount);
-			mix(k.sampleQuality);
-			mix(k.layout);
-			mix(k.flags);
-			mix(k.heapType);
-			mix(k.resourceOffset);
-			mix(k.viewSize);
-			mix(k.str);
-			mix(k.fmt);
-			mix(k.sl);
-			return hash;
-		}
-	};
-
-	static thread_local std::unordered_map<IaHashKeyL1, IaHashCacheValue, IaHashKeyL1Hasher> s_cacheL1;
-	static thread_local std::unordered_map<IaHashKeyL2, IaHashCacheValue, IaHashKeyL2Hasher> s_cacheL2;
-	static thread_local std::unordered_map<
-		IaHashKeyL3Resolved,
-		uint32_t,
-		IaHashKeyL3ResolvedHasher> s_cacheL3Resolved;
-	static constexpr size_t MaxL1Entries = 32768;
-	static constexpr size_t MaxL2Entries = 32768;
-	static constexpr size_t MaxL3ResolvedEntries = 65536;
 	const UINT64 resolveGeneration =
 		gBufferResolveInvalidationEpochAtomic.load(std::memory_order_acquire);
-	const UINT64 globalContentGeneration =
-		gBufferContentGeneration.load(std::memory_order_relaxed);
 
-	// -- flat view-keyed memo, ahead of every container lookup below --
+	// 4-way flat set-associative view memo (zero heap node allocations).
+	// Static/DEFAULT-heap views stay pinned across ways 0..2 while transient
+	// per-frame UPLOAD ring-buffer slices use way 3 without thrashing meshes.
 	uint32_t memoHash = 0;
 	if (IaViewHashMemo::TryRead(
 			gpuVirtualAddress, size, stride, format, slot, resolveGeneration,
 			&memoHash))
 		return memoHash;
 
-	// -- L1 lookup (gpuVa-based, fastest) --
-	IaHashKeyL1 keyL1 = { gpuVirtualAddress, size, stride, format, slot };
-	std::unordered_map<IaHashKeyL1, IaHashCacheValue, IaHashKeyL1Hasher>::iterator itL1 = s_cacheL1.find(keyL1);
-	if (itL1 != s_cacheL1.end()) {
-		IaHashCacheValue &cacheValue = itL1->second;
-		bool invalidated = true;
-		const bool hasTrackedResourceIdentity =
-			cacheValue.resource != nullptr &&
-			cacheValue.resourceGeneration != 0 &&
-			cacheValue.publishedState != nullptr;
-		if (!hasTrackedResourceIdentity ||
-		    cacheValue.publishedState->TryRead(
-			    cacheValue.resourceGeneration, nullptr, nullptr, nullptr)) {
-			const UINT64 currentContentGeneration = cacheValue.tracksContent ?
-				(cacheValue.observedGlobalContentGeneration == globalContentGeneration ?
-					cacheValue.contentGeneration :
-					(cacheValue.resource ?
-						DX12GetBufferContentGenerationForResource(cacheValue.resource) :
-						globalContentGeneration)) :
-				cacheValue.contentGeneration;
-			if (cacheValue.contentGeneration == currentContentGeneration) {
-				if (cacheValue.tracksContent)
-					cacheValue.observedGlobalContentGeneration = globalContentGeneration;
-				if (hasTrackedResourceIdentity) {
-					invalidated = false;
-				} else if (cacheValue.resolveGeneration == resolveGeneration) {
-					invalidated = false;
-				} else {
-					AcquireSRWLockShared(&gResourceLock);
-					invalidated = DX12BufferResolveCacheUtils::RangeInvalidatedSinceLocked(
-						cacheValue.gpuVa, cacheValue.gpuVa + cacheValue.size, cacheValue.resolveGeneration);
-					ReleaseSRWLockShared(&gResourceLock);
-					if (!invalidated)
-						cacheValue.resolveGeneration = resolveGeneration;
-				}
-			}
-		}
-		if (!invalidated) {
-			IaViewHashMemo::Publish(
-				gpuVirtualAddress, size, stride, format, slot, cacheValue.hash,
-				cacheValue.resolveGeneration, cacheValue.resourceGeneration,
-				cacheValue.resource, cacheValue.publishedState);
-			return cacheValue.hash;
-		}
-		s_cacheL1.erase(itL1);
-	}
-
-	// -- L2 lookup (resource-based, stable across draws) --
-	// DX11: (resource, offset, viewSize) gpuVa
 	DX12BufferResourceSummary summary = {};
 	const bool resolved = DX12ResolveBufferResourceByGpuVa(gpuVirtualAddress, size, &summary);
 	// DX11 (track_region_hashes off) matches buffers by the FULL RESOURCE
@@ -2106,118 +1971,29 @@ uint32_t DX12HashIaBufferContentView(
 			summary.resourceDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
 			summary.resourceDesc.Width > summary.resourceOffset ?
 		summary.resourceDesc.Width - summary.resourceOffset : size;
-	if (resolved && summary.resource) {
-		IaHashKeyL2 keyL2 = { summary.resource,
-			summary.resourceOffset, fullViewSize,
-			stride, format, slot };
-		std::unordered_map<IaHashKeyL2, IaHashCacheValue, IaHashKeyL2Hasher>::iterator itL2 = s_cacheL2.find(keyL2);
-		if (itL2 != s_cacheL2.end()) {
-			IaHashCacheValue &cacheValue = itL2->second;
-			bool invalidated = true;
-			const bool hasTrackedResourceIdentity =
-				cacheValue.resource != nullptr &&
-				cacheValue.resourceGeneration != 0 &&
-				cacheValue.publishedState != nullptr;
-			if (!hasTrackedResourceIdentity ||
-			    cacheValue.publishedState->TryRead(
-				    cacheValue.resourceGeneration, nullptr, nullptr, nullptr)) {
-				const UINT64 currentContentGeneration = cacheValue.tracksContent ?
-					(cacheValue.observedGlobalContentGeneration == globalContentGeneration ?
-						cacheValue.contentGeneration :
-						(cacheValue.resource ?
-							DX12GetBufferContentGenerationForResource(cacheValue.resource) :
-							globalContentGeneration)) :
-					cacheValue.contentGeneration;
-				if (cacheValue.contentGeneration == currentContentGeneration) {
-					if (cacheValue.tracksContent)
-						cacheValue.observedGlobalContentGeneration = globalContentGeneration;
-					if (hasTrackedResourceIdentity) {
-						invalidated = false;
-					} else if (cacheValue.resolveGeneration == resolveGeneration) {
-						invalidated = false;
-					} else {
-						AcquireSRWLockShared(&gResourceLock);
-						invalidated = DX12BufferResolveCacheUtils::RangeInvalidatedSinceLocked(
-							cacheValue.gpuVa, cacheValue.gpuVa + cacheValue.size, cacheValue.resolveGeneration);
-						ReleaseSRWLockShared(&gResourceLock);
-						if (!invalidated)
-							cacheValue.resolveGeneration = resolveGeneration;
-					}
-				}
-			}
-			if (!invalidated) {
-				s_cacheL1[keyL1] = cacheValue;
-				IaViewHashMemo::Publish(
-					gpuVirtualAddress, size, stride, format, slot, cacheValue.hash,
-					cacheValue.resolveGeneration, cacheValue.resourceGeneration,
-					cacheValue.resource, cacheValue.publishedState);
-				return cacheValue.hash;
-			}
-			s_cacheL2.erase(itL2);
-		}
-	}
-
-	uint32_t hash = 0;
-	const UINT64 contentGeneration = resolved && summary.resource ?
-		DX12GetBufferContentGenerationForResource(summary.resource) :
-		globalContentGeneration;
 
 	// The IA hash is intentionally metadata-only (full-resource extent):
-	// content-based hashing depends on the CPU content cache, which is empty
-	// for buffers recreated through GPU-only paths (scene switches). A cache
-	// miss then fell back to a different (metadata) value, so hashes recorded
-	// while the cache was warm stopped matching after a scene switch - and
-	// attempting to recover the content via asynchronous GPU readbacks flooded
-	// the game queue with copy commands during scene-switch resource storms,
-	// stalling the GPU. The metadata hash over the full resource extent is
-	// deterministic (independent of cache state), so recording and matching
-	// always agree.
+	// deterministic ~15 ns arithmetic over resource metadata, eliminating
+	// 131K std::unordered_map heap nodes and per-frame ring-buffer malloc/free churn.
+	uint32_t hash = 0;
 	const uint32_t tag = MakeTrackerFourCC('D', 'X', 'I', 'A');
 	hash = HashBytes(hash, &tag, sizeof(tag));
 
 	if (resolved && summary.hasResourceDesc) {
 		const D3D12_RESOURCE_DESC &desc = summary.resourceDesc;
-		IaHashKeyL3Resolved keyL3 = {
-			static_cast<UINT>(desc.Dimension),
-			desc.Width,
-			desc.Height,
-			desc.DepthOrArraySize,
-			desc.MipLevels,
-			static_cast<UINT>(desc.Format),
-			desc.SampleDesc.Count,
-			desc.SampleDesc.Quality,
-			static_cast<UINT>(desc.Layout),
-			static_cast<UINT>(desc.Flags),
-			summary.resourceHeapType,
-			summary.resourceOffset,
-			fullViewSize,
-			stride,
-			format,
-			slot
-		};
-		std::unordered_map<
-			IaHashKeyL3Resolved,
-			uint32_t,
-			IaHashKeyL3ResolvedHasher>::iterator itL3 =
-			s_cacheL3Resolved.find(keyL3);
-		if (itL3 != s_cacheL3Resolved.end()) {
-			hash = itL3->second;
-		} else {
-			hash = HashBytes(hash, &desc.Dimension, sizeof(desc.Dimension));
-			hash = HashBytes(hash, &desc.Width, sizeof(desc.Width));
-			hash = HashBytes(hash, &desc.Height, sizeof(desc.Height));
-			hash = HashBytes(hash, &desc.DepthOrArraySize, sizeof(desc.DepthOrArraySize));
-			hash = HashBytes(hash, &desc.MipLevels, sizeof(desc.MipLevels));
-			hash = HashBytes(hash, &desc.Format, sizeof(desc.Format));
-			hash = HashBytes(hash, &desc.SampleDesc.Count, sizeof(desc.SampleDesc.Count));
-			hash = HashBytes(hash, &desc.SampleDesc.Quality, sizeof(desc.SampleDesc.Quality));
-			hash = HashBytes(hash, &desc.Layout, sizeof(desc.Layout));
-			hash = HashBytes(hash, &desc.Flags, sizeof(desc.Flags));
-			hash = HashBytes(hash, &summary.resourceHeapType, sizeof(summary.resourceHeapType));
-			hash = HashBytes(hash, &summary.resourceOffset, sizeof(summary.resourceOffset));
-			hash = HashBytes(hash, &fullViewSize, sizeof(fullViewSize));
-			s_cacheL3Resolved[keyL3] = hash;
-		}
+		hash = HashBytes(hash, &desc.Dimension, sizeof(desc.Dimension));
+		hash = HashBytes(hash, &desc.Width, sizeof(desc.Width));
+		hash = HashBytes(hash, &desc.Height, sizeof(desc.Height));
+		hash = HashBytes(hash, &desc.DepthOrArraySize, sizeof(desc.DepthOrArraySize));
+		hash = HashBytes(hash, &desc.MipLevels, sizeof(desc.MipLevels));
+		hash = HashBytes(hash, &desc.Format, sizeof(desc.Format));
+		hash = HashBytes(hash, &desc.SampleDesc.Count, sizeof(desc.SampleDesc.Count));
+		hash = HashBytes(hash, &desc.SampleDesc.Quality, sizeof(desc.SampleDesc.Quality));
+		hash = HashBytes(hash, &desc.Layout, sizeof(desc.Layout));
+		hash = HashBytes(hash, &desc.Flags, sizeof(desc.Flags));
+		hash = HashBytes(hash, &summary.resourceHeapType, sizeof(summary.resourceHeapType));
+		hash = HashBytes(hash, &summary.resourceOffset, sizeof(summary.resourceOffset));
+		hash = HashBytes(hash, &fullViewSize, sizeof(fullViewSize));
 	} else {
 		hash = HashBytes(hash, &fullViewSize, sizeof(fullViewSize));
 	}
@@ -2226,35 +2002,15 @@ uint32_t DX12HashIaBufferContentView(
 	hash = HashBytes(hash, &format, sizeof(format));
 	hash = HashBytes(hash, &slot, sizeof(slot));
 
-	IaHashCacheValue cacheValue;
-	cacheValue.hash = hash;
-	cacheValue.resolveGeneration = resolveGeneration;
-	cacheValue.contentGeneration = contentGeneration;
-	cacheValue.observedGlobalContentGeneration = globalContentGeneration;
-	cacheValue.gpuVa = gpuVirtualAddress;
-	cacheValue.size = fullViewSize;
-	cacheValue.resource = resolved ? summary.resource : nullptr;
-	cacheValue.resourceGeneration =
-		resolved ? summary.resourceGeneration : 0;
-	cacheValue.publishedState = resolved ? summary.publishedState : nullptr;
-	cacheValue.tracksContent = false;
-	s_cacheL1[keyL1] = cacheValue;
+	const bool isTransientUpload = resolved && summary.hasResourceHeapType &&
+		summary.resourceHeapType == static_cast<UINT>(D3D12_HEAP_TYPE_UPLOAD);
 	IaViewHashMemo::Publish(
-		gpuVirtualAddress, size, stride, format, slot, cacheValue.hash,
-		cacheValue.resolveGeneration, cacheValue.resourceGeneration,
-		cacheValue.resource, cacheValue.publishedState);
-	if (resolved && summary.resource) {
-		IaHashKeyL2 keyL2 = { summary.resource,
-			summary.resourceOffset, fullViewSize,
-			stride, format, slot };
-		s_cacheL2[keyL2] = cacheValue;
-	}
-	if (s_cacheL1.size() > MaxL1Entries)
-		s_cacheL1.erase(s_cacheL1.begin());
-	if (s_cacheL2.size() > MaxL2Entries)
-		s_cacheL2.erase(s_cacheL2.begin());
-	if (s_cacheL3Resolved.size() > MaxL3ResolvedEntries)
-		s_cacheL3Resolved.erase(s_cacheL3Resolved.begin());
+		gpuVirtualAddress, size, stride, format, slot, hash,
+		resolveGeneration,
+		resolved ? summary.resourceGeneration : 0,
+		resolved ? summary.resource : nullptr,
+		resolved ? summary.publishedState : nullptr,
+		isTransientUpload);
 	return hash;
 }
 

@@ -3106,6 +3106,7 @@ void DX12EvictIdlePersistentCopyBuffers(UINT64 currentPresent);
 void DX12AppendVramDiagJson(std::string &json);
 UINT64 DX12VramEvictionVersion();
 void DX12BumpVramEvictionVersion();
+UINT64 DX12DynamicRtPayloadVersion();
 
 
 DX12IaHashState EmptyIaHashState();

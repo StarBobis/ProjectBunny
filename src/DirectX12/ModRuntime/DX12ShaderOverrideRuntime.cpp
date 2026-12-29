@@ -2329,9 +2329,11 @@ struct IndependentDrawCacheEntry
 	UINT64 reloadGeneration = 0;
 	UINT64 retirementVersion = 0;
 	UINT64 vramEvictionVersion = 0;
+	UINT64 dynamicRtPayloadVersion = 0;
 	std::uint64_t fastRevision = 0;
 	std::uint64_t aliasRevision = 0;
 	bool hasEffect = false;
+	bool hasDynamicRtTargets = false;
 	bool outputMatchesRt0 = false;
 	UINT64 outputRt0Width = 0;
 	UINT outputRt0Height = 0;
@@ -2639,6 +2641,7 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 
 	const UINT64 retirementVersion = DX12PipelineRetirementVersion();
 	const UINT64 vramEvictionVersion = DX12VramEvictionVersion();
+	const UINT64 dynamicRtPayloadVersion = DX12DynamicRtPayloadVersion();
 	const auto *fastTable = MigotoCommandVmUtils::GetThreadFastTable();
 	const std::uint64_t fastRevision = fastTable ? fastTable->revision : 0;
 	const std::uint64_t aliasRevision = gResourceAliases.Revision();
@@ -2792,7 +2795,8 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 			auto &entry = *variants[vi];
 			bool valid = entry.reloadGeneration == generation &&
 				entry.retirementVersion == retirementVersion &&
-				entry.fastRevision == fastRevision;
+				entry.fastRevision == fastRevision &&
+				(!entry.hasDynamicRtTargets || entry.dynamicRtPayloadVersion == dynamicRtPayloadVersion);
 			if (valid && entry.aliasRevision != aliasRevision) {
 				if (!entry.readGlobalAliases.empty()) {
 					for (const auto &ra : entry.readGlobalAliases) {
@@ -3551,15 +3555,19 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 				adoptPatchList(entry.templateReplacement.originalDraw.orderedSrvPatches);
 				for (auto &draw : entry.templateReplacement.draws)
 					adoptPatchList(draw.orderedSrvPatches);
-				if (output.outputOverride && output.outputOverride->rtResources[0]) {
-					const auto desc = output.outputOverride->rtResources[0]->GetDesc();
-					entry.outputRt0Width = desc.Width;
-					entry.outputRt0Height = desc.Height;
-					entry.outputMatchesRt0 = (desc.Width == cacheKey.rt0Width && desc.Height == cacheKey.rt0Height);
+				if (output.outputOverride) {
+					entry.hasDynamicRtTargets = true;
+					if (output.outputOverride->rtResources[0]) {
+						const auto desc = output.outputOverride->rtResources[0]->GetDesc();
+						entry.outputRt0Width = desc.Width;
+						entry.outputRt0Height = desc.Height;
+						entry.outputMatchesRt0 = (desc.Width == cacheKey.rt0Width && desc.Height == cacheKey.rt0Height);
+					}
 				}
 				auto trackRt0Sized = [&](ID3D12Resource *res) {
 					if (!res)
 						return;
+					entry.hasDynamicRtTargets = true;
 					for (const auto &existing : entry.trackedRt0SizedResources) {
 						if (existing.resource == res)
 							return;
@@ -3569,10 +3577,14 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 						entry.trackedRt0SizedResources.push_back({ res, desc.Width, desc.Height });
 				};
 				for (const auto &draw : output.draws) {
-					if (draw.outputOverride)
+					if (draw.outputOverride) {
+						entry.hasDynamicRtTargets = true;
 						trackRt0Sized(draw.outputOverride->rtResources[0].Get());
-					if (draw.clearRenderTarget)
+					}
+					if (draw.clearRenderTarget) {
+						entry.hasDynamicRtTargets = true;
 						trackRt0Sized(draw.clearRenderTarget->resource.Get());
+					}
 					if (draw.inlineCustomDraw) {
 						for (const auto &[slotIdx, slotView] : draw.inlineCustomDraw->textureSlots) {
 							(void)slotIdx;
@@ -3581,6 +3593,8 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 						}
 					}
 				}
+				if (entry.hasDynamicRtTargets)
+					entry.dynamicRtPayloadVersion = dynamicRtPayloadVersion;
 				// Demote cached texture views to weak_ptr so TLS draw cache entries never
 				// pin VRAM textures against LRU auto-eviction across frames.
 				for (size_t i = 0; i < entry.templateReplacement.drawSrvPatches.size(); ++i) {

@@ -828,6 +828,7 @@ bool DX12FindDescriptorSummaryByCpuHandle(
 bool DX12FindNativePaletteView(SIZE_T cpuHandle, DX12DescriptorSummary *summary);
 bool DX12FindNativeTexture2DSrv(SIZE_T cpuHandle, DX12DescriptorSummary *summary);
 bool DX12FindNativeCbv(SIZE_T cpuHandle, DX12DescriptorSummary *summary);
+inline std::atomic<bool> gDX12IniNeedsNativeCbv{true};
 bool DX12FindDescriptorSummaryByCpuHandleLight(
 	SIZE_T cpuHandle, DX12DescriptorSummary *summary);
 void DX12FindDescriptorSummariesByCpuHandle(

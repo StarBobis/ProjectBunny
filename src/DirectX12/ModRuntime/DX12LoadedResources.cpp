@@ -2616,9 +2616,16 @@ void ReleaseLoadedResourcesLocked()
 	gEvictLastActiveState.clear();
 }
 
+static std::atomic<UINT64> gDynamicRtPayloadVersion{1};
+
 UINT64 DX12VramEvictionVersion()
 {
 	return gVramEvictionVersion.load(std::memory_order_acquire);
+}
+
+UINT64 DX12DynamicRtPayloadVersion()
+{
+	return gDynamicRtPayloadVersion.load(std::memory_order_acquire);
 }
 
 void DX12BumpVramEvictionVersion()
@@ -2948,6 +2955,10 @@ void ReleaseLoadedResourceObjects(DX12LoadedResource *resource)
 	}
 	std::atomic_ref(resource->uavGpuSubmitted).store(0u, std::memory_order_release);
 	std::atomic_ref(resource->uavDirtyOnList).store(nullptr, std::memory_order_release);
+	if (!resource->evictableFileTexture &&
+		(resource->rtvHeap || resource->dsvHeap || resource->uavHeap || resource->drawSrvTextureResource)) {
+		gDynamicRtPayloadVersion.fetch_add(1, std::memory_order_release);
+	}
 	if (resource->uavHeap) {
 		RetirePreSkinDescriptorHeap(resource->uavHeap);
 		resource->uavHeap = nullptr;
@@ -3060,7 +3071,7 @@ bool DX12EnsureNamedRenderTargetView(ID3D12Device *device, const std::wstring &n
 {
 	if (!device || name.empty())
 		return false;
-	const std::wstring resolved = gResourceAliases.HasAny() ? gResourceAliases.Resolve(name) : name;
+	const std::wstring resolved = gResourceAliases.Resolve(name);
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
 	auto entryIt = gLoadedResources.find(resolved);
 	if (entryIt != gLoadedResources.end()) {
@@ -3302,7 +3313,7 @@ bool DX12EnsureNamedDepthStencilView(ID3D12Device *device, const std::wstring &n
 {
 	if (!device || name.empty())
 		return false;
-	const std::wstring resolved = gResourceAliases.HasAny() ? gResourceAliases.Resolve(name) : name;
+	const std::wstring resolved = gResourceAliases.Resolve(name);
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
 	auto &entry = gLoadedResources[resolved];
 	if (entry.dsvHeap && entry.dsvCpu.ptr && entry.drawSrvTextureResource) {
