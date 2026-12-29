@@ -7,6 +7,12 @@
 #include <string>
 
 namespace {
+std::string path_to_utf8(const std::filesystem::path& value)
+{
+    const auto u8 = value.u8string();
+    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+}
+
 void check_isolation(bool ok, const char* message)
 {
     if (!ok) throw std::runtime_error(message);
@@ -139,7 +145,7 @@ int run_dx11_regression_isolated(int argc, char** argv)
             std::filesystem::copy_file(original.parent_path() / name, fixture.path / name);
         const auto sanitizer = original.parent_path() / L"clang_rt.asan_dynamic-x86_64.dll";
         if (std::filesystem::exists(sanitizer)) std::filesystem::copy_file(sanitizer, fixture.path / sanitizer.filename());
-        std::printf("Isolated regression directory: %s\n", fixture.path.u8string().c_str()); std::fflush(stdout);
+        std::printf("Isolated regression directory: %s\n", path_to_utf8(fixture.path).c_str()); std::fflush(stdout);
         const auto code = run_fixture_child(fixture.path / original.filename(), fixture.path, argc, argv);
         fixture.clean();
         return static_cast<int>(code);

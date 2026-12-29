@@ -2611,7 +2611,7 @@ uint32_t GetRegionHash(HackerContext* context, ID3D11Buffer* buffer, UINT offset
 	uint32_t hash;
 
 	// Lookup offset in L2 cache. This one is slower and requires `handle_info` lookup.
-	RegionHashKeyL2 level_2_cache_key{ (uint64_t)offset, size };
+	RegionHashKeyL2 level_2_cache_key{ offset, size };
 	hash = handle_info->GetCachedRegionHash(level_2_cache_key);
 	if (hash) {
 		if (!custom_resource)

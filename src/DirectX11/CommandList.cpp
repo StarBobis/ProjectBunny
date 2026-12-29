@@ -2311,7 +2311,7 @@ public:
 	}
 };
 
-void DrawCommand::do_indirect_draw_call(CommandListState *state, char *name,
+void DrawCommand::do_indirect_draw_call(CommandListState *state, const char *name,
 		void (__stdcall ID3D11DeviceContext::*IndirectDrawCall)(THIS_
 		ID3D11Buffer *pBufferForArgs,
 		UINT AlignedByteOffsetForArgs))
@@ -3276,11 +3276,13 @@ bool CustomShader::compile(char type, wchar_t *filename, const wstring *wname, c
 	// XXX: If we allow the compilation to be customised further (e.g. with
 	// addition preprocessor defines), make the cache filename unique for
 	// each possible combination
-	wchar_t *ext = wcsrchr(wpath, L'.');
-	if (ext > wcsrchr(wpath, L'\\'))
-		swprintf_s(cache_path, MAX_PATH, L"%.*s.%S.%x.bin", (int)(ext - wpath), wpath, shaderModel, (UINT)compile_flags);
-	else
-		swprintf_s(cache_path, MAX_PATH, L"%s.%S.%x.bin", wpath, shaderModel, (UINT)compile_flags);
+	{
+		wchar_t *ext = wcsrchr(wpath, L'.');
+		if (ext > wcsrchr(wpath, L'\\'))
+			swprintf_s(cache_path, MAX_PATH, L"%.*s.%S.%x.bin", (int)(ext - wpath), wpath, shaderModel, (UINT)compile_flags);
+		else
+			swprintf_s(cache_path, MAX_PATH, L"%s.%S.%x.bin", wpath, shaderModel, (UINT)compile_flags);
+	}
 
 	GetFileTime(f, NULL, NULL, &timestamp);
 	if (load_cached_shader(timestamp, cache_path, ppBytecode)) {
@@ -9844,10 +9846,10 @@ CommandListCommand* parse_pool_variable_operation(const wchar_t *section, Resour
 	//	lookup_enum_name(ResourceCopyTargetTypeNames, dst.type), lookup_enum_name(ResourceCopyTargetEvaluationModeNames, dst.evaluation_mode), val->c_str());
 
 	if (!dst.custom_resource_pool)
-		return false;
+		return nullptr;
 
 	if (val->empty())
-		return false;
+		return nullptr;
 
 	PoolVariableOperation* command = new PoolVariableOperation();
 
@@ -12855,7 +12857,7 @@ static DXGI_FORMAT MakeNonDSVFormat(DXGI_FORMAT fmt)
 template <typename DescType>
 static void Texture2DDescResolveMSAA(DescType *desc) {}
 template <>
-static void Texture2DDescResolveMSAA(D3D11_TEXTURE2D_DESC *desc)
+void Texture2DDescResolveMSAA(D3D11_TEXTURE2D_DESC *desc)
 {
 	desc->SampleDesc.Count = 1;
 	desc->SampleDesc.Quality = 0;
@@ -14356,21 +14358,23 @@ void ResourceCopyOperation::CopyResourceToResource(
 		buf_dst_size = 0;
 	}
 
-	UINT compute_om_uav_slots = 0;
-	if (plain_shader_ref && dst_view && dst_view == cached_view) {
-		if (buffer_cannot_bind_om_target) {
-			const auto level = state->mOrigDevice1->GetFeatureLevel();
-			if (level >= D3D_FEATURE_LEVEL_11_0)
-				compute_om_uav_slots = level >= D3D_FEATURE_LEVEL_11_1 ? D3D11_1_UAV_SLOT_COUNT : D3D11_PS_CS_UAV_REGISTER_COUNT;
+	{
+		UINT compute_om_uav_slots = 0;
+		if (plain_shader_ref && dst_view && dst_view == cached_view) {
+			if (buffer_cannot_bind_om_target) {
+				const auto level = state->mOrigDevice1->GetFeatureLevel();
+				if (level >= D3D_FEATURE_LEVEL_11_0)
+					compute_om_uav_slots = level >= D3D_FEATURE_LEVEL_11_1 ? D3D11_1_UAV_SLOT_COUNT : D3D11_PS_CS_UAV_REGISTER_COUNT;
+			}
+			shader_ref_resource = dst_resource;
+			shader_ref_device = state->mOrigDevice1;
+			shader_ref_type = dst.type;
+			shader_ref_input = shader_ref_fields;
+			compute_ref_om_uav_slots = compute_om_uav_slots;
 		}
-		shader_ref_resource = dst_resource;
-		shader_ref_device = state->mOrigDevice1;
-		shader_ref_type = dst.type;
-		shader_ref_input = shader_ref_fields;
-		compute_ref_om_uav_slots = compute_om_uav_slots;
+		PublishResourceBinding(dst, state, dst_resource, dst_view, stride, offset, format, buf_dst_size, deferred,
+			selected_window, original_metadata, compute_om_uav_slots);
 	}
-	PublishResourceBinding(dst, state, dst_resource, dst_view, stride, offset, format, buf_dst_size, deferred,
-		selected_window, original_metadata, compute_om_uav_slots);
 	if (reuse_depth && !buf_dst_size && dst_resource && dst_resource != src_resource &&
 		dst_custom_resource->resource == dst_resource && !dst_custom_resource->is_null) {
 		auto& snapshot = state->depth_snapshot;

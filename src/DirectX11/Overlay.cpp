@@ -525,7 +525,7 @@ void Overlay::DrawOutlinedString(OverlayTextFont *font, wchar_t const *text, Dir
 // The active shader will show where we are in each list. / 0 / 0 will mean that we are not 
 // actively searching. 
 
-static void AppendShaderText(wchar_t *fullLine, wchar_t *type, int pos, size_t size)
+static void AppendShaderText(wchar_t *fullLine, const wchar_t *type, int pos, size_t size)
 {
 	bool vb = type && type[0] == L'V' && type[1] == L'B';
 	if (size == 0 && (!vb))
@@ -580,7 +580,7 @@ static void CreateShaderCountString(wchar_t *counts)
 
 static bool FindInfoText(wchar_t *info, UINT64 selectedShader)
 {
-	for each (pair<ID3D11DeviceChild *, OriginalShaderInfo> loaded in G->mReloadedShaders)
+	for (const auto &loaded : G->mReloadedShaders)
 	{
 		if ((loaded.second.hash == selectedShader) && !loaded.second.infoText.empty())
 		{
@@ -631,7 +631,7 @@ std::wstring FormatSet(const std::set<uint32_t>& s, const std::wstring& sep, con
 // example, we'll show one line for each, but only those that are present
 // in ShaderFixes and have something other than a blank line at the top.
 
-void Overlay::DrawShaderInfoLine(char *type, UINT64 selectedShader, float *y, bool shader)
+void Overlay::DrawShaderInfoLine(const char *type, UINT64 selectedShader, float *y, bool shader)
 {
 	if (*y >= mResolution.y)
 		return;

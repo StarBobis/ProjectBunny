@@ -33,7 +33,7 @@ std::string TestCompilerUnicodeDiagnostics()
     const auto directory = std::filesystem::absolute(L"compiler-中文-😀");
     std::filesystem::create_directories(directory / L"子目录");
     std::ofstream(directory / L"头文件.hlsl") << "#define HEADER_VALUE 1\n";
-    std::ofstream(directory / L"子目录" / L"nested.hlsl") << u8"#include \"头文件.hlsl\"\n";
+    std::ofstream(directory / L"子目录" / L"nested.hlsl") << "#include \"头文件.hlsl\"\n";
     std::ofstream(directory / L"子目录" / L"头文件.hlsl") << "#define HEADER_VALUE 2\n";
     const auto path = (directory / L"中文警告.hlsl").wstring();
     const int previousMode = G->recursive_include;
@@ -43,7 +43,7 @@ std::string TestCompilerUnicodeDiagnostics()
         require_batch(std::setlocale(LC_CTYPE, locale) != nullptr, "compiler: select test locale");
         for (int mode : { -1, 0, 1 }) {
             G->recursive_include = mode;
-            const std::string source = u8"#include \"子目录/nested.hlsl\"\n#if HEADER_VALUE != EXPECTED_VALUE\n#error Wrong include directory\n#endif\n"
+            const std::string source = "#include \"子目录/nested.hlsl\"\n#if HEADER_VALUE != EXPECTED_VALUE\n#error Wrong include directory\n#endif\n"
                 "float4 main() : SV_Target { float4 o; o.x = HEADER_VALUE; return o; }";
             const D3D_SHADER_MACRO defines[] = { {"EXPECTED_VALUE", mode > 0 ? "2" : "1"}, {nullptr, nullptr} };
             ComPtr<ID3DBlob> code, errors;
@@ -275,13 +275,13 @@ void test_dx11_overlay_text_regression()
 {
     ULONG_PTR originalComToken = 0;
     const auto originalComStatus = CoGetContextToken(&originalComToken);
-    require_batch(DecodeOverlayUtf8(u8"中文路径：Mods\\迦南夜吻\\十个按键ctrl.ini") ==
+    require_batch(DecodeOverlayUtf8("中文路径：Mods\\迦南夜吻\\十个按键ctrl.ini") ==
         L"中文路径：Mods\\迦南夜吻\\十个按键ctrl.ini", "overlay: UTF-8 Chinese decode");
     require_batch(DecodeOverlayUtf8("").empty(), "overlay: empty UTF-8");
     require_batch(DecodeOverlayUtf8(std::string("A\xffZ", 3)) == L"A\ufffdZ", "overlay: invalid UTF-8 replacement");
-    require_batch(DecodeOverlayUtf8(u8"😀") == L"\U0001f600", "overlay: UTF-8 surrogate pair");
-    require_batch(FormatNarrow("%s %S", u8"中文", L"路径") == L"中文 路径", "overlay: narrow printf UTF-8 and wide arguments");
-    require_batch(FormatWide(L"%s %S", L"中文", u8"路径") == L"中文 路径", "overlay: wide printf UTF-8 arguments");
+    require_batch(DecodeOverlayUtf8("😀") == L"\U0001f600", "overlay: UTF-8 surrogate pair");
+    require_batch(FormatNarrow("%s %S", "中文", L"路径") == L"中文 路径", "overlay: narrow printf UTF-8 and wide arguments");
+    require_batch(FormatWide(L"%s %S", L"中文", "路径") == L"中文 路径", "overlay: wide printf UTF-8 arguments");
     require_batch(FormatNarrow("%s", std::string(4000, 'A').c_str()).size() == 1023, "overlay: bounded format truncation");
 
     bool rejectedNullDevice = false;
@@ -343,7 +343,7 @@ void test_dx11_overlay_text_regression()
         Overlay overlay(device.device, device.wrapper.get(), chain.Get());
         ++G->frame_no; ClearNotices();
         LogOverlayW(LOG_DIRE, L"红色错误：中文路径 Mods\\迦南夜吻\\十个按键ctrl.ini\nHash parse error：hash5");
-        LogOverlay(LOG_INFO, u8"绿色通知：UTF-8 中文显示正常，English 123，😀");
+        LogOverlay(LOG_INFO, "绿色通知：UTF-8 中文显示正常，English 123，😀");
         LogOverlay(LOG_NOTICE, "%s", compilerWarning.c_str());
         LogOverlayW(LOG_WARNING_MONOSPACE, L"橙色警告：等宽统计 VS 5927c81f6515eb11");
         require_batch(GetOverlayNoticeMessages(LOG_DIRE).at(0).find(L"迦南夜吻") != std::wstring::npos,

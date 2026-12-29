@@ -227,7 +227,7 @@ private:
 		void (__stdcall ID3D11DeviceContext::*SetShaderVS2013BUGWORKAROUND)(ID3D11Shader*, ID3D11ClassInstance*const*, UINT),
 		HRESULT (__stdcall ID3D11Device::*CreateShader)(const void*, SIZE_T, ID3D11ClassLinkage*, ID3D11Shader**)
 	>
-	void DeferredShaderReplacement(ID3D11DeviceChild *shader, UINT64 hash, wchar_t *shader_type,
+	void DeferredShaderReplacement(ID3D11DeviceChild *shader, UINT64 hash, const wchar_t *shader_type,
 		ShaderRegexCheck& check, uint64_t generation);
 	void DeferredShaderReplacementBeforeDraw();
 	void DeferredShaderReplacementBeforeDispatch();
@@ -331,7 +331,7 @@ public:
 	} draw_override_miss;
 
 	// public to allow CommandList access
-	void FrameAnalysisLog(char *fmt, ...);
+	void FrameAnalysisLog(const char *fmt, ...);
 	void FrameAnalysisTrigger(FrameAnalysisOptions new_options);
 	void FrameAnalysisDumpIndexedIndirectArgs(ID3D11Buffer *buffer, UINT offset);
 	void FrameAnalysisDump(ID3D11Resource *resource, FrameAnalysisOptions options,

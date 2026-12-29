@@ -17,6 +17,11 @@ extern "C" decltype(&GetModuleHandleExW) __imp_GetModuleHandleExW;
 
 namespace {
 using namespace dx11_slot_test;
+std::string path_to_utf8(const std::filesystem::path& value)
+{
+    const auto u8 = value.u8string();
+    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+}
 const auto loader_create_native = __imp_CreateFileW;
 const auto loader_size_native = __imp_GetFileSize;
 const auto loader_size_ex_native = __imp_GetFileSizeEx;
@@ -154,7 +159,7 @@ public:
         wchar_t executable[MAX_PATH]{}, module[MAX_PATH]{};
         require_batch(owner && GetModuleFileNameW(nullptr, executable, MAX_PATH) &&
             GetModuleFileNameW(owner, module, MAX_PATH), "F163: real executable/module path identities");
-        executable_name = std::filesystem::path(executable).filename().u8string();
+        executable_name = path_to_utf8(std::filesystem::path(executable).filename());
         // Stay inside the regression process's owned directory. CMake supplies
         // the real component paths; no separate simulator build is required.
         const auto build = std::filesystem::canonical(executable).parent_path();
@@ -208,7 +213,7 @@ public:
             standard.AllocationSize.QuadPart > 0 && standard.AllocationSize.QuadPart < (1LL << 20) &&
             attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_SPARSE_FILE),
             "F163: >4GiB logical file is sparse with less than 1MiB actual allocated storage");
-        std::fprintf(stderr, "F163 sparse path=%s logical=%lld allocated=%lld\n", path.u8string().c_str(),
+        std::fprintf(stderr, "F163 sparse path=%s logical=%lld allocated=%lld\n", path_to_utf8(path).c_str(),
             standard.EndOfFile.QuadPart, standard.AllocationSize.QuadPart);
     }
     void component_case(const std::filesystem::path& host, const std::wstring& scenario)
@@ -305,8 +310,8 @@ void test_dx11_loader_file_bounds_regression()
     const DWORD executable_length = GetModuleFileNameW(nullptr, executable, MAX_PATH);
     require_batch(executable_length && executable_length < MAX_PATH,
         "F163: read the exact executable spelling used by the loader");
-    const std::string full_path = std::filesystem::path(executable).u8string();
-    const std::string wrong_path = (fixture.directory / fixture.executable_name).u8string();
+    const std::string full_path = path_to_utf8(std::filesystem::path(executable));
+    const std::string wrong_path = path_to_utf8(fixture.directory / fixture.executable_name);
     fixture.write("[Loader]\ntarget=" + wrong_path + "\ntargets= " + wrong_path + " | " + full_path + " \t\n");
     fixture.run(LoaderReadFault::None, true, 1, 1, 1);
     fixture.write("[Loader]\ntarget=" + full_path + "\ntargets=" + wrong_path + "\n");

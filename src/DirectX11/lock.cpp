@@ -123,10 +123,10 @@ static void dump_stack_trace()
 		if (GetModuleHandleEx(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)trace[i], &module)
 		 && GetModuleFileName(module, path, MAX_PATH)
 		 && GetModuleInformation(GetCurrentProcess(), module, &mod_info, sizeof(MODULEINFO))) {
-			LogInfo("%04x: %S+0x%"PRIxPTR"\n",
+			LogInfo("%04x: %S+0x%" PRIxPTR "\n",
 					GetCurrentThreadId(), path, trace[i] - (uintptr_t)mod_info.lpBaseOfDll);
 		} else {
-			LogInfo("%04x: 0x%"PRIxPTR"\n",
+			LogInfo("%04x: 0x%" PRIxPTR "\n",
 					GetCurrentThreadId(), trace[i]);
 		}
 	}
@@ -148,10 +148,10 @@ static void log_held_locks(LockStack &held_locks, std::vector<LockStack> &other_
 			if (GetModuleHandleEx(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)info->ret, &module)
 			 && GetModuleFileName(module, path, MAX_PATH)
 			 && GetModuleInformation(GetCurrentProcess(), module, &mod_info, sizeof(MODULEINFO))) {
-				LogInfo("%04x: EnterCriticalSection(%s) %S+0x%"PRIxPTR"\n",
+				LogInfo("%04x: EnterCriticalSection(%s) %S+0x%" PRIxPTR "\n",
 						GetCurrentThreadId(), lock_name(info->lock).c_str(), path, info->ret - (uintptr_t)mod_info.lpBaseOfDll);
 			} else {
-				LogInfo("%04x: EnterCriticalSection(%s) 0x%"PRIxPTR"\n",
+				LogInfo("%04x: EnterCriticalSection(%s) 0x%" PRIxPTR "\n",
 						GetCurrentThreadId(), lock_name(info->lock).c_str(), info->ret);
 			}
 		}
@@ -170,10 +170,10 @@ static void log_held_locks(LockStack &held_locks, std::vector<LockStack> &other_
 				if (GetModuleHandleEx(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)info->ret, &module)
 				 && GetModuleFileName(module, path, MAX_PATH)
 				 && GetModuleInformation(GetCurrentProcess(), module, &mod_info, sizeof(MODULEINFO))) {
-					LogInfo("      EnterCriticalSection(%s) %S+0x%"PRIxPTR"\n",
+					LogInfo("      EnterCriticalSection(%s) %S+0x%" PRIxPTR "\n",
 							lock_name(info->lock).c_str(), path, info->ret - (uintptr_t)mod_info.lpBaseOfDll);
 				} else {
-					LogInfo("      EnterCriticalSection(%s) 0x%"PRIxPTR"\n",
+					LogInfo("      EnterCriticalSection(%s) 0x%" PRIxPTR "\n",
 							lock_name(info->lock).c_str(), info->ret);
 				}
 			}
@@ -235,8 +235,10 @@ static void validate_lock(LockStack &locks_held, CRITICAL_SECTION *new_lock)
 	_EnterCriticalSection(&graph_lock);
 
 	// Save time by not re-checking previously checked stacks:
-	if (cached_stacks.count(locks_held.back().stack_hash))
-		goto out_unlock;
+	if (cached_stacks.count(locks_held.back().stack_hash)) {
+		_LeaveCriticalSection(&graph_lock);
+		return;
+	}
 
 	// Critical section type locks are re-entrant, so we are not worried if
 	// we see a currently held lock being taken again. Last locks_held is
@@ -244,7 +246,8 @@ static void validate_lock(LockStack &locks_held, CRITICAL_SECTION *new_lock)
 	for (auto info = locks_held.begin(); info < locks_held.end() - 1; info++) {
 		if (info->lock == new_lock) {
 			cached_stacks.insert({locks_held.back().stack_hash, locks_held});
-			goto out_unlock;
+			_LeaveCriticalSection(&graph_lock);
+			return;
 		}
 	}
 
@@ -321,7 +324,7 @@ out_unlock:
 }
 
 static void push_lock(LockStack &locks_held, CRITICAL_SECTION *new_lock, uintptr_t ret,
-		char *function = NULL, int line = 0)
+		const char *function = NULL, int line = 0)
 {
 	size_t stack_hash = 0;
 
@@ -379,7 +382,7 @@ static void EnterCriticalSectionHook(CRITICAL_SECTION *lock)
 	get_tls()->hooking_quirk_protection = false;
 }
 
-void _EnterCriticalSectionPretty(CRITICAL_SECTION *lock, char *function, int line)
+void _EnterCriticalSectionPretty(CRITICAL_SECTION *lock, const char *function, int line)
 {
 	if (!lock_dependency_checks_enabled)
 		return EnterCriticalSection(lock);
@@ -497,7 +500,7 @@ static void DeleteCriticalSectionHook(CRITICAL_SECTION *lock)
 	_DeleteCriticalSection(lock);
 }
 
-void _InitializeCriticalSectionPretty(CRITICAL_SECTION *lock, char *lock_name_text)
+void _InitializeCriticalSectionPretty(CRITICAL_SECTION *lock, const char *lock_name_text)
 {
 	InitializeCriticalSection(lock);
 	// The registry is a function-local static, so it is constructed on first

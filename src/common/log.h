@@ -16,10 +16,23 @@ extern bool gLogDebug;
 // probably not worth doing so unless we were switching to use a central
 // logging framework.
 
-#if MIGOTO_DX == 11
+#if defined(MIGOTO_DX) && MIGOTO_DX == 11
 #include "DirectX11/McpDiagnostics.h"
 #include <cstdio>
 #include <cwchar>
+
+enum LogLevel {
+	LOG_DIRE,
+	LOG_WARNING,
+	LOG_WARNING_MONOSPACE,
+	LOG_NOTICE,
+	LOG_INFO,
+
+	NUM_LOG_LEVELS
+};
+
+void LogOverlayW(LogLevel level, const wchar_t *fmt, ...);
+void LogOverlay(LogLevel level, const char *fmt, ...);
 
 // DX11 levels are independent of the DX12 logging contract.
 #include "IniLogVerbosity.h"

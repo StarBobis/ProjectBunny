@@ -69,7 +69,7 @@ HackerContext* HackerContextFactory(ID3D11Device1 *pDevice1, ID3D11DeviceContext
 	return new HackerContext(pDevice1, pContext1);
 }
 
-void HackerContext::FrameAnalysisLog(char *fmt, ...)
+void HackerContext::FrameAnalysisLog(const char *fmt, ...)
 {
 	if (!mFrameAnalysisLogObserver && !mFrameAnalysisContext)
 		return;
@@ -681,7 +681,7 @@ template <class ID3D11Shader,
 	void (__stdcall ID3D11DeviceContext::*SetShaderVS2013BUGWORKAROUND)(ID3D11Shader*, ID3D11ClassInstance*const*, UINT),
 	HRESULT (__stdcall ID3D11Device::*CreateShader)(const void*, SIZE_T, ID3D11ClassLinkage*, ID3D11Shader**)
 >
-void HackerContext::DeferredShaderReplacement(ID3D11DeviceChild *shader, UINT64 hash, wchar_t *shader_type,
+void HackerContext::DeferredShaderReplacement(ID3D11DeviceChild *shader, UINT64 hash, const wchar_t *shader_type,
 		ShaderRegexCheck& check, uint64_t generation)
 {
 	if (check.processed_shader == shader && check.generation == generation && G->ModRuntimeOptimizationsEnabled())

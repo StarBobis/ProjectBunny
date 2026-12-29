@@ -113,7 +113,8 @@ static int runShaderTool()
 				string fileName = files[i];
 
 				vector<byte_t> ASM;
-				disassembler(&readFile(fileName), &ASM, NULL);
+				auto bin = readFile(fileName);
+				disassembler(&bin, &ASM, NULL);
 
 				fileName.erase(fileName.size() - 3, 3);
 				fileName.append("txt");
@@ -167,7 +168,8 @@ static int runShaderTool()
 				string fileName = files[i];
 
 				vector<byte_t> ASM;
-				disassembler(&readFile(fileName), &ASM, NULL);
+				auto bin = readFile(fileName);
+				disassembler(&bin, &ASM, NULL);
 
 				fileName.erase(fileName.size() - 3, 3);
 				fileName.append("txt");

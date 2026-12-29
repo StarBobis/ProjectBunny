@@ -1059,6 +1059,7 @@ HRESULT __stdcall Hooked_CreateSwapChain(
 
 	override_swap_chain(pDesc, &origSwapChainDesc);
 
+	IDXGISwapChain *retChain = nullptr;
 	get_tls()->hooking_quirk_protection = true;
 	HRESULT hr = fnOrigCreateSwapChain(This, pDevice, pDesc, ppSwapChain);
 	get_tls()->hooking_quirk_protection = false;
@@ -1068,7 +1069,7 @@ HRESULT __stdcall Hooked_CreateSwapChain(
 		goto out_release;
 	}
 
-	IDXGISwapChain *retChain = ppSwapChain ? *ppSwapChain : nullptr;
+	retChain = ppSwapChain ? *ppSwapChain : nullptr;
 	LogInfo("  CreateSwapChain returned handle = %p\n", retChain);
 	analyse_iunknown(retChain);
 

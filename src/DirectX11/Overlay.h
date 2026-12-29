@@ -13,20 +13,11 @@
 #include "Effects.h"
 #include "VertexTypes.h"
 
+#include "log.h"
 #include "HackerDevice.h"
 #include "HackerContext.h"
 
 class HackerSwapChain;
-
-enum LogLevel {
-	LOG_DIRE,
-	LOG_WARNING,
-	LOG_WARNING_MONOSPACE,
-	LOG_NOTICE,
-	LOG_INFO,
-
-	NUM_LOG_LEVELS
-};
 
 class OverlayNotice {
 public:
@@ -103,7 +94,7 @@ private:
 	void SaveState();
 	void RestoreState();
 	HRESULT InitDrawState();
-	void DrawShaderInfoLine(char *type, UINT64 selectedShader, float *y, bool shader);
+	void DrawShaderInfoLine(const char *type, UINT64 selectedShader, float *y, bool shader);
 	void DrawShaderInfoLines(float *y);
 	void DrawNotices(float *y);
 	void DrawProfiling(float y, std::wstring& visible, bool wrap, bool summary);
