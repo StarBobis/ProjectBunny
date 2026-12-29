@@ -142,7 +142,7 @@ int main() {
     output.mkdir(parents=True, exist_ok=True)
     cpp = output / 'properties.cpp'
     cpp.write_text(harness + methods + tests, encoding='utf-8')
-    subprocess.run(['cl', '/nologo', '/std:c++17', '/EHsc', '/W4', '/I', str(ROOT / 'src/common'), str(cpp),
+    subprocess.run(['cl', '/nologo', '/std:c++20', '/EHsc', '/W4', '/I', str(ROOT / 'src/common'), str(cpp),
                     '/Fe:properties.exe', '/link', 'd3d11.lib'], cwd=output, check=True)
     subprocess.run([str(output / 'properties.exe')], check=True)
     print('PASS: WARP getters, overrides, missing/non-buffer errors, COM reference balance, float30 boundaries')

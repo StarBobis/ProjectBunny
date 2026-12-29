@@ -27,7 +27,7 @@ foreach ($source in $hostSourceHashes) {
 $hosts = @('dx11_sim_host.exe','dx11_existing_smoke.exe','dx11_fault_provider.dll','dx11_compiler_partial_provider.dll','dx11_proxy_component_host.exe','dx11_proxy_component_asan_host.exe','dxgi_proxy_fault_host.exe') | ForEach-Object {
     [pscustomobject]@{name=$_;sha256=(Get-FileHash -LiteralPath (Join-Path $hostBuild $_) -Algorithm SHA256).Hash}
 }
-@{utc=[DateTime]::UtcNow.ToString('o');configuration='Release';standard='C++17';toolchain=$toolchain;sources=$hostSourceHashes;hosts=@($hosts)} |
+@{utc=[DateTime]::UtcNow.ToString('o');configuration='Release';standard='C++20';toolchain=$toolchain;sources=$hostSourceHashes;hosts=@($hosts)} |
     ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $buildRoot 'host-build-info.json') -Encoding utf8
 if ($BuildCandidate -and -not $BuildBusiness) {
     # Use the project's isolated DX11 Release build script, which does not deploy.
@@ -66,7 +66,7 @@ if ($BuildBusiness) {
     $products = $productPaths | ForEach-Object {
         [pscustomobject]@{path=$_;sha256=(Get-FileHash -LiteralPath (Join-Path $candidateBuild $_) -Algorithm SHA256).Hash}
     }
-    @{utc=[DateTime]::UtcNow.ToString('o');head=$head;configuration='Release';standard='C++17';dx12CompatibilityBuilt=[bool]$BuildDx12Compatibility;lockCleanupAddressSanitizer=$true;python=$pythonPath;toolchain=$toolchain;sources=$sourceSnapshot;products=@($products)} |
+    @{utc=[DateTime]::UtcNow.ToString('o');head=$head;configuration='Release';standard='C++20';dx12CompatibilityBuilt=[bool]$BuildDx12Compatibility;lockCleanupAddressSanitizer=$true;python=$pythonPath;toolchain=$toolchain;sources=$sourceSnapshot;products=@($products)} |
         ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $buildRoot 'business-build-info.json') -Encoding utf8
 }
 Write-Host "Test hosts: $hostBuild"

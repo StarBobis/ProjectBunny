@@ -110,6 +110,7 @@ add_library(DirectX11 SHARED
 add_dependencies(DirectX11 dx11_version_header)
 add_executable(dx11_crash_diagnostics_host EXCLUDE_FROM_ALL tests/crash_diagnostics_host.cpp CrashDiagnostics.cpp)
 target_include_directories(dx11_crash_diagnostics_host PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_features(dx11_crash_diagnostics_host PRIVATE cxx_std_20)
 target_link_libraries(dx11_crash_diagnostics_host PRIVATE Dbghelp.lib)
 set_target_msvc_options(dx11_crash_diagnostics_host)
 if(MSVC)
@@ -145,7 +146,7 @@ target_link_libraries(DirectX11 PRIVATE
     bcrypt.lib
 )
 
-target_compile_features(DirectX11 PRIVATE cxx_std_17)
+target_compile_features(DirectX11 PRIVATE cxx_std_20)
 
 # 模块定义文件 — CMake 3.4+ 自动处理 .def 文件
 target_sources(DirectX11 PRIVATE
@@ -228,7 +229,7 @@ if(BUILD_TESTING)
         # source line. The DLL is instrumented by the real build, not here.
         set_source_files_properties(tests/hlsl_decompiler_audit_regression.cpp PROPERTIES
             COMPILE_OPTIONS "/GL-;/fsanitize=address;/Zi"
-            COMPILE_DEFINITIONS "_DISABLE_VECTOR_ANNOTATION;_DISABLE_STRING_ANNOTATION")
+            COMPILE_DEFINITIONS "_DISABLE_VECTOR_ANNOTATION;_DISABLE_STRING_ANNOTATION;_DISABLE_OPTIONAL_ANNOTATION")
     endif()
     list(FILTER DX11_REGRESSION_SOURCES EXCLUDE REGEX "(^|/)HackerDevice\\.cpp$")
     list(APPEND DX11_REGRESSION_SOURCES tests/hacker_device_audit_regression.cpp)
@@ -248,7 +249,7 @@ if(BUILD_TESTING)
         if(DX11_AUDIT_ASAN_LOCKS)
             set_source_files_properties("tests/hooked_${component_lower}_lookup_audit.cpp" PROPERTIES
                 COMPILE_OPTIONS "/GL-;/fsanitize=address;/Zi"
-                COMPILE_DEFINITIONS "_DISABLE_VECTOR_ANNOTATION;_DISABLE_STRING_ANNOTATION")
+                COMPILE_DEFINITIONS "_DISABLE_VECTOR_ANNOTATION;_DISABLE_STRING_ANNOTATION;_DISABLE_OPTIONAL_ANNOTATION")
         endif()
     endforeach()
     string(REPLACE "${CMAKE_SOURCE_DIR}/src/common/util.cpp" "tests/util_audit_regression.cpp"
@@ -275,7 +276,7 @@ if(BUILD_TESTING)
             OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/lock.cpp"
             COMPILE_OPTIONS "/GL-;/fsanitize=address;/Zi"
             # Match uninstrumented STL libraries; heap UAF detection stays on.
-            COMPILE_DEFINITIONS "_DISABLE_VECTOR_ANNOTATION;_DISABLE_STRING_ANNOTATION")
+            COMPILE_DEFINITIONS "_DISABLE_VECTOR_ANNOTATION;_DISABLE_STRING_ANNOTATION;_DISABLE_OPTIONAL_ANNOTATION")
     endif()
     add_executable(dx11_upstream_regression
         ${DX11_REGRESSION_SOURCES}
@@ -405,7 +406,7 @@ if(BUILD_TESTING)
     target_include_directories(dx11_upstream_regression PRIVATE
         $<TARGET_GENEX_EVAL:DirectX11,$<TARGET_PROPERTY:DirectX11,INCLUDE_DIRECTORIES>>)
     add_executable(dx11_loader_test_host "${CMAKE_SOURCE_DIR}/模拟环境/src/dx11_sim_host.cpp")
-    target_compile_features(dx11_loader_test_host PRIVATE cxx_std_17)
+    target_compile_features(dx11_loader_test_host PRIVATE cxx_std_20)
     set_target_msvc_options(dx11_loader_test_host)
     set_target_common_definitions(dx11_loader_test_host)
     target_link_libraries(dx11_loader_test_host PRIVATE user32)
@@ -418,7 +419,7 @@ if(BUILD_TESTING)
         F126_FIXTURE_FILE="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/f126/F-126-vs3-dcl-c0.txt")
     target_link_libraries(dx11_upstream_regression PRIVATE
         $<TARGET_GENEX_EVAL:DirectX11,$<TARGET_PROPERTY:DirectX11,LINK_LIBRARIES>>)
-    target_compile_features(dx11_upstream_regression PRIVATE cxx_std_17)
+    target_compile_features(dx11_upstream_regression PRIVATE cxx_std_20)
     if(DX11_AUDIT_ASAN_LOCKS)
         target_compile_definitions(dx11_upstream_regression PRIVATE DX11_AUDIT_ASAN_LOCKS=1)
     endif()
@@ -448,7 +449,7 @@ if(BUILD_TESTING)
     add_library(dx11_debug_layer_audit STATIC tests/debug_layer_audit_regression.cpp)
     target_include_directories(dx11_debug_layer_audit PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_compile_definitions(dx11_debug_layer_audit PRIVATE _DEBUG_LAYER=1)
-    target_compile_features(dx11_debug_layer_audit PRIVATE cxx_std_17)
+    target_compile_features(dx11_debug_layer_audit PRIVATE cxx_std_20)
     set_target_msvc_options(dx11_debug_layer_audit)
     set_target_common_definitions(dx11_debug_layer_audit)
     target_link_libraries(dx11_upstream_regression PRIVATE dx11_debug_layer_audit)
@@ -474,6 +475,7 @@ if(BUILD_TESTING)
     set_tests_properties(dx11_upstream_regression PROPERTIES TIMEOUT 60)
     add_executable(dx11_toolkit_audio tests/toolkit_audio_regression.cpp)
     target_compile_definitions(dx11_toolkit_audio PRIVATE _WIN32_WINNT=0x0603)
+    target_compile_features(dx11_toolkit_audio PRIVATE cxx_std_20)
     target_link_libraries(dx11_toolkit_audio PRIVATE DirectXTK)
     add_dependencies(dx11_upstream_regression dx11_toolkit_audio)
     add_test(NAME dx11_toolkit_audio COMMAND dx11_toolkit_audio)
@@ -484,7 +486,7 @@ if(BUILD_TESTING)
     add_executable(dx11_proxy_smoke tests/proxy_smoke.cpp)
     target_include_directories(dx11_proxy_smoke PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(dx11_proxy_smoke PRIVATE d3dcompiler)
-    target_compile_features(dx11_proxy_smoke PRIVATE cxx_std_17)
+    target_compile_features(dx11_proxy_smoke PRIVATE cxx_std_20)
     set_target_msvc_options(dx11_proxy_smoke)
     set_target_common_definitions(dx11_proxy_smoke)
     add_dependencies(dx11_proxy_smoke DirectX11)
@@ -497,7 +499,7 @@ if(BUILD_TESTING)
         target_include_directories(dx11_apmi_producer_regression PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/3rdparty ${CMAKE_SOURCE_DIR}/src/common)
         target_compile_definitions(dx11_apmi_producer_regression PRIVATE DX11_APMI_PRODUCER_TEST=1)
-        target_compile_features(dx11_apmi_producer_regression PRIVATE cxx_std_17)
+        target_compile_features(dx11_apmi_producer_regression PRIVATE cxx_std_20)
         target_link_libraries(dx11_apmi_producer_regression PRIVATE Nektra::NktHookLib Advapi32.lib)
         set_target_msvc_options(dx11_apmi_producer_regression)
         set_target_common_definitions(dx11_apmi_producer_regression)

@@ -19,7 +19,7 @@ add_library(dx11_compiler_partial_provider SHARED src/dx11_compiler_partial_prov
 add_executable(dx11_existing_smoke "${BUNNY_ROOT}/src/DirectX11/tests/proxy_smoke.cpp")
 target_include_directories(dx11_existing_smoke PRIVATE "${BUNNY_ROOT}/src/DirectX11")
 foreach(target dx11_sim_host dx11_existing_smoke dx11_fault_provider dx11_compiler_partial_provider dx11_proxy_component_host dx11_proxy_component_asan_host dxgi_proxy_fault_host)
-    target_compile_features(${target} PRIVATE cxx_std_17)
+    target_compile_features(${target} PRIVATE cxx_std_20)
     target_compile_options(${target} PRIVATE /W4 /EHsc /utf-8)
     target_compile_definitions(${target} PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 endforeach()

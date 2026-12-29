@@ -105,7 +105,7 @@ int main() {
     output.mkdir(parents=True, exist_ok=True)
     cpp = output / 'pool-flags.cpp'
     cpp.write_text(harness + methods + tests, encoding='utf-8')
-    subprocess.run(['cl', '/nologo', '/std:c++17', '/EHsc', '/W4', str(cpp), '/Fe:pool-flags.exe'], cwd=output, check=True)
+    subprocess.run(['cl', '/nologo', '/std:c++20', '/EHsc', '/W4', str(cpp), '/Fe:pool-flags.exe'], cwd=output, check=True)
     subprocess.run([str(output / 'pool-flags.exe')], check=True)
     print('PASS: standalone/pool flags, null slots, preservation, repeated propagation, empty pool, CB conflicts')
 
