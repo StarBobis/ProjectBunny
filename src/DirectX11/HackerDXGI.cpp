@@ -288,7 +288,7 @@ struct SSMTFrameActionTarget
 struct SSMTFrameActionGroup
 {
 	std::vector<std::weak_ptr<SSMTFrameActionTarget>> targets;
-	std::shared_ptr<SSMTFrameActionTarget> selected;
+	std::atomic<std::shared_ptr<SSMTFrameActionTarget>> selected;
 	std::atomic<bool> rendering_owner{false};
 
 	static bool IsStalePresenter(const std::shared_ptr<SSMTFrameActionTarget> &target,
@@ -300,7 +300,7 @@ struct SSMTFrameActionGroup
 	std::shared_ptr<SSMTFrameActionTarget> Acquire(
 		const std::shared_ptr<SSMTFrameActionTarget> &candidate, bool has_commands, uint64_t now)
 	{
-		auto current = std::atomic_load_explicit(&selected, std::memory_order_acquire);
+		auto current = selected.load(std::memory_order_acquire);
 		const bool current_stale = IsStalePresenter(current, candidate, now);
 		if (current && current->registered && !current_stale &&
 			rendering_owner.load(std::memory_order_acquire)) {
@@ -308,7 +308,7 @@ struct SSMTFrameActionGroup
 		}
 
 		std::lock_guard<std::mutex> lock(gFrameActionOwnerMutex);
-		current = std::atomic_load_explicit(&selected, std::memory_order_relaxed);
+		current = selected.load(std::memory_order_relaxed);
 		const bool stale_locked = !current || !current->registered || IsStalePresenter(current, candidate, now);
 		if (stale_locked || !rendering_owner.load(std::memory_order_relaxed)) {
 			std::shared_ptr<SSMTFrameActionTarget> active;
@@ -328,19 +328,19 @@ struct SSMTFrameActionGroup
 			}
 			if (active && active->registered) {
 				if (active != current || !rendering_owner.load(std::memory_order_relaxed)) {
-					std::atomic_store_explicit(&selected, active, std::memory_order_release);
+					selected.store(active, std::memory_order_release);
 					rendering_owner.store(true, std::memory_order_release);
 					LogInfo("SSMT frame actions: rendering device %p, context %p owns global Present commands\n",
 						active->device, active->context);
 				}
 			} else if (stale_locked && candidate && candidate->registered) {
-				std::atomic_store_explicit(&selected, candidate, std::memory_order_release);
+				selected.store(candidate, std::memory_order_release);
 				rendering_owner.store(false, std::memory_order_release);
 				LogInfo("SSMT frame actions: active presenting device %p, context %p replaced idle owner\n",
 					candidate->device, candidate->context);
 			}
 		}
-		return std::atomic_load_explicit(&selected, std::memory_order_acquire);
+		return selected.load(std::memory_order_acquire);
 	}
 
 	void Register(const std::shared_ptr<SSMTFrameActionTarget> &target)
@@ -352,10 +352,10 @@ struct SSMTFrameActionGroup
 				++it;
 		}
 		targets.push_back(target);
-		auto previous = std::atomic_load_explicit(&selected, std::memory_order_relaxed);
+		auto previous = selected.load(std::memory_order_relaxed);
 		if (!rendering_owner.load(std::memory_order_relaxed) &&
 			(!previous || (!previous->wrapped && target->wrapped)))
-			std::atomic_store_explicit(&selected, target, std::memory_order_release);
+			selected.store(target, std::memory_order_release);
 	}
 
 	void Unregister(const std::shared_ptr<SSMTFrameActionTarget> &target)
@@ -364,7 +364,7 @@ struct SSMTFrameActionGroup
 		{
 			std::lock_guard<std::mutex> lock(gFrameActionOwnerMutex);
 			target->registered = false;
-			auto previous = std::atomic_load_explicit(&selected, std::memory_order_relaxed);
+			auto previous = selected.load(std::memory_order_relaxed);
 			if (previous != target)
 				return;
 			std::shared_ptr<SSMTFrameActionTarget> replacement;
@@ -379,7 +379,7 @@ struct SSMTFrameActionGroup
 				++it;
 			}
 			dropped = std::move(previous);
-			std::atomic_store_explicit(&selected, replacement, std::memory_order_release);
+			selected.store(replacement, std::memory_order_release);
 			rendering_owner.store(false, std::memory_order_release);
 		}
 		dropped.reset();

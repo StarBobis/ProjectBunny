@@ -129,7 +129,7 @@ void test_dx11_region_reference_followup_regression()
         vertex.GetResourceFormat(&device.state) == -1 && vertex.GetResourceOffset(&device.state) == 64,
         "IA vertex properties include the full allocation and draw-relative byte offset");
     require_batch(index.GetResourceSize(&device.state) == 256 && index.GetResourceStride(&device.state) == 2 &&
-        index.GetResourceFormat(&device.state) == DXGI_FORMAT_R16_UINT && index.GetResourceOffset(&device.state) == 14,
+        index.GetResourceFormat(&device.state) == static_cast<float>(DXGI_FORMAT_R16_UINT) && index.GetResourceOffset(&device.state) == 14,
         "IA index stride and offset follow the bound R16 format");
     device.state.call_info->FirstVertex = UINT_MAX;
     require_batch(vertex.GetResourceOffset(&device.state) == 16, "IA vertex offset wraps as UINT");

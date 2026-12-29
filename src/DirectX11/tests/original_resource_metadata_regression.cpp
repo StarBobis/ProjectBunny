@@ -133,7 +133,7 @@ void exercise(BatchDevice& device)
     pair(customResources.at(L"resourceoriginalinvalid"), unspecified, 0, "original metadata: malformed complete literals rejected");
     pair(customResources.at(L"resourceoriginaloverflow"), unspecified, 0, "original metadata: 17-digit overflow rejected");
     check(original_format(device, L"resourceoriginalomitted") == -1 &&
-        original_format(device, L"resourceoriginalvalid") == DXGI_FORMAT_R32_UINT &&
+        original_format(device, L"resourceoriginalvalid") == static_cast<float>(DXGI_FORMAT_R32_UINT) &&
         original_format(device, L"ps-t0") == -1, "original metadata: sentinel and declaration getter before allocation");
 
     pair(customResources.at(L"resourcematchnew"), DXGI_FORMAT_R8G8B8A8_UNORM, 0x0123456789abcdefULL,
@@ -144,7 +144,7 @@ void exercise(BatchDevice& device)
         const std::wstring text = L"resourcematchnew->getmatchformat", ns;
         CommandListScope scope;
         CommandListExpression expression;
-        check(expression.parse(&text, &ns, &scope) && expression.evaluate(&device.state) == DXGI_FORMAT_R8G8B8A8_UNORM,
+        check(expression.parse(&text, &ns, &scope) && expression.evaluate(&device.state) == static_cast<float>(DXGI_FORMAT_R8G8B8A8_UNORM),
             "match metadata: new getter and legacy getter both remain supported");
     }
 

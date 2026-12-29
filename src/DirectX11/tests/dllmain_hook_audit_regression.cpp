@@ -22,6 +22,10 @@ std::string path_to_utf8(const std::filesystem::path& value)
     const auto u8 = value.u8string();
     return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
 }
+std::filesystem::path utf8_path(const char* text)
+{
+    return std::filesystem::path(reinterpret_cast<const char8_t*>(text));
+}
 const auto loader_create_native = __imp_CreateFileW;
 const auto loader_size_native = __imp_GetFileSize;
 const auto loader_size_ex_native = __imp_GetFileSizeEx;
@@ -249,8 +253,8 @@ public:
     }
     void components()
     {
-        const auto host = std::filesystem::u8path(DX11_LOADER_TEST_HOST);
-        const auto candidate = std::filesystem::u8path(DX11_LOADER_TEST_DLL);
+        const auto host = utf8_path(DX11_LOADER_TEST_HOST);
+        const auto candidate = utf8_path(DX11_LOADER_TEST_DLL);
         require_batch(CopyFileW(candidate.c_str(), proxy.c_str(), TRUE) != FALSE,
             "F163: copy the actual built production DLL into the owned outside-directory fixture");
         component_case(host, L"loader-size-rejection");

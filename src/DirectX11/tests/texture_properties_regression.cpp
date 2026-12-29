@@ -191,7 +191,7 @@ void test_color_views(PropertiesDevice& device)
     expect(device, L"resourceproperties_uncachedview", 32, 16, DXGI_FORMAT_R8G8B8A8_UNORM);
     auto& custom = customResources.at(L"resourceproperties_uncachedview");
     custom.format = DXGI_FORMAT_R8G8B8A8_UINT;
-    check(evaluate(device, L"resourceproperties_uncachedview->format") == DXGI_FORMAT_R8G8B8A8_UINT,
+    check(evaluate(device, L"resourceproperties_uncachedview->format") == static_cast<float>(DXGI_FORMAT_R8G8B8A8_UINT),
         "custom cached format takes precedence over typed view format");
     custom.override_format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
     custom.override_width = 41; custom.override_height = 23;
@@ -303,7 +303,7 @@ void test_buffers_and_windows(PropertiesDevice& device)
     check(SUCCEEDED(device.native->CreateShaderResourceView(buffer.Get(), &view_desc, view.GetAddressOf())), "create real buffer range SRV");
     ID3D11ShaderResourceView* bound = view.Get();
     device.context->VSSetShaderResources(0, 1, &bound);
-    check(evaluate(device, L"vs-t0->format") == DXGI_FORMAT_R32_FLOAT &&
+    check(evaluate(device, L"vs-t0->format") == static_cast<float>(DXGI_FORMAT_R32_FLOAT) &&
         evaluate(device, L"vs-t0->width") == -4 && evaluate(device, L"vs-t0->height") == -4,
         "typed buffers expose view format but distinguish non-texture extents");
     device.add(L"resourceproperties_bufferref");
@@ -312,7 +312,7 @@ void test_buffers_and_windows(PropertiesDevice& device)
         customResources.at(L"resourceproperties_bufferref").stride == 4,
         "buffer view FirstElement conversion preserves actual byte offset and typed element size");
     device.context->IASetIndexBuffer(buffer.Get(), DXGI_FORMAT_R16_UINT, 0);
-    check(evaluate(device, L"ib->format") == DXGI_FORMAT_R16_UINT && evaluate(device, L"ib->stride") == 2,
+    check(evaluate(device, L"ib->format") == static_cast<float>(DXGI_FORMAT_R16_UINT) && evaluate(device, L"ib->stride") == 2,
         "minimal output refactor retains required native index-buffer format for stride");
 
     device.seed(L"resourceproperties_explicit", buffer.Get(), view.Get(), 8, 12, DXGI_FORMAT_R16_UINT, UINT32_MAX);
@@ -390,7 +390,7 @@ void test_missing_and_literals(PropertiesDevice& device)
     }
     float configured = -1;
     check(ParseFloatValue(L"Constants", L"texture_properties_regression", L"DXGI_FORMAT_R8G8B8A8_UNORM", configured,
-        false, &ini_namespace) && configured == DXGI_FORMAT_R8G8B8A8_UNORM, "INI case normalization accepts uppercase DXGI enum spelling");
+        false, &ini_namespace) && configured == static_cast<float>(DXGI_FORMAT_R8G8B8A8_UNORM), "INI case normalization accepts uppercase DXGI enum spelling");
     for (const wchar_t* literal : {L"dxgi_format_", L"dxgi_format", L"dxgi_format_42", L"dxgi_format_unknownjunk",
         L"dxgifactory_format_r32_float", L"dxgi_format_r32_float_bad"}) {
         const std::wstring text = literal;

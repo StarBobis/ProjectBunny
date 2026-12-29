@@ -504,7 +504,7 @@ void test_stage_members(BindingDevice& device, wchar_t stage)
         "bound shader members expose immediate/dynamic CB declarations and constant-unit sizes");
     check(evaluate(prefix + L"->srv_type(0)", device.state) == 1 && evaluate(prefix + L"->srv_type(1)", device.state) == 3 &&
         evaluate(prefix + L"->srv_type(2)", device.state) == 2 && evaluate(prefix + L"->srv_stride(2)", device.state) == 12 &&
-        evaluate(prefix + L"->srv_dimension(1)", device.state) == D3D_SRV_DIMENSION_BUFFEREX,
+        evaluate(prefix + L"->srv_dimension(1)", device.state) == static_cast<float>(D3D_SRV_DIMENSION_BUFFEREX),
         "bound shader members expose typed/raw/structured resources with actual stride and dimension");
     check(evaluate(prefix + L"->cb_type(2)", device.state) == 0 && evaluate(prefix + L"->cb_size(2)", device.state) == -1 &&
         evaluate(prefix + L"->srv_type(126)", device.state) == 0 && evaluate(prefix + L"->srv_stride(126)", device.state) == -1 &&

@@ -264,7 +264,7 @@ void resource_filter_tests()
     RunLinkedCommandList set(&explicitCommandListSections.at(L"commandlistfilterset").command_list);
     set.run(&state);
     check(&alias->Resolve() == source.get() && command_list_globals.at(L"$filter_identity").fval == 1 &&
-        command_list_globals.at(L"$filter_format").fval == DXGI_FORMAT_BC3_UNORM &&
+        command_list_globals.at(L"$filter_format").fval == static_cast<float>(DXGI_FORMAT_BC3_UNORM) &&
         command_list_globals.at(L"$filter_confidence").fval == 1,
         "filters: INI lookup, alias, cycle refusal, identity, format and clamped confidence");
     RunLinkedCommandList reset(&explicitCommandListSections.at(L"commandlistfilterreset").command_list);

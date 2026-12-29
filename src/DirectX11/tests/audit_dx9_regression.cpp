@@ -164,9 +164,14 @@ void check_dx11_dx9_sampler_dimension(const void* bytecode, size_t byteSize, uns
 }
 
 namespace {
+std::filesystem::path utf8_path(const char* text)
+{
+    return std::filesystem::path(reinterpret_cast<const char8_t*>(text));
+}
+
 std::vector<uint32_t> read_f126_tokens()
 {
-    std::ifstream input(std::filesystem::u8path(F126_FIXTURE_FILE));
+    std::ifstream input(utf8_path(F126_FIXTURE_FILE));
     check(input.good(), "F126: open the reviewed five-DWORD DX9 token file");
     std::vector<uint32_t> tokens;
     std::string word;

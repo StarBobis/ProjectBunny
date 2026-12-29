@@ -7122,7 +7122,7 @@
     {
       "sha": "77fbbb1a27d97400be934a0924e98f6875f37084",
       "subject": "Fix /permissive- conformance errors in DirectX11 sources",
-      "status": "skipped",
+      "status": "implemented-awaiting-validation",
       "upstreamFiles": [
         "D3D_Shaders/Assembler.cpp",
         "D3D_Shaders/SignatureParser.cpp",
@@ -7158,14 +7158,41 @@
         "util.h",
         "vkeys.h"
       ],
-      "adaptation": "Upstream fixes source conformance for its stricter MSBuild flags. Local CMake C++17 builds and its guarded shader/INI parsers differ. The upstream annotation, macro and const-only sweep does not change the runtime feature set.",
+      "adaptation": "Ported all applicable /permissive- and C++20 conformance fixes in local commit fc1a23b2437b05e6ea6254c18d06a1ced6b32dd3 (24 production/shared files, 3 test files for char8_t/u8string UTF-8 preservation, and 3 standard hygiene items). Preserved Nektra Deviare hooks, ResourceHash const find_ptr, by-value mReloadedShaders iteration in Hunting.cpp, fast-path early return before lock_graph[new_lock] in lock.cpp, in-loop region_hash reset in FrameAnalysis.cpp, and MIGOTO_DX==11 isolation in src/common/log.h. Left dead MIGOTO_DX==9 branch in util.h and uncompiled nvprofile.cpp untouched; vkeys.h/Assembler.cpp/SignatureParser.cpp/DecompileHLSL.cpp were already conformant locally.",
       "files": [
-        "src/DirectX11/CMakeLists.txt",
-        "src/D3D_Shaders/SignatureParser.cpp",
-        "src/DirectX11/CommandList.cpp"
+        "src/common/log.h",
+        "src/common/iid.cpp",
+        "src/D3D_Shaders/Shaders.cpp",
+        "src/DirectX11/CommandList.h",
+        "src/DirectX11/CommandList.cpp",
+        "src/DirectX11/DLLMainHook.h",
+        "src/DirectX11/DLLMainHook.cpp",
+        "src/DirectX11/FrameAnalysis.h",
+        "src/DirectX11/FrameAnalysis.cpp",
+        "src/DirectX11/HackerContext.h",
+        "src/DirectX11/HackerContext.cpp",
+        "src/DirectX11/HackerDevice.h",
+        "src/DirectX11/HackerDevice.cpp",
+        "src/DirectX11/HookedDXGI.cpp",
+        "src/DirectX11/Hunting.cpp",
+        "src/DirectX11/IniHandler.cpp",
+        "src/DirectX11/Overlay.h",
+        "src/DirectX11/Overlay.cpp",
+        "src/DirectX11/Override.h",
+        "src/DirectX11/Override.cpp",
+        "src/DirectX11/ResourceHash.h",
+        "src/DirectX11/ResourceHash.cpp",
+        "src/DirectX11/ShaderRegex.cpp",
+        "src/DirectX11/lock.h",
+        "src/DirectX11/lock.cpp",
+        "src/DirectX11/tests/dllmain_hook_audit_regression.cpp",
+        "src/DirectX11/tests/overlay_text_regression.cpp",
+        "src/DirectX11/tests/regression_isolation.cpp"
       ],
       "validation": {
-        "review": "Reviewed upstream 77fbbb1a diff against the local CMake/Deviare implementation."
+        "build": "PASS: MSVC 19.52 x64 Ninja Release (9 DX11 targets + DirectX12, 446/446) and Debug (9 DX11 targets, 362/362) under C++17 (fc1a23b2).",
+        "tests": "PASS: ctest --test-dir build/dx11-cxx17-rel -R ^dx11_ 20/20 PASS; dx11_upstream_regression.exe 128/128 audit items (193 PASS lines, 0 failures).",
+        "runtime": "pending: real-game Tier 3 validation not yet run."
       }
     },
     {
@@ -7230,10 +7257,10 @@
       "subject": "Merge pull request #75 from Satan1c/cpp20/permissive-conformance",
       "status": "skipped",
       "upstreamMergeResolutionFiles": [],
-      "adaptation": "No independent changes beyond the conformance and wrapper decisions already recorded for its parents.",
+      "adaptation": "No independent merge-only diff. Parent 77fbbb1a is now ported in local commit fc1a23b2437b05e6ea6254c18d06a1ced6b32dd3; ReShade parent commits (eb98a8ad/a3a93d57) remain skipped under the Nektra Deviare boundary.",
       "files": [],
       "validation": {
-        "review": "git -C build/upstream/XXMI-Libs-Package show --remerge-diff --format= 26db945a; separate parent changes and explicit resolutions checked."
+        "review": "git -C build/upstream/XXMI-Libs-Package show --remerge-diff --format= 26db945a produced no diff; parent commits accounted for individually."
       }
     },
     {
@@ -7933,25 +7960,35 @@
       "files": [
         "src/DirectX11/CMakeLists.txt"
       ],
-      "adaptation": "DX11 and its retained hook backend already build under the existing C++17 policy; the upstream per-file exception is unnecessary.",
+      "adaptation": "Upstream's 35-file vcxproj C++17 exception is unnecessary locally: crc32c/DirectXTK/DirectXTex/BinaryDecompiler already build as separate C++17 static CMake targets, and the only two compiled ReShade files (3rdparty/ReShade/hook.cpp and dll_log.cpp) compile cleanly under MSVC -std:c++20 with 0 errors and 0 warnings.",
       "validation": {
-        "review": "Reviewed git show and the listed local code or build files. No runtime change to validate."
+        "review": "Verified cleanly built under -std:c++20 in build/dx11-cxx20-rel and build/dx11-cxx20-dbg (2cc9ea65)."
       }
     },
     {
       "sha": "b23ff601eb51b0cd485e78a3e6d7f9fbc3d46a23",
       "subject": "Build with C++20",
-      "status": "skipped",
+      "status": "implemented-awaiting-validation",
       "upstreamFiles": [
         "DirectX11/DirectX11.vcxproj"
       ],
       "files": [
         "AGENTS.md",
-        "src/DirectX11/CMakeLists.txt"
+        "src/DirectX11/CMakeLists.txt",
+        "scripts/test-dx11-pool-flags.py",
+        "scripts/test-dx11-resource-properties.py",
+        "模拟环境/CMakeLists.txt",
+        "模拟环境/scripts/build.ps1",
+        "模拟环境/scripts/build-plain-performance.ps1",
+        "模拟环境/scripts/measure-ini-lookup.ps1"
       ],
-      "adaptation": "C++20 is an upstream project setting. The local contract requires C++17 for DX11 and retains separate DX12 settings.",
+      "adaptation": "Adapted to local CMake Scope A in commit 2cc9ea6534824eff2b47d23bd443e18d8eb09054: upgraded all 9 DX11 C++ targets in src/DirectX11/CMakeLists.txt, standalone Python test scripts, and simulator targets to C++20 while keeping root CMAKE_CXX_STANDARD 17, third-party static libraries on C++17, /Zc:__cplusplus OFF, /OPT:NOICF, Nektra Deviare, and ResourceHash const find_ptr intact. Added _DISABLE_OPTIONAL_ANNOTATION for MSVC 14.52 per-TU ASan compatibility.",
       "validation": {
-        "review": "Reviewed git show and the listed local code or build files. No runtime change to validate."
+        "build": "PASS: MSVC 19.52 x64 Ninja Release (9 DX11 targets + DirectX12, 446/446) and Debug (9 DX11 targets, 362/362); build.ninja verified -std:c++20 on 9 DX11 targets, -std:c++17 on static libs, 0 /Zc:__cplusplus.",
+        "tests": "PASS: Release DX11 CTest 20/20 PASS; ASan Locks (F-115, F-190) PASS; ASan Decompiler (8/8 F-103-RED-*) PASS; standalone test-dx11-pool-flags.py & test-dx11-resource-properties.py PASS.",
+        "binaryParity": "PASS: d3d11.dll 45/45 exports exact match, 11/11 import DLLs identical (+FormatMessageA/+GetLocaleInfoEx from C++20 STL syserror_import_lib.obj), 70/70 unique /OPT:NOICF Hook/Export VAs.",
+        "microbenchmarks": "PASS parity: 5-round interleaved C++17 vs C++20 Release benchmarks matched P01_BEHAVIOR_DIGEST (ac7e6f03e557f587), 30/30 TO-CANDIDATE-COST checksums, and 12/12 TO-CANDIDATE-PERF fullLookups with no systematic regression.",
+        "runtime": "pending: real-game Tier 3 Profiling::Mode::SUMMARY and smoke validation not yet run."
       }
     },
     {
@@ -7962,7 +7999,7 @@
       "files": [
         "docs/dx11-upstream-sync.json"
       ],
-      "adaptation": "No merge-only change. Both parents’ relevant work was reviewed at the originating commits.",
+      "adaptation": "No merge-only change. Parent b23ff601 is now adapted via Scope A CMake C++20 commit 2cc9ea6534824eff2b47d23bd443e18d8eb09054; parent f5c30262 remains skipped as unnecessary locally.",
       "validation": {
         "review": "git show --remerge-diff 54c68f14 produced no file diff."
       }

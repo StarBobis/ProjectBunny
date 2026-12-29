@@ -477,7 +477,9 @@ void test_dx11_extended_interop_and_swapchain_getdevice()
 void test_dx11_multi_device_iniparams_and_frame_commands()
 {
     using Microsoft::WRL::ComPtr;
-    HMODULE d3d11Mod = LoadLibraryW(L"d3d11.dll");
+    wchar_t sysDir[MAX_PATH] = {};
+    check(GetSystemDirectoryW(sysDir, MAX_PATH) != 0, "GetSystemDirectoryW for multi-device test");
+    HMODULE d3d11Mod = LoadLibraryW((fs::path(sysDir) / L"d3d11.dll").c_str());
     check(d3d11Mod != nullptr, "load system d3d11.dll for multi-device test");
     auto createDevice = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(
         GetProcAddress(d3d11Mod, "D3D11CreateDevice"));

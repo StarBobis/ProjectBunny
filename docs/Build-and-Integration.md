@@ -41,7 +41,7 @@
 
 | CMake 目标 | 输出文件名 | 类型 | C++ 标准 | 主要用途 |
 | --- | --- | --- | --- | --- |
-| `DirectX11` | `d3d11.dll` | SHARED | C++17 | DX11 代理 DLL，3DMigoto/XXMI 主运行时 |
+| `DirectX11` | `d3d11.dll` | SHARED | C++20 | DX11 代理 DLL，3DMigoto/XXMI 主运行时 |
 | `DirectX12` | `d3d12.dll` | SHARED | C++20 | DX12 代理 DLL，本分支的 DX12 运行时 |
 | `dxgi` | `dxgi.dll` | SHARED | C++17 | DXGI 包装器（`CreateDXGIFactory*` 等） |
 | `D3DCompiler_46` | `d3dcompiler_47.dll` | SHARED | C++17 | D3DCompiler 包装器，输出名沿用 `_47` |
@@ -162,7 +162,7 @@ add_subdirectory(src/DirectX11)
 add_subdirectory(src/DirectX12)
 ```
 
-DX12 目标在自己的 `CMakeLists.txt` 内以 `target_compile_features(DirectX12 PRIVATE cxx_std_20)` 覆盖到 C++20；DX11 目标显式 `cxx_std_17`。**DX11 保持 C++17、DX12 保持 C++20 是仓库既有约定**，不要为了统一而改动其中一方。
+DX12 目标在自己的 `CMakeLists.txt` 内以 `target_compile_features(DirectX12 PRIVATE cxx_std_20)` 覆盖到 C++20；DX11 目标与配套测试目标同样显式设置 `cxx_std_20`（根配置与第三方静态库保持 C++17，且不开启 `/Zc:__cplusplus`）。DX11 与 DX12 均在各自目标级别独立声明标准，不升级全局标准。
 
 ### 2.2 工具链探测
 
@@ -690,7 +690,7 @@ bun run docs:preview
 | 编译器 | MSVC（VS 2022/18，需 C++ x64 工具） | 所有编译选项都带 `if(MSVC)` 守卫，非 MSVC 得不到 `/W3`、`/EHsc` 等 |
 | 生成器 | Ninja（脚本固定）、Visual Studio 17 2022（预设） | `CMakePresets.json` 提供 MSBuild 预设 |
 | 运行时库 | 静态 CRT（`/MT`） | 部署目录无需附带 VC++ 运行库 |
-| DX11 | C++17；`MIGOTO_DX=11` | 保持上游 XXMI 兼容面 |
+| DX11 | C++20；`MIGOTO_DX=11` | Scope A 升级对齐上游 XXMI（根配置与第三方静态库保持 C++17） |
 | DX12 | C++20；`MIGOTO_DX=12` | `MIGOTO_DX` 让共享代码按 API 分支 |
 | DXGI | 包装器存在，但**不在发布包内** | 发布脚本的 ship 列表没有它 |
 | 外部 Loader | `Run.exe` 由 SSMT5 维护提供 | ProjectBunny 不保留其源码、构建目标或发布副本；开发部署只更新 DLL，不覆盖目标目录已有的加载器 |

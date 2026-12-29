@@ -32,7 +32,7 @@ If your setup uses `Run.exe`, get it from [SSMT5](https://github.com/StarBobis/S
 ## 🛠️ Build and contribute
 
 - Windows x64 with Visual Studio C++ x64 build tools, the Windows SDK, CMake, and Ninja (32-bit builds are not actively maintained for releases).
-- The DX11 backend uses C++17 and tracks [SpectrumQT/XXMI-Libs-Package](https://github.com/SpectrumQT/XXMI-Libs-Package); the DX12 backend uses C++20.
+- The DX11 backend uses C++20 (DX11 targets and test scripts use C++20 while root/third-party static libraries remain C++17) and tracks [SpectrumQT/XXMI-Libs-Package](https://github.com/SpectrumQT/XXMI-Libs-Package); the DX12 backend uses C++20.
 
 Build both Release x64 DLLs locally without deploying or launching a game (stages outputs to `x64/Release/` using `build/cmake-x64-release/`):
 

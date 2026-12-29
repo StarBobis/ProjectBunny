@@ -117,8 +117,8 @@ public:
         LoadConfigFile();
         check(command_list_globals.at(L"$metadata_v2_upper_bind").fval ==
             (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET) &&
-            command_list_globals.at(L"$metadata_v2_upper_dxgi").fval == DXGI_FORMAT_R8G8B8A8_UNORM &&
-            command_list_globals.at(L"$metadata_v2_upper_unknown").fval == DXGI_FORMAT_UNKNOWN,
+            command_list_globals.at(L"$metadata_v2_upper_dxgi").fval == static_cast<float>(DXGI_FORMAT_R8G8B8A8_UNORM) &&
+            command_list_globals.at(L"$metadata_v2_upper_unknown").fval == static_cast<float>(DXGI_FORMAT_UNKNOWN),
             "real INI loading normalizes uppercase D3D11_BIND/DXGI literals before expression parsing");
     }
 
@@ -293,7 +293,7 @@ void resource_tests(MetadataDevice& device)
     const UINT first = 16, count = 16;
     device.context->VSSetConstantBuffers1(5, 1, constant.GetAddressOf(), &first, &count);
     check(evaluate(L"vs-cb5->Size", device) == 256 && evaluate(L"vs-cb5->Offset", device) == 256 &&
-        evaluate(L"vs-cb5->BindFlags", device) == D3D11_BIND_CONSTANT_BUFFER && evaluate(L"vs-cb5->Array", device) == -4,
+        evaluate(L"vs-cb5->BindFlags", device) == static_cast<float>(D3D11_BIND_CONSTANT_BUFFER) && evaluate(L"vs-cb5->Array", device) == -4,
         "CB window size/absolute offset and native flags preserved");
     // Use an unbound IB to check shortest member parsing and failure values.
     device.context->IASetIndexBuffer(nullptr, DXGI_FORMAT_R32_UINT, 0);
@@ -308,7 +308,7 @@ void resource_tests(MetadataDevice& device)
         "default custom getters reach actual allocation");
     check(custom_target.GetResourceBindFlags(&device.state) == 0, "custom flags query uses stored metadata rather than native desc");
     custom.bind_flags = D3D11_BIND_UNORDERED_ACCESS;
-    check(evaluate(L"ResourceMetadataDefault->BindFlags", device) == D3D11_BIND_UNORDERED_ACCESS,
+    check(evaluate(L"ResourceMetadataDefault->BindFlags", device) == static_cast<float>(D3D11_BIND_UNORDERED_ACCESS),
         "custom stored bind flags have upstream precedence");
     custom.override_array = 0; custom.override_mips = 0;
     check(custom_target.GetResourceArray(nullptr) == 0 && custom_target.GetResourceMips(nullptr) == 0,
