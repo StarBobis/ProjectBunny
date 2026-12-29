@@ -5493,10 +5493,10 @@ void TestPr34IndepCacheParserAndAuditFixes(IDXGIFactory4 *factory, ID3D12Device 
 		for (int i = 0; i < 120; ++i)
 			DX12RuntimeState::presentCount.fetch_add(1, std::memory_order_relaxed);
 		RetireExpiredLoadedResources();
-		// Advance another 120 presents (total 240 < 300 critical frame threshold) + 301s wall clock (> 5 min normal idle).
+		// Advance another 120 presents (total 240 < 300 critical frame threshold) + 1201s wall clock (> 20 min normal idle).
 		for (int i = 0; i < 120; ++i)
 			DX12RuntimeState::presentCount.fetch_add(1, std::memory_order_relaxed);
-		DX12AdvanceVramEvictTestClockMs(301000ull);
+		DX12AdvanceVramEvictTestClockMs(1201000ull);
 		RetireExpiredLoadedResources();
 		{
 			AcquireSRWLockShared(&gModLock);
