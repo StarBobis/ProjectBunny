@@ -420,6 +420,7 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
     add_executable(dx12_shader_model_audit tests/shader_model_bounds_audit.cpp)
     target_include_directories(dx12_shader_model_audit PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/ShaderTools
+        ${CMAKE_SOURCE_DIR}/src/common
     )
     target_compile_features(dx12_shader_model_audit PRIVATE cxx_std_20)
     set_target_msvc_options(dx12_shader_model_audit)

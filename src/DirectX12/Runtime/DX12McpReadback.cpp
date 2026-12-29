@@ -2,6 +2,7 @@
 #include "Runtime/DX12Mcp.h"
 #include "Runtime/DX12McpReadback.h"
 #include "DHash64Gpu.h"
+#include "McpProtocol.h"
 
 #include <algorithm>
 #include <mutex>
@@ -75,16 +76,12 @@ bool InFlight()
 
 std::string Hex(UINT64 value)
 {
-	char text[17];
-	sprintf_s(text, "%016llx", static_cast<unsigned long long>(value));
-	return Quote(text);
+	return migoto::mcp::JsonHex64(value);
 }
 
 std::string Hex32(uint32_t value)
 {
-	char text[9];
-	sprintf_s(text, "%08x", static_cast<unsigned>(value));
-	return Quote(text);
+	return migoto::mcp::JsonHex32(value);
 }
 
 const char *CallName(Call call)

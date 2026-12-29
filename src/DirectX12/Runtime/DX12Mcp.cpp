@@ -7,9 +7,9 @@
 #include "Runtime/DX12SkinProbe.h"
 #include "Core/DX12RecordingVariants.h"
 #include "Core/DX12Version.h"
+#include "McpNamedPipe.h"
+#include "McpProtocol.h"
 
-#include <sddl.h>
-#include <charconv>
 #include <mutex>
 
 namespace DX12Mcp
@@ -18,14 +18,24 @@ namespace
 {
 constexpr DWORD PipeBytes = 64 * 1024;
 constexpr DWORD RequestBytes = 4096;
+constexpr migoto::mcp::PipeConfig kDx12PipeConfig{
+	L"\\\\.\\pipe\\ProjectBunny-DX12-",
+	PipeBytes,
+	RequestBytes,
+	1000,
+	10000,
+	false,
+	true,
+	false,
+	true,
+	false,
+	"{\"error\":\"Response exceeds the pipe budget.\"}",
+	"{\"error\":\"DX12 MCP could not process the request.\"}"
+};
 std::atomic<bool> enabled{false};
 std::mutex pipeLock;
 std::atomic<bool> closePending{false};
-HANDLE pipe = INVALID_HANDLE_VALUE;
-bool connected = false;
-ULONGLONG retryAt = 0;
-ULONGLONG activity = 0;
-std::string pendingReply;
+migoto::mcp::LocalNamedPipeServer pipeServer{kDx12PipeConfig};
 std::mutex frameModeLock;
 std::wstring metadataFrame;
 
@@ -57,59 +67,17 @@ std::string DescribeProfileSnapshot(const ProfileSnapshotState &snap)
 void CloseLocked()
 {
 	closePending.store(false, std::memory_order_release);
-	if (pipe != INVALID_HANDLE_VALUE)
-		CloseHandle(pipe);
-	pipe = INVALID_HANDLE_VALUE;
-	connected = false;
-	pendingReply.clear();
-}
-
-bool Open()
-{
-	HANDLE token;
-	if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
-		return false;
-	DWORD size = 0;
-	GetTokenInformation(token, TokenUser, nullptr, 0, &size);
-	std::vector<unsigned char> data(size);
-	const bool valid = size && GetTokenInformation(token, TokenUser, data.data(), size, &size);
-	CloseHandle(token);
-	LPWSTR sid = nullptr;
-	if (!valid || !ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER *>(data.data())->User.Sid, &sid))
-		return false;
-	const std::wstring acl = std::wstring(L"D:P(A;;GA;;;") + sid + L")";
-	LocalFree(sid);
-	PSECURITY_DESCRIPTOR descriptor = nullptr;
-	if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(acl.c_str(), SDDL_REVISION_1, &descriptor, nullptr))
-		return false;
-	SECURITY_ATTRIBUTES security{sizeof(security), descriptor, FALSE};
-	const auto name = L"\\\\.\\pipe\\ProjectBunny-DX12-" + std::to_wstring(GetCurrentProcessId());
-	pipe = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
-		PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
-		1, PipeBytes, RequestBytes, 0, &security);
-	LocalFree(descriptor);
-	return pipe != INVALID_HANDLE_VALUE;
+	pipeServer.Close();
 }
 
 std::wstring Wide(std::string_view value)
 {
-	if (value.empty())
-		return {};
-	const int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(),
-		static_cast<int>(value.size()), nullptr, 0);
-	std::wstring result(length, L'\0');
-	if (length)
-		MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(),
-			static_cast<int>(value.size()), result.data(), length);
-	return result;
+	return migoto::mcp::WideFromUtf8(value);
 }
 
 bool Number(std::string_view value, UINT64 &out, int base = 10)
 {
-	if (base == 16 && (value.starts_with("0x") || value.starts_with("0X")))
-		value.remove_prefix(2);
-	const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), out, base);
-	return error == std::errc{} && end == value.data() + value.size();
+	return migoto::mcp::ParseUInt64(value, out, base);
 }
 
 std::string Status()
@@ -238,14 +206,7 @@ std::string Key(std::string_view key, std::string_view phase, unsigned trigger, 
 
 std::string Dispatch(std::string_view request, IDXGISwapChain *swapChain)
 {
-	std::vector<std::string_view> fields;
-	while (true) {
-		const auto tab = request.find('\t');
-		fields.push_back(request.substr(0, tab));
-		if (tab == request.npos)
-			break;
-		request.remove_prefix(tab + 1);
-	}
+	const auto fields = migoto::mcp::SplitTabs(request);
 	const auto command = fields.front();
 	auto unsignedArg = [&](size_t index, unsigned &out) {
 		UINT64 value;
@@ -363,18 +324,17 @@ std::string Dispatch(std::string_view request, IDXGISwapChain *swapChain)
 		unsignedArg(2, offset) && unsignedArg(3, argument)) {
 		if (!id || id != profileSnapshot.id)
 			return ProtocolError("PROFILE_SNAPSHOT_EXPIRED", "Profiling snapshot was replaced or missing.");
-		const size_t size = profileSnapshot.text.size();
-		if (offset > size || argument < 4 || argument > 48 * 1024)
+		std::string_view chunk;
+		const auto status = migoto::mcp::SliceUtf8Chunk(profileSnapshot.text, offset, argument, 48 * 1024, chunk);
+		if (status == migoto::mcp::Utf8SliceStatus::RangeInvalid)
 			return ProtocolError("PROFILE_RANGE_INVALID", "Invalid profiling offset or chunk size.");
-		auto isUtf8Cont = [&](size_t idx) {
-			return idx < size && (static_cast<unsigned char>(profileSnapshot.text[idx]) & 0xc0) == 0x80;
-		};
-		if (isUtf8Cont(offset))
+		if (status == migoto::mcp::Utf8SliceStatus::NotCharBoundary)
 			return ProtocolError("PROFILE_RANGE_INVALID", "Offset must start on a UTF-8 character boundary.");
-		size_t end = static_cast<size_t>(offset) + (std::min)(static_cast<size_t>(argument), size - offset);
-		while (end > offset && isUtf8Cont(end))
-			--end;
-		return "B" + profileSnapshot.text.substr(offset, end - offset);
+		std::string reply;
+		reply.reserve(chunk.size() + 1);
+		reply.push_back('B');
+		reply.append(chunk);
+		return reply;
 	}
 	if (command == "SHADERS" && fields.size() == 2 && unsignedArg(1, offset))
 		return Shaders(offset);
@@ -659,51 +619,21 @@ std::string Dispatch(std::string_view request, IDXGISwapChain *swapChain)
 	}
 	return Error("Unknown command or invalid arguments.");
 }
-
-void Disconnect()
-{
-	DisconnectNamedPipe(pipe);
-	connected = false;
-	pendingReply.clear();
-}
 }
 
 std::string Quote(std::string_view value)
 {
-	constexpr char hex[] = "0123456789abcdef";
-	std::string out = "\"";
-	for (unsigned char c : value) {
-		if (c == '"' || c == '\\')
-			out += '\\';
-		if (c < 32) {
-			out += "\\u00";
-			out += hex[c >> 4];
-			out += hex[c & 15];
-		} else {
-			out += static_cast<char>(c);
-		}
-	}
-	return out + '"';
+	return migoto::mcp::JsonQuote(value);
 }
 
 std::string Quote(std::wstring_view value)
 {
-	if (value.empty())
-		return "\"\"";
-	const int size = WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()),
-		nullptr, 0, nullptr, nullptr);
-	std::string utf8(size, '\0');
-	if (size)
-		WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()),
-			utf8.data(), size, nullptr, nullptr);
-	return Quote(utf8);
+	return migoto::mcp::JsonQuote(value);
 }
 
 std::string Pointer(const void *value)
 {
-	char text[32];
-	sprintf_s(text, "%p", value);
-	return Quote(text);
+	return migoto::mcp::JsonPointer(value);
 }
 
 std::string Error(std::string_view text)
@@ -768,63 +698,9 @@ void ServicePresent(IDXGISwapChain *swapChain)
 	TickTrace();
 	LivePresent();
 	DX12SkinProbe::TickPresent();
-	const auto now = GetTickCount64();
-	if (pipe == INVALID_HANDLE_VALUE) {
-		if (now < retryAt)
-			return;
-		retryAt = now + 1000;
-		if (!Open())
-			return;
-	}
-	if (!connected) {
-		if (!ConnectNamedPipe(pipe, nullptr)) {
-			const DWORD error = GetLastError();
-			// A client can time out and close between two Presents. Windows
-			// keeps that instance unavailable until the server disconnects it.
-			if (error == ERROR_NO_DATA)
-				Disconnect();
-			if (error != ERROR_PIPE_CONNECTED)
-				return;
-		}
-		connected = true;
-		activity = now;
-	}
-	if (pendingReply.empty()) {
-		char buffer[RequestBytes];
-		DWORD read = 0;
-		if (!ReadFile(pipe, buffer, sizeof(buffer), &read, nullptr)) {
-			// After a long frame the client may already have queued a request.
-			// Expire an idle connection only after checking its input.
-			if (GetLastError() != ERROR_NO_DATA || now - activity > 10000)
-				Disconnect();
-			return;
-		}
-		if (!read) {
-			Disconnect();
-			return;
-		}
-		activity = now;
-		try {
-			pendingReply = Dispatch(std::string_view(buffer, read), swapChain);
-			if (pendingReply.size() > PipeBytes)
-				pendingReply = Error("Response exceeds the pipe budget.");
-		} catch (const std::exception &) {
-			pendingReply = Error("DX12 MCP could not process the request.");
-		}
-	} else if (now - activity > 10000) {
-		Disconnect();
-		return;
-	}
-	DWORD written = 0;
-	if (!WriteFile(pipe, pendingReply.data(), static_cast<DWORD>(pendingReply.size()), &written, nullptr)) {
-		if (GetLastError() != ERROR_NO_DATA)
-			Disconnect();
-		return;
-	}
-	if (written == pendingReply.size())
-		pendingReply.clear();
-	else if (written != 0)
-		Disconnect();
+	pipeServer.Pump(GetTickCount64(), [swapChain](std::string_view request) {
+		return Dispatch(request, swapChain);
+	});
 	if (!enabled.load(std::memory_order_acquire))
 		CloseLocked();
 }

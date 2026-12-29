@@ -4,6 +4,7 @@
 #include "DX12CrashReport.h"
 #include "Core/DX12Version.h"
 #include "Runtime/DX12McpMonitor.h"
+#include "AddressFormat.h"
 
 #include <dbghelp.h>
 #include <tlhelp32.h>
@@ -159,22 +160,8 @@ namespace
 	// frames, so nothing has to be decoded before the module is recognized.
 	void DescribeAddress(DWORD64 address, char *text, size_t capacity)
 	{
-		HMODULE module = nullptr;
-		if (address && GetModuleHandleExA(
-				GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-					GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-				reinterpret_cast<LPCSTR>(static_cast<ULONG_PTR>(address)), &module) &&
-			module) {
-			char path[MAX_PATH] = {};
-			GetModuleFileNameA(module, path, ARRAYSIZE(path));
-			const char *name = strrchr(path, '\\');
-			name = name ? name + 1 : path;
-			snprintf(text, capacity, "%s+0x%llx", name,
-				static_cast<unsigned long long>(
-					address - reinterpret_cast<DWORD64>(module)));
-			return;
-		}
-		snprintf(text, capacity, "0x%llx", static_cast<unsigned long long>(address));
+		migoto::FormatModuleAddress(
+			reinterpret_cast<const void *>(static_cast<uintptr_t>(address)), text, capacity);
 	}
 
 	// Lines use the logger's own "time=...,func=...,key=value" shape so the

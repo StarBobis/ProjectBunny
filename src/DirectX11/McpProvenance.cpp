@@ -1,6 +1,8 @@
 ﻿#include "McpProvenance.h"
 #include "McpAgent.h"
 #include "McpApmiProducer.h"
+#include "McpProtocol.h"
+#include "AddressFormat.h"
 #include "HackerContext.h"
 #include "HackerDevice.h"
 #include "ResourceHash.h"
@@ -375,12 +377,7 @@ void Add(HackerContext* context, Context& active, Event event)
 
 bool ModuleName(HMODULE module, std::array<char, 128>& result) noexcept
 {
-    wchar_t path[MAX_PATH];
-    const auto length = GetModuleFileNameW(module, path, _countof(path));
-    if (!length || length >= _countof(path)) return false;
-    const auto* basename = wcsrchr(path, L'\\');
-    return WideCharToMultiByte(CP_UTF8, 0, basename ? basename + 1 : path, -1, result.data(),
-        static_cast<int>(result.size()), nullptr, nullptr) != 0;
+    return migoto::FormatModuleBasenameUtf8(module, result.data(), result.size());
 }
 
 // Capture the recording thread's native return addresses while the upload
@@ -1025,19 +1022,12 @@ void Draw(HackerContext* context, const DrawCallInfo& call, bool injected) noexc
 namespace {
 std::string Quote(std::string_view value)
 {
-    std::string result = "\"";
-    for (const auto c : value) {
-        if (c == '\\' || c == '"') result += '\\';
-        if (static_cast<unsigned char>(c) >= 0x20) result += c;
-    }
-    return result + '"';
+    return migoto::mcp::JsonQuote(value);
 }
 
 std::string Hex(uint64_t value, bool wide = false)
 {
-    char bytes[20];
-    sprintf_s(bytes, wide ? "\"%016llx\"" : "\"%08llx\"", static_cast<unsigned long long>(value));
-    return bytes;
+    return migoto::mcp::JsonHex(value, wide);
 }
 
 std::string Error(const char* code)

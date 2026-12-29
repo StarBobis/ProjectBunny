@@ -6,6 +6,8 @@
 
 #include <windows.h>
 
+#include "AddressFormat.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -513,28 +515,9 @@ private:
 		for (USHORT i = 0; i < count; ++i) {
 			if (i > 0)
 				out += "; ";
-			HMODULE mod = nullptr;
-			char modPath[MAX_PATH] = {};
-			if (GetModuleHandleExA(
-					GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-					reinterpret_cast<LPCSTR>(frames[i]), &mod) &&
-				mod &&
-				GetModuleFileNameA(mod, modPath, ARRAYSIZE(modPath)) > 0) {
-				const char *baseName = modPath;
-				for (const char *p = modPath; *p; ++p) {
-					if (*p == '\\' || *p == '/')
-						baseName = p + 1;
-				}
-				const uintptr_t offset =
-					reinterpret_cast<uintptr_t>(frames[i]) - reinterpret_cast<uintptr_t>(mod);
-				char buf[MAX_PATH + 32] = {};
-				snprintf(buf, sizeof(buf), "%s+0x%llx", baseName, static_cast<unsigned long long>(offset));
-				out += buf;
-			} else {
-				char buf[32] = {};
-				snprintf(buf, sizeof(buf), "0x%p", frames[i]);
-				out += buf;
-			}
+			char buf[320] = {};
+			migoto::FormatModuleAddress(frames[i], buf, sizeof(buf));
+			out += buf;
 		}
 		return out;
 	}

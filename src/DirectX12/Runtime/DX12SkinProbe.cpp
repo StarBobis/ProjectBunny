@@ -3,6 +3,7 @@
 #include "Runtime/DX12Mcp.h"
 #include "ShaderTools/DX12ShaderReflection.h"
 #include "Resources/Dump/DX12TextureHashUtils.h"
+#include "McpProtocol.h"
 
 #include <d3d11.h>
 #include <wrl/client.h>
@@ -230,16 +231,12 @@ std::vector<ShaderLayoutItem> gShaderLayouts;
 
 std::string Hex32(uint32_t v)
 {
-	char buf[16];
-	sprintf_s(buf, "%08x", v);
-	return buf;
+	return migoto::mcp::Hex32(v);
 }
 
 std::string Hex64(uint64_t v)
 {
-	char buf[24];
-	sprintf_s(buf, "%016llx", static_cast<unsigned long long>(v));
-	return buf;
+	return migoto::mcp::Hex64(v);
 }
 
 std::string HexVa(uint64_t v)

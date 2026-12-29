@@ -1,5 +1,7 @@
 #include "DX12Presentation.h"
 #include "Runtime/DX12Mcp.h"
+#include "AddressFormat.h"
+#include "McpProtocol.h"
 
 #include <d3d12.h>
 #include <algorithm>
@@ -59,28 +61,8 @@ const char *state = "idle";
 
 std::string SymbolizeFrame(void *address)
 {
-	if (!address)
-		return "0x0";
-	HMODULE mod = nullptr;
-	if (GetModuleHandleExA(
-			GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-			static_cast<LPCSTR>(address), &mod) && mod) {
-		char path[MAX_PATH] = {};
-		const DWORD len = GetModuleFileNameA(mod, path, MAX_PATH);
-		if (len > 0 && len < MAX_PATH) {
-			const char *base = path;
-			for (const char *p = path; *p; ++p) {
-				if (*p == '\\' || *p == '/')
-					base = p + 1;
-			}
-			const uintptr_t offset = reinterpret_cast<uintptr_t>(address) - reinterpret_cast<uintptr_t>(mod);
-			char buf[320];
-			sprintf_s(buf, "%s+0x%llx", base, static_cast<unsigned long long>(offset));
-			return buf;
-		}
-	}
-	char buf[32];
-	sprintf_s(buf, "0x%llx", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(address)));
+	char buf[320] = {};
+	migoto::FormatModuleAddress(address, buf, sizeof(buf));
 	return buf;
 }
 
@@ -94,9 +76,7 @@ void PushUniquePointer(std::vector<const void *> &vec, const void *ptr)
 
 std::string Hex64(UINT64 value)
 {
-	char text[17];
-	sprintf_s(text, "%016llx", static_cast<unsigned long long>(value));
-	return Quote(text);
+	return migoto::mcp::JsonHex64(value);
 }
 
 bool ContainsPointer(const std::vector<const void *> &vec, const void *ptr)

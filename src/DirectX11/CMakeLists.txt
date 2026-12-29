@@ -110,7 +110,10 @@ add_library(DirectX11 SHARED
 
 add_dependencies(DirectX11 dx11_version_header)
 add_executable(dx11_crash_diagnostics_host EXCLUDE_FROM_ALL tests/crash_diagnostics_host.cpp CrashDiagnostics.cpp)
-target_include_directories(dx11_crash_diagnostics_host PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_include_directories(dx11_crash_diagnostics_host PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/src/common
+)
 target_compile_features(dx11_crash_diagnostics_host PRIVATE cxx_std_20)
 target_link_libraries(dx11_crash_diagnostics_host PRIVATE Dbghelp.lib)
 set_target_msvc_options(dx11_crash_diagnostics_host)

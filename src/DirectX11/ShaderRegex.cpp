@@ -3,6 +3,7 @@
 #include "ShaderRegex.h"
 #include "ShaderRegexAssembly.h"
 #include "ShaderRegexExclusions.h"
+#include "DxbcShaderModel.h"
 #include "CommandList.h"
 #include "globals.h" // For ShaderOverride FIXME: This should be in a separate header
 #include "log.h"
@@ -485,65 +486,7 @@ void save_shader_regex_cache_bin(UINT64 hash, const wchar_t *shader_type, vector
 
 bool get_shader_model_from_bytecode(const void* data, size_t size, std::string* out_model)
 {
-	if (!data || size < 32 || !out_model)
-		return false;
-
-	const uint8_t* buffer = static_cast<const uint8_t*>(data);
-
-	// Validate DXBC header
-	if (memcmp(buffer, "DXBC", 4) != 0)
-		return false;
-
-	uint32_t numChunks;
-	memcpy(&numChunks, buffer + 28, sizeof(numChunks));
-
-	// Check the table numerically before constructing pointers into it.
-	if (numChunks == 0 || numChunks > (size - 32) / sizeof(uint32_t))
-		return false;
-
-	// Iterate chunks backwards (same as disassembler)
-	for (size_t i = numChunks; i-- > 0;)
-	{
-		uint32_t chunkOffset;
-		memcpy(&chunkOffset, buffer + 32 + i * sizeof(chunkOffset), sizeof(chunkOffset));
-		const size_t offset = chunkOffset;
-
-		if (offset > size || size - offset < 12)
-			continue;
-
-		const uint8_t* chunk = buffer + offset;
-
-		// Look for shader code chunk
-		if (memcmp(chunk, "SHEX", 4) != 0 && memcmp(chunk, "SHDR", 4) != 0)
-			continue;
-
-		// Version token is at +8
-		uint32_t versionToken;
-		memcpy(&versionToken, chunk + 8, 4);
-
-		uint32_t type = (versionToken >> 16) & 0xFFFF;
-		uint32_t major = (versionToken >> 4) & 0xF;
-		uint32_t minor = (versionToken >> 0) & 0xF;
-
-		const char* prefix = "xx";
-		switch (type)
-		{
-			case 0: prefix = "ps"; break;
-			case 1: prefix = "vs"; break;
-			case 2: prefix = "gs"; break;
-			case 3: prefix = "hs"; break;
-			case 4: prefix = "ds"; break;
-			case 5: prefix = "cs"; break;
-		}
-
-		char buf[16];
-		snprintf(buf, sizeof(buf), "%s_%u_%u", prefix, major, minor);
-
-		*out_model = buf;
-		return true;
-	}
-
-	return false;
+	return migoto::GetDxbcShaderModel(data, size, out_model, migoto::ScanOrder::LastToFirst, "xx");
 }
 
 // Process groups that do not have patches to apply. Those can be handled without disassembly.

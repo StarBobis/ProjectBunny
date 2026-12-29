@@ -18,6 +18,7 @@
 #include "HookedDevice.h"
 #include "FrameAnalysis.h"
 #include "ShaderHeader.h"
+#include "ShaderBytecodeHash.h"
 #include "../common/ShaderBinaryCache.h"
 
 #include <D3Dcompiler.h>
@@ -2499,70 +2500,39 @@ STDMETHODIMP HackerDevice::CreateShaderResourceView(THIS_
 // otherwise identical shaders. However I don't think there is much advantage
 // of that over just hashing the full shader, and in some cases we might like
 // to ignore variable name changes, so it seems best to skip it.
-static const char* hash_whitelisted_sections[] = {
-	"SHDR", "SHEX",         // Bytecode
-	"ISGN",         "ISG1", // Input signature
-	"PCSG",         "PSG1", // Patch constant signature
-	"OSGN", "OSG5", "OSG1", // Output signature
-};
-
-static uint32_t hash_shader_bytecode(struct dxbc_header *header, SIZE_T BytecodeLength)
-{
-	uint32_t *offsets = (uint32_t*)((char*)header + sizeof(struct dxbc_header));
-	struct section_header *section;
-	unsigned i, j;
-	uint32_t hash = 0;
-
-	if (BytecodeLength < sizeof(struct dxbc_header) + header->num_sections*sizeof(uint32_t))
-		return 0;
-
-	for (i = 0; i < header->num_sections; i++) {
-		section = (struct section_header*)((char*)header + offsets[i]);
-		if (BytecodeLength < (char*)section - (char*)header + sizeof(struct section_header) + section->size)
-			return 0;
-
-		for (j = 0; j < ARRAYSIZE(hash_whitelisted_sections); j++) {
-			if (!strncmp(section->signature, hash_whitelisted_sections[j], 4))
-				hash = crc32c_hw(hash, (char*)section + sizeof(struct section_header), section->size);
-		}
-	}
-
-	return hash;
-}
-
 uint64_t ComputeDx11ShaderHash(const void *pShaderBytecode, size_t BytecodeLength)
 {
-	UINT64 hash = 0;
-	struct dxbc_header *header = (struct dxbc_header *)pShaderBytecode;
-
-	if (BytecodeLength < sizeof(struct dxbc_header))
-		goto fnv;
-
+	migoto::ShaderHashType requested = migoto::ShaderHashType::Fnv;
 	switch (G->shader_hash_type) {
 		case ShaderHashType::FNV:
-fnv:
-			hash = fnv_64_buf(pShaderBytecode, BytecodeLength);
+			requested = migoto::ShaderHashType::Fnv;
+			break;
+		case ShaderHashType::EMBEDDED:
+			requested = migoto::ShaderHashType::Embedded;
+			break;
+		case ShaderHashType::BYTECODE:
+			requested = migoto::ShaderHashType::Bytecode;
+			break;
+	}
+
+	migoto::ShaderHashType effective = migoto::ShaderHashType::Fnv;
+	const UINT64 hash = migoto::ComputeShaderHash(
+		pShaderBytecode,
+		BytecodeLength,
+		requested,
+		migoto::ShaderFnvVariant::Fnv0Legacy,
+		false,
+		false,
+		&effective);
+
+	switch (effective) {
+		case migoto::ShaderHashType::Fnv:
 			LogInfo("       FNV hash = %016I64x\n", hash);
 			break;
-
-		case ShaderHashType::EMBEDDED:
-			// Confirmed with dx11shaderanalyse that the hash
-			// embedded in the file is as md5sum would have printed
-			// it (that is - if md5sum used the same obfuscated
-			// message size padding), so read it as big-endian so
-			// that we print it the same way for consistency.
-			//
-			// Endian bug: _byteswap_uint64 is unconditional, but I
-			// don't want to pull in all of winsock just for ntohl,
-			// and since we are only targetting x86... meh.
-			hash = _byteswap_uint64(header->hash[0] | (UINT64)header->hash[1] << 32);
+		case migoto::ShaderHashType::Embedded:
 			LogInfo("  Embedded hash = %016I64x\n", hash);
 			break;
-
-		case ShaderHashType::BYTECODE:
-			hash = hash_shader_bytecode(header, BytecodeLength);
-			if (!hash)
-				goto fnv;
+		case migoto::ShaderHashType::Bytecode:
 			LogInfo("  Bytecode hash = %016I64x\n", hash);
 			break;
 	}

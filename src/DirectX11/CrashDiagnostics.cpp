@@ -1,4 +1,5 @@
 #include "CrashDiagnostics.h"
+#include "AddressFormat.h"
 #include <Windows.h>
 #include <DbgHelp.h>
 #include <cstdio>
@@ -29,19 +30,15 @@ void WriteReport() noexcept
     HANDLE report = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     // Publish the small report before entering DbgHelp, which can fail in a damaged process.
     char text[2048];
-    HMODULE module = nullptr;
-    wchar_t module_path[MAX_PATH] = {};
     const auto address = exception->ExceptionRecord->ExceptionAddress;
-    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-        reinterpret_cast<LPCWSTR>(address), &module);
-    if (module) GetModuleFileNameW(module, module_path, MAX_PATH);
+    migoto::ModuleAddressInfo module_info{};
     char module_utf8[MAX_PATH * 4] = {};
-    WideCharToMultiByte(CP_UTF8, 0, module_path, -1, module_utf8, sizeof(module_utf8), nullptr, nullptr);
+    migoto::ResolveModuleFullPathAndRva(address, module_utf8, sizeof(module_utf8), &module_info);
     int count = sprintf_s(text,
         "DX11 unhandled exception\r\nBuild: %s %s\r\nPID: %lu TID: %lu\r\nCode: 0x%08lX Address: %p\r\nModule: %s\r\nModule base: %p RVA: 0x%llX\r\n",
         __DATE__, __TIME__, GetCurrentProcessId(), crashing_thread,
-        exception->ExceptionRecord->ExceptionCode, address, module_utf8, module,
-        static_cast<unsigned long long>(reinterpret_cast<ULONG_PTR>(address) - reinterpret_cast<ULONG_PTR>(module)));
+        exception->ExceptionRecord->ExceptionCode, address, module_utf8, module_info.moduleBase,
+        static_cast<unsigned long long>(module_info.rva));
     DWORD written;
     if (report != INVALID_HANDLE_VALUE && count > 0) {
         WriteFile(report, text, count, &written, nullptr);

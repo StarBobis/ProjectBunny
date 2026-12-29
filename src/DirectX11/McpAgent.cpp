@@ -1,5 +1,7 @@
 #include "McpAgent.h"
 #include "McpProvenance.h"
+#include "McpNamedPipe.h"
+#include "McpProtocol.h"
 
 #include "HackerDevice.h"
 #include "HackerContext.h"
@@ -11,10 +13,8 @@
 #include "lock.h"
 #include "profiling.h"
 
-#include <sddl.h>
 #include <wrl/client.h>
 #include <algorithm>
-#include <charconv>
 #include <deque>
 #include <mutex>
 #include <string_view>
@@ -36,51 +36,27 @@ std::atomic<uint64_t> next_id{1};
 
 std::string Utf8(std::wstring_view value)
 {
-	if (value.empty()) return {};
-	const int n = WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), nullptr, 0, nullptr, nullptr);
-	std::string result(n, '\0');
-	if (n) WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), result.data(), n, nullptr, nullptr);
-	return result;
+	return migoto::mcp::Utf8FromWide(value);
 }
 
 std::wstring Wide(std::string_view value)
 {
-	if (value.empty()) return {};
-	const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()), nullptr, 0);
-	std::wstring result(n, L'\0');
-	if (n) MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()), result.data(), n);
-	return result;
+	return migoto::mcp::WideFromUtf8(value);
 }
 
 std::string Quote(std::string_view value)
 {
-	constexpr char digits[] = "0123456789abcdef";
-	std::string out = "\"";
-	for (unsigned char c : value) {
-		if (c == '"' || c == '\\') out += '\\';
-		if (c < 0x20) {
-			out += "\\u00";
-			out += digits[c >> 4];
-			out += digits[c & 15];
-		} else {
-			out += static_cast<char>(c);
-		}
-	}
-	return out + '"';
+	return migoto::mcp::JsonQuote(value);
 }
 
 std::string Hash(uint64_t value, bool wide = false)
 {
-	char buf[24];
-	sprintf_s(buf, wide ? "\"%016llx\"" : "\"%08llx\"", static_cast<unsigned long long>(value));
-	return buf;
+	return migoto::mcp::JsonHex(value, wide);
 }
 
 bool Number(std::string_view field, uint64_t& value, int base = 10)
 {
-	if (base == 16 && field.substr(0, 2) == "0x") field.remove_prefix(2);
-	const auto result = std::from_chars(field.data(), field.data() + field.size(), value, base);
-	return result.ec == std::errc{} && result.ptr == field.data() + field.size();
+	return migoto::mcp::ParseUInt64(field, value, base);
 }
 
 std::string LogPath()
@@ -92,52 +68,19 @@ std::string LogPath()
 	return separator ? Utf8(std::wstring(module, separator + 1) + L"d3d11_log.txt") : std::string{};
 }
 
-struct Pipe {
-	HANDLE handle = INVALID_HANDLE_VALUE;
-	bool connected = false;
-	ULONGLONG last_activity = 0;
-	std::string pending;
-
-	~Pipe() { Close(); }
-	void Close()
-	{
-		if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
-		handle = INVALID_HANDLE_VALUE;
-		connected = false;
-		pending.clear();
-	}
-	void Disconnect()
-	{
-		DisconnectNamedPipe(handle);
-		connected = false;
-		pending.clear();
-	}
-	bool Open()
-	{
-		// Only the game account can open this local endpoint.
-		HANDLE token;
-		if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
-		DWORD size = 0;
-		GetTokenInformation(token, TokenUser, nullptr, 0, &size);
-		std::vector<unsigned char> user(size);
-		const auto got_user = size && GetTokenInformation(token, TokenUser, user.data(), size, &size);
-		CloseHandle(token);
-		LPWSTR sid = nullptr;
-		if (!got_user || !ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid, &sid))
-			return false;
-		const std::wstring acl = std::wstring(L"D:P(A;;GA;;;") + sid + L")";
-		LocalFree(sid);
-		PSECURITY_DESCRIPTOR sd = nullptr;
-		if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(acl.c_str(), SDDL_REVISION_1, &sd, nullptr))
-			return false;
-		SECURITY_ATTRIBUTES sa{sizeof(sa), sd, FALSE};
-		const auto name = L"\\\\.\\pipe\\ProjectBunny-DX11-" + std::to_wstring(GetCurrentProcessId());
-		handle = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
-			PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
-			1, PipeSize, 4096, 0, &sa);
-		LocalFree(sd);
-		return handle != INVALID_HANDLE_VALUE;
-	}
+constexpr migoto::mcp::PipeConfig Dx11PipeConfig{
+	L"\\\\.\\pipe\\ProjectBunny-DX11-",
+	PipeSize,
+	4096,
+	2000,
+	15000,
+	true,
+	false,
+	true,
+	false,
+	true,
+	"{\"error\":\"response exceeds transport limit, narrow the query\"}",
+	nullptr
 };
 
 struct ShaderRecord {
@@ -172,7 +115,7 @@ struct Capture {
 	bool WantsStage(std::string_view test) const { return stage.empty() || stage == test; }
 	bool WantsSlot(UINT test) const { return slot == Any || slot == test; }
 };
-Pipe pipe;
+migoto::mcp::LocalNamedPipeServer pipe{Dx11PipeConfig};
 Capture capture;
 struct ProfileSnapshot {
 	uint64_t id = 0;
@@ -186,7 +129,6 @@ ProfileSnapshot profile;
 std::recursive_mutex render_lock;
 std::atomic<bool> service_active{false};
 std::atomic<HackerContext*> capture_context{nullptr};
-ULONGLONG retry_open = 0;
 
 void Complete(std::string status)
 {
@@ -560,13 +502,7 @@ std::string Invoke(HackerDevice* device, std::string_view key, std::string_view 
 
 std::string Process(HackerDevice* device, HackerContext* wrapper, std::string_view request)
 {
-	std::vector<std::string_view> fields;
-	while (true) {
-		const auto tab = request.find('\t');
-		fields.push_back(request.substr(0, tab));
-		if (tab == request.npos) break;
-		request.remove_prefix(tab + 1);
-	}
+	const auto fields = migoto::mcp::SplitTabs(request);
 	const auto operation = fields.front();
 	if (operation.substr(0, 6) == "TRACE_")
 		return Provenance::Request(device, wrapper, fields);
@@ -608,17 +544,17 @@ std::string Process(HackerDevice* device, HackerContext* wrapper, std::string_vi
 	if (operation == "PROFILE_READ" && fields.size() == 4 && Number(fields[1], id) &&
 		Number(fields[2], offset) && Number(fields[3], length)) {
 		if (!id || id != profile.id) return ProtocolError("PROFILE_SNAPSHOT_EXPIRED", "Profiling snapshot was replaced");
-		const size_t size = profile.text.size();
-		if (offset > size || length < 4 || length > ChunkLimit)
+		std::string_view chunk;
+		const auto status = migoto::mcp::SliceUtf8Chunk(profile.text, offset, length, ChunkLimit, chunk);
+		if (status == migoto::mcp::Utf8SliceStatus::RangeInvalid)
 			return ProtocolError("PROFILE_RANGE_INVALID", "Invalid profiling offset or chunk size");
-		const auto continuation = [&](size_t index) {
-			return index < size && (static_cast<unsigned char>(profile.text[index]) & 0xc0) == 0x80;
-		};
-		if (continuation(static_cast<size_t>(offset)))
+		if (status == migoto::mcp::Utf8SliceStatus::NotCharBoundary)
 			return ProtocolError("PROFILE_RANGE_INVALID", "Offset must start at a UTF-8 character");
-		size_t end = static_cast<size_t>(offset) + (std::min<uint64_t>)(length, size - offset);
-		while (continuation(end)) --end;
-		return "B" + profile.text.substr(static_cast<size_t>(offset), end - static_cast<size_t>(offset));
+		std::string reply;
+		reply.reserve(chunk.size() + 1);
+		reply.push_back('B');
+		reply.append(chunk);
+		return reply;
 	}
 	if (operation == "SHADERS" && fields.size() == 2 && Number(fields[1], offset)) return ShaderCatalog(offset);
 	if (operation == "CUSTOMS" && fields.size() == 2 && Number(fields[1], offset)) {
@@ -793,47 +729,9 @@ void OnPresent(HackerDevice* device, HackerContext* context)
 				Complete("no_matching_draw");
 		}
 	}
-	const auto now = GetTickCount64();
-	try {
-		if (pipe.handle == INVALID_HANDLE_VALUE) {
-			if (now < retry_open) return;
-			retry_open = now + 2000;
-			if (!pipe.Open()) return;
-		}
-		if (!pipe.connected) {
-			const BOOL connected = ConnectNamedPipe(pipe.handle, nullptr);
-			const auto error = connected ? ERROR_SUCCESS : GetLastError();
-			if (error == ERROR_NO_DATA) pipe.Disconnect();
-			if (error != ERROR_PIPE_CONNECTED) return;
-			pipe.connected = true;
-			pipe.last_activity = now;
-		}
-		if (now - pipe.last_activity > 15000) {
-			pipe.Disconnect();
-			return;
-		}
-		if (pipe.pending.empty()) {
-			char buffer[4096];
-			DWORD count = 0;
-			if (!ReadFile(pipe.handle, buffer, sizeof(buffer), &count, nullptr)) {
-				if (GetLastError() != ERROR_NO_DATA) pipe.Disconnect();
-				return;
-			}
-			pipe.last_activity = now;
-			if (!count) return;
-			pipe.pending = Process(device, context, {buffer, count});
-			if (pipe.pending.size() > PipeSize)
-				pipe.pending = "{\"error\":\"response exceeds transport limit, narrow the query\"}";
-		}
-		DWORD written = 0;
-		if (!WriteFile(pipe.handle, pipe.pending.data(), static_cast<DWORD>(pipe.pending.size()), &written, nullptr)) {
-			pipe.Disconnect();
-		} else if (written == pipe.pending.size()) {
-			pipe.pending.clear();
-		}
-	} catch (const std::exception&) {
-		pipe.Disconnect();
-	}
+	pipe.Pump(GetTickCount64(), [device, context](std::string_view request) {
+		return Process(device, context, request);
+	});
 }
 
 void OnContextDestroyed(HackerContext* context) noexcept
