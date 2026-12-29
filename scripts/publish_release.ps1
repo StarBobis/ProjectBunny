@@ -285,6 +285,33 @@ Write-Host "===== Publishing $tag to $releaseRepoUrl =====" -ForegroundColor Cya
 # the version never requires touching this switch.
 $releaseBody = "ProjectBunny $tag - DirectX 11 + DirectX 12, Release x64."
 switch ($tag) {
+    'v1.3.53' {
+        $releaseBody = @'
+## DX11 C++20 升级、上游词法同步与 DX11/DX12 公共层统一
+
+完成 DX11 Scope A 全面升级至 C++20、同步上游 `XXMI-Libs-Package` C++20 词法与构建清理，并分三轮将 DX11 与 DX12 重复及跨目录错位的基础组件统一抽离至 `src/common/`：
+
+### 1. DX11 Scope A 升级至 C++20 与 `/permissive-` 合规化（`fc1a23b2` / `2cc9ea65` / `e7064fbd`）
+- **C++20 与 `/permissive-` 平滑升级**：完成 28 个文件的 C++17 兼容前置修正，将 9 个 DX11 CMake 目标、独立测试脚本与模拟环境统一切换至 C++20，并清理全部新增 C++20 编译告警及更新工程文档。
+- **Present 路径并发优化与兼容性边界**：`HackerDXGI.cpp` 将 `SSMTFrameActionGroup::selected` 迁移至 `std::atomic<std::shared_ptr<...>>`，消除多交换链帧动作归属槽在 `Present` 路径的进程全局自旋锁及全部 `C4996/STL4029` 告警；根配置与第三方静态库保持 C++17 且不开启 `/Zc:__cplusplus`，完整保留 `/OPT:NOICF`、Nektra Deviare（`NktHookLib`）钩子后端与本地 `ResourceHash` `const find_ptr` 优化；Release `d3d11.dll` 45/45 导出符号与 70/70 Hook RVA 零冲突。
+
+### 2. DX11 上游同步检查与 C++20 清理（`b4c2a3ff`）
+- **上游同步与死代码清理**：核对 `XXMI-Libs-Package` `master` 基线至 `eee4e2af`（510 条已登记提交，0 新增）；同步 PR #92（`f0657f68`）与 PR #94（`b0ed4b59`）C++20 `std::wstring_view` 词法拆分与 `starts_with` 分词器；在 `DirectX11` 目标启用私有 `NOMINMAX` 并完成 `std::min`/`std::max` 类型对齐（`a530a705`）；移除未编译死代码 `src/DirectX11/nvprofile.{cpp,h}`（`b2037cac`）；更新 `docs/dx11-upstream-sync.json` 与 `docs/DX11-Diagnostics.md`。
+- **既有测试不稳定根因修复**：修复 `ssmt_integration_regression.cpp:480`（改为通过 `GetSystemDirectoryW` 显式加载系统 `d3d11.dll`）与 `hunting_present_audit.cpp:761-826`（通过 `ComPtr<IDXGISwapChain>` 规范释放 `F-113` 包装器）两处既有测试不稳定根因。
+
+### 3. DX11 / DX12 C++20 公共层抽离（`45b9728b` / `3b128132` / `15c393c7`）
+- 三轮合计在 `src/DirectX11` 与 `src/DirectX12` 调用侧净删 2,348 行（消除 ~1,300+ 行重复与错位代码），`DirectX12 -> DirectX11` 跨目录引用归零，同时严格保持 `log.h`/`util.h`/`bounded_path_format.h`/`shader.h`/`version.h` 五个 C++17 边界头与零分配 `DX12JsonUtils.h` 不受影响：
+  - **第 1 批（`45b9728b`）**：将 `SSMTOverlayText.{h,cpp}` 与 `DHash64Gpu.{h,cpp}` 迁入 `src/common/`；新增 `DHash64Shader.h`、`DxgiFormatInfo.h`（修复 `DX12TextureHashUtils.h` 中 `A8P8` BPP 偏差）、`GenerateMigotoVersion.cmake` 与 `MigotoVersionMacros.h`；统一接入 `IniSpatialPool.h`（`std::bit_cast`）与 `ResourcePropertyResult.h`（`std::popcount`）。
+  - **第 2 批（`3b128132`）**：新增 `HostedReShadeRuntime.h` 与 560 字节线协议锁定的 `McpMonitorRing.h`，统一 DX11 `HackerDXGI.cpp`/`McpDiagnostics.cpp` 与 DX12 `DX12HostedReShade.h`/`DX12McpMonitor.cpp`。
+  - **第 3 批（`15c393c7`）**：新增 `McpProtocol.h`（补齐 `McpProvenance.cpp` 的 RFC 8259 `\u00xx` 控制字符转义及 UTF-8 分片边界检查）、`McpNamedPipe.h`（统一当前用户 SID SDDL ACL 与命名管道状态机并保留 DX11/DX12 各自重试与超时策略）、`DxbcShaderModel.h`（防 32 位回绕偏移校验并保持 DX11 `LastToFirst/"xx"` F-201 与 DX12 `FirstToLast/nullptr` F-201b 语义）、`ShaderBytecodeHash.h`（修复 DX11 字节码偏移边界检查并严格保持 DX11 FNV-0/1 与 DX12 FNV-1a 历史哈希逐位一致）及 C++17 兼容的零堆分配 `AddressFormat.h`（保持 DX11/DX12 各自崩溃目录回退契约）。
+
+## 验证
+
+- **构建与全量 CTest**：DX11 Release/Debug x64（9 目标）、DX12 Release 与 `DX12_AUDIT_TESTS=ON` x64，以及 4 个 C++17 兄弟目标（`D3DCompiler_46`、`dxgi`、`D3D_Shaders`、`BinaryDecompiler`）全部 0 报错、0 新增警告构建通过；全量 CTest **176/176 全部通过**（DX11 Release **20/20** + DX12 Audit Release `-j 1` **156/156**，含 `dx11_upstream_regression`、`dx11_crash_diagnostics_regression`、全部 6 项 `dx11_mcp_*`、`dx12_shader_model_audit`、`dx12_analysis_options_capture` 及完整 H1–H8 套件）。
+- **专项审计、ABI 与文档**：DX11 Stage 1 双 ASan 专项回归（`F-115`、`F-190`、`8/8 F-103`）、独立 Python 回归脚本、Release `d3d11.dll` 45/45 导出与 70/70 Hook RVA 一致性校验、5 轮交替微基准与 `P-01` 行为摘要一致性校验（`ac7e6f03e557f587`）、上游检查脚本（`eee4e2af`，`new: 0`）以及 VitePress 2 文档构建（`scripts/build-docs.ps1`）全部通过。
+- **待目标环境验证**：目标游戏内实机表现、真实硬件显卡帧率对照、外接 ReShade 与复杂多 Mod 长时间游玩稳定性尚待目标环境实测验证。
+'@
+    }
     'v1.3.52' {
         $releaseBody = @'
 ## DX12 2D UI 待决 SRV 锁风暴修复与运行时热点优化（PR #35）
