@@ -54,6 +54,7 @@
 #include "lock.h"
 
 #include "HackerDXGI.h"
+#include "HostedReShadeRuntime.h"
 #include "ExpressionFunctions.h"
 #include "HookedDevice.h"
 #include "HookedDXGI.h"
@@ -75,164 +76,68 @@
 #include <vector>
 
 namespace {
-using ReShadeCreateEffectRuntimeFn = bool (*)(uint32_t api, void *opaque_device,
-	void *opaque_command_queue, void *opaque_swapchain, const char *config_path,
-	void **out_runtime);
-using ReShadeDestroyEffectRuntimeFn = void (*)(void *runtime);
-using ReShadeUpdateAndPresentEffectRuntimeFn = void (*)(void *runtime);
-
-constexpr uint32_t kReShadeD3D11Api = 0xb000;
-constexpr GUID kReShadeSwapChainColorSpaceKey =
-	{ 0x18b57e4, 0x1493, 0x4953, { 0xad, 0xf2, 0xde, 0x6d, 0x99, 0xcc, 0x5, 0xe5 } };
-
-static std::wstring GetEnvironmentValue(const wchar_t *name)
+static bool HostedReShadeEnabled() noexcept
 {
-	const DWORD required = GetEnvironmentVariableW(name, nullptr, 0);
-	if (required == 0)
-		return std::wstring();
-	std::vector<wchar_t> value(required);
-	const DWORD copied = GetEnvironmentVariableW(name, value.data(), required);
-	if (copied == 0 || copied >= required)
-		return std::wstring();
-	return std::wstring(value.data(), copied);
+	return migoto::HostedReShadeEnvConfiguredCached();
 }
 
-static bool HostedReShadeEnabled()
+struct Dx11HostedReShadeBackend
 {
-	static const bool enabled =
-		GetEnvironmentVariableW(L"GIMI_HOSTED_RESHADE_DLL", nullptr, 0) > 1 &&
-		GetEnvironmentVariableW(L"GIMI_HOSTED_RESHADE_CONFIG", nullptr, 0) > 1;
-	return enabled;
-}
+	using SwapChainType = IDXGISwapChain1;
+	using ContextType = HackerContext *;
+	static constexpr uint32_t kReShadeApi = migoto::kReShadeD3D11Api;
 
-static std::string HostedReShadeToUtf8(const std::wstring &value)
-{
-	if (value.empty())
-		return std::string();
-	const int required = WideCharToMultiByte(CP_UTF8, 0, value.c_str(), -1,
-		nullptr, 0, nullptr, nullptr);
-	if (required <= 1)
-		return std::string();
-	std::string result(static_cast<size_t>(required), '\0');
-	WideCharToMultiByte(CP_UTF8, 0, value.c_str(), -1, &result[0], required,
-		nullptr, nullptr);
-	result.resize(static_cast<size_t>(required - 1));
-	return result;
-}
-
-class GimiHostedReShadeRuntime
-{
-public:
-	void Present(IDXGISwapChain1 *swap_chain, HackerContext *hacker_context)
+	static bool AcquireResources(IDXGISwapChain1 *swap_chain, HackerContext *hacker_context,
+		void **out_device, void **out_queue)
 	{
-		if (swap_chain == nullptr || hacker_context == nullptr)
-			return;
-		std::lock_guard<std::mutex> lock(mMutex);
-		if (mSwapChain != nullptr && mSwapChain != swap_chain)
-			ResetLocked();
-		mSwapChain = swap_chain;
-		if (mRuntime == nullptr && !mInitializationFailed)
-			InitializeLocked(swap_chain, hacker_context);
-		if (mRuntime != nullptr && mUpdateAndPresent != nullptr)
-			mUpdateAndPresent(mRuntime);
-	}
-
-	void Reset()
-	{
-		std::lock_guard<std::mutex> lock(mMutex);
-		ResetLocked();
-	}
-
-	void ResetIfSwapChain(IDXGISwapChain1 *swap_chain)
-	{
-		if (!swap_chain)
-			return;
-		std::lock_guard<std::mutex> lock(mMutex);
-		if (mSwapChain == swap_chain)
-			ResetLocked();
-	}
-
-private:
-	void InitializeLocked(IDXGISwapChain1 *swap_chain, HackerContext *hacker_context)
-	{
-		std::wstring dll_path = GetEnvironmentValue(L"GIMI_HOSTED_RESHADE_DLL");
-		std::wstring config_path = GetEnvironmentValue(L"GIMI_HOSTED_RESHADE_CONFIG");
-		if (dll_path.empty() || config_path.empty()) {
-			mInitializationFailed = true;
-			return;
-		}
-		SetEnvironmentVariableW(L"RESHADE_DISABLE_GRAPHICS_HOOK", L"1");
-		if (mModule == nullptr)
-			mModule = LoadLibraryW(dll_path.c_str());
-		if (mModule == nullptr) {
-			mInitializationFailed = true;
-			LogInfo("GIMI hosted ReShade failed to load %s (error %lu)\n",
-				HostedReShadeToUtf8(dll_path).c_str(), GetLastError());
-			return;
-		}
-		const auto create = reinterpret_cast<ReShadeCreateEffectRuntimeFn>(
-			GetProcAddress(mModule, "ReShadeCreateEffectRuntime"));
-		mDestroy = reinterpret_cast<ReShadeDestroyEffectRuntimeFn>(
-			GetProcAddress(mModule, "ReShadeDestroyEffectRuntime"));
-		mUpdateAndPresent = reinterpret_cast<ReShadeUpdateAndPresentEffectRuntimeFn>(
-			GetProcAddress(mModule, "ReShadeUpdateAndPresentEffectRuntime"));
-		if (create == nullptr || mDestroy == nullptr || mUpdateAndPresent == nullptr) {
-			mInitializationFailed = true;
-			LogInfo("GIMI hosted ReShade exports are unavailable in %s\n",
-				HostedReShadeToUtf8(dll_path).c_str());
-			return;
-		}
 		ID3D11Device *device = nullptr;
 		const HRESULT device_hr = swap_chain->GetDevice(IID_PPV_ARGS(&device));
 		if (FAILED(device_hr) || device == nullptr) {
-			mInitializationFailed = true;
 			LogInfo("GIMI hosted ReShade could not get the swap-chain device: %x\n", device_hr);
-			return;
+			return false;
 		}
-		ID3D11DeviceContext1 *context = hacker_context->GetPassThroughOrigContext1();
-		DXGI_SWAP_CHAIN_DESC swap_desc = {};
-		if (SUCCEEDED(swap_chain->GetDesc(&swap_desc)) &&
-			swap_desc.BufferDesc.Format == DXGI_FORMAT_R10G10B10A2_UNORM) {
-			const DXGI_COLOR_SPACE_TYPE color_space =
-				DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
-			const HRESULT color_space_hr = swap_chain->SetPrivateData(
-				kReShadeSwapChainColorSpaceKey, sizeof(color_space), &color_space);
-			LogInfo("GIMI hosted ReShade HDR10/PQ metadata %s (%x)\n",
-				SUCCEEDED(color_space_hr) ? "installed" : "failed", color_space_hr);
-		}
-		std::string utf8_config = HostedReShadeToUtf8(config_path);
-		const bool created = create(kReShadeD3D11Api, device, context, swap_chain,
-			utf8_config.c_str(), &mRuntime);
-		device->Release();
-		if (!created || mRuntime == nullptr) {
-			mRuntime = nullptr;
-			mInitializationFailed = true;
-			LogInfo("GIMI hosted ReShade runtime initialization failed for %s\n",
-				utf8_config.c_str());
-			return;
-		}
+		*out_device = device;
+		*out_queue = hacker_context->GetPassThroughOrigContext1();
+		return true;
+	}
+
+	static void ReleaseResources(void *opaque_device, void *) noexcept
+	{
+		if (opaque_device != nullptr)
+			static_cast<ID3D11Device *>(opaque_device)->Release();
+	}
+
+	static void OnLoadFailed(const std::string &dll_utf8, DWORD error)
+	{
+		LogInfo("GIMI hosted ReShade failed to load %s (error %lu)\n",
+			dll_utf8.c_str(), error);
+	}
+
+	static void OnMissingExports(const std::string &dll_utf8)
+	{
+		LogInfo("GIMI hosted ReShade exports are unavailable in %s\n",
+			dll_utf8.c_str());
+	}
+
+	static void OnHdr10Metadata(HRESULT color_space_hr)
+	{
+		LogInfo("GIMI hosted ReShade HDR10/PQ metadata %s (%x)\n",
+			SUCCEEDED(color_space_hr) ? "installed" : "failed", color_space_hr);
+	}
+
+	static void OnInitFailed(const std::string &config_utf8)
+	{
+		LogInfo("GIMI hosted ReShade runtime initialization failed for %s\n",
+			config_utf8.c_str());
+	}
+
+	static void OnInitialized(IDXGISwapChain1 *, const std::string &)
+	{
 		LogInfo("GIMI hosted ReShade runtime initialized on final Present path\n");
 	}
-
-	void ResetLocked()
-	{
-		if (mRuntime != nullptr && mDestroy != nullptr)
-			mDestroy(mRuntime);
-		mRuntime = nullptr;
-		mSwapChain = nullptr;
-		mInitializationFailed = false;
-	}
-
-	std::mutex mMutex;
-	HMODULE mModule = nullptr;
-	IDXGISwapChain1 *mSwapChain = nullptr;
-	void *mRuntime = nullptr;
-	ReShadeDestroyEffectRuntimeFn mDestroy = nullptr;
-	ReShadeUpdateAndPresentEffectRuntimeFn mUpdateAndPresent = nullptr;
-	bool mInitializationFailed = false;
 };
 
-GimiHostedReShadeRuntime gGimiHostedReShadeRuntime;
+migoto::HostedReShadeHost<Dx11HostedReShadeBackend> gGimiHostedReShadeRuntime;
 
 std::mutex gFrameActionOwnerMutex;
 std::weak_ptr<SSMTFrameActionGroup> gFrameActionGroup;
