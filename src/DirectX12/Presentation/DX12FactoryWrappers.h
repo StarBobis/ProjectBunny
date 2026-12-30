@@ -127,6 +127,9 @@ namespace DX12WrapperDetail
 			if (!ppvObject)
 				return E_POINTER;
 			*ppvObject = nullptr;
+			HRESULT unwrapHr = E_NOINTERFACE;
+			if (TryHandleReShadeUnwrappedObject(mOutput, riid, ppvObject, unwrapHr))
+				return unwrapHr;
 			if (IsEqualIID(riid, __uuidof(IUnknown)) || IsSupportedWrapperIid(mOutput, riid, IsDxgiOutputWrapperIid)) {
 				*ppvObject = GetOutputWrapperInterface(riid);
 				if (*ppvObject) {
@@ -396,6 +399,9 @@ namespace DX12WrapperDetail
 			if (!ppvObject)
 				return E_POINTER;
 			*ppvObject = nullptr;
+			HRESULT unwrapHr = E_NOINTERFACE;
+			if (TryHandleReShadeUnwrappedObject(mAdapter, riid, ppvObject, unwrapHr))
+				return unwrapHr;
 			if (IsEqualIID(riid, __uuidof(IUnknown)) || IsSupportedWrapperIid(mAdapter, riid, IsDxgiAdapterWrapperIid)) {
 				*ppvObject = GetAdapterWrapperInterface(riid);
 				if (*ppvObject) {
@@ -556,6 +562,10 @@ namespace DX12WrapperDetail
 				return E_POINTER;
 			*ppvObject = nullptr;
 
+			HRESULT unwrapHr = E_NOINTERFACE;
+			if (TryHandleReShadeUnwrappedObject(mFactory, riid, ppvObject, unwrapHr))
+				return unwrapHr;
+
 			if (IsEqualIID(riid, __uuidof(IUnknown)) || IsSupportedWrapperIid(mFactory, riid, IsD3D12DeviceFactoryIid)) {
 				*ppvObject = static_cast<ID3D12DeviceFactory*>(this);
 				AddRef();
@@ -709,6 +719,10 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 			if (!ppvObject)
 				return E_POINTER;
 			*ppvObject = nullptr;
+
+			HRESULT unwrapHr = E_NOINTERFACE;
+			if (TryHandleReShadeUnwrappedObject(mFactory, riid, ppvObject, unwrapHr))
+				return unwrapHr;
 
 			if (IsEqualIID(riid, __uuidof(IUnknown)) || IsSupportedWrapperIid(mFactory, riid, IsDxgiFactoryWrapperIid)) {
 				*ppvObject = GetFactoryWrapperInterface(riid);
@@ -1300,6 +1314,10 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 				*ppvObject = mSwapChain;
 				return S_OK;
 			}
+
+			HRESULT unwrapHr = E_NOINTERFACE;
+			if (TryHandleReShadeUnwrappedObject(mSwapChain, riid, ppvObject, unwrapHr))
+				return unwrapHr;
 
 			if (IsEqualIID(riid, __uuidof(IUnknown)) || IsSupportedWrapperIid(mSwapChain, riid, IsDxgiSwapChainWrapperIid)) {
 				*ppvObject = GetSwapChainWrapperInterface(riid);
@@ -2155,6 +2173,10 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 			if (!ppvObject)
 				return E_POINTER;
 			*ppvObject = nullptr;
+
+			HRESULT unwrapHr = E_NOINTERFACE;
+			if (TryHandleReShadeUnwrappedObject(mAssistant, riid, ppvObject, unwrapHr))
+				return unwrapHr;
 
 			if (IsEqualIID(riid, __uuidof(IUnknown)) ||
 				IsSupportedWrapperIid(mAssistant, riid, IsD3D12SwapChainAssistantIid)) {

@@ -172,8 +172,10 @@ public:
 				break;
 			}
 		}
-		if (!exists)
+		if (!exists) {
 			sLoadedModules.push_back(mod);
+			sLoadedModuleCount.store(sLoadedModules.size(), std::memory_order_release);
+		}
 		if (!canon.empty() && !ContainsIgnoreCase(sLoadedPaths, canon))
 			sLoadedPaths.push_back(canon);
 		if (!dir.empty() && !EqualsIgnoreCase(dir, baseDir) && !ContainsIgnoreCase(sAllowedDirectories, dir))
@@ -188,6 +190,7 @@ public:
 		sPrimaryDeviceWrapped.store(false, std::memory_order_release);
 		sBlockedSelfCount.store(0, std::memory_order_release);
 		sFailedLoadCount.store(0, std::memory_order_release);
+		sLoadedModuleCount.store(0, std::memory_order_release);
 		tMainDeviceCreateDepth = 0;
 
 		AcquireSRWLockExclusive(&sLock);
@@ -235,6 +238,11 @@ public:
 		std::vector<std::wstring> copy = sConfiguredPaths;
 		ReleaseSRWLockShared(&sLock);
 		return copy;
+	}
+
+	static bool HasLoadedModules() noexcept
+	{
+		return sLoadedModuleCount.load(std::memory_order_acquire) != 0;
 	}
 
 	static size_t LoadedModuleCount()
@@ -634,6 +642,7 @@ private:
 	inline static std::atomic<bool> sPrimaryDeviceWrapped{ false };
 	inline static std::atomic<uint64_t> sBlockedSelfCount{ 0 };
 	inline static std::atomic<uint64_t> sFailedLoadCount{ 0 };
+	inline static std::atomic<size_t> sLoadedModuleCount{ 0 };
 	inline static SRWLOCK sLoadLock = SRWLOCK_INIT;
 	inline static SRWLOCK sLock = SRWLOCK_INIT;
 	inline static std::wstring sSelfModulePath;

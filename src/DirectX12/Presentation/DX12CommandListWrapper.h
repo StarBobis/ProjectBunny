@@ -503,6 +503,10 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				return E_POINTER;
 			*ppvObject = nullptr;
 
+			HRESULT unwrapHr = E_NOINTERFACE;
+			if (TryHandleReShadeUnwrappedObject(mCommandList, riid, ppvObject, unwrapHr))
+				return unwrapHr;
+
 			if (IsEqualIID(riid, __uuidof(IUnknown)) || IsSupportedWrapperIid(mCommandList, riid, IsD3D12GraphicsCommandListWrapperIid)) {
 				*ppvObject = GetGraphicsCommandListWrapperInterface(riid);
 				if (*ppvObject) {

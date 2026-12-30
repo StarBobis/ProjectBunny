@@ -110,6 +110,9 @@ namespace DX12WrapperDetail
 			if (!ppvObject)
 				return E_POINTER;
 			*ppvObject = nullptr;
+			HRESULT unwrapHr = E_NOINTERFACE;
+			if (TryHandleReShadeUnwrappedObject(mResource, riid, ppvObject, unwrapHr))
+				return unwrapHr;
 			if (IsEqualIID(riid, __uuidof(IUnknown)) || IsSupportedWrapperIid(mResource, riid, IsD3D12ResourceWrapperIid)) {
 				*ppvObject = GetResourceWrapperInterface(riid);
 				if (*ppvObject) {
@@ -473,6 +476,9 @@ namespace DX12WrapperDetail
 			if (!ppvObject)
 				return E_POINTER;
 			*ppvObject = nullptr;
+			HRESULT unwrapHr = E_NOINTERFACE;
+			if (TryHandleReShadeUnwrappedObject(mHeap, riid, ppvObject, unwrapHr))
+				return unwrapHr;
 			if (IsEqualIID(riid, __uuidof(IUnknown)) || IsSupportedWrapperIid(mHeap, riid, IsD3D12HeapWrapperIid)) {
 				*ppvObject = GetHeapWrapperInterface(riid);
 				if (*ppvObject) {
