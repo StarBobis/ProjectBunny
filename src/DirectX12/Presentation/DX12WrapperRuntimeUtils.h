@@ -986,16 +986,9 @@ public:
 				DX12HotPathState::FLAG_PRESENT_REPLACEMENT |
 				DX12HotPathState::FLAG_DRAWSRV_PENDING_RESTORE))) {
 			DX12_PROF_COUNT("FastForward");
-			std::optional<DX12AugmentedRootBindScope> shaderFixRoot;
-			if (runtimeState && !DX12InternalReplayState::IsActive() &&
-				runtimeState->boundReplacement && runtimeState->boundReplacement->augmentedRootSignature) {
-				DX12InternalReplayScope replay;
-				shaderFixRoot.emplace().Bind(commandList, *runtimeState,
-					runtimeState->boundReplacement->augmentedRootSignature.Get(),
-					runtimeState->boundReplacement->iniParamsRootParam,
-					runtimeState->boundReplacement->iniParamsIsBuffer, false, nullptr,
-					runtimeState->boundReplacement->iniParamsTableSlot);
-			}
+			DX12ShaderFixRootOrFallbackScope shaderFixRoot;
+			if (!shaderFixRoot.BindForBoundReplacement(commandList, runtimeState, false))
+				return;
 			if (original)
 				original(commandList, vertexCountPerInstance, instanceCount,
 					startVertexLocation, startInstanceLocation);
@@ -1071,16 +1064,9 @@ public:
 				DX12HotPathState::FLAG_PRESENT_REPLACEMENT |
 				DX12HotPathState::FLAG_DRAWSRV_PENDING_RESTORE))) {
 			DX12_PROF_COUNT("FastForward");
-			std::optional<DX12AugmentedRootBindScope> shaderFixRoot;
-			if (runtimeState && !DX12InternalReplayState::IsActive() &&
-				runtimeState->boundReplacement && runtimeState->boundReplacement->augmentedRootSignature) {
-				DX12InternalReplayScope replay;
-				shaderFixRoot.emplace().Bind(commandList, *runtimeState,
-					runtimeState->boundReplacement->augmentedRootSignature.Get(),
-					runtimeState->boundReplacement->iniParamsRootParam,
-					runtimeState->boundReplacement->iniParamsIsBuffer, false, nullptr,
-					runtimeState->boundReplacement->iniParamsTableSlot);
-			}
+			DX12ShaderFixRootOrFallbackScope shaderFixRoot;
+			if (!shaderFixRoot.BindForBoundReplacement(commandList, runtimeState, false))
+				return;
 			if (original)
 				original(commandList, indexCountPerInstance, instanceCount,
 					startIndexLocation, baseVertexLocation, startInstanceLocation);
@@ -1142,16 +1128,9 @@ public:
 		if (!(dispatchFlags & (DX12HotPathState::MASK_DISPATCH_WORK |
 				DX12HotPathState::FLAG_DRAWSRV_PENDING_RESTORE))) {
 			DX12_PROF_COUNT("FastForward");
-			std::optional<DX12AugmentedRootBindScope> shaderFixRoot;
-			if (runtimeState && !DX12InternalReplayState::IsActive() &&
-				runtimeState->boundReplacement && runtimeState->boundReplacement->augmentedRootSignature) {
-				DX12InternalReplayScope replay;
-				shaderFixRoot.emplace().Bind(commandList, *runtimeState,
-					runtimeState->boundReplacement->augmentedRootSignature.Get(),
-					runtimeState->boundReplacement->iniParamsRootParam,
-					runtimeState->boundReplacement->iniParamsIsBuffer, true, nullptr,
-					runtimeState->boundReplacement->iniParamsTableSlot);
-			}
+			DX12ShaderFixRootOrFallbackScope shaderFixRoot;
+			if (!shaderFixRoot.BindForBoundReplacement(commandList, runtimeState, true))
+				return;
 			if (original)
 				original(commandList, threadGroupCountX, threadGroupCountY, threadGroupCountZ);
 			else
@@ -1276,17 +1255,9 @@ public:
 						commandList, &state, type == DrawCall::DispatchIndirect);
 				}
 			}
-			std::optional<DX12AugmentedRootBindScope> shaderFixRoot;
-			if (!DX12InternalReplayState::IsActive() && state.boundReplacement &&
-				state.boundReplacement->augmentedRootSignature) {
-				DX12InternalReplayScope replay;
-				shaderFixRoot.emplace().Bind(commandList, state,
-					state.boundReplacement->augmentedRootSignature.Get(),
-					state.boundReplacement->iniParamsRootParam,
-					state.boundReplacement->iniParamsIsBuffer,
-					type == DrawCall::DispatchIndirect, nullptr,
-					state.boundReplacement->iniParamsTableSlot);
-			}
+			DX12ShaderFixRootOrFallbackScope shaderFixRoot;
+			if (!shaderFixRoot.BindForBoundReplacement(commandList, &state, type == DrawCall::DispatchIndirect))
+				return;
 			DX12ExecuteIndirectRuntime::Execute(
 				commandList,
 				unwrappedCommandSignature,

@@ -14,6 +14,7 @@ HRESULT CreatePipeline(const DX12StoredPso &source, DX12BinaryPipeline &result)
 	result.iniParamsRootParam = UINT_MAX;
 	result.iniParamsTableSlot = -1;
 	result.iniParamsIsBuffer = false;
+	result.iniParamsIsRootCbv = false;
 	const int configuredIniParams = gConfiguredIniParamsRegister.load(std::memory_order_relaxed);
 	if (source.kind == DX12PsoKind::Compute) {
 		const auto &shader = result.shaders[computeStage];
@@ -24,16 +25,19 @@ HRESULT CreatePipeline(const DX12StoredPso &source, DX12BinaryPipeline &result)
 		desc.CachedPSO = {};
 		UINT detectedReg = 0;
 		bool isBuf = false;
+		bool isRootCbv = false;
 		if (DX12ShaderDetectIniParams(desc.CS.pShaderBytecode, desc.CS.BytecodeLength,
-				configuredIniParams, &detectedReg, &isBuf)) {
+				configuredIniParams, &detectedReg, &isBuf, &isRootCbv)) {
 			DX12AugmentedRootResult augmented;
 			if (DX12AugmentRootSignature(source.device, desc.NodeMask, desc.pRootSignature,
-					false, static_cast<int>(detectedReg), true, isBuf, true, augmented)) {
+					false, static_cast<int>(detectedReg), true, isBuf, true, augmented,
+					false, 0, false, false, isRootCbv)) {
 				desc.pRootSignature = augmented.rootSignature.Get();
 				result.augmentedRootSignature = augmented.rootSignature;
 				result.iniParamsRootParam = augmented.iniParamsRootParam;
 				result.iniParamsTableSlot = augmented.iniParamsTableSlot;
 				result.iniParamsIsBuffer = augmented.iniParamsIsBuffer;
+				result.iniParamsIsRootCbv = augmented.iniParamsIsRootCbv;
 			}
 		}
 		HRESULT hr = DX12DeviceHooks::CreateComputePipelineStateOriginal(source.device, &desc, IID_PPV_ARGS(&result.pipeline));
@@ -54,16 +58,20 @@ HRESULT CreatePipeline(const DX12StoredPso &source, DX12BinaryPipeline &result)
 	desc.CachedPSO = {};
 	UINT detectedReg = 0;
 	bool isBuf = false;
+	bool isRootCbv = false;
 	bool wantsIniParams = false;
 	for (size_t i = 0; i < DX12GraphicsShaderFields.size(); ++i) {
 		const auto &bc = desc.*DX12GraphicsShaderFields[i].bytecode;
 		UINT stageReg = 0;
 		bool stageIsBuf = false;
+		bool stageIsRootCbv = false;
 		if (bc.pShaderBytecode && bc.BytecodeLength &&
-			DX12ShaderDetectIniParams(bc.pShaderBytecode, bc.BytecodeLength, configuredIniParams, &stageReg, &stageIsBuf)) {
+			DX12ShaderDetectIniParams(bc.pShaderBytecode, bc.BytecodeLength, configuredIniParams,
+				&stageReg, &stageIsBuf, &stageIsRootCbv)) {
 			if (!wantsIniParams || (isBuf && !stageIsBuf)) {
 				detectedReg = stageReg;
 				isBuf = stageIsBuf;
+				isRootCbv = stageIsRootCbv;
 				wantsIniParams = true;
 			}
 		}
@@ -71,12 +79,14 @@ HRESULT CreatePipeline(const DX12StoredPso &source, DX12BinaryPipeline &result)
 	if (wantsIniParams) {
 		DX12AugmentedRootResult augmented;
 		if (DX12AugmentRootSignature(source.device, desc.NodeMask, desc.pRootSignature,
-				false, static_cast<int>(detectedReg), true, isBuf, false, augmented)) {
+				false, static_cast<int>(detectedReg), true, isBuf, false, augmented,
+				false, 0, false, false, isRootCbv)) {
 			desc.pRootSignature = augmented.rootSignature.Get();
 			result.augmentedRootSignature = augmented.rootSignature;
 			result.iniParamsRootParam = augmented.iniParamsRootParam;
 			result.iniParamsTableSlot = augmented.iniParamsTableSlot;
 			result.iniParamsIsBuffer = augmented.iniParamsIsBuffer;
+			result.iniParamsIsRootCbv = augmented.iniParamsIsRootCbv;
 		}
 	}
 	HRESULT hr = DX12CreateDerivedGraphicsPipeline(source, desc, result.pipeline.GetAddressOf());

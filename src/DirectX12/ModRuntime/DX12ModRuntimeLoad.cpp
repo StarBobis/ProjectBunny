@@ -9,6 +9,7 @@
 #include "SSMTOverlayText.h"
 #include "DX12ModRuntimeInternal.h"
 #include "../Proxy/DX12LoadLibraryRedirect.h"
+#include "../Proxy/DX12ExtraLibraries.h"
 #include "DX12PoolResources.h"
 #include "DX12DHashGpu.h"
 #include "bounded_path_format.h"
@@ -4173,6 +4174,14 @@ bool DX12ModRuntimeLoad(
 			else
 				iniLoad.warnings.push_back(L"Invalid [System] skip_swapchain_wrap: " + entry->value);
 		}
+		if (const auto *entry = system->FindGlobalSetting(L"allow_extra_swapchain_hooks")) {
+			if (!Vm::ReadEarlyIniBoolean(entry->value))
+				iniLoad.warnings.push_back(L"Invalid [System] allow_extra_swapchain_hooks: " + entry->value);
+		}
+		if (const auto *entry = system->FindGlobalSetting(L"bypass_foreign_private_devices")) {
+			if (!Vm::ReadEarlyIniBoolean(entry->value))
+				iniLoad.warnings.push_back(L"Invalid [System] bypass_foreign_private_devices: " + entry->value);
+		}
 	}
 	const auto resourceColorSpace = Bunny::MigotoResourceParser::ReadDefaultColorSpace(iniLoad.document, iniLoad.warnings);
 	const auto cleanup = Bunny::DX12ConstantsVmUtils::ReadCleanupPolicy(iniLoad.document);
@@ -5742,6 +5751,9 @@ bool DX12ModRuntimeLoad(
 	DX12DeviceWindowHooks::ApplyForCurrentConfig();
 	DX12UserConfigSave::AutoSaveIntervalSeconds = autoSaveInterval;
 	DX12LoadLibraryRedirect::ConfigureFromDocument(iniLoad.document, DX12RuntimeState::GetModule());
+	DX12ExtraLibraries::ConfigureFromDocument(iniLoad.document, DX12RuntimeState::GetModule());
+	if (DX12Runtime::Initialized && !DX12Runtime::NativePassthrough)
+		DX12ExtraLibraries::LoadConfiguredLibraries();
 	DX12VmFrameVariablesUtils::SetFallbackScreenSize(fallbackScreenWidth, fallbackScreenHeight);
 	DX12OverlayStatusState::SetShowWarnings(showWarnings);
 	DX12DiagLog::SetUnbuffered(unbufferedLog);
@@ -6490,8 +6502,10 @@ bool CompileCommandListPlanRecursive(
 		return false;
 	}
 
-	// Inlining a limited shader or a runtime proxy target would bypass live resolution.
+	// Inlining a limited shader, a CustomShader section (which requires CallerGraphicsScope /
+	// custom pipeline state), or a runtime proxy target would bypass live resolution.
 	if (listIt->second.frameLimit ||
+		Bunny::DX12CustomShaderElementParser::IsCustomShaderSectionName(name) ||
 		(proxyGraph && proxyGraph->destinations.contains(Bunny::IniDocumentText::ToLower(name)))) {
 		(*compiledPlans)[name].unsupported = true;
 		visiting->erase(name);

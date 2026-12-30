@@ -8,6 +8,7 @@
 #include "DX12Presentation.h"
 #include "DX12SwapChainQueues.h"
 #include "DX12SwapChainOverrides.h"
+#include "../Proxy/DX12ExtraLibraries.h"
 #include <algorithm>
 #include <atomic>
 #include <mutex>
@@ -85,6 +86,9 @@ namespace
 		if (slInterposer && actualModule == slInterposer) {
 			if (matchedNameOut)
 				*matchedNameOut = "sl.interposer.dll";
+			return true;
+		}
+		if (DX12ExtraLibraries::IsAllowedSwapChainOwnerAddress(address, matchedNameOut)) {
 			return true;
 		}
 		return false;

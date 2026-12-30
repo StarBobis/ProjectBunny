@@ -45,6 +45,7 @@ struct DX12BinaryPipeline {
 	UINT iniParamsRootParam = UINT_MAX;
 	int iniParamsTableSlot = -1;
 	bool iniParamsIsBuffer = false;
+	bool iniParamsIsRootCbv = false;
 	DX12FixedShaderStages shaders;
 	UINT64 generation = 0;
 

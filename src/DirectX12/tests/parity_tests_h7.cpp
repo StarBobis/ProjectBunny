@@ -13,6 +13,7 @@
 #include "Runtime/DX12McpReadback.h"
 #include "D3D_Shaders/stdafx.h"
 #include "ShaderTools/DX12DxbcDisassembly.h"
+#include "ShaderTools/DX12DxilPsEpilogue.h"
 #include "ShaderTools/DX12DxilDisassembly.h"
 #include "ShaderTools/DX12HlslDecompile.h"
 
@@ -11788,6 +11789,825 @@ void TestH737DxilInsertDeclarationsBindingParity(ID3D12Device *device)
 				"H7-37 Part 2a cached DXIL validation passes for resource-less ps_6_0 Texture1D injection");
 		}
 
+		// 2a-RP: Native D3D12 BeginRenderPass..EndRenderPass with fresh Texture1D IniParams values
+		// (exercises deferred DEFAULT-heap Texture1D pre-submit upload + Bind failure fallback to GamePipeline)
+		{
+			ComPtr<ID3D12GraphicsCommandList4> list4;
+			if (SUCCEEDED(ctx.list->QueryInterface(IID_PPV_ARGS(&list4))) && list4) {
+				WriteH7TextFile(iniPath,
+					"[Constants]\n"
+					"x0 = 0.25\n"
+					"y0 = 0.75\n"
+					"z0 = 1.0\n"
+					"w0 = 1.0\n"
+					"[ShaderRegexH737PsTex1DRp]\n"
+					"shader_model = ps_6_0\n"
+					"[ShaderRegexH737PsTex1DRp.Pattern]\n"
+					"call void @dx\\.op\\.storeOutput\\.f32\\(i32 5, i32 0, i32 0, i8 0, float 1\\.000000e\\+00\\)[^\\n]*\\n"
+					"[ \\t]*call void @dx\\.op\\.storeOutput\\.f32\\(i32 5, i32 0, i32 0, i8 1, float 0\\.000000e\\+00\\)[^\\n]*\\n"
+					"[ \\t]*call void @dx\\.op\\.storeOutput\\.f32\\(i32 5, i32 0, i32 0, i8 2, float 0\\.000000e\\+00\\)[^\\n]*\n"
+					"[ShaderRegexH737PsTex1DRp.Pattern.Replace]\n"
+					"%h37rp = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 0, i32 ${iniparams_id}, i32 120, i1 false)\\n"
+					"%r37rp = call %dx.types.ResRet.f32 @dx.op.textureLoad.f32(i32 66, %dx.types.Handle %h37rp, i32 0, i32 0, i32 undef, i32 undef, i32 undef, i32 undef, i32 undef)\\n"
+					"%c0 = extractvalue %dx.types.ResRet.f32 %r37rp, 0\\n"
+					"%c1 = extractvalue %dx.types.ResRet.f32 %r37rp, 1\\n"
+					"%c2 = extractvalue %dx.types.ResRet.f32 %r37rp, 2\\n"
+					"call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 0, float %c0)\\n"
+					"call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 1, float %c1)\\n"
+					"call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 2, float %c2)\n"
+					"[ShaderRegexH737PsTex1DRp.InsertDeclarations]\n"
+					"dcl_resource_texture1d (float,float,float,float) t120\n");
+				LoadH7Ini(iniPath, "H7-37 Part 2a-RP load ps_6_0 Texture1D RenderPass ini");
+
+				const auto drawInRenderPass = [&]() -> std::array<uint8_t, 4> {
+					ctx.Reset();
+					D3D12_RENDER_PASS_RENDER_TARGET_DESC rpRt{};
+					rpRt.cpuDescriptor = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+					rpRt.BeginningAccess.Type = D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR;
+					rpRt.BeginningAccess.Clear.ClearValue.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+					rpRt.EndingAccess.Type = D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_PRESERVE;
+					list4->BeginRenderPass(1, &rpRt, nullptr, D3D12_RENDER_PASS_FLAG_NONE);
+					const D3D12_VIEWPORT vp{ 0, 0, 4, 4, 0, 1 };
+					const D3D12_RECT sc{ 0, 0, 4, 4 };
+					ctx.list->RSSetViewports(1, &vp);
+					ctx.list->RSSetScissorRects(1, &sc);
+					ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+					ctx.list->SetGraphicsRootSignature(emptyRoot.Get());
+					ctx.list->SetPipelineState(psPso.Get());
+					ctx.list->DrawInstanced(3, 1, 0, 0);
+					list4->EndRenderPass();
+
+					D3D12_RESOURCE_BARRIER b{};
+					b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+					b.Transition = { rt.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+						D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE };
+					ctx.list->ResourceBarrier(1, &b);
+					ComPtr<ID3D12Resource> rb = CreateH7ReadbackBuffer(device, 1024);
+					D3D12_TEXTURE_COPY_LOCATION srcLoc{ rt.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {} };
+					D3D12_TEXTURE_COPY_LOCATION dstLoc{ rb.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {} };
+					dstLoc.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, 4, 4, 1, 256 };
+					ctx.list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+					std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+					ctx.list->ResourceBarrier(1, &b);
+					ctx.ExecuteAndWait();
+					void *p = nullptr;
+					const D3D12_RANGE rng{ 0, 1024 };
+					H7CheckHr(rb->Map(0, &rng, &p), "H7-37 map rp rt rb");
+					std::array<uint8_t, 4> px{};
+					std::memcpy(px.data(), p, 4);
+					rb->Unmap(0, nullptr);
+					return px;
+				};
+
+				const auto pxRp = drawInRenderPass();
+				if (pxRp[0] < 62 || pxRp[0] > 66 || pxRp[1] < 189 || pxRp[1] > 193 || pxRp[2] != 255)
+					std::fprintf(stderr, "H7-37 Part 2a-RP got (%u,%u,%u,%u)\n", pxRp[0], pxRp[1], pxRp[2], pxRp[3]);
+				H7Require(pxRp[0] >= 62 && pxRp[0] <= 66 && pxRp[1] >= 189 && pxRp[1] <= 193 && pxRp[2] == 255 && pxRp[3] == 255,
+					"H7-37 Part 2a-RP BeginRenderPass Texture1D IniParams pre-submit upload -> (64,191,255,255)");
+
+				// Force Bind() failure: must safely revert to unaugmented GamePipeline (red 255,0,0,255) without TDR!
+				DX12SetForceFailAugmentedRootBindForTest(true);
+				const auto pxFallback = drawInRenderPass();
+				DX12SetForceFailAugmentedRootBindForTest(false);
+				H7Require(pxFallback[0] == 255 && pxFallback[1] == 0 && pxFallback[2] == 0 && pxFallback[3] == 255,
+					"H7-37 Part 2a-RP augmented root Bind failure safely reverts to GamePipeline without TDR");
+
+				const auto pxRecovered = drawInRenderPass();
+				H7Require(pxRecovered[0] >= 62 && pxRecovered[0] <= 66 && pxRecovered[1] >= 189 && pxRecovered[1] <= 193 && pxRecovered[2] == 255,
+					"H7-37 Part 2a-RP recovers patched PSO after Bind failure clears");
+			}
+		}
+
+		// 2a-EP: CustomShader scope=caller + ps_epilogue (.dxilp) with auto_unpremultiply & IB isolation
+		{
+			const char *premulPsHlsl =
+				"cbuffer C : register(b0) { float4 baseAndAlpha; };\n"
+				"float4 main() : SV_Target {\n"
+				"  float3 unpremul = baseAndAlpha.rgb;\n"
+				"  float a = baseAndAlpha.a;\n"
+				"  return float4(unpremul * a, a);\n"
+				"}\n";
+			const auto premulPsCode = compileDxil(premulPsHlsl, L"ps_premul.hlsl", "ps_6_0");
+
+			D3D12_ROOT_PARAMETER cbvParam{};
+			cbvParam.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+			cbvParam.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+			cbvParam.Constants = { 0, 0, 4 };
+			D3D12_ROOT_SIGNATURE_DESC cbvRsDesc{ 1, &cbvParam, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+			ComPtr<ID3DBlob> cbvRsBlob;
+			H7CheckHr(D3D12SerializeRootSignature(&cbvRsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &cbvRsBlob, nullptr), "H7-37 cbv RS");
+			ComPtr<ID3D12RootSignature> cbvRoot;
+			H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, cbvRsBlob->GetBufferPointer(), cbvRsBlob->GetBufferSize(),
+				IID_PPV_ARGS(&cbvRoot)), "H7-37 create cbvRoot");
+
+			auto premulGpd = gpd;
+			premulGpd.pRootSignature = cbvRoot.Get();
+			premulGpd.PS = { premulPsCode.data, premulPsCode.size };
+			ComPtr<ID3D12PipelineState> premulPso;
+			H7CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&premulGpd, IID_PPV_ARGS(&premulPso)), "H7-37 premulPso");
+
+			// Activate IA buffer tracking before creating/mapping test index buffers so DX12HashIaBufferContentView resolves CPU data.
+			WriteH7TextFile(iniPath, "[TextureOverrideWarmupIa]\nhash = 12345678\nmatch_indexed_draw = 1\n");
+			LoadH7Ini(iniPath, "H7-37 Part 2a-EP warmup IA tracking");
+
+			// Index buffer A (6 indices = 12 bytes, matched by TextureOverride) and Index buffer B (12 indices = 24 bytes, unmatched!)
+			const uint16_t ibDataA[6] = { 0, 1, 2, 0, 2, 1 };
+			const uint16_t ibDataB[12] = { 0, 1, 2, 1, 2, 0, 0, 1, 2, 0, 1, 2 };
+			D3D12_HEAP_PROPERTIES upHeap{ D3D12_HEAP_TYPE_UPLOAD };
+			D3D12_RESOURCE_DESC ibDescA{};
+			ibDescA.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+			ibDescA.Width = sizeof(ibDataA);
+			ibDescA.Height = 1;
+			ibDescA.DepthOrArraySize = 1;
+			ibDescA.MipLevels = 1;
+			ibDescA.SampleDesc = { 1, 0 };
+			ibDescA.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+			D3D12_RESOURCE_DESC ibDescB = ibDescA;
+			ibDescB.Width = sizeof(ibDataB);
+			ComPtr<ID3D12Resource> ibResA, ibResB;
+			H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&upHeap, D3D12_HEAP_FLAG_NONE, &ibDescA,
+				D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&ibResA)), "H7-37 ibResA");
+			H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&upHeap, D3D12_HEAP_FLAG_NONE, &ibDescB,
+				D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&ibResB)), "H7-37 ibResB");
+			void *mapped = nullptr;
+			H7CheckHr(ibResA->Map(0, nullptr, &mapped), "map ibA");
+			std::memcpy(mapped, ibDataA, sizeof(ibDataA));
+			ibResA->Unmap(0, nullptr);
+			H7CheckHr(ibResB->Map(0, nullptr, &mapped), "map ibB");
+			std::memcpy(mapped, ibDataB, sizeof(ibDataB));
+			ibResB->Unmap(0, nullptr);
+
+			const uint32_t ibHashA = DX12HashIaBufferContentView(
+				ibResA->GetGPUVirtualAddress(), sizeof(ibDataA), 0, DXGI_FORMAT_R16_UINT, 0);
+			H7Require(ibHashA != 0, "H7-37 Part 2a-EP ibHashA resolved non-zero");
+			char hashBuf[16]{};
+			std::snprintf(hashBuf, sizeof(hashBuf), "%08x", ibHashA);
+
+			const auto epiloguePath = dir / L"flag_epilogue.dxilp";
+			WriteH7TextFile(epiloguePath,
+				"; PB_DXIL_EPILOGUE_V1\n"
+				"uses_iniparams_buffer = 1\n"
+				"space = auto_unpremultiply\n"
+				"declare = declare %dx.types.ResRet.f32 @dx.op.bufferLoad.f32(i32, %dx.types.Handle, i32, i32) nounwind readonly\n"
+				"out_r = %pb_ep_r\n"
+				"out_g = %pb_ep_g\n"
+				"out_b = %pb_ep_b\n"
+				"out_a = ${in_a}\n"
+				"[Body]\n"
+				"%pb_ep_p54 = call %dx.types.ResRet.f32 @dx.op.bufferLoad.f32(i32 68, %dx.types.Handle ${iniparams_handle}, i32 54, i32 undef)\n"
+				"%pb_ep_dr = extractvalue %dx.types.ResRet.f32 %pb_ep_p54, 0\n"
+				"%pb_ep_dg = extractvalue %dx.types.ResRet.f32 %pb_ep_p54, 1\n"
+				"%pb_ep_db = extractvalue %dx.types.ResRet.f32 %pb_ep_p54, 2\n"
+				"%pb_ep_r = fadd fast float ${in_r}, %pb_ep_dr\n"
+				"%pb_ep_g = fadd fast float ${in_g}, %pb_ep_dg\n"
+				"%pb_ep_b = fadd fast float ${in_b}, %pb_ep_db\n");
+
+			{
+				std::vector<uint8_t> directPatched;
+				std::string directDiag;
+				const bool epOk = DX12ApplyDxilPsEpilogueFile(
+					{ static_cast<const uint8_t *>(premulPsCode.data), premulPsCode.size },
+					epiloguePath.wstring(), 120, directPatched, directDiag);
+				if (!epOk)
+					std::fprintf(stderr, "H7-37 Part 2a-EP DX12ApplyDxilPsEpilogueFile failed: %s\n", directDiag.c_str());
+				H7Require(epOk && !directPatched.empty(),
+					"H7-37 Part 2a-EP DX12ApplyDxilPsEpilogueFile produces retail-signed patched DXIL");
+			}
+
+			WriteH7TextFile(iniPath,
+				std::string("[TextureOverrideFlagEp]\n") +
+				"hash = " + hashBuf + "\n"
+				"match_indexed_draw = 1\n"
+				"match_first_index = 0\n"
+				"match_index_count = 3\n"
+				"handling = skip\n"
+				"x54 = 0.50\n"
+				"y54 = 0.00\n"
+				"z54 = -0.60\n"
+				"w54 = 0.00\n"
+				"run = CustomShaderFlagCallerEp\n"
+				"x54 = 0\n"
+				"z54 = 0\n"
+				"[CustomShaderFlagCallerEp]\n"
+				"scope = caller\n"
+				"ps_epilogue = flag_epilogue.dxilp\n"
+				"drawindexed = 3, 0, 0\n");
+			LoadH7Ini(iniPath, "H7-37 Part 2a-EP load caller ps_epilogue ini");
+
+			const auto drawWithIb = [&](ID3D12Resource *ibRes, UINT ibByteSize) -> std::array<uint8_t, 4> {
+				ctx.Reset();
+				const float clr[4] = { 0, 0, 0, 0 };
+				const auto rtv = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+				ctx.list->ClearRenderTargetView(rtv, clr, 0, nullptr);
+				ctx.list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+				const D3D12_VIEWPORT vp{ 0, 0, 4, 4, 0, 1 };
+				const D3D12_RECT sc{ 0, 0, 4, 4 };
+				ctx.list->RSSetViewports(1, &vp);
+				ctx.list->RSSetScissorRects(1, &sc);
+				ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+				ctx.list->SetGraphicsRootSignature(cbvRoot.Get());
+				const float c[4] = { 0.10f, 0.20f, 0.80f, 0.50f };
+				ctx.list->SetGraphicsRoot32BitConstants(0, 4, c, 0);
+				ctx.list->SetPipelineState(premulPso.Get());
+				D3D12_INDEX_BUFFER_VIEW ibv{ ibRes->GetGPUVirtualAddress(), ibByteSize, DXGI_FORMAT_R16_UINT };
+				ctx.list->IASetIndexBuffer(&ibv);
+				ctx.list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+
+				D3D12_RESOURCE_BARRIER b{};
+				b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+				b.Transition = { rt.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+					D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE };
+				ctx.list->ResourceBarrier(1, &b);
+				ComPtr<ID3D12Resource> rb = CreateH7ReadbackBuffer(device, 1024);
+				D3D12_TEXTURE_COPY_LOCATION srcLoc{ rt.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {} };
+				D3D12_TEXTURE_COPY_LOCATION dstLoc{ rb.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {} };
+				dstLoc.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, 4, 4, 1, 256 };
+				ctx.list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+				std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+				ctx.list->ResourceBarrier(1, &b);
+				ctx.ExecuteAndWait();
+				void *p = nullptr;
+				const D3D12_RANGE rng{ 0, 1024 };
+				H7CheckHr(rb->Map(0, &rng, &p), "H7-37 map ep rt rb");
+				std::array<uint8_t, 4> px{};
+				std::memcpy(px.data(), p, 4);
+				rb->Unmap(0, nullptr);
+				return px;
+			};
+
+			// Matched IB A: unpremul (0.10,0.20,0.80) + (0.50,0.00,-0.60) = (0.60,0.20,0.20) * alpha(0.50) = (0.30,0.10,0.10,0.50) -> ~(77,26,26,128)
+			const auto pxTinted = drawWithIb(ibResA.Get(), sizeof(ibDataA));
+			if (pxTinted[0] < 74 || pxTinted[0] > 79 || pxTinted[1] < 23 || pxTinted[1] > 28 || pxTinted[2] < 23 || pxTinted[2] > 28)
+				std::fprintf(stderr, "H7-37 Part 2a-EP tinted got (%u,%u,%u,%u)\n", pxTinted[0], pxTinted[1], pxTinted[2], pxTinted[3]);
+			H7Require(pxTinted[0] >= 74 && pxTinted[0] <= 79 &&
+				pxTinted[1] >= 23 && pxTinted[1] <= 28 &&
+				pxTinted[2] >= 23 && pxTinted[2] <= 28 &&
+				pxTinted[3] >= 126 && pxTinted[3] <= 129,
+				"H7-37 Part 2a-EP caller ps_epilogue auto-unpremultiplies RGB before tinting and re-premultiplies -> (77,26,26,128)");
+
+			// Unmatched IB B on the SAME native PSO must remain completely untinted: (0.05,0.10,0.40,0.50) -> ~(13,26,102,128)
+			const auto pxUntinted = drawWithIb(ibResB.Get(), sizeof(ibDataB));
+			if (pxUntinted[0] < 11 || pxUntinted[0] > 15 || pxUntinted[2] < 100 || pxUntinted[2] > 104)
+				std::fprintf(stderr, "H7-37 Part 2a-EP untinted got (%u,%u,%u,%u)\n", pxUntinted[0], pxUntinted[1], pxUntinted[2], pxUntinted[3]);
+			H7Require(pxUntinted[0] >= 11 && pxUntinted[0] <= 15 &&
+				pxUntinted[1] >= 23 && pxUntinted[1] <= 28 &&
+				pxUntinted[2] >= 100 && pxUntinted[2] <= 104 &&
+				pxUntinted[3] >= 126 && pxUntinted[3] <= 129,
+				"H7-37 Part 2a-EP caller ps_epilogue isolates derived PSO by IB without polluting native PSO");
+
+			// 2a-EP-Bindless: Reproduces ZZZ's >2048-slot bindless SRV table bound near the end of a large
+			// CBV_SRV_UAV heap (16384-descriptor range bound at baseIndex = 12000 -> end > 2048 and
+			// baseIndex + rangeCount > capacity), combined with BOTH `ps-t0 = ResourceCustomCrest`
+			// (ModDrawSrvLegacy descriptor_mirror) AND `ps_epilogue` (Root CBV b0, space120) inside a
+			// native D3D12 RenderPass, across ps_6_0 and ps_6_6!
+			{
+				WriteH7SolidRgbaDds(dir / L"custom_crest.dds", 51, 102, 26, 128); // ~(0.20, 0.40, 0.10, 0.50)
+
+				// Create vanilla t0 texture: (26, 51, 204, 128) -> ~(0.10, 0.20, 0.80, 0.50)
+				D3D12_RESOURCE_DESC texDesc{};
+				texDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+				texDesc.Width = 1;
+				texDesc.Height = 1;
+				texDesc.DepthOrArraySize = 1;
+				texDesc.MipLevels = 1;
+				texDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+				texDesc.SampleDesc = { 1, 0 };
+				D3D12_HEAP_PROPERTIES defHeap{ D3D12_HEAP_TYPE_DEFAULT };
+				ComPtr<ID3D12Resource> vanillaTex;
+				H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&defHeap, D3D12_HEAP_FLAG_NONE, &texDesc,
+					D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&vanillaTex)), "H7-37 vanillaTex");
+				ComPtr<ID3D12Resource> texUpload;
+				D3D12_RESOURCE_DESC upDesc = ibDescA;
+				upDesc.Width = 256;
+				H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&upHeap, D3D12_HEAP_FLAG_NONE, &upDesc,
+					D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&texUpload)), "H7-37 texUpload");
+				void *upPtr = nullptr;
+				H7CheckHr(texUpload->Map(0, nullptr, &upPtr), "map texUpload");
+				const uint8_t vanillaPx[4] = { 26, 51, 204, 128 };
+				std::memset(upPtr, 0, 256);
+				std::memcpy(upPtr, vanillaPx, 4);
+				texUpload->Unmap(0, nullptr);
+				{
+					ctx.Reset();
+					D3D12_TEXTURE_COPY_LOCATION dstL{ vanillaTex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {} };
+					D3D12_TEXTURE_COPY_LOCATION srcL{ texUpload.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {} };
+					srcL.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, 1, 1, 1, 256 };
+					ctx.list->CopyTextureRegion(&dstL, 0, 0, 0, &srcL, nullptr);
+					D3D12_RESOURCE_BARRIER tb{};
+					tb.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+					tb.Transition = { vanillaTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+						D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE };
+					ctx.list->ResourceBarrier(1, &tb);
+					ctx.ExecuteAndWait();
+				}
+
+				static constexpr UINT kBindlessHeapSlots = 16384;
+				static constexpr UINT kBindlessBaseIndex = 12000;
+				D3D12_DESCRIPTOR_HEAP_DESC bigHeapDesc{};
+				bigHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+				bigHeapDesc.NumDescriptors = kBindlessHeapSlots;
+				bigHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+				ComPtr<ID3D12DescriptorHeap> bigHeap;
+				H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&bigHeapDesc, IID_PPV_ARGS(&bigHeap)), "H7-37 bigHeap");
+				const UINT srvStride = ctx.wrappedDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+				D3D12_CPU_DESCRIPTOR_HANDLE t0Cpu = bigHeap->GetCPUDescriptorHandleForHeapStart();
+				t0Cpu.ptr += SIZE_T(kBindlessBaseIndex) * srvStride;
+				D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+				srvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+				srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+				srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+				srvDesc.Texture2D.MipLevels = 1;
+				ctx.wrappedDevice->CreateShaderResourceView(vanillaTex.Get(), &srvDesc, t0Cpu);
+
+				D3D12_DESCRIPTOR_RANGE1 bigRange{};
+				bigRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+				bigRange.NumDescriptors = kBindlessHeapSlots; // 16384 > 2048!
+				bigRange.BaseShaderRegister = 0;
+				bigRange.RegisterSpace = 0;
+				bigRange.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE;
+				bigRange.OffsetInDescriptorsFromTableStart = 0;
+				D3D12_ROOT_PARAMETER1 bigRp{};
+				bigRp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+				bigRp.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+				bigRp.DescriptorTable = { 1, &bigRange };
+				D3D12_VERSIONED_ROOT_SIGNATURE_DESC bigRsDesc{};
+				bigRsDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+				bigRsDesc.Desc_1_1.NumParameters = 1;
+				bigRsDesc.Desc_1_1.pParameters = &bigRp;
+				bigRsDesc.Desc_1_1.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+				ComPtr<ID3DBlob> bigRsBlob, bigRsErr;
+				H7CheckHr(D3D12SerializeVersionedRootSignature(&bigRsDesc, &bigRsBlob, &bigRsErr), "H7-37 serialize bigRs");
+				ComPtr<ID3D12RootSignature> bigRoot;
+				H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, bigRsBlob->GetBufferPointer(), bigRsBlob->GetBufferSize(),
+					IID_PPV_ARGS(&bigRoot)), "H7-37 create bigRoot");
+
+				const char *bindlessPremulPsHlsl =
+					"Texture2D<float4> gTex0 : register(t0);\n"
+					"float4 main() : SV_Target {\n"
+					"  float4 s = gTex0.Load(int3(0, 0, 0));\n"
+					"  return float4(s.rgb * s.a, s.a);\n"
+					"}\n";
+
+				WriteH7TextFile(iniPath,
+					std::string("[ResourceCustomCrest]\nfilename = custom_crest.dds\n") +
+					"[TextureOverrideFlagEpBindless]\n"
+					"hash = " + hashBuf + "\n"
+					"match_indexed_draw = 1\n"
+					"match_first_index = 0\n"
+					"match_index_count = 3\n"
+					"handling = skip\n"
+					"ps-t0 = ResourceCustomCrest\n"
+					"x54 = 0.50\n"
+					"y54 = 0.00\n"
+					"z54 = 0.30\n"
+					"w54 = 0.00\n"
+					"run = CustomShaderFlagCallerEpBindless\n"
+					"x54 = 0\n"
+					"z54 = 0\n"
+					"[CustomShaderFlagCallerEpBindless]\n"
+					"scope = caller\n"
+					"ps_epilogue = flag_epilogue.dxilp\n"
+					"drawindexed = 3, 0, 0\n");
+				LoadH7Ini(iniPath, "H7-37 Part 2a-EP-Bindless load ps-t0 + ps_epilogue ini");
+
+				D3D12_FEATURE_DATA_SHADER_MODEL smCheck{ D3D_SHADER_MODEL_6_6 };
+				const bool supportsSm66 = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &smCheck, sizeof(smCheck))) &&
+					smCheck.HighestShaderModel >= D3D_SHADER_MODEL_6_6;
+				const std::vector<const char *> psProfiles = supportsSm66 ?
+					std::vector<const char *>{ "ps_6_0", "ps_6_6" } : std::vector<const char *>{ "ps_6_0" };
+
+				for (const char *profile : psProfiles) {
+					const auto blPsCode = compileDxil(bindlessPremulPsHlsl, L"ps_bindless_premul.hlsl", profile);
+					auto blGpd = gpd;
+					blGpd.pRootSignature = bigRoot.Get();
+					blGpd.PS = { blPsCode.data, blPsCode.size };
+					ComPtr<ID3D12PipelineState> blPso;
+					H7CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&blGpd, IID_PPV_ARGS(&blPso)), "H7-37 blPso");
+
+					const auto drawBindlessInRenderPass = [&](ID3D12Resource *ibRes, UINT ibByteSize) -> std::array<uint8_t, 4> {
+						ctx.Reset();
+						ComPtr<ID3D12GraphicsCommandList4> list4;
+						(void)ctx.list.As(&list4);
+						const auto rtv = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+						if (list4) {
+							D3D12_RENDER_PASS_RENDER_TARGET_DESC rpRt{};
+							rpRt.cpuDescriptor = rtv;
+							rpRt.BeginningAccess.Type = D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR;
+							rpRt.BeginningAccess.Clear.ClearValue.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+							rpRt.EndingAccess.Type = D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_PRESERVE;
+							list4->BeginRenderPass(1, &rpRt, nullptr, D3D12_RENDER_PASS_FLAG_NONE);
+						} else {
+							const float clr[4] = { 0, 0, 0, 0 };
+							ctx.list->ClearRenderTargetView(rtv, clr, 0, nullptr);
+							ctx.list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+						}
+						const D3D12_VIEWPORT vp{ 0, 0, 4, 4, 0, 1 };
+						const D3D12_RECT sc{ 0, 0, 4, 4 };
+						ctx.list->RSSetViewports(1, &vp);
+						ctx.list->RSSetScissorRects(1, &sc);
+						ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+						ID3D12DescriptorHeap *heaps[] = { bigHeap.Get() };
+						ctx.list->SetDescriptorHeaps(1, heaps);
+						ctx.list->SetGraphicsRootSignature(bigRoot.Get());
+						D3D12_GPU_DESCRIPTOR_HANDLE t0Gpu = bigHeap->GetGPUDescriptorHandleForHeapStart();
+						t0Gpu.ptr += UINT64(kBindlessBaseIndex) * srvStride;
+						ctx.list->SetGraphicsRootDescriptorTable(0, t0Gpu);
+						ctx.list->SetPipelineState(blPso.Get());
+						D3D12_INDEX_BUFFER_VIEW ibv{ ibRes->GetGPUVirtualAddress(), ibByteSize, DXGI_FORMAT_R16_UINT };
+						ctx.list->IASetIndexBuffer(&ibv);
+						ctx.list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+						if (list4)
+							list4->EndRenderPass();
+
+						D3D12_RESOURCE_BARRIER b{};
+						b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+						b.Transition = { rt.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+							D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE };
+						ctx.list->ResourceBarrier(1, &b);
+						ComPtr<ID3D12Resource> rb = CreateH7ReadbackBuffer(device, 1024);
+						D3D12_TEXTURE_COPY_LOCATION srcLoc{ rt.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {} };
+						D3D12_TEXTURE_COPY_LOCATION dstLoc{ rb.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {} };
+						dstLoc.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, 4, 4, 1, 256 };
+						ctx.list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+						std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+						ctx.list->ResourceBarrier(1, &b);
+						ctx.ExecuteAndWait();
+						void *p = nullptr;
+						const D3D12_RANGE rng{ 0, 1024 };
+						H7CheckHr(rb->Map(0, &rng, &p), "H7-37 map bindless ep rt rb");
+						std::array<uint8_t, 4> px{};
+						std::memcpy(px.data(), p, 4);
+						rb->Unmap(0, nullptr);
+						return px;
+					};
+
+					// Matched IB A: custom_crest (0.20, 0.40, 0.10, a=0.50) + epilogue (0.50, 0.00, 0.30)
+					// = (0.70, 0.40, 0.40) * 0.50 = (0.35, 0.20, 0.20, 0.50) -> ~(89, 51, 51, 128)
+					const auto pxBlMod = drawBindlessInRenderPass(ibResA.Get(), sizeof(ibDataA));
+					if (pxBlMod[0] < 86 || pxBlMod[0] > 93 || pxBlMod[1] < 48 || pxBlMod[1] > 54 || pxBlMod[2] < 48 || pxBlMod[2] > 54) {
+						std::fprintf(stderr, "H7-37 Part 2a-EP-Bindless (%s) mod got (%u,%u,%u,%u)\n",
+							profile, pxBlMod[0], pxBlMod[1], pxBlMod[2], pxBlMod[3]);
+					}
+					H7Require(pxBlMod[0] >= 86 && pxBlMod[0] <= 93 &&
+						pxBlMod[1] >= 48 && pxBlMod[1] <= 54 &&
+						pxBlMod[2] >= 48 && pxBlMod[2] <= 54 &&
+						pxBlMod[3] >= 126 && pxBlMod[3] <= 130,
+						"H7-37 Part 2a-EP-Bindless >2048 bindless heap applies BOTH ps-t0 custom texture AND Root CBV ps_epilogue inside RenderPass");
+
+					// Unmatched IB B: vanillaTex (0.10, 0.20, 0.80, a=0.50) premul -> (0.05, 0.10, 0.40, 0.50) -> ~(13, 26, 102, 128)
+					const auto pxBlOrig = drawBindlessInRenderPass(ibResB.Get(), sizeof(ibDataB));
+					if (pxBlOrig[0] < 10 || pxBlOrig[0] > 16 || pxBlOrig[2] < 99 || pxBlOrig[2] > 105) {
+						std::fprintf(stderr, "H7-37 Part 2a-EP-Bindless (%s) orig got (%u,%u,%u,%u)\n",
+							profile, pxBlOrig[0], pxBlOrig[1], pxBlOrig[2], pxBlOrig[3]);
+					}
+					H7Require(pxBlOrig[0] >= 10 && pxBlOrig[0] <= 16 &&
+						pxBlOrig[1] >= 23 && pxBlOrig[1] <= 28 &&
+						pxBlOrig[2] >= 99 && pxBlOrig[2] <= 105 &&
+						pxBlOrig[3] >= 126 && pxBlOrig[3] <= 130,
+						"H7-37 Part 2a-EP-Bindless unmatched IB restores vanilla texture and native PSO cleanly");
+				}
+
+				// 2a-EP-RetailIldnAndSymbolDedup: Verify retail DXIL containers containing an ILDN debug-name
+				// part and attribute-group declarations (`declare float @dx.op.binary.f32(...) #0`) splice
+				// cleanly with .dxilp epilogues declaring `nounwind readnone` prototypes (plus validate any
+				// locally-dumped ZZZ retail shaders against pb_epilogue_43c3d6f9.dxilp).
+				{
+					const char *retailLikePsHlsl =
+						"Texture2D<float4> gTex0 : register(t0);\n"
+						"cbuffer G0 : register(b0) { float4 gScale; };\n"
+						"float4 main() : SV_Target {\n"
+						"  float4 s = max(gTex0.Load(int3(0, 0, 0)), 0.0) * max(gScale, 0.5);\n"
+						"  return float4(s.rgb * s.a, s.a);\n"
+						"}\n";
+					// Compile with -Zs so DXC emits an ILDN (shader debug name) part and #0/#1/#2 attribute groups,
+					// matching retail Unity/ZZZ DXIL containers!
+					ComPtr<IDxcUtils> dxcUtils;
+					ComPtr<IDxcCompiler3> dxcComp;
+					const auto dxcFactory = DX12DxilToolFactory();
+					H7Require(dxcFactory && SUCCEEDED(dxcFactory(CLSID_DxcUtils, IID_PPV_ARGS(&dxcUtils))) &&
+						SUCCEEDED(dxcFactory(CLSID_DxcCompiler, IID_PPV_ARGS(&dxcComp))), "H7-37 dxc compiler3");
+					DxcBuffer srcBuf{ retailLikePsHlsl, std::strlen(retailLikePsHlsl), DXC_CP_UTF8 };
+					LPCWSTR args[] = { L"retail_ildn.hlsl", L"-E", L"main", L"-T", L"ps_6_0", L"-O3", L"-Zs", L"-Qstrip_reflect" };
+					ComPtr<IDxcResult> compRes;
+					H7CheckHr(dxcComp->Compile(&srcBuf, args, _countof(args), nullptr, IID_PPV_ARGS(&compRes)), "H7-37 compile -Zs");
+					ComPtr<IDxcBlob> retailBlob;
+					H7CheckHr(compRes->GetOutput(DXC_OUT_OBJECT, IID_PPV_ARGS(&retailBlob), nullptr), "H7-37 get -Zs object");
+
+					const auto dupDeclEpPath = dir / L"dup_decl_epilogue.dxilp";
+					WriteH7TextFile(dupDeclEpPath,
+						"; PB_DXIL_EPILOGUE_V1\n"
+						"uses_iniparams_buffer = 1\n"
+						"space = auto_unpremultiply\n"
+						"declare = declare %dx.types.ResRet.f32 @dx.op.bufferLoad.f32(i32, %dx.types.Handle, i32, i32) nounwind readonly\n"
+						"declare = declare float @dx.op.binary.f32(i32, float, float) nounwind readnone\n"
+						"declare = declare float @dx.op.unary.f32(i32, float) nounwind readnone\n"
+						"declare = declare float @dx.op.tertiary.f32(i32, float, float, float) nounwind readnone\n"
+						"out_r = %pb_ep_r\n"
+						"out_g = %pb_ep_g\n"
+						"out_b = ${in_b}\n"
+						"out_a = ${in_a}\n"
+						"[Body]\n"
+						"%pb_ep_p54 = call %dx.types.ResRet.f32 @dx.op.bufferLoad.f32(i32 68, %dx.types.Handle ${iniparams_handle}, i32 54, i32 undef)\n"
+						"%pb_ep_dr = extractvalue %dx.types.ResRet.f32 %pb_ep_p54, 0\n"
+						"%pb_ep_r0 = call float @dx.op.binary.f32(i32 35, float ${in_r}, float 0.000000e+00)\n"
+						"%pb_ep_r = call float @dx.op.tertiary.f32(i32 46, float %pb_ep_r0, float 1.000000e+00, float %pb_ep_dr)\n"
+						"%pb_ep_g = call float @dx.op.unary.f32(i32 7, float ${in_g})\n");
+
+					std::vector<uint8_t> patchedRetail;
+					std::string retailDiag;
+					const std::span<const uint8_t> origSpan(
+						static_cast<const uint8_t *>(retailBlob->GetBufferPointer()), retailBlob->GetBufferSize());
+					const bool retailOk = DX12ApplyDxilPsEpilogueFile(
+						origSpan, dupDeclEpPath.wstring(), 120, patchedRetail, retailDiag);
+					if (!retailOk)
+						std::fprintf(stderr, "H7-37 2a-EP-RetailIldn failed: %s\n", retailDiag.c_str());
+					UINT detReg = 999;
+					bool detBuf = true, detRootCbv = false;
+					H7Require(retailOk && !patchedRetail.empty() &&
+						DX12ShaderDetectIniParams(patchedRetail.data(), patchedRetail.size(), 120, &detReg, &detBuf, &detRootCbv) &&
+						detRootCbv && !detBuf && detReg == 0u &&
+						DX12ValidateCachedDxilReplacement(origSpan, patchedRetail, 120),
+						"H7-37 2a-EP-RetailIldn -Zs -Qstrip_reflect container with #0 declares splices & validates cleanly as Root CBV");
+
+					// 2a-EP-MidShaderUvMaskAndRgbaSample: Verify generic mid-shader UV _ST override (`tex_uv_st_override`),
+					// single-channel icb mask override (`tex_mask_override`), and `${tex3_r/g/b/a}` full-color RGBA sample
+					// splicing on SM 6.0..6.6 WARP GPU execution.
+					{
+						const auto fullArtEpPath = dir / L"full_art_star_epilogue.dxilp";
+						WriteH7TextFile(fullArtEpPath,
+							"; PB_DXIL_EPILOGUE_V1\n"
+							"uses_iniparams_buffer = 1\n"
+							"space = auto_unpremultiply\n"
+							"tex_sample_slot = 3\n"
+							"tex_uv_st_override = slot=3, cond_slot=55, cond_comp=1, cond_op=ogt, cond_val=1.500000e+00, uv_slot=76\n"
+							"tex_mask_override = slot=3, cond_slot=55, cond_comp=1, cond_op=ogt, cond_val=1.500000e+00, src_comp=3\n"
+							"declare = declare %dx.types.ResRet.f32 @dx.op.bufferLoad.f32(i32, %dx.types.Handle, i32, i32) nounwind readonly\n"
+							"out_r = %pb_ep_or\n"
+							"out_g = %pb_ep_og\n"
+							"out_b = %pb_ep_ob\n"
+							"out_a = ${in_a}\n"
+							"[Body]\n"
+							"%pb_ep_p54 = call %dx.types.ResRet.f32 @dx.op.bufferLoad.f32(i32 68, %dx.types.Handle ${iniparams_handle}, i32 54, i32 undef)\n"
+							"%pb_ep_tr = extractvalue %dx.types.ResRet.f32 %pb_ep_p54, 0\n"
+							"%pb_ep_tg = extractvalue %dx.types.ResRet.f32 %pb_ep_p54, 1\n"
+							"%pb_ep_tb = extractvalue %dx.types.ResRet.f32 %pb_ep_p54, 2\n"
+							"%pb_ep_p55 = call %dx.types.ResRet.f32 @dx.op.bufferLoad.f32(i32 68, %dx.types.Handle ${iniparams_handle}, i32 55, i32 undef)\n"
+							"%pb_ep_xon = extractvalue %dx.types.ResRet.f32 %pb_ep_p55, 0\n"
+							"%pb_ep_ymode = extractvalue %dx.types.ResRet.f32 %pb_ep_p55, 1\n"
+							"%pb_ep_zgain = extractvalue %dx.types.ResRet.f32 %pb_ep_p55, 2\n"
+							"%pb_ep_is_art = fcmp fast ogt float %pb_ep_ymode, 1.500000e+00\n"
+							"%pb_ep_is_tint = fcmp fast ogt float %pb_ep_xon, 5.000000e-01\n"
+							"%pb_ep_ar = fmul fast float ${tex3_r}, %pb_ep_zgain\n"
+							"%pb_ep_ag = fmul fast float ${tex3_g}, %pb_ep_zgain\n"
+							"%pb_ep_ab = fmul fast float ${tex3_b}, %pb_ep_zgain\n"
+							"%pb_ep_cr = select i1 %pb_ep_is_tint, float %pb_ep_tr, float ${in_r}\n"
+							"%pb_ep_cg = select i1 %pb_ep_is_tint, float %pb_ep_tg, float ${in_g}\n"
+							"%pb_ep_cb = select i1 %pb_ep_is_tint, float %pb_ep_tb, float ${in_b}\n"
+							"%pb_ep_or = select i1 %pb_ep_is_art, float %pb_ep_ar, float %pb_ep_cr\n"
+							"%pb_ep_og = select i1 %pb_ep_is_art, float %pb_ep_ag, float %pb_ep_cg\n"
+							"%pb_ep_ob = select i1 %pb_ep_is_art, float %pb_ep_ab, float %pb_ep_cb\n");
+
+						// Build a 2x1 RGBA8 texture for t3:
+						// Texel 0 (u=0.25): (R=204 [0.80], G=0, B=0, A=0) -> non-zero red background with ZERO alpha!
+						// Texel 1 (u=0.75): (R=230 [0.90], G=179 [0.70], B=77 [0.30], A=128 [0.50]) -> crimson/gold crest with 0.50 alpha!
+						D3D12_RESOURCE_DESC artDesc{};
+						artDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+						artDesc.Width = 2;
+						artDesc.Height = 1;
+						artDesc.DepthOrArraySize = 1;
+						artDesc.MipLevels = 1;
+						artDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+						artDesc.SampleDesc.Count = 1;
+						const D3D12_HEAP_PROPERTIES defHp{ D3D12_HEAP_TYPE_DEFAULT };
+						ComPtr<ID3D12Resource> artTex;
+						H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&defHp, D3D12_HEAP_FLAG_NONE, &artDesc,
+							D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&artTex)), "H7-37 create artTex");
+						ComPtr<ID3D12Resource> artUpload;
+						D3D12_RESOURCE_DESC upResDesc = ibDescA;
+						upResDesc.Width = 512;
+						H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&upHeap, D3D12_HEAP_FLAG_NONE, &upResDesc,
+							D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&artUpload)), "H7-37 create artUpload");
+						{
+							void *upPtr = nullptr;
+							H7CheckHr(artUpload->Map(0, nullptr, &upPtr), "H7-37 map artUpload");
+							std::memset(upPtr, 0, 512);
+							const uint8_t texels[8] = {
+								204, 0, 0, 0,
+								230, 179, 77, 128
+							};
+							std::memcpy(upPtr, texels, sizeof(texels));
+							artUpload->Unmap(0, nullptr);
+							ctx.Reset();
+							D3D12_TEXTURE_COPY_LOCATION dstL{ artTex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {} };
+							D3D12_TEXTURE_COPY_LOCATION srcL{ artUpload.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {} };
+							srcL.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, 2, 1, 1, 256 };
+							ctx.list->CopyTextureRegion(&dstL, 0, 0, 0, &srcL, nullptr);
+							D3D12_RESOURCE_BARRIER tb{};
+							tb.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+							tb.Transition = { artTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+								D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE };
+							ctx.list->ResourceBarrier(1, &tb);
+							ctx.ExecuteAndWait();
+						}
+
+						D3D12_DESCRIPTOR_HEAP_DESC starHeapDesc{};
+						starHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+						starHeapDesc.NumDescriptors = 8;
+						starHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+						ComPtr<ID3D12DescriptorHeap> starHeap;
+						H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&starHeapDesc, IID_PPV_ARGS(&starHeap)), "H7-37 starHeap");
+						D3D12_CPU_DESCRIPTOR_HANDLE t3Cpu = starHeap->GetCPUDescriptorHandleForHeapStart();
+						t3Cpu.ptr += 3ull * srvStride;
+						D3D12_SHADER_RESOURCE_VIEW_DESC t3Srv{};
+						t3Srv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+						t3Srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+						t3Srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+						t3Srv.Texture2D.MipLevels = 1;
+						ctx.wrappedDevice->CreateShaderResourceView(artTex.Get(), &t3Srv, t3Cpu);
+
+						D3D12_DESCRIPTOR_RANGE1 starSrvRange{};
+						starSrvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+						starSrvRange.NumDescriptors = 4;
+						starSrvRange.BaseShaderRegister = 0;
+						starSrvRange.RegisterSpace = 0;
+						starSrvRange.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE;
+						starSrvRange.OffsetInDescriptorsFromTableStart = 0;
+
+						D3D12_ROOT_PARAMETER1 starParams[2]{};
+						starParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+						starParams[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+						starParams[0].Constants = { 1, 0, 8 }; // cb1 : register(b1) (2 float4s)
+						starParams[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+						starParams[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+						starParams[1].DescriptorTable = { 1, &starSrvRange };
+
+						D3D12_STATIC_SAMPLER_DESC s3Static{};
+						s3Static.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+						s3Static.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+						s3Static.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+						s3Static.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+						s3Static.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+						s3Static.MaxLOD = D3D12_FLOAT32_MAX;
+						s3Static.ShaderRegister = 3;
+						s3Static.RegisterSpace = 0;
+						s3Static.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+						D3D12_VERSIONED_ROOT_SIGNATURE_DESC starRsDesc{};
+						starRsDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+						starRsDesc.Desc_1_1.NumParameters = 2;
+						starRsDesc.Desc_1_1.pParameters = starParams;
+						starRsDesc.Desc_1_1.NumStaticSamplers = 1;
+						starRsDesc.Desc_1_1.pStaticSamplers = &s3Static;
+						starRsDesc.Desc_1_1.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+						ComPtr<ID3DBlob> starRsBlob, starRsErr;
+						H7CheckHr(D3D12SerializeVersionedRootSignature(&starRsDesc, &starRsBlob, &starRsErr), "H7-37 starRsBlob");
+						ComPtr<ID3D12RootSignature> starRoot;
+						H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, starRsBlob->GetBufferPointer(), starRsBlob->GetBufferSize(),
+							IID_PPV_ARGS(&starRoot)), "H7-37 starRoot");
+
+						const char *starVsHlsl =
+							"struct VOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
+							"VOut main(uint vid : SV_VertexID) {\n"
+							"  VOut o;\n"
+							"  float2 p = float2((vid << 1) & 2, vid & 2);\n"
+							"  o.pos = float4(p * float2(2, -2) + float2(-1, 1), 0, 1);\n"
+							"  o.uv = float2(0.5, 0.5);\n"
+							"  return o;\n"
+							"}\n";
+						const char *starPsHlsl =
+							"Texture2D<float4> t3 : register(t3);\n"
+							"SamplerState s3 : register(s3);\n"
+							"cbuffer cb1 : register(b1) { float4 cbSt; float4 cbBlueChan; };\n"
+							"float4 main(float4 pos : SV_Position, float2 vUv : TEXCOORD0) : SV_Target {\n"
+							"  float2 uv = vUv * cbSt.xy + cbSt.zw;\n"
+							"  float4 s = t3.Sample(s3, uv);\n"
+							"  float ch[4] = { s.x, s.y, s.z, s.w };\n"
+							"  uint idx = min((uint)cbBlueChan.w, 3u);\n"
+							"  float mask = ch[idx];\n"
+							"  float3 col = cbBlueChan.xyz * s.x;\n"
+							"  return float4(col * mask, mask);\n"
+							"}\n";
+
+						const auto starVsCode = compileDxil(starVsHlsl, L"vs_star_ep.hlsl", "vs_6_0");
+						for (const char *profile : psProfiles) {
+							const auto starPsCode = compileDxil(starPsHlsl, L"ps_star_ep.hlsl", profile);
+							auto starGpd = gpd;
+							starGpd.pRootSignature = starRoot.Get();
+							starGpd.VS = { starVsCode.data, starVsCode.size };
+							starGpd.PS = { starPsCode.data, starPsCode.size };
+							ComPtr<ID3D12PipelineState> starPso;
+							H7CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&starGpd, IID_PPV_ARGS(&starPso)), "H7-37 starPso");
+
+							const auto drawStarMode = [&](const std::string &modeIniBlock) -> std::array<uint8_t, 4> {
+								WriteH7TextFile(iniPath,
+									std::string("[TextureOverrideStarFullArt]\n") +
+									"hash = " + hashBuf + "\n"
+									"match_indexed_draw = 1\n"
+									"match_first_index = 0\n"
+									"match_index_count = 3\n"
+									"handling = skip\n" +
+									modeIniBlock +
+									"run = CustomShaderStarFullArt\n"
+									"x55 = 0\n"
+									"y55 = 0\n"
+									"z55 = 0\n"
+									"[CustomShaderStarFullArt]\n"
+									"scope = caller\n"
+									"ps_epilogue = full_art_star_epilogue.dxilp\n"
+									"drawindexed = 3, 0, 0\n");
+								LoadH7Ini(iniPath, "H7-37 load star full-art ini");
+
+								ctx.Reset();
+								const float clr[4] = { 0, 0, 0, 0 };
+								const auto rtv = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+								ctx.list->ClearRenderTargetView(rtv, clr, 0, nullptr);
+								ctx.list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+								const D3D12_VIEWPORT vp{ 0, 0, 4, 4, 0, 1 };
+								const D3D12_RECT sc{ 0, 0, 4, 4 };
+								ctx.list->RSSetViewports(1, &vp);
+								ctx.list->RSSetScissorRects(1, &sc);
+								ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+								ID3D12DescriptorHeap *heaps[] = { starHeap.Get() };
+								ctx.list->SetDescriptorHeaps(1, heaps);
+								ctx.list->SetGraphicsRootSignature(starRoot.Get());
+								// Vanilla cbSt = (0.0, 1.0, 0.25, 0.0) -> samples texel 0 (u=0.25: R=0.80, G=0, B=0, A=0)!
+								// cbBlueChan = (0.0, 0.25, 1.0, 0.0) -> electric blue, channel 0 (R)!
+								const float cb1Data[8] = { 0.0f, 1.0f, 0.25f, 0.0f, 0.0f, 0.25f, 1.0f, 0.0f };
+								ctx.list->SetGraphicsRoot32BitConstants(0, 8, cb1Data, 0);
+								ctx.list->SetGraphicsRootDescriptorTable(1, starHeap->GetGPUDescriptorHandleForHeapStart());
+								ctx.list->SetPipelineState(starPso.Get());
+								D3D12_INDEX_BUFFER_VIEW ibv{ ibResA->GetGPUVirtualAddress(), sizeof(ibDataA), DXGI_FORMAT_R16_UINT };
+								ctx.list->IASetIndexBuffer(&ibv);
+								ctx.list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+
+								D3D12_RESOURCE_BARRIER b{};
+								b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+								b.Transition = { rt.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+									D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE };
+								ctx.list->ResourceBarrier(1, &b);
+								ComPtr<ID3D12Resource> rb = CreateH7ReadbackBuffer(device, 1024);
+								D3D12_TEXTURE_COPY_LOCATION srcLoc{ rt.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {} };
+								D3D12_TEXTURE_COPY_LOCATION dstLoc{ rb.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {} };
+								dstLoc.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, 4, 4, 1, 256 };
+								ctx.list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+								std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+								ctx.list->ResourceBarrier(1, &b);
+								ctx.ExecuteAndWait();
+								void *p = nullptr;
+								const D3D12_RANGE rng{ 0, 1024 };
+								H7CheckHr(rb->Map(0, &rng, &p), "H7-37 map star rt rb");
+								std::array<uint8_t, 4> px{};
+								std::memcpy(px.data(), p, 4);
+								rb->Unmap(0, nullptr);
+								return px;
+							};
+
+							// Case 1 (y55 = 1 monochrome STIGMATA + green tint): uses vanilla cbSt (texel 0: R=0.80), R-channel mask=0.80,
+							// green tint (0.10, 0.90, 0.20) * mask(0.80) = (0.08, 0.72, 0.16, 0.80) -> ~(20, 184, 41, 204)
+							const auto pxMonoGreen = drawStarMode(
+								"x54 = 0.10\ny54 = 0.90\nz54 = 0.20\nx55 = 1\ny55 = 1\n");
+							if (pxMonoGreen[1] < 178 || pxMonoGreen[1] > 190 || pxMonoGreen[3] < 200 || pxMonoGreen[3] > 208) {
+								std::fprintf(stderr, "H7-37 StarMode1 (%s) got (%u,%u,%u,%u)\n",
+									profile, pxMonoGreen[0], pxMonoGreen[1], pxMonoGreen[2], pxMonoGreen[3]);
+							}
+							H7Require(pxMonoGreen[0] >= 17 && pxMonoGreen[0] <= 24 &&
+								pxMonoGreen[1] >= 178 && pxMonoGreen[1] <= 190 &&
+								pxMonoGreen[2] >= 37 && pxMonoGreen[2] <= 45 &&
+								pxMonoGreen[3] >= 200 && pxMonoGreen[3] <= 208,
+								"H7-37 MidShader+Epilogue y55=1 monochrome mode preserves R-channel mask and dyes green");
+
+							// Case 2 (y55 = 2 full-color AUGUSTA at texel 0 where R=0.80 but Alpha=0.0):
+							// tex_mask_override switches mask to Alpha=0.0 -> output MUST be (0,0,0,0), NOT glowing blue/green box!
+							const auto pxArtCutout = drawStarMode(
+								"x54 = 0.10\ny54 = 0.90\nz54 = 0.20\nx55 = 1\ny55 = 2\nz55 = 1.0\n"
+								"x76 = 0.0\ny76 = 1.0\nz76 = 0.25\nw76 = 0.0\n");
+							if (pxArtCutout[0] > 1 || pxArtCutout[1] > 1 || pxArtCutout[2] > 1 || pxArtCutout[3] > 1) {
+								std::fprintf(stderr, "H7-37 StarMode2Cutout (%s) got (%u,%u,%u,%u)\n",
+									profile, pxArtCutout[0], pxArtCutout[1], pxArtCutout[2], pxArtCutout[3]);
+							}
+							H7Require(pxArtCutout[0] <= 1 && pxArtCutout[1] <= 1 && pxArtCutout[2] <= 1 && pxArtCutout[3] <= 1,
+								"H7-37 MidShader+Epilogue y55=2 full-color mode uses Alpha=0 cutout instead of R=0.80 background rectangle");
+
+							// Case 3 (y55 = 2 full-color AUGUSTA with IniParams[76] UV remapping to texel 1: RGB=(0.90,0.70,0.30), A=0.50):
+							// Output MUST be full-color crimson/gold * z55(1.0) * A(0.50) = (0.45, 0.35, 0.15, 0.50) -> ~(115, 89, 38, 128)!
+							const auto pxArtCrest = drawStarMode(
+								"x54 = 0.10\ny54 = 0.90\nz54 = 0.20\nx55 = 1\ny55 = 2\nz55 = 1.0\n"
+								"x76 = 0.0\ny76 = 1.0\nz76 = 0.75\nw76 = 0.0\n");
+							if (pxArtCrest[0] < 111 || pxArtCrest[0] > 119 || pxArtCrest[1] < 85 || pxArtCrest[1] > 94 || pxArtCrest[3] < 125 || pxArtCrest[3] > 131) {
+								std::fprintf(stderr, "H7-37 StarMode3Crest (%s) got (%u,%u,%u,%u)\n",
+									profile, pxArtCrest[0], pxArtCrest[1], pxArtCrest[2], pxArtCrest[3]);
+							}
+							H7Require(pxArtCrest[0] >= 111 && pxArtCrest[0] <= 119 &&
+								pxArtCrest[1] >= 85 && pxArtCrest[1] <= 94 &&
+								pxArtCrest[2] >= 35 && pxArtCrest[2] <= 42 &&
+								pxArtCrest[3] >= 125 && pxArtCrest[3] <= 131,
+								"H7-37 MidShader+Epilogue y55=2 full-color mode remaps UV via IniParams[76] and outputs true RGBA crest");
+						}
+					}
+				}
+			}
+		}
+
 		// 2b: Buffer<float4> injected into resource-less ps_6_0
 		WriteH7TextFile(iniPath,
 			"[Constants]\n"
@@ -13827,6 +14647,157 @@ void TestH745LoadLibraryRedirectParity()
 		H7Require(unredirected != nullptr && DX12LoadLibraryRedirect::RedirectCount() == redirOffBefore,
 			"H7-45 live LoadLibraryExW with mode=0 passes through unchanged");
 		FreeLibrary(unredirected);
+	}
+
+	// 4. [System] extra_libraries parsing, self-load guard, isolated load, and coexistence classifiers
+	{
+		DX12ExtraLibraries::ResetForTests();
+		wchar_t sysDir[MAX_PATH] = {};
+		H7Require(GetSystemDirectoryW(sysDir, ARRAYSIZE(sysDir)) > 0, "H7-45 extra_libraries GetSystemDirectoryW");
+		const std::filesystem::path srcPe = std::filesystem::path(sysDir) / L"version.dll";
+		const std::filesystem::path extDir = dir / L"ext_isolated";
+		std::filesystem::create_directories(extDir, ec);
+		const std::filesystem::path stagedExtra = extDir / L"TestExtraPlugin.dll";
+		std::filesystem::copy_file(srcPe, stagedExtra, std::filesystem::copy_options::overwrite_existing, ec);
+		H7Require(!ec && std::filesystem::exists(stagedExtra), "H7-45 staged isolated extra plugin DLL");
+
+		const std::wstring selfFake = (dir / L"d3d12.dll").wstring();
+		const std::wstring rawList =
+			L"\"" + stagedExtra.wstring() + L"\"; \"" + selfFake + L"\"; \"" + sysD3d12 + L"\"; \"" + stagedExtra.wstring() + L"\"";
+		DX12ExtraLibraries::ConfigureList(rawList, selfFake);
+
+		const auto configured = DX12ExtraLibraries::ConfiguredPathsSnapshot();
+		H7Require(configured.size() == 1, "H7-45 extra_libraries deduplicates paths and blocks self/System32 d3d12.dll");
+		H7Require(DX12ExtraLibraries::BlockedSelfCount() == 2, "H7-45 extra_libraries records 2 blocked self/system d3d12 entries");
+
+		const size_t loadedFirst = DX12ExtraLibraries::LoadConfiguredLibraries();
+		const size_t loadedSecond = DX12ExtraLibraries::LoadConfiguredLibraries();
+		H7Require(loadedFirst == 1 && loadedSecond == 0, "H7-45 LoadConfiguredLibraries is idempotent across reloads");
+		HMODULE loadedHandle = GetModuleHandleW(stagedExtra.c_str());
+		H7Require(loadedHandle != nullptr && DX12ExtraLibraries::IsRegisteredExtraModule(loadedHandle),
+			"H7-45 loaded extra module is registered");
+		if (loadedHandle)
+			FreeLibrary(loadedHandle);
+
+		const char *label = nullptr;
+		H7Require(DX12ExtraLibraries::IsKnownExternalGraphicsMiddlewareName(L"ReShade64.dll", &label) &&
+			std::strcmp(label, "reshade") == 0,
+			"H7-45 classifies ReShade64.dll as known graphics middleware");
+		H7Require(DX12ExtraLibraries::IsKnownExternalGraphicsMiddlewareName(L"OptiScaler.dll", &label) &&
+			std::strcmp(label, "optiscaler") == 0,
+			"H7-45 classifies OptiScaler.dll as known graphics middleware");
+		H7Require(DX12ExtraLibraries::IsKnownExternalGraphicsMiddlewareName(L"dlss5-feed.addon64", &label) &&
+			std::strcmp(label, "reshade_addon") == 0,
+			"H7-45 classifies .addon64 as known graphics middleware");
+		H7Require(!DX12ExtraLibraries::IsKnownExternalGraphicsMiddlewareName(L"UnityPlayer.dll") &&
+			!DX12ExtraLibraries::IsKnownExternalGraphicsMiddlewareName(L"d3d12.dll") &&
+			!DX12ExtraLibraries::IsKnownExternalGraphicsMiddlewareName(L"sl.interposer.dll") &&
+			!DX12ExtraLibraries::IsKnownExternalGraphicsMiddlewareName(L"nvngx_dlss.dll") &&
+			!DX12ExtraLibraries::IsKnownExternalGraphicsMiddlewareName(L"amd_fidelityfx_loader_dx12.dll") &&
+			!DX12ExtraLibraries::IsKnownExternalGraphicsMiddlewareName(L"libxess.dll"),
+			"H7-45 never classifies game-shipped DLLs (UnityPlayer/Streamline/NGX/FFX/XeSS) as external middleware");
+
+		H7Require(!DX12ExtraLibraries::IsPrivateHelperDeviceModuleName(L"ReShade64.dll") &&
+			!DX12ExtraLibraries::IsPrivateHelperDeviceModuleName(L"OptiScaler.dll") &&
+			!DX12ExtraLibraries::IsPrivateHelperDeviceModuleName(L"sl.interposer.dll") &&
+			!DX12ExtraLibraries::IsPrivateHelperDeviceModuleName(L"sl.common.dll") &&
+			!DX12ExtraLibraries::IsPrivateHelperDeviceModuleName(L"nvngx_dlss.dll"),
+			"H7-45 ReShade64/OptiScaler/Streamline/NGX never bypass main game device wrapping");
+		H7Require(DX12ExtraLibraries::IsPrivateHelperDeviceModuleName(L"dlss5-feed.addon64") &&
+			DX12ExtraLibraries::IsPrivateHelperDeviceModuleName(L"deep-fried-chicken.addon64") &&
+			DX12ExtraLibraries::IsPrivateHelperDeviceModuleName(L"LmxxfNrRuntime.dll"),
+			"H7-45 addon64/AMDNR helper runtime classified as secondary private helper device modules");
+
+		// Primary-device-first invariant: even a helper caller address cannot bypass before NotifyPrimaryDeviceWrapped()
+		H7Require(!DX12ExtraLibraries::HasWrappedPrimaryDevice(), "H7-45 primary device initially unwrapped");
+		H7Require(!DX12ExtraLibraries::ShouldLeaveCreatedDeviceUnwrappedForCaller(
+			reinterpret_cast<const void*>(&DX12ExtraLibraries::ResetForTests)),
+			"H7-45 private helper bypass strictly disabled before primary device is wrapped");
+		DX12ExtraLibraries::NotifyPrimaryDeviceWrapped();
+		H7Require(DX12ExtraLibraries::HasWrappedPrimaryDevice(), "H7-45 NotifyPrimaryDeviceWrapped records state");
+
+		const auto iniFlags = dir / L"extra_flags.ini";
+		WriteH7TextFile(iniFlags,
+			"[System]\n"
+			"allow_extra_swapchain_hooks = 0\n"
+			"bypass_foreign_private_devices = 0\n");
+		bool warn = false;
+		bool err = false;
+		H7Require(DX12ModRuntimeLoad(iniFlags.c_str(), nullptr, &warn, &err, DX12ModLoadReason::UserReload) &&
+			!warn && !err,
+			"H7-45 [System] coexistence flags parse cleanly with 0 warnings");
+		H7Require(!DX12ExtraLibraries::AllowExtraSwapChainHooks() &&
+			!DX12ExtraLibraries::BypassForeignPrivateDevices(),
+			"H7-45 [System] coexistence flags applied");
+
+		// 5. DX12ImGuiI18n UTF-8 JSON parser, exact/trimmed/prefix-suffix translation & .pdata resolver
+		const char *sampleJson =
+			"{\n"
+			"  \"locale\": \"zh-CN\",\n"
+			"  \"version\": 1,\n"
+			"  \"exact\": {\n"
+			"    \"Upscaling\": \"\\u8d85\\u5206\\u8fa8\\u7387\",\n"
+			"    \"Save Settings\": \"\\u4fdd\\u5b58\\u8bbe\\u7f6e\",\n"
+			"    \"(model running, edit hidden)\": \"\\uff08\\u6a21\\u578b\\u8fd0\\u884c\\u4e2d\\uff09\"\n"
+			"  },\n"
+			"  \"prefixRules\": [\n"
+			"    { \"prefix\": \"Frame time: \", \"replace\": \"\\u5e27\\u8017\\u65f6: \" },\n"
+			"    { \"prefix\": \"OptiScaler - \", \"replace\": \"OptiScaler \\u00b7 \", \"suffix\": \" for menu\", \"replace_suffix\": \" \\u952e\\u547c\\u51fa\\u83dc\\u5355\" }\n"
+			"  ]\n"
+			"}\n";
+		H7Require(DX12ImGuiI18n::LoadDictionaryFromJsonUtf8(sampleJson),
+			"H7-45 DX12ImGuiI18n parses UTF-8 JSON dictionary");
+
+		const char *trB = nullptr;
+		const char *trE = nullptr;
+		H7Require(DX12ImGuiI18n::TranslateSpan("Upscaling", nullptr, trB, trE) &&
+			std::string_view(trB, static_cast<size_t>(trE - trB)) == "\xE8\xB6\x85\xE5\x88\x86\xE8\xBE\xA8\xE7\x8E\x87",
+			"H7-45 DX12ImGuiI18n exact UTF-8 lookup translates 'Upscaling'");
+		H7Require(!DX12ImGuiI18n::TranslateSpan(trB, trE, trB, trE),
+			"H7-45 DX12ImGuiI18n fast-rejects already-CJK strings without double translation");
+		H7Require(DX12ImGuiI18n::TranslateSpan("  (model running, edit hidden)", nullptr, trB, trE) &&
+			std::string_view(trB, 2) == "  ",
+			"H7-45 DX12ImGuiI18n preserves leading spaces on trimmed exact hit");
+		H7Require(DX12ImGuiI18n::TranslateSpan("Frame time: 5.99 ms / 167.0 fps", nullptr, trB, trE) &&
+			std::string_view(trB, static_cast<size_t>(trE - trB)).find("5.99 ms / 167.0 fps") != std::string_view::npos,
+			"H7-45 DX12ImGuiI18n translates dynamic prefix 'Frame time: ...'");
+		H7Require(DX12ImGuiI18n::TranslateSpan("OptiScaler - INS for menu", nullptr, trB, trE) &&
+			std::string_view(trB, static_cast<size_t>(trE - trB)).find("INS") != std::string_view::npos,
+			"H7-45 DX12ImGuiI18n translates prefix+suffix rule 'OptiScaler - INS for menu'");
+		H7Require(!DX12ImGuiI18n::TranslateSpan("167.0", nullptr, trB, trE),
+			"H7-45 DX12ImGuiI18n skips numeric-only strings");
+
+		HMODULE sysVerMod = LoadLibraryExW(srcPe.c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
+		if (sysVerMod) {
+			const auto *verBase = reinterpret_cast<const uint8_t *>(sysVerMod);
+			const auto *verDos = reinterpret_cast<const IMAGE_DOS_HEADER *>(verBase);
+			const auto *verNt = reinterpret_cast<const IMAGE_NT_HEADERS64 *>(verBase + verDos->e_lfanew);
+			DX12ImGuiI18n::ResolvedTargets dummyTargets{};
+			H7Require(!DX12ImGuiI18n::ResolveMappedModuleTargets(verBase, verNt->OptionalHeader.SizeOfImage, dummyTargets),
+				"H7-45 DX12ImGuiI18n safely rejects non-ImGui PE (version.dll)");
+			FreeLibrary(sysVerMod);
+		}
+
+		// Also verify against local OptiScaler.dll mapped image if cached on dev machine
+		wchar_t localAppData[MAX_PATH] = {};
+		if (GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, ARRAYSIZE(localAppData)) > 0) {
+			const std::filesystem::path optiPath = std::filesystem::path(localAppData) /
+				L"DX12ModManager" / L"extensions" / L"packages" / L"optiscaler-dlss5" / L"OptiScaler.dll";
+			if (std::filesystem::exists(optiPath)) {
+				HMODULE optiMapped = LoadLibraryExW(optiPath.c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
+				if (optiMapped) {
+					const auto *oBase = reinterpret_cast<const uint8_t *>(optiMapped);
+					const auto *oDos = reinterpret_cast<const IMAGE_DOS_HEADER *>(oBase);
+					const auto *oNt = reinterpret_cast<const IMAGE_NT_HEADERS64 *>(oBase + oDos->e_lfanew);
+					DX12ImGuiI18n::ResolvedTargets oTargets{};
+					H7Require(DX12ImGuiI18n::ResolveMappedModuleTargets(oBase, oNt->OptionalHeader.SizeOfImage, oTargets) &&
+						oTargets.calcTextSizeARva != 0 && oTargets.renderTextRva != 0,
+						"H7-45 DX12ImGuiI18n resolves ImFont::CalcTextSizeA and ImFont::RenderText in mapped OptiScaler.dll");
+					FreeLibrary(optiMapped);
+				}
+			}
+		}
+		DX12ExtraLibraries::ResetForTests();
 	}
 
 	DX12LoadLibraryRedirect::ResetForTests();

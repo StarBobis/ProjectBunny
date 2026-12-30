@@ -2,6 +2,7 @@
 // pages until Reset/Release AND the last GPU submission/CPU reader retire.
 #include "DX12SubmittedTextureLayouts.h"
 #include "DX12CommandBufferReadback.h"
+#include "ModRuntime/DX12DerivedRootSignature.h"
 #include "Runtime/DX12Mcp.h"
 #include "Runtime/DX12McpReadback.h"
 #include "Runtime/DX12SubmitWakeTrace.h"
@@ -1522,6 +1523,9 @@ void DX12ReadbackExecute(ID3D12CommandQueue *queue, UINT count, ID3D12CommandLis
 {
 	std::vector<std::shared_ptr<Recording>> presetLists;
 	const auto submit = [&] {
+		if (DX12HasPendingIniParamsUploads()) {
+			DX12FlushPendingIniParamsUploads(queue, execute);
+		}
 		std::optional<DX12SubmittedTextureLayouts::SubmissionScope> submission;
 		if (DX12SubmittedTextureLayouts::NeedsSubmission(queue)) {
 			DX12_PROF_STAGE_SCOPE(QueuePreSubmitLayouts);

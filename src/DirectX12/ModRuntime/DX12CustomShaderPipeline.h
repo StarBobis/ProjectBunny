@@ -472,6 +472,7 @@ public:
 			key == L"depth_clip_enable" || key == L"depth_bias" || key == L"depth_bias_clamp" ||
 			key == L"slope_scaled_depth_bias" || key == L"multisample_enable" || key == L"antialiased_line_enable" ||
 			key == L"scissor_enable" || key == L"rasterizer_state_merge" || key == L"defer" ||
+			key == L"ps_epilogue" ||
 			key == L"blend_state_merge" || key == L"depth_stencil_state_merge" ||
 			key == L"sampler" || key == L"flags" || key == L"so_decl" || key == L"stream_output" ||
 			key == L"so_stride" || key == L"so_rasterized_stream" ||
