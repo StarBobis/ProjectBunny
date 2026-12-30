@@ -44,6 +44,8 @@
 #include "DX12Core.h"
 #include "DX12Hooks.h"
 #include "../Proxy/DX12LoadLibraryRedirect.h"
+#include "../Proxy/DX12ExtraLibraries.h"
+#include <intrin.h>
 #include "../Resources/DX12RuntimeControl.h"
 
 #include <tlhelp32.h>
@@ -414,6 +416,14 @@ public:
 	static HMODULE WINAPI HookedLoadLibraryExW(LPCWSTR name, HANDLE file,
 		DWORD flags)
 	{
+		const void *callerAddr = _ReturnAddress();
+		if (DX12ExtraLibraries::ShouldBypassSystemD3D12RedirectForCaller(callerAddr)) {
+			DX12LoadLibraryRedirectSuppressScope suppress;
+			HMODULE module = DX12DbgHelpHookState::OrigLoadLibraryExW(name, file, flags);
+			if (module)
+				InstallSymbolModuleHooks(module, "LoadLibraryExW");
+			return module;
+		}
 		std::wstring redirectedPath;
 		const DX12LoadLibraryRedirectAction action =
 			DX12LoadLibraryRedirect::EvaluateRequest(name, &redirectedPath, true);

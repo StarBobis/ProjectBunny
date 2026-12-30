@@ -18,6 +18,7 @@
 #include "../Presentation/DX12DeviceWindowHooks.h"
 #include "../Presentation/DX12HostedReShade.h"
 #include "../Proxy/DX12LoadLibraryRedirect.h"
+#include "../Proxy/DX12ExtraLibraries.h"
 
 // Defined in ShaderTools/DX12NativeOverlay.cpp; the declaration also lives in
 // DX12Resources.h, but this header must stay self-contained because it is
@@ -317,12 +318,30 @@ public:
 		}
 		if (!NativePassthrough && ConfigLoaded && ShouldOpenHooksLog(Config.Ini()))
 			DX12HooksLog::OpenForModule(module);
-		if (ConfigLoaded)
+		if (ConfigLoaded) {
 			DX12LoadLibraryRedirect::ConfigureFromDocument(Config.Ini(), module);
-		else
+			DX12ExtraLibraries::ConfigureFromDocument(Config.Ini(), module);
+		} else {
 			DX12LoadLibraryRedirect::Configure(DX12LoadLibraryRedirect::kDefaultMode, false);
+		}
 		if (!NativePassthrough && DX12LoadLibraryRedirect::EffectiveMode() > 1)
 			DX12DbgHelpHooks::Install();
+		if (!NativePassthrough && ConfigLoaded) {
+			if (!DX12ExtraLibraries::ConfiguredPathsSnapshot().empty() && !GetModuleHandleW(L"dxgi.dll")) {
+				// Preload System32\dxgi.dll outside the loader lock before extra_libraries
+				// (such as OptiScaler.dll) run their DllMain GPU identification, and so
+				// DXGIHooks::Install() below can chain CreateSwapChain* immediately.
+				LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+			}
+			const size_t extraLoaded = DX12ExtraLibraries::LoadConfiguredLibraries();
+			if (extraLoaded > 0 || DX12ExtraLibraries::FailedLoadCount() > 0) {
+				DX12_LOG_WARNING_FLUSH("DX12ExtraLibraries",
+					"event=startup_load,loaded=%zu,failed=%llu,blockedSelf=%llu",
+					extraLoaded,
+					static_cast<unsigned long long>(DX12ExtraLibraries::FailedLoadCount()),
+					static_cast<unsigned long long>(DX12ExtraLibraries::BlockedSelfCount()));
+			}
+		}
 		if (!NativePassthrough)
 			DXGIHooks::Install();
 		HandleWaitForDebugger(waitForDebugger);

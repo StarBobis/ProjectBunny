@@ -5,7 +5,9 @@
 #include "DX12Resources.h"
 #include "DX12Presentation.h"
 #include "DX12LoadLibraryRedirect.h"
+#include "DX12ExtraLibraries.h"
 #include <Shlwapi.h>
+#include <intrin.h>
 #include <algorithm>
 #include <crtdbg.h>
 #include <stdlib.h>
@@ -220,6 +222,12 @@ extern "C" HRESULT WINAPI D3D12CreateDevice(
 {
 	try {
 		DX12_PROF_CREATE_SCOPE(ProxyDeviceCreate, Original);
+		const void *callerAddr = _ReturnAddress();
+		const bool isMainAppCaller = DX12ExtraLibraries::IsMainApplicationCaller(callerAddr);
+		const bool leavePrivateUnwrapped =
+			!isMainAppCaller && DX12ExtraLibraries::ShouldLeaveCreatedDeviceUnwrappedForCaller(callerAddr);
+		DX12ExtraLibraries::MainDeviceCreateScope mainCreateScope(isMainAppCaller);
+
 		D3D12ProxyRuntime::LoadRealD3D12();
 		if (!D3D12ProxyState::OrigCreateDevice) {
 			if (device)
@@ -232,12 +240,14 @@ extern "C" HRESULT WINAPI D3D12CreateDevice(
 		HRESULT hr = D3D12ProxyState::OrigCreateDevice(
 			DX12Wrapper::Unwrap(adapter), minimumFeatureLevel, riid, device);
 		void *nativeDevice = SUCCEEDED(hr) && device ? *device : nullptr;
-		const bool wrapped = SUCCEEDED(hr) && !DX12Runtime::NativePassthrough &&
+		const bool wrapped = SUCCEEDED(hr) && !DX12Runtime::NativePassthrough && !leavePrivateUnwrapped &&
 			DX12Wrapper::WrapD3D12DeviceResult(riid, device);
+		if (wrapped && device && *device)
+			DX12ExtraLibraries::NotifyPrimaryDeviceWrapped();
 		DX12_LOG_WARNING_FLUSH("D3D12CreateDevice",
-			"event=leave,threadId=%lu,hr=0x%lx,native=%p,returned=%p,wrapped=%s",
+			"event=leave,threadId=%lu,hr=0x%lx,native=%p,returned=%p,wrapped=%s,privateHelperBypass=%s",
 			GetCurrentThreadId(), hr, nativeDevice, SUCCEEDED(hr) && device ? *device : nullptr,
-			wrapped ? "true" : "false");
+			wrapped ? "true" : "false", leavePrivateUnwrapped ? "true" : "false");
 		return hr;
 	} catch (...) {
 		if (device)
@@ -602,6 +612,231 @@ namespace
 			gImportRedirectCount = static_cast<size_t>(end - gImportRedirects);
 		}
 	}
+
+	// Pre-Streamline main-thread bootstrap for [System] extra_libraries:
+	// UnityPlayer.dll loads d3d12.dll (index ~63) right before loading dxgi.dll
+	// and sl.interposer.dll -> sl.common.dll -> sl.dlss.dll (index ~67..82).
+	// Background WorkerThread initialization races against the main thread and
+	// often loads OptiScaler.dll AFTER sl.dlss.dll is already in memory.
+	// Redirecting UnityPlayer.dll / main-exe LoadLibrary* IAT slots in DllMain
+	// (zero allocations, zero Loader Lock calls) catches the very next main-thread
+	// LoadLibrary* call outside the Loader Lock and runs EnsureInitialized()
+	// synchronously BEFORE sl.interposer.dll & sl.dlss.dll ever load.
+	D3D12ImportRedirect gLoadLibBootstrapRedirects[32] = {};
+	size_t gLoadLibBootstrapCount = 0;
+	SRWLOCK gLoadLibBootstrapLock = SRWLOCK_INIT;
+	INIT_ONCE gLoadLibBootstrapOnce = INIT_ONCE_STATIC_INIT;
+
+	using FnLoadLibraryW = HMODULE (WINAPI *)(LPCWSTR);
+	using FnLoadLibraryA = HMODULE (WINAPI *)(LPCSTR);
+	using FnLoadLibraryExW = HMODULE (WINAPI *)(LPCWSTR, HANDLE, DWORD);
+	using FnLoadLibraryExA = HMODULE (WINAPI *)(LPCSTR, HANDLE, DWORD);
+
+	FnLoadLibraryW gOrigBootstrapLoadLibraryW = nullptr;
+	FnLoadLibraryA gOrigBootstrapLoadLibraryA = nullptr;
+	FnLoadLibraryExW gOrigBootstrapLoadLibraryExW = nullptr;
+	FnLoadLibraryExA gOrigBootstrapLoadLibraryExA = nullptr;
+
+	void RestoreEarlyLoadLibraryBootstrap()
+	{
+		AcquireSRWLockExclusive(&gLoadLibBootstrapLock);
+		for (size_t index = gLoadLibBootstrapCount; index != 0; --index) {
+			auto &entry = gLoadLibBootstrapRedirects[index - 1];
+			if (!entry.slot)
+				continue;
+			DWORD protection = 0;
+			if (VirtualProtect(entry.slot, sizeof(*entry.slot), PAGE_READWRITE, &protection)) {
+				InterlockedCompareExchangePointer(entry.slot, entry.original, entry.replacement);
+				DWORD ignored = 0;
+				VirtualProtect(entry.slot, sizeof(*entry.slot), protection, &ignored);
+			}
+			entry = {};
+		}
+		gLoadLibBootstrapCount = 0;
+		ReleaseSRWLockExclusive(&gLoadLibBootstrapLock);
+	}
+
+	BOOL CALLBACK ExecuteEarlyLoadLibraryBootstrapOnce(PINIT_ONCE, PVOID, PVOID*)
+	{
+		RestoreEarlyLoadLibraryBootstrap();
+		D3D12ProxyRuntime::EnsureInitialized();
+		return TRUE;
+	}
+
+	void TriggerEarlyLoadLibraryBootstrap()
+	{
+		static thread_local bool tInBootstrap = false;
+		if (tInBootstrap)
+			return;
+		tInBootstrap = true;
+		InitOnceExecuteOnce(&gLoadLibBootstrapOnce, ExecuteEarlyLoadLibraryBootstrapOnce, nullptr, nullptr);
+		tInBootstrap = false;
+	}
+
+	HMODULE WINAPI BootstrapLoadLibraryW(LPCWSTR lpLibFileName)
+	{
+		TriggerEarlyLoadLibraryBootstrap();
+		return gOrigBootstrapLoadLibraryW ? gOrigBootstrapLoadLibraryW(lpLibFileName) : LoadLibraryW(lpLibFileName);
+	}
+
+	HMODULE WINAPI BootstrapLoadLibraryA(LPCSTR lpLibFileName)
+	{
+		TriggerEarlyLoadLibraryBootstrap();
+		return gOrigBootstrapLoadLibraryA ? gOrigBootstrapLoadLibraryA(lpLibFileName) : LoadLibraryA(lpLibFileName);
+	}
+
+	HMODULE WINAPI BootstrapLoadLibraryExW(LPCWSTR lpLibFileName, HANDLE hFile, DWORD dwFlags)
+	{
+		TriggerEarlyLoadLibraryBootstrap();
+		return gOrigBootstrapLoadLibraryExW ? gOrigBootstrapLoadLibraryExW(lpLibFileName, hFile, dwFlags) : LoadLibraryExW(lpLibFileName, hFile, dwFlags);
+	}
+
+	HMODULE WINAPI BootstrapLoadLibraryExA(LPCSTR lpLibFileName, HANDLE hFile, DWORD dwFlags)
+	{
+		TriggerEarlyLoadLibraryBootstrap();
+		return gOrigBootstrapLoadLibraryExA ? gOrigBootstrapLoadLibraryExA(lpLibFileName, hFile, dwFlags) : LoadLibraryExA(lpLibFileName, hFile, dwFlags);
+	}
+
+	bool HasConfiguredExtraLibrariesLite(const wchar_t *configPath)
+	{
+		if (!configPath || !configPath[0])
+			return false;
+		HANDLE file = CreateFileW(configPath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+			OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (file == INVALID_HANDLE_VALUE)
+			return false;
+		char buf[16384] = {};
+		DWORD bytesRead = 0;
+		const BOOL ok = ReadFile(file, buf, sizeof(buf) - 1, &bytesRead, nullptr);
+		CloseHandle(file);
+		if (!ok || bytesRead == 0)
+			return false;
+		buf[bytesRead] = '\0';
+		const char *start = buf;
+		if (bytesRead >= 3 &&
+			static_cast<unsigned char>(start[0]) == 0xEF &&
+			static_cast<unsigned char>(start[1]) == 0xBB &&
+			static_cast<unsigned char>(start[2]) == 0xBF) {
+			start += 3;
+		}
+		if (const char *section = find_ini_section_lite(start, "system")) {
+			char val[512] = {};
+			if (find_ini_setting_lite(section, "extra_libraries", val, sizeof(val))) {
+				for (const char *p = val; *p; ++p) {
+					if (*p != ' ' && *p != '\t' && *p != ';' && *p != '"')
+						return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	bool IsLoaderImportDescriptorName(const char *dllName)
+	{
+		if (!dllName)
+			return false;
+		return _stricmp(dllName, "kernel32.dll") == 0 ||
+			_stricmp(dllName, "kernelbase.dll") == 0 ||
+			_strnicmp(dllName, "api-ms-win-core-libraryloader-", 30) == 0;
+	}
+
+	void RedirectModuleLoadLibraryImports(HMODULE targetMod)
+	{
+		BYTE *base = reinterpret_cast<BYTE*>(targetMod);
+		if (!base)
+			return;
+		const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+		if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0)
+			return;
+		const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+		if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC)
+			return;
+		const DWORD size = nt->OptionalHeader.SizeOfImage;
+		if (nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_IMPORT)
+			return;
+		const auto directory = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+		if (!directory.VirtualAddress || !ImageRangeValid(directory.VirtualAddress, directory.Size, size))
+			return;
+
+		const auto *imports = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + directory.VirtualAddress);
+		for (size_t i = 0; i < directory.Size / sizeof(*imports) && imports[i].Name; ++i) {
+			const auto &entry = imports[i];
+			const char *dllName = ImageString(base, entry.Name, size);
+			if (!IsLoaderImportDescriptorName(dllName))
+				continue;
+			if (!entry.OriginalFirstThunk || !entry.FirstThunk)
+				continue;
+
+			for (size_t index = 0; ; ++index) {
+				const size_t offset = index * sizeof(IMAGE_THUNK_DATA64);
+				if (!ImageRangeValid(entry.OriginalFirstThunk, offset + sizeof(IMAGE_THUNK_DATA64), size) ||
+					!ImageRangeValid(entry.FirstThunk, offset + sizeof(IMAGE_THUNK_DATA64), size))
+					break;
+				const auto *lookup = reinterpret_cast<const IMAGE_THUNK_DATA64*>(base + entry.OriginalFirstThunk);
+				if (!lookup[index].u1.AddressOfData)
+					break;
+				if (IMAGE_SNAP_BY_ORDINAL64(lookup[index].u1.AddressOfData))
+					continue;
+				if (lookup[index].u1.AddressOfData > MAXDWORD - sizeof(WORD))
+					continue;
+				const char *fnName = ImageString(base, static_cast<DWORD>(lookup[index].u1.AddressOfData) + sizeof(WORD), size);
+				if (!fnName)
+					continue;
+
+				void *replacement = nullptr;
+				void **origStore = nullptr;
+				if (strcmp(fnName, "LoadLibraryW") == 0) {
+					replacement = reinterpret_cast<void*>(&BootstrapLoadLibraryW);
+					origStore = reinterpret_cast<void**>(&gOrigBootstrapLoadLibraryW);
+				} else if (strcmp(fnName, "LoadLibraryA") == 0) {
+					replacement = reinterpret_cast<void*>(&BootstrapLoadLibraryA);
+					origStore = reinterpret_cast<void**>(&gOrigBootstrapLoadLibraryA);
+				} else if (strcmp(fnName, "LoadLibraryExW") == 0) {
+					replacement = reinterpret_cast<void*>(&BootstrapLoadLibraryExW);
+					origStore = reinterpret_cast<void**>(&gOrigBootstrapLoadLibraryExW);
+				} else if (strcmp(fnName, "LoadLibraryExA") == 0) {
+					replacement = reinterpret_cast<void*>(&BootstrapLoadLibraryExA);
+					origStore = reinterpret_cast<void**>(&gOrigBootstrapLoadLibraryExA);
+				} else {
+					continue;
+				}
+
+				if (gLoadLibBootstrapCount >= ARRAYSIZE(gLoadLibBootstrapRedirects))
+					return;
+
+				void **slot = reinterpret_cast<void**>(base + entry.FirstThunk + offset);
+				void *current = *slot;
+				if (!current || current == replacement)
+					continue;
+
+				if (!*origStore)
+					*origStore = current;
+
+				DWORD protection = 0;
+				if (!VirtualProtect(slot, sizeof(*slot), PAGE_READWRITE, &protection))
+					continue;
+				void *prev = InterlockedCompareExchangePointer(slot, replacement, current);
+				if (prev == current)
+					gLoadLibBootstrapRedirects[gLoadLibBootstrapCount++] = {slot, current, replacement};
+				DWORD ignored = 0;
+				VirtualProtect(slot, sizeof(*slot), protection, &ignored);
+			}
+		}
+	}
+
+	void RedirectEarlyLoadLibraryBootstrap()
+	{
+		HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+		if (kernel32) {
+			gOrigBootstrapLoadLibraryW = reinterpret_cast<FnLoadLibraryW>(GetProcAddress(kernel32, "LoadLibraryW"));
+			gOrigBootstrapLoadLibraryA = reinterpret_cast<FnLoadLibraryA>(GetProcAddress(kernel32, "LoadLibraryA"));
+			gOrigBootstrapLoadLibraryExW = reinterpret_cast<FnLoadLibraryExW>(GetProcAddress(kernel32, "LoadLibraryExW"));
+			gOrigBootstrapLoadLibraryExA = reinterpret_cast<FnLoadLibraryExA>(GetProcAddress(kernel32, "LoadLibraryExA"));
+		}
+		RedirectModuleLoadLibraryImports(GetModuleHandleW(nullptr));
+		if (HMODULE unityPlayer = GetModuleHandleW(L"UnityPlayer.dll"))
+			RedirectModuleLoadLibraryImports(unityPlayer);
+	}
 }
 
 extern "C" LRESULT CALLBACK CBTProc(_In_ int nCode, _In_ WPARAM wParam, _In_ LPARAM lParam)
@@ -648,6 +883,8 @@ BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID lpvReserved)
 		D3D12ProxyRuntime::DeferInitialize(module, decision.modulePath, decision.processPath, decision.reason);
 		if (!passthroughHint) {
 			RedirectMainD3D12Imports();
+			if (HasConfiguredExtraLibrariesLite(decision.configPath))
+				RedirectEarlyLoadLibraryBootstrap();
 			DX12Runtime::StartWorkerThread(&D3D12ProxyRuntime::EnsureInitialized);
 		}
 		break;
@@ -660,6 +897,7 @@ BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID lpvReserved)
 			// flushes safely here.
 			if (!lpvReserved) {
 				if (!DX12Runtime::NativePassthrough) {
+					RestoreEarlyLoadLibraryBootstrap();
 					RestoreMainD3D12Imports();
 					DX12Wrapper::Shutdown();
 				}

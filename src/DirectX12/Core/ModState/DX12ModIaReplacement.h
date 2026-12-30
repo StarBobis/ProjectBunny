@@ -486,9 +486,18 @@ public:
 		UINT iniParamsRootParam = UINT_MAX;
 		int iniParamsTableSlot = -1;
 		bool iniParamsIsBuffer = false;
+		bool iniParamsIsRootCbv = false;
 		bool hasSamplerTableOverride = false;
 		uint8_t samplerOverrideMode = 0;
 		bool sampler0IsComparison = false;
+
+		bool IsRootCbvOnlyAugmented() const noexcept
+		{
+			return callerRootSignature != nullptr &&
+				iniParamsIsRootCbv &&
+				iniParamsTableSlot < 0 &&
+				!hasSamplerTableOverride;
+		}
 		std::vector<float> callerIniParams;
 		D3D12_PRIMITIVE_TOPOLOGY callerTopology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
 		bool requiresCallerPipeline = false;

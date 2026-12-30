@@ -175,6 +175,8 @@ public:
 	std::wstring stageFiles[6];   // order: vs, hs, ds, gs, ps, cs
 	bool hasStage[6] = {};        // same order
 	static constexpr size_t StageCount = 6;
+	std::wstring psEpilogueFile;  // ps_epilogue = <.dxilp> for caller-scope SV_Target0 splicing
+	bool hasPsEpilogue = false;
 
 	// Rasterizer/OM overrides written on the element (only when a key was
 	// present: DX11 merges missing keys against the game state at draw time;
@@ -503,7 +505,8 @@ public:
 			out->allWriteMask.has_value() || out->rtBlendOverrideMask != 0 ||
 			out->hasSamplerOverride || out->HasStreamOutputConfig() ||
 			out->cacheOnIniParams ||
-			out->depthEnable.has_value() || out->stencilEnable.has_value();
+			out->depthEnable.has_value() || out->stencilEnable.has_value() ||
+			out->hasPsEpilogue;
 	}
 
 	static void AddToRegistry(const CommandListConfig &config,
@@ -929,6 +932,15 @@ private:
 			out->callerGraphics = !_wcsicmp(val.c_str(), L"caller");
 			out->inlineGraphics = !_wcsicmp(val.c_str(), L"inline");
 			return out->callerGraphics || out->inlineGraphics;
+		}
+		if (k == L"ps_epilogue") {
+			const auto &val = out->stateLines.back().second;
+			if (val.empty() || !_wcsicmp(val.c_str(), L"null"))
+				return false;
+			out->psEpilogueFile = val;
+			out->hasPsEpilogue = true;
+			out->callerGraphics = true;
+			return true;
 		}
 		if (k.starts_with(L"write_mask[") && k.size() == 13 && k[12] == L']' &&
 			k[11] >= L'0' && k[11] <= L'7') {

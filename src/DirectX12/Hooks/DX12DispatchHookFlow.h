@@ -373,17 +373,9 @@ public:
 			return;
 		}
 		const auto executePatchedOriginalDispatch = [&]() {
-			std::optional<DX12AugmentedRootBindScope> shaderFixRoot;
-			if (runtimeState && !DX12InternalReplayState::IsActive() &&
-				runtimeState->boundReplacement &&
-				runtimeState->boundReplacement->augmentedRootSignature) {
-				DX12InternalReplayScope replay;
-				shaderFixRoot.emplace().Bind(commandList, *runtimeState,
-					runtimeState->boundReplacement->augmentedRootSignature.Get(),
-					runtimeState->boundReplacement->iniParamsRootParam,
-					runtimeState->boundReplacement->iniParamsIsBuffer, true, nullptr,
-					runtimeState->boundReplacement->iniParamsTableSlot);
-			}
+			DX12ShaderFixRootOrFallbackScope shaderFixRoot;
+			if (!shaderFixRoot.BindForBoundReplacement(commandList, runtimeState, true))
+				return;
 			originalDispatch(commandList, threadGroupCountX, threadGroupCountY, threadGroupCountZ);
 		};
 		DX12_PROF_STAGE_SCOPE(DispatchHook);
@@ -563,17 +555,9 @@ public:
 		const DX12BoundDispatch *bound)
 	{
 		const auto issue = [&](UINT x, UINT y, UINT z) {
-			std::optional<DX12AugmentedRootBindScope> shaderFixRoot;
-			if (runtimeState && !DX12InternalReplayState::IsActive() &&
-				runtimeState->boundReplacement &&
-				runtimeState->boundReplacement->augmentedRootSignature) {
-				DX12InternalReplayScope replay;
-				shaderFixRoot.emplace().Bind(commandList, *runtimeState,
-					runtimeState->boundReplacement->augmentedRootSignature.Get(),
-					runtimeState->boundReplacement->iniParamsRootParam,
-					runtimeState->boundReplacement->iniParamsIsBuffer, true, nullptr,
-					runtimeState->boundReplacement->iniParamsTableSlot);
-			}
+			DX12ShaderFixRootOrFallbackScope shaderFixRoot;
+			if (!shaderFixRoot.BindForBoundReplacement(commandList, runtimeState, true))
+				return;
 			if (bound)
 				(*bound)(x, y, z);
 			else

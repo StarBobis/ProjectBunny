@@ -9,6 +9,7 @@
 #include "DX12DispatchCommandLists.h"
 #include "ShaderTools/DX12ShaderReflection.h"
 #include "ShaderTools/DX12ShaderModelParse.h"
+#include "ShaderTools/DX12DxilPsEpilogue.h"
 #include "Config/DX12CpuCommandLists.h"
 #include "Config/DX12ShaderDirectory.h"
 #include "ShaderBytecodeHash.h"
@@ -4602,12 +4603,12 @@ bool DX12CommandListExecutor::PrepareGameShader(const Bunny::DX12CustomShaderEle
 {
 	FlushInputLayout();
 	const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(mCommandList);
-	if (!runtime || !runtime->pipelineState || !mDevice)
+	if (!runtime || !runtime->GamePipeline() || !mDevice)
 		return true;
 	if (spec.hasTopology && (runtime->ia.primitiveTopology == D3D_PRIMITIVE_TOPOLOGY_UNDEFINED ||
 		runtime->ia.topologyGeneration != mReloadGeneration))
 		return true;
-	const auto resolved = DX12ResolveCallerGraphicsPipelineFull(runtime->pipelineState, runtime->boundReplacement.get(),
+	const auto resolved = DX12ResolveCallerGraphicsPipelineFull(runtime->GamePipeline(), runtime->boundReplacement.get(),
 		{ &spec }, mActiveLayout, nullptr, mReloadGeneration);
 	if (!resolved.pipeline)
 		return true;
@@ -4658,6 +4659,7 @@ bool DX12CommandListExecutor::PrepareGameShader(const Bunny::DX12CustomShaderEle
 			draw.iniParamsRootParam = resolved.iniParamsRootParam;
 			draw.iniParamsTableSlot = resolved.iniParamsTableSlot;
 			draw.iniParamsIsBuffer = resolved.iniParamsIsBuffer;
+			draw.iniParamsIsRootCbv = resolved.iniParamsIsRootCbv;
 			draw.hasSamplerTableOverride = resolved.hasSamplerTableOverride;
 			draw.samplerOverrideMode = resolved.samplerOverrideMode;
 			draw.sampler0IsComparison = resolved.sampler0IsComparison;
@@ -4869,11 +4871,14 @@ DX12CallerPipelineEntry DX12ResolveCallerGraphicsPipelineFull(
 	bool hasSamplerOverride = false;
 	uint8_t samplerOverrideMode = 0;
 	int configuredIniParams = gConfiguredIniParamsRegister.load(std::memory_order_relaxed);
+	const Bunny::DX12CustomShaderElementSpec *psEpilogueState = nullptr;
 	const bool merged = layoutSupported && std::all_of(states.begin(), states.end(), [&](const auto *state) {
 		for (size_t s = 0; s < 5; ++s) {
 			if (state->hasStage[s])
 				stageOverrides[s] = state;
 		}
+		if (state->hasPsEpilogue)
+			psEpilogueState = state;
 		if (!state->streamOutputDecl.empty()) {
 			explicitSoDecl = state->streamOutputDecl;
 			hasExplicitSoOverride = true;
@@ -4950,6 +4955,28 @@ DX12CallerPipelineEntry DX12ResolveCallerGraphicsPipelineFull(
 	for (unsigned s = 0; stagesOk && s < 5; ++s)
 		stagesOk = setStage(s);
 
+	std::vector<uint8_t> epiloguePatchedPs;
+	if (stagesOk && !stageOverrides[4] && psEpilogueState &&
+		desc.PS.pShaderBytecode && desc.PS.BytecodeLength &&
+		Bunny::DX12CustomShaderCompile::IsDxilContainer(desc.PS.pShaderBytecode, desc.PS.BytecodeLength)) {
+		const auto epPath = Bunny::DX12CustomShaderCompile::ResolveStageFilePath(
+			psEpilogueState->psEpilogueFile, psEpilogueState->sourceDir, L"");
+		std::string epDiag;
+		if (!epPath.empty() &&
+			DX12ApplyDxilPsEpilogueFile(
+				{ static_cast<const uint8_t *>(desc.PS.pShaderBytecode), desc.PS.BytecodeLength },
+				epPath, configuredIniParams, epiloguePatchedPs, epDiag)) {
+			desc.PS = { epiloguePatchedPs.data(), epiloguePatchedPs.size() };
+		} else {
+			static volatile LONG epFailLogs = 0;
+			if (InterlockedIncrement(&epFailLogs) <= 8) {
+				DX12_LOG_WARNING("DX12CallerPsEpilogue",
+					"status=fallback_original_ps,section=%S,file=%S,diag=%s",
+					psEpilogueState->section.c_str(), epPath.c_str(), epDiag.c_str());
+			}
+		}
+	}
+
 	// Apply custom render target / depth format overrides when specified.
 	if (stagesOk && targetKey.hasRenderTargets) {
 		bool formatDiff = (desc.NumRenderTargets != targetKey.numRenderTargets);
@@ -5020,6 +5047,7 @@ DX12CallerPipelineEntry DX12ResolveCallerGraphicsPipelineFull(
 	// Check if any stage references IniParams, needs ALLOW_STREAM_OUTPUT, or overrides s0 sampler.
 	UINT detectedIniReg = 0;
 	bool iniIsBuffer = false;
+	bool iniIsRootCbv = false;
 	bool wantsIniParams = false;
 	bool shaderDeclaresS0 = false;
 	bool sampler0IsComparison = false;
@@ -5030,7 +5058,7 @@ DX12CallerPipelineEntry DX12ResolveCallerGraphicsPipelineFull(
 				continue;
 			if (!wantsIniParams &&
 				DX12ShaderDetectIniParams(stageFields[s]->pShaderBytecode, stageFields[s]->BytecodeLength,
-					configuredIniParams, &detectedIniReg, &iniIsBuffer)) {
+					configuredIniParams, &detectedIniReg, &iniIsBuffer, &iniIsRootCbv)) {
 				wantsIniParams = true;
 			}
 			if (hasSamplerOverride) {
@@ -5042,12 +5070,14 @@ DX12CallerPipelineEntry DX12ResolveCallerGraphicsPipelineFull(
 			DX12AugmentedRootResult augmented;
 			if (DX12AugmentRootSignature(device.Get(), desc.NodeMask, desc.pRootSignature,
 					needSoRootFlag, static_cast<int>(detectedIniReg), wantsIniParams, iniIsBuffer, false, augmented,
-					hasSamplerOverride, samplerOverrideMode, sampler0IsComparison, shaderDeclaresS0)) {
+					hasSamplerOverride, samplerOverrideMode, sampler0IsComparison, shaderDeclaresS0,
+					iniIsRootCbv)) {
 				desc.pRootSignature = augmented.rootSignature.Get();
 				resolvedEntry.rootSignature = augmented.rootSignature;
 				resolvedEntry.iniParamsRootParam = augmented.iniParamsRootParam;
 				resolvedEntry.iniParamsTableSlot = augmented.iniParamsTableSlot;
 				resolvedEntry.iniParamsIsBuffer = augmented.iniParamsIsBuffer;
+				resolvedEntry.iniParamsIsRootCbv = augmented.iniParamsIsRootCbv;
 				resolvedEntry.hasSamplerTableOverride = augmented.hasSamplerTableOverride;
 				resolvedEntry.samplerOverrideMode = augmented.samplerOverrideMode;
 				resolvedEntry.sampler0IsComparison = augmented.sampler0IsComparison;

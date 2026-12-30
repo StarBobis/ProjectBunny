@@ -31,6 +31,8 @@ add_library(DirectX12 SHARED
     Hooks/DX12HookRegistry.h
     Proxy/D3D12ProcessGate.h
     Proxy/D3D12ProxyRuntime.h
+    Proxy/DX12ImGuiI18n.h
+    Proxy/DX12ExtraLibraries.h
     DX12Tracking.h
     Tracking/DX12BindingCollect.h
     Tracking/DX12BindingTrackerQuery.h
@@ -190,6 +192,8 @@ add_library(DirectX12 SHARED
     # Shader dump & hunt
     ShaderTools/DX12ShaderDump.cpp
     ShaderTools/DX12DxilAssembly.cpp
+    ShaderTools/DX12DxilPsEpilogue.h
+    ShaderTools/DX12DxilPsEpilogue.cpp
     ShaderTools/DX12HlslDecompile.h
     ShaderTools/DX12HlslDecompile.cpp
     ShaderTools/DX12ShaderModelParse.h

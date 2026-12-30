@@ -154,6 +154,7 @@ struct DX12CallerPipelineEntry {
 	UINT iniParamsRootParam = UINT_MAX;
 	int iniParamsTableSlot = -1;
 	bool iniParamsIsBuffer = false;
+	bool iniParamsIsRootCbv = false;
 	bool hasSamplerTableOverride = false;
 	uint8_t samplerOverrideMode = 0;
 	bool sampler0IsComparison = false;
@@ -883,7 +884,7 @@ public:
 			const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(mCommandList);
 			UINT64 psHash = 0;
 			bool hasPs = false;
-			if (runtime && DX12GetPipelineStatePsHashFast(runtime->pipelineState, &psHash, &hasPs) && hasPs)
+			if (runtime && DX12GetPipelineStatePsHashFast(runtime->GamePipeline(), &psHash, &hasPs) && hasPs)
 				mVm.call.PixelShaderHash = psHash;
 		}
 		mCurrentIaState.hasIndexBuffer = iaState.hasIndexBuffer;
@@ -2396,6 +2397,7 @@ public:
 				draw.iniParamsRootParam = resolved.iniParamsRootParam;
 				draw.iniParamsTableSlot = resolved.iniParamsTableSlot;
 				draw.iniParamsIsBuffer = resolved.iniParamsIsBuffer;
+				draw.iniParamsIsRootCbv = resolved.iniParamsIsRootCbv;
 				draw.hasSamplerTableOverride = resolved.hasSamplerTableOverride;
 				draw.samplerOverrideMode = resolved.samplerOverrideMode;
 				draw.sampler0IsComparison = resolved.sampler0IsComparison;

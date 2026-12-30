@@ -211,7 +211,7 @@ public:
 		auto *state = DX12CommandListRuntime::GetStatePtrFast(list);
 		if (!state)
 			return;
-		if (pipeline && !state->pipelineState)
+		if (pipeline && !state->GamePipeline())
 			return;
 		DX12InternalReplayScope replay;
 		const bool huntMarking = DX12HuntActiveMarkingScope::Active();
@@ -238,7 +238,8 @@ public:
 					draw->callerIniParams.empty() ? nullptr : draw->callerIniParams.data(),
 					draw->iniParamsTableSlot, draw->hasSamplerTableOverride,
 					draw->samplerOverrideMode, draw->sampler0IsComparison,
-					tableSrvPatches.empty() ? nullptr : &tableSrvPatches)) {
+					tableSrvPatches.empty() ? nullptr : &tableSrvPatches,
+					draw->iniParamsIsRootCbv)) {
 				augmentedRoot.reset();
 				return;
 			}
@@ -528,20 +529,11 @@ public:
 		DX12ModFlushDrawSrvReplacement(commandList);
 		if (DX12HuntActiveMarkingScope::IsSkippingDraw())
 			return;
-		std::optional<DX12AugmentedRootBindScope> shaderFixRoot;
+		DX12ShaderFixRootOrFallbackScope shaderFixRoot;
 		if (auto *st = DX12CommandListRuntime::GetStatePtrFast(commandList)) {
 			++st->depthWriteVersion;
-			if (useShaderFixRoot && !DX12HuntActiveMarkingScope::Active() &&
-				!DX12InternalReplayState::IsActive() && !DX12HuntIsShowingOriginal() &&
-				DX12RuntimeState::IsModsMasterEnabled() &&
-				st->boundReplacement && st->boundReplacement->augmentedRootSignature) {
-				DX12InternalReplayScope replay;
-				shaderFixRoot.emplace().Bind(commandList, *st,
-					st->boundReplacement->augmentedRootSignature.Get(),
-					st->boundReplacement->iniParamsRootParam,
-					st->boundReplacement->iniParamsIsBuffer, false, nullptr,
-					st->boundReplacement->iniParamsTableSlot);
-			}
+			if (!shaderFixRoot.BindForBoundReplacement(commandList, st, false, useShaderFixRoot))
+				return;
 		}
 
 		if (draw.indirectIssuer && *draw.indirectIssuer) {
@@ -799,6 +791,8 @@ public:
 		const DX12IaReplacementDrawScope replacementDrawScope;
 		for (const auto &shader : replacement.gameShaders) {
 			beforeShader(shader.precedingDraws);
+			if (!shader.draws.empty() && shader.draws.front().callerRootSignature)
+				DX12ModFlushDrawSrvReplacement(commandList);
 			const DX12CallerPipelineScope pipeline(commandList, shader.draws.front(), shader.topology);
 			if (!pipeline)
 				continue;
@@ -1986,8 +1980,10 @@ public:
 				}
 
 				bool drawSrvApplied = false;
+				const bool rootCbvOnlyAugmented = draw.IsRootCbvOnlyAugmented();
 				const bool augmentedHandlesSrvPatches =
-					draw.callerRootSignature != nullptr && !DX12HuntActiveMarkingScope::Active();
+					draw.callerRootSignature != nullptr && !rootCbvOnlyAugmented &&
+					!DX12HuntActiveMarkingScope::Active();
 				std::vector<DX12ModIaReplacement::DrawSrvTablePatch> mergedAugmentedSrvPatches;
 				if (augmentedHandlesSrvPatches) {
 					DX12ModFlushDrawSrvReplacement(commandList);
@@ -2009,6 +2005,8 @@ public:
 							}
 						}
 					}
+				} else if (rootCbvOnlyAugmented) {
+					DX12ModFlushDrawSrvReplacement(commandList);
 				} else if (batch) {
 					DX12ModBindOrderedDrawBatch(commandList, *batch, pos - batchFirstPos);
 				} else if (orderedSrvPatches) {
@@ -2029,10 +2027,20 @@ public:
 						DX12ModRestoreDrawSrvReplacement(commandList, &*srvStateSlot);
 					continue;
 				}
+				if (rootCbvOnlyAugmented && orderedSrvPatches && !DX12HuntActiveMarkingScope::Active()) {
+					if (!srvStateSlot)
+						srvStateSlot.emplace();
+					drawSrvApplied = DX12ModApplyOrderedDrawSrvReplacement(commandList, replacement, draw, &*srvStateSlot);
+					if (!drawSrvApplied)
+						DX12ModFlushDrawSrvReplacement(commandList);
+				}
 				issueOneDraw(draw, fromCallerIndirect, count, start, baseVertex,
 					batch && replacement.draws[order[batchFirstPos]].directBatchDrawCount != 0);
-				if (drawSrvApplied)
+				if (drawSrvApplied) {
 					DX12ModRestoreDrawSrvReplacement(commandList, &*srvStateSlot);
+					if (rootCbvOnlyAugmented)
+						DX12ModFlushDrawSrvReplacement(commandList);
+				}
 				if (batch && pos == batchLastPos) {
 					DX12ModRestoreOrderedDrawBatch(commandList, *batch);
 					batch.reset();
@@ -3557,8 +3565,10 @@ public:
 			const auto &original = replacement->originalDraw;
 			std::optional<DX12ModIaReplacement::DrawSrvApplyState> originalSrvs;
 			std::optional<DX12OrderedDrawBatch> originalDirectBatch;
+			const bool originalRootCbvOnly = original.IsRootCbvOnlyAugmented();
 			const bool originalAugmentedSrv =
-				original.callerRootSignature != nullptr && !DX12HuntActiveMarkingScope::Active();
+				original.callerRootSignature != nullptr && !originalRootCbvOnly &&
+				!DX12HuntActiveMarkingScope::Active();
 			std::vector<DX12ModIaReplacement::DrawSrvTablePatch> originalMergedSrvs;
 			if (originalAugmentedSrv) {
 				DX12ModFlushDrawSrvReplacement(commandList);
@@ -3580,6 +3590,8 @@ public:
 						}
 					}
 				}
+			} else if (originalRootCbvOnly) {
+				DX12ModFlushDrawSrvReplacement(commandList);
 			} else if (orderedSrvPatches) {
 				if (hasDrawSrvPatches || originalHasOrderedSrvs) {
 					if (canDirectDraw &&
@@ -3608,6 +3620,14 @@ public:
 			}
 			const DX12CallerPipelineScope layoutScope(commandList, original, D3D_PRIMITIVE_TOPOLOGY_UNDEFINED,
 				originalMergedSrvs.empty() ? nullptr : &originalMergedSrvs);
+			if (originalRootCbvOnly && orderedSrvPatches && !DX12HuntActiveMarkingScope::Active() &&
+				(hasDrawSrvPatches || originalHasOrderedSrvs)) {
+				originalSrvs.emplace();
+				if (!DX12ModApplyOrderedDrawSrvReplacement(commandList, *replacement, original, &*originalSrvs)) {
+					DX12ModFlushDrawSrvReplacement(commandList);
+					originalSrvs.reset();
+				}
+			}
 			if (original.outputOverride && original.outputOverride->rtMask && !runtimeState.inRenderPass &&
 				DX12FrameAnalysisState::IsCapturing() &&
 				(DX12AnalysisOptions::CurrentCallOptionsFast() & DX12AnalysisOptions::ClearRt)) {
@@ -3639,10 +3659,13 @@ public:
 			} else {
 				drawExecutor.ExecuteOriginalDraw(draw);
 			}
-			if (originalDirectBatch)
+			if (originalDirectBatch) {
 				DX12ModRestoreOrderedDrawBatch(commandList, *originalDirectBatch);
-			else if (originalSrvs)
+			} else if (originalSrvs) {
 				DX12ModRestoreDrawSrvReplacement(commandList, &*originalSrvs);
+				if (originalRootCbvOnly)
+					DX12ModFlushDrawSrvReplacement(commandList);
+			}
 		}
 
 		drawExecutor.ExecuteReplacementDraws(*replacement, *restoreIa, &draw, orderedSrvPatches);

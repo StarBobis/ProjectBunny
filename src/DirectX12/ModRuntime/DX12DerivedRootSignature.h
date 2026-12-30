@@ -16,6 +16,7 @@ struct DX12AugmentedRootResult {
 	int iniParamsTableSlot = -1; // >= 0: inject IniParams into covering space-0 SRV table(s)
 	UINT originalParamCount = 0;
 	bool iniParamsIsBuffer = false;
+	bool iniParamsIsRootCbv = false;
 	int iniParamsRegister = -1;
 	bool hasSamplerTableOverride = false;
 	uint8_t samplerOverrideMode = 0; // Bunny::DX12CustomShaderSamplerMode
@@ -33,15 +34,16 @@ struct DX12AugmentedBindOptions {
 	UINT iniParamsRootParam = UINT_MAX;
 	int iniParamsTableSlot = -1;
 	bool iniParamsIsBuffer = false;
+	bool iniParamsIsRootCbv = false;
 	bool hasSamplerTableOverride = false;
 	uint8_t samplerOverrideMode = 0;
 	bool sampler0IsComparison = false;
 };
 
 // Inspects a DXBC or DXIL shader to determine whether it declares IniParams
-// (Texture1D<float4> or Buffer<float4> at configuredRegister or named "IniParams").
+// (Root CBV at b0, space120, or Texture1D<float4> / Buffer<float4> at configuredRegister or named "IniParams").
 bool DX12ShaderDetectIniParams(const void *bytes, SIZE_T size, int configuredRegister,
-	UINT *outRegister, bool *outIsBuffer);
+	UINT *outRegister, bool *outIsBuffer, bool *outIsRootCbv = nullptr);
 
 // Inspects a DXBC or DXIL shader to determine whether it declares space-0 sampler s0
 // (and whether s0 is a comparison sampler).
@@ -56,11 +58,21 @@ bool DX12AugmentRootSignature(ID3D12Device *device, UINT nodeMask, ID3D12RootSig
 	bool needStreamOutput, int iniParamsSlot, bool needIniParams, bool iniParamsIsBuffer,
 	bool isCompute, DX12AugmentedRootResult &out,
 	bool hasSamplerOverride = false, uint8_t samplerOverrideMode = 0,
-	bool sampler0IsComparison = false, bool shaderDeclaresS0 = false);
+	bool sampler0IsComparison = false, bool shaderDeclaresS0 = false,
+	bool iniParamsIsRootCbv = false);
 
 // Clears cached augmented root signatures and device-owned IniParams upload state.
 void DX12ClearDerivedRootSignatures();
 void DX12ClearDerivedRootSignaturesForDevice(ID3D12Device *device);
+
+// Fast lock-free probe and pre-submit flush for deferred Texture1D IniParams uploads
+// recorded inside native D3D12 RenderPasses or Compute command lists.
+bool DX12HasPendingIniParamsUploads() noexcept;
+void DX12FlushPendingIniParamsUploads(ID3D12CommandQueue *queue,
+	void (STDMETHODCALLTYPE *execute)(ID3D12CommandQueue *, UINT, ID3D12CommandList *const *));
+
+// Test hook to exercise augmented root bind failure fallback without corrupting GPU state.
+void DX12SetForceFailAugmentedRootBindForTest(bool forceFail) noexcept;
 
 // Looks up the stored game root signature for a recorded PSO when command-list root tracking was idle.
 ID3D12RootSignature *DX12GetStoredPsoRootSignature(ID3D12PipelineState *pipeline, bool isCompute);
@@ -80,7 +92,8 @@ public:
 		bool isCompute, const float *iniParams = nullptr,
 		int iniParamsTableSlot = -1, bool hasSamplerTableOverride = false,
 		uint8_t samplerOverrideMode = 0, bool sampler0IsComparison = false,
-		const std::vector<DX12AugmentedTableSrvPatch> *srvPatches = nullptr);
+		const std::vector<DX12AugmentedTableSrvPatch> *srvPatches = nullptr,
+		bool iniParamsIsRootCbv = false);
 
 	bool Bind(ID3D12GraphicsCommandList *list, DX12SimulateContext &state,
 		ID3D12RootSignature *augmentedRoot, const DX12AugmentedBindOptions &options,
@@ -89,7 +102,8 @@ public:
 	{
 		return Bind(list, state, augmentedRoot, options.iniParamsRootParam, options.iniParamsIsBuffer,
 			isCompute, iniParams, options.iniParamsTableSlot, options.hasSamplerTableOverride,
-			options.samplerOverrideMode, options.sampler0IsComparison, srvPatches);
+			options.samplerOverrideMode, options.sampler0IsComparison, srvPatches,
+			options.iniParamsIsRootCbv);
 	}
 
 	explicit operator bool() const { return active; }
@@ -103,4 +117,24 @@ private:
 	bool swappedHeaps = false;
 	bool compute = false;
 	bool active = false;
+};
+
+// RAII guard for global ShaderRegex / ShaderFixes replacement PSOs that require an
+// augmented root signature. If binding the augmented root signature fails (e.g., missing
+// descriptor state), temporarily reverts the command list to the unaugmented game PSO so
+// a mismatched PSO/root-signature pair can never reach the GPU and cause a TDR.
+class DX12ShaderFixRootOrFallbackScope {
+public:
+	DX12ShaderFixRootOrFallbackScope() = default;
+	DX12ShaderFixRootOrFallbackScope(const DX12ShaderFixRootOrFallbackScope &) = delete;
+	DX12ShaderFixRootOrFallbackScope &operator=(const DX12ShaderFixRootOrFallbackScope &) = delete;
+	~DX12ShaderFixRootOrFallbackScope();
+
+	bool BindForBoundReplacement(ID3D12GraphicsCommandList *list, DX12SimulateContext *state,
+		bool isCompute, bool useShaderFixRoot = true);
+
+private:
+	DX12AugmentedRootBindScope rootScope;
+	ID3D12GraphicsCommandList *fallbackList = nullptr;
+	ID3D12PipelineState *restorePatchedPso = nullptr;
 };

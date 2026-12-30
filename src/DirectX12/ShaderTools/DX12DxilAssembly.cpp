@@ -14,9 +14,11 @@ using Parts = std::map<UINT32, ComPtr<IDxcBlob>>;
 constexpr UINT32 kPartPsv0 = DXC_FOURCC('P', 'S', 'V', '0');
 constexpr UINT32 kPartDebugName = DXC_FOURCC('I', 'L', 'D', 'N');
 constexpr UINT32 kPartDebugInfo = DXC_FOURCC('I', 'L', 'D', 'B');
+constexpr uint32_t kPsvResTypeCbv = 2u;
 constexpr uint32_t kPsvResTypeSrvTyped = 3u;
 constexpr uint32_t kPsvResKindTexture1D = 1u;
 constexpr uint32_t kPsvResKindTypedBuffer = 10u;
+constexpr uint32_t kPsvResKindCBuffer = 13u;
 
 struct DxilResourceStrideKey {
 	unsigned list = 0;
@@ -212,6 +214,10 @@ bool IsSrvType(D3D_SHADER_INPUT_TYPE type)
 
 bool IsAllowedAddedIniParamsBinding(const D3D12_SHADER_INPUT_BIND_DESC &bind, int configuredIniParamsRegister)
 {
+	if (bind.Type == D3D_SIT_CBUFFER && bind.Space == 120u &&
+		bind.BindPoint == 0u && bind.BindCount == 1u) {
+		return true;
+	}
 	if (bind.Space != 0 || bind.Type != D3D_SIT_TEXTURE ||
 		bind.ReturnType != D3D_RETURN_TYPE_FLOAT || bind.BindCount != 1)
 		return false;
@@ -283,7 +289,9 @@ bool CompareResourceBindings(IDxcUtils *utils, const Parts &original, const Part
 		if (!IsAllowedAddedIniParamsBinding(added, configuredIniParamsRegister))
 			return false;
 		for (const auto &gb : gameBinds) {
-			if (gb.Space == 0 && IsSrvType(gb.Type)) {
+			const bool sameClass = (added.Type == D3D_SIT_CBUFFER) ?
+				(gb.Type == D3D_SIT_CBUFFER) : IsSrvType(gb.Type);
+			if (gb.Space == added.Space && sameClass) {
 				const bool overlaps = added.BindPoint >= gb.BindPoint &&
 					(gb.BindCount == 0 || added.BindPoint - gb.BindPoint < gb.BindCount);
 				if (overlaps)
@@ -410,9 +418,11 @@ bool CheckPsv0Compatible(IDxcBlob *before, IDxcBlob *after,
 			if (matchedAdded[k])
 				continue;
 			const auto &added = addedBindings[k];
-			const uint32_t expectedKind = added.Dimension == D3D_SRV_DIMENSION_BUFFER ?
-				kPsvResKindTypedBuffer : kPsvResKindTexture1D;
-			if (resType == kPsvResTypeSrvTyped && space == added.Space &&
+			const bool isCbv = added.Type == D3D_SIT_CBUFFER;
+			const uint32_t expectedType = isCbv ? kPsvResTypeCbv : kPsvResTypeSrvTyped;
+			const uint32_t expectedKind = isCbv ? kPsvResKindCBuffer :
+				(added.Dimension == D3D_SRV_DIMENSION_BUFFER ? kPsvResKindTypedBuffer : kPsvResKindTexture1D);
+			if (resType == expectedType && space == added.Space &&
 				lower == added.BindPoint && upper == added.BindPoint &&
 				(av.bindInfoSize < 24 || (resKind == expectedKind && resFlags == 0))) {
 				matchedAdded[k] = true;
