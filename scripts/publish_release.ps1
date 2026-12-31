@@ -285,6 +285,33 @@ Write-Host "===== Publishing $tag to $releaseRepoUrl =====" -ForegroundColor Cya
 # the version never requires touching this switch.
 $releaseBody = "ProjectBunny $tag - DirectX 11 + DirectX 12, Release x64."
 switch ($tag) {
+    'v1.3.56' {
+        $releaseBody = @'
+## DX12 外部中间件共存加固、全套 `IID_ReShadeUnwrappedObject` 解包与文档完善（PR #38 / PR #39）
+
+审核、修复并合并 PR #38 与 PR #39（`@lsCoding666` 提交），解决 `extra_libraries` 并发延迟初始化竞态、全套 DX12/DXGI/调试包装器接入 ReShade 6.6+ `IID_ReShadeUnwrappedObject` 原生解包、对外部图形中间件直通 GPU 专用纹理，并补齐生产级 DX12 使用文档与示例修正：
+
+### 1. 外部图形中间件共存与初始化竞态修复（PR #38 + 审核加固）
+- **消除 `extra_libraries` 延迟初始化竞态（`D3D12Proxy.cpp`）**：
+  - `D3D12ProxyRuntime::Initialize()` 改为在 `DX12Runtime::Initialize()` 完成并释放发布 `gD3D12ProxyRuntimeInitialized` 之后再清除 `gDeferredInitPending`，`EnsureInitialized()` 先执行 acquire 快路径检查，防止并发线程在扩展库与钩子初始化尚未完成前绕过 `InitOnceExecuteOnce`。
+- **全套 DX12/DXGI/调试包装器支持 `IID_ReShadeUnwrappedObject`（`DX12WrapperCore.h` / `DX12DeviceWrapper.h` / `DX12CommandListWrapper.h` / `DX12CommandWrappers.h` / `DX12FactoryWrappers.h` / `DX12PipelineWrappers.h` / `DX12ResourceWrappers.h` / `DX12DebugWrappers.h`）**：
+  - 接入标准 ReShade 6.6+ / RenoDX / DLSS5-NR 原生解包 IID（`{7F2C9A11-3B4E-4D6A-812F-5E9CD37A1B42}`）与 `TryHandleReShadeUnwrappedObject` 单跳穿透转发（含 `ppvObject == nullptr` 返回 `E_POINTER` 防护），审核补齐 `DX12DebugWrappers.h` 全部 11 个调试/辅助包装器覆盖。
+- **外部中间件 GPU 专用纹理直通与完整原生追踪（`DX12ExtraLibraries.h` / `DX12DeviceWrapper.h`）**：
+  - 新增无锁原子 `DX12ExtraLibraries::HasLoadedModules()`（并在 `ResetForTests()` 持锁同步归零计数）。
+  - 检测到 `extra_libraries` 已加载模块时，`DeviceWrapper::ShouldSkipResourceWrapForExternalMiddleware()` 对 `DEFAULT` 堆、保留资源及不可 CPU 映射的 `CUSTOM` 堆（`D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE`）1D/2D/3D GPU 纹理保持原生对象直通，防止 ReShade/NGX/Streamline/FSR 直接将纹理传入原生 `D3D12Core` 时发生访问冲突；Buffer 与 CPU 可访问 `CUSTOM` 堆纹理保持包装，未包装纹理仍完整保留 `gResourceByPtr` 追踪、`CopyTextureRegion`、SRV/RTV/DSV/UAV 视图记录与释放哨兵回收。
+
+### 2. DX12 使用文档补齐与审核修正（PR #39 + 审核修复）
+- 同步完善 VitePress 2 文档 [configuration.md](https://github.com/StarBobis/ProjectBunny/blob/v1.3.56/usage/dx12/configuration.md)、[compatibility.md](https://github.com/StarBobis/ProjectBunny/blob/v1.3.56/usage/dx12/compatibility.md)、[custom-shaders.md](https://github.com/StarBobis/ProjectBunny/blob/v1.3.56/usage/dx12/custom-shaders.md)、[recipes.md](https://github.com/StarBobis/ProjectBunny/blob/v1.3.56/usage/dx12/recipes.md)、[hunting.md](https://github.com/StarBobis/ProjectBunny/blob/v1.3.56/usage/dx12/hunting.md) 与 [troubleshooting.md](https://github.com/StarBobis/ProjectBunny/blob/v1.3.56/usage/dx12/troubleshooting.md)：
+  - 补充 `[Include]` 反斜杠 `\` 路径指引、`pb_i18n.json` 词典结构、`ps_epilogue` / 多分辨率 `copy_desc o0` RT 池、单次 PreSkin、2D UI、形态键与局部槽位恢复生产配方，以及 `F9` 残留 `.bin` 屏蔽 `[ShaderRegex]` 与 `F6` 即时对照排错。
+  - **审核同步修正 PR #39 文档中 3 处与运行时实现不符的示例**：补全 `tex_uv_st_override`/`tex_mask_override` 必需的英文逗号 `,` 分隔符与多出口安全前缀 `%pb_ep_*`；修正 `pb_i18n.json` 说明（`fragments` 作用于命中 `prefixRules` 后的中间片段而非独立兜底）；修正 `match_cs_bone_count = >= 64` 为精确正整数 `match_cs_bone_count = 64` 并补齐 `ResourceOriginalT7 = ref ps-t7` 捕获步骤。
+
+## 验证
+
+- **全量构建与 CTest**：DX11 Release x64（C++20）与 DX12 Release x64（C++20，含非审计发布构建与 `DX12_AUDIT_TESTS=ON` 审计构建）均 0 报错、本次改动 0 新增告警；全套串行 CTest（`-j 1`）**182/182 全部通过**（DX11 **20/20** + DX12 **162/162**，WARP + D3D12 Debug Layer 0 报错），其中 `dx12_h8_02_ssmt_overlay_language_reshade_swapchain` 扩充覆盖调试包装器解包、嵌套单跳转发、`CUSTOM/NOT_AVAILABLE` vs `CUSTOM/WRITE_BACK`、`CopyTextureRegion` + SRV 与 `gResourceByPtr` 释放回收。
+- **实卡硬件审计与文档**：NVIDIA GeForce RTX 5070 实卡硬件审计 `dx12_runtime_audit --gpu-static-index-pages-hardware` 与 `--gpu-native-palette-uploads-hardware` 均通过且 D3D12 Debug Layer 0 报错；VitePress 2 文档构建通过（`scripts/build-docs.ps1`）。
+- **待目标环境验证**：真实游戏中与 ReShade 6.6+ / RenoDX / DLSS5-NR / OptiScaler 共存时的实际渲染链路与启动并发时序尚待目标游戏实机验证。
+'@
+    }
     'v1.3.55' {
         $releaseBody = @'
 ## DX12 隔离扩展库加载、早期 IAT 引导、ImGui 本地化与 DXIL PS 尾段/中段嫁接（PR #37）
