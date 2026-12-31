@@ -38,6 +38,12 @@ inline constexpr GUID IID_DX12PassThroughObject =
 // {8A492B31-0D7E-496A-9C1B-5E098D2A4B12}
 inline constexpr GUID IID_DX12WrapperSelfSentinel =
 	{ 0x8a492b31, 0x0d7e, 0x496a, { 0x9c, 0x1b, 0x5e, 0x09, 0x8d, 0x2a, 0x4b, 0x12 } };
+// Standard ReShade / RenoDX / DLSS5-NR COM unwrap IID so external layers can
+// retrieve the underlying native D3D12/DXGI object before issuing calls on a
+// raw native device or command list.
+// {7F2C9A11-3B4E-4D6A-812F-5E9CD37A1B42}
+inline constexpr GUID IID_ReShadeUnwrappedObject =
+	{ 0x7f2c9a11, 0x3b4e, 0x4d6a, { 0x81, 0x2f, 0x5e, 0x9c, 0xd3, 0x7a, 0x1b, 0x42 } };
 
 namespace DX12WrapperDetail
 {
@@ -90,6 +96,29 @@ namespace DX12WrapperDetail
 		if (FAILED(object->QueryInterface(IID_PPV_ARGS(&identity))))
 			return nullptr;
 		return identity;
+	}
+
+	// Handles ReShade's IID_UnwrappedObject ({7F2C9A11-3B4E-4D6A-812F-5E9CD37A1B42}).
+	// If inner is itself a proxy (such as ReShade's D3D12Device or
+	// D3D12GraphicsCommandList), forward first so single-hop callers receive the
+	// underlying native D3D12/DXGI object directly; otherwise return inner.
+	inline bool TryHandleReShadeUnwrappedObject(
+		IUnknown *inner, REFIID riid, void **ppvObject, HRESULT &outHr)
+	{
+		if (!IsEqualIID(riid, IID_ReShadeUnwrappedObject))
+			return false;
+		if (!inner) {
+			outHr = E_NOINTERFACE;
+			return true;
+		}
+		if (SUCCEEDED(inner->QueryInterface(riid, ppvObject)) && *ppvObject) {
+			outHr = S_OK;
+			return true;
+		}
+		*ppvObject = inner;
+		inner->AddRef();
+		outHr = S_OK;
+		return true;
 	}
 
 	inline bool IsD3D12DeviceIid(REFIID riid)

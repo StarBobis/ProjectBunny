@@ -46,6 +46,9 @@ namespace DX12WrapperDetail
 			if (!ppvObject)
 				return E_POINTER;
 			*ppvObject = nullptr;
+			HRESULT unwrapHr = E_NOINTERFACE;
+			if (TryHandleReShadeUnwrappedObject(mPipelineState, riid, ppvObject, unwrapHr))
+				return unwrapHr;
 			if (IsEqualIID(riid, __uuidof(IUnknown)) ||
 				IsSupportedWrapperIid(mPipelineState, riid, IsD3D12PipelineStateWrapperIid)) {
 				*ppvObject = GetPipelineStateWrapperInterface(riid);
@@ -159,6 +162,9 @@ namespace DX12WrapperDetail
 			if (!ppvObject)
 				return E_POINTER;
 			*ppvObject = nullptr;
+			HRESULT unwrapHr = E_NOINTERFACE;
+			if (TryHandleReShadeUnwrappedObject(mRootSignature, riid, ppvObject, unwrapHr))
+				return unwrapHr;
 			if (IsEqualIID(riid, __uuidof(IUnknown)) ||
 				IsSupportedWrapperIid(mRootSignature, riid, IsD3D12RootSignatureWrapperIid)) {
 				*ppvObject = GetRootSignatureWrapperInterface(riid);
@@ -268,6 +274,9 @@ namespace DX12WrapperDetail
 			if (!ppvObject)
 				return E_POINTER;
 			*ppvObject = nullptr;
+			HRESULT unwrapHr = E_NOINTERFACE;
+			if (TryHandleReShadeUnwrappedObject(mQueryHeap, riid, ppvObject, unwrapHr))
+				return unwrapHr;
 			if (IsEqualIID(riid, __uuidof(IUnknown)) || IsSupportedWrapperIid(mQueryHeap, riid, IsD3D12QueryHeapWrapperIid)) {
 				*ppvObject = GetQueryHeapWrapperInterface(riid);
 				if (*ppvObject) {
@@ -358,6 +367,9 @@ namespace DX12WrapperDetail
 			if (!ppvObject)
 				return E_POINTER;
 			*ppvObject = nullptr;
+			HRESULT unwrapHr = E_NOINTERFACE;
+			if (TryHandleReShadeUnwrappedObject(mCommandSignature, riid, ppvObject, unwrapHr))
+				return unwrapHr;
 			if (IsEqualIID(riid, __uuidof(IUnknown)) ||
 				IsSupportedWrapperIid(mCommandSignature, riid, IsD3D12CommandSignatureWrapperIid)) {
 				*ppvObject = GetCommandSignatureWrapperInterface(riid);
@@ -487,6 +499,9 @@ namespace DX12WrapperDetail
 			if (!ppvObject)
 				return E_POINTER;
 			*ppvObject = nullptr;
+			HRESULT unwrapHr = E_NOINTERFACE;
+			if (TryHandleReShadeUnwrappedObject(mTracker, riid, ppvObject, unwrapHr))
+				return unwrapHr;
 			if (IsEqualIID(riid, __uuidof(IUnknown)) ||
 				IsSupportedWrapperIid(mTracker, riid, IsD3D12LifetimeTrackerWrapperIid)) {
 				*ppvObject = GetLifetimeTrackerWrapperInterface(riid);
@@ -687,6 +702,9 @@ namespace DX12WrapperDetail
 			if (!ppvObject)
 				return E_POINTER;
 			*ppvObject = nullptr;
+			HRESULT unwrapHr = E_NOINTERFACE;
+			if (TryHandleReShadeUnwrappedObject(mSession, riid, ppvObject, unwrapHr))
+				return unwrapHr;
 			if (IsEqualIID(riid, __uuidof(IUnknown)) ||
 				IsSupportedWrapperIid(mSession, riid, IsD3D12ProtectedResourceSessionWrapperIid)) {
 				*ppvObject = GetProtectedResourceSessionWrapperInterface(riid);
@@ -806,6 +824,9 @@ namespace DX12WrapperDetail
 			if (!ppvObject)
 				return E_POINTER;
 			*ppvObject = nullptr;
+			HRESULT unwrapHr = E_NOINTERFACE;
+			if (TryHandleReShadeUnwrappedObject(mMetaCommand, riid, ppvObject, unwrapHr))
+				return unwrapHr;
 			if (IsEqualIID(riid, __uuidof(IUnknown)) ||
 				IsSupportedWrapperIid(mMetaCommand, riid, IsD3D12MetaCommandWrapperIid)) {
 				*ppvObject = GetMetaCommandWrapperInterface(riid);
@@ -922,6 +943,9 @@ namespace DX12WrapperDetail
 			if (!ppvObject)
 				return E_POINTER;
 			*ppvObject = nullptr;
+			HRESULT unwrapHr = E_NOINTERFACE;
+			if (TryHandleReShadeUnwrappedObject(mStateObject, riid, ppvObject, unwrapHr))
+				return unwrapHr;
 			if (IsEqualIID(riid, __uuidof(IUnknown)) ||
 				IsSupportedWrapperIid(mStateObject, riid, IsD3D12StateObjectWrapperIid)) {
 				*ppvObject = GetStateObjectWrapperInterface(riid);
@@ -1067,6 +1091,9 @@ namespace DX12WrapperDetail
 			if (!ppvObject)
 				return E_POINTER;
 			*ppvObject = nullptr;
+			HRESULT unwrapHr = E_NOINTERFACE;
+			if (TryHandleReShadeUnwrappedObject(mLibrary, riid, ppvObject, unwrapHr))
+				return unwrapHr;
 			if (IsEqualIID(riid, __uuidof(IUnknown)) ||
 				IsSupportedWrapperIid(mLibrary, riid, IsD3D12PipelineLibraryWrapperIid)) {
 				*ppvObject = GetPipelineLibraryWrapperInterface(riid);
@@ -1248,6 +1275,9 @@ namespace DX12WrapperDetail
 			if (!ppvObject)
 				return E_POINTER;
 			*ppvObject = nullptr;
+			HRESULT unwrapHr = E_NOINTERFACE;
+			if (TryHandleReShadeUnwrappedObject(mSession, riid, ppvObject, unwrapHr))
+				return unwrapHr;
 			if (IsEqualIID(riid, __uuidof(IUnknown)) ||
 				IsSupportedWrapperIid(mSession, riid, IsD3D12ShaderCacheSessionWrapperIid)) {
 				*ppvObject = GetShaderCacheSessionWrapperInterface(riid);

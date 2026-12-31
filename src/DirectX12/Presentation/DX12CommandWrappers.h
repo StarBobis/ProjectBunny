@@ -70,6 +70,10 @@ namespace DX12WrapperDetail
 				return S_OK;
 			}
 
+			HRESULT unwrapHr = E_NOINTERFACE;
+			if (TryHandleReShadeUnwrappedObject(mQueue, riid, ppvObject, unwrapHr))
+				return unwrapHr;
+
 			if (IsEqualIID(riid, __uuidof(IUnknown)) || IsSupportedWrapperIid(mQueue, riid, IsD3D12CommandQueueWrapperIid)) {
 				*ppvObject = GetCommandQueueWrapperInterface(riid);
 				if (*ppvObject) {
@@ -247,6 +251,9 @@ namespace DX12WrapperDetail
 			if (!ppvObject)
 				return E_POINTER;
 			*ppvObject = nullptr;
+			HRESULT unwrapHr = E_NOINTERFACE;
+			if (TryHandleReShadeUnwrappedObject(mAllocator, riid, ppvObject, unwrapHr))
+				return unwrapHr;
 			if (IsEqualIID(riid, __uuidof(IUnknown)) || IsSupportedWrapperIid(mAllocator, riid, IsD3D12CommandAllocatorWrapperIid)) {
 				*ppvObject = GetCommandAllocatorWrapperInterface(riid);
 				if (*ppvObject) {
@@ -350,6 +357,9 @@ namespace DX12WrapperDetail
 			if (!ppvObject)
 				return E_POINTER;
 			*ppvObject = nullptr;
+			HRESULT unwrapHr = E_NOINTERFACE;
+			if (TryHandleReShadeUnwrappedObject(mFence, riid, ppvObject, unwrapHr))
+				return unwrapHr;
 			if (IsEqualIID(riid, __uuidof(IUnknown)) || IsSupportedWrapperIid(mFence, riid, IsD3D12FenceWrapperIid)) {
 				*ppvObject = GetFenceWrapperInterface(riid);
 				if (*ppvObject) {
@@ -500,6 +510,9 @@ namespace DX12WrapperDetail
 			if (!ppvObject)
 				return E_POINTER;
 			*ppvObject = nullptr;
+			HRESULT unwrapHr = E_NOINTERFACE;
+			if (TryHandleReShadeUnwrappedObject(mHeap, riid, ppvObject, unwrapHr))
+				return unwrapHr;
 			if (IsEqualIID(riid, __uuidof(IUnknown)) || IsSupportedWrapperIid(mHeap, riid, IsD3D12DescriptorHeapWrapperIid)) {
 				*ppvObject = GetDescriptorHeapWrapperInterface(riid);
 				if (*ppvObject) {

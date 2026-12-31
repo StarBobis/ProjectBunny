@@ -7,6 +7,7 @@
 #include "DX12ResourceWrappers.h"
 #include "DX12PipelineWrappers.h"
 #include "DX12CommandListWrapper.h"
+#include "../Proxy/DX12ExtraLibraries.h"
 
 void DX12NotifyDeviceDestroyed(ID3D12Device *device);
 
@@ -106,9 +107,43 @@ class DeviceWrapper
 				});
 		}
 
+		static bool ShouldSkipResourceWrapForExternalMiddleware(void **object)
+		{
+			if (!object || !*object || !DX12ExtraLibraries::HasLoadedModules())
+				return false;
+			IUnknown *unknown = static_cast<IUnknown *>(*object);
+			ID3D12Resource *native = nullptr;
+			if (FAILED(unknown->QueryInterface(IID_PPV_ARGS(&native))) || !native)
+				return false;
+			const D3D12_RESOURCE_DESC desc = native->GetDesc();
+			bool skip = false;
+			if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+				desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ||
+				desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D) {
+				D3D12_HEAP_PROPERTIES heapProps = {};
+				const HRESULT heapHr = native->GetHeapProperties(&heapProps, nullptr);
+				if (FAILED(heapHr) ||
+					(heapProps.Type == D3D12_HEAP_TYPE_DEFAULT &&
+					 heapProps.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_UNKNOWN)) {
+					skip = true;
+				}
+			}
+			native->Release();
+			return skip;
+		}
+
 		static bool TryWrapResource(REFIID riid, void **object)
 		{
 			if (!IsEqualIID(riid, __uuidof(IUnknown)) && !IsD3D12ResourceWrapperIid(riid))
+				return false;
+			// External graphics middleware (ReShade / DLSS5-NR / RenoDX / OptiScaler)
+			// intercepts NGX/Streamline/FSR resource parameters and passes them directly
+			// to native D3D12Core command lists without unwrapping ID3D12Resource* (since
+			// ReShade never wraps ID3D12Resource). Leaving default-heap GPU render/depth/UAV
+			// textures unwrapped prevents D3D12Core access violations while preserving full
+			// native tracking in gResourceByPtr and full ResourceWrapper coverage on all
+			// buffers and static asset textures.
+			if (ShouldSkipResourceWrapForExternalMiddleware(object))
 				return false;
 			return TryWrapDeviceChild<ResourceWrapper, ID3D12Resource>(
 				riid, object,
@@ -415,6 +450,10 @@ class DeviceWrapper
 				*ppvObject = mDevice;
 				return S_OK;
 			}
+
+			HRESULT unwrapHr = E_NOINTERFACE;
+			if (TryHandleReShadeUnwrappedObject(mDevice, riid, ppvObject, unwrapHr))
+				return unwrapHr;
 
 			if (IsEqualIID(riid, __uuidof(IUnknown)) || IsD3D12DeviceIid(riid) || IsEqualIID(riid, __uuidof(ID3D12Object))) {
 				if (!IsEqualIID(riid, __uuidof(IUnknown)) && !DoesObjectSupportIid(mDevice, riid))
@@ -2408,6 +2447,10 @@ class DeviceWrapper
 			if (!ppvObject)
 				return E_POINTER;
 			*ppvObject = nullptr;
+
+			HRESULT unwrapHr = E_NOINTERFACE;
+			if (TryHandleReShadeUnwrappedObject(mCompatDevice, riid, ppvObject, unwrapHr))
+				return unwrapHr;
 
 			if (IsEqualIID(riid, __uuidof(IUnknown)) ||
 				IsSupportedWrapperIid(mCompatDevice, riid, IsD3D12CompatibilityDeviceIid)) {

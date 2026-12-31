@@ -177,6 +177,8 @@ void D3D12ProxyRuntime::DeferInitialize(
 
 void D3D12ProxyRuntime::EnsureInitialized()
 {
+	if (gD3D12ProxyRuntimeInitialized.load(std::memory_order_acquire))
+		return;
 	if (!gDeferredInitPending.load(std::memory_order_acquire))
 		return;
 	static thread_local bool tInEnsureInit = false;
@@ -194,9 +196,9 @@ bool D3D12ProxyRuntime::IsDeferredInitPending() noexcept
 
 void D3D12ProxyRuntime::Initialize(HINSTANCE module)
 {
-	gDeferredInitPending.store(false, std::memory_order_release);
 	DX12Runtime::Initialize(module, D3D12ProxyRuntime::LoadRealD3D12);
 	gD3D12ProxyRuntimeInitialized.store(true, std::memory_order_release);
+	gDeferredInitPending.store(false, std::memory_order_release);
 }
 
 void D3D12ProxyRuntime::Shutdown()
