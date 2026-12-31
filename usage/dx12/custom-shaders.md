@@ -145,6 +145,46 @@ drawindexed = from_caller
 
 `sample_mask` 为零时所有采样都保留原色。同一节取第一次非空设置。省略该项或十六进制值无效时，游戏绘制沿用调用者的掩码，独立 Present 绘制默认开放所有采样。
 
+### DXIL 像素尾段嫁接（`ps_epilogue`）
+
+在 `scope = caller` 下，若只需在游戏原 SM6 DXIL 像素着色器上叠加颜色变换、UV `_ST` 覆写或遮罩通道切换（无需维护整份像素着色器源码），可使用 `ps_epilogue = xxx.dxilp`。相比完整替换 PS，`ps_epilogue` 直接通过 Root CBV `b0, space120` 传递 `IniParams`，实现零描述符堆拷贝，天然兼容 >2048 槽 bindless 堆与原生 `BeginRenderPass`。
+
+`.dxilp` 文件须包含 `; PB_DXIL_EPILOGUE_V1` 魔数头，头部支持以下指令，并在 `[Body]` 后书写 LLVM/DXIL IR 片段：
+
+```llvm
+; PB_DXIL_EPILOGUE_V1
+uses_iniparams_buffer = 1
+space = auto_unpremultiply
+; 可选：tex_sample_slot = 3
+; 可选：tex_uv_st_override = slot=3 cond_slot=0 cond_comp=0 cond_op=one cond_val=0.0 uv_slot=1
+; 可选：tex_mask_override = slot=4 cond_slot=0 cond_comp=1 cond_op=one cond_val=0.0 src_comp=3
+; 可选：declare = declare float @dx.op.unary.f32(i32, float)
+out_r = %ep_r
+out_g = %ep_g
+out_b = %ep_b
+out_a = %ep_a
+
+[Body]
+; 在此基于原始输出与 Root CBV (b0, space120) 计算 %ep_r/%ep_g/%ep_b/%ep_a
+```
+
+- `space`：`auto_unpremultiply`（默认，自动处理预乘 Alpha）或 `direct`（直接作用于原输出分量）。
+- `tex_uv_st_override` / `tex_mask_override` 会自动启用 `uses_iniparams_buffer = 1`；若目标着色器不兼容、`[Rendering] ini_params = -1` 或根签名槽位已满，运行时会自动回退原像素着色器，F10 重载自动失效嫁接缓存。
+
+### 多分辨率离屏 RT 池与声明式清屏
+
+对于在多个分辨率渲染通道间交替触发的离屏合成效果（例如角色泛光/发光遮罩），推荐使用 `copy_desc o0` 创建按分辨率分桶复用的离屏 RT 池，配合声明式 `clear` 清屏，并在状态失效时显式置 `null`：
+
+```ini
+ResourceGlowRT = copy_desc o0
+clear = ResourceGlowRT 0 0 0 0
+o0 = ResourceGlowRT
+run = CustomShaderGlowMask
+o0 = caller
+```
+
+当 `o0` 在不同分辨率（如主画面与 UI/角色界面）间切换时，运行时会复用对应分辨率的池化 RT，避免反复销毁重建资源或导致绘制缓存抖动；需要主动释放或重置时执行 `ResourceGlowRT = null`。
+
 ## 内联自定义着色器与通道末延迟绘制
 
 ### 内联绘制（`scope = inline`）

@@ -5,9 +5,10 @@
 1. 确认游戏使用 DX12，加载的是 `d3d12.dll`（文件属性包含嵌入式版本号与产品名）。
 2. 检查进程工作目录与 DLL 目录是否各有一份 `d3dx.ini`；前者优先，两处存在冲突文件时启动会自动发出告警。
 3. 检查 INI 编码是否为 UTF-8：UTF-16 BOM 文件会被直接拒绝并报错，非法 UTF-8 字节会输出带行号的警告。
-4. 检查 `[Include]` 与 `DISABLED*` 排除规则，以及 `[Loader] target` / `targets` 门控是否匹配当前进程名。
-5. 按 F10，查看完成提示及错误数量（叠加层最多堆叠显示 10 条 5 级通知）。
-6. 确认 Mod 已适配当前游戏的 DX12 版本。
+4. 检查 `[Include]` 与 `DISABLED*` 排除规则（路径分隔符请统一使用反斜杠 `\`，避免正斜杠 `/` 导致相对目录解析异常），以及 `[Loader] target` / `targets` 门控是否匹配当前进程名。
+5. 若 `[ShaderRegex]` 未触发，检查 `ShaderFixes` 目录中是否残留了按 `F9` 导出的原版 `<hash>-<stage>.bin` 文件——显式着色器覆盖会静默屏蔽同一着色器上的 `[ShaderRegex]`，移走或清理后按 F10 重载即可恢复。
+6. 按 F10，查看完成提示及错误数量（叠加层最多堆叠显示 10 条 5 级通知）。
+7. 确认 Mod 已适配当前游戏的 DX12 版本。
 
 更新 DLL 后必须重启游戏。
 
@@ -30,7 +31,7 @@ Mod 自定义按键还需检查重复绑定和 `condition`。
 
 ## 画面异常或崩溃
 
-先禁用全部 Mod 或在 `[System]` 设置 `native_passthrough = 1` 重启做原生对照。若恢复正常，再逐个启用 Mod 或用 `[DX12Gates]` 逐阶段定位触发项；若 `d3d12.dll` 未介入（例如迟加载触发 `DX12BootstrapWarning` 或 `[Loader] target` 门控拒绝，可在调试器看到 `[Bunny-D3D12Gate]`），需核对加载时机与目标进程名。若无 Mod 仍异常，恢复上一个 DLL 与配套配置对比。
+先在游戏内按 **F6（`toggle_mods`）** 即时暂停全部 Mod 替换钩子做同帧对照（无需重启）；若仍需彻底隔离，再禁用全部 Mod 或在 `[System]` 设置 `native_passthrough = 1` 重启做原生对照。若恢复正常，再逐个启用 Mod 或用 `[DX12Gates]` 逐阶段定位触发项；若 `d3d12.dll` 未介入（例如迟加载触发 `DX12BootstrapWarning` 或 `[Loader] target` 门控拒绝，可在调试器看到 `[Bunny-D3D12Gate]`），需核对加载时机与目标进程名。若无 Mod 仍异常，恢复上一个 DLL 与配套配置对比。
 
 ## 使用 D3D11On12 的 DX12 游戏（例如 Unity DX12）
 
