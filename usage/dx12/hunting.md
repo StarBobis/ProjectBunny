@@ -94,6 +94,8 @@ F8 输出位于 DLL 旁的 `FrameAnalysis-日期-时间` 目录；F9 输出目�
 
 F9 的汇编或分析输出不等于可直接编辑的 HLSL。导出失败时检查提示、目录权限与日志。
 
+> **注意**：按 `F9` 导出的原版 `<hash>-<stage>.bin` 若继续留在 `ShaderFixes` 目录中，加载器会将其视为显式手工着色器覆盖，并**静默屏蔽**同一着色器上的全部 `[ShaderRegex]`（例如 2D UI 动态替换、反虚化或共享核心链）。排查或分析完成后请及时移走或清理不需要的 `F9` 导出文件并按 `F10` 重载。
+
 ## 性能面板
 
 默认按 F11 循环切换性能面板（`Off` → `Overview` → `Buckets` → `Counters` → `TopCommandLists` → `TopCommands`，若当前配置存在隐式 post `CheckTextureOverride` 警告则额外切入 `CtoWarning` 诊断页，无警告时自动跳过；`Counters` 与 `CtoWarning` 页实时汇总生产路径 Mod 操作计数），按 F12 冻结或恢复显示（冻结瞬间若 `[Logging]` 日志已开启，同时将剥离内部列控制符的纯文本报告快照写入 `d3d12_log.txt`，MCP `PROFILE`/`PROFILE_READ` 同理输出纯文本）。对应的配置键为 `monitor_performance` 和 `freeze_performance_monitor`。`TopCommandLists` 与 `TopCommands` 覆盖 Draw、Dispatch、Present、Clear 与 Key 全部执行器并区分 pre/post 及独占耗时，采用全宽行按总耗时降序排行且完整支持 CJK/Unicode，仅在切到对应页时启用命令采样（其余页零开销）；更细粒度的 API 逐项计时需使用 TIMING 版。
