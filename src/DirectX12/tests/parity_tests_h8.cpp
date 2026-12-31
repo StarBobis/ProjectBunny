@@ -5359,13 +5359,15 @@ void TestPr34IndepCacheParserAndAuditFixes(IDXGIFactory4 *factory, ID3D12Device 
 		// 3G: Declarative offscreen RTV `clear = ResourceGlowRT ...` + multi-resolution `copy_desc o0`
 		//     pool caches in IndependentDrawCache across alternating RT sizes (4x4 <-> 8x8) with 0 blocked
 		//     and 0 dynamicRtPayloadVersion thrash, while explicit `ResourceGlowRT = null` invalidates cleanly.
+		ComPtr<ID3D12Resource> callerRt4;
+		ComPtr<ID3D12Resource> callerRt8;
+		ComPtr<ID3D12DescriptorHeap> callerRtvHeap;
 		{
-			auto callerRt4 = CreateH8Texture2D(ctx.wrappedDevice.Get(), 4, 4, DXGI_FORMAT_R8G8B8A8_UNORM,
+			callerRt4 = CreateH8Texture2D(ctx.wrappedDevice.Get(), 4, 4, DXGI_FORMAT_R8G8B8A8_UNORM,
 				D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
-			auto callerRt8 = CreateH8Texture2D(ctx.wrappedDevice.Get(), 8, 8, DXGI_FORMAT_R8G8B8A8_UNORM,
+			callerRt8 = CreateH8Texture2D(ctx.wrappedDevice.Get(), 8, 8, DXGI_FORMAT_R8G8B8A8_UNORM,
 				D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
 			D3D12_DESCRIPTOR_HEAP_DESC rtvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
-			ComPtr<ID3D12DescriptorHeap> callerRtvHeap;
 			H8CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHd, IID_PPV_ARGS(&callerRtvHeap)), "PR34-3G create caller RTV heap");
 			const UINT rtvInc = ctx.wrappedDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
 			const D3D12_CPU_DESCRIPTOR_HANDLE rtv4 = callerRtvHeap->GetCPUDescriptorHandleForHeapStart();
@@ -6126,6 +6128,7 @@ void TestPr36AuditFixes(IDXGIFactory4 *factory, ID3D12Device *device)
 		// 4. GetCurrentComputeAll root-constant TLS cache isolation under preferRuntimeSnapshot:
 		//    calling with constants == nullptr on CL2 after CL1 cached constants must NOT poison
 		//    a subsequent call with constants != nullptr on CL2.
+		ComPtr<ID3D12RootSignature> csRs;
 		{
 			const auto csIniPath = dir / L"pr36_compute.ini";
 			WriteH8TextFile(csIniPath,
@@ -6149,7 +6152,6 @@ void TestPr36AuditFixes(IDXGIFactory4 *factory, ID3D12Device *device)
 			ComPtr<ID3DBlob> csSigBlob, csSigErr;
 			H8CheckHr(D3D12SerializeRootSignature(&csRsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &csSigBlob, &csSigErr),
 				"PR36-4 ser compute RS");
-			ComPtr<ID3D12RootSignature> csRs;
 			H8CheckHr(ctx.wrappedDevice->CreateRootSignature(0, csSigBlob->GetBufferPointer(), csSigBlob->GetBufferSize(),
 				IID_PPV_ARGS(&csRs)), "PR36-4 create compute RS");
 

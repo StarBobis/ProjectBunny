@@ -19,6 +19,7 @@
 #include <cstring>
 #include <deque>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -43,16 +44,16 @@ public:
 		uint32_t renderTextSize = 0;
 	};
 
-	static bool LoadDictionaryFromFile(const std::wstring &jsonPath)
+	static bool LoadDictionaryFromFile(const std::wstring &jsonPath, bool merge = false)
 	{
 		std::ifstream f(jsonPath, std::ios::binary);
 		if (!f.is_open())
 			return false;
 		std::string content((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-		return LoadDictionaryFromJsonUtf8(content);
+		return LoadDictionaryFromJsonUtf8(content, merge);
 	}
 
-	static bool LoadDictionaryFromJsonUtf8(std::string_view jsonText)
+	static bool LoadDictionaryFromJsonUtf8(std::string_view jsonText, bool merge = false)
 	{
 		if (jsonText.size() >= 3 &&
 			static_cast<uint8_t>(jsonText[0]) == 0xEF &&
@@ -61,9 +62,10 @@ public:
 			jsonText.remove_prefix(3);
 		}
 
-		std::deque<std::string> newArena;
+		auto newArena = std::make_unique<std::deque<std::string>>();
 		std::unordered_map<std::string_view, std::string_view> newExact;
 		std::vector<PrefixRule> newPrefixes;
+		std::vector<FragPair> newFragments;
 
 		size_t pos = 0;
 		SkipWs(jsonText, pos);
@@ -109,10 +111,10 @@ public:
 						return false;
 
 					if (!enStr.empty() && !zhStr.empty()) {
-						newArena.push_back(std::move(enStr));
-						const std::string_view kView(newArena.back());
-						newArena.push_back(std::move(zhStr));
-						const std::string_view vView(newArena.back());
+						newArena->push_back(std::move(enStr));
+						const std::string_view kView(newArena->back());
+						newArena->push_back(std::move(zhStr));
+						const std::string_view vView(newArena->back());
 						newExact[kView] = vView;
 					}
 
@@ -141,7 +143,7 @@ public:
 							++pos;
 							break;
 						}
-						std::string rKey, rVal;
+						std::string rKey;
 						if (!ParseJsonString(jsonText, pos, rKey))
 							return false;
 						SkipWs(jsonText, pos);
@@ -149,17 +151,24 @@ public:
 							return false;
 						++pos;
 						SkipWs(jsonText, pos);
-						if (!ParseJsonString(jsonText, pos, rVal))
-							return false;
 
-						if (rKey == "prefix")
-							pfx = std::move(rVal);
-						else if (rKey == "replace")
-							repPfx = std::move(rVal);
-						else if (rKey == "suffix")
-							sfx = std::move(rVal);
-						else if (rKey == "replace_suffix")
-							repSfx = std::move(rVal);
+						if (rKey == "prefix" || rKey == "replace" ||
+							rKey == "suffix" || rKey == "replace_suffix") {
+							std::string rVal;
+							if (!ParseJsonString(jsonText, pos, rVal))
+								return false;
+							if (rKey == "prefix")
+								pfx = std::move(rVal);
+							else if (rKey == "replace")
+								repPfx = std::move(rVal);
+							else if (rKey == "suffix")
+								sfx = std::move(rVal);
+							else if (rKey == "replace_suffix")
+								repSfx = std::move(rVal);
+						} else {
+							if (!SkipJsonValue(jsonText, pos))
+								return false;
+						}
 
 						SkipWs(jsonText, pos);
 						if (pos < jsonText.size() && jsonText[pos] == ',')
@@ -168,19 +177,53 @@ public:
 
 					if (!pfx.empty() && !repPfx.empty()) {
 						PrefixRule rule{};
-						newArena.push_back(std::move(pfx));
-						rule.prefix = newArena.back();
-						newArena.push_back(std::move(repPfx));
-						rule.replacePrefix = newArena.back();
+						newArena->push_back(std::move(pfx));
+						rule.prefix = newArena->back();
+						newArena->push_back(std::move(repPfx));
+						rule.replacePrefix = newArena->back();
 						if (!sfx.empty()) {
-							newArena.push_back(std::move(sfx));
-							rule.suffix = newArena.back();
+							newArena->push_back(std::move(sfx));
+							rule.suffix = newArena->back();
 						}
 						if (!repSfx.empty()) {
-							newArena.push_back(std::move(repSfx));
-							rule.replaceSuffix = newArena.back();
+							newArena->push_back(std::move(repSfx));
+							rule.replaceSuffix = newArena->back();
 						}
 						newPrefixes.push_back(rule);
+					}
+
+					SkipWs(jsonText, pos);
+					if (pos < jsonText.size() && jsonText[pos] == ',')
+						++pos;
+				}
+			} else if (key == "fragments" || key == "inlineFragments") {
+				if (pos >= jsonText.size() || jsonText[pos] != '{')
+					return false;
+				++pos;
+				while (pos < jsonText.size()) {
+					SkipWs(jsonText, pos);
+					if (pos < jsonText.size() && jsonText[pos] == '}') {
+						++pos;
+						break;
+					}
+					std::string srcStr;
+					std::string dstStr;
+					if (!ParseJsonString(jsonText, pos, srcStr))
+						return false;
+					SkipWs(jsonText, pos);
+					if (pos >= jsonText.size() || jsonText[pos] != ':')
+						return false;
+					++pos;
+					SkipWs(jsonText, pos);
+					if (!ParseJsonString(jsonText, pos, dstStr))
+						return false;
+
+					if (!srcStr.empty() && !dstStr.empty()) {
+						newArena->push_back(std::move(srcStr));
+						const std::string_view sView(newArena->back());
+						newArena->push_back(std::move(dstStr));
+						const std::string_view dView(newArena->back());
+						newFragments.push_back({ sView, dView });
 					}
 
 					SkipWs(jsonText, pos);
@@ -197,19 +240,55 @@ public:
 				++pos;
 		}
 
-		if (newExact.empty() && newPrefixes.empty())
+		if (newExact.empty() && newPrefixes.empty() && newFragments.empty())
 			return false;
 
 		AcquireSRWLockExclusive(&sLock);
-		// Preserve old arenas alive so any in-flight string_views never dangle
-		if (!sExactMap.empty() || !sPrefixRules.empty())
-			sRetiredArenas.push_back(std::move(sArena));
-		sArena = std::move(newArena);
-		sExactMap = std::move(newExact);
-		sPrefixRules = std::move(newPrefixes);
+		if (!merge) {
+			// Preserve old arenas alive so any in-flight string_views never dangle.
+			for (auto &arena : sArenas)
+				sRetiredArenas.push_back(std::move(arena));
+			sArenas.clear();
+			sExactMap = std::move(newExact);
+			sPrefixRules = std::move(newPrefixes);
+			sFragments = std::move(newFragments);
+			sLoadedDictPaths.clear();
+		} else {
+			for (const auto &[k, v] : newExact)
+				sExactMap[k] = v;
+			for (const auto &rule : newPrefixes) {
+				const bool dup = std::any_of(sPrefixRules.begin(), sPrefixRules.end(),
+					[&](const PrefixRule &e) {
+						return e.prefix == rule.prefix && e.suffix == rule.suffix;
+					});
+				if (!dup)
+					sPrefixRules.push_back(rule);
+			}
+			for (const auto &frag : newFragments) {
+				const bool dup = std::any_of(sFragments.begin(), sFragments.end(),
+					[&](const FragPair &e) { return e.source == frag.source; });
+				if (!dup)
+					sFragments.push_back(frag);
+			}
+		}
+		sArenas.push_back(std::move(newArena));
 		sDictionaryReady.store(true, std::memory_order_release);
 		ReleaseSRWLockExclusive(&sLock);
 		return true;
+	}
+
+	static void ResetForTests()
+	{
+		AcquireSRWLockExclusive(&sLock);
+		for (auto &arena : sArenas)
+			sRetiredArenas.push_back(std::move(arena));
+		sArenas.clear();
+		sExactMap.clear();
+		sPrefixRules.clear();
+		sFragments.clear();
+		sLoadedDictPaths.clear();
+		sDictionaryReady.store(false, std::memory_order_release);
+		ReleaseSRWLockExclusive(&sLock);
 	}
 
 	static bool TranslateSpan(
@@ -219,6 +298,8 @@ public:
 		const char *&outEnd) noexcept
 	{
 		if (!textBegin || !sDictionaryReady.load(std::memory_order_acquire))
+			return false;
+		if (textEnd && textEnd <= textBegin)
 			return false;
 
 		const size_t len = textEnd ? static_cast<size_t>(textEnd - textBegin) : std::strlen(textBegin);
@@ -326,6 +407,7 @@ public:
 
 		const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(base);
 		if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 ||
+			dos->e_lfanew > 0x10000 ||
 			static_cast<size_t>(dos->e_lfanew) + sizeof(IMAGE_NT_HEADERS64) > mappedSize) {
 			return false;
 		}
@@ -343,12 +425,6 @@ public:
 			return false;
 		}
 
-		struct RawUnwindEntry
-		{
-			uint32_t begin;
-			uint32_t end;
-			bool chained;
-		};
 		std::vector<RawUnwindEntry> rawEntries;
 		rawEntries.reserve(excDir.Size / 12);
 
@@ -373,11 +449,6 @@ public:
 		std::sort(rawEntries.begin(), rawEntries.end(),
 			[](const RawUnwindEntry &a, const RawUnwindEntry &b) { return a.begin < b.begin; });
 
-		struct FuncSpan
-		{
-			uint32_t begin;
-			uint32_t end;
-		};
 		std::vector<FuncSpan> funcs;
 		funcs.reserve(rawEntries.size());
 		for (const auto &entry : rawEntries) {
@@ -399,9 +470,9 @@ public:
 
 		auto collectCalls = [&](uint32_t startRva, uint32_t endRva) -> std::vector<uint32_t> {
 			std::vector<uint32_t> out;
-			if (endRva <= startRva + 5 || endRva > imageSize)
+			if (endRva <= startRva || endRva - startRva < 5 || endRva > imageSize)
 				return out;
-			for (uint32_t rva = startRva; rva + 5 <= endRva; ++rva) {
+			for (uint32_t rva = startRva; rva <= endRva - 5; ++rva) {
 				const uint8_t op = base[rva];
 				if (op != 0xE8 && op != 0xE9)
 					continue;
@@ -424,55 +495,57 @@ public:
 		if (static_cast<const uint8_t *>(reinterpret_cast<const void *>(secFirst + secCount)) > base + mappedSize)
 			return false;
 
-		auto findAnchorRva = [&](const char *needle, size_t needleLen) -> uint32_t {
+		auto findAnchorXref = [&](const char *needle, size_t needleLen) -> uint32_t {
 			for (uint16_t s = 0; s < secCount; ++s) {
 				const auto &sec = secFirst[s];
-				if ((sec.Characteristics & IMAGE_SCN_MEM_EXECUTE) != 0)
+				if ((sec.Characteristics & IMAGE_SCN_MEM_EXECUTE) != 0 ||
+					(sec.Characteristics & IMAGE_SCN_MEM_READ) == 0 ||
+					(sec.Characteristics & IMAGE_SCN_MEM_DISCARDABLE) != 0) {
 					continue;
+				}
 				const uint32_t vStart = sec.VirtualAddress;
 				const uint32_t vSize = sec.Misc.VirtualSize ? sec.Misc.VirtualSize : sec.SizeOfRawData;
 				if (vStart >= imageSize || vSize < needleLen)
 					continue;
 				const size_t vEnd = (std::min)(imageSize, static_cast<size_t>(vStart) + vSize);
 				for (size_t cur = vStart; cur + needleLen <= vEnd; ++cur) {
-					if (std::memcmp(base + cur, needle, needleLen) == 0)
-						return static_cast<uint32_t>(cur);
+					if ((cur != vStart && base[cur - 1] != 0) ||
+						std::memcmp(base + cur, needle, needleLen) != 0) {
+						continue;
+					}
+					const uint32_t anchorRva = static_cast<uint32_t>(cur);
+					for (uint16_t cs = 0; cs < secCount; ++cs) {
+						const auto &csec = secFirst[cs];
+						if ((csec.Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0 ||
+							(csec.Characteristics & IMAGE_SCN_MEM_DISCARDABLE) != 0) {
+							continue;
+						}
+						const uint32_t cStart = csec.VirtualAddress;
+						const uint32_t cSize = csec.Misc.VirtualSize ? csec.Misc.VirtualSize : csec.SizeOfRawData;
+						if (cStart >= imageSize || cSize < 16)
+							continue;
+						const size_t cEnd = (std::min)(imageSize, static_cast<size_t>(cStart) + cSize);
+						for (size_t c = cStart; c + 7 <= cEnd; ++c) {
+							const uint8_t b0 = base[c];
+							const uint8_t b1 = base[c + 1];
+							const uint8_t b2 = base[c + 2];
+							if ((b0 == 0x48 || b0 == 0x4C) && b1 == 0x8D && (b2 & 0xC7) == 0x05) {
+								int32_t disp = 0;
+								std::memcpy(&disp, base + c + 3, 4);
+								const int64_t target = static_cast<int64_t>(c) + 7 + disp;
+								if (target == static_cast<int64_t>(anchorRva))
+									return static_cast<uint32_t>(c);
+							}
+						}
+					}
 				}
 			}
 			return 0;
 		};
 
-		uint32_t anchorRva = findAnchorRva("Open Wiki\0", 10);
-		if (anchorRva == 0)
-			anchorRva = findAnchorRva("Save Settings\0", 14);
-		if (anchorRva == 0)
-			return false;
-
-		uint32_t xrefRva = 0;
-		for (uint16_t s = 0; s < secCount && xrefRva == 0; ++s) {
-			const auto &sec = secFirst[s];
-			if ((sec.Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0)
-				continue;
-			const uint32_t vStart = sec.VirtualAddress;
-			const uint32_t vSize = sec.Misc.VirtualSize ? sec.Misc.VirtualSize : sec.SizeOfRawData;
-			if (vStart >= imageSize || vSize < 16)
-				continue;
-			const size_t vEnd = (std::min)(imageSize, static_cast<size_t>(vStart) + vSize);
-			for (size_t cur = vStart; cur + 7 <= vEnd; ++cur) {
-				const uint8_t b0 = base[cur];
-				const uint8_t b1 = base[cur + 1];
-				const uint8_t b2 = base[cur + 2];
-				if ((b0 == 0x48 || b0 == 0x4C) && b1 == 0x8D && (b2 & 0xC7) == 0x05) {
-					int32_t disp = 0;
-					std::memcpy(&disp, base + cur + 3, 4);
-					const int64_t target = static_cast<int64_t>(cur) + 7 + disp;
-					if (target == static_cast<int64_t>(anchorRva)) {
-						xrefRva = static_cast<uint32_t>(cur);
-						break;
-					}
-				}
-			}
-		}
+		uint32_t xrefRva = findAnchorXref("Open Wiki\0", 10);
+		if (xrefRva == 0)
+			xrefRva = findAnchorXref("Save Settings\0", 14);
 		if (xrefRva == 0)
 			return false;
 
@@ -579,14 +652,34 @@ public:
 		if (GetFileAttributesW(dictPath.c_str()) == INVALID_FILE_ATTRIBUTES)
 			return false;
 
-		if (!sDictionaryReady.load(std::memory_order_acquire)) {
-			if (!LoadDictionaryFromFile(dictPath))
-				return false;
+		bool dictAlreadyLoaded = false;
+		{
+			AcquireSRWLockShared(&sLock);
+			for (const auto &loaded : sLoadedDictPaths) {
+				if (_wcsicmp(loaded.c_str(), dictPath.c_str()) == 0) {
+					dictAlreadyLoaded = true;
+					break;
+				}
+			}
+			ReleaseSRWLockShared(&sLock);
 		}
+		if (!dictAlreadyLoaded) {
+			const bool merge = sDictionaryReady.load(std::memory_order_acquire);
+			if (!LoadDictionaryFromFile(dictPath, merge)) {
+				if (!merge)
+					return false;
+			} else {
+				AcquireSRWLockExclusive(&sLock);
+				sLoadedDictPaths.push_back(dictPath);
+				ReleaseSRWLockExclusive(&sLock);
+			}
+		}
+		if (!sDictionaryReady.load(std::memory_order_acquire))
+			return false;
 
 		const auto *base = reinterpret_cast<const uint8_t *>(mod);
 		const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(base);
-		if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0)
+		if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 0x10000)
 			return false;
 		const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS64 *>(base + dos->e_lfanew);
 		if (nt->Signature != IMAGE_NT_SIGNATURE ||
@@ -649,7 +742,7 @@ public:
 			MH_DisableHook(renderTarget);
 			MH_RemoveHook(calcTarget);
 			MH_RemoveHook(renderTarget);
-			sSlots[slotIdx] = {};
+			sSlots[slotIdx].mod = nullptr;
 			ReleaseSRWLockExclusive(&sHookLock);
 			return false;
 		}
@@ -666,6 +759,25 @@ public:
 	}
 
 private:
+	struct RawUnwindEntry
+	{
+		uint32_t begin;
+		uint32_t end;
+		bool chained;
+	};
+
+	struct FuncSpan
+	{
+		uint32_t begin;
+		uint32_t end;
+	};
+
+	struct FragPair
+	{
+		std::string_view source;
+		std::string_view replacement;
+	};
+
 	struct ImVec2Pod { float x; float y; };
 	struct ImVec4Pod { float x; float y; float z; float w; };
 
@@ -706,10 +818,12 @@ private:
 	inline static SRWLOCK sHookLock = SRWLOCK_INIT;
 	inline static std::atomic<bool> sDictionaryReady{ false };
 	inline static std::atomic<uint32_t> sHookedModuleCount{ 0 };
-	inline static std::deque<std::string> sArena;
-	inline static std::vector<std::deque<std::string>> sRetiredArenas;
+	inline static std::vector<std::unique_ptr<std::deque<std::string>>> sArenas;
+	inline static std::vector<std::unique_ptr<std::deque<std::string>>> sRetiredArenas;
 	inline static std::unordered_map<std::string_view, std::string_view> sExactMap;
 	inline static std::vector<PrefixRule> sPrefixRules;
+	inline static std::vector<FragPair> sFragments;
+	inline static std::vector<std::wstring> sLoadedDictPaths;
 	inline static HookSlot sSlots[kMaxSlots]{};
 
 	static char *NextTlsScratch() noexcept
@@ -723,29 +837,17 @@ private:
 
 	static bool AppendWithInlineFragments(std::string_view src, char *buf, size_t &written) noexcept
 	{
-		struct FragPair { std::string_view en; std::string_view zh; };
-		static constexpr FragPair kFrags[] = {
-			{ " average per frame", " 平均/帧" },
-			{ " per frame", " / 帧" },
-			{ " before the upscaler", " 超分前" },
-			{ " after the upscaler", " 超分后" },
-			{ ", edit cache on", "，跨帧缓存已开" },
-			{ " frames", " 帧" },
-			{ " rendered", " 实际渲染" },
-			{ " in parallel)", " 并行运行中）" },
-		};
-
 		size_t i = 0;
 		while (i < src.size()) {
 			bool matched = false;
-			for (const auto &fp : kFrags) {
-				if (i + fp.en.size() <= src.size() &&
-					src.compare(i, fp.en.size(), fp.en) == 0) {
-					if (written + fp.zh.size() >= kTlsScratchCapacity)
+			for (const auto &fp : sFragments) {
+				if (i + fp.source.size() <= src.size() &&
+					src.compare(i, fp.source.size(), fp.source) == 0) {
+					if (written + fp.replacement.size() >= kTlsScratchCapacity)
 						return false;
-					std::memcpy(buf + written, fp.zh.data(), fp.zh.size());
-					written += fp.zh.size();
-					i += fp.en.size();
+					std::memcpy(buf + written, fp.replacement.data(), fp.replacement.size());
+					written += fp.replacement.size();
+					i += fp.source.size();
 					matched = true;
 					break;
 				}
@@ -900,14 +1002,16 @@ private:
 					uint32_t cp = 0;
 					if (!ParseHex4(s, pos, cp))
 						return false;
-					if (cp >= 0xD800 && cp <= 0xDBFF && pos + 6 <= s.size() &&
-						s[pos] == '\\' && s[pos + 1] == 'u') {
+					if (cp >= 0xDC00 && cp <= 0xDFFF)
+						return false; // Unpaired low surrogate
+					if (cp >= 0xD800 && cp <= 0xDBFF) {
+						if (pos + 6 > s.size() || s[pos] != '\\' || s[pos + 1] != 'u')
+							return false; // Unpaired high surrogate
 						pos += 2;
 						uint32_t low = 0;
-						if (!ParseHex4(s, pos, low))
+						if (!ParseHex4(s, pos, low) || low < 0xDC00 || low > 0xDFFF)
 							return false;
-						if (low >= 0xDC00 && low <= 0xDFFF)
-							cp = 0x10000 + (((cp - 0xD800) << 10) | (low - 0xDC00));
+						cp = 0x10000 + (((cp - 0xD800) << 10) | (low - 0xDC00));
 					}
 					AppendUtf8Codepoint(cp, out);
 					break;

@@ -26,6 +26,7 @@
 #include "DX12Presentation.h"
 #include "ModRuntime/DX12CustomShaderDevice.h"
 #include "ModRuntime/DX12DerivedRootSignature.h"
+#include "ShaderTools/DX12DxilPsEpilogue.h"
 
 #include <Windows.h>
 #include <d3d12.h>
@@ -2177,6 +2178,7 @@ void DX12NativeOverlayShutdown()
 		Bunny::DX12CustomShaderPipelineCache::ClearAll();
 		Bunny::DX12IniParamsTexture::ClearAll();
 		DX12ClearDerivedRootSignatures();
+		DX12ClearDxilPsEpilogueCache();
 		DX12InGameTextOverlay::ClearAll();
 		Bunny::DX12PresentOverlayChannel::ClearAll();
 	}

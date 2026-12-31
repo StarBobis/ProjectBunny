@@ -4956,6 +4956,8 @@ DX12CallerPipelineEntry DX12ResolveCallerGraphicsPipelineFull(
 		stagesOk = setStage(s);
 
 	std::vector<uint8_t> epiloguePatchedPs;
+	const D3D12_SHADER_BYTECODE preEpiloguePs = desc.PS;
+	bool epilogueApplied = false;
 	if (stagesOk && !stageOverrides[4] && psEpilogueState &&
 		desc.PS.pShaderBytecode && desc.PS.BytecodeLength &&
 		Bunny::DX12CustomShaderCompile::IsDxilContainer(desc.PS.pShaderBytecode, desc.PS.BytecodeLength)) {
@@ -4967,6 +4969,7 @@ DX12CallerPipelineEntry DX12ResolveCallerGraphicsPipelineFull(
 				{ static_cast<const uint8_t *>(desc.PS.pShaderBytecode), desc.PS.BytecodeLength },
 				epPath, configuredIniParams, epiloguePatchedPs, epDiag)) {
 			desc.PS = { epiloguePatchedPs.data(), epiloguePatchedPs.size() };
+			epilogueApplied = true;
 		} else {
 			static volatile LONG epFailLogs = 0;
 			if (InterlockedIncrement(&epFailLogs) <= 8) {
@@ -5081,6 +5084,11 @@ DX12CallerPipelineEntry DX12ResolveCallerGraphicsPipelineFull(
 				resolvedEntry.hasSamplerTableOverride = augmented.hasSamplerTableOverride;
 				resolvedEntry.samplerOverrideMode = augmented.samplerOverrideMode;
 				resolvedEntry.sampler0IsComparison = augmented.sampler0IsComparison;
+			} else if (epilogueApplied && iniIsRootCbv) {
+				// Root signature could not accommodate Root CBV b0, space120 (e.g., 64-DWORD limit);
+				// fall back to original PS instead of sending a mismatched PS/RS pair to the driver.
+				desc.PS = preEpiloguePs;
+				epilogueApplied = false;
 			}
 		}
 		// Adapt a custom HLSL PS to the upstream stage's output register layout

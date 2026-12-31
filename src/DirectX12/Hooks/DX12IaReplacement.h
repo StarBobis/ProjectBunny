@@ -3657,7 +3657,7 @@ public:
 					commandList->SetPipelineState(runtimeState.BoundPipeline());
 				}
 			} else {
-				drawExecutor.ExecuteOriginalDraw(draw);
+				drawExecutor.ExecuteOriginalDraw(draw, !original.callerPipeline && !original.callerRootSignature);
 			}
 			if (originalDirectBatch) {
 				DX12ModRestoreOrderedDrawBatch(commandList, *originalDirectBatch);

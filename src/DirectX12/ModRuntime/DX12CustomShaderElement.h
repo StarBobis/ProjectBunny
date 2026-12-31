@@ -939,7 +939,8 @@ private:
 				return false;
 			out->psEpilogueFile = val;
 			out->hasPsEpilogue = true;
-			out->callerGraphics = true;
+			if (!out->inlineGraphics)
+				out->callerGraphics = true;
 			return true;
 		}
 		if (k.starts_with(L"write_mask[") && k.size() == 13 && k[12] == L']' &&

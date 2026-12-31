@@ -45,6 +45,8 @@ HRESULT CreatePipeline(const DX12StoredPso &source, DX12BinaryPipeline &result)
 			result.augmentedRootSignature.Reset();
 			result.iniParamsRootParam = UINT_MAX;
 			result.iniParamsTableSlot = -1;
+			result.iniParamsIsBuffer = false;
+			result.iniParamsIsRootCbv = false;
 			desc.pRootSignature = source.computeDesc.pRootSignature;
 			hr = DX12DeviceHooks::CreateComputePipelineStateOriginal(source.device, &desc, IID_PPV_ARGS(&result.pipeline));
 		}
@@ -94,6 +96,8 @@ HRESULT CreatePipeline(const DX12StoredPso &source, DX12BinaryPipeline &result)
 		result.augmentedRootSignature.Reset();
 		result.iniParamsRootParam = UINT_MAX;
 		result.iniParamsTableSlot = -1;
+		result.iniParamsIsBuffer = false;
+		result.iniParamsIsRootCbv = false;
 		desc.pRootSignature = source.graphicsDesc.pRootSignature;
 		hr = DX12CreateDerivedGraphicsPipeline(source, desc, result.pipeline.GetAddressOf());
 	}

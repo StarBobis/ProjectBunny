@@ -1231,9 +1231,10 @@ bool DX12PlanDxilIniParamsRootCbvRangeId(std::string_view listing, uint32_t &out
 	ScanDxilCbvEntries(listing, existingCbvs);
 	uint32_t nextRangeId = 0;
 	for (const auto &e : existingCbvs) {
-		if (e.space == kPbIniParamsRootCbvSpace && e.lowerBound == kPbIniParamsRootCbvReg && e.rangeSize == 1u) {
-			outCbvRangeId = e.rangeId;
-			return true;
+		if (e.space == kPbIniParamsRootCbvSpace && e.lowerBound <= kPbIniParamsRootCbvReg &&
+			(e.rangeSize == 0u || kPbIniParamsRootCbvReg - e.lowerBound < e.rangeSize)) {
+			// Refuse to hijack or collide with an existing CBV covering b0, space120.
+			return false;
 		}
 		if (e.rangeId >= nextRangeId)
 			nextRangeId = e.rangeId + 1u;
@@ -1313,12 +1314,15 @@ bool DX12InsertDxilIniParamsRootCbv(std::string &listing, int dxilMinor)
 	std::vector<DxilCbvMetadataEntry> existingCbvs;
 	ScanDxilCbvEntries(listing, existingCbvs);
 
-	const bool alreadyPresent = std::ranges::any_of(existingCbvs, [](const DxilCbvMetadataEntry &e) {
-		return e.space == kPbIniParamsRootCbvSpace && e.lowerBound == kPbIniParamsRootCbvReg && e.rangeSize == 1u;
+	const bool hasCollision = std::ranges::any_of(existingCbvs, [](const DxilCbvMetadataEntry &e) {
+		return e.space == kPbIniParamsRootCbvSpace && e.lowerBound <= kPbIniParamsRootCbvReg &&
+			(e.rangeSize == 0u || kPbIniParamsRootCbvReg - e.lowerBound < e.rangeSize);
 	});
+	if (hasCollision)
+		return false;
 
 	std::string appendedMeta;
-	if (!alreadyPresent) {
+	{
 		uint32_t cbvRangeId = 0;
 		for (const auto &e : existingCbvs) {
 			if (e.rangeId >= cbvRangeId)

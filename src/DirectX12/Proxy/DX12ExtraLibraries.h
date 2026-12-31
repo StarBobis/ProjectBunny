@@ -109,6 +109,7 @@ public:
 
 	static size_t LoadConfiguredLibraries()
 	{
+		AcquireSRWLockExclusive(&sLoadLock);
 		std::vector<std::wstring> pending;
 		{
 			AcquireSRWLockShared(&sLock);
@@ -121,7 +122,8 @@ public:
 
 		size_t newlyLoaded = 0;
 		for (const std::wstring &path : pending) {
-			if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+			const DWORD attrs = GetFileAttributesW(path.c_str());
+			if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
 				sFailedLoadCount.fetch_add(1, std::memory_order_relaxed);
 				continue;
 			}
@@ -134,13 +136,10 @@ public:
 					nullptr,
 					LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
 				if (!mod) {
-					const std::wstring dir = ExtractDirectory(path);
-					DLL_DIRECTORY_COOKIE cookie = nullptr;
-					if (!dir.empty())
-						cookie = AddDllDirectory(dir.c_str());
-					mod = LoadLibraryW(path.c_str());
-					if (!mod && cookie)
-						RemoveDllDirectory(cookie);
+					mod = LoadLibraryExW(
+						path.c_str(),
+						nullptr,
+						LOAD_WITH_ALTERED_SEARCH_PATH);
 				}
 			}
 
@@ -153,6 +152,7 @@ public:
 			DX12ImGuiI18n::TryInstallForLoadedModule(mod, path);
 			++newlyLoaded;
 		}
+		ReleaseSRWLockExclusive(&sLoadLock);
 		return newlyLoaded;
 	}
 
@@ -286,7 +286,7 @@ public:
 			return false;
 
 		const std::wstring lower = ToLowerAscii(fileName);
-		if (lower == L"d3d12.dll" || lower == L"zenlesszonezero.exe" || lower == L"unityplayer.dll")
+		if (lower == L"d3d12.dll" || lower == L"unityplayer.dll" || lower.ends_with(L".exe"))
 			return false;
 
 		auto matchPrefix = [&](const wchar_t *prefix, const char *label) -> bool {
@@ -311,7 +311,7 @@ public:
 
 		// Never match game-shipped runtime libraries (sl.interposer.dll, nvngx_dlss*.dll,
 		// amd_fidelityfx_*.dll, libxess*.dll, UnityPlayer.dll, GameAssembly.dll):
-		// Zenless Zone Zero creates its primary D3D12 device through sl.interposer.dll!
+		// games using Streamline create their primary D3D12 device through sl.interposer.dll!
 		return
 			matchPrefix(L"reshade", "reshade") ||
 			matchSuffix(L".addon64", "reshade_addon") ||
@@ -440,7 +440,7 @@ public:
 		if (caller == GetModuleHandleW(nullptr))
 			return true;
 		const std::wstring lower = ToLowerAscii(ExtractFileName(GetModulePathCanonical(caller)));
-		return lower == L"unityplayer.dll" || lower == L"zenlesszonezero.exe";
+		return lower == L"unityplayer.dll";
 	}
 
 	class MainDeviceCreateScope
@@ -491,11 +491,19 @@ private:
 	{
 		if (!mod)
 			return {};
-		wchar_t buf[MAX_PATH] = {};
-		const DWORD len = GetModuleFileNameW(mod, buf, ARRAYSIZE(buf));
-		if (len == 0 || len >= ARRAYSIZE(buf))
-			return {};
-		return CanonicalizePath(std::wstring(buf, len));
+		std::wstring buf(MAX_PATH, L'\0');
+		for (;;) {
+			const DWORD len = GetModuleFileNameW(mod, buf.data(), static_cast<DWORD>(buf.size()));
+			if (len == 0)
+				return {};
+			if (len < buf.size()) {
+				buf.resize(len);
+				return CanonicalizePath(buf);
+			}
+			if (buf.size() >= 32768)
+				return {};
+			buf.resize(buf.size() * 2);
+		}
 	}
 
 	static std::wstring CanonicalizePath(const std::wstring &raw)
@@ -511,10 +519,15 @@ private:
 			(cleaned.size() < 8 || _wcsnicmp(cleaned.c_str(), L"\\\\?\\UNC\\", 8) != 0)) {
 			cleaned.erase(0, 4);
 		}
-		wchar_t full[MAX_PATH] = {};
-		const DWORD len = GetFullPathNameW(cleaned.c_str(), ARRAYSIZE(full), full, nullptr);
-		if (len > 0 && len < ARRAYSIZE(full))
-			return std::wstring(full, len);
+		const DWORD needed = GetFullPathNameW(cleaned.c_str(), 0, nullptr, nullptr);
+		if (needed > 1 && needed <= 32768) {
+			std::wstring full(needed, L'\0');
+			const DWORD len = GetFullPathNameW(cleaned.c_str(), needed, full.data(), nullptr);
+			if (len > 0 && len < needed) {
+				full.resize(len);
+				return full;
+			}
+		}
 		return cleaned;
 	}
 
@@ -585,8 +598,10 @@ private:
 
 	static std::wstring ToLowerAscii(std::wstring s)
 	{
-		for (wchar_t &ch : s)
-			ch = static_cast<wchar_t>(std::towlower(ch));
+		for (wchar_t &ch : s) {
+			if (ch >= L'A' && ch <= L'Z')
+				ch = static_cast<wchar_t>(ch + (L'a' - L'A'));
+		}
 		return s;
 	}
 
@@ -619,6 +634,7 @@ private:
 	inline static std::atomic<bool> sPrimaryDeviceWrapped{ false };
 	inline static std::atomic<uint64_t> sBlockedSelfCount{ 0 };
 	inline static std::atomic<uint64_t> sFailedLoadCount{ 0 };
+	inline static SRWLOCK sLoadLock = SRWLOCK_INIT;
 	inline static SRWLOCK sLock = SRWLOCK_INIT;
 	inline static std::wstring sSelfModulePath;
 	inline static std::vector<std::wstring> sConfiguredPaths;

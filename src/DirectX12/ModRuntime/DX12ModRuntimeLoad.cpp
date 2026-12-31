@@ -21,6 +21,7 @@
 #include "DX12InheritedComputeViews.h"
 #include "DX12FrameBufferSnapshots.h"
 #include "DX12ShaderRegexCache.h"
+#include "ShaderTools/DX12DxilPsEpilogue.h"
 #include "Config/DX12ShaderDirectory.h"
 #include "Core/DX12RecordingVariants.h"
 #include "Presentation/DX12DeviceWindowHooks.h"
@@ -5770,6 +5771,7 @@ bool DX12ModRuntimeLoad(
 	}
 	DX12HuntApplyConfiguration(configuredHunting, bufferHashLifetime, verboseOverlay, tuneEnable, tuneStep,
 		markingMode, markingActions);
+	DX12ClearDxilPsEpilogueCache();
 	ClearPreSkinRuntimeState();
 	DX12ConfigureNativePaletteTracking(nativePaletteTracking &&
 		DX12StageGates::Enabled(DX12StageGates::Gate::ModPreskinProbe), gpuPaletteHistory);

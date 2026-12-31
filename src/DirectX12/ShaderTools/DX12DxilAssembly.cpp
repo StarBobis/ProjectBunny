@@ -214,7 +214,8 @@ bool IsSrvType(D3D_SHADER_INPUT_TYPE type)
 
 bool IsAllowedAddedIniParamsBinding(const D3D12_SHADER_INPUT_BIND_DESC &bind, int configuredIniParamsRegister)
 {
-	if (bind.Type == D3D_SIT_CBUFFER && bind.Space == 120u &&
+	if (configuredIniParamsRegister >= 0 &&
+		bind.Type == D3D_SIT_CBUFFER && bind.Space == 120u &&
 		bind.BindPoint == 0u && bind.BindCount == 1u) {
 		return true;
 	}

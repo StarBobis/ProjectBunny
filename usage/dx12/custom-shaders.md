@@ -45,6 +45,7 @@ draw = 3, 0
 | `so_decl` / `stream_output` / `so_stride` / `so_rasterized_stream` | 流输出语义声明（如 `0:TEXCOORD0.xyzw`）、最多 4 个槽位步长字节数（如 `so_stride = 32`）与光栅化流索引（`0`–`3` 或 `no_rasterized_stream`/`none` 禁用光栅化并自动清空 PS/RTV/DSV），配合 `so0`–`so3` 捕获顶点/几何阶段输出（必要时自动增强 `ALLOW_STREAM_OUTPUT` 根签名） |
 | `blend_factor[0]`–`blend_factor[3]` | 混合常数因子（支持有限浮点字面量及每绘制运行时表达式，如 `blend_factor[0] = $opacity`，对应 `OMSetBlendFactor`）；在游戏绘制、`scope = caller` 与 `scope = inline` 中生效并在返回后恢复原值，独立 Present 绘制不应用 |
 | `scope` | `caller`（沿用调用者 VS/输入布局/根签名）或 `inline`（在当前游戏命令列表上内联执行自定义全屏/合成或索引绘制，完整支持 `IniParams`、CBV/UAV、多 RTV+DSV、`stencil_ref`、`DrawIndexedInstanced` 与 `rasterizer_disable_scissor`，并自动恢复调用者状态） |
+| `ps_epilogue` | 指定 `PB_DXIL_EPILOGUE_V1` 格式的 `.dxilp` 文件路径，在 `scope = caller` 下向游戏原 SM6 DXIL 像素着色器尾部及中段无侵入嫁接代码（支持 `space = auto_unpremultiply\|direct`、`uses_iniparams_buffer`、`tex_sample_slot`、`tex_uv_st_override` 与 `tex_mask_override`），使用 Root CBV `b0, space120` 传递 `IniParams` 以零描述符堆拷贝兼容 >2048 槽 bindless 堆与原生 `BeginRenderPass` |
 | `defer` | 设为 `end_render_pass` 时将绘制延迟至当前渲染通道结束前刷出（兼容 `OMSetRenderTargets` 与原生 `BeginRenderPass`/`EndRenderPass` 通道） |
 | `root_const[0]`–`root_const[3]` | 为 `scope = inline` 着色器 `cbuffer : register(b0)` 传递最多 4 个运行时浮点根常量（同 `root_const0`–`root_const3`） |
 | `cache_on_iniparams` | 对自定义计算或独立 Present 烘焙通道启用基于 `IniParams` 与输入资源内容世代的结果缓存：填 `1`/`on`/`auto`/`all` 监视全部非零 `IniParams` 前缀，或填逗号/空格分隔的寄存器区间（如 `88-115`、`0-3, 88-115`）；命中且输入与派发/绘制签名未变化时跳过重复 GPU 烘焙 |
@@ -138,7 +139,7 @@ depth_enable = true
 drawindexed = from_caller
 ```
 
-像素着色器的资源寄存器须与继承的根签名相容。加载 `.hlsl` 时会自动匹配继承阶段的着色器模型（SM5/SM6）；当自定义 `.hlsl` 像素着色器的 `main(...)` 输入语义寄存器编号或分量掩码与上游阶段（VS/DS/GS）输出变体不一致时，运行时会自动生成并缓存适配上游输出签名的像素着色器包装变体（若上游不含所需语义或签名结构无法适配，再回退到原始字节码）。该调用沿用已经绑定的渲染目标。管线创建失败时跳过这条自定义绘制，后续绘制继续使用游戏原管线。
+像素着色器的资源寄存器须与继承的根签名相容。加载 `.hlsl` 时会自动匹配继承阶段的着色器模型（SM5/SM6）；当自定义 `.hlsl` 像素着色器的 `main(...)` 输入语义寄存器编号或分量掩码与上游阶段（VS/DS/GS）输出变体不一致时，运行时会自动生成并缓存适配上游输出签名的像素着色器包装变体（若上游不含所需语义或签名结构无法适配，再回退到原始字节码）。若只需在游戏原 SM6 DXIL 像素着色器上叠加颜色变换、UV `_ST` 条件覆写或遮罩通道切换而无需完整重写像素着色器，可直接使用 `ps_epilogue = xxx.dxilp`（`PB_DXIL_EPILOGUE_V1` 格式，支持 `auto_unpremultiply`/`direct`、`tex_sample_slot`、`tex_uv_st_override`、`tex_mask_override` 并通过 Root CBV `b0, space120` 读取 `IniParams`，F10 重载自动失效缓存；若目标着色器不兼容、`ini_params = -1` 或根签名已满，自动回退原像素着色器）。该调用沿用已经绑定的渲染目标。管线创建失败时跳过这条自定义绘制，后续绘制继续使用游戏原管线。
 
 `alpha_to_coverage` 取节内第一条非空设置。省略或设置值无效时，游戏绘制沿用调用者的设置，独立 Present 图形元素默认关闭该选项。在支持多重采样的颜色目标上，开启后 alpha 为 0 的片元会保留目标原色，alpha 为 1 的片元覆盖全部原本可写的采样。
 

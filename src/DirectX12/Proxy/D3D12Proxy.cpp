@@ -614,15 +614,21 @@ namespace
 	}
 
 	// Pre-Streamline main-thread bootstrap for [System] extra_libraries:
-	// UnityPlayer.dll loads d3d12.dll (index ~63) right before loading dxgi.dll
-	// and sl.interposer.dll -> sl.common.dll -> sl.dlss.dll (index ~67..82).
-	// Background WorkerThread initialization races against the main thread and
-	// often loads OptiScaler.dll AFTER sl.dlss.dll is already in memory.
-	// Redirecting UnityPlayer.dll / main-exe LoadLibrary* IAT slots in DllMain
-	// (zero allocations, zero Loader Lock calls) catches the very next main-thread
+	// Engine/app modules load d3d12.dll shortly before dxgi.dll and interposers
+	// (e.g. sl.interposer.dll -> sl.common.dll -> sl.dlss.dll). Background
+	// WorkerThread initialization can race against the main thread and load
+	// extra_libraries after interposers are already in memory. Redirecting
+	// main-exe / engine LoadLibrary* IAT slots in DllMain catches the very next
 	// LoadLibrary* call outside the Loader Lock and runs EnsureInitialized()
-	// synchronously BEFORE sl.interposer.dll & sl.dlss.dll ever load.
-	D3D12ImportRedirect gLoadLibBootstrapRedirects[32] = {};
+	// synchronously before downstream graphics middleware loads.
+	struct BootstrapImportRedirect
+	{
+		HMODULE module = nullptr;
+		void **slot = nullptr;
+		void *original = nullptr;
+		void *replacement = nullptr;
+	};
+	BootstrapImportRedirect gLoadLibBootstrapRedirects[32] = {};
 	size_t gLoadLibBootstrapCount = 0;
 	SRWLOCK gLoadLibBootstrapLock = SRWLOCK_INIT;
 	INIT_ONCE gLoadLibBootstrapOnce = INIT_ONCE_STATIC_INIT;
@@ -639,21 +645,36 @@ namespace
 
 	void RestoreEarlyLoadLibraryBootstrap()
 	{
+		BootstrapImportRedirect pending[ARRAYSIZE(gLoadLibBootstrapRedirects)] = {};
+		size_t count = 0;
 		AcquireSRWLockExclusive(&gLoadLibBootstrapLock);
-		for (size_t index = gLoadLibBootstrapCount; index != 0; --index) {
-			auto &entry = gLoadLibBootstrapRedirects[index - 1];
+		count = gLoadLibBootstrapCount;
+		for (size_t i = 0; i < count; ++i) {
+			pending[i] = gLoadLibBootstrapRedirects[i];
+			gLoadLibBootstrapRedirects[i] = {};
+		}
+		gLoadLibBootstrapCount = 0;
+		ReleaseSRWLockExclusive(&gLoadLibBootstrapLock);
+
+		for (size_t index = count; index != 0; --index) {
+			const auto &entry = pending[index - 1];
 			if (!entry.slot)
 				continue;
+			// Verify the target module is still mapped at entry.slot (avoids
+			// touching unmapped memory if a secondary module unloaded early).
+			HMODULE owner = nullptr;
+			if (entry.module && (!GetModuleHandleExW(
+					GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+					reinterpret_cast<LPCWSTR>(entry.slot), &owner) || owner != entry.module)) {
+				continue;
+			}
 			DWORD protection = 0;
 			if (VirtualProtect(entry.slot, sizeof(*entry.slot), PAGE_READWRITE, &protection)) {
 				InterlockedCompareExchangePointer(entry.slot, entry.original, entry.replacement);
 				DWORD ignored = 0;
 				VirtualProtect(entry.slot, sizeof(*entry.slot), protection, &ignored);
 			}
-			entry = {};
 		}
-		gLoadLibBootstrapCount = 0;
-		ReleaseSRWLockExclusive(&gLoadLibBootstrapLock);
 	}
 
 	BOOL CALLBACK ExecuteEarlyLoadLibraryBootstrapOnce(PINIT_ONCE, PVOID, PVOID*)
@@ -705,30 +726,43 @@ namespace
 			OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
 		if (file == INVALID_HANDLE_VALUE)
 			return false;
-		char buf[16384] = {};
-		DWORD bytesRead = 0;
-		const BOOL ok = ReadFile(file, buf, sizeof(buf) - 1, &bytesRead, nullptr);
-		CloseHandle(file);
-		if (!ok || bytesRead == 0)
-			return false;
-		buf[bytesRead] = '\0';
-		const char *start = buf;
-		if (bytesRead >= 3 &&
-			static_cast<unsigned char>(start[0]) == 0xEF &&
-			static_cast<unsigned char>(start[1]) == 0xBB &&
-			static_cast<unsigned char>(start[2]) == 0xBF) {
-			start += 3;
-		}
-		if (const char *section = find_ini_section_lite(start, "system")) {
-			char val[512] = {};
-			if (find_ini_setting_lite(section, "extra_libraries", val, sizeof(val))) {
-				for (const char *p = val; *p; ++p) {
-					if (*p != ' ' && *p != '\t' && *p != ';' && *p != '"')
-						return true;
+		LARGE_INTEGER fullSize{};
+		bool found = false;
+		constexpr LONGLONG kMaxLiteIniBytes = 4LL * 1024 * 1024;
+		if (GetFileSizeEx(file, &fullSize) && fullSize.QuadPart > 0 && fullSize.QuadPart <= kMaxLiteIniBytes) {
+			const DWORD fileSize = static_cast<DWORD>(fullSize.QuadPart);
+			char *buf = new (std::nothrow) char[static_cast<size_t>(fileSize) + 1];
+			if (buf) {
+				DWORD bytesRead = 0;
+				if (ReadFile(file, buf, fileSize, &bytesRead, nullptr) && bytesRead > 0) {
+					buf[bytesRead] = '\0';
+					const char *cursor = buf;
+					if (bytesRead >= 3 &&
+						static_cast<unsigned char>(cursor[0]) == 0xEF &&
+						static_cast<unsigned char>(cursor[1]) == 0xBB &&
+						static_cast<unsigned char>(cursor[2]) == 0xBF) {
+						cursor += 3;
+					}
+					while (const char *section = find_ini_section_lite(cursor, "system")) {
+						char val[1024] = {};
+						if (find_ini_setting_lite(section, "extra_libraries", val, sizeof(val))) {
+							for (const char *p = val; *p; ++p) {
+								if (*p != ' ' && *p != '\t' && *p != ';' && *p != '"') {
+									found = true;
+									break;
+								}
+							}
+							if (found)
+								break;
+						}
+						cursor = section;
+					}
 				}
+				delete [] buf;
 			}
 		}
-		return false;
+		CloseHandle(file);
+		return found;
 	}
 
 	bool IsLoaderImportDescriptorName(const char *dllName)
@@ -817,7 +851,7 @@ namespace
 					continue;
 				void *prev = InterlockedCompareExchangePointer(slot, replacement, current);
 				if (prev == current)
-					gLoadLibBootstrapRedirects[gLoadLibBootstrapCount++] = {slot, current, replacement};
+					gLoadLibBootstrapRedirects[gLoadLibBootstrapCount++] = {targetMod, slot, current, replacement};
 				DWORD ignored = 0;
 				VirtualProtect(slot, sizeof(*slot), protection, &ignored);
 			}
@@ -827,15 +861,24 @@ namespace
 	void RedirectEarlyLoadLibraryBootstrap()
 	{
 		HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+		HMODULE mainExe = GetModuleHandleW(nullptr);
+		HMODULE unityPlayer = GetModuleHandleW(L"UnityPlayer.dll");
 		if (kernel32) {
 			gOrigBootstrapLoadLibraryW = reinterpret_cast<FnLoadLibraryW>(GetProcAddress(kernel32, "LoadLibraryW"));
 			gOrigBootstrapLoadLibraryA = reinterpret_cast<FnLoadLibraryA>(GetProcAddress(kernel32, "LoadLibraryA"));
 			gOrigBootstrapLoadLibraryExW = reinterpret_cast<FnLoadLibraryExW>(GetProcAddress(kernel32, "LoadLibraryExW"));
 			gOrigBootstrapLoadLibraryExA = reinterpret_cast<FnLoadLibraryExA>(GetProcAddress(kernel32, "LoadLibraryExA"));
 		}
-		RedirectModuleLoadLibraryImports(GetModuleHandleW(nullptr));
-		if (HMODULE unityPlayer = GetModuleHandleW(L"UnityPlayer.dll"))
+		// Hold gLoadLibBootstrapLock while patching slots so concurrent game
+		// threads hitting an early slot wait until all redirects are recorded
+		// before RestoreEarlyLoadLibraryBootstrap snapshots the table.
+		// Lock order is strictly LoaderLock -> gLoadLibBootstrapLock; Restore
+		// releases gLoadLibBootstrapLock before touching loader-lock APIs.
+		AcquireSRWLockExclusive(&gLoadLibBootstrapLock);
+		RedirectModuleLoadLibraryImports(mainExe);
+		if (unityPlayer)
 			RedirectModuleLoadLibraryImports(unityPlayer);
+		ReleaseSRWLockExclusive(&gLoadLibBootstrapLock);
 	}
 }
 
@@ -890,17 +933,18 @@ BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID lpvReserved)
 		break;
 	}
 	case DLL_PROCESS_DETACH:
+		if (!lpvReserved && !DX12Runtime::NativePassthrough) {
+			RestoreEarlyLoadLibraryBootstrap();
+			RestoreMainD3D12Imports();
+		}
 		if (gD3D12ProxyRuntimeInitialized.load(std::memory_order_acquire)) {
 			// Avoid persist file I/O under the Windows loader lock when the
 			// process is terminating (lpvReserved != nullptr); normal exit
 			// flushes via atexit & periodic autosave, and explicit FreeLibrary
 			// flushes safely here.
 			if (!lpvReserved) {
-				if (!DX12Runtime::NativePassthrough) {
-					RestoreEarlyLoadLibraryBootstrap();
-					RestoreMainD3D12Imports();
+				if (!DX12Runtime::NativePassthrough)
 					DX12Wrapper::Shutdown();
-				}
 				D3D12ProxyRuntime::Shutdown();
 			} else {
 				gD3D12ProxyRuntimeInitialized.store(false, std::memory_order_release);

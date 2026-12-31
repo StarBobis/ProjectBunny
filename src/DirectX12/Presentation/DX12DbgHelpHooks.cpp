@@ -457,6 +457,13 @@ public:
 
 	static HMODULE WINAPI HookedLoadLibraryW(LPCWSTR name)
 	{
+		if (DX12ExtraLibraries::ShouldBypassSystemD3D12RedirectForCaller(_ReturnAddress())) {
+			DX12LoadLibraryRedirectSuppressScope suppress;
+			HMODULE module = DX12DbgHelpHookState::OrigLoadLibraryW(name);
+			if (module)
+				InstallSymbolModuleHooks(module, "LoadLibraryW");
+			return module;
+		}
 		HMODULE module = DX12DbgHelpHookState::OrigLoadLibraryW(name);
 		if (module)
 			InstallSymbolModuleHooks(module, "LoadLibraryW");
@@ -465,6 +472,13 @@ public:
 
 	static HMODULE WINAPI HookedLoadLibraryA(LPCSTR name)
 	{
+		if (DX12ExtraLibraries::ShouldBypassSystemD3D12RedirectForCaller(_ReturnAddress())) {
+			DX12LoadLibraryRedirectSuppressScope suppress;
+			HMODULE module = DX12DbgHelpHookState::OrigLoadLibraryA(name);
+			if (module)
+				InstallSymbolModuleHooks(module, "LoadLibraryA");
+			return module;
+		}
 		HMODULE module = DX12DbgHelpHookState::OrigLoadLibraryA(name);
 		if (module)
 			InstallSymbolModuleHooks(module, "LoadLibraryA");

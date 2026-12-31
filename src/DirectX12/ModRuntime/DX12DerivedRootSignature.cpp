@@ -60,6 +60,7 @@ struct PreUploadCommandSlot {
 	ComPtr<ID3D12CommandAllocator> allocator;
 	ComPtr<ID3D12GraphicsCommandList> list;
 	UINT64 fenceValue = 0;
+	std::vector<ComPtr<ID3D12Resource>> retainedResources;
 };
 
 struct PreUploadQueueContext {
@@ -67,10 +68,15 @@ struct PreUploadQueueContext {
 	D3D12_COMMAND_LIST_TYPE listType = D3D12_COMMAND_LIST_TYPE_DIRECT;
 	ComPtr<ID3D12Fence> fence;
 	UINT64 nextFenceValue = 1;
+	uint64_t generation = 0;
+	bool sentinelAttached = false;
 	std::vector<PreUploadCommandSlot> slots;
 };
 
 constexpr size_t kMaxCachedIniParamsTex1DSlotsPerDevice = 64;
+constexpr GUID kPreUploadQueueSentinelGuid{
+	0x8d41b362, 0x5c19, 0x4f0a, {0xa2, 0x7e, 0x91, 0x44, 0x3b, 0xc8, 0x10, 0x59}
+};
 
 std::mutex gDerivedRootMutex;
 std::map<AugmentedRootCacheKey, DX12AugmentedRootResult> gAugmentedRootCache;
@@ -78,8 +84,57 @@ std::map<ID3D12Device *, std::deque<IniParamsTex1DCacheSlot>> gDeviceIniParamsTe
 std::map<ID3D12Device *, std::unique_ptr<DX12UploadPageAllocator>> gDeviceIniParamsUploads;
 std::vector<PendingIniParamsTex1DCopy> gPendingIniParamsTex1DCopies;
 std::map<ID3D12CommandQueue *, PreUploadQueueContext> gPreUploadQueues;
+uint64_t gNextPreUploadQueueGen = 0;
 std::atomic<bool> gHasPendingIniParamsTex1DUploads{false};
 std::atomic<bool> gForceFailAugmentedRootBindForTest{false};
+std::atomic<bool> gDerivedRootAlive{true};
+
+struct DerivedRootLifetimeGuard {
+	~DerivedRootLifetimeGuard() noexcept { gDerivedRootAlive.store(false, std::memory_order_release); }
+};
+DerivedRootLifetimeGuard gDerivedRootLifetimeGuard;
+
+class PreUploadQueueSentinel final : public IUnknown {
+public:
+	PreUploadQueueSentinel(ID3D12CommandQueue *queue, uint64_t gen) noexcept
+		: mQueue(queue), mGeneration(gen) {}
+
+	~PreUploadQueueSentinel()
+	{
+		if (!mQueue || !gDerivedRootAlive.load(std::memory_order_acquire))
+			return;
+		std::lock_guard lock(gDerivedRootMutex);
+		const auto it = gPreUploadQueues.find(mQueue);
+		if (it != gPreUploadQueues.end() && it->second.generation == mGeneration)
+			gPreUploadQueues.erase(it);
+	}
+
+	HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **object) override
+	{
+		if (!object)
+			return E_POINTER;
+		*object = nullptr;
+		if (!IsEqualIID(iid, __uuidof(IUnknown)))
+			return E_NOINTERFACE;
+		*object = static_cast<IUnknown *>(this);
+		AddRef();
+		return S_OK;
+	}
+
+	ULONG STDMETHODCALLTYPE AddRef() override { return ++mRefs; }
+	ULONG STDMETHODCALLTYPE Release() override
+	{
+		const ULONG remaining = --mRefs;
+		if (!remaining)
+			delete this;
+		return remaining;
+	}
+
+private:
+	ID3D12CommandQueue *mQueue = nullptr;
+	uint64_t mGeneration = 0;
+	std::atomic<ULONG> mRefs{1};
+};
 
 DX12UploadPageAllocator &IniParamsUploadsForDeviceLocked(ID3D12Device *device)
 {
@@ -242,17 +297,20 @@ bool AcquireIniParamsTex1DResource(ID3D12Device *device, ID3D12GraphicsCommandLi
 	const D3D12_RESOURCE_STATES requiredReadMask = isComputeList ?
 		D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : kIniParamsReadState;
 
-	auto &cache = gDeviceIniParamsTex1DCache[device];
-	for (const auto &slot : cache) {
-		if (slot.width == paramSlotCount &&
-			slot.contentHash == contentHash &&
-			(slot.targetReadState & requiredReadMask) == requiredReadMask &&
-			slot.contentBytes.size() == paramBytes &&
-			std::memcmp(slot.contentBytes.data(), paramData, paramBytes) == 0 &&
-			slot.texture) {
-			DX12RetainRecordedPipelineObject(list, &state, slot.texture.Get());
-			outTexture = slot.texture.Get();
-			return true;
+	const bool deferPreSubmitCopy = !isComputeList;
+	if (deferPreSubmitCopy) {
+		auto &cache = gDeviceIniParamsTex1DCache[device];
+		for (const auto &slot : cache) {
+			if (slot.width == paramSlotCount &&
+				slot.contentHash == contentHash &&
+				slot.targetReadState == requiredReadMask &&
+				slot.contentBytes.size() == paramBytes &&
+				std::memcmp(slot.contentBytes.data(), paramData, paramBytes) == 0 &&
+				slot.texture) {
+				DX12RetainRecordedPipelineObject(list, &state, slot.texture.Get());
+				outTexture = slot.texture.Get();
+				return true;
+			}
 		}
 	}
 
@@ -270,10 +328,14 @@ bool AcquireIniParamsTex1DResource(ID3D12Device *device, ID3D12GraphicsCommandLi
 	defaultHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
 	defaultHeap.CreationNodeMask = defaultHeap.VisibleNodeMask = 1;
 
-	const bool deferPreSubmitCopy = state.inRenderPass;
+	// DIRECT lists (both inside and outside RenderPass) always initialize in COMMON
+	// and upload via pre-submit queue flush so parallel/reordered/discarded lists
+	// hitting the cache never observe an unuploaded COPY_DEST texture.
+	// COMPUTE lists record an inline list-owned upload so even unwrapped async
+	// compute queues execute with valid data and never leak unsubmitted entries
+	// into the shared device cache.
 	const D3D12_RESOURCE_STATES initialState = deferPreSubmitCopy ?
 		D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_COPY_DEST;
-
 	IniParamsTex1DCacheSlot newSlot;
 	if (FAILED(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &desc,
 			initialState, nullptr, IID_PPV_ARGS(&newSlot.texture))) || !newSlot.texture)
@@ -286,8 +348,7 @@ bool AcquireIniParamsTex1DResource(ID3D12Device *device, ID3D12GraphicsCommandLi
 	newSlot.contentHash = contentHash;
 	newSlot.contentBytes.resize(paramBytes);
 	std::memcpy(newSlot.contentBytes.data(), paramData, paramBytes);
-	newSlot.targetReadState = isComputeList ?
-		D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : kIniParamsReadState;
+	newSlot.targetReadState = requiredReadMask;
 
 	std::vector<uint8_t> paddedUpload;
 	const void *uploadSrc = paramData;
@@ -308,7 +369,23 @@ bool AcquireIniParamsTex1DResource(ID3D12Device *device, ID3D12GraphicsCommandLi
 	DX12RetainRecordedPipelineObject(list, &state, uploadBuf.Get());
 	DX12RetainRecordedPipelineObject(list, &state, newSlot.texture.Get());
 
-	if (!deferPreSubmitCopy) {
+	if (deferPreSubmitCopy) {
+		PendingIniParamsTex1DCopy pending{};
+		pending.device = device;
+		pending.dstTexture = newSlot.texture;
+		pending.footprint = newSlot.footprint;
+		pending.uploadBuf = uploadBuf;
+		pending.uploadOffset = uploadOffset;
+		pending.targetReadState = newSlot.targetReadState;
+		gPendingIniParamsTex1DCopies.push_back(std::move(pending));
+		gHasPendingIniParamsTex1DUploads.store(true, std::memory_order_release);
+
+		outTexture = newSlot.texture.Get();
+		auto &cache = gDeviceIniParamsTex1DCache[device];
+		if (cache.size() >= kMaxCachedIniParamsTex1DSlotsPerDevice)
+			cache.pop_front();
+		cache.push_back(std::move(newSlot));
+	} else {
 		D3D12_TEXTURE_COPY_LOCATION srcLoc{};
 		srcLoc.pResource = uploadBuf.Get();
 		srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
@@ -326,22 +403,8 @@ bool AcquireIniParamsTex1DResource(ID3D12Device *device, ID3D12GraphicsCommandLi
 		toRead.Transition = { newSlot.texture.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
 			D3D12_RESOURCE_STATE_COPY_DEST, newSlot.targetReadState };
 		list->ResourceBarrier(1, &toRead);
-	} else {
-		PendingIniParamsTex1DCopy pending{};
-		pending.device = device;
-		pending.dstTexture = newSlot.texture;
-		pending.footprint = newSlot.footprint;
-		pending.uploadBuf = uploadBuf;
-		pending.uploadOffset = uploadOffset;
-		pending.targetReadState = newSlot.targetReadState;
-		gPendingIniParamsTex1DCopies.push_back(std::move(pending));
-		gHasPendingIniParamsTex1DUploads.store(true, std::memory_order_release);
+		outTexture = newSlot.texture.Get();
 	}
-
-	outTexture = newSlot.texture.Get();
-	if (cache.size() >= kMaxCachedIniParamsTex1DSlotsPerDevice)
-		cache.pop_front();
-	cache.push_back(std::move(newSlot));
 	return true;
 }
 
@@ -924,22 +987,27 @@ void DX12ClearDerivedRootSignaturesForDevice(ID3D12Device *device)
 {
 	if (!device)
 		return;
+	auto *nativeDevice = static_cast<ID3D12Device *>(DX12Wrapper::Unwrap(device));
 	std::lock_guard lock(gDerivedRootMutex);
 	for (auto it = gAugmentedRootCache.begin(); it != gAugmentedRootCache.end(); ) {
-		if (it->first.device == device)
+		if (it->first.device == nativeDevice || it->first.device == device)
 			it = gAugmentedRootCache.erase(it);
 		else
 			++it;
 	}
+	gDeviceIniParamsTex1DCache.erase(nativeDevice);
 	gDeviceIniParamsTex1DCache.erase(device);
+	gDeviceIniParamsUploads.erase(nativeDevice);
 	gDeviceIniParamsUploads.erase(device);
 	gPendingIniParamsTex1DCopies.erase(
 		std::remove_if(gPendingIniParamsTex1DCopies.begin(), gPendingIniParamsTex1DCopies.end(),
-			[device](const PendingIniParamsTex1DCopy &item) { return item.device == device; }),
+			[nativeDevice, device](const PendingIniParamsTex1DCopy &item) {
+				return item.device == nativeDevice || item.device == device;
+			}),
 		gPendingIniParamsTex1DCopies.end());
 	gHasPendingIniParamsTex1DUploads.store(!gPendingIniParamsTex1DCopies.empty(), std::memory_order_release);
 	for (auto it = gPreUploadQueues.begin(); it != gPreUploadQueues.end(); ) {
-		if (it->second.device == device)
+		if (it->second.device == nativeDevice || it->second.device == device)
 			it = gPreUploadQueues.erase(it);
 		else
 			++it;
@@ -971,10 +1039,10 @@ void DX12FlushPendingIniParamsUploads(ID3D12CommandQueue *queue,
 	if (FAILED(queue->GetDevice(IID_PPV_ARGS(&queueDevice))) || !queueDevice)
 		return;
 
-	std::vector<PendingIniParamsTex1DCopy> readyCopies;
 	ComPtr<ID3D12GraphicsCommandList> submitList;
 	ComPtr<ID3D12Fence> signalFence;
 	UINT64 signalValue = 0;
+	uint64_t attachSentinelGen = 0;
 
 	{
 		std::lock_guard lock(gDerivedRootMutex);
@@ -983,18 +1051,15 @@ void DX12FlushPendingIniParamsUploads(ID3D12CommandQueue *queue,
 			return;
 		}
 
-		std::vector<PendingIniParamsTex1DCopy> remaining;
-		for (auto &item : gPendingIniParamsTex1DCopies) {
+		std::vector<size_t> readyIndices;
+		for (size_t i = 0; i < gPendingIniParamsTex1DCopies.size(); ++i) {
+			const auto &item = gPendingIniParamsTex1DCopies[i];
 			const bool stateCompatible = (qDesc.Type == D3D12_COMMAND_LIST_TYPE_DIRECT) ||
 				((item.targetReadState & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) == 0);
 			if (item.device == queueDevice.Get() && stateCompatible)
-				readyCopies.push_back(std::move(item));
-			else
-				remaining.push_back(std::move(item));
+				readyIndices.push_back(i);
 		}
-		gPendingIniParamsTex1DCopies = std::move(remaining);
-		gHasPendingIniParamsTex1DUploads.store(!gPendingIniParamsTex1DCopies.empty(), std::memory_order_release);
-		if (readyCopies.empty())
+		if (readyIndices.empty())
 			return;
 
 		auto &ctx = gPreUploadQueues[queue];
@@ -1002,14 +1067,20 @@ void DX12FlushPendingIniParamsUploads(ID3D12CommandQueue *queue,
 			ctx = {};
 			ctx.device = queueDevice.Get();
 			ctx.listType = qDesc.Type;
+			ctx.generation = ++gNextPreUploadQueueGen;
 			if (FAILED(queueDevice->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&ctx.fence))) || !ctx.fence)
 				return;
+		}
+		if (!ctx.sentinelAttached) {
+			ctx.sentinelAttached = true;
+			attachSentinelGen = ctx.generation;
 		}
 
 		const UINT64 completed = ctx.fence->GetCompletedValue();
 		PreUploadCommandSlot *chosen = nullptr;
 		for (auto &slot : ctx.slots) {
 			if (slot.fenceValue <= completed && slot.allocator && slot.list) {
+				slot.retainedResources.clear();
 				if (SUCCEEDED(slot.allocator->Reset()) && SUCCEEDED(slot.list->Reset(slot.allocator.Get(), nullptr))) {
 					chosen = &slot;
 					break;
@@ -1027,8 +1098,9 @@ void DX12FlushPendingIniParamsUploads(ID3D12CommandQueue *queue,
 		}
 
 		std::vector<D3D12_RESOURCE_BARRIER> barriers;
-		barriers.reserve(readyCopies.size());
-		for (const auto &c : readyCopies) {
+		barriers.reserve(readyIndices.size());
+		for (size_t idx : readyIndices) {
+			const auto &c = gPendingIniParamsTex1DCopies[idx];
 			D3D12_RESOURCE_BARRIER b{};
 			b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
 			b.Transition = { c.dstTexture.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
@@ -1037,7 +1109,8 @@ void DX12FlushPendingIniParamsUploads(ID3D12CommandQueue *queue,
 		}
 		chosen->list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
 
-		for (const auto &c : readyCopies) {
+		for (size_t idx : readyIndices) {
+			const auto &c = gPendingIniParamsTex1DCopies[idx];
 			D3D12_TEXTURE_COPY_LOCATION srcLoc{};
 			srcLoc.pResource = c.uploadBuf.Get();
 			srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
@@ -1052,7 +1125,8 @@ void DX12FlushPendingIniParamsUploads(ID3D12CommandQueue *queue,
 		}
 
 		barriers.clear();
-		for (const auto &c : readyCopies) {
+		for (size_t idx : readyIndices) {
+			const auto &c = gPendingIniParamsTex1DCopies[idx];
 			D3D12_RESOURCE_BARRIER b{};
 			b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
 			b.Transition = { c.dstTexture.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
@@ -1064,10 +1138,38 @@ void DX12FlushPendingIniParamsUploads(ID3D12CommandQueue *queue,
 		if (FAILED(chosen->list->Close()))
 			return;
 
+		// Commit removal only after the pre-upload list closed cleanly, and pin
+		// the upload/target resources on this command slot until the fence retires.
+		chosen->retainedResources.clear();
+		chosen->retainedResources.reserve(readyIndices.size() * 2);
+		std::vector<PendingIniParamsTex1DCopy> remaining;
+		remaining.reserve(gPendingIniParamsTex1DCopies.size() - readyIndices.size());
+		size_t readyCursor = 0;
+		for (size_t i = 0; i < gPendingIniParamsTex1DCopies.size(); ++i) {
+			if (readyCursor < readyIndices.size() && readyIndices[readyCursor] == i) {
+				++readyCursor;
+				auto &c = gPendingIniParamsTex1DCopies[i];
+				if (c.dstTexture)
+					chosen->retainedResources.push_back(std::move(c.dstTexture));
+				if (c.uploadBuf)
+					chosen->retainedResources.push_back(std::move(c.uploadBuf));
+			} else {
+				remaining.push_back(std::move(gPendingIniParamsTex1DCopies[i]));
+			}
+		}
+		gPendingIniParamsTex1DCopies = std::move(remaining);
+		gHasPendingIniParamsTex1DUploads.store(!gPendingIniParamsTex1DCopies.empty(), std::memory_order_release);
+
 		signalValue = ctx.nextFenceValue++;
 		chosen->fenceValue = signalValue;
 		submitList = chosen->list;
 		signalFence = ctx.fence;
+	}
+
+	if (attachSentinelGen != 0) {
+		ComPtr<PreUploadQueueSentinel> sentinel;
+		sentinel.Attach(new PreUploadQueueSentinel(queue, attachSentinelGen));
+		queue->SetPrivateDataInterface(kPreUploadQueueSentinelGuid, sentinel.Get());
 	}
 
 	ID3D12CommandList *rawList = DX12WrapperRuntimeUtils::UnwrapCommandList(submitList.Get());

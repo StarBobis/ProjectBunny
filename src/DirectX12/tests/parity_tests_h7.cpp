@@ -11875,6 +11875,57 @@ void TestH737DxilInsertDeclarationsBindingParity(ID3D12Device *device)
 				const auto pxRecovered = drawInRenderPass();
 				H7Require(pxRecovered[0] >= 62 && pxRecovered[0] <= 66 && pxRecovered[1] >= 189 && pxRecovered[1] <= 193 && pxRecovered[2] == 255,
 					"H7-37 Part 2a-RP recovers patched PSO after Bind failure clears");
+
+				// Discard first command list without submitting, then record a second command list hitting
+				// the same cached Texture1D IniParams value: must still upload pre-submit and render cleanly!
+				{
+					ctx.Reset();
+					const auto rtv = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+					const float clr[4] = { 0, 0, 0, 0 };
+					ctx.list->ClearRenderTargetView(rtv, clr, 0, nullptr);
+					ctx.list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+					const D3D12_VIEWPORT vp{ 0, 0, 4, 4, 0, 1 };
+					const D3D12_RECT sc{ 0, 0, 4, 4 };
+					ctx.list->RSSetViewports(1, &vp);
+					ctx.list->RSSetScissorRects(1, &sc);
+					ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+					ctx.list->SetGraphicsRootSignature(emptyRoot.Get());
+					ctx.list->SetPipelineState(psPso.Get());
+					// Fresh IniParams value via reload so cache misses on the discarded list
+					WriteH7TextFile(iniPath,
+						"[Constants]\n"
+						"x0 = 0.75\n"
+						"y0 = 0.25\n"
+						"z0 = 0.50\n"
+						"w0 = 1.0\n"
+						"[ShaderRegexH737PsTex1DRp]\n"
+						"shader_model = ps_6_0\n"
+						"[ShaderRegexH737PsTex1DRp.Pattern]\n"
+						"call void @dx\\.op\\.storeOutput\\.f32\\(i32 5, i32 0, i32 0, i8 0, float 1\\.000000e\\+00\\)[^\\n]*\\n"
+						"[ \\t]*call void @dx\\.op\\.storeOutput\\.f32\\(i32 5, i32 0, i32 0, i8 1, float 0\\.000000e\\+00\\)[^\\n]*\\n"
+						"[ \\t]*call void @dx\\.op\\.storeOutput\\.f32\\(i32 5, i32 0, i32 0, i8 2, float 0\\.000000e\\+00\\)[^\\n]*\n"
+						"[ShaderRegexH737PsTex1DRp.Pattern.Replace]\n"
+						"%h37rp = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 0, i32 ${iniparams_id}, i32 120, i1 false)\\n"
+						"%r37rp = call %dx.types.ResRet.f32 @dx.op.textureLoad.f32(i32 66, %dx.types.Handle %h37rp, i32 0, i32 0, i32 undef, i32 undef, i32 undef, i32 undef, i32 undef)\\n"
+						"%c0 = extractvalue %dx.types.ResRet.f32 %r37rp, 0\\n"
+						"%c1 = extractvalue %dx.types.ResRet.f32 %r37rp, 1\\n"
+						"%c2 = extractvalue %dx.types.ResRet.f32 %r37rp, 2\\n"
+						"call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 0, float %c0)\\n"
+						"call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 1, float %c1)\\n"
+						"call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 2, float %c2)\n"
+						"[ShaderRegexH737PsTex1DRp.InsertDeclarations]\n"
+						"dcl_resource_texture1d (float,float,float,float) t120\n");
+					LoadH7Ini(iniPath, "H7-37 Part 2a-RP discard-CL fresh Texture1D value");
+					ctx.list->SetPipelineState(psPso.Get());
+					ctx.list->DrawInstanced(3, 1, 0, 0);
+					// Deliberately close & reset without executing!
+					H7CheckHr(ctx.list->Close(), "H7-37 close discarded list");
+					const auto pxAfterDiscard = drawInRenderPass();
+					H7Require(pxAfterDiscard[0] >= 189 && pxAfterDiscard[0] <= 193 &&
+						pxAfterDiscard[1] >= 62 && pxAfterDiscard[1] <= 66 &&
+						pxAfterDiscard[2] >= 126 && pxAfterDiscard[2] <= 130,
+						"H7-37 Part 2a-RP discarded CL does not leave cached Texture1D unuploaded -> (191,64,128,255)");
+				}
 			}
 		}
 
@@ -12055,7 +12106,7 @@ void TestH737DxilInsertDeclarationsBindingParity(ID3D12Device *device)
 				pxUntinted[3] >= 126 && pxUntinted[3] <= 129,
 				"H7-37 Part 2a-EP caller ps_epilogue isolates derived PSO by IB without polluting native PSO");
 
-			// 2a-EP-Bindless: Reproduces ZZZ's >2048-slot bindless SRV table bound near the end of a large
+			// 2a-EP-Bindless: Reproduces a >2048-slot bindless SRV table bound near the end of a large
 			// CBV_SRV_UAV heap (16384-descriptor range bound at baseIndex = 12000 -> end > 2048 and
 			// baseIndex + rangeCount > capacity), combined with BOTH `ps-t0 = ResourceCustomCrest`
 			// (ModDrawSrvLegacy descriptor_mirror) AND `ps_epilogue` (Root CBV b0, space120) inside a
@@ -12269,8 +12320,7 @@ void TestH737DxilInsertDeclarationsBindingParity(ID3D12Device *device)
 
 				// 2a-EP-RetailIldnAndSymbolDedup: Verify retail DXIL containers containing an ILDN debug-name
 				// part and attribute-group declarations (`declare float @dx.op.binary.f32(...) #0`) splice
-				// cleanly with .dxilp epilogues declaring `nounwind readnone` prototypes (plus validate any
-				// locally-dumped ZZZ retail shaders against pb_epilogue_43c3d6f9.dxilp).
+				// cleanly with .dxilp epilogues declaring `nounwind readnone` prototypes.
 				{
 					const char *retailLikePsHlsl =
 						"Texture2D<float4> gTex0 : register(t0);\n"
@@ -12280,7 +12330,7 @@ void TestH737DxilInsertDeclarationsBindingParity(ID3D12Device *device)
 						"  return float4(s.rgb * s.a, s.a);\n"
 						"}\n";
 					// Compile with -Zs so DXC emits an ILDN (shader debug name) part and #0/#1/#2 attribute groups,
-					// matching retail Unity/ZZZ DXIL containers!
+					// matching retail DXIL containers.
 					ComPtr<IDxcUtils> dxcUtils;
 					ComPtr<IDxcCompiler3> dxcComp;
 					const auto dxcFactory = DX12DxilToolFactory();
@@ -12562,7 +12612,7 @@ void TestH737DxilInsertDeclarationsBindingParity(ID3D12Device *device)
 								return px;
 							};
 
-							// Case 1 (y55 = 1 monochrome STIGMATA + green tint): uses vanilla cbSt (texel 0: R=0.80), R-channel mask=0.80,
+							// Case 1 (y55 = 1 monochrome tint): uses vanilla cbSt (texel 0: R=0.80), R-channel mask=0.80,
 							// green tint (0.10, 0.90, 0.20) * mask(0.80) = (0.08, 0.72, 0.16, 0.80) -> ~(20, 184, 41, 204)
 							const auto pxMonoGreen = drawStarMode(
 								"x54 = 0.10\ny54 = 0.90\nz54 = 0.20\nx55 = 1\ny55 = 1\n");
@@ -12576,8 +12626,8 @@ void TestH737DxilInsertDeclarationsBindingParity(ID3D12Device *device)
 								pxMonoGreen[3] >= 200 && pxMonoGreen[3] <= 208,
 								"H7-37 MidShader+Epilogue y55=1 monochrome mode preserves R-channel mask and dyes green");
 
-							// Case 2 (y55 = 2 full-color AUGUSTA at texel 0 where R=0.80 but Alpha=0.0):
-							// tex_mask_override switches mask to Alpha=0.0 -> output MUST be (0,0,0,0), NOT glowing blue/green box!
+							// Case 2 (y55 = 2 full-color mode at texel 0 where R=0.80 but Alpha=0.0):
+							// tex_mask_override switches mask to Alpha=0.0 -> output MUST be (0,0,0,0), NOT glowing box!
 							const auto pxArtCutout = drawStarMode(
 								"x54 = 0.10\ny54 = 0.90\nz54 = 0.20\nx55 = 1\ny55 = 2\nz55 = 1.0\n"
 								"x76 = 0.0\ny76 = 1.0\nz76 = 0.25\nw76 = 0.0\n");
@@ -12588,8 +12638,8 @@ void TestH737DxilInsertDeclarationsBindingParity(ID3D12Device *device)
 							H7Require(pxArtCutout[0] <= 1 && pxArtCutout[1] <= 1 && pxArtCutout[2] <= 1 && pxArtCutout[3] <= 1,
 								"H7-37 MidShader+Epilogue y55=2 full-color mode uses Alpha=0 cutout instead of R=0.80 background rectangle");
 
-							// Case 3 (y55 = 2 full-color AUGUSTA with IniParams[76] UV remapping to texel 1: RGB=(0.90,0.70,0.30), A=0.50):
-							// Output MUST be full-color crimson/gold * z55(1.0) * A(0.50) = (0.45, 0.35, 0.15, 0.50) -> ~(115, 89, 38, 128)!
+							// Case 3 (y55 = 2 full-color mode with IniParams[76] UV remapping to texel 1: RGB=(0.90,0.70,0.30), A=0.50):
+							// Output MUST be full-color * z55(1.0) * A(0.50) = (0.45, 0.35, 0.15, 0.50) -> ~(115, 89, 38, 128)!
 							const auto pxArtCrest = drawStarMode(
 								"x54 = 0.10\ny54 = 0.90\nz54 = 0.20\nx55 = 1\ny55 = 2\nz55 = 1.0\n"
 								"x76 = 0.0\ny76 = 1.0\nz76 = 0.75\nw76 = 0.0\n");
@@ -12602,6 +12652,66 @@ void TestH737DxilInsertDeclarationsBindingParity(ID3D12Device *device)
 								pxArtCrest[2] >= 35 && pxArtCrest[2] <= 42 &&
 								pxArtCrest[3] >= 125 && pxArtCrest[3] <= 131,
 								"H7-37 MidShader+Epilogue y55=2 full-color mode remaps UV via IniParams[76] and outputs true RGBA crest");
+						}
+
+						// 2a-EP-AuditEdgeCases: non-dyadic decimal cond_val (0.1 / -0.3), ini_params=-1 rejection,
+						// game-owned b0,space120 collision rejection, out-of-range CBV slot & invalid float rejection.
+						{
+							const auto starPsSm60 = compileDxil(starPsHlsl, L"ps_star_audit.hlsl", "ps_6_0");
+							const std::span<const uint8_t> starSpan(
+								static_cast<const uint8_t *>(starPsSm60.data), starPsSm60.size);
+
+							DX12ParsedPsEpilogue parsedNonDyadic{};
+							std::string diag;
+							H7Require(DX12ParseDxilPsEpilogue(
+								"; PB_DXIL_EPILOGUE_V1\n"
+								"uses_iniparams_buffer = 1\n"
+								"tex_uv_st_override = slot=3, cond_slot=55, cond_comp=1, cond_op=ogt, cond_val=0.1, uv_slot=76\n"
+								"tex_mask_override = slot=3, cond_slot=55, cond_comp=1, cond_op=ogt, cond_val=-0.3, src_comp=3\n"
+								"[Body]\n", parsedNonDyadic, diag),
+								"H7-37 audit: non-dyadic decimals (0.1, -0.3) parse cleanly into IEEE-754 hex float literals");
+							const auto nonDyadicBlob = DX12ApplyDxilPsEpilogueFromSpec(starSpan, parsedNonDyadic, 120, diag);
+							if (!nonDyadicBlob)
+								std::fprintf(stderr, "H7-37 audit non-dyadic failed: %s\n", diag.c_str());
+							H7Require(nonDyadicBlob && nonDyadicBlob->GetBufferSize() > 0,
+								"H7-37 audit: non-dyadic decimal cond_val (0.1, -0.3) assembles & validates in DXC LLVM 3.7");
+
+							// ini_params = -1 must cleanly reject epilogues requiring IniParams.
+							diag.clear();
+							const auto disabledIniBlob = DX12ApplyDxilPsEpilogueFromSpec(starSpan, parsedNonDyadic, -1, diag);
+							H7Require(!disabledIniBlob && diag.find("ini_params = -1") != std::string::npos,
+								"H7-37 audit: ini_params=-1 cleanly rejects ps_epilogue requiring IniParams");
+
+							// Invalid cond_val (IR injection attempt) and out-of-range CBV slot >= 512 must be rejected.
+							DX12ParsedPsEpilogue badSpec{};
+							H7Require(!DX12ParseDxilPsEpilogue(
+								"; PB_DXIL_EPILOGUE_V1\n"
+								"tex_uv_st_override = slot=3, cond_slot=55, cond_comp=1, cond_op=ogt, cond_val=bogus_ir, uv_slot=76\n"
+								"[Body]\n", badSpec, diag),
+								"H7-37 audit: rejects non-numeric cond_val in tex_uv_st_override");
+							H7Require(!DX12ParseDxilPsEpilogue(
+								"; PB_DXIL_EPILOGUE_V1\n"
+								"tex_uv_st_override = slot=3, cond_slot=512, cond_comp=1, cond_op=ogt, cond_val=1.0, uv_slot=76\n"
+								"[Body]\n", badSpec, diag),
+								"H7-37 audit: rejects out-of-bounds cond_slot >= 512");
+
+							// Game shader already binding b0, space120 must be rejected instead of hijacked.
+							const char *gameSpace120PsHlsl =
+								"cbuffer GameOwn : register(b0, space120) { float4 gameTint; };\n"
+								"float4 main() : SV_Target { return gameTint; }\n";
+							const auto space120Code = compileDxil(gameSpace120PsHlsl, L"ps_space120.hlsl", "ps_6_0");
+							DX12ParsedPsEpilogue simpleIniEp{};
+							H7Require(DX12ParseDxilPsEpilogue(
+								"; PB_DXIL_EPILOGUE_V1\n"
+								"uses_iniparams_buffer = 1\n"
+								"[Body]\n", simpleIniEp, diag),
+								"H7-37 audit: parse simple IniParams epilogue");
+							const auto collisionBlob = DX12ApplyDxilPsEpilogueFromSpec(
+								{ static_cast<const uint8_t *>(space120Code.data), space120Code.size },
+								simpleIniEp, 120, diag);
+							H7Require(!collisionBlob,
+								"H7-37 audit: refuses to hijack game shader's own CBV at b0, space120");
+							DX12ClearDxilPsEpilogueCache();
 						}
 					}
 				}
@@ -14690,12 +14800,20 @@ void TestH745LoadLibraryRedirectParity()
 			std::strcmp(label, "reshade_addon") == 0,
 			"H7-45 classifies .addon64 as known graphics middleware");
 		H7Require(!DX12ExtraLibraries::IsKnownExternalGraphicsMiddlewareName(L"UnityPlayer.dll") &&
+			!DX12ExtraLibraries::IsKnownExternalGraphicsMiddlewareName(L"AnyGame.exe") &&
 			!DX12ExtraLibraries::IsKnownExternalGraphicsMiddlewareName(L"d3d12.dll") &&
 			!DX12ExtraLibraries::IsKnownExternalGraphicsMiddlewareName(L"sl.interposer.dll") &&
 			!DX12ExtraLibraries::IsKnownExternalGraphicsMiddlewareName(L"nvngx_dlss.dll") &&
 			!DX12ExtraLibraries::IsKnownExternalGraphicsMiddlewareName(L"amd_fidelityfx_loader_dx12.dll") &&
 			!DX12ExtraLibraries::IsKnownExternalGraphicsMiddlewareName(L"libxess.dll"),
-			"H7-45 never classifies game-shipped DLLs (UnityPlayer/Streamline/NGX/FFX/XeSS) as external middleware");
+			"H7-45 never classifies game executables or game-shipped DLLs (UnityPlayer/Streamline/NGX/FFX/XeSS) as external middleware");
+
+		// Passing a directory in extra_libraries must fail cleanly without loading it.
+		const uint64_t failBeforeDir = DX12ExtraLibraries::FailedLoadCount();
+		DX12ExtraLibraries::ConfigureList(L"\"" + extDir.wstring() + L"\"", selfFake);
+		H7Require(DX12ExtraLibraries::LoadConfiguredLibraries() == 0 &&
+			DX12ExtraLibraries::FailedLoadCount() == failBeforeDir + 1,
+			"H7-45 LoadConfiguredLibraries cleanly rejects directory paths");
 
 		H7Require(!DX12ExtraLibraries::IsPrivateHelperDeviceModuleName(L"ReShade64.dll") &&
 			!DX12ExtraLibraries::IsPrivateHelperDeviceModuleName(L"OptiScaler.dll") &&
@@ -14730,7 +14848,7 @@ void TestH745LoadLibraryRedirectParity()
 			!DX12ExtraLibraries::BypassForeignPrivateDevices(),
 			"H7-45 [System] coexistence flags applied");
 
-		// 5. DX12ImGuiI18n UTF-8 JSON parser, exact/trimmed/prefix-suffix translation & .pdata resolver
+		// 5. DX12ImGuiI18n UTF-8 JSON parser, exact/trimmed/prefix-suffix/fragments translation, merge & .pdata resolver
 		const char *sampleJson =
 			"{\n"
 			"  \"locale\": \"zh-CN\",\n"
@@ -14741,12 +14859,15 @@ void TestH745LoadLibraryRedirectParity()
 			"    \"(model running, edit hidden)\": \"\\uff08\\u6a21\\u578b\\u8fd0\\u884c\\u4e2d\\uff09\"\n"
 			"  },\n"
 			"  \"prefixRules\": [\n"
-			"    { \"prefix\": \"Frame time: \", \"replace\": \"\\u5e27\\u8017\\u65f6: \" },\n"
+			"    { \"prefix\": \"Frame time: \", \"replace\": \"\\u5e27\\u8017\\u65f6: \", \"priority\": 1 },\n"
 			"    { \"prefix\": \"OptiScaler - \", \"replace\": \"OptiScaler \\u00b7 \", \"suffix\": \" for menu\", \"replace_suffix\": \" \\u952e\\u547c\\u51fa\\u83dc\\u5355\" }\n"
-			"  ]\n"
+			"  ],\n"
+			"  \"fragments\": {\n"
+			"    \" per frame\": \" / \\u5e27\"\n"
+			"  }\n"
 			"}\n";
 		H7Require(DX12ImGuiI18n::LoadDictionaryFromJsonUtf8(sampleJson),
-			"H7-45 DX12ImGuiI18n parses UTF-8 JSON dictionary");
+			"H7-45 DX12ImGuiI18n parses UTF-8 JSON dictionary with fragments and unknown rule metadata");
 
 		const char *trB = nullptr;
 		const char *trE = nullptr;
@@ -14761,11 +14882,24 @@ void TestH745LoadLibraryRedirectParity()
 		H7Require(DX12ImGuiI18n::TranslateSpan("Frame time: 5.99 ms / 167.0 fps", nullptr, trB, trE) &&
 			std::string_view(trB, static_cast<size_t>(trE - trB)).find("5.99 ms / 167.0 fps") != std::string_view::npos,
 			"H7-45 DX12ImGuiI18n translates dynamic prefix 'Frame time: ...'");
+		H7Require(DX12ImGuiI18n::TranslateSpan("Frame time: 2.0 ms per frame", nullptr, trB, trE) &&
+			std::string_view(trB, static_cast<size_t>(trE - trB)).find(" / \xE5\xB8\xA7") != std::string_view::npos,
+			"H7-45 DX12ImGuiI18n applies data-driven JSON inline fragments");
 		H7Require(DX12ImGuiI18n::TranslateSpan("OptiScaler - INS for menu", nullptr, trB, trE) &&
 			std::string_view(trB, static_cast<size_t>(trE - trB)).find("INS") != std::string_view::npos,
 			"H7-45 DX12ImGuiI18n translates prefix+suffix rule 'OptiScaler - INS for menu'");
 		H7Require(!DX12ImGuiI18n::TranslateSpan("167.0", nullptr, trB, trE),
 			"H7-45 DX12ImGuiI18n skips numeric-only strings");
+
+		// Multi-module dictionary merge preserves prior keys while adding new entries,
+		// and malformed unpaired UTF-16 surrogates are cleanly rejected.
+		const char *secondDictJson = "{\"exact\":{\"Sharpness\":\"\\u9510\\u5316\"}}";
+		H7Require(DX12ImGuiI18n::LoadDictionaryFromJsonUtf8(secondDictJson, true) &&
+			DX12ImGuiI18n::TranslateSpan("Upscaling", nullptr, trB, trE) &&
+			DX12ImGuiI18n::TranslateSpan("Sharpness", nullptr, trB, trE),
+			"H7-45 DX12ImGuiI18n merge mode combines dictionaries across multiple extra_libraries");
+		H7Require(!DX12ImGuiI18n::LoadDictionaryFromJsonUtf8("{\"exact\":{\"Bad\":\"\\uD800\\u0041\"}}", true),
+			"H7-45 DX12ImGuiI18n rejects unpaired UTF-16 high surrogate escape");
 
 		HMODULE sysVerMod = LoadLibraryExW(srcPe.c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
 		if (sysVerMod) {
@@ -14778,25 +14912,87 @@ void TestH745LoadLibraryRedirectParity()
 			FreeLibrary(sysVerMod);
 		}
 
-		// Also verify against local OptiScaler.dll mapped image if cached on dev machine
-		wchar_t localAppData[MAX_PATH] = {};
-		if (GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, ARRAYSIZE(localAppData)) > 0) {
-			const std::filesystem::path optiPath = std::filesystem::path(localAppData) /
-				L"DX12ModManager" / L"extensions" / L"packages" / L"optiscaler-dlss5" / L"OptiScaler.dll";
-			if (std::filesystem::exists(optiPath)) {
-				HMODULE optiMapped = LoadLibraryExW(optiPath.c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
-				if (optiMapped) {
-					const auto *oBase = reinterpret_cast<const uint8_t *>(optiMapped);
-					const auto *oDos = reinterpret_cast<const IMAGE_DOS_HEADER *>(oBase);
-					const auto *oNt = reinterpret_cast<const IMAGE_NT_HEADERS64 *>(oBase + oDos->e_lfanew);
-					DX12ImGuiI18n::ResolvedTargets oTargets{};
-					H7Require(DX12ImGuiI18n::ResolveMappedModuleTargets(oBase, oNt->OptionalHeader.SizeOfImage, oTargets) &&
-						oTargets.calcTextSizeARva != 0 && oTargets.renderTextRva != 0,
-						"H7-45 DX12ImGuiI18n resolves ImFont::CalcTextSizeA and ImFont::RenderText in mapped OptiScaler.dll");
-					FreeLibrary(optiMapped);
-				}
-			}
+		// Deterministic synthetic x64 PE image with .text/.rdata/.pdata verifying call-graph
+		// intersection resolves ImFont::CalcTextSizeA & ImFont::RenderText on every machine.
+		{
+			std::vector<uint8_t> pe(0x5000, 0);
+			auto *dos = reinterpret_cast<IMAGE_DOS_HEADER *>(pe.data());
+			dos->e_magic = IMAGE_DOS_SIGNATURE;
+			dos->e_lfanew = 0x80;
+			auto *nt = reinterpret_cast<IMAGE_NT_HEADERS64 *>(pe.data() + 0x80);
+			nt->Signature = IMAGE_NT_SIGNATURE;
+			nt->FileHeader.Machine = IMAGE_FILE_MACHINE_AMD64;
+			nt->FileHeader.NumberOfSections = 3;
+			nt->FileHeader.SizeOfOptionalHeader = sizeof(IMAGE_OPTIONAL_HEADER64);
+			nt->OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR64_MAGIC;
+			nt->OptionalHeader.SizeOfImage = static_cast<DWORD>(pe.size());
+			nt->OptionalHeader.NumberOfRvaAndSizes = IMAGE_NUMBEROF_DIRECTORY_ENTRIES;
+			nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].VirtualAddress = 0x4000;
+			nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].Size = 7 * 12;
+
+			auto *secs = IMAGE_FIRST_SECTION(nt);
+			std::memcpy(secs[0].Name, ".text", 5);
+			secs[0].VirtualAddress = 0x1000;
+			secs[0].Misc.VirtualSize = 0x2000;
+			secs[0].Characteristics = IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ;
+			std::memcpy(secs[1].Name, ".rdata", 6);
+			secs[1].VirtualAddress = 0x3000;
+			secs[1].Misc.VirtualSize = 0x1000;
+			secs[1].Characteristics = IMAGE_SCN_MEM_READ;
+			std::memcpy(secs[2].Name, ".pdata", 6);
+			secs[2].VirtualAddress = 0x4000;
+			secs[2].Misc.VirtualSize = 0x1000;
+			secs[2].Characteristics = IMAGE_SCN_MEM_READ;
+
+			// Place substring false-positive before the true null-delimited anchor string.
+			std::memcpy(pe.data() + 0x3010, "DoNotSave Settings\0", 19);
+			const uint32_t anchorRva = 0x3040;
+			std::memcpy(pe.data() + anchorRva, "Save Settings\0", 14);
+
+			auto emitCall = [&](uint32_t atRva, uint32_t targetRva) {
+				pe[atRva] = 0xE8;
+				const int32_t disp = static_cast<int32_t>(static_cast<int64_t>(targetRva) - (static_cast<int64_t>(atRva) + 5));
+				std::memcpy(pe.data() + atRva + 1, &disp, 4);
+			};
+
+			// Functions: caller(0x1000..0x1060), ButtonEx(0x1100..0x1200), helperA(0x1200..0x1280),
+			// helperB(0x1280..0x1300), RenderTextClippedEx(0x1300..0x1500),
+			// CalcTextSizeA(0x1600..0x1800, len=0x200=512), RenderText(0x1900..0x1D00, len=0x400=1024).
+			const uint32_t leaRva = 0x1008;
+			pe[leaRva + 0] = 0x48;
+			pe[leaRva + 1] = 0x8D;
+			pe[leaRva + 2] = 0x0D; // LEA RCX, [RIP + disp32]
+			const int32_t leaDisp = static_cast<int32_t>(static_cast<int64_t>(anchorRva) - (static_cast<int64_t>(leaRva) + 7));
+			std::memcpy(pe.data() + leaRva + 3, &leaDisp, 4);
+			emitCall(leaRva + 10, 0x1100); // calls ButtonEx
+
+			// ButtonEx calls helperA, CalcTextSizeA, RenderTextClippedEx
+			emitCall(0x1110, 0x1200);
+			emitCall(0x1120, 0x1600);
+			emitCall(0x1130, 0x1300);
+
+			// RenderTextClippedEx calls CalcTextSizeA, RenderText
+			emitCall(0x1310, 0x1600);
+			emitCall(0x1320, 0x1900);
+
+			const uint32_t pdata[][3] = {
+				{ 0x1000, 0x1060, 0x3F00 },
+				{ 0x1100, 0x1200, 0x3F00 },
+				{ 0x1200, 0x1280, 0x3F00 },
+				{ 0x1280, 0x1300, 0x3F00 },
+				{ 0x1300, 0x1500, 0x3F00 },
+				{ 0x1600, 0x1800, 0x3F00 },
+				{ 0x1900, 0x1D00, 0x3F00 },
+			};
+			std::memcpy(pe.data() + 0x4000, pdata, sizeof(pdata));
+
+			DX12ImGuiI18n::ResolvedTargets synthTargets{};
+			H7Require(DX12ImGuiI18n::ResolveMappedModuleTargets(pe.data(), pe.size(), synthTargets) &&
+				synthTargets.calcTextSizeARva == 0x1600 && synthTargets.calcTextSizeASize == 0x200 &&
+				synthTargets.renderTextRva == 0x1900 && synthTargets.renderTextSize == 0x400,
+				"H7-45 DX12ImGuiI18n deterministically resolves CalcTextSizeA and RenderText from synthetic x64 PE");
 		}
+		DX12ImGuiI18n::ResetForTests();
 		DX12ExtraLibraries::ResetForTests();
 	}
 

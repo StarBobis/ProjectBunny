@@ -4,7 +4,12 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cctype>
+#include <cerrno>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -37,6 +42,7 @@ struct StoreOutputLine {
 
 struct EpilogueCacheKey {
 	uint64_t origShaderHash = 0;
+	size_t origShaderSize = 0;
 	std::wstring lowerPath;
 	uint64_t fileSize = 0;
 	uint64_t lastWriteTicks = 0;
@@ -68,6 +74,7 @@ struct ResolvedTexSampleInfo {
 	std::array<std::string, 4> rgbaTokens{
 		"0.000000e+00", "0.000000e+00", "0.000000e+00", "0.000000e+00"
 	};
+	std::array<size_t, 4> extractLineIdx{ SIZE_MAX, SIZE_MAX, SIZE_MAX, SIZE_MAX };
 };
 
 struct CbufExtractGroup {
@@ -77,6 +84,7 @@ struct CbufExtractGroup {
 	std::array<size_t, 4> compLineIdx{ SIZE_MAX, SIZE_MAX, SIZE_MAX, SIZE_MAX };
 };
 
+constexpr size_t kMaxPsEpilogueCacheEntries = 512;
 std::mutex gPsEpilogueCacheMutex;
 std::map<EpilogueCacheKey, std::vector<uint8_t>> gPsEpilogueCache;
 
@@ -132,18 +140,55 @@ bool IsValidFcmpPred(std::string_view op) noexcept
 	return op == "ogt" || op == "oge" || op == "olt" || op == "ole" || op == "oeq" || op == "one";
 }
 
-std::string NormalizeLlvmFloatLiteral(std::string_view raw)
+bool TryFormatLlvmFloatLiteral(std::string_view raw, std::string &out)
 {
-	std::string s(TrimAscii(raw));
-	for (char &c : s) {
-		if (c == 'E')
-			c = 'e';
+	const std::string_view s = TrimAscii(raw);
+	if (s.empty())
+		return false;
+
+	// Accept explicit 64-bit IEEE-754 hex float literals (LLVM format: 0x<16 hex digits>).
+	if (s.starts_with("0x") || s.starts_with("0X")) {
+		const std::string_view digits = s.substr(2);
+		if (digits.empty() || digits.size() > 16)
+			return false;
+		uint64_t bits = 0;
+		for (char c : digits) {
+			bits <<= 4;
+			if (c >= '0' && c <= '9')
+				bits |= static_cast<uint64_t>(c - '0');
+			else if (c >= 'a' && c <= 'f')
+				bits |= static_cast<uint64_t>(10 + c - 'a');
+			else if (c >= 'A' && c <= 'F')
+				bits |= static_cast<uint64_t>(10 + c - 'A');
+			else
+				return false;
+		}
+		const double asDouble = std::bit_cast<double>(bits);
+		if (!std::isfinite(asDouble))
+			return false;
+		const float asFloat = static_cast<float>(asDouble);
+		if (!std::isfinite(asFloat) || static_cast<double>(asFloat) != asDouble)
+			return false;
+		char hexBuf[24]{};
+		std::snprintf(hexBuf, sizeof(hexBuf), "0x%016llX", static_cast<unsigned long long>(bits));
+		out = hexBuf;
+		return true;
 	}
-	if (!s.starts_with("0x") && !s.starts_with("-0x") &&
-		s.find('.') == std::string::npos && s.find('e') == std::string::npos) {
-		s.append(".0");
-	}
-	return s;
+
+	// Parse finite decimal float and emit canonical 64-bit IEEE-754 double hex of the
+	// rounded float32 value so LLVM 3.7 (DXIL assembler) accepts any decimal such as 0.1 or 0.3.
+	std::string tmp(s);
+	errno = 0;
+	char *endPtr = nullptr;
+	const float parsed = std::strtof(tmp.c_str(), &endPtr);
+	if (endPtr != tmp.c_str() + tmp.size() || !std::isfinite(parsed) || (errno == ERANGE && parsed != 0.0f))
+		return false;
+	const double widened = static_cast<double>(parsed);
+	const uint64_t bits = std::bit_cast<uint64_t>(widened);
+	char hexBuf[24]{};
+	std::snprintf(hexBuf, sizeof(hexBuf), "0x%016llX", static_cast<unsigned long long>(bits));
+	out = hexBuf;
+	return true;
 }
 
 bool ParseKeyValueDirectiveMap(std::string_view val, std::unordered_map<std::string, std::string> &outKv)
@@ -691,14 +736,16 @@ bool DX12ParseDxilPsEpilogue(std::string_view text, DX12ParsedPsEpilogue &out, s
 				if (!ParseKeyValueDirectiveMap(val, kv) ||
 					!ParseUint32Token(kv["slot"], uv.texSlot) ||
 					!ParseUint32Token(kv["cond_slot"], uv.condSlot) ||
+					uv.condSlot >= kPbIniParamsRootCbvFloat4Count ||
 					!ParseUint32Token(kv["cond_comp"], uv.condComp) || uv.condComp > 3u ||
 					!ParseUint32Token(kv["uv_slot"], uv.uvSlot) ||
-					!IsValidFcmpPred(kv["cond_op"]) || kv["cond_val"].empty()) {
+					uv.uvSlot >= kPbIniParamsRootCbvFloat4Count ||
+					!IsValidFcmpPred(kv["cond_op"]) ||
+					!TryFormatLlvmFloatLiteral(kv["cond_val"], uv.condVal)) {
 					diagnostics = "malformed tex_uv_st_override directive in ps_epilogue";
 					return false;
 				}
 				uv.condOp = kv["cond_op"];
-				uv.condVal = NormalizeLlvmFloatLiteral(kv["cond_val"]);
 				out.texUvStOverrides.push_back(std::move(uv));
 				out.usesIniParamsBuffer = true;
 			} else if (key == "tex_mask_override") {
@@ -707,27 +754,32 @@ bool DX12ParseDxilPsEpilogue(std::string_view text, DX12ParsedPsEpilogue &out, s
 				if (!ParseKeyValueDirectiveMap(val, kv) ||
 					!ParseUint32Token(kv["slot"], mk.texSlot) ||
 					!ParseUint32Token(kv["cond_slot"], mk.condSlot) ||
+					mk.condSlot >= kPbIniParamsRootCbvFloat4Count ||
 					!ParseUint32Token(kv["cond_comp"], mk.condComp) || mk.condComp > 3u ||
 					!ParseUint32Token(kv["src_comp"], mk.srcComp) || mk.srcComp > 3u ||
-					!IsValidFcmpPred(kv["cond_op"]) || kv["cond_val"].empty()) {
+					!IsValidFcmpPred(kv["cond_op"]) ||
+					!TryFormatLlvmFloatLiteral(kv["cond_val"], mk.condVal)) {
 					diagnostics = "malformed tex_mask_override directive in ps_epilogue";
 					return false;
 				}
 				mk.condOp = kv["cond_op"];
-				mk.condVal = NormalizeLlvmFloatLiteral(kv["cond_val"]);
 				out.texMaskOverrides.push_back(std::move(mk));
 				out.usesIniParamsBuffer = true;
 			} else if (key == "declare") {
 				if (!val.empty())
 					out.declares.emplace_back(val);
 			} else if (key == "out_r") {
-				out.outR = std::string(val);
+				if (!val.empty())
+					out.outR = std::string(val);
 			} else if (key == "out_g") {
-				out.outG = std::string(val);
+				if (!val.empty())
+					out.outG = std::string(val);
 			} else if (key == "out_b") {
-				out.outB = std::string(val);
+				if (!val.empty())
+					out.outB = std::string(val);
 			} else if (key == "out_a") {
-				out.outA = std::string(val);
+				if (!val.empty())
+					out.outA = std::string(val);
 			}
 		} else {
 			if (line.starts_with(';'))
@@ -766,14 +818,23 @@ ComPtr<IDxcBlob> DX12ApplyDxilPsEpilogueFromSpec(
 	const std::string originalListing(disasmBlob->GetStringPointer(), disasmBlob->GetStringLength());
 	std::string listing = originalListing;
 
-	const int iniReg = configuredIniParamsRegister >= 0 ? configuredIniParamsRegister : 120;
 	const bool needsIniParams = epilogue.usesIniParamsBuffer ||
 		!epilogue.texUvStOverrides.empty() || !epilogue.texMaskOverrides.empty();
+	if (needsIniParams && configuredIniParamsRegister < 0) {
+		diagnostics = "ps_epilogue requires IniParams, which is disabled (ini_params = -1)";
+		return {};
+	}
+	const int iniReg = configuredIniParamsRegister;
+
+	const std::vector<std::string> loweredBodyLines = needsIniParams ?
+		LowerEpilogueBodyIniParamsToRootCbv(epilogue.bodyLines) : epilogue.bodyLines;
+	const bool bodyStillCallsBufferLoad = std::any_of(loweredBodyLines.begin(), loweredBodyLines.end(),
+		[](const std::string &l) { return l.find("@dx.op.bufferLoad.f32(") != std::string::npos; });
 
 	std::vector<std::string> allDecls;
 	allDecls.reserve(epilogue.declares.size() + 2);
 	for (const std::string &decl : epilogue.declares) {
-		if (needsIniParams &&
+		if (needsIniParams && !bodyStillCallsBufferLoad &&
 			decl.find("@dx.op.bufferLoad.f32(") != std::string::npos) {
 			continue;
 		}
@@ -785,13 +846,11 @@ ComPtr<IDxcBlob> DX12ApplyDxilPsEpilogueFromSpec(
 		if (listing.find("@dx.op.cbufferLoadLegacy.f32(") == std::string::npos)
 			allDecls.emplace_back("declare %dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32, %dx.types.Handle, i32) nounwind readonly");
 	}
-	const std::vector<std::string> loweredBodyLines = needsIniParams ?
-		LowerEpilogueBodyIniParamsToRootCbv(epilogue.bodyLines) : epilogue.bodyLines;
 
 	uint32_t iniParamsCbvRangeId = 0;
 	if (needsIniParams) {
 		if (!DX12PlanDxilIniParamsRootCbvRangeId(listing, iniParamsCbvRangeId)) {
-			diagnostics = "failed to plan IniParams Root CBV range ID for ps_epilogue";
+			diagnostics = "target shader already binds CBV b0, space120; refusing to overwrite";
 			return {};
 		}
 	}
@@ -849,7 +908,8 @@ ComPtr<IDxcBlob> DX12ApplyDxilPsEpilogueFromSpec(
 					currentBlockStores.clear();
 				}
 				inFunction = false;
-				parsedPrimaryFunction = true;
+				if (!blockStoreGroups.empty())
+					parsedPrimaryFunction = true;
 			} else {
 				if (fnLines.empty() && !trimmed.empty() && trimmed.front() != ';')
 					fnEntryIndent = ExtractLineIndent(rawLine);
@@ -1006,6 +1066,7 @@ ComPtr<IDxcBlob> DX12ApplyDxilPsEpilogueFromSpec(
 						srcSsa == info.sampleSsa && compIdx < 4u && !haveComp[compIdx]) {
 						haveComp[compIdx] = true;
 						info.rgbaTokens[compIdx] = std::string(elhs);
+						info.extractLineIdx[compIdx] = j;
 					}
 				}
 
@@ -1014,6 +1075,7 @@ ComPtr<IDxcBlob> DX12ApplyDxilPsEpilogueFromSpec(
 					if (!haveComp[c]) {
 						const std::string syn = "%pb_tex" + std::to_string(slot) + "_c" + std::to_string(c);
 						info.rgbaTokens[c] = syn;
+						info.extractLineIdx[c] = i;
 						synthExtracts.append(fnLines[i].indent).append(syn)
 							.append(" = extractvalue %dx.types.ResRet.f32 ")
 							.append(info.sampleSsa).append(", ").append(std::to_string(c)).push_back('\n');
@@ -1225,7 +1287,8 @@ ComPtr<IDxcBlob> DX12ApplyDxilPsEpilogueFromSpec(
 			const size_t loadBlk = fnLines[loadLineIdx].blockId;
 			if (loadBlk < cfgSuccs.size() && cfgSuccs[loadBlk].size() == 1) {
 				const size_t mergeBlk = cfgSuccs[loadBlk][0];
-				std::vector<size_t> phiLines;
+				std::vector<size_t> floatPhiLines;
+				size_t lastAnyPhiLine = SIZE_MAX;
 				size_t matchingPhiLine = SIZE_MAX;
 				std::string matchingPhiLhs;
 				for (size_t k = loadLineIdx + 1; k < fnLines.size(); ++k) {
@@ -1236,17 +1299,20 @@ ComPtr<IDxcBlob> DX12ApplyDxilPsEpilogueFromSpec(
 					}
 					std::string_view plhs, prhs;
 					if (TryParseSsaAssignment(TrimAscii(fnLines[k].raw), plhs, prhs) &&
-						prhs.starts_with("phi float ")) {
-						phiLines.push_back(k);
-						if (LineContainsExactSsaToken(prhs, loadedSsa)) {
-							matchingPhiLine = k;
-							matchingPhiLhs = std::string(plhs);
+						prhs.starts_with("phi ")) {
+						lastAnyPhiLine = k;
+						if (prhs.starts_with("phi float ")) {
+							floatPhiLines.push_back(k);
+							if (LineContainsExactSsaToken(prhs, loadedSsa)) {
+								matchingPhiLine = k;
+								matchingPhiLhs = std::string(plhs);
+							}
 						}
 					}
 				}
-				if (phiLines.size() == 1 && matchingPhiLine != SIZE_MAX) {
+				if (floatPhiLines.size() == 1 && matchingPhiLine != SIZE_MAX && lastAnyPhiLine != SIZE_MAX) {
 					targetDefLineIdx = matchingPhiLine;
-					injectAfterLineIdx = phiLines.back();
+					injectAfterLineIdx = lastAnyPhiLine;
 					targetDefSsa = std::move(matchingPhiLhs);
 				}
 			}
@@ -1256,10 +1322,23 @@ ComPtr<IDxcBlob> DX12ApplyDxilPsEpilogueFromSpec(
 			continue;
 
 		const std::string pfx = "%pb_msk" + std::to_string(mkIdx) + "_";
+		std::string effectiveOverrideTok = overrideValTok;
+		if (fnLines[injectAfterLineIdx].blockId == sInfo.sampleBlockId &&
+			sInfo.extractLineIdx[mk.srcComp] >= injectAfterLineIdx) {
+			effectiveOverrideTok = pfx + "src";
+			std::string domExtract;
+			domExtract.append(fnLines[sInfo.sampleLineIdx].indent).append(effectiveOverrideTok)
+				.append(" = extractvalue %dx.types.ResRet.f32 ").append(sInfo.sampleSsa)
+				.append(", ").append(std::to_string(mk.srcComp)).push_back('\n');
+			edits.push_back({ fnLines[sInfo.sampleLineIdx].lineEnd, fnLines[sInfo.sampleLineIdx].lineEnd,
+				editSeq++, std::move(domExtract) });
+		}
+
 		const std::string rawDefSsa = pfx + "raw";
 		std::string rewrittenDefLine = fnLines[targetDefLineIdx].raw;
+		const size_t eqPos = rewrittenDefLine.find('=');
 		const size_t lhsPos = rewrittenDefLine.find(targetDefSsa);
-		if (lhsPos == std::string::npos)
+		if (lhsPos == std::string::npos || (eqPos != std::string::npos && lhsPos >= eqPos))
 			continue;
 		rewrittenDefLine.replace(lhsPos, targetDefSsa.size(), rawDefSsa);
 		rewrittenDefLine.push_back('\n');
@@ -1274,7 +1353,7 @@ ComPtr<IDxcBlob> DX12ApplyDxilPsEpilogueFromSpec(
 		selCode.append(ind).append(pfx).append("ok = fcmp fast ").append(mk.condOp).append(" float ")
 			.append(pfx).append("cv, ").append(mk.condVal).push_back('\n');
 		selCode.append(ind).append(targetDefSsa).append(" = select i1 ").append(pfx).append("ok, float ")
-			.append(overrideValTok).append(", float ").append(rawDefSsa).push_back('\n');
+			.append(effectiveOverrideTok).append(", float ").append(rawDefSsa).push_back('\n');
 		edits.push_back({ fnLines[injectAfterLineIdx].lineEnd, fnLines[injectAfterLineIdx].lineEnd, editSeq++, std::move(selCode) });
 	}
 
@@ -1390,6 +1469,20 @@ ComPtr<IDxcBlob> DX12ApplyDxilPsEpilogueFromSpec(
 			return a.end > b.end; // replace [X, Y) before point-inserting at [X, X) so point insertion precedes replaced [X, Y)
 		return a.order > b.order;
 	});
+	// Reject overlapping non-empty replacement spans before mutating listing.
+	size_t minReplaceStart = listing.size();
+	for (const auto &e : edits) {
+		if (e.start > e.end || e.end > listing.size()) {
+			diagnostics = "internal ps_epilogue edit range out of bounds";
+			return {};
+		}
+		if (e.end > minReplaceStart && !(e.start == e.end && e.start == minReplaceStart)) {
+			diagnostics = "conflicting overlapping ps_epilogue IR edits";
+			return {};
+		}
+		if (e.start < minReplaceStart)
+			minReplaceStart = e.start;
+	}
 	for (const auto &e : edits)
 		listing.replace(e.start, e.end - e.start, e.replacement);
 
@@ -1398,7 +1491,10 @@ ComPtr<IDxcBlob> DX12ApplyDxilPsEpilogueFromSpec(
 		DX12InsertDxilDeclarations(listing, allDecls, dxilMinor, insertedResources);
 	}
 	if (needsIniParams) {
-		DX12InsertDxilIniParamsRootCbv(listing, dxilMinor);
+		if (!DX12InsertDxilIniParamsRootCbv(listing, dxilMinor)) {
+			diagnostics = "failed to insert IniParams Root CBV metadata for ps_epilogue";
+			return {};
+		}
 	}
 
 	return DX12AssembleDxilReplacement(originalPsDxil, listing, diagnostics, originalListing, iniReg);
@@ -1427,11 +1523,12 @@ bool DX12ApplyDxilPsEpilogueFile(
 
 	EpilogueCacheKey key{};
 	key.origShaderHash = Fnv1a64(originalPsDxil);
+	key.origShaderSize = originalPsDxil.size();
 	key.lowerPath = std::move(lowerPath);
 	key.fileSize = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
 	key.lastWriteTicks = (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
 		fad.ftLastWriteTime.dwLowDateTime;
-	key.iniParamsReg = configuredIniParamsRegister >= 0 ? configuredIniParamsRegister : 120;
+	key.iniParamsReg = configuredIniParamsRegister;
 
 	{
 		std::lock_guard lock(gPsEpilogueCacheMutex);
@@ -1462,6 +1559,8 @@ bool DX12ApplyDxilPsEpilogueFile(
 
 	{
 		std::lock_guard lock(gPsEpilogueCacheMutex);
+		if (gPsEpilogueCache.size() >= kMaxPsEpilogueCacheEntries)
+			gPsEpilogueCache.clear();
 		gPsEpilogueCache[std::move(key)] = outPatchedDxil;
 	}
 	return true;
