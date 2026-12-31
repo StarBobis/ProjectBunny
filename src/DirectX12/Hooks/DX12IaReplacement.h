@@ -187,14 +187,16 @@ class DX12CallerPipelineScope
 public:
 	DX12CallerPipelineScope(ID3D12GraphicsCommandList *list, const DX12ModIaReplacement::DrawCall &draw,
 		D3D12_PRIMITIVE_TOPOLOGY topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED,
-		const std::vector<DX12ModIaReplacement::DrawSrvTablePatch> *activeSrvPatches = nullptr)
-		: DX12CallerPipelineScope(list, draw.callerPipeline.Get(), &draw, topology, activeSrvPatches)
+		const std::vector<DX12ModIaReplacement::DrawSrvTablePatch> *activeSrvPatches = nullptr,
+		bool deferAuxSrvToLegacy = false)
+		: DX12CallerPipelineScope(list, draw.callerPipeline.Get(), &draw, topology, activeSrvPatches, deferAuxSrvToLegacy)
 	{
 	}
 
 	DX12CallerPipelineScope(ID3D12GraphicsCommandList *list, ID3D12PipelineState *pipeline,
 		const DX12ModIaReplacement::DrawCall *draw = nullptr, D3D12_PRIMITIVE_TOPOLOGY topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED,
-		const std::vector<DX12ModIaReplacement::DrawSrvTablePatch> *activeSrvPatches = nullptr)
+		const std::vector<DX12ModIaReplacement::DrawSrvTablePatch> *activeSrvPatches = nullptr,
+		bool deferAuxSrvToLegacy = false)
 		: commandList(list)
 	{
 		const D3D12_PRIMITIVE_TOPOLOGY effectiveTopology =
@@ -239,7 +241,10 @@ public:
 					draw->iniParamsTableSlot, draw->hasSamplerTableOverride,
 					draw->samplerOverrideMode, draw->sampler0IsComparison,
 					tableSrvPatches.empty() ? nullptr : &tableSrvPatches,
-					draw->iniParamsIsRootCbv)) {
+					draw->iniParamsIsRootCbv,
+					draw->auxSrvRootParam,
+					draw->callerAuxSrvViews.empty() ? nullptr : &draw->callerAuxSrvViews,
+					deferAuxSrvToLegacy)) {
 				augmentedRoot.reset();
 				return;
 			}
@@ -2021,7 +2026,11 @@ public:
 				DX12IaReplacementDrawScope replacementDrawScope;
 				const std::vector<DX12ModIaReplacement::DrawSrvTablePatch> *activeSrvPatches =
 					!mergedAugmentedSrvPatches.empty() ? &mergedAugmentedSrvPatches : nullptr;
-				const DX12CallerPipelineScope pipelineScope(commandList, draw, D3D_PRIMITIVE_TOPOLOGY_UNDEFINED, activeSrvPatches);
+				const bool deferAuxSrv = rootCbvOnlyAugmented && orderedSrvPatches &&
+					DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvLegacy) &&
+					!DX12HuntActiveMarkingScope::Active() &&
+					(!replacement.drawSrvPatches.empty() || (draw.orderedSrvPatches && !draw.orderedSrvPatches->empty()));
+				const DX12CallerPipelineScope pipelineScope(commandList, draw, D3D_PRIMITIVE_TOPOLOGY_UNDEFINED, activeSrvPatches, deferAuxSrv);
 				if (draw.requiresCallerPipeline && !pipelineScope) {
 					if (drawSrvApplied)
 						DX12ModRestoreDrawSrvReplacement(commandList, &*srvStateSlot);
@@ -2505,6 +2514,13 @@ public:
 					activeIa->preSkinRedirectNegativeValid[slot] = false;
 				PreSkinRedirectNegCacheInvalidate(*activeIa, sourceView);
 			}
+			if (binding.resizedGpuVa == binding.originalGpuVa &&
+				binding.resizedByteWidth == binding.originalByteWidth &&
+				binding.stride == 0) {
+				if (slot == 0 && vb0ProducerTagOut)
+					*vb0ProducerTagOut = binding.producerTag;
+				continue;
+			}
 			const UINT64 redirectedGpuVa =
 				binding.resizedGpuVa + binding.sourceOffset;
 			ApplyReadBarriers(commandList, binding);
@@ -2542,7 +2558,7 @@ public:
 			D3D12_VERTEX_BUFFER_VIEW redirected[
 				D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT] = {};
 			uint64_t replayedVb0Tag = 0;
-			if (!RedirectVertexBufferViews(
+			const bool redirectedAny = RedirectVertexBufferViews(
 				    commandList,
 				    runStart,
 				    runCount,
@@ -2550,10 +2566,11 @@ public:
 				    redirected,
 				    D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT,
 				    activeIa,
-				    runStart == 0 ? &replayedVb0Tag : nullptr))
-				continue;
+				    runStart == 0 ? &replayedVb0Tag : nullptr);
 			if (runStart == 0 && replayedVb0Tag != 0)
 				activeIa->vb0PreSkinProducerTag = replayedVb0Tag;
+			if (!redirectedAny)
+				continue;
 			for (UINT i = 0; i < runCount; ++i)
 				activeIa->vertexBuffers[runStart + i] = redirected[i];
 			DX12CommandListRuntime::RememberVertexBuffers(
@@ -3618,8 +3635,12 @@ public:
 					DX12ModFlushDrawSrvReplacement(commandList);
 				}
 			}
+			const bool deferOriginalAuxSrv = originalRootCbvOnly && orderedSrvPatches &&
+				DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvLegacy) &&
+				!DX12HuntActiveMarkingScope::Active() &&
+				(hasDrawSrvPatches || originalHasOrderedSrvs);
 			const DX12CallerPipelineScope layoutScope(commandList, original, D3D_PRIMITIVE_TOPOLOGY_UNDEFINED,
-				originalMergedSrvs.empty() ? nullptr : &originalMergedSrvs);
+				originalMergedSrvs.empty() ? nullptr : &originalMergedSrvs, deferOriginalAuxSrv);
 			if (originalRootCbvOnly && orderedSrvPatches && !DX12HuntActiveMarkingScope::Active() &&
 				(hasDrawSrvPatches || originalHasOrderedSrvs)) {
 				originalSrvs.emplace();

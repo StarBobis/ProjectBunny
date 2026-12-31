@@ -175,8 +175,14 @@ public:
 	std::wstring stageFiles[6];   // order: vs, hs, ds, gs, ps, cs
 	bool hasStage[6] = {};        // same order
 	static constexpr size_t StageCount = 6;
-	std::wstring psEpilogueFile;  // ps_epilogue = <.dxilp> for caller-scope SV_Target0 splicing
+	std::wstring psEpilogueFile;  // ps_epilogue = <.dxilp> for caller-scope SV_Target0 / Albedo splicing
 	bool hasPsEpilogue = false;
+	static constexpr size_t MaxPsAuxSlots = 16;
+	std::array<std::wstring, MaxPsAuxSlots> psAuxResources{}; // ps_aux0..ps_aux15 -> t0..t15, space120
+	std::array<int16_t, MaxPsAuxSlots> psAuxSourceSlots{
+		-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1
+	}; // >= 0: dynamically forward from live pixel shader slot ps-t<M>
+	uint16_t psAuxMask = 0;
 
 	// Rasterizer/OM overrides written on the element (only when a key was
 	// present: DX11 merges missing keys against the game state at draw time;
@@ -506,7 +512,7 @@ public:
 			out->hasSamplerOverride || out->HasStreamOutputConfig() ||
 			out->cacheOnIniParams ||
 			out->depthEnable.has_value() || out->stencilEnable.has_value() ||
-			out->hasPsEpilogue;
+			out->hasPsEpilogue || out->psAuxMask != 0;
 	}
 
 	static void AddToRegistry(const CommandListConfig &config,
@@ -919,6 +925,52 @@ private:
 		return true;
 	}
 
+	static bool ParsePsAuxIndex(const std::wstring &key, size_t *outSlot)
+	{
+		if (!key.starts_with(L"ps_aux") || key.size() < 7 || key.size() > 8)
+			return false;
+		const wchar_t *tail = key.c_str() + 6;
+		if (tail[0] == L'0' && tail[1] != L'\0')
+			return false;
+		for (const wchar_t *p = tail; *p; ++p)
+			if (*p < L'0' || *p > L'9') return false;
+		const unsigned long idx = std::wcstoul(tail, nullptr, 10);
+		if (idx >= DX12CustomShaderElementSpec::MaxPsAuxSlots)
+			return false;
+		if (outSlot)
+			*outSlot = static_cast<size_t>(idx);
+		return true;
+	}
+
+	static bool ParsePsAuxSourceSlot(std::wstring_view raw, bool requirePsPrefix, int16_t *outSlot)
+	{
+		std::wstring token = MigotoIniCommandListUtils::ToLower(
+			MigotoIniCommandListUtils::Trim(std::wstring(raw)));
+		if (token.starts_with(L"ref ") || token.starts_with(L"ref\t")) {
+			token = MigotoIniCommandListUtils::Trim(token.substr(3));
+		}
+		bool hasPrefix = false;
+		if (token.starts_with(L"ps-t")) {
+			token.erase(0, 4);
+			hasPrefix = true;
+		} else if (requirePsPrefix) {
+			return false;
+		}
+		if (token.empty())
+			return false;
+		for (wchar_t ch : token) {
+			if (ch < L'0' || ch > L'9')
+				return false;
+		}
+		wchar_t *end = nullptr;
+		const unsigned long parsed = std::wcstoul(token.c_str(), &end, 10);
+		if (end == token.c_str() || *end || parsed >= 128ul)
+			return false;
+		if (outSlot)
+			*outSlot = static_cast<int16_t>(parsed);
+		return hasPrefix || !requirePsPrefix;
+	}
+
 	static bool ApplyRenderStateLine(
 		const std::wstring &key, const std::wstring &value, DX12CustomShaderElementSpec *out)
 	{
@@ -942,6 +994,81 @@ private:
 			if (!out->inlineGraphics)
 				out->callerGraphics = true;
 			return true;
+		}
+		if (size_t slot = 0; ParsePsAuxIndex(k, &slot)) {
+			const auto &val = out->stateLines.back().second;
+			if (val.empty() || !_wcsicmp(val.c_str(), L"null")) {
+				out->psAuxResources[slot].clear();
+				out->psAuxSourceSlots[slot] = -1;
+				out->psAuxMask &= static_cast<uint16_t>(~(uint16_t{1} << slot));
+				return false;
+			}
+			int16_t srcSlot = -1;
+			if (ParsePsAuxSourceSlot(val, true, &srcSlot)) {
+				out->psAuxResources[slot].clear();
+				out->psAuxSourceSlots[slot] = srcSlot;
+			} else {
+				out->psAuxResources[slot] = val;
+				out->psAuxSourceSlots[slot] = -1;
+			}
+			out->psAuxMask |= static_cast<uint16_t>(uint16_t{1} << slot);
+			out->callerGraphics = true;
+			return true;
+		}
+		if (k == L"ps_aux_slots") {
+			const auto &val = out->stateLines.back().second;
+			if (val.empty() || !_wcsicmp(val.c_str(), L"null"))
+				return false;
+			size_t slot = 0;
+			size_t pos = 0;
+			bool any = false;
+			while (pos < val.size() && slot < DX12CustomShaderElementSpec::MaxPsAuxSlots) {
+				while (pos < val.size() && (iswspace(val[pos]) || val[pos] == L','))
+					++pos;
+				if (pos >= val.size())
+					break;
+				const size_t start = pos;
+				while (pos < val.size() && val[pos] != L',')
+					++pos;
+				const std::wstring_view chunk(val.data() + start, pos - start);
+				std::wstring trimmedChunk = MigotoIniCommandListUtils::Trim(std::wstring(chunk));
+				if (trimmedChunk.empty())
+					continue;
+				// Handle whitespace-separated tokens inside a chunk (e.g. "72 73" or "ref ps-t72 ref ps-t73").
+				size_t tpos = 0;
+				while (tpos < trimmedChunk.size() && slot < DX12CustomShaderElementSpec::MaxPsAuxSlots) {
+					while (tpos < trimmedChunk.size() && iswspace(trimmedChunk[tpos]))
+						++tpos;
+					if (tpos >= trimmedChunk.size())
+						break;
+					const size_t tstart = tpos;
+					while (tpos < trimmedChunk.size() && !iswspace(trimmedChunk[tpos]))
+						++tpos;
+					std::wstring tok = trimmedChunk.substr(tstart, tpos - tstart);
+					if (!_wcsicmp(tok.c_str(), L"ref") && tpos < trimmedChunk.size()) {
+						while (tpos < trimmedChunk.size() && iswspace(trimmedChunk[tpos]))
+							++tpos;
+						const size_t nstart = tpos;
+						while (tpos < trimmedChunk.size() && !iswspace(trimmedChunk[tpos]))
+							++tpos;
+						tok.push_back(L' ');
+						tok.append(trimmedChunk, nstart, tpos - nstart);
+					}
+					int16_t srcSlot = -1;
+					if (ParsePsAuxSourceSlot(tok, false, &srcSlot)) {
+						out->psAuxResources[slot].clear();
+						out->psAuxSourceSlots[slot] = srcSlot;
+						out->psAuxMask |= static_cast<uint16_t>(uint16_t{1} << slot);
+						any = true;
+					}
+					++slot;
+				}
+			}
+			if (any) {
+				out->callerGraphics = true;
+				return true;
+			}
+			return false;
 		}
 		if (k.starts_with(L"write_mask[") && k.size() == 13 && k[12] == L']' &&
 			k[11] >= L'0' && k[11] <= L'7') {

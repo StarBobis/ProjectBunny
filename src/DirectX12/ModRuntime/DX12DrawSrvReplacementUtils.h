@@ -497,7 +497,9 @@ public:
 		ID3D12RootSignature *graphicsRootSignature,
 		ID3D12RootSignature *computeRootSignature,
 		const std::vector<DX12DrawSrvPatchTable> &tables,
-		std::span<const DX12ModIaReplacement::DrawSrvTablePatch> patches)
+		std::span<const DX12ModIaReplacement::DrawSrvTablePatch> patches,
+		UINT auxSrvRootParam = UINT_MAX,
+		const std::vector<std::shared_ptr<const DX12TextureView>> *auxSrvViews = nullptr)
 	{
 		UINT64 hash = 14695981039346656037ull;
 		auto append = [&hash](UINT64 value) noexcept {
@@ -521,6 +523,13 @@ public:
 			append(patch.binding.descriptorOffset);
 			append(patch.textureView ? patch.textureView->identity : patch.replacementCpu.ptr);
 			append(static_cast<UINT64>(patch.replacementViewFormat));
+		}
+		if (auxSrvRootParam != UINT_MAX && auxSrvViews && !auxSrvViews->empty()) {
+			append(0xA0535256ull);
+			append(auxSrvRootParam);
+			append(static_cast<UINT64>(auxSrvViews->size()));
+			for (const auto &v : *auxSrvViews)
+				append(v ? (v->identity ? v->identity : v->cpu.ptr) : 0ull);
 		}
 		return hash;
 	}
@@ -1744,9 +1753,13 @@ static UINT NoteDrawSrvMirrorPlanSighting(
 		bool hasDraws,
 		bool hasDispatches,
 		bool executeOriginalDraw,
-		DX12SimulateContext *runtimeState = nullptr)
+		DX12SimulateContext *runtimeState = nullptr,
+		UINT auxSrvRootParam = UINT_MAX,
+		const std::vector<std::shared_ptr<const DX12TextureView>> *auxSrvViews = nullptr)
 	{
 		DX12_DIAG_QPC(applyBegin);
+		const bool hasAuxSrv = (auxSrvRootParam != UINT_MAX) && auxSrvViews && !auxSrvViews->empty();
+		const UINT auxSrvCount = hasAuxSrv ? static_cast<UINT>(auxSrvViews->size()) : 0u;
 		if (!device || !commandList || !applyState || patches.empty())
 			return false;
 		if (applyState->applied) {
@@ -1938,7 +1951,7 @@ static UINT NoteDrawSrvMirrorPlanSighting(
 		// All textures in the matching plan were already retained on this list.
 		const UINT64 planFingerprint = ComputePlanFingerprint(
 			originalCbvHeap, originalSamplerHeap, graphicsRootSigPtr, computeRootSigPtr,
-			tables, patches);
+			tables, patches, auxSrvRootParam, auxSrvViews);
 		const UINT64 reloadGeneration = DX12ModGetReloadGenerationFast();
 		if (hadPending &&
 				existingPending->planFingerprint == planFingerprint &&
@@ -2027,7 +2040,8 @@ static UINT NoteDrawSrvMirrorPlanSighting(
 					const auto &rp = existingPending->recentPlans[rpIdx];
 					if (rp.planFingerprint == planFingerprint &&
 						rp.patchHeap != nullptr &&
-						rp.tableCount == tables.size()) {
+						rp.tableCount == tables.size() &&
+						(!hasAuxSrv || (rp.auxSrvRootParam == auxSrvRootParam && rp.auxTableGpu.ptr != 0))) {
 						ID3D12DescriptorHeap *const prevPatchHeap = existingPending->patchHeap;
 						ID3D12DescriptorHeap *const prevSamplerHeap = existingPending->samplerHeap;
 						const UINT64 prevPlanFp = existingPending->planFingerprint;
@@ -2097,6 +2111,20 @@ static UINT NoteDrawSrvMirrorPlanSighting(
 									commandList, table.compute, root, tableGpu, runtimeState);
 							}
 						}
+						if (hasAuxSrv && rp.auxTableGpu.ptr != 0) {
+							bool skipAuxBind = false;
+							if (auxSrvRootParam < MaxRootParameters) {
+								const UINT64 bit = UINT64{1} << auxSrvRootParam;
+								if (physMatches && (phys.graphicsMask & bit) && phys.graphicsTables[auxSrvRootParam].ptr == rp.auxTableGpu.ptr)
+									skipAuxBind = true;
+								else {
+									phys.graphicsMask |= bit;
+									phys.graphicsTables[auxSrvRootParam] = rp.auxTableGpu;
+								}
+							}
+							if (!skipAuxBind)
+								commandList->SetGraphicsRootDescriptorTable(auxSrvRootParam, rp.auxTableGpu);
+						}
 						applyState->applied = true;
 						applyState->borrowedPendingMirror = false;
 						releaseFallbackPending();
@@ -2107,6 +2135,16 @@ static UINT NoteDrawSrvMirrorPlanSighting(
 		}
 
 		RetainPatchTextures(commandList, patches, runtimeState);
+		if (hasAuxSrv) {
+			for (const auto &v : *auxSrvViews) {
+				if (v) {
+					if (v->resource)
+						DX12RetainRecordedPipelineObject(commandList, runtimeState, v->resource.Get());
+					if (v->heap)
+						DX12RetainRecordedPipelineObject(commandList, runtimeState, v->heap.Get());
+				}
+			}
+		}
 
 		const bool sourceHeapIsHighChurn = SourceTablesUseHighChurnHeap(tables);
 
@@ -2118,9 +2156,10 @@ static UINT NoteDrawSrvMirrorPlanSighting(
 		static thread_local std::vector<D3D12_GPU_DESCRIPTOR_HANDLE> tlsCachedTables;
 		tlsCachedTables.clear();
 		ID3D12DescriptorHeap *cachedHeap = nullptr;
+		const size_t expectedCacheTableCount = tables.size() + (hasAuxSrv ? 1u : 0u);
 		if (!sourceHeapIsHighChurn &&
 				TryGetDrawSrvMirrorCache(
-					reloadGeneration, planFingerprint, tables.size(),
+					reloadGeneration, planFingerprint, expectedCacheTableCount,
 					&cachedHeap, &tlsCachedTables)) {
 			const bool keepRecent = hadPending && existingPending->reloadGeneration == reloadGeneration;
 			ID3D12DescriptorHeap *const prevPatchHeap = hadPending ? existingPending->patchHeap : nullptr;
@@ -2198,6 +2237,21 @@ static UINT NoteDrawSrvMirrorPlanSighting(
 						commandList, table.compute, root, tableGpu, runtimeState);
 				}
 			}
+			if (hasAuxSrv && tlsCachedTables.size() > tables.size() && tlsCachedTables[tables.size()].ptr != 0) {
+				const D3D12_GPU_DESCRIPTOR_HANDLE cachedAuxGpu = tlsCachedTables[tables.size()];
+				bool skipAuxBind = false;
+				if (auxSrvRootParam < MaxRootParameters) {
+					const UINT64 bit = UINT64{1} << auxSrvRootParam;
+					if (physMatches && (phys.graphicsMask & bit) && phys.graphicsTables[auxSrvRootParam].ptr == cachedAuxGpu.ptr)
+						skipAuxBind = true;
+					else {
+						phys.graphicsMask |= bit;
+						phys.graphicsTables[auxSrvRootParam] = cachedAuxGpu;
+					}
+				}
+				if (!skipAuxBind)
+					commandList->SetGraphicsRootDescriptorTable(auxSrvRootParam, cachedAuxGpu);
+			}
 			RetainPreSkinDescriptorHeapForCommandList(commandList, cachedHeap);
 			cachedHeap->Release();
 			applyState->applied = true;
@@ -2223,7 +2277,7 @@ static UINT NoteDrawSrvMirrorPlanSighting(
 				DrawSrvMirrorPromotionSightings) {
 			DX12_PROF_STAGE_SCOPE(DrawSrvCreateDedicatedMirrorHeap);
 			const D3D12_DESCRIPTOR_HEAP_DESC desc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-				totalDescriptors, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+				totalDescriptors + auxSrvCount, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
 			device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&dedicatedHeap));
 		}
 		// Resolve the source CBV/SRV/UAV heap once via lock-free RCU raw slot lookup:
@@ -2274,18 +2328,40 @@ static UINT NoteDrawSrvMirrorPlanSighting(
 			return v;
 		};
 		bool ringSiblingCacheReset = false;
+		D3D12_GPU_DESCRIPTOR_HANDLE auxTableGpu = {};
+		auto writeAuxSrvsAt = [&](UINT auxOffset) {
+			if (!hasAuxSrv)
+				return;
+			D3D12_SHADER_RESOURCE_VIEW_DESC nullAuxSrv{};
+			nullAuxSrv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+			nullAuxSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+			nullAuxSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+			nullAuxSrv.Texture2D.MipLevels = 1;
+			for (UINT k = 0; k < auxSrvCount; ++k) {
+				D3D12_CPU_DESCRIPTOR_HANDLE dst{
+					tempCpuBase.ptr + static_cast<SIZE_T>(auxOffset + k) * tempIncrement };
+				const auto &v = (*auxSrvViews)[k];
+				if (v && v->cpu.ptr)
+					device->CopyDescriptorsSimple(1, dst, v->cpu, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+				else
+					device->CreateShaderResourceView(nullptr, &nullAuxSrv, dst);
+			}
+			auxTableGpu.ptr = tempGpuBase.ptr + static_cast<UINT64>(auxOffset) * tempIncrement;
+		};
 		if (dedicatedHeap) {
 			tempHeap = dedicatedHeap.Get();
 			tempCpuBase = tempHeap->GetCPUDescriptorHandleForHeapStart();
 			tempGpuBase = tempHeap->GetGPUDescriptorHandleForHeapStart();
 			tempIncrement = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+			writeAuxSrvsAt(totalDescriptors);
 		} else {
 			// Intra-ring unchanged sibling table reuse: if an earlier ring draw
 			// on this same command list already mirrored an unpatched sibling
 			// root table into the same live ring heap at the same physical write
 			// fingerprint (or fallback source heap version), reuse its GPU handle
 			// directly without allocating ring slots or copying descriptors.
-			UINT ringAllocDescriptors = totalDescriptors;
+			UINT auxRingOffset = totalDescriptors;
+			UINT ringAllocDescriptors = totalDescriptors + auxSrvCount;
 			ID3D12DescriptorHeap *candidateRingHeap = nullptr;
 			UINT64 candidateLastGpuBase = 0;
 			bool anySiblingReused = false;
@@ -2328,7 +2404,8 @@ static UINT NoteDrawSrvMirrorPlanSighting(
 					}
 				}
 				if (anySiblingReused && reducedAlloc > 0) {
-					ringAllocDescriptors = reducedAlloc;
+					auxRingOffset = reducedAlloc;
+					ringAllocDescriptors = reducedAlloc + auxSrvCount;
 				} else if (anySiblingReused) {
 					anySiblingReused = false;
 					for (DX12DrawSrvPatchTable &table : tables) {
@@ -2355,14 +2432,16 @@ static UINT NoteDrawSrvMirrorPlanSighting(
 					table.reusedRingGpu = {};
 					table.allocOffset = table.tempOffset;
 				}
-				if (!EnsurePreSkinDescriptorRingLocked(device, commandList, totalDescriptors,
+				auxRingOffset = totalDescriptors;
+				if (!EnsurePreSkinDescriptorRingLocked(device, commandList, totalDescriptors + auxSrvCount,
 						&tempCpuBase, &tempGpuBase, &tempIncrement, &tempHeap)) {
 					DX12_LOG("DX12DrawSrvReplacement",
 						"stage=table_patch_fail,reason=descriptor_ring,count=%u",
-						totalDescriptors);
+						totalDescriptors + auxSrvCount);
 					return failWithPendingRestore();
 				}
 			}
+			writeAuxSrvsAt(auxRingOffset);
 		}
 		DX12_PROF_CPU_STAGE(
 			"DrawSrv",
@@ -2508,6 +2587,8 @@ static UINT NoteDrawSrvMirrorPlanSighting(
 			recentSlotPtr->planFingerprint = planFingerprint;
 			recentSlotPtr->patchHeap = tempHeap;
 			recentSlotPtr->tableCount = static_cast<UINT>(tables.size());
+			recentSlotPtr->auxSrvRootParam = hasAuxSrv ? auxSrvRootParam : UINT_MAX;
+			recentSlotPtr->auxTableGpu = hasAuxSrv ? auxTableGpu : D3D12_GPU_DESCRIPTOR_HANDLE{};
 		}
 		const bool canRecordSiblings = targetPending && !dedicatedHeap;
 		if (targetPending) {
@@ -2605,6 +2686,13 @@ static UINT NoteDrawSrvMirrorPlanSighting(
 					commandList, table.compute, root, tableGpu, runtimeState);
 			}
 		}
+		if (hasAuxSrv && auxTableGpu.ptr != 0) {
+			commandList->SetGraphicsRootDescriptorTable(auxSrvRootParam, auxTableGpu);
+			if (auxSrvRootParam < MaxRootParameters) {
+				phys.graphicsMask |= (UINT64{1} << auxSrvRootParam);
+				phys.graphicsTables[auxSrvRootParam] = auxTableGpu;
+			}
+		}
 		if (recordRecentRingPlan) {
 			if (targetPending) {
 				targetPending->recentPlanWriteIdx = (recentWriteSlot + 1) % kRecentCap;
@@ -2630,13 +2718,15 @@ static UINT NoteDrawSrvMirrorPlanSighting(
 			DX12_DIAG_ELAPSED_US(applyBegin));
 		if (dedicatedHeap) {
 			tlsCachedTables.clear();
-			tlsCachedTables.reserve(tables.size());
+			tlsCachedTables.reserve(tables.size() + (hasAuxSrv ? 1u : 0u));
 			for (const DX12DrawSrvPatchTable &table : tables) {
 				D3D12_GPU_DESCRIPTOR_HANDLE gpu = table.gpuStart;
 				if (!table.sampler)
 					gpu.ptr = tempGpuBase.ptr + static_cast<UINT64>(table.allocOffset) * tempIncrement;
 				tlsCachedTables.push_back(gpu);
 			}
+			if (hasAuxSrv)
+				tlsCachedTables.push_back(auxTableGpu);
 			RetainPreSkinDescriptorHeapForCommandList(commandList, tempHeap);
 			StoreDrawSrvMirrorCache(reloadGeneration, planFingerprint, tempHeap, tlsCachedTables);
 		}

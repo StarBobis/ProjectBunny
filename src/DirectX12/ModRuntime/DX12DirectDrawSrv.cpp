@@ -102,6 +102,7 @@ constexpr GUID DirectHeapSlots{0x42a90211, 0x847e, 0x4fea, {0xb8, 0x64, 0xb7, 0x
 class ReservedSrvEntry final : public IUnknown
 {
 public:
+	ReservedSrvEntry() : viewIdentity(0) {}
 	explicit ReservedSrvEntry(const DX12TextureView &view) : viewIdentity(view.identity), resource(view.resource) {}
 
 	HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **object) override
@@ -262,6 +263,127 @@ public:
 		return result;
 	}
 
+	bool ResolveContiguousBlock(ID3D12Device *device, ID3D12DescriptorHeap *heap,
+		std::span<const std::shared_ptr<const DX12TextureView>> views,
+		D3D12_GPU_DESCRIPTOR_HANDLE &handle,
+		std::vector<ComPtr<ReservedSrvEntry>> &outLeases)
+	{
+		outLeases.clear();
+		if (!device || !heap || views.empty() || views.size() > 16)
+			return false;
+		const UINT count = static_cast<UINT>(views.size());
+		const UINT stride = Stride(device);
+		if (!stride)
+			return false;
+
+		uint64_t blockKey = 14695981039346656037ull ^ (uint64_t(count) << 56);
+		for (const auto &v : views) {
+			const uint64_t id = v ? v->identity : 0ull;
+			blockKey ^= id + 0x9e3779b97f4a7c15ull;
+			blockKey *= 1099511628211ull;
+		}
+
+		const auto blockMatches = [&](UINT baseIdx) -> bool {
+			if (baseIdx + count > entries.size())
+				return false;
+			for (UINT k = 0; k < count; ++k) {
+				if (!entries[baseIdx + k])
+					return false;
+				if (views[k]) {
+					if (!entries[baseIdx + k]->Matches(*views[k]))
+						return false;
+				} else if (entries[baseIdx + k]->ViewIdentity() != 0) {
+					return false;
+				}
+			}
+			return true;
+		};
+
+		const UINT64 gpuBase = gpuStart ? gpuStart : heap->GetGPUDescriptorHandleForHeapStart().ptr;
+		AcquireSRWLockShared(&srwLock);
+		if (const auto it = blockKeyToIndex.find(blockKey); it != blockKeyToIndex.end() && blockMatches(it->second)) {
+			const UINT idx = it->second;
+			outLeases.reserve(count);
+			for (UINT k = 0; k < count; ++k)
+				outLeases.push_back(entries[idx + k]);
+			handle.ptr = gpuBase + UINT64(firstSlot + idx) * stride;
+			ReleaseSRWLockShared(&srwLock);
+			return true;
+		}
+		ReleaseSRWLockShared(&srwLock);
+
+		std::vector<ComPtr<ReservedSrvEntry>> retired;
+		AcquireSRWLockExclusive(&srwLock);
+		if (const auto it = blockKeyToIndex.find(blockKey); it != blockKeyToIndex.end() && blockMatches(it->second)) {
+			const UINT idx = it->second;
+			outLeases.reserve(count);
+			for (UINT k = 0; k < count; ++k)
+				outLeases.push_back(entries[idx + k]);
+			handle.ptr = gpuBase + UINT64(firstSlot + idx) * stride;
+			ReleaseSRWLockExclusive(&srwLock);
+			return true;
+		}
+
+		// Find a contiguous run of `count` reusable slots, or append `count` new slots.
+		UINT baseIdx = UINT_MAX;
+		for (UINT start = 0; start + count <= entries.size(); ++start) {
+			bool allIdle = true;
+			for (UINT k = 0; k < count; ++k) {
+				if (!entries[start + k] || !entries[start + k]->CanReuse()) {
+					allIdle = false;
+					break;
+				}
+			}
+			if (allIdle) {
+				baseIdx = start;
+				break;
+			}
+		}
+		const bool appending = (baseIdx == UINT_MAX);
+		if (appending) {
+			if (entries.size() + count > capacity) {
+				ReleaseSRWLockExclusive(&srwLock);
+				return false;
+			}
+			baseIdx = static_cast<UINT>(entries.size());
+			entries.resize(baseIdx + count);
+			DX12DirectDraw::ObserveReservationUse(baseIdx + count);
+		}
+
+		const SIZE_T dstCpuBase = cpuStart ? cpuStart : heap->GetCPUDescriptorHandleForHeapStart().ptr;
+		D3D12_SHADER_RESOURCE_VIEW_DESC nullSrv{};
+		nullSrv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		nullSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+		nullSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+		nullSrv.Texture2D.MipLevels = 1;
+
+		outLeases.reserve(count);
+		for (UINT k = 0; k < count; ++k) {
+			const UINT slotIdx = baseIdx + k;
+			D3D12_CPU_DESCRIPTOR_HANDLE dstCpu{ dstCpuBase + SIZE_T(firstSlot + slotIdx) * stride };
+			ComPtr<ReservedSrvEntry> lease;
+			if (views[k] && views[k]->cpu.ptr) {
+				lease.Attach(new ReservedSrvEntry(*views[k]));
+				device->CopyDescriptorsSimple(1, dstCpu, views[k]->cpu, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+			} else {
+				lease.Attach(new ReservedSrvEntry());
+				device->CreateShaderResourceView(nullptr, &nullSrv, dstCpu);
+			}
+			if (!appending && entries[slotIdx]) {
+				const UINT64 oldId = entries[slotIdx]->ViewIdentity();
+				if (const auto oldIt = identityToIndex.find(oldId); oldIt != identityToIndex.end() && oldIt->second == slotIdx)
+					identityToIndex.erase(oldIt);
+				retired.push_back(std::move(entries[slotIdx]));
+			}
+			entries[slotIdx] = lease;
+			outLeases.push_back(std::move(lease));
+		}
+		blockKeyToIndex[blockKey] = baseIdx;
+		handle.ptr = gpuBase + UINT64(firstSlot + baseIdx) * stride;
+		ReleaseSRWLockExclusive(&srwLock);
+		return true;
+	}
+
 private:
 	std::atomic<ULONG> references{1};
 	const UINT firstSlot;
@@ -272,6 +394,7 @@ private:
 	SRWLOCK srwLock;
 	std::vector<ComPtr<ReservedSrvEntry>> entries;
 	std::unordered_map<UINT64, UINT> identityToIndex;
+	std::unordered_map<UINT64, UINT> blockKeyToIndex;
 };
 
 ComPtr<ReservedSrvSlots> GetSlots(ID3D12DescriptorHeap *heap)
@@ -1140,6 +1263,10 @@ struct CachedPassLayout
 	DX12DirectDrawPassLayout layout;
 };
 
+std::mutex gPassLayoutCacheMutex;
+UINT64 gPassLayoutCacheRetirement = 0;
+std::unordered_map<ID3D12PipelineState *, DX12DirectDrawPassLayout> gPassLayoutCache;
+
 const DX12RootSignatureSummary *GraphicsSrvLayout(ID3D12RootSignature *root)
 {
 	if (!root)
@@ -1206,18 +1333,39 @@ DX12DirectDrawPassLayout DX12GetDirectDrawPassLayout(ID3D12PipelineState *pipeli
 {
 	if (!pipeline)
 		return {};
-	static thread_local std::array<CachedPassLayout, 16> cache;
-	static thread_local size_t cursor = 0;
+	static constexpr size_t kTlsPassLayoutSlots = 128;
+	static thread_local std::array<CachedPassLayout, kTlsPassLayoutSlots> cache{};
 	const UINT64 retirement = DX12PipelineRetirementVersion();
-	const auto same = [=](const CachedPassLayout &entry) {
-		return entry.pipeline == pipeline && entry.retirementVersion == retirement;
-	};
-	if (const auto found = std::find_if(cache.begin(), cache.end(), same); found != cache.end())
-		return found->layout;
-	auto &entry = cache[cursor++ % cache.size()];
+	const uintptr_t ptr = reinterpret_cast<uintptr_t>(pipeline);
+	const size_t slot = ((ptr >> 4) ^ (ptr >> 11)) & (kTlsPassLayoutSlots - 1);
+	auto &entry = cache[slot];
+	if (entry.pipeline == pipeline && entry.retirementVersion == retirement)
+		return entry.layout;
+	{
+		std::lock_guard lock(gPassLayoutCacheMutex);
+		if (gPassLayoutCacheRetirement != retirement) {
+			gPassLayoutCache.clear();
+			gPassLayoutCacheRetirement = retirement;
+		}
+		if (const auto it = gPassLayoutCache.find(pipeline); it != gPassLayoutCache.end()) {
+			entry.pipeline = pipeline;
+			entry.retirementVersion = retirement;
+			entry.layout = it->second;
+			return entry.layout;
+		}
+	}
+	const DX12DirectDrawPassLayout computed = ReadPassLayout(pipeline);
+	{
+		std::lock_guard lock(gPassLayoutCacheMutex);
+		if (gPassLayoutCacheRetirement != retirement) {
+			gPassLayoutCache.clear();
+			gPassLayoutCacheRetirement = retirement;
+		}
+		gPassLayoutCache.emplace(pipeline, computed);
+	}
 	entry.pipeline = pipeline;
 	entry.retirementVersion = retirement;
-	entry.layout = ReadPassLayout(pipeline);
+	entry.layout = computed;
 	return entry.layout;
 }
 
@@ -2036,6 +2184,35 @@ bool DX12AuditResolveDirectSrvSlot(ID3D12Device *device, ID3D12GraphicsCommandLi
 	return true;
 }
 #endif
+
+bool DX12AcquireReservedSrvBlock(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	DX12SimulateContext *runtime, ID3D12DescriptorHeap *heap,
+	std::span<const std::shared_ptr<const DX12TextureView>> views,
+	D3D12_GPU_DESCRIPTOR_HANDLE &outHandle)
+{
+	outHandle = {};
+	if (!device || !list || !heap || views.empty())
+		return false;
+	auto reserved = GetSlots(heap);
+	if (!reserved)
+		return false;
+	std::vector<ComPtr<ReservedSrvEntry>> leases;
+	if (!reserved->ResolveContiguousBlock(device, heap, views, outHandle, leases))
+		return false;
+	for (const auto &lease : leases) {
+		if (lease)
+			RetainDirectDrawSlot(list, runtime, lease.Get());
+	}
+	for (const auto &v : views) {
+		if (v) {
+			if (v->resource)
+				DX12RetainRecordedPipelineObject(list, runtime, v->resource.Get());
+			if (v->heap)
+				DX12RetainRecordedPipelineObject(list, runtime, v->heap.Get());
+		}
+	}
+	return true;
+}
 
 bool DX12DirectDrawBatchBindsPipeline(const DX12DirectDrawBatch &batch)
 {

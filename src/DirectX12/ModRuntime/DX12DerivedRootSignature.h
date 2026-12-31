@@ -14,6 +14,8 @@ struct DX12AugmentedRootResult {
 	Microsoft::WRL::ComPtr<ID3D12RootSignature> rootSignature;
 	UINT iniParamsRootParam = UINT_MAX;
 	int iniParamsTableSlot = -1; // >= 0: inject IniParams into covering space-0 SRV table(s)
+	UINT auxSrvRootParam = UINT_MAX; // 1-DWORD descriptor table for t0..t{N-1}, space120
+	UINT auxSrvCount = 0;
 	UINT originalParamCount = 0;
 	bool iniParamsIsBuffer = false;
 	bool iniParamsIsRootCbv = false;
@@ -33,6 +35,7 @@ struct DX12AugmentedTableSrvPatch {
 struct DX12AugmentedBindOptions {
 	UINT iniParamsRootParam = UINT_MAX;
 	int iniParamsTableSlot = -1;
+	UINT auxSrvRootParam = UINT_MAX;
 	bool iniParamsIsBuffer = false;
 	bool iniParamsIsRootCbv = false;
 	bool hasSamplerTableOverride = false;
@@ -45,6 +48,9 @@ struct DX12AugmentedBindOptions {
 bool DX12ShaderDetectIniParams(const void *bytes, SIZE_T size, int configuredRegister,
 	UINT *outRegister, bool *outIsBuffer, bool *outIsRootCbv = nullptr);
 
+// Inspects a DXIL shader to determine how many auxiliary SRVs (t0..t{N-1}, space120) it declares.
+UINT DX12ShaderDetectAuxSrvs(const void *bytes, SIZE_T size);
+
 // Inspects a DXBC or DXIL shader to determine whether it declares space-0 sampler s0
 // (and whether s0 is a comparison sampler).
 void DX12ShaderDetectSampler0(const void *bytes, SIZE_T size,
@@ -52,18 +58,22 @@ void DX12ShaderDetectSampler0(const void *bytes, SIZE_T size,
 
 // Augments a game root signature with ALLOW_STREAM_OUTPUT, a 1-slot SRV
 // descriptor table (or in-table injection for covering/unbounded space-0 SRV
-// tables) for IniParams, and/or caller-graphics s0 sampler overrides.
+// tables) for IniParams, an optional 1-DWORD space120 aux SRV table (t0..t{N-1}),
+// and/or caller-graphics s0 sampler overrides.
 // Returns true iff an augmented root signature or bind-time table override is active.
 bool DX12AugmentRootSignature(ID3D12Device *device, UINT nodeMask, ID3D12RootSignature *originalRoot,
 	bool needStreamOutput, int iniParamsSlot, bool needIniParams, bool iniParamsIsBuffer,
 	bool isCompute, DX12AugmentedRootResult &out,
 	bool hasSamplerOverride = false, uint8_t samplerOverrideMode = 0,
 	bool sampler0IsComparison = false, bool shaderDeclaresS0 = false,
-	bool iniParamsIsRootCbv = false);
+	bool iniParamsIsRootCbv = false, UINT auxSrvCount = 0);
 
 // Clears cached augmented root signatures and device-owned IniParams upload state.
 void DX12ClearDerivedRootSignatures();
 void DX12ClearDerivedRootSignaturesForDevice(ID3D12Device *device);
+
+// Returns a device-cached 1x1 RGBA8_UNORM (0,0,0,0) Texture2D SRV for unbound space120 aux SRV slots.
+std::shared_ptr<const DX12TextureView> DX12GetOrCreateZeroBlack1x1TextureView(ID3D12Device *device);
 
 // Fast lock-free probe and pre-submit flush for deferred Texture1D IniParams uploads
 // recorded inside native D3D12 RenderPasses or Compute command lists.
@@ -93,17 +103,22 @@ public:
 		int iniParamsTableSlot = -1, bool hasSamplerTableOverride = false,
 		uint8_t samplerOverrideMode = 0, bool sampler0IsComparison = false,
 		const std::vector<DX12AugmentedTableSrvPatch> *srvPatches = nullptr,
-		bool iniParamsIsRootCbv = false);
+		bool iniParamsIsRootCbv = false,
+		UINT auxSrvRootParam = UINT_MAX,
+		const std::vector<std::shared_ptr<const DX12TextureView>> *auxSrvViews = nullptr,
+		bool deferAuxSrvToLegacy = false);
 
 	bool Bind(ID3D12GraphicsCommandList *list, DX12SimulateContext &state,
 		ID3D12RootSignature *augmentedRoot, const DX12AugmentedBindOptions &options,
 		bool isCompute, const float *iniParams = nullptr,
-		const std::vector<DX12AugmentedTableSrvPatch> *srvPatches = nullptr)
+		const std::vector<DX12AugmentedTableSrvPatch> *srvPatches = nullptr,
+		const std::vector<std::shared_ptr<const DX12TextureView>> *auxSrvViews = nullptr,
+		bool deferAuxSrvToLegacy = false)
 	{
 		return Bind(list, state, augmentedRoot, options.iniParamsRootParam, options.iniParamsIsBuffer,
 			isCompute, iniParams, options.iniParamsTableSlot, options.hasSamplerTableOverride,
 			options.samplerOverrideMode, options.sampler0IsComparison, srvPatches,
-			options.iniParamsIsRootCbv);
+			options.iniParamsIsRootCbv, options.auxSrvRootParam, auxSrvViews, deferAuxSrvToLegacy);
 	}
 
 	explicit operator bool() const { return active; }

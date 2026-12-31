@@ -194,6 +194,8 @@ add_library(DirectX12 SHARED
     ShaderTools/DX12DxilAssembly.cpp
     ShaderTools/DX12DxilPsEpilogue.h
     ShaderTools/DX12DxilPsEpilogue.cpp
+    ShaderTools/DX12DxilInlineSplicer.h
+    ShaderTools/DX12DxilInlineSplicer.cpp
     ShaderTools/DX12HlslDecompile.h
     ShaderTools/DX12HlslDecompile.cpp
     ShaderTools/DX12ShaderModelParse.h
@@ -595,6 +597,7 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
 	add_test(NAME dx12_h7_35_generalized_customshader_and_mixed_compute COMMAND dx12_runtime_audit --h7-35-generalized-customshader-and-mixed-compute)
 	add_test(NAME dx12_h7_36_inline_custom_draw_parity COMMAND dx12_runtime_audit --h7-36-inline-custom-draw-parity)
 	add_test(NAME dx12_h7_37_dxil_insert_declarations_binding COMMAND dx12_runtime_audit --h7-37-dxil-insert-declarations-binding)
+	add_test(NAME dx12_h7_38_dxil_inline_sese_shaderregex COMMAND dx12_runtime_audit --h7-38-dxil-inline-sese-shaderregex)
 	add_test(NAME dx12_h7_38_shaderoverride_regex_exports_iniparams_paths COMMAND dx12_runtime_audit --h7-38-shaderoverride-regex-exports-iniparams-paths)
 	add_test(NAME dx12_h7_39_dump_usage_continuous_recording COMMAND dx12_runtime_audit --h7-39-dump-usage-continuous-recording)
 	add_test(NAME dx12_h7_40_rasterizer_disable_scissor_restore_guard COMMAND dx12_runtime_audit --h7-40-rasterizer-disable-scissor-restore-guard)

@@ -20,6 +20,7 @@
 #include "../Runtime/DX12ExecuteIndirectRuntime.h"
 #include "DX12CustomShaderElementState.h"
 #include "DX12CustomShaderRegisters.h"
+#include "DX12DerivedRootSignature.h"
 #include "DX12DrawSrvReplacementUtils.h"
 #include "DX12DrawTextureCaptureUtils.h"
 #include "DX12TextureOverrideMatching.h"
@@ -153,6 +154,8 @@ struct DX12CallerPipelineEntry {
 	Microsoft::WRL::ComPtr<ID3D12RootSignature> rootSignature;
 	UINT iniParamsRootParam = UINT_MAX;
 	int iniParamsTableSlot = -1;
+	UINT auxSrvRootParam = UINT_MAX;
+	UINT auxSrvCount = 0;
 	bool iniParamsIsBuffer = false;
 	bool iniParamsIsRootCbv = false;
 	bool hasSamplerTableOverride = false;
@@ -2396,6 +2399,8 @@ public:
 				draw.callerRootSignature = resolved.rootSignature;
 				draw.iniParamsRootParam = resolved.iniParamsRootParam;
 				draw.iniParamsTableSlot = resolved.iniParamsTableSlot;
+				draw.auxSrvRootParam = resolved.auxSrvRootParam;
+				draw.auxSrvCount = resolved.auxSrvCount;
 				draw.iniParamsIsBuffer = resolved.iniParamsIsBuffer;
 				draw.iniParamsIsRootCbv = resolved.iniParamsIsRootCbv;
 				draw.hasSamplerTableOverride = resolved.hasSamplerTableOverride;
@@ -2403,6 +2408,9 @@ public:
 				draw.sampler0IsComparison = resolved.sampler0IsComparison;
 				if (resolved.iniParamsRootParam != UINT_MAX || resolved.iniParamsTableSlot >= 0)
 					draw.callerIniParams = SnapshotDx12ElementIniParams();
+				if (resolved.auxSrvRootParam != UINT_MAX && resolved.auxSrvCount > 0) {
+					PopulateCallerAuxSrvViews(states.data(), states.size(), resolved.auxSrvCount, draw.callerAuxSrvViews);
+				}
 				for (const auto *state : states) {
 					if (state->blendStateMerge.has_value() && !*state->blendStateMerge) {
 						for (unsigned i = 0; i < draw.blendFactor.size(); ++i) {
@@ -11178,6 +11186,120 @@ public:
 	{
 		const auto config = CommandExecutionRuntimeSnapshotTlsRef();
 		return IsDrawLocalAliasFast(config.get(), std::wstring_view(normalizedName));
+	}
+
+	void PopulateCallerAuxSrvViews(
+		const Bunny::DX12CustomShaderElementSpec *const *states,
+		size_t stateCount,
+		UINT auxSrvCount,
+		std::vector<std::shared_ptr<const DX12TextureView>> &outViews)
+	{
+		outViews.assign(auxSrvCount, nullptr);
+		if (!auxSrvCount)
+			return;
+		struct AuxSlotBinding {
+			std::wstring name;
+			std::wstring ns;
+			int16_t srcSlot = -1;
+		};
+		std::array<AuxSlotBinding, Bunny::DX12CustomShaderElementSpec::MaxPsAuxSlots> auxSpecs{};
+		for (size_t i = 0; i < stateCount; ++i) {
+			const auto *state = states[i];
+			if (!state || !state->psAuxMask)
+				continue;
+			for (size_t s = 0; s < Bunny::DX12CustomShaderElementSpec::MaxPsAuxSlots; ++s) {
+				if ((state->psAuxMask & (uint16_t{1} << s)) == 0)
+					continue;
+				if (state->psAuxSourceSlots[s] >= 0) {
+					auxSpecs[s] = { {}, state->iniNamespace, state->psAuxSourceSlots[s] };
+				} else if (!state->psAuxResources[s].empty()) {
+					auxSpecs[s] = { state->psAuxResources[s], state->iniNamespace, -1 };
+				}
+			}
+		}
+
+		auto loadNamed = [&](const std::wstring &candidate) -> std::shared_ptr<const DX12TextureView> {
+			if (candidate.empty() || !_wcsicmp(candidate.c_str(), L"null"))
+				return {};
+			std::shared_ptr<const DX12TextureView> v;
+			DX12DrawTextureCaptureUtils::ReadNamedView(
+				mDevice, mCommandList, mComputeSession.get(), candidate, v);
+			if (!v)
+				v = DX12DdsTextureLoadUtils::LoadDrawTextureView(mDevice, mCommandList, candidate);
+			return v;
+		};
+
+		std::shared_ptr<const DX12TextureView> fallbackZero;
+		for (UINT s = 0; s < auxSrvCount; ++s) {
+			std::shared_ptr<const DX12TextureView> view;
+			if (s < auxSpecs.size()) {
+				const auto &spec = auxSpecs[s];
+				if (spec.srcSlot >= 0) {
+					if (mRecordIndependentCacheDeps)
+						BlockIndependentCache();
+					const UINT srcSlot = static_cast<UINT>(spec.srcSlot);
+					const DX12TextureOverrideTargetCacheKey cacheKey{
+						static_cast<uint32_t>(Bunny::CommandListTargetKind::ShaderResource),
+						static_cast<uint32_t>(Bunny::CommandListShaderStage::Pixel),
+						srcSlot
+					};
+					if (const auto ovIt = mShaderResourceOverrideBindingsByTarget.find(cacheKey);
+						ovIt != mShaderResourceOverrideBindingsByTarget.end()) {
+						if (ovIt->second.texture && ovIt->second.texture->resource)
+							view = ovIt->second.texture;
+					} else if (const auto nameIt = mPixelShaderResourceNames.find(srcSlot);
+						nameIt != mPixelShaderResourceNames.end() &&
+						!nameIt->second.empty() &&
+						_wcsicmp(nameIt->second.c_str(), L"null") != 0 &&
+						nameIt->second != L"<view>") {
+						const std::wstring_view strippedView =
+							Bunny::DX12ResourceAliasStore::BindingNameViewWithoutRefPrefix(nameIt->second);
+						std::wstring current(strippedView);
+						bool wasDrawLocal = false;
+						std::wstring localResolved = ResolveLocalResourceAlias(current, &wasDrawLocal);
+						if (wasDrawLocal) {
+							if (localResolved.empty() || !_wcsicmp(localResolved.c_str(), L"null")) {
+								current.clear();
+							} else {
+								const std::wstring_view innerView =
+									Bunny::DX12ResourceAliasStore::BindingNameViewWithoutRefPrefix(localResolved);
+								current.assign(innerView);
+							}
+						}
+						if (!current.empty() && _wcsicmp(current.c_str(), L"null") != 0) {
+							const std::wstring globalResolved = (mRecordIndependentCacheDeps || gResourceAliases.HasAny())
+								? gResourceAliases.Resolve(current) : current;
+							view = loadNamed(globalResolved);
+							if (!view && globalResolved.find(L'\\') == std::wstring::npos && !spec.ns.empty()) {
+								const std::wstring qualified =
+									Bunny::MigotoCommandListParserText::ResolveResourceReference(globalResolved, spec.ns);
+								const std::wstring qualifiedGlobal = (mRecordIndependentCacheDeps || gResourceAliases.HasAny())
+									? gResourceAliases.Resolve(qualified) : qualified;
+								if (qualifiedGlobal != globalResolved)
+									view = loadNamed(qualifiedGlobal);
+							}
+							if (!view && !wasDrawLocal && globalResolved != current)
+								view = loadNamed(current);
+						}
+					}
+				} else if (!spec.name.empty()) {
+					const std::wstring qualified = spec.ns.empty()
+						? spec.name
+						: Bunny::MigotoCommandListParserText::ResolveResourceReference(spec.name, spec.ns);
+					const std::wstring globalResolved = (mRecordIndependentCacheDeps || gResourceAliases.HasAny())
+						? gResourceAliases.Resolve(qualified) : qualified;
+					view = loadNamed(globalResolved);
+					if (!view && globalResolved != spec.name)
+						view = loadNamed(spec.name);
+				}
+			}
+			if (!view) {
+				if (!fallbackZero)
+					fallbackZero = DX12GetOrCreateZeroBlack1x1TextureView(mDevice);
+				view = fallbackZero;
+			}
+			outViews[s] = std::move(view);
+		}
 	}
 
 	std::wstring ResolveLocalResourceAlias(const std::wstring &name, bool *wasDrawLocal = nullptr) const

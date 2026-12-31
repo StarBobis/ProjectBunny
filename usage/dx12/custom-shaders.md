@@ -45,10 +45,11 @@ draw = 3, 0
 | `so_decl` / `stream_output` / `so_stride` / `so_rasterized_stream` | 流输出语义声明（如 `0:TEXCOORD0.xyzw`）、最多 4 个槽位步长字节数（如 `so_stride = 32`）与光栅化流索引（`0`–`3` 或 `no_rasterized_stream`/`none` 禁用光栅化并自动清空 PS/RTV/DSV），配合 `so0`–`so3` 捕获顶点/几何阶段输出（必要时自动增强 `ALLOW_STREAM_OUTPUT` 根签名） |
 | `blend_factor[0]`–`blend_factor[3]` | 混合常数因子（支持有限浮点字面量及每绘制运行时表达式，如 `blend_factor[0] = $opacity`，对应 `OMSetBlendFactor`）；在游戏绘制、`scope = caller` 与 `scope = inline` 中生效并在返回后恢复原值，独立 Present 绘制不应用 |
 | `scope` | `caller`（沿用调用者 VS/输入布局/根签名）或 `inline`（在当前游戏命令列表上内联执行自定义全屏/合成或索引绘制，完整支持 `IniParams`、CBV/UAV、多 RTV+DSV、`stencil_ref`、`DrawIndexedInstanced` 与 `rasterizer_disable_scissor`，并自动恢复调用者状态） |
-| `ps_epilogue` | 指定 `PB_DXIL_EPILOGUE_V1` 格式的 `.dxilp` 文件路径，在 `scope = caller` 下向游戏原 SM6 DXIL 像素着色器尾部及中段无侵入嫁接代码（支持 `space = auto_unpremultiply\|direct`、`uses_iniparams_buffer`、`tex_sample_slot`、`tex_uv_st_override` 与 `tex_mask_override`），使用 Root CBV `b0, space120` 传递 `IniParams` 以零描述符堆拷贝兼容 >2048 槽 bindless 堆与原生 `BeginRenderPass` |
+| `ps_epilogue` | 指定 `PB_DXIL_EPILOGUE_V1`（单阶段尾段/中段嫁接，支持 `albedo_ndv_basis`、`tex_uv_st_override`、`tex_mask_override`）或 `PB_DXIL_INLINE_V2`（SESE 子 CFG 多阶段内联嫁接：`toon_albedo`、`toon_cel_shade`、`toon_paint`、`toon_rim`、`toon_mrt_o2w`、`outline_main`、`carry_float4_count = 0..3`）格式的 `.dxilp` 文件路径，在 `scope = caller` 下向游戏原 SM6 DXIL 像素着色器无侵入嫁接代码；通过 Root CBV `b0, space120` 传递 `IniParams`（零描述符堆拷贝，兼容 >2048 槽 bindless 堆与原生 `BeginRenderPass`） |
+| `ps_aux0`–`ps_aux15` / `ps_aux_slots` | 为 `ps_epilogue` / `PB_DXIL_INLINE_V2` 绑定最多 16 个辅助 SRV（映射到 `t0`–`t15, space120`）。单槽 `ps_aux<N>` 支持命名资源、`ps-t<M>` / `ref ps-t<M>` 动态转发当前绘制的实时像素纹理槽，或 `null` 清除；简写 `ps_aux_slots = 72, 73, 76, ...`（支持逗号/空格分隔的槽号、`ps-t<M>` 或 `ref ps-t<M>`）按顺序填充 `t0..t{N-1}, space120`。未绑定或为 `null` 的辅助槽自动回退为设备缓存的 1×1 `R8G8B8A8_UNORM` `(0,0,0,0)` 黑图 SRV |
 | `defer` | 设为 `end_render_pass` 时将绘制延迟至当前渲染通道结束前刷出（兼容 `OMSetRenderTargets` 与原生 `BeginRenderPass`/`EndRenderPass` 通道） |
 | `root_const[0]`–`root_const[3]` | 为 `scope = inline` 着色器 `cbuffer : register(b0)` 传递最多 4 个运行时浮点根常量（同 `root_const0`–`root_const3`） |
-| `cache_on_iniparams` | 对自定义计算或独立 Present 烘焙通道启用基于 `IniParams` 与输入资源内容世代的结果缓存：填 `1`/`on`/`auto`/`all` 监视全部非零 `IniParams` 前缀，或填逗号/空格分隔的寄存器区间（如 `88-115`、`0-3, 88-115`）；命中且输入与派发/绘制签名未变化时跳过重复 GPU 烘焙 |
+| `cache_on_iniparams` | 对自定义计算（含 PreSkin 内仅写入持久非 `recording` `Texture2D` UAV 的烘焙通道）或独立 Present 烘焙通道启用基于 `IniParams` 与输入资源内容世代的结果缓存：填 `1`/`on`/`auto`/`all` 监视全部非零 `IniParams` 前缀，或填逗号/空格分隔的寄存器区间（如 `88-115`、`0-3, 88-115`）；命中且输入与派发/绘制签名未变化时跳过重复 GPU 烘焙（`recording` 临时缓冲/纹理或 PreSkin 内非 `Texture2D` 瞬态输出不会缓存） |
 | `alpha_to_coverage` | 多重采样目标使用像素着色器输出的 alpha 生成采样覆盖掩码。支持 `on`、`off` 及加载时求值的布尔表达式 |
 | `sample_mask` | 用十六进制掩码指定可写的采样，`0x` 前缀可省略。例如在 4× MSAA 下，`A` 开放采样 1 和 3，`12` 只开放采样 1 |
 | `fill` | `solid`、`wireframe`，也接受 `D3D11_FILL_SOLID`、`D3D11_FILL_WIREFRAME` |
@@ -139,25 +140,38 @@ depth_enable = true
 drawindexed = from_caller
 ```
 
-像素着色器的资源寄存器须与继承的根签名相容。加载 `.hlsl` 时会自动匹配继承阶段的着色器模型（SM5/SM6）；当自定义 `.hlsl` 像素着色器的 `main(...)` 输入语义寄存器编号或分量掩码与上游阶段（VS/DS/GS）输出变体不一致时，运行时会自动生成并缓存适配上游输出签名的像素着色器包装变体（若上游不含所需语义或签名结构无法适配，再回退到原始字节码）。若只需在游戏原 SM6 DXIL 像素着色器上叠加颜色变换、UV `_ST` 条件覆写或遮罩通道切换而无需完整重写像素着色器，可直接使用 `ps_epilogue = xxx.dxilp`（`PB_DXIL_EPILOGUE_V1` 格式，支持 `auto_unpremultiply`/`direct`、`tex_sample_slot`、`tex_uv_st_override`、`tex_mask_override` 并通过 Root CBV `b0, space120` 读取 `IniParams`，F10 重载自动失效缓存；若目标着色器不兼容、`ini_params = -1` 或根签名已满，自动回退原像素着色器）。该调用沿用已经绑定的渲染目标。管线创建失败时跳过这条自定义绘制，后续绘制继续使用游戏原管线。
+像素着色器的资源寄存器须与继承的根签名相容。加载 `.hlsl` 时会自动匹配继承阶段的着色器模型（SM5/SM6）；当自定义 `.hlsl` 像素着色器的 `main(...)` 输入语义寄存器编号或分量掩码与上游阶段（VS/DS/GS）输出变体不一致时，运行时会自动生成并缓存适配上游输出签名的像素着色器包装变体（若上游不含所需语义或签名结构无法适配，再回退到原始字节码）。若只需在游戏原 SM6 DXIL 像素着色器上叠加颜色变换、视角 `N·V` 基展开、多阶段卡通/描边内联、UV `_ST` 条件覆写或遮罩通道切换而无需完整重写像素着色器，可直接使用 `ps_epilogue = xxx.dxilp`（支持 `PB_DXIL_EPILOGUE_V1` 与 `PB_DXIL_INLINE_V2`，详见下文）。该调用沿用已经绑定的渲染目标。管线创建失败时跳过这条自定义绘制，后续绘制继续使用游戏原管线。
 
 `alpha_to_coverage` 取节内第一条非空设置。省略或设置值无效时，游戏绘制沿用调用者的设置，独立 Present 图形元素默认关闭该选项。在支持多重采样的颜色目标上，开启后 alpha 为 0 的片元会保留目标原色，alpha 为 1 的片元覆盖全部原本可写的采样。
 
 `sample_mask` 为零时所有采样都保留原色。同一节取第一次非空设置。省略该项或十六进制值无效时，游戏绘制沿用调用者的掩码，独立 Present 绘制默认开放所有采样。
 
-### DXIL 像素尾段嫁接（`ps_epilogue`）
+### DXIL 像素嫁接（`ps_epilogue` / `PB_DXIL_INLINE_V2`）与 `space120` 辅助 SRV
 
-在 `scope = caller` 下，若只需在游戏原 SM6 DXIL 像素着色器上叠加颜色变换、UV `_ST` 覆写或遮罩通道切换（无需维护整份像素着色器源码），可使用 `ps_epilogue = xxx.dxilp`。相比完整替换 PS，`ps_epilogue` 直接通过 Root CBV `b0, space120` 传递 `IniParams`，实现零描述符堆拷贝，天然兼容 >2048 槽 bindless 堆与原生 `BeginRenderPass`。
+在 `scope = caller` 下，使用 `ps_epilogue = xxx.dxilp` 可直接在游戏原 SM6 DXIL 像素着色器中无侵入嫁接代码，通过 Root CBV `b0, space120` 传递 `IniParams`（512 个 `float4` 起，零描述符堆拷贝），天然兼容 >2048 槽 bindless 堆与原生 `BeginRenderPass`。若目标着色器不兼容、`[Rendering] ini_params = -1` 或根签名槽位已满，运行时会自动回退原像素着色器，按 F10 重载自动失效缓存。
 
-`.dxilp` 文件须包含 `; PB_DXIL_EPILOGUE_V1` 魔数头，头部支持以下指令，并在 `[Body]` 后书写 LLVM/DXIL IR 片段：
+#### 1. 辅助 SRV 槽（`ps_aux0`–`ps_aux15` / `ps_aux_slots`，`space120`）
+
+运行时为派生根签名附加 1 个 1-DWORD 描述符表，最多支持 **16 个辅助 SRV**（`t0`–`t15, space120`）：
+
+- **单槽绑定**：`ps_aux<N> = ResourceName` 绑定命名资源；`ps_aux<N> = ps-t<M>` 或 `ref ps-t<M>`（`M` 为 `0`–`127`）动态转发当前绘制的实时像素纹理槽；`ps_aux<N> = null` 清除该槽。
+- **批量动态转发简写**：`ps_aux_slots = 72, 73, 76, ...`（支持逗号/空格分隔的槽号、`ps-t<M>` 或 `ref ps-t<M>`）依次映射至 `t0, t1, t2, ... , space120`（上限 16 槽）。
+- **未绑定自动回退**：任何未绑定、`null` 或缺失的 `space120` 辅助槽在绑定时自动填充设备级缓存的 **1×1 `R8G8B8A8_UNORM` `(0,0,0,0)`** 黑图 SRV，避免 D3D12 未绑定描述符越界或采样垃圾数据。
+
+#### 2. `PB_DXIL_EPILOGUE_V1`（尾段/中段嫁接与 `albedo_ndv_basis`）
+
+`.dxilp` 文件首部须包含 `; PB_DXIL_EPILOGUE_V1` 魔数头，支持以下指令，并在 `[Body]` 后书写 LLVM/DXIL IR 片段：
 
 ```llvm
 ; PB_DXIL_EPILOGUE_V1
 uses_iniparams_buffer = 1
+aux_srv_count = 2
 space = auto_unpremultiply
 ; 可选：tex_sample_slot = 3
 ; 可选：tex_uv_st_override = slot=3, cond_slot=0, cond_comp=0, cond_op=one, cond_val=0.0, uv_slot=1
 ; 可选：tex_mask_override = slot=4, cond_slot=0, cond_comp=1, cond_op=one, cond_val=0.0, src_comp=3
+; 可选：视角 N·V 三节点基展开（n0 -> aux_graze, n1 -> 原 slot, n2 -> aux_face）
+; albedo_ndv_basis = slot=3 n0=0.08 n1=0.55 n2=1.00 aux_graze=0 aux_face=1 cel_base=0.85 cel_ndl=0.14 paint_blend=0.5 paint_base=0.75 paint_ndl=0.098039
 ; 可选：declare = declare float @dx.op.unary.f32(i32, float)
 out_r = %pb_ep_r
 out_g = %pb_ep_g
@@ -170,7 +184,48 @@ out_a = %pb_ep_a
 ```
 
 - `space`：`auto_unpremultiply`（默认，自动处理预乘 Alpha）或 `direct`（直接作用于原输出分量）。
-- `tex_uv_st_override` / `tex_mask_override` 参数以英文逗号 `,` 分隔，并自动启用 `uses_iniparams_buffer = 1`；若目标着色器不兼容、`[Rendering] ini_params = -1` 或根签名槽位已满，运行时会自动回退原像素着色器，F10 重载自动失效嫁接缓存。
+- `albedo_ndv_basis`：校验 `0 < n0 < n1 < n2 <= 1.0` 且 `aux_graze != aux_face`（范围 `0..15`），可选启用 `cel_base`/`cel_ndl` 卡通阴影斜坡柔化与 `paint_blend`（`0..1`）/`paint_base`/`paint_ndl` 漆面混合（遮罩取自 `aux_graze.a`），自动提升所需 `aux_srv_count`。
+- `tex_uv_st_override` / `tex_mask_override` 参数以英文逗号 `,` 分隔，并自动启用 `uses_iniparams_buffer = 1`。
+
+#### 3. `PB_DXIL_INLINE_V2`（SESE 子 CFG 多阶段 DXIL 内联嫁接）
+
+面向复杂卡通/描边着色器的无侵入分阶段内联：在宿主 SM6 DXIL 像素着色器内通过 6 锚点语义识别与 SESE（单入口单出口）子 CFG 内联，直接将预编译 DXIL 辅助阶段 `.dxil`/`.cso` 片段拼入宿主函数体并通过零售 `IDxcValidator` 校验。
+
+```ini
+[CustomShaderInlineToon]
+scope = caller
+ps_epilogue = pb_inline_main.dxilp
+ps_aux_slots = 72, 73, 76
+drawindexed = from_caller
+```
+
+`pb_inline_main.dxilp` 示例：
+
+```llvm
+; PB_DXIL_INLINE_V2
+uses_iniparams_buffer = 1
+aux_srv_count = 3
+carry_float4_count = 2
+stage = toon_albedo, blob=stages/toon_albedo.dxil
+stage = toon_cel_shade, blob=stages/toon_cel_shade.dxil, optional=1
+stage = toon_paint, blob=stages/toon_paint.dxil, optional=1
+stage = toon_rim, blob=stages/toon_rim.dxil, optional=1
+stage = toon_mrt_o2w, blob=stages/toon_mrt_o2w.dxil, optional=1
+stage = outline_main, blob=stages/outline_main.dxil, optional=1
+```
+
+| 阶段类型 | 作用与约束 |
+| --- | --- |
+| `toon_albedo` | 宿主反照率采样锚点；若匹配成功且 `carry_float4_count > 0`，可将最多 3 个 `float4` 跨阶段携带值（`carry0`–`carry2`）传递给后续被其支配的阶段 |
+| `toon_cel_shade` | 卡通阶梯阴影阶段 |
+| `toon_paint` | 漆面/高光着色阶段 |
+| `toon_rim` | 边缘光阶段 |
+| `toon_mrt_o2w` | MRT 世界法线/材质输出阶段 |
+| `outline_main` | 描边主着色阶段 |
+
+- `carry_float4_count`：取值 `0`–`3`（默认 `0`），控制由 `toon_albedo` 向下游阶段传递的 `float4` 携带寄存器数量。
+- `optional = 1`：当宿主着色器不含对应语义锚点时跳过该阶段而非报错中止；若全部阶段均未命中宿主着色器，则整体拒绝嫁接并回退原像素着色器。
+- `blob` 路径相对于 `.dxilp` 所在目录解析，辅助字节码哈希参与嫁接缓存键，修改或 F10 重载自动重建。
 
 ### 多分辨率离屏 RT 池与声明式清屏
 

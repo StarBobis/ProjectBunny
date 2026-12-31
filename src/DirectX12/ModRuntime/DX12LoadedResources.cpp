@@ -1996,7 +1996,9 @@ DX12LoadedResource *EnsurePersistentRwTexture(
 			record.drawSrvWidth = width;
 			record.drawSrvHeight = height;
 			record.drawSrvMipLevels = mips;
-			record.primaryTextureView = std::make_shared<DX12TextureView>(device, texture, srvDesc, srvHeap, 0);
+			auto primaryView = std::make_shared<DX12TextureView>(device, texture, srvDesc, srvHeap, 0);
+			primaryView->isPersistentRwTexture = true;
+			record.primaryTextureView = std::move(primaryView);
 			texture = nullptr;
 			srvHeap = nullptr;
 		} else {

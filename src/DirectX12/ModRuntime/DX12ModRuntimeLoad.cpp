@@ -354,7 +354,7 @@ bool IsComputePreSkinTextureOverride(const Bunny::TextureOverrideConfig &config)
 {
 	return config.hasCsHash && !config.preSkinMatchCsSrvHashes.empty() &&
 		(!config.preSkinCsSrvResources.empty() || config.nativePaletteDrawCapture ||
-		 !config.nativePreSkinCommandList.empty());
+		 !config.nativePreSkinCommandList.empty() || !config.nativePreSkinOutputResource.empty());
 }
 
 
@@ -4631,7 +4631,8 @@ bool DX12ModRuntimeLoad(
 	}
 	const bool nativePaletteTracking = std::any_of(textureOverrides.begin(), textureOverrides.end(), [](const auto &bucket) {
 		return std::any_of(bucket.second.begin(), bucket.second.end(), [](const auto &config) {
-			return (config.nativePaletteDrawCapture || !config.nativePreSkinCommandList.empty()) &&
+			return (config.nativePaletteDrawCapture || !config.nativePreSkinCommandList.empty() ||
+					!config.nativePreSkinOutputResource.empty()) &&
 				IsComputePreSkinTextureOverride(config);
 		});
 	});
@@ -4980,8 +4981,16 @@ bool DX12ModRuntimeLoad(
 				if (slot != 0)
 					testRes(resName);
 			}
+			int ifDepth = 0;
 			for (const auto &action : config.actions) {
-				if (!action.resource.empty() &&
+				if (action.kind == Bunny::CommandListActionKind::ControlFlow) {
+					if (action.key.starts_with(L"if "))
+						++ifDepth;
+					else if (action.key == L"endif" && ifDepth > 0)
+						--ifDepth;
+					continue;
+				}
+				if (ifDepth == 0 && !action.resource.empty() &&
 					(action.target.kind == Bunny::CommandListTargetKind::IndexBuffer ||
 						(action.target.kind == Bunny::CommandListTargetKind::VertexBuffer && action.target.slot != 0))) {
 					testRes(action.resource);

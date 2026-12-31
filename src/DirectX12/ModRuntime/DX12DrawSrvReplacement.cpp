@@ -145,7 +145,8 @@ bool DX12ModApplyOrderedDrawSrvReplacement(
 			return false;
 		const std::span<const DX12ModIaReplacement::DrawSrvTablePatch> patchSpan(*draw.orderedSrvPatches);
 		const bool applied = DX12DrawSrvReplacementUtils::ApplyPending(
-			device.device, commandList, patchSpan, applyState, false, false, true, runtimeState);
+			device.device, commandList, patchSpan, applyState, false, false, true, runtimeState,
+			draw.auxSrvRootParam, draw.callerAuxSrvViews.empty() ? nullptr : &draw.callerAuxSrvViews);
 #if DX12_TIMING_BUILD
 		if (applied && DX12DiagLog::DebugEnabled()) {
 			for (const auto &patch : patchSpan) {
@@ -178,7 +179,8 @@ bool DX12ModApplyOrderedDrawSrvReplacement(
 	const bool applied = DX12DrawSrvReplacementUtils::ApplyPending(
 		device.device, commandList,
 		std::span<const DX12ModIaReplacement::DrawSrvTablePatch>(tlsMergedPatches),
-		applyState, false, false, true, runtimeState);
+		applyState, false, false, true, runtimeState,
+		draw.auxSrvRootParam, draw.callerAuxSrvViews.empty() ? nullptr : &draw.callerAuxSrvViews);
 #if DX12_TIMING_BUILD
 	if (applied && DX12DiagLog::DebugEnabled()) {
 		for (const auto &patch : tlsMergedPatches) {

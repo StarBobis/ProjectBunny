@@ -5002,7 +5002,8 @@ static UINT64 NativePaletteOnlySrvMaskLocked(uint64_t shaderHash)
 		if (index >= gPreSkinTextureOverrides.size())
 			return 0;
 		const auto *config = gPreSkinTextureOverrides[index].config.get();
-		if (!config || (!config->nativePaletteDrawCapture && config->nativePreSkinCommandList.empty()) ||
+		if (!config || (!config->nativePaletteDrawCapture && config->nativePreSkinCommandList.empty() &&
+						config->nativePreSkinOutputResource.empty()) ||
 			config->nativePaletteSrvSlot >= 64 || config->preSkinMatchCsSrvHashes.empty())
 			return 0;
 		mask |= UINT64{1} << config->nativePaletteSrvSlot;
@@ -5052,6 +5053,39 @@ static void SuppressPreSkinOutputResizeForOriginalResource(
 	ID3D12GraphicsCommandList *commandList,
 	ID3D12Resource *originalResource,
 	UINT64 cachedOriginalGpuVa);
+
+static void RegisterTagOnlyPreSkinOutput(
+	ID3D12GraphicsCommandList *commandList,
+	const Bunny::TextureOverrideConfig &config,
+	const DX12DescriptorSummary &outputDescriptor)
+{
+	if (!commandList || config.nativePreSkinOutputResource.empty())
+		return;
+	const uint64_t producerTag = config.preSkinOutputProducerTag
+		? config.preSkinOutputProducerTag
+		: DX12HashPreSkinResourceTag(Bunny::IniDocumentText::ToLower(
+			DX12ComputeResourceRef::Capture(config.nativePreSkinOutputResource).name));
+	if (!producerTag)
+		return;
+	ID3D12Resource *nativeU0 = (outputDescriptor.resource && outputDescriptor.hasResourceDesc)
+		? outputDescriptor.resource
+		: ResolvePreSkinBindingResource(outputDescriptor);
+	const UINT64 originalByteWidth = DescriptorViewSize(outputDescriptor);
+	if (!nativeU0 || !originalByteWidth || outputDescriptor.resourceOffset)
+		return;
+	const UINT64 cachedOriginalGpuVa = (outputDescriptor.resource == nativeU0)
+		? outputDescriptor.gpuVirtualAddress
+		: 0;
+	if (config.preSkinNamespaceIndex >= 0) {
+		DX12ModMarkNamespacePreSkinActive(
+			config.preSkinNamespaceIndex, DX12RuntimeState::GetPresentCount());
+	}
+	// Stride = 0 + resizedResource == nativeU0 marks a tag-only identity record:
+	// IA binding extracts vb0PreSkinProducerTag without redirecting VB0 or issuing barriers.
+	RegisterPreSkinOutputResizeInternal(
+		commandList, nativeU0, nativeU0, cachedOriginalGpuVa, cachedOriginalGpuVa,
+		originalByteWidth, originalByteWidth, 0, producerTag);
+}
 
 static bool ExecuteNativePreSkinCommandList(
 	ID3D12GraphicsCommandList *commandList,
@@ -5342,6 +5376,7 @@ bool DX12ModTryCapturePaletteOnlyForRuntime(
 
 	DX12NativePreSkinDispatchRequest customRequest{};
 	bool runCustomPreSkin = false;
+	bool runTagOnlyPreSkin = false;
 	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
 	if (generation != DX12ModGetReloadGenerationFast()) {
 		ReleaseSRWLockShared(&gModLock);
@@ -5363,6 +5398,10 @@ bool DX12ModTryCapturePaletteOnlyForRuntime(
 				customRequest.hasPalette = true;
 			}
 			runCustomPreSkin = true;
+		} else if (!match.config->nativePreSkinOutputResource.empty()) {
+			customRequest.config = std::move(match.config);
+			customRequest.outputDescriptor = output.descriptor;
+			runTagOnlyPreSkin = true;
 		} else {
 			CaptureNativePaletteForProducer(commandList, *match.config, output.descriptor, srvs, generation);
 		}
@@ -5378,6 +5417,8 @@ bool DX12ModTryCapturePaletteOnlyForRuntime(
 		if (ExecuteNativePreSkinCommandList(commandList, customRequest, generation, groups, effectiveRuntime) &&
 			customRequest.handlingSkip && skipOriginalDispatch)
 			*skipOriginalDispatch = true;
+	} else if (runTagOnlyPreSkin && customRequest.config) {
+		RegisterTagOnlyPreSkinOutput(commandList, *customRequest.config, customRequest.outputDescriptor);
 	}
 	DX12_PROF_COUNT("NativePaletteSparseProbe");
 	return true;
@@ -7185,6 +7226,12 @@ bool DX12ModApplyPreSkinningUavReplacement(
 		const auto &config = *hashMatch.config;
 		if (config.nativePaletteDrawCapture) {
 			CaptureNativePaletteForProducer(commandList, config, hashBinding.descriptor, srvs, reloadGeneration);
+			if (ownsDevice)
+				device->Release();
+			return false;
+		}
+		if (config.nativePreSkinCommandList.empty() && !config.nativePreSkinOutputResource.empty()) {
+			RegisterTagOnlyPreSkinOutput(commandList, config, hashBinding.descriptor);
 			if (ownsDevice)
 				device->Release();
 			return false;
