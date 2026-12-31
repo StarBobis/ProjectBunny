@@ -113,7 +113,7 @@ additional_foreground_window = My Controller
 | `proxy_d3d12` | 空（默认 `System32\d3d12.dll`，需重启） | 自定义代理链下游 `d3d12` DLL 路径（支持相对 DLL 目录、绝对路径或按 `SearchPathW` 系统搜索），带自加载递归保护并在失败时自动回退至 `System32\d3d12.dll` |
 | `skip_swapchain_wrap` | `0`（需重启） | 设为 `1` 时跳过 DXGI 交换链包装，直接返回原生交换链对象（适用于特殊宿主/叠层冲突排查，同步兼容 `GIMI_HOSTED_RESHADE_DLL` / `GIMI_HOSTED_RESHADE_CONFIG` 托管 ReShade D3D12 与多交换链动态主渲染交换链选举） |
 | `load_library_redirect` | `2`（启用 `proxy_d3d12` 时自动为 `0`） | 拦截 `LoadLibraryExW` 对 `System32\d3d12.dll` 绝对路径的加载并重定向到本机代理 `d3d12.dll`（`0` 关闭、`1` 延迟启用、`2` 启动即安装；支持 `SUPPRESS_3DMIGOTO_REDIRECT` 单次线程级抑制与 `original_d3d12.dll` 绕过） |
-| `extra_libraries` | 空 | 分号或换行分隔的隔离目录扩展 DLL 列表（支持环境变量展开与双引号路径），在加载器锁外使用独立依赖搜索路径加载并自动屏蔽自加载与 `System32\d3d12.dll`；配置后自动启用早期 `LoadLibrary*` IAT 引导以确保扩展先于 Streamline 等中间件加载；加载外部图形中间件后，全套 DX12/DXGI Wrapper 支持通过 `IID_ReShadeUnwrappedObject`（`{7F2C9A11-3B4E-4D6A-812F-5E9CD37A1B42}`）解包底层原生对象，且对 `DEFAULT` 堆 1D/2D/3D GPU 纹理自动直通（跳过包装以保护 NGX/Streamline/FSR 深度与引导贴图，Buffer 保持包装）；若同目录存在 `pb_i18n.json` UTF-8 词典，自动为扩展内嵌 Dear ImGui 启用无侵入运行时本地化 |
+| `extra_libraries` | 空 | 分号或换行分隔的隔离目录扩展 DLL 列表（支持环境变量展开与双引号路径），在加载器锁外使用独立依赖搜索路径加载并自动屏蔽自加载与 `System32\d3d12.dll`；配置后自动启用早期 `LoadLibrary*` IAT 引导以确保扩展先于 Streamline 等中间件加载；加载外部图形中间件后，全套 DX12/DXGI Wrapper 支持通过 `IID_ReShadeUnwrappedObject`（`{7F2C9A11-3B4E-4D6A-812F-5E9CD37A1B42}`）解包底层原生对象，且对 `DEFAULT` 堆、保留资源及不可 CPU 映射的 `CUSTOM` 堆 1D/2D/3D GPU 纹理自动直通（跳过包装以保护 NGX/Streamline/FSR 深度与引导贴图，同时保留完整原生追踪，Buffer 与 CPU 可访问的 `CUSTOM` 堆纹理保持包装）；若同目录存在 `pb_i18n.json` UTF-8 词典，自动为扩展内嵌 Dear ImGui 启用无侵入运行时本地化 |
 | `allow_extra_swapchain_hooks` | `1` | 设为 `1` 时允许 `DXGIHooks` 与通过 `extra_libraries` 加载的模块、本地代理 `dxgi.dll` 及常见第三方图形中间件链式共存，自动解包命令队列并保留交换链拦截 |
 | `bypass_foreign_private_devices` | `1` | 设为 `1` 时在游戏主 D3D12 设备完成包装后，允许第三方图形扩展/神经渲染辅助模块创建的私有辅助 D3D12 设备及显式 `System32\d3d12.dll` 加载直通，避免包装冲突 |
 | `clear_unknown_settings` | `1`（模板显式设为 `0`） | `0` 保留未加载 Mod 的已保存变量；`1` 在连续两次显式重载观察到相同未知项后清理。用户设置写回采用与 DX11 共用的 SSMT 跨进程加锁原地合并与 `.ssmt-backup-<sha256>` 内容寻址备份机制 |
@@ -133,7 +133,7 @@ additional_foreground_window = My Controller
 
 #### `extra_libraries` 伴随本地化词典（`pb_i18n.json`）
 
-在通过 `extra_libraries` 加载的扩展 DLL 同目录下放置 UTF-8 编码的 `pb_i18n.json`（允许 BOM），运行时会自动为扩展内嵌 Dear ImGui 界面提供无侵入文本翻译，按 `exact`（含首尾空白裁剪）→ `prefixRules` → `fragments`（别名 `inlineFragments`）依次匹配：
+在通过 `extra_libraries` 加载的扩展 DLL 同目录下放置 UTF-8 编码的 `pb_i18n.json`（允许 BOM），运行时会自动为扩展内嵌 Dear ImGui 界面提供无侵入文本翻译：先按 `exact`（含首尾空白裁剪）精确查表，未命中再匹配 `prefixRules`；命中 `prefixRules` 时，对其前后缀之间的中间片段自动应用 `fragments`（别名 `inlineFragments`）子串替换：
 
 ```json
 {
@@ -144,7 +144,7 @@ additional_foreground_window = My Controller
     { "prefix": "Frame time: ", "replace": "帧耗时: ", "suffix": " fps", "replace_suffix": " 帧/秒" }
   ],
   "fragments": {
-    "Enabled": "已启用"
+    " ms / ": " 毫秒 / "
   }
 }
 ```

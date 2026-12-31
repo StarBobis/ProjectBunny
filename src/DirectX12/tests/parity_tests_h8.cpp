@@ -690,6 +690,63 @@ private:
 	ID3D12Object *mTarget = nullptr;
 };
 
+class H8ScopedExtraLibrariesReset final
+{
+public:
+	H8ScopedExtraLibrariesReset() { DX12ExtraLibraries::ResetForTests(); }
+	~H8ScopedExtraLibrariesReset() { DX12ExtraLibraries::ResetForTests(); }
+	H8ScopedExtraLibrariesReset(const H8ScopedExtraLibrariesReset &) = delete;
+	H8ScopedExtraLibrariesReset &operator=(const H8ScopedExtraLibrariesReset &) = delete;
+};
+
+class H8ReShadeChainProxy final : public IUnknown
+{
+public:
+	explicit H8ReShadeChainProxy(IUnknown *target)
+		: mTarget(target)
+	{
+		if (mTarget)
+			mTarget->AddRef();
+	}
+
+	~H8ReShadeChainProxy()
+	{
+		if (mTarget)
+			mTarget->Release();
+	}
+
+	HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppvObject) override
+	{
+		if (!ppvObject)
+			return E_POINTER;
+		*ppvObject = nullptr;
+		if (IsEqualIID(riid, IID_ReShadeUnwrappedObject) && mTarget) {
+			mTarget->AddRef();
+			*ppvObject = mTarget;
+			return S_OK;
+		}
+		if (IsEqualIID(riid, __uuidof(IUnknown))) {
+			AddRef();
+			*ppvObject = static_cast<IUnknown *>(this);
+			return S_OK;
+		}
+		return E_NOINTERFACE;
+	}
+
+	ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(++mRefs); }
+	ULONG STDMETHODCALLTYPE Release() override
+	{
+		const ULONG r = static_cast<ULONG>(--mRefs);
+		if (r == 0)
+			delete this;
+		return r;
+	}
+
+private:
+	std::atomic<long> mRefs{ 1 };
+	IUnknown *mTarget = nullptr;
+};
+
 void TestH802SsmtOverlayLanguageReshadeSwapChainParity(IDXGIFactory4 *factory, ID3D12Device *device)
 {
 	std::error_code ec;
@@ -772,6 +829,92 @@ void TestH802SsmtOverlayLanguageReshadeSwapChainParity(IDXGIFactory4 *factory, I
 			"H8-02 IID_ReShadeUnwrappedObject returns native ID3D12GraphicsCommandList*");
 		unwrappedList->Release();
 
+		ID3D12CommandAllocator *unwrappedAlloc = nullptr;
+		H8CheckHr(ctx.allocator->QueryInterface(IID_ReShadeUnwrappedObject, reinterpret_cast<void **>(&unwrappedAlloc)),
+			"H8-02 QI IID_ReShadeUnwrappedObject on command allocator wrapper");
+		H8Require(unwrappedAlloc == static_cast<ID3D12CommandAllocator *>(DX12Wrapper::Unwrap(ctx.allocator.Get())),
+			"H8-02 IID_ReShadeUnwrappedObject returns native ID3D12CommandAllocator*");
+		unwrappedAlloc->Release();
+
+		ID3D12Fence *unwrappedFence = nullptr;
+		H8CheckHr(ctx.fence->QueryInterface(IID_ReShadeUnwrappedObject, reinterpret_cast<void **>(&unwrappedFence)),
+			"H8-02 QI IID_ReShadeUnwrappedObject on fence wrapper");
+		H8Require(unwrappedFence == static_cast<ID3D12Fence *>(DX12Wrapper::Unwrap(ctx.fence.Get())),
+			"H8-02 IID_ReShadeUnwrappedObject returns native ID3D12Fence*");
+		unwrappedFence->Release();
+
+		D3D12_DESCRIPTOR_HEAP_DESC srvHeapDesc{};
+		srvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+		srvHeapDesc.NumDescriptors = 4;
+		srvHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+		ComPtr<ID3D12DescriptorHeap> wrappedSrvHeap;
+		H8CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&srvHeapDesc, IID_PPV_ARGS(&wrappedSrvHeap)),
+			"H8-02 create descriptor heap for IID_ReShadeUnwrappedObject");
+		ID3D12DescriptorHeap *unwrappedHeap = nullptr;
+		H8CheckHr(wrappedSrvHeap->QueryInterface(IID_ReShadeUnwrappedObject, reinterpret_cast<void **>(&unwrappedHeap)),
+			"H8-02 QI IID_ReShadeUnwrappedObject on descriptor heap wrapper");
+		H8Require(unwrappedHeap == static_cast<ID3D12DescriptorHeap *>(DX12Wrapper::Unwrap(wrappedSrvHeap.Get())),
+			"H8-02 IID_ReShadeUnwrappedObject returns native ID3D12DescriptorHeap*");
+		unwrappedHeap->Release();
+
+		// Auxiliary debug wrappers (DX12DebugWrappers.h) also honor IID_ReShadeUnwrappedObject.
+		ComPtr<ID3D12DebugDevice> wrappedDbgDev;
+		if (SUCCEEDED(ctx.wrappedDevice.As(&wrappedDbgDev)) && wrappedDbgDev) {
+			ID3D12DebugDevice *unwrappedDbgDev = nullptr;
+			H8CheckHr(wrappedDbgDev->QueryInterface(IID_ReShadeUnwrappedObject, reinterpret_cast<void **>(&unwrappedDbgDev)),
+				"H8-02 QI IID_ReShadeUnwrappedObject on DebugDeviceWrapper");
+			H8Require(unwrappedDbgDev != nullptr && unwrappedDbgDev != wrappedDbgDev.Get() &&
+				unwrappedDbgDev == static_cast<ID3D12DebugDevice *>(DX12Wrapper::Unwrap(wrappedDbgDev.Get())),
+				"H8-02 DebugDeviceWrapper unwraps to native ID3D12DebugDevice*");
+			unwrappedDbgDev->Release();
+		}
+		ComPtr<ID3D12InfoQueue> wrappedInfoQueue;
+		if (SUCCEEDED(ctx.wrappedDevice.As(&wrappedInfoQueue)) && wrappedInfoQueue) {
+			ID3D12InfoQueue *unwrappedIq = nullptr;
+			H8CheckHr(wrappedInfoQueue->QueryInterface(IID_ReShadeUnwrappedObject, reinterpret_cast<void **>(&unwrappedIq)),
+				"H8-02 QI IID_ReShadeUnwrappedObject on InfoQueueWrapper");
+			H8Require(unwrappedIq != nullptr && unwrappedIq != wrappedInfoQueue.Get() &&
+				unwrappedIq == static_cast<ID3D12InfoQueue *>(DX12Wrapper::Unwrap(wrappedInfoQueue.Get())),
+				"H8-02 InfoQueueWrapper unwraps to native ID3D12InfoQueue*");
+			unwrappedIq->Release();
+		}
+		ComPtr<ID3D12DebugCommandQueue> wrappedDbgQueue;
+		if (SUCCEEDED(ctx.queue.As(&wrappedDbgQueue)) && wrappedDbgQueue) {
+			ID3D12DebugCommandQueue *unwrappedDbgQ = nullptr;
+			H8CheckHr(wrappedDbgQueue->QueryInterface(IID_ReShadeUnwrappedObject, reinterpret_cast<void **>(&unwrappedDbgQ)),
+				"H8-02 QI IID_ReShadeUnwrappedObject on DebugCommandQueueWrapper");
+			H8Require(unwrappedDbgQ != nullptr && unwrappedDbgQ != wrappedDbgQueue.Get() &&
+				unwrappedDbgQ == static_cast<ID3D12DebugCommandQueue *>(DX12Wrapper::Unwrap(wrappedDbgQueue.Get())),
+				"H8-02 DebugCommandQueueWrapper unwraps to native ID3D12DebugCommandQueue*");
+			unwrappedDbgQ->Release();
+		}
+		ComPtr<ID3D12DebugCommandList> wrappedDbgList;
+		if (SUCCEEDED(ctx.list.As(&wrappedDbgList)) && wrappedDbgList) {
+			ID3D12DebugCommandList *unwrappedDbgL = nullptr;
+			H8CheckHr(wrappedDbgList->QueryInterface(IID_ReShadeUnwrappedObject, reinterpret_cast<void **>(&unwrappedDbgL)),
+				"H8-02 QI IID_ReShadeUnwrappedObject on DebugCommandListWrapper");
+			H8Require(unwrappedDbgL != nullptr && unwrappedDbgL != wrappedDbgList.Get() &&
+				unwrappedDbgL == static_cast<ID3D12DebugCommandList *>(DX12Wrapper::Unwrap(wrappedDbgList.Get())),
+				"H8-02 DebugCommandListWrapper unwraps to native ID3D12DebugCommandList*");
+			unwrappedDbgL->Release();
+		}
+
+		// Nested single-hop forwarding & null output guard on TryHandleReShadeUnwrappedObject.
+		ComPtr<H8ReShadeChainProxy> chainProxy;
+		chainProxy.Attach(new H8ReShadeChainProxy(ctx.nativeDevice.Get()));
+		void *chainedRaw = nullptr;
+		HRESULT chainedHr = E_FAIL;
+		H8Require(DX12WrapperDetail::TryHandleReShadeUnwrappedObject(
+			chainProxy.Get(), IID_ReShadeUnwrappedObject, &chainedRaw, chainedHr) &&
+			chainedHr == S_OK && chainedRaw == ctx.nativeDevice.Get(),
+			"H8-02 TryHandleReShadeUnwrappedObject forwards through nested ReShade proxy in one hop");
+		static_cast<IUnknown *>(chainedRaw)->Release();
+		HRESULT nullPtrHr = S_OK;
+		H8Require(DX12WrapperDetail::TryHandleReShadeUnwrappedObject(
+			ctx.nativeDevice.Get(), IID_ReShadeUnwrappedObject, nullptr, nullPtrHr) &&
+			nullPtrHr == E_POINTER,
+			"H8-02 TryHandleReShadeUnwrappedObject rejects null ppvObject with E_POINTER");
+
 		D3D12_HEAP_PROPERTIES heapProps{};
 		heapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
 		D3D12_RESOURCE_DESC bufDesc{};
@@ -795,45 +938,163 @@ void TestH802SsmtOverlayLanguageReshadeSwapChainParity(IDXGIFactory4 *factory, I
 			"H8-02 IID_ReShadeUnwrappedObject returns native ID3D12Resource*");
 		unwrappedRes->Release();
 
-		// When external graphics middleware is loaded via extra_libraries, GPU-only
-		// default-heap textures stay native (covering RT/DS/UAV and copy-only depth/guide
-		// textures passed into NGX/Streamline) while buffers remain wrapped.
-		DX12ExtraLibraries::ResetForTests();
-		DX12ExtraLibraries::RegisterLoadedModule(GetModuleHandleW(nullptr), L"C:\\fake\\ReShade64.asi");
-		D3D12_RESOURCE_DESC rtDesc{};
-		rtDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-		rtDesc.Width = 64;
-		rtDesc.Height = 64;
-		rtDesc.DepthOrArraySize = 1;
-		rtDesc.MipLevels = 1;
-		rtDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-		rtDesc.SampleDesc.Count = 1;
-		rtDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-		ComPtr<ID3D12Resource> rtTex;
-		H8CheckHr(ctx.wrappedDevice->CreateCommittedResource(
-			&heapProps, D3D12_HEAP_FLAG_NONE, &rtDesc,
-			D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&rtTex)),
-			"H8-02 create RT texture under extra_libraries");
-		H8Require(DX12Wrapper::Unwrap(rtTex.Get()) == rtTex.Get(),
-			"H8-02 default-heap RT texture stays unwrapped when extra_libraries loaded");
-		D3D12_RESOURCE_DESC copyDepthDesc = rtDesc;
-		copyDepthDesc.Format = DXGI_FORMAT_R32_FLOAT;
-		copyDepthDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
-		ComPtr<ID3D12Resource> copyDepthTex;
-		H8CheckHr(ctx.wrappedDevice->CreateCommittedResource(
-			&heapProps, D3D12_HEAP_FLAG_NONE, &copyDepthDesc,
-			D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&copyDepthTex)),
-			"H8-02 create copy-only depth texture under extra_libraries");
-		H8Require(DX12Wrapper::Unwrap(copyDepthTex.Get()) == copyDepthTex.Get(),
-			"H8-02 default-heap copy-only GPU texture stays unwrapped when extra_libraries loaded");
-		ComPtr<ID3D12Resource> extraBuf;
-		H8CheckHr(ctx.wrappedDevice->CreateCommittedResource(
-			&heapProps, D3D12_HEAP_FLAG_NONE, &bufDesc,
-			D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&extraBuf)),
-			"H8-02 create buffer under extra_libraries");
-		H8Require(DX12Wrapper::Unwrap(extraBuf.Get()) != extraBuf.Get(),
-			"H8-02 buffer remains wrapped when extra_libraries loaded");
-		DX12ExtraLibraries::ResetForTests();
+		// When external graphics middleware is loaded via extra_libraries, non-CPU-accessible
+		// GPU textures (DEFAULT and CUSTOM/NOT_AVAILABLE heaps) stay native (covering RT/DS/UAV
+		// and copy-only depth/guide textures passed into NGX/Streamline), while buffers and
+		// CPU-accessible CUSTOM textures remain wrapped, and unwrapped textures preserve full
+		// native gResourceByPtr tracking + SRV + CopyTextureRegion + lifetime eviction.
+		{
+			H8ScopedExtraLibrariesReset extraReset;
+			H8Require(!DX12ExtraLibraries::HasLoadedModules(),
+				"H8-02 HasLoadedModules false after reset");
+			DX12ExtraLibraries::RegisterLoadedModule(GetModuleHandleW(nullptr), L"C:\\fake\\ReShade64.asi");
+			H8Require(DX12ExtraLibraries::HasLoadedModules(),
+				"H8-02 HasLoadedModules true after RegisterLoadedModule");
+
+			D3D12_RESOURCE_DESC rtDesc{};
+			rtDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+			rtDesc.Width = 64;
+			rtDesc.Height = 64;
+			rtDesc.DepthOrArraySize = 1;
+			rtDesc.MipLevels = 1;
+			rtDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+			rtDesc.SampleDesc.Count = 1;
+			rtDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+			ComPtr<ID3D12Resource> rtTex;
+			H8CheckHr(ctx.wrappedDevice->CreateCommittedResource(
+				&heapProps, D3D12_HEAP_FLAG_NONE, &rtDesc,
+				D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&rtTex)),
+				"H8-02 create RT texture under extra_libraries");
+			H8Require(DX12Wrapper::Unwrap(rtTex.Get()) == rtTex.Get(),
+				"H8-02 default-heap RT texture stays unwrapped when extra_libraries loaded");
+
+			D3D12_RESOURCE_DESC copyDepthDesc = rtDesc;
+			copyDepthDesc.Format = DXGI_FORMAT_R32_FLOAT;
+			copyDepthDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+			ComPtr<ID3D12Resource> copyDepthTex;
+			H8CheckHr(ctx.wrappedDevice->CreateCommittedResource(
+				&heapProps, D3D12_HEAP_FLAG_NONE, &copyDepthDesc,
+				D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&copyDepthTex)),
+				"H8-02 create copy-only depth texture under extra_libraries");
+			H8Require(DX12Wrapper::Unwrap(copyDepthTex.Get()) == copyDepthTex.Get(),
+				"H8-02 default-heap copy-only GPU texture stays unwrapped when extra_libraries loaded");
+
+			// Verify native tracking & release-sentinel eviction still work on unwrapped textures.
+			DX12ResourceCollectQueue::DrainForSnapshot("h8_02_unwrapped_tex_create");
+			D3D12_RESOURCE_DESC trackedDesc{};
+			UINT64 trackedGen = 0;
+			H8Require(DX12LookupTrackedResourceFast(copyDepthTex.Get(), &trackedDesc, nullptr, nullptr, nullptr, &trackedGen) &&
+				trackedGen != 0 && trackedDesc.Width == 64 && trackedDesc.Format == DXGI_FORMAT_R32_FLOAT,
+				"H8-02 unwrapped default-heap texture is still tracked in gResourceByPtr");
+			ID3D12Resource *evictedTexPtr = copyDepthTex.Get();
+			copyDepthTex.Reset();
+			DX12ResourceCollectQueue::DrainForSnapshot("h8_02_unwrapped_tex_evict");
+			H8Require(!DX12LookupTrackedResourceFast(evictedTexPtr, nullptr, nullptr, nullptr, nullptr, nullptr),
+				"H8-02 unwrapped default-heap texture is evicted from gResourceByPtr on Release");
+
+			// Verify unwrapped DEFAULT texture works cleanly with wrapped UPLOAD buffer CopyTextureRegion + SRV.
+			D3D12_RESOURCE_DESC smallTexDesc{};
+			smallTexDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+			smallTexDesc.Width = 4;
+			smallTexDesc.Height = 4;
+			smallTexDesc.DepthOrArraySize = 1;
+			smallTexDesc.MipLevels = 1;
+			smallTexDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+			smallTexDesc.SampleDesc.Count = 1;
+			ComPtr<ID3D12Resource> assetTex;
+			H8CheckHr(ctx.wrappedDevice->CreateCommittedResource(
+				&heapProps, D3D12_HEAP_FLAG_NONE, &smallTexDesc,
+				D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&assetTex)),
+				"H8-02 create 4x4 asset texture under extra_libraries");
+			H8Require(DX12Wrapper::Unwrap(assetTex.Get()) == assetTex.Get(),
+				"H8-02 default-heap 4x4 texture stays unwrapped under extra_libraries");
+
+			D3D12_HEAP_PROPERTIES uploadProps{};
+			uploadProps.Type = D3D12_HEAP_TYPE_UPLOAD;
+			D3D12_RESOURCE_DESC uploadBufDesc = bufDesc;
+			uploadBufDesc.Width = 4 * D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
+			ComPtr<ID3D12Resource> uploadBuf;
+			H8CheckHr(ctx.wrappedDevice->CreateCommittedResource(
+				&uploadProps, D3D12_HEAP_FLAG_NONE, &uploadBufDesc,
+				D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&uploadBuf)),
+				"H8-02 create upload buffer under extra_libraries");
+			H8Require(DX12Wrapper::Unwrap(uploadBuf.Get()) != uploadBuf.Get(),
+				"H8-02 upload buffer remains wrapped under extra_libraries");
+			void *mapped = nullptr;
+			H8CheckHr(uploadBuf->Map(0, nullptr, &mapped), "H8-02 map upload buffer");
+			std::memset(mapped, 0x7F, static_cast<size_t>(uploadBufDesc.Width));
+			uploadBuf->Unmap(0, nullptr);
+
+			ctx.Reset();
+			D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+			dstLoc.pResource = assetTex.Get();
+			dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+			D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+			srcLoc.pResource = uploadBuf.Get();
+			srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+			srcLoc.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+			srcLoc.PlacedFootprint.Footprint.Width = 4;
+			srcLoc.PlacedFootprint.Footprint.Height = 4;
+			srcLoc.PlacedFootprint.Footprint.Depth = 1;
+			srcLoc.PlacedFootprint.Footprint.RowPitch = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
+			ctx.list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+			D3D12_RESOURCE_BARRIER barrier{};
+			barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+			barrier.Transition.pResource = assetTex.Get();
+			barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+			barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+			barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+			ctx.list->ResourceBarrier(1, &barrier);
+			ctx.ExecuteAndWait();
+
+			D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+			srvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+			srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+			srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+			srvDesc.Texture2D.MipLevels = 1;
+			ctx.wrappedDevice->CreateShaderResourceView(
+				assetTex.Get(), &srvDesc, wrappedSrvHeap->GetCPUDescriptorHandleForHeapStart());
+			ctx.DumpDebugMessages();
+			H8Require(ctx.debugErrorCount == 0,
+				"H8-02 unwrapped default-heap texture CopyTextureRegion + SRV produces 0 Debug Layer errors");
+
+			// GPU-only CUSTOM heap (NOT_AVAILABLE) stays unwrapped; CPU-accessible CUSTOM heap stays wrapped.
+			D3D12_FEATURE_DATA_ARCHITECTURE arch{};
+			const bool isUma = SUCCEEDED(ctx.nativeDevice->CheckFeatureSupport(
+				D3D12_FEATURE_ARCHITECTURE, &arch, sizeof(arch))) && arch.UMA != FALSE;
+			D3D12_HEAP_PROPERTIES customGpuProps{};
+			customGpuProps.Type = D3D12_HEAP_TYPE_CUSTOM;
+			customGpuProps.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE;
+			customGpuProps.MemoryPoolPreference = isUma ? D3D12_MEMORY_POOL_L0 : D3D12_MEMORY_POOL_L1;
+			ComPtr<ID3D12Resource> customGpuTex;
+			if (SUCCEEDED(ctx.wrappedDevice->CreateCommittedResource(
+				&customGpuProps, D3D12_HEAP_FLAG_NONE, &smallTexDesc,
+				D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&customGpuTex))) && customGpuTex) {
+				H8Require(DX12Wrapper::Unwrap(customGpuTex.Get()) == customGpuTex.Get(),
+					"H8-02 GPU-only CUSTOM/NOT_AVAILABLE texture stays unwrapped when extra_libraries loaded");
+			}
+			D3D12_HEAP_PROPERTIES customCpuProps{};
+			customCpuProps.Type = D3D12_HEAP_TYPE_CUSTOM;
+			customCpuProps.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
+			customCpuProps.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+			ComPtr<ID3D12Resource> customCpuTex;
+			if (SUCCEEDED(ctx.wrappedDevice->CreateCommittedResource(
+				&customCpuProps, D3D12_HEAP_FLAG_NONE, &smallTexDesc,
+				D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&customCpuTex))) && customCpuTex) {
+				H8Require(DX12Wrapper::Unwrap(customCpuTex.Get()) != customCpuTex.Get(),
+					"H8-02 CPU-accessible CUSTOM/WRITE_BACK texture remains wrapped when extra_libraries loaded");
+			}
+
+			ComPtr<ID3D12Resource> extraBuf;
+			H8CheckHr(ctx.wrappedDevice->CreateCommittedResource(
+				&heapProps, D3D12_HEAP_FLAG_NONE, &bufDesc,
+				D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&extraBuf)),
+				"H8-02 create buffer under extra_libraries");
+			H8Require(DX12Wrapper::Unwrap(extraBuf.Get()) != extraBuf.Get(),
+				"H8-02 buffer remains wrapped when extra_libraries loaded");
+		}
+		H8Require(!DX12ExtraLibraries::HasLoadedModules(),
+			"H8-02 HasLoadedModules false after scoped reset");
 
 		// Simulate a third-party layer that breaks COM identity while forwarding GetPrivateData.
 		ComPtr<H8IdentityBreakingDeviceProxy> proxy;

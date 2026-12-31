@@ -156,20 +156,21 @@ drawindexed = from_caller
 uses_iniparams_buffer = 1
 space = auto_unpremultiply
 ; 可选：tex_sample_slot = 3
-; 可选：tex_uv_st_override = slot=3 cond_slot=0 cond_comp=0 cond_op=one cond_val=0.0 uv_slot=1
-; 可选：tex_mask_override = slot=4 cond_slot=0 cond_comp=1 cond_op=one cond_val=0.0 src_comp=3
+; 可选：tex_uv_st_override = slot=3, cond_slot=0, cond_comp=0, cond_op=one, cond_val=0.0, uv_slot=1
+; 可选：tex_mask_override = slot=4, cond_slot=0, cond_comp=1, cond_op=one, cond_val=0.0, src_comp=3
 ; 可选：declare = declare float @dx.op.unary.f32(i32, float)
-out_r = %ep_r
-out_g = %ep_g
-out_b = %ep_b
-out_a = %ep_a
+out_r = %pb_ep_r
+out_g = %pb_ep_g
+out_b = %pb_ep_b
+out_a = %pb_ep_a
 
 [Body]
-; 在此基于原始输出与 Root CBV (b0, space120) 计算 %ep_r/%ep_g/%ep_b/%ep_a
+; 在此基于 ${in_r}/${in_g}/${in_b}/${in_a}、${iniparams_handle} 与可选 ${texN_r}..${texN_a}
+; 计算 %pb_ep_r/%pb_ep_g/%pb_ep_b/%pb_ep_a（%pb_ep_ 前缀会在多出口基本块自动去重）
 ```
 
 - `space`：`auto_unpremultiply`（默认，自动处理预乘 Alpha）或 `direct`（直接作用于原输出分量）。
-- `tex_uv_st_override` / `tex_mask_override` 会自动启用 `uses_iniparams_buffer = 1`；若目标着色器不兼容、`[Rendering] ini_params = -1` 或根签名槽位已满，运行时会自动回退原像素着色器，F10 重载自动失效嫁接缓存。
+- `tex_uv_st_override` / `tex_mask_override` 参数以英文逗号 `,` 分隔，并自动启用 `uses_iniparams_buffer = 1`；若目标着色器不兼容、`[Rendering] ini_params = -1` 或根签名槽位已满，运行时会自动回退原像素着色器，F10 重载自动失效嫁接缓存。
 
 ### 多分辨率离屏 RT 池与声明式清屏
 

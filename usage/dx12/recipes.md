@@ -120,7 +120,8 @@ compute_full_write = 1
 [TextureOverridePreSkinBody]
 hash = 12345678
 cs_hash = 0123456789abcdef
-match_cs_bone_count = >= 64
+; 可选：按实际骨骼矩阵数精确过滤（填正整数，例如 64）
+match_cs_bone_count = 64
 cs_palette_srv_slot = 2
 cs_preskin_palette_resource = ResourceNativePalette
 cs_preskin_output_resource = ResourceSkinnedOut
@@ -184,6 +185,7 @@ run = CommandList\Common\SetTextures
 drawindexed = 1200, 0, 0
 
 if $enable_extra_spec == 1
+    ResourceOriginalT7 = ref ps-t7
     ps-t7 = ResourceCustomSpec
     drawindexed = 600, 1200, 0
     ps-t7 = ref ResourceOriginalT7

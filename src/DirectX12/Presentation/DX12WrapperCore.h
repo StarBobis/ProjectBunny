@@ -107,6 +107,11 @@ namespace DX12WrapperDetail
 	{
 		if (!IsEqualIID(riid, IID_ReShadeUnwrappedObject))
 			return false;
+		if (!ppvObject) {
+			outHr = E_POINTER;
+			return true;
+		}
+		*ppvObject = nullptr;
 		if (!inner) {
 			outHr = E_NOINTERFACE;
 			return true;

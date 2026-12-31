@@ -190,7 +190,6 @@ public:
 		sPrimaryDeviceWrapped.store(false, std::memory_order_release);
 		sBlockedSelfCount.store(0, std::memory_order_release);
 		sFailedLoadCount.store(0, std::memory_order_release);
-		sLoadedModuleCount.store(0, std::memory_order_release);
 		tMainDeviceCreateDepth = 0;
 
 		AcquireSRWLockExclusive(&sLock);
@@ -199,6 +198,7 @@ public:
 		sLoadedPaths.clear();
 		sAllowedDirectories.clear();
 		sLoadedModules.clear();
+		sLoadedModuleCount.store(0, std::memory_order_release);
 		ReleaseSRWLockExclusive(&sLock);
 	}
 

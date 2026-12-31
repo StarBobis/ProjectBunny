@@ -124,7 +124,9 @@ class DeviceWrapper
 				const HRESULT heapHr = native->GetHeapProperties(&heapProps, nullptr);
 				if (FAILED(heapHr) ||
 					(heapProps.Type == D3D12_HEAP_TYPE_DEFAULT &&
-					 heapProps.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_UNKNOWN)) {
+					 heapProps.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_UNKNOWN) ||
+					(heapProps.Type == D3D12_HEAP_TYPE_CUSTOM &&
+					 heapProps.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE)) {
 					skip = true;
 				}
 			}
@@ -139,10 +141,12 @@ class DeviceWrapper
 			// External graphics middleware (ReShade / DLSS5-NR / RenoDX / OptiScaler)
 			// intercepts NGX/Streamline/FSR resource parameters and passes them directly
 			// to native D3D12Core command lists without unwrapping ID3D12Resource* (since
-			// ReShade never wraps ID3D12Resource). Leaving default-heap GPU render/depth/UAV
-			// textures unwrapped prevents D3D12Core access violations while preserving full
-			// native tracking in gResourceByPtr and full ResourceWrapper coverage on all
-			// buffers and static asset textures.
+			// ReShade never wraps ID3D12Resource). Leaving non-CPU-accessible GPU textures
+			// (DEFAULT, reserved, and CUSTOM/NOT_AVAILABLE heaps) unwrapped prevents
+			// D3D12Core access violations while preserving full native tracking in
+			// gResourceByPtr (including creation, CopyTextureRegion, SRV/RTV/DSV/UAV views,
+			// and lifetime eviction) and keeping ResourceWrapper on all buffers and
+			// CPU-accessible CUSTOM-heap textures.
 			if (ShouldSkipResourceWrapForExternalMiddleware(object))
 				return false;
 			return TryWrapDeviceChild<ResourceWrapper, ID3D12Resource>(

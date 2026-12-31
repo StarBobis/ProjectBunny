@@ -55,6 +55,10 @@ namespace DX12WrapperDetail
 				return E_POINTER;
 			*ppvObject = nullptr;
 
+			HRESULT unwrapHr = E_NOINTERFACE;
+			if (TryHandleReShadeUnwrappedObject(mDebug, riid, ppvObject, unwrapHr))
+				return unwrapHr;
+
 			if (IsEqualIID(riid, __uuidof(IUnknown)) || IsSupportedWrapperIid(mDebug, riid, IsD3D12DebugInterfaceIid)) {
 				*ppvObject = GetAuxiliaryWrapperInterface(riid);
 				if (*ppvObject) {
@@ -204,6 +208,10 @@ namespace DX12WrapperDetail
 				return E_POINTER;
 			*ppvObject = nullptr;
 
+			HRESULT unwrapHr = E_NOINTERFACE;
+			if (TryHandleReShadeUnwrappedObject(mSettings, riid, ppvObject, unwrapHr))
+				return unwrapHr;
+
 			if (IsEqualIID(riid, __uuidof(IUnknown)) || IsSupportedWrapperIid(mSettings, riid, IsD3D12DredSettingsIid)) {
 				*ppvObject = GetAuxiliaryWrapperInterface(riid);
 				if (*ppvObject) {
@@ -297,6 +305,10 @@ namespace DX12WrapperDetail
 			if (!ppvObject)
 				return E_POINTER;
 			*ppvObject = nullptr;
+
+			HRESULT unwrapHr = E_NOINTERFACE;
+			if (TryHandleReShadeUnwrappedObject(mData, riid, ppvObject, unwrapHr))
+				return unwrapHr;
 
 			if (IsEqualIID(riid, __uuidof(IUnknown)) || IsSupportedWrapperIid(mData, riid, IsD3D12DredDataIid)) {
 				*ppvObject = GetAuxiliaryWrapperInterface(riid);
@@ -412,6 +424,10 @@ namespace DX12WrapperDetail
 				return E_POINTER;
 			*ppvObject = nullptr;
 
+			HRESULT unwrapHr = E_NOINTERFACE;
+			if (TryHandleReShadeUnwrappedObject(mTools, riid, ppvObject, unwrapHr))
+				return unwrapHr;
+
 			if (IsEqualIID(riid, __uuidof(IUnknown)) || IsSupportedWrapperIid(mTools, riid, IsD3D12ToolsIid)) {
 				*ppvObject = GetAuxiliaryWrapperInterface(riid);
 				if (*ppvObject) {
@@ -512,6 +528,10 @@ namespace DX12WrapperDetail
 				return E_POINTER;
 			*ppvObject = nullptr;
 
+			HRESULT unwrapHr = E_NOINTERFACE;
+			if (TryHandleReShadeUnwrappedObject(mConfiguration, riid, ppvObject, unwrapHr))
+				return unwrapHr;
+
 			if (IsEqualIID(riid, __uuidof(IUnknown)) ||
 				IsSupportedWrapperIid(mConfiguration, riid, IsD3D12SDKConfigurationIid)) {
 				*ppvObject = GetAuxiliaryWrapperInterface(riid);
@@ -596,6 +616,10 @@ namespace DX12WrapperDetail
 				return E_POINTER;
 			*ppvObject = nullptr;
 
+			HRESULT unwrapHr = E_NOINTERFACE;
+			if (TryHandleReShadeUnwrappedObject(mContract, riid, ppvObject, unwrapHr))
+				return unwrapHr;
+
 			if (IsEqualIID(riid, __uuidof(IUnknown)) || IsSupportedWrapperIid(mContract, riid, IsD3D12SharingContractIid)) {
 				*ppvObject = static_cast<ID3D12SharingContract*>(this);
 				AddRef();
@@ -672,6 +696,10 @@ namespace DX12WrapperDetail
 				return E_POINTER;
 			*ppvObject = nullptr;
 
+			HRESULT unwrapHr = E_NOINTERFACE;
+			if (TryHandleReShadeUnwrappedObject(mTrackingResource, riid, ppvObject, unwrapHr))
+				return unwrapHr;
+
 			if (IsEqualIID(riid, __uuidof(IUnknown)) ||
 				IsSupportedWrapperIid(mTrackingResource, riid, IsD3D12ManualWriteTrackingResourceIid)) {
 				*ppvObject = static_cast<ID3D12ManualWriteTrackingResource*>(this);
@@ -733,6 +761,10 @@ namespace DX12WrapperDetail
 			if (!ppvObject)
 				return E_POINTER;
 			*ppvObject = nullptr;
+
+			HRESULT unwrapHr = E_NOINTERFACE;
+			if (TryHandleReShadeUnwrappedObject(mInfoQueue, riid, ppvObject, unwrapHr))
+				return unwrapHr;
 
 			if (IsEqualIID(riid, __uuidof(IUnknown)) || IsSupportedWrapperIid(mInfoQueue, riid, IsD3D12InfoQueueIid)) {
 				*ppvObject = GetAuxiliaryWrapperInterface(riid);
@@ -1004,6 +1036,10 @@ namespace DX12WrapperDetail
 				return E_POINTER;
 			*ppvObject = nullptr;
 
+			HRESULT unwrapHr = E_NOINTERFACE;
+			if (TryHandleReShadeUnwrappedObject(mDebugDevice, riid, ppvObject, unwrapHr))
+				return unwrapHr;
+
 			if (IsEqualIID(riid, __uuidof(IUnknown)) ||
 				IsSupportedWrapperIid(mDebugDevice, riid, IsD3D12DebugDeviceIid)) {
 				*ppvObject = GetAuxiliaryWrapperInterface(riid);
@@ -1116,6 +1152,10 @@ namespace DX12WrapperDetail
 				return E_POINTER;
 			*ppvObject = nullptr;
 
+			HRESULT unwrapHr = E_NOINTERFACE;
+			if (TryHandleReShadeUnwrappedObject(mDebugQueue, riid, ppvObject, unwrapHr))
+				return unwrapHr;
+
 			if (IsEqualIID(riid, __uuidof(IUnknown)) ||
 				IsSupportedWrapperIid(mDebugQueue, riid, IsD3D12DebugCommandQueueIid)) {
 				*ppvObject = GetAuxiliaryWrapperInterface(riid);
@@ -1212,6 +1252,10 @@ namespace DX12WrapperDetail
 			if (!ppvObject)
 				return E_POINTER;
 			*ppvObject = nullptr;
+
+			HRESULT unwrapHr = E_NOINTERFACE;
+			if (TryHandleReShadeUnwrappedObject(mDebugCommandList, riid, ppvObject, unwrapHr))
+				return unwrapHr;
 
 			if (IsEqualIID(riid, __uuidof(IUnknown)) ||
 				IsSupportedWrapperIid(mDebugCommandList, riid, IsD3D12DebugCommandListIid)) {
