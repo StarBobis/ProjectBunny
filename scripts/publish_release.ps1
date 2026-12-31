@@ -285,6 +285,47 @@ Write-Host "===== Publishing $tag to $releaseRepoUrl =====" -ForegroundColor Cya
 # the version never requires touching this switch.
 $releaseBody = "ProjectBunny $tag - DirectX 11 + DirectX 12, Release x64."
 switch ($tag) {
+    'v1.3.55' {
+        $releaseBody = @'
+## DX12 隔离扩展库加载、早期 IAT 引导、ImGui 本地化与 DXIL PS 尾段/中段嫁接（PR #37）
+
+审核、修复并合并 PR #37（`@lsCoding666` 提交），新增 `[System] extra_libraries` 隔离目录扩展加载与无侵入 Dear ImGui 运行时本地化，以及 `scope = caller` 下的 SM6 DXIL 像素着色器尾段/中段嫁接（`ps_epilogue` / `.dxilp`）与 Root CBV `IniParams`（`b0, space120`）支持：
+
+### 1. 隔离目录扩展加载、早期 IAT 引导与无侵入 ImGui 本地化（PR #37）
+- **`[System] extra_libraries` 与中间件共存（`DX12ExtraLibraries.h` / `DX12RuntimeControl.h` / `DX12ModRuntimeLoad.cpp` / `DXGIHooks.cpp` / `DX12DbgHelpHooks.cpp`）**：
+  - 支持在 `[System]` 配置分号/换行分隔的 `extra_libraries` 隔离扩展 DLL 列表（支持环境变量与双引号路径），在 Windows 加载器锁外使用独立搜索路径加载并屏蔽自加载与 `System32\d3d12.dll` 递归；启动时按需预加载 `System32\dxgi.dll`。
+  - 新增 `[System] allow_extra_swapchain_hooks` 与 `bypass_foreign_private_devices` 开关，使已注册扩展模块、本地代理 `dxgi.dll` 与常见第三方图形中间件可在交换链链式挂钩与私有辅助设备直通上和平共存（主渲染设备完成包装前严格禁止旁路）。
+- **Pre-Streamline 早期 `LoadLibrary*` IAT 引导（`D3D12Proxy.cpp`）**：
+  - 检测到 `extra_libraries` 配置时，在 `DllMain` 轻量化重定向主进程/引擎模块的 `LoadLibrary*` IAT 槽，在首次加载器锁外调用时同步完成 `EnsureInitialized()` 并还原 IAT，确保扩展先于 Streamline 等中间件加载。
+- **无侵入 Dear ImGui UTF-8 运行时本地化（`DX12ImGuiI18n.h`）**：
+  - 不修改磁盘上的上游扩展 DLL；仅当扩展同目录存在 `pb_i18n.json` 时启用，基于 PE x64 `.pdata` 与调用图交集动态定位 `ImFont::CalcTextSizeA`/`ImFont::RenderText`，支持 `exact`、前后空白修剪、`prefixRules` 与数据驱动 `fragments` 片段替换，且不改动 `ImGuiID`。
+
+### 2. SM6 DXIL PS 尾段/中段嫁接（`ps_epilogue`）与 Root CBV `IniParams`（PR #37）
+- **`ps_epilogue`（`PB_DXIL_EPILOGUE_V1` `.dxilp`）嫁接（`DX12DxilPsEpilogue.{h,cpp}` / `DX12ShaderRegexMatch.cpp` / `DX12ShaderOverrideRuntime.cpp` / `DX12CustomShaderElement.h` / `DX12DxilAssembly.cpp`）**：
+  - 在 `scope = caller` 的 `[CustomShader*]` 中支持 `ps_epilogue = xxx.dxilp`，无需完整替换游戏原 SM6 DXIL 像素着色器即可嫁接色彩空间处理（`auto_unpremultiply` / `direct`）、中段 UV `_ST` 条件覆写（`tex_uv_st_override`）、单通道遮罩覆写（`tex_mask_override`）与多槽 RGBA 采样读取（`tex_sample_slot`），兼容含 `ILDN` 调试名与 `#0` 属性组去重的零售容器。
+  - 在 `CompileCommandListPlanRecursive` 中禁止内联 `[CustomShader*]` 节，确保调用者作用域管线派生不被静态内联绕过。
+- **Root CBV `IniParams`（`b0, space120`）与 RenderPass 预提交上传（`DX12DerivedRootSignature.{h,cpp}` / `DX12ShaderFixPipeline.cpp` / `DX12IaReplacement.h` / `DX12WrapperRuntimeUtils.h` / `DX12DispatchHookFlow.h` / `DX12AsyncReadback.cpp`）**：
+  - 支持仅附加 Root CBV（`b0, space120`）的轻量增强根签名路径，零描述符堆拷贝兼容 >2048 槽 bindless 堆与原生 `BeginRenderPass`；在 `DX12ReadbackExecute` 统一刷出待决 `Texture1D` `IniParams` 预提交上传，并以 `DX12ShaderFixRootOrFallbackScope` 统一保护各绘制/派发入口在增强根签名绑定失败时安全回退原游戏 PSO。
+
+### 3. 审核修复与加固
+- **跨游戏合规、并发安全与加载器引导加固（`DX12ExtraLibraries.h` / `DX12DbgHelpHooks.cpp` / `D3D12Proxy.cpp` / `DX12ImGuiI18n.h`）**：
+  - 移除硬编码游戏可执行文件名（改为通用 `.exe` 排除与 `GetModuleHandleW(nullptr)`）；将 `LoadConfiguredLibraries` 回退路径改为 `LOAD_WITH_ALTERED_SEARCH_PATH`（消除 `AddDllDirectory` 永久泄漏）、拒绝目录路径并加锁串行化及支持长路径；在 `HookedLoadLibraryW`/`HookedLoadLibraryA` 补齐扩展模块调用者放行。
+  - 将 `HasConfiguredExtraLibrariesLite` 由 16 KB 固定缓冲扩展为完整 INI 读取（兼容 >16 KB 的 `d3dx.ini` 与多 `[System]` 节），修复 `RedirectEarlyLoadLibraryBootstrap` 与 `RestoreEarlyLoadLibraryBootstrap` 竞态、卸载模块悬空槽与初始化前卸载未恢复 IAT 的缺陷。
+  - 将 `DX12ImGuiI18n` 内局部 `struct` 全部移至类私有声明；将内置中文片段表改为 `pb_i18n.json` 数据驱动的 `fragments` 字段；修复多扩展目录词典合并加载、UTF-16 孤立代理对拒绝、未知规则字段跳过、PE 可读/非可弃节与完整字符串边界校验及测试复位。
+- **DXIL 嫁接、根签名与预提交上传生命周期加固（`DX12DxilPsEpilogue.cpp` / `DX12ShaderRegexMatch.cpp` / `DX12DxilAssembly.cpp` / `DX12ShaderOverrideRuntime.cpp` / `DX12ShaderFixPipeline.cpp` / `DX12DerivedRootSignature.cpp` / `DX12IaReplacement.h` / `DX12ModRuntimeLoad.cpp` / `DX12NativeOverlay.cpp`）**：
+  - 将 `tex_uv_st_override`/`tex_mask_override` 的 `cond_val` 规范化为 IEEE-754 64 位十六进制浮点字面量，修复 `0.1`/`-0.3` 等非二进小数在 DXC LLVM 3.7 汇编器报错问题并防止非法文本注入；补齐 CBV 槽位越界（`>= 512`）、`ini_params = -1` 禁用尊重、游戏已有 `b0, space120` 碰撞拒绝、多类型 `phi` 块插入位置、SSA 支配性与重叠 IR 编辑校验，并接入 F10 重载与退出时的 `DX12ClearDxilPsEpilogueCache()` 清理及 64-DWORD 根签名满载回退。
+  - `AcquireIniParamsTex1DResource` 对 DIRECT 列表统一采用 `COMMON` + 预提交队列上传并严格区分 DIRECT/COMPUTE 缓存读取态，避免丢弃/并行命令列表命中未上传的 `COPY_DEST` 纹理（同时保留 COMPUTE 列表内联上传以兼容原生异步计算队列）；在 `PreUploadCommandSlot` 保留待传资源引用直至围栏完成、仅在 `Close()` 成功后出队并接入队列销毁哨兵防止句柄泄漏与 ABA 复用；修复 `originalDraw` 同时存在 `callerPipeline` 与 `boundReplacement` 时的根签名覆盖冲突。
+- **回归测试与文档**：
+  - 扩充 `dx12_h7_37_dxil_insert_declarations_binding` 与 `dx12_h7_45_load_library_redirect_parity` 回归（覆盖丢弃命令列表缓存隔离、非二进小数、禁用 `ini_params = -1`、`b0, space120` 碰撞、多词典合并、`fragments` 及合成 x64 PE `.pdata` 确定性解析）；顺手修复 `dx12_pr34` 与 `dx12_pr36` 既有测试在 `Close()` 前释放局部资源/根签名触发的 D3D12 Debug Layer `[921]` 报错。
+  - 同步更新 VitePress 2 文档 [configuration.md](https://github.com/StarBobis/ProjectBunny/blob/v1.3.55/usage/dx12/configuration.md)、[custom-shaders.md](https://github.com/StarBobis/ProjectBunny/blob/v1.3.55/usage/dx12/custom-shaders.md) 与 [compatibility.md](https://github.com/StarBobis/ProjectBunny/blob/v1.3.55/usage/dx12/compatibility.md)。
+
+## 验证
+
+- **全量构建与 CTest**：DX11 Release x64（C++20）与 DX12 Release x64（C++20，含非审计发布构建与 `DX12_AUDIT_TESTS=ON` 审计构建）均 0 报错、PR #37 相关改动 0 新增告警通过；全套串行 CTest（`-j 1`）**182/182 全部通过**（DX11 **20/20** + DX12 **162/162**，WARP + D3D12 Debug Layer 0 报错）。
+- **实卡硬件审计与文档**：NVIDIA GeForce RTX 5070 实卡硬件审计 `dx12_runtime_audit --gpu-static-index-pages-hardware` 与 `--gpu-native-palette-uploads-hardware` 均通过且 D3D12 Debug Layer 0 报错；VitePress 2 文档构建通过（`scripts/build-docs.ps1`）。
+- **待目标环境验证**：真实游戏中加载 OptiScaler / ReShade 等第三方 `extra_libraries` 扩展、与 Streamline 的实际启动顺序、扩展内嵌 ImGui 汉化显示效果以及复杂零售着色器上的 `ps_epilogue` 实机表现尚待目标环境实测验证。
+'@
+    }
     'v1.3.54' {
         $releaseBody = @'
 ## DX12 多分辨率 `copy_desc` RT 池、RTV Clear/`copy_desc` 可缓存、4 路 IA 记忆化与运行时加固（PR #36）
