@@ -5002,8 +5002,10 @@ static UINT64 NativePaletteOnlySrvMaskLocked(uint64_t shaderHash)
 		if (index >= gPreSkinTextureOverrides.size())
 			return 0;
 		const auto *config = gPreSkinTextureOverrides[index].config.get();
+		const bool isTagOnly = config && config->nativePreSkinCommandList.empty() &&
+			config->preSkinCsSrvResources.empty() && !config->nativePreSkinOutputResource.empty();
 		if (!config || (!config->nativePaletteDrawCapture && config->nativePreSkinCommandList.empty() &&
-						config->nativePreSkinOutputResource.empty()) ||
+						!isTagOnly) ||
 			config->nativePaletteSrvSlot >= 64 || config->preSkinMatchCsSrvHashes.empty())
 			return 0;
 		mask |= UINT64{1} << config->nativePaletteSrvSlot;
@@ -5053,6 +5055,9 @@ static void SuppressPreSkinOutputResizeForOriginalResource(
 	ID3D12GraphicsCommandList *commandList,
 	ID3D12Resource *originalResource,
 	UINT64 cachedOriginalGpuVa);
+
+static void RunPreSkinMatchVmActions(const Bunny::TextureOverrideConfig &config, MigotoCommandVmUtils::State &vm,
+	DX12PreSkinDispatchOverride *dispatch, UINT64 reloadGeneration);
 
 static void RegisterTagOnlyPreSkinOutput(
 	ID3D12GraphicsCommandList *commandList,
@@ -5398,7 +5403,8 @@ bool DX12ModTryCapturePaletteOnlyForRuntime(
 				customRequest.hasPalette = true;
 			}
 			runCustomPreSkin = true;
-		} else if (!match.config->nativePreSkinOutputResource.empty()) {
+		} else if (match.config->preSkinCsSrvResources.empty() &&
+			!match.config->nativePreSkinOutputResource.empty()) {
 			customRequest.config = std::move(match.config);
 			customRequest.outputDescriptor = output.descriptor;
 			runTagOnlyPreSkin = true;
@@ -5419,6 +5425,13 @@ bool DX12ModTryCapturePaletteOnlyForRuntime(
 			*skipOriginalDispatch = true;
 	} else if (runTagOnlyPreSkin && customRequest.config) {
 		RegisterTagOnlyPreSkinOutput(commandList, *customRequest.config, customRequest.outputDescriptor);
+		if (!customRequest.config->actions.empty()) {
+			MigotoCommandVmUtils::State tagVm;
+			tagVm.call.ThreadGroupCountX = groups[0];
+			tagVm.call.ThreadGroupCountY = groups[1];
+			tagVm.call.ThreadGroupCountZ = groups[2];
+			RunPreSkinMatchVmActions(*customRequest.config, tagVm, nullptr, generation);
+		}
 	}
 	DX12_PROF_COUNT("NativePaletteSparseProbe");
 	return true;
@@ -7230,8 +7243,11 @@ bool DX12ModApplyPreSkinningUavReplacement(
 				device->Release();
 			return false;
 		}
-		if (config.nativePreSkinCommandList.empty() && !config.nativePreSkinOutputResource.empty()) {
+		if (config.nativePreSkinCommandList.empty() && config.preSkinCsSrvResources.empty() &&
+			!config.nativePreSkinOutputResource.empty()) {
 			RegisterTagOnlyPreSkinOutput(commandList, config, hashBinding.descriptor);
+			if (!config.actions.empty())
+				RunPreSkinMatchVmActions(config, vm, nullptr, reloadGeneration);
 			if (ownsDevice)
 				device->Release();
 			return false;

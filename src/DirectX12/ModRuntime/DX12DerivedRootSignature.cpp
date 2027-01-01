@@ -1051,7 +1051,6 @@ void DX12ClearDerivedRootSignaturesForDevice(ID3D12Device *device)
 	gDeviceIniParamsTex1DCache.erase(device);
 	gDeviceIniParamsUploads.erase(nativeDevice);
 	gDeviceIniParamsUploads.erase(device);
-	gDeviceIniParamsUploads.erase(nativeDevice);
 	gDeviceZeroBlack1x1SrvCache.erase(device);
 	gDeviceZeroBlack1x1SrvCache.erase(nativeDevice);
 	gPendingIniParamsTex1DCopies.erase(
@@ -1506,21 +1505,26 @@ bool DX12AugmentedRootBindScope::Bind(ID3D12GraphicsCommandList *list, DX12Simul
 			const UINT64 remainingBudget = totalStaging < 4096u ? UINT64{4096u - totalStaging} : 0ull;
 			const UINT64 tableBudget = (std::max)(remainingBudget, static_cast<UINT64>(maxRequiredForPatch));
 			UINT copyCount = 0;
+			bool hasNonEmptyBoundRange = false;
 			for (const auto &range : param.ranges) {
 				const UINT64 avail = capacity > baseIndex + range.effectiveOffset ?
 					capacity - baseIndex - range.effectiveOffset : 0;
 				const UINT64 declared = range.numDescriptors == UINT_MAX ? avail : static_cast<UINT64>(range.numDescriptors);
 				const UINT64 clamped = (std::min)(declared, avail);
+				if (clamped > 0)
+					hasNonEmptyBoundRange = true;
 				const UINT64 rangeBudget = tableBudget > range.effectiveOffset ?
 					(tableBudget - range.effectiveOffset) : 0ull;
 				const UINT64 rangeCount = (std::min)(clamped, rangeBudget);
+				if (clamped > 0 && rangeCount == 0)
+					return false;
 				const UINT64 end = UINT64(range.effectiveOffset) + rangeCount;
 				if (end > capacity - baseIndex || end > tableBudget)
 					return false;
 				copyCount = (std::max)(copyCount, static_cast<UINT>(end));
 			}
 			const UINT descCount = (std::max)(copyCount, maxRequiredForPatch);
-			if (descCount > remainingBudget)
+			if (descCount > remainingBudget || (hasNonEmptyBoundRange && descCount == 0))
 				return false;
 			if (descCount > 0) {
 				CopiedTableEntry entry{};

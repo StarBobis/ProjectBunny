@@ -13245,11 +13245,21 @@ void RunParityH7_38_DxilInlineSeseShaderRegex(ID3D12Device *device)
 		H7Require(Bunny::DX12CustomShaderElementParser::BuildSpec(cfg, &spec, {}),
 			"H7-38a BuildSpec accepts ps_aux0..ps_aux15 with ps-tM/ref ps-tM/null");
 		H7Require(spec.psAuxMask == static_cast<uint16_t>((1u << 0) | (1u << 2) | (1u << 15)) &&
+			spec.psAuxClearMask == static_cast<uint16_t>(1u << 1) &&
 			spec.psAuxResources[0] == L"ResourceA" && spec.psAuxSourceSlots[0] == -1 &&
 			spec.psAuxResources[1].empty() && spec.psAuxSourceSlots[1] == -1 &&
 			spec.psAuxResources[2].empty() && spec.psAuxSourceSlots[2] == 73 &&
 			spec.psAuxSourceSlots[15] == 127,
-			"H7-38a ps_aux0..15 mask, resources, and source slots parsed accurately");
+			"H7-38a ps_aux0..15 mask, clear mask, resources, and source slots parsed accurately");
+
+		Bunny::CommandListConfig cfgClearOnly;
+		cfgClearOnly.section = L"CustomShaderAuxClearOnly";
+		cfgClearOnly.originalSection = cfgClearOnly.section;
+		a.key = L"ps_aux0"; a.value = L"null"; cfgClearOnly.actions.push_back(a);
+		Bunny::DX12CustomShaderElementSpec specClearOnly;
+		H7Require(Bunny::DX12CustomShaderElementParser::BuildSpec(cfgClearOnly, &specClearOnly, {}) &&
+			specClearOnly.psAuxMask == 0 && specClearOnly.psAuxClearMask == 1u,
+			"H7-38a clear-only ps_aux0 = null builds valid caller state to override outer stacked bindings");
 
 		Bunny::CommandListConfig cfgList;
 		cfgList.section = L"CustomShaderSlotsListTest";
@@ -13266,6 +13276,20 @@ void RunParityH7_38_DxilInlineSeseShaderRegex(ID3D12Device *device)
 			H7Require(specList.psAuxSourceSlots[i] == expectedSlots[i] && specList.psAuxResources[i].empty(),
 				"H7-38a ps_aux_slots maps each index to exact ps-t slot");
 		}
+
+		Bunny::CommandListConfig cfgSparse;
+		cfgSparse.section = L"CustomShaderSlotsSparseNullTest";
+		cfgSparse.originalSection = cfgSparse.section;
+		a.key = L"ps_aux1"; a.value = L"ResourceOld"; cfgSparse.actions.push_back(a);
+		a.key = L"ps_aux_slots"; a.value = L"72, null, 76"; cfgSparse.actions.push_back(a);
+		Bunny::DX12CustomShaderElementSpec specSparse;
+		H7Require(Bunny::DX12CustomShaderElementParser::BuildSpec(cfgSparse, &specSparse, {}) &&
+			specSparse.psAuxMask == static_cast<uint16_t>((1u << 0) | (1u << 2)) &&
+			specSparse.psAuxClearMask == static_cast<uint16_t>(1u << 1) &&
+			specSparse.psAuxSourceSlots[0] == 72 &&
+			specSparse.psAuxSourceSlots[1] == -1 && specSparse.psAuxResources[1].empty() &&
+			specSparse.psAuxSourceSlots[2] == 76,
+			"H7-38a ps_aux_slots null entry clears previously bound slot cleanly");
 	}
 
 	// 2. H7-38a: 12-slot space120 Aux SRV expansion + dynamic ps-tN forwarding + null 1x1 fallback SRV
@@ -14219,41 +14243,76 @@ void RunParityH7_38_DxilInlineSeseShaderRegex(ID3D12Device *device)
 				"H7-38b outline_main darkens SV_Target0.rgb and zeroes SV_Target1.w on masked v1.xy");
 		}
 
-		// Optional real retail ZZZ 3.4 + V4 EldredaOL & fc6cd2 validation (skipped cleanly on CI without local files)
+		// Audit regression checks:
+		// 1) Shared toon+outline .dxilp emits only the aux SRV count used by matched stages (1 on outline, not 3).
+		// 2) Standalone toon_paint without toon_albedo passes validation without undefined N/V synthesis tokens.
+		// 3) Repeated DX12ApplyDxilPsEpilogueFile hits inline spec cache cleanly without re-patching.
 		{
-			const std::filesystem::path retailToon =
-				L"D:\\Program Files\\miHoYo Launcher\\games\\ZenlessZoneZero Game\\DX12ModManager\\quarantine\\f9-shader-dumps\\20261225-213236\\1fac259c32de9969-ps.bin";
-			const std::filesystem::path retailOutline =
-				L"D:\\Program Files\\miHoYo Launcher\\games\\ZenlessZoneZero Game\\DX12ModManager\\quarantine\\f9-shader-dumps\\20261225-213236\\65dcac527d553f9d-ps.bin";
-			const std::filesystem::path scratchBase =
-				L"C:\\Users\\lhwyw\\.gemini\\antigravity\\brain\\1fcb859d-812e-429b-88b9-21c90e8b5f3f\\scratch\\phase2_verify";
-			if (std::filesystem::exists(retailToon) && std::filesystem::exists(retailOutline) &&
-				std::filesystem::exists(scratchBase)) {
-				const auto loadBin = [](const std::filesystem::path &p) {
-					std::ifstream ifs(p, std::ios::binary);
-					return std::vector<uint8_t>((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-				};
-				const auto toonBytes = loadBin(retailToon);
-				const auto outlineBytes = loadBin(retailOutline);
-				struct RetailCase { const char *label; const std::vector<uint8_t> *ps; std::filesystem::path dxilp; };
-				const RetailCase cases[] = {
-					{ "1fac259c + EldredaOL main (5 stages, 3 aux, 2 carry)", &toonBytes, scratchBase / L"eldreda_ol\\shaders\\pb_inline_main_0.dxilp" },
-					{ "1fac259c + fc6cd2 main (3 stages, 10 aux)", &toonBytes, scratchBase / L"fc6cd2\\shaders\\pb_inline_main_0.dxilp" },
-					{ "65dcac52 + EldredaOL outline (1 aux)", &outlineBytes, scratchBase / L"eldreda_ol\\shaders\\pb_inline_outline_0.dxilp" },
-					{ "65dcac52 + fc6cd2 outline (6 aux)", &outlineBytes, scratchBase / L"fc6cd2\\shaders\\pb_inline_outline_0.dxilp" },
-				};
-				for (const auto &rc : cases) {
-					if (!std::filesystem::exists(rc.dxilp))
-						continue;
-					std::vector<uint8_t> patched;
-					std::string diag;
-					const bool ok = DX12ApplyDxilPsEpilogueFile(*rc.ps, rc.dxilp.wstring(), 120, patched, diag);
-					const bool valid = ok && DX12ValidateCachedDxilReplacement(*rc.ps, patched, 120);
-					std::printf("  H7-38b retail [%s]: apply=%d validate=%d size=%zu diag=%s\n",
-						rc.label, ok ? 1 : 0, valid ? 1 : 0, patched.size(), diag.c_str());
-					H7Require(ok && valid, "H7-38b retail ZZZ 3.4 DXIL + V4 inline patch passed retail IDxcValidator");
-				}
-			}
+			const auto sharedDxilpPath = dir / L"pb_inline_t_shared.dxilp";
+			WriteH7TextFile(sharedDxilpPath,
+				"; PB_DXIL_INLINE_V2\n"
+				"uses_iniparams_buffer = 1\n"
+				"aux_srv_count = 3\n"
+				"stage = toon_albedo, blob=pb_inl_t_albedo.dxil, optional=1\n"
+				"stage = outline_main, blob=pb_inl_t_outline.dxil, optional=1\n");
+			const auto paintOnlyDxilpPath = dir / L"pb_inline_t_paintonly.dxilp";
+			WriteH7TextFile(paintOnlyDxilpPath,
+				"; PB_DXIL_INLINE_V2\n"
+				"uses_iniparams_buffer = 0\n"
+				"stage = toon_paint, blob=pb_inl_t_paint.dxil\n");
+
+			const auto toonCode60 = compileNamedEntry(toonPsHlsl, L"toonFragment", L"ps_6_0");
+			const auto outCode60 = compileNamedEntry(outlinePsHlsl, L"outlineFragment", L"ps_6_0");
+
+			std::vector<uint8_t> sharedOut1, sharedOut2;
+			std::string sDiag;
+			const bool okShared1 = DX12ApplyDxilPsEpilogueFile(outCode60, sharedDxilpPath.wstring(), 120, sharedOut1, sDiag);
+			H7Require(okShared1 && DX12ValidateCachedDxilReplacement(outCode60, sharedOut1, 120) &&
+				DX12ShaderDetectAuxSrvs(sharedOut1.data(), sharedOut1.size()) == 1u,
+				"H7-38b shared toon+outline .dxilp emits only matched stage aux SRV count (1) on outline PS");
+
+			const bool okShared2 = DX12ApplyDxilPsEpilogueFile(outCode60, sharedDxilpPath.wstring(), 120, sharedOut2, sDiag);
+			H7Require(okShared2 && sharedOut2 == sharedOut1,
+				"H7-38b repeated PB_DXIL_INLINE_V2 apply returns cached patched DXIL identically");
+
+			const auto celOnlyDxilpPath = dir / L"pb_inline_t_celonly.dxilp";
+			WriteH7TextFile(celOnlyDxilpPath,
+				"; PB_DXIL_INLINE_V2\n"
+				"uses_iniparams_buffer = 0\n"
+				"stage = toon_cel_shade, blob=pb_inl_t_cel.dxil\n");
+
+			std::vector<uint8_t> celOnlyOut;
+			std::string cDiag;
+			const bool okCelOnly = DX12ApplyDxilPsEpilogueFile(toonCode60, celOnlyDxilpPath.wstring(), 120, celOnlyOut, cDiag);
+			if (!okCelOnly)
+				std::fprintf(stderr, "H7-38b standalone toon_cel_shade failed: %s\n", cDiag.c_str());
+			H7Require(okCelOnly && DX12ValidateCachedDxilReplacement(toonCode60, celOnlyOut, 120) &&
+				DX12ShaderDetectAuxSrvs(celOnlyOut.data(), celOnlyOut.size()) == 0u,
+				"H7-38b standalone toon_cel_shade without toon_albedo validates cleanly with 0 aux SRVs");
+
+			// Post-gamma toon PS where pow() prevents DXC from reassociating invM across channels.
+			const char *toonPaintPsHlsl =
+				"Texture2D<float4> gT3 : register(t3);\n"
+				"SamplerState gS0 : register(s0);\n"
+				"cbuffer CbCam : register(b0) { float4 gCamPos; float4 gParams; };\n"
+				"struct PsIn { float4 pos : SV_Position; float2 uv0 : TEXCOORD0; float3 wpos : TEXCOORD2; };\n"
+				"float4 main(PsIn i) : SV_Target0 {\n"
+				"  float3 rawDiff = gT3.Sample(gS0, i.uv0).rgb;\n"
+				"  float3 paint = pow(max(rawDiff, float3(0.0001, 0.0001, 0.0001)), 2.2);\n"
+				"  float m96 = gParams.x * 0.96;\n"
+				"  float invM = 0.96 - m96;\n"
+				"  float3 lit = paint * invM + saturate(length(gCamPos.xyz - i.wpos)) * 0.01;\n"
+				"  return float4(saturate(lit), 1.0);\n"
+				"}\n";
+			const auto toonPaintCode60 = compileNamedEntry(toonPaintPsHlsl, L"main", L"ps_6_0");
+			std::vector<uint8_t> paintOnlyOut;
+			std::string pDiag;
+			const bool okPaintOnly = DX12ApplyDxilPsEpilogueFile(toonPaintCode60, paintOnlyDxilpPath.wstring(), 120, paintOnlyOut, pDiag);
+			if (!okPaintOnly)
+				std::fprintf(stderr, "H7-38b standalone toon_paint failed: %s\n", pDiag.c_str());
+			H7Require(okPaintOnly && DX12ValidateCachedDxilReplacement(toonPaintCode60, paintOnlyOut, 120) &&
+				DX12ShaderDetectAuxSrvs(paintOnlyOut.data(), paintOnlyOut.size()) == 0u,
+				"H7-38b standalone toon_paint without toon_albedo validates cleanly with 0 aux SRVs");
 		}
 	}
 

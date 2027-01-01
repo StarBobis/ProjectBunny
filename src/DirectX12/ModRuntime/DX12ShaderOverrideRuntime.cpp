@@ -5023,7 +5023,18 @@ DX12CallerPipelineEntry DX12ResolveCallerGraphicsPipelineFull(
 		} else {
 			static volatile LONG epFailLogs = 0;
 			if (InterlockedIncrement(&epFailLogs) <= 8) {
-				std::string secUtf8(psEpilogueState->section.begin(), psEpilogueState->section.end());
+				std::string secUtf8;
+				if (!psEpilogueState->section.empty()) {
+					const int need = WideCharToMultiByte(CP_UTF8, 0,
+						psEpilogueState->section.data(), static_cast<int>(psEpilogueState->section.size()),
+						nullptr, 0, nullptr, nullptr);
+					if (need > 0) {
+						secUtf8.resize(static_cast<size_t>(need));
+						WideCharToMultiByte(CP_UTF8, 0,
+							psEpilogueState->section.data(), static_cast<int>(psEpilogueState->section.size()),
+							secUtf8.data(), need, nullptr, nullptr);
+					}
+				}
 				DX12_LOG_WARNING("DX12CallerPsEpilogue",
 					"status=fallback_original_ps,section=%s,diag=%s",
 					secUtf8.c_str(), epDiag.c_str());
@@ -5136,9 +5147,11 @@ DX12CallerPipelineEntry DX12ResolveCallerGraphicsPipelineFull(
 					configuredIniParams, &detectedIniReg, &iniIsBuffer, &iniIsRootCbv)) {
 				wantsIniParams = true;
 			}
-			const UINT stageAux = DX12ShaderDetectAuxSrvs(stageFields[s]->pShaderBytecode, stageFields[s]->BytecodeLength);
-			if (stageAux > detectedAuxSrvs)
-				detectedAuxSrvs = stageAux;
+			if (s == 4) {
+				const UINT stageAux = DX12ShaderDetectAuxSrvs(stageFields[s]->pShaderBytecode, stageFields[s]->BytecodeLength);
+				if (stageAux > detectedAuxSrvs)
+					detectedAuxSrvs = stageAux;
+			}
 			if (hasSamplerOverride) {
 				DX12ShaderDetectSampler0(stageFields[s]->pShaderBytecode, stageFields[s]->BytecodeLength,
 					&shaderDeclaresS0, &sampler0IsComparison);

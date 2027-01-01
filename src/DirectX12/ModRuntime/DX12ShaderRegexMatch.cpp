@@ -1460,7 +1460,8 @@ bool DX12PlanDxilAuxSrvRangeIds(std::string_view listing, uint32_t auxSrvCount,
 	for (uint32_t k = 0; k < auxSrvCount; ++k) {
 		bool found = false;
 		for (const auto &e : existingSrvs) {
-			if (e.space == kPbAuxSrvSpace && e.lowerBound == k && e.rangeSize == 1u) {
+			if (e.space == kPbAuxSrvSpace && k >= e.lowerBound &&
+				(e.rangeSize == 0u || e.rangeSize == UINT32_MAX || (k - e.lowerBound) < e.rangeSize)) {
 				outSrvRangeIds[k] = e.rangeId;
 				found = true;
 				break;
@@ -1557,7 +1558,8 @@ bool DX12InsertDxilAuxSrvs(std::string &listing, int dxilMinor, uint32_t auxSrvC
 	uint32_t elemTypeMetaId = UINT32_MAX;
 	for (uint32_t k = 0; k < auxSrvCount; ++k) {
 		const bool already = std::ranges::any_of(existingSrvs, [k](const DxilSrvMetadataEntry &e) {
-			return e.space == kPbAuxSrvSpace && e.lowerBound == k && e.rangeSize == 1u;
+			return e.space == kPbAuxSrvSpace && k >= e.lowerBound &&
+				(e.rangeSize == 0u || e.rangeSize == UINT32_MAX || (k - e.lowerBound) < e.rangeSize);
 		});
 		if (already)
 			continue;

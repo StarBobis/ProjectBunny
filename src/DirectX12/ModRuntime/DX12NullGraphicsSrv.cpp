@@ -121,21 +121,28 @@ DX12ComputeViewLayout SlotLayout(ID3D12GraphicsCommandList *list, const Bunny::C
 	std::shared_ptr<const ReflectedStageBindings> bindings;
 	{
 		std::lock_guard lock(gStageBindingsMutex);
-		if (gStageBindingsRetirement != retirement) {
+		if (gStageBindingsRetirement < retirement) {
 			gStageBindingsCache.clear();
 			gStageBindingsRetirement = retirement;
 		}
-		if (const auto it = gStageBindingsCache.find(StageCacheKey{pso, target.stage}); it != gStageBindingsCache.end())
-			bindings = it->second;
+		if (gStageBindingsRetirement == retirement) {
+			if (const auto it = gStageBindingsCache.find(StageCacheKey{pso, target.stage}); it != gStageBindingsCache.end())
+				bindings = it->second;
+		}
 	}
 	if (!bindings) {
 		bindings = ReadStageBindings(pso, target.stage);
-		std::lock_guard lock(gStageBindingsMutex);
-		if (gStageBindingsRetirement != retirement) {
-			gStageBindingsCache.clear();
-			gStageBindingsRetirement = retirement;
+		if (DX12PipelineRetirementVersion() == retirement) {
+			std::lock_guard lock(gStageBindingsMutex);
+			if (gStageBindingsRetirement < retirement) {
+				gStageBindingsCache.clear();
+				gStageBindingsRetirement = retirement;
+			}
+			if (gStageBindingsRetirement == retirement)
+				gStageBindingsCache.emplace(StageCacheKey{pso, target.stage}, bindings);
+		} else {
+			return LookupSlotLayout(bindings.get(), target.slot);
 		}
-		gStageBindingsCache.emplace(StageCacheKey{pso, target.stage}, bindings);
 	}
 	tlsEntry.pipeline = pso;
 	tlsEntry.retirement = retirement;

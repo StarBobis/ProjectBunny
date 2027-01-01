@@ -244,6 +244,7 @@ public:
 				const UINT64 oldId = (*idle)->ViewIdentity();
 				if (const auto oldIt = identityToIndex.find(oldId); oldIt != identityToIndex.end() && oldIt->second == index)
 					identityToIndex.erase(oldIt);
+				EraseOverlappingBlockKeysLocked(index, 1u);
 				retired = std::move(*idle);
 				*idle = std::move(lease);
 			} else {
@@ -278,7 +279,7 @@ public:
 
 		uint64_t blockKey = 14695981039346656037ull ^ (uint64_t(count) << 56);
 		for (const auto &v : views) {
-			const uint64_t id = v ? v->identity : 0ull;
+			const uint64_t id = (v && v->cpu.ptr) ? v->identity : 0ull;
 			blockKey ^= id + 0x9e3779b97f4a7c15ull;
 			blockKey *= 1099511628211ull;
 		}
@@ -289,7 +290,7 @@ public:
 			for (UINT k = 0; k < count; ++k) {
 				if (!entries[baseIdx + k])
 					return false;
-				if (views[k]) {
+				if (views[k] && views[k]->cpu.ptr) {
 					if (!entries[baseIdx + k]->Matches(*views[k]))
 						return false;
 				} else if (entries[baseIdx + k]->ViewIdentity() != 0) {
@@ -301,8 +302,9 @@ public:
 
 		const UINT64 gpuBase = gpuStart ? gpuStart : heap->GetGPUDescriptorHandleForHeapStart().ptr;
 		AcquireSRWLockShared(&srwLock);
-		if (const auto it = blockKeyToIndex.find(blockKey); it != blockKeyToIndex.end() && blockMatches(it->second)) {
-			const UINT idx = it->second;
+		if (const auto it = blockKeyToIndex.find(blockKey); it != blockKeyToIndex.end() &&
+			it->second.count == count && blockMatches(it->second.baseIdx)) {
+			const UINT idx = it->second.baseIdx;
 			outLeases.reserve(count);
 			for (UINT k = 0; k < count; ++k)
 				outLeases.push_back(entries[idx + k]);
@@ -314,8 +316,9 @@ public:
 
 		std::vector<ComPtr<ReservedSrvEntry>> retired;
 		AcquireSRWLockExclusive(&srwLock);
-		if (const auto it = blockKeyToIndex.find(blockKey); it != blockKeyToIndex.end() && blockMatches(it->second)) {
-			const UINT idx = it->second;
+		if (const auto it = blockKeyToIndex.find(blockKey); it != blockKeyToIndex.end() &&
+			it->second.count == count && blockMatches(it->second.baseIdx)) {
+			const UINT idx = it->second.baseIdx;
 			outLeases.reserve(count);
 			for (UINT k = 0; k < count; ++k)
 				outLeases.push_back(entries[idx + k]);
@@ -378,13 +381,35 @@ public:
 			entries[slotIdx] = lease;
 			outLeases.push_back(std::move(lease));
 		}
-		blockKeyToIndex[blockKey] = baseIdx;
+		if (!appending)
+			EraseOverlappingBlockKeysLocked(baseIdx, count);
+		blockKeyToIndex[blockKey] = { baseIdx, count };
 		handle.ptr = gpuBase + UINT64(firstSlot + baseIdx) * stride;
 		ReleaseSRWLockExclusive(&srwLock);
 		return true;
 	}
 
 private:
+	struct BlockRangeEntry {
+		UINT baseIdx = 0;
+		UINT count = 0;
+	};
+
+	void EraseOverlappingBlockKeysLocked(UINT rangeStart, UINT rangeCount)
+	{
+		if (blockKeyToIndex.empty())
+			return;
+		const UINT rangeEnd = rangeStart + rangeCount;
+		for (auto it = blockKeyToIndex.begin(); it != blockKeyToIndex.end(); ) {
+			const UINT entryStart = it->second.baseIdx;
+			const UINT entryEnd = entryStart + it->second.count;
+			if (entryStart < rangeEnd && rangeStart < entryEnd)
+				it = blockKeyToIndex.erase(it);
+			else
+				++it;
+		}
+	}
+
 	std::atomic<ULONG> references{1};
 	const UINT firstSlot;
 	const UINT capacity;
@@ -394,7 +419,7 @@ private:
 	SRWLOCK srwLock;
 	std::vector<ComPtr<ReservedSrvEntry>> entries;
 	std::unordered_map<UINT64, UINT> identityToIndex;
-	std::unordered_map<UINT64, UINT> blockKeyToIndex;
+	std::unordered_map<UINT64, BlockRangeEntry> blockKeyToIndex;
 };
 
 ComPtr<ReservedSrvSlots> GetSlots(ID3D12DescriptorHeap *heap)
@@ -1343,30 +1368,34 @@ DX12DirectDrawPassLayout DX12GetDirectDrawPassLayout(ID3D12PipelineState *pipeli
 		return entry.layout;
 	{
 		std::lock_guard lock(gPassLayoutCacheMutex);
-		if (gPassLayoutCacheRetirement != retirement) {
+		if (gPassLayoutCacheRetirement < retirement) {
 			gPassLayoutCache.clear();
 			gPassLayoutCacheRetirement = retirement;
 		}
-		if (const auto it = gPassLayoutCache.find(pipeline); it != gPassLayoutCache.end()) {
-			entry.pipeline = pipeline;
-			entry.retirementVersion = retirement;
-			entry.layout = it->second;
-			return entry.layout;
+		if (gPassLayoutCacheRetirement == retirement) {
+			if (const auto it = gPassLayoutCache.find(pipeline); it != gPassLayoutCache.end()) {
+				entry.pipeline = pipeline;
+				entry.retirementVersion = retirement;
+				entry.layout = it->second;
+				return entry.layout;
+			}
 		}
 	}
 	const DX12DirectDrawPassLayout computed = ReadPassLayout(pipeline);
-	{
+	if (DX12PipelineRetirementVersion() == retirement) {
 		std::lock_guard lock(gPassLayoutCacheMutex);
-		if (gPassLayoutCacheRetirement != retirement) {
+		if (gPassLayoutCacheRetirement < retirement) {
 			gPassLayoutCache.clear();
 			gPassLayoutCacheRetirement = retirement;
 		}
-		gPassLayoutCache.emplace(pipeline, computed);
+		if (gPassLayoutCacheRetirement == retirement) {
+			gPassLayoutCache.emplace(pipeline, computed);
+			entry.pipeline = pipeline;
+			entry.retirementVersion = retirement;
+			entry.layout = computed;
+		}
 	}
-	entry.pipeline = pipeline;
-	entry.retirementVersion = retirement;
-	entry.layout = computed;
-	return entry.layout;
+	return computed;
 }
 
 bool DX12GraphicsSrvStageDenied(ID3D12GraphicsCommandList *list, Bunny::CommandListShaderStage stage)

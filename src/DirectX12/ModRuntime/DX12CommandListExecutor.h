@@ -11188,6 +11188,12 @@ public:
 		return IsDrawLocalAliasFast(config.get(), std::wstring_view(normalizedName));
 	}
 
+	struct CallerAuxSlotBinding {
+		std::wstring name;
+		std::wstring ns;
+		int16_t srcSlot = -1;
+	};
+
 	void PopulateCallerAuxSrvViews(
 		const Bunny::DX12CustomShaderElementSpec *const *states,
 		size_t stateCount,
@@ -11197,18 +11203,16 @@ public:
 		outViews.assign(auxSrvCount, nullptr);
 		if (!auxSrvCount)
 			return;
-		struct AuxSlotBinding {
-			std::wstring name;
-			std::wstring ns;
-			int16_t srcSlot = -1;
-		};
-		std::array<AuxSlotBinding, Bunny::DX12CustomShaderElementSpec::MaxPsAuxSlots> auxSpecs{};
+		std::array<CallerAuxSlotBinding, Bunny::DX12CustomShaderElementSpec::MaxPsAuxSlots> auxSpecs{};
 		for (size_t i = 0; i < stateCount; ++i) {
 			const auto *state = states[i];
-			if (!state || !state->psAuxMask)
+			if (!state || (!state->psAuxMask && !state->psAuxClearMask))
 				continue;
 			for (size_t s = 0; s < Bunny::DX12CustomShaderElementSpec::MaxPsAuxSlots; ++s) {
-				if ((state->psAuxMask & (uint16_t{1} << s)) == 0)
+				const uint16_t bit = static_cast<uint16_t>(uint16_t{1} << s);
+				if (state->psAuxClearMask & bit)
+					auxSpecs[s] = {};
+				if ((state->psAuxMask & bit) == 0)
 					continue;
 				if (state->psAuxSourceSlots[s] >= 0) {
 					auxSpecs[s] = { {}, state->iniNamespace, state->psAuxSourceSlots[s] };
@@ -11221,12 +11225,80 @@ public:
 		auto loadNamed = [&](const std::wstring &candidate) -> std::shared_ptr<const DX12TextureView> {
 			if (candidate.empty() || !_wcsicmp(candidate.c_str(), L"null"))
 				return {};
+			if (!mSavedCallerSrvSlots.empty()) {
+				const std::wstring lowerCand = MigotoCommandVmUtils::ToLowerFast(candidate);
+				if (FindSavedCallerSrvSlot(lowerCand))
+					MaterializeSavedCallerSrvSlot(lowerCand);
+			}
 			std::shared_ptr<const DX12TextureView> v;
 			DX12DrawTextureCaptureUtils::ReadNamedView(
 				mDevice, mCommandList, mComputeSession.get(), candidate, v);
 			if (!v)
 				v = DX12DdsTextureLoadUtils::LoadDrawTextureView(mDevice, mCommandList, candidate);
 			return v;
+		};
+
+		auto resolveAuxResourceName = [&](std::wstring_view rawName, const std::wstring &ns) -> std::shared_ptr<const DX12TextureView> {
+			const std::wstring_view strippedView =
+				Bunny::DX12ResourceAliasStore::BindingNameViewWithoutRefPrefix(rawName);
+			std::wstring current(strippedView);
+			if (current.empty() || !_wcsicmp(current.c_str(), L"null"))
+				return {};
+			if (!ns.empty() && current.find(L'\\') == std::wstring::npos) {
+				const std::wstring scoped =
+					Bunny::MigotoCommandListParserText::ResolveResourceReference(current, ns);
+				if (!scoped.empty()) {
+					bool wasScopedLocal = false;
+					const std::wstring scopedLocal = ResolveLocalResourceAlias(scoped, &wasScopedLocal);
+					if (wasScopedLocal) {
+						if (mRecordIndependentCacheDeps)
+							BlockIndependentCache();
+						if (scopedLocal.empty() || !_wcsicmp(scopedLocal.c_str(), L"null"))
+							return {};
+						current.assign(Bunny::DX12ResourceAliasStore::BindingNameViewWithoutRefPrefix(scopedLocal));
+					} else {
+						bool wasUnscopedLocal = false;
+						const std::wstring unscopedLocal = ResolveLocalResourceAlias(current, &wasUnscopedLocal);
+						if (wasUnscopedLocal) {
+							if (mRecordIndependentCacheDeps)
+								BlockIndependentCache();
+							if (unscopedLocal.empty() || !_wcsicmp(unscopedLocal.c_str(), L"null"))
+								return {};
+							current.assign(Bunny::DX12ResourceAliasStore::BindingNameViewWithoutRefPrefix(unscopedLocal));
+						} else {
+							current = scoped;
+						}
+					}
+				}
+			} else {
+				bool wasDrawLocal = false;
+				const std::wstring localResolved = ResolveLocalResourceAlias(current, &wasDrawLocal);
+				if (wasDrawLocal) {
+					if (mRecordIndependentCacheDeps)
+						BlockIndependentCache();
+					if (localResolved.empty() || !_wcsicmp(localResolved.c_str(), L"null"))
+						return {};
+					current.assign(Bunny::DX12ResourceAliasStore::BindingNameViewWithoutRefPrefix(localResolved));
+				}
+			}
+			if (current.empty() || !_wcsicmp(current.c_str(), L"null"))
+				return {};
+			const std::wstring globalResolved = (mRecordIndependentCacheDeps || gResourceAliases.HasAny())
+				? gResourceAliases.Resolve(current) : current;
+			auto view = loadNamed(globalResolved);
+			if (!view && globalResolved.find(L'\\') == std::wstring::npos && !ns.empty()) {
+				const std::wstring qualified =
+					Bunny::MigotoCommandListParserText::ResolveResourceReference(globalResolved, ns);
+				const std::wstring qualifiedGlobal = (mRecordIndependentCacheDeps || gResourceAliases.HasAny())
+					? gResourceAliases.Resolve(qualified) : qualified;
+				if (qualifiedGlobal != globalResolved)
+					view = loadNamed(qualifiedGlobal);
+			}
+			if (!view && globalResolved != current)
+				view = loadNamed(current);
+			if (!view && current != strippedView)
+				view = loadNamed(std::wstring(strippedView));
+			return view;
 		};
 
 		std::shared_ptr<const DX12TextureView> fallbackZero;
@@ -11252,45 +11324,10 @@ public:
 						!nameIt->second.empty() &&
 						_wcsicmp(nameIt->second.c_str(), L"null") != 0 &&
 						nameIt->second != L"<view>") {
-						const std::wstring_view strippedView =
-							Bunny::DX12ResourceAliasStore::BindingNameViewWithoutRefPrefix(nameIt->second);
-						std::wstring current(strippedView);
-						bool wasDrawLocal = false;
-						std::wstring localResolved = ResolveLocalResourceAlias(current, &wasDrawLocal);
-						if (wasDrawLocal) {
-							if (localResolved.empty() || !_wcsicmp(localResolved.c_str(), L"null")) {
-								current.clear();
-							} else {
-								const std::wstring_view innerView =
-									Bunny::DX12ResourceAliasStore::BindingNameViewWithoutRefPrefix(localResolved);
-								current.assign(innerView);
-							}
-						}
-						if (!current.empty() && _wcsicmp(current.c_str(), L"null") != 0) {
-							const std::wstring globalResolved = (mRecordIndependentCacheDeps || gResourceAliases.HasAny())
-								? gResourceAliases.Resolve(current) : current;
-							view = loadNamed(globalResolved);
-							if (!view && globalResolved.find(L'\\') == std::wstring::npos && !spec.ns.empty()) {
-								const std::wstring qualified =
-									Bunny::MigotoCommandListParserText::ResolveResourceReference(globalResolved, spec.ns);
-								const std::wstring qualifiedGlobal = (mRecordIndependentCacheDeps || gResourceAliases.HasAny())
-									? gResourceAliases.Resolve(qualified) : qualified;
-								if (qualifiedGlobal != globalResolved)
-									view = loadNamed(qualifiedGlobal);
-							}
-							if (!view && !wasDrawLocal && globalResolved != current)
-								view = loadNamed(current);
-						}
+						view = resolveAuxResourceName(nameIt->second, spec.ns);
 					}
 				} else if (!spec.name.empty()) {
-					const std::wstring qualified = spec.ns.empty()
-						? spec.name
-						: Bunny::MigotoCommandListParserText::ResolveResourceReference(spec.name, spec.ns);
-					const std::wstring globalResolved = (mRecordIndependentCacheDeps || gResourceAliases.HasAny())
-						? gResourceAliases.Resolve(qualified) : qualified;
-					view = loadNamed(globalResolved);
-					if (!view && globalResolved != spec.name)
-						view = loadNamed(spec.name);
+					view = resolveAuxResourceName(spec.name, spec.ns);
 				}
 			}
 			if (!view) {

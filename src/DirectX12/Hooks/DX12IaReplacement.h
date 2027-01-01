@@ -483,6 +483,37 @@ public:
 	}
 	explicit operator bool() const { return active; }
 
+	bool BindDeferredAuxSrvsFallback(const DX12ModIaReplacement::DrawCall &draw)
+	{
+		if (draw.auxSrvRootParam == UINT_MAX || draw.callerAuxSrvViews.empty())
+			return true;
+		if (!active || !augmentedRoot || !commandList)
+			return false;
+		auto *state = DX12CommandListRuntime::GetStatePtrFast(commandList);
+		if (!state)
+			return false;
+		DX12InternalReplayScope replay;
+		augmentedRoot.reset();
+		augmentedRoot.emplace();
+		if (!augmentedRoot->Bind(commandList, *state, draw.callerRootSignature.Get(),
+				draw.iniParamsRootParam, draw.iniParamsIsBuffer, false,
+				draw.callerIniParams.empty() ? nullptr : draw.callerIniParams.data(),
+				draw.iniParamsTableSlot, draw.hasSamplerTableOverride,
+				draw.samplerOverrideMode, draw.sampler0IsComparison,
+				nullptr, draw.iniParamsIsRootCbv,
+				draw.auxSrvRootParam, &draw.callerAuxSrvViews, false)) {
+			augmentedRoot.reset();
+			return false;
+		}
+		for (const auto &patch : draw.graphicsRootCbvPatches) {
+			if (patch.isUav)
+				commandList->SetGraphicsRootUnorderedAccessView(patch.rootParameterIndex, patch.gpuVa);
+			else
+				commandList->SetGraphicsRootConstantBufferView(patch.rootParameterIndex, patch.gpuVa);
+		}
+		return true;
+	}
+
 private:
 	ID3D12GraphicsCommandList *commandList;
 	bool active = false;
@@ -2030,7 +2061,7 @@ public:
 					DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvLegacy) &&
 					!DX12HuntActiveMarkingScope::Active() &&
 					(!replacement.drawSrvPatches.empty() || (draw.orderedSrvPatches && !draw.orderedSrvPatches->empty()));
-				const DX12CallerPipelineScope pipelineScope(commandList, draw, D3D_PRIMITIVE_TOPOLOGY_UNDEFINED, activeSrvPatches, deferAuxSrv);
+				DX12CallerPipelineScope pipelineScope(commandList, draw, D3D_PRIMITIVE_TOPOLOGY_UNDEFINED, activeSrvPatches, deferAuxSrv);
 				if (draw.requiresCallerPipeline && !pipelineScope) {
 					if (drawSrvApplied)
 						DX12ModRestoreDrawSrvReplacement(commandList, &*srvStateSlot);
@@ -2043,6 +2074,8 @@ public:
 					if (!drawSrvApplied)
 						DX12ModFlushDrawSrvReplacement(commandList);
 				}
+				if (deferAuxSrv && !drawSrvApplied && !pipelineScope.BindDeferredAuxSrvsFallback(draw))
+					continue;
 				issueOneDraw(draw, fromCallerIndirect, count, start, baseVertex,
 					batch && replacement.draws[order[batchFirstPos]].directBatchDrawCount != 0);
 				if (drawSrvApplied) {
@@ -3639,7 +3672,8 @@ public:
 				DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvLegacy) &&
 				!DX12HuntActiveMarkingScope::Active() &&
 				(hasDrawSrvPatches || originalHasOrderedSrvs);
-			const DX12CallerPipelineScope layoutScope(commandList, original, D3D_PRIMITIVE_TOPOLOGY_UNDEFINED,
+			std::optional<DX12CallerPipelineScope> layoutScope;
+			layoutScope.emplace(commandList, original, D3D_PRIMITIVE_TOPOLOGY_UNDEFINED,
 				originalMergedSrvs.empty() ? nullptr : &originalMergedSrvs, deferOriginalAuxSrv);
 			if (originalRootCbvOnly && orderedSrvPatches && !DX12HuntActiveMarkingScope::Active() &&
 				(hasDrawSrvPatches || originalHasOrderedSrvs)) {
@@ -3648,6 +3682,11 @@ public:
 					DX12ModFlushDrawSrvReplacement(commandList);
 					originalSrvs.reset();
 				}
+			}
+			bool originalAuxFallbackFailed = false;
+			if (deferOriginalAuxSrv && !originalSrvs && !layoutScope->BindDeferredAuxSrvsFallback(original)) {
+				layoutScope.reset();
+				originalAuxFallbackFailed = true;
 			}
 			if (original.outputOverride && original.outputOverride->rtMask && !runtimeState.inRenderPass &&
 				DX12FrameAnalysisState::IsCapturing() &&
@@ -3678,7 +3717,8 @@ public:
 					commandList->SetPipelineState(runtimeState.BoundPipeline());
 				}
 			} else {
-				drawExecutor.ExecuteOriginalDraw(draw, !original.callerPipeline && !original.callerRootSignature);
+				drawExecutor.ExecuteOriginalDraw(draw,
+					originalAuxFallbackFailed || (!original.callerPipeline && !original.callerRootSignature));
 			}
 			if (originalDirectBatch) {
 				DX12ModRestoreOrderedDrawBatch(commandList, *originalDirectBatch);

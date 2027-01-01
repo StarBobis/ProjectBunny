@@ -4984,7 +4984,7 @@ bool DX12ModRuntimeLoad(
 			int ifDepth = 0;
 			for (const auto &action : config.actions) {
 				if (action.kind == Bunny::CommandListActionKind::ControlFlow) {
-					if (action.key.starts_with(L"if "))
+					if (action.key.starts_with(L"if ") || action.key.starts_with(L"if\t") || action.key.starts_with(L"if("))
 						++ifDepth;
 					else if (action.key == L"endif" && ifDepth > 0)
 						--ifDepth;

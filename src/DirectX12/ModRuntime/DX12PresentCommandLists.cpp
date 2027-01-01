@@ -1153,12 +1153,15 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 	if (post && !program.hasPost)
 		return false;
 	std::vector<DX12ModIaReplacement::CustomElementRecord> records;
+	size_t totalRecordsQueued = 0;
+	size_t totalRecordsFlushed = 0;
 	const Bunny::DX12CustomShaderElementSpec *shader = nullptr;
 	std::vector<std::shared_ptr<const Bunny::PresetCommand>> *elementSignals = nullptr;
 	DX12ImmediatePresentGpuRunner gpu(swapChain, generation);
 	const auto flushRecords = [&]() {
 		if (records.empty())
 			return;
+		totalRecordsFlushed += records.size();
 		gpu.Flush(true);
 		DX12PresentOverlayCompose(swapChain, std::move(records), false);
 		records.clear();
@@ -1187,11 +1190,21 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 		std::vector<std::shared_ptr<const Bunny::PresetCommand>> signals;
 		auto *parentSignals = std::exchange(elementSignals, shader ? &signals : nullptr);
 		const auto firstDraw = records.size();
+		const auto startQueued = totalRecordsQueued;
+		const auto startFlushed = totalRecordsFlushed;
 		const bool completed = run(false) && run(true);
 		if (!signals.empty()) {
-			if (records.size() == firstDraw) {
+			if (totalRecordsQueued == startQueued) {
 				for (const auto &cmd : signals)
 					cmd->Run();
+			} else if (totalRecordsFlushed > startFlushed) {
+				if (records.empty()) {
+					for (const auto &cmd : signals)
+						cmd->Run();
+				} else {
+					for (auto &rec : records)
+						rec.presetCommands.insert(rec.presetCommands.end(), signals.begin(), signals.end());
+				}
 			} else {
 				for (size_t i = firstDraw; i < records.size(); ++i)
 					records[i].presetCommands.insert(records[i].presetCommands.end(), signals.begin(), signals.end());
@@ -1226,6 +1239,7 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 			if (auto *exec = gpu.EnsureExecutor(vm.call))
 				exec->ApplyUavClear(action, generation);
 		} else if (action.kind == Kind::StoreBufferFloat) {
+			flushRecords();
 			gpu.Flush(true);
 			if (ID3D12Device *dev = inputs.Device())
 				DX12StoreBufferFloat(dev, nullptr, nullptr, generation, vm, action);
@@ -1378,6 +1392,7 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 			}
 		} else if (action.kind == Kind::DrawOverlay) {
 			auto &record = records.emplace_back();
+			++totalRecordsQueued;
 			record.generation = generation;
 			record.drawOverlayHere = true;
 			call.overlayDrawn = true;
@@ -1415,6 +1430,7 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 			if (draw.indexed && call.indexResource.empty())
 				return true;
 			auto &record = records.emplace_back();
+			++totalRecordsQueued;
 			record.spec = *shader;
 			record.indirectResource = std::move(argumentBuffer);
 			record.indirectOffset = offset;

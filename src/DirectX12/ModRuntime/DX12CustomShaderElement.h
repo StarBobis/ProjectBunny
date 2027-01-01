@@ -183,6 +183,7 @@ public:
 		-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1
 	}; // >= 0: dynamically forward from live pixel shader slot ps-t<M>
 	uint16_t psAuxMask = 0;
+	uint16_t psAuxClearMask = 0; // explicit ps_aux<N> = null clears overriding earlier stacked states
 
 	// Rasterizer/OM overrides written on the element (only when a key was
 	// present: DX11 merges missing keys against the game state at draw time;
@@ -512,7 +513,7 @@ public:
 			out->hasSamplerOverride || out->HasStreamOutputConfig() ||
 			out->cacheOnIniParams ||
 			out->depthEnable.has_value() || out->stencilEnable.has_value() ||
-			out->hasPsEpilogue || out->psAuxMask != 0;
+			out->hasPsEpilogue || out->psAuxMask != 0 || out->psAuxClearMask != 0;
 	}
 
 	static void AddToRegistry(const CommandListConfig &config,
@@ -997,11 +998,14 @@ private:
 		}
 		if (size_t slot = 0; ParsePsAuxIndex(k, &slot)) {
 			const auto &val = out->stateLines.back().second;
+			const uint16_t bit = static_cast<uint16_t>(uint16_t{1} << slot);
 			if (val.empty() || !_wcsicmp(val.c_str(), L"null")) {
 				out->psAuxResources[slot].clear();
 				out->psAuxSourceSlots[slot] = -1;
-				out->psAuxMask &= static_cast<uint16_t>(~(uint16_t{1} << slot));
-				return false;
+				out->psAuxMask &= static_cast<uint16_t>(~bit);
+				out->psAuxClearMask |= bit;
+				out->callerGraphics = true;
+				return true;
 			}
 			int16_t srcSlot = -1;
 			if (ParsePsAuxSourceSlot(val, true, &srcSlot)) {
@@ -1011,14 +1015,23 @@ private:
 				out->psAuxResources[slot] = val;
 				out->psAuxSourceSlots[slot] = -1;
 			}
-			out->psAuxMask |= static_cast<uint16_t>(uint16_t{1} << slot);
+			out->psAuxMask |= bit;
+			out->psAuxClearMask &= static_cast<uint16_t>(~bit);
 			out->callerGraphics = true;
 			return true;
 		}
 		if (k == L"ps_aux_slots") {
 			const auto &val = out->stateLines.back().second;
-			if (val.empty() || !_wcsicmp(val.c_str(), L"null"))
-				return false;
+			if (val.empty() || !_wcsicmp(val.c_str(), L"null")) {
+				for (size_t s = 0; s < DX12CustomShaderElementSpec::MaxPsAuxSlots; ++s) {
+					out->psAuxResources[s].clear();
+					out->psAuxSourceSlots[s] = -1;
+				}
+				out->psAuxMask = 0;
+				out->psAuxClearMask = 0xFFFFu;
+				out->callerGraphics = true;
+				return true;
+			}
 			size_t slot = 0;
 			size_t pos = 0;
 			bool any = false;
@@ -1054,11 +1067,19 @@ private:
 						tok.push_back(L' ');
 						tok.append(trimmedChunk, nstart, tpos - nstart);
 					}
+					const uint16_t bit = static_cast<uint16_t>(uint16_t{1} << slot);
 					int16_t srcSlot = -1;
-					if (ParsePsAuxSourceSlot(tok, false, &srcSlot)) {
+					if (!_wcsicmp(tok.c_str(), L"null")) {
+						out->psAuxResources[slot].clear();
+						out->psAuxSourceSlots[slot] = -1;
+						out->psAuxMask &= static_cast<uint16_t>(~bit);
+						out->psAuxClearMask |= bit;
+						any = true;
+					} else if (ParsePsAuxSourceSlot(tok, false, &srcSlot)) {
 						out->psAuxResources[slot].clear();
 						out->psAuxSourceSlots[slot] = srcSlot;
-						out->psAuxMask |= static_cast<uint16_t>(uint16_t{1} << slot);
+						out->psAuxMask |= bit;
+						out->psAuxClearMask &= static_cast<uint16_t>(~bit);
 						any = true;
 					}
 					++slot;

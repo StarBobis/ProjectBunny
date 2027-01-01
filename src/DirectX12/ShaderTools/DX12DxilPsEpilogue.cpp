@@ -89,9 +89,46 @@ struct CbufExtractGroup {
 	std::array<size_t, 4> compLineIdx{ SIZE_MAX, SIZE_MAX, SIZE_MAX, SIZE_MAX };
 };
 
+struct AlbedoLoadInputMeta {
+	size_t lineIdx = 0;
+	size_t blockId = 0;
+	uint32_t sigId = 0;
+	uint32_t col = 0;
+};
+
+struct AlbedoCbExtractMeta {
+	std::string cbLoadSsa;
+	std::string cbHandle;
+	uint32_t cbRow = 0;
+	uint32_t comp = 0;
+	size_t cbHandleLineIdx = 0;
+};
+
+struct ParsedInlineSpecCacheKey {
+	std::wstring lowerPath;
+	uint64_t fileSize = 0;
+	uint64_t lastWriteTicks = 0;
+
+	auto operator<=>(const ParsedInlineSpecCacheKey &) const = default;
+};
+
+struct CachedInlineStageFileStamp {
+	std::wstring fullPath;
+	uint64_t fileSize = 0;
+	uint64_t lastWriteTicks = 0;
+};
+
+struct CachedParsedInlineSpec {
+	DX12ParsedPsEpilogue parsed;
+	std::vector<CachedInlineStageFileStamp> stageStamps;
+	uint64_t blobsHash = 0;
+};
+
 constexpr size_t kMaxPsEpilogueCacheEntries = 512;
+constexpr size_t kMaxParsedInlineSpecCacheEntries = 64;
 std::mutex gPsEpilogueCacheMutex;
 std::map<EpilogueCacheKey, std::vector<uint8_t>> gPsEpilogueCache;
+std::map<ParsedInlineSpecCacheKey, CachedParsedInlineSpec> gParsedInlineSpecCache;
 
 uint64_t Fnv1a64(std::span<const uint8_t> bytes) noexcept
 {
@@ -1091,7 +1128,6 @@ ComPtr<IDxcBlob> DX12ApplyDxilPsEpilogueFromSpec(
 			diagnostics = "ps_epilogue inline stage requires IniParams, which is disabled (ini_params = -1)";
 			return {};
 		}
-		const int inlineIniReg = configuredIniParamsRegister >= 0 ? configuredIniParamsRegister : 120;
 		if (!inlineDecls.empty()) {
 			bool insertedResources = false;
 			DX12InsertDxilDeclarations(listing, inlineDecls, dxilMinor, insertedResources);
@@ -1102,7 +1138,7 @@ ComPtr<IDxcBlob> DX12ApplyDxilPsEpilogueFromSpec(
 		if (inlineAuxCount > 0u) {
 			DX12InsertDxilAuxSrvs(listing, dxilMinor, inlineAuxCount);
 		}
-		return DX12AssembleDxilReplacement(originalPsDxil, listing, diagnostics, originalListing, inlineIniReg);
+		return DX12AssembleDxilReplacement(originalPsDxil, listing, diagnostics, originalListing, configuredIniParamsRegister);
 	}
 	const bool needsIniParams = epilogue.usesIniParamsBuffer ||
 		!epilogue.texUvStOverrides.empty() || !epilogue.texMaskOverrides.empty();
@@ -1110,7 +1146,7 @@ ComPtr<IDxcBlob> DX12ApplyDxilPsEpilogueFromSpec(
 		diagnostics = "ps_epilogue requires IniParams, which is disabled (ini_params = -1)";
 		return {};
 	}
-	const int iniReg = configuredIniParamsRegister >= 0 ? configuredIniParamsRegister : 120;
+	const int iniReg = configuredIniParamsRegister;
 	uint32_t auxSrvCount = epilogue.auxSrvCount;
 	if (epilogue.albedoNdvBasis.enabled) {
 		auxSrvCount = (std::max)(auxSrvCount,
@@ -1714,23 +1750,10 @@ ComPtr<IDxcBlob> DX12ApplyDxilPsEpilogueFromSpec(
 		const ResolvedTexSampleInfo &diffInfo = tIt->second;
 
 		// 1. Collect all loadInput SSAs (with sigId, col) and cbufferLoadLegacy extract chains.
-		struct LoadInputMeta {
-			size_t lineIdx = 0;
-			size_t blockId = 0;
-			uint32_t sigId = 0;
-			uint32_t col = 0;
-		};
-		struct CbExtractMeta {
-			std::string cbLoadSsa;
-			std::string cbHandle;
-			uint32_t cbRow = 0;
-			uint32_t comp = 0;
-			size_t cbHandleLineIdx = 0;
-		};
-		std::unordered_map<std::string, LoadInputMeta> loadInputsBySsa;
+		std::unordered_map<std::string, AlbedoLoadInputMeta> loadInputsBySsa;
 		std::unordered_map<std::string, std::pair<std::string, uint32_t>> cbLoadInfoBySsa; // loadSsa -> (cbHandle, row)
 		std::unordered_map<std::string, size_t> ssaDefLine;
-		std::unordered_map<std::string, CbExtractMeta> cbExtractsBySsa;
+		std::unordered_map<std::string, AlbedoCbExtractMeta> cbExtractsBySsa;
 
 		for (size_t i = 0; i < fnLines.size(); ++i) {
 			std::string_view lhs, rhs;
@@ -2090,10 +2113,25 @@ ComPtr<IDxcBlob> DX12ApplyDxilPsEpilogueFromSpec(
 			const size_t eq = line.find('=');
 			size_t searchStart = (eq != std::string::npos && (semi == std::string::npos || eq < semi)) ? (eq + 1) : 0;
 			size_t limit = (semi == std::string::npos) ? line.size() : semi;
+			const bool isPhi = (eq != std::string::npos) &&
+				TrimAscii(std::string_view(line).substr(eq + 1, limit - eq - 1)).starts_with("phi ");
 			size_t pos = searchStart;
 			while (pos < limit && (pos = line.find(from, pos)) != std::string::npos && pos < limit) {
 				const size_t after = pos + from.size();
-				if (after >= limit || !IsSsaIdentChar(line[after])) {
+				const bool beforeOk = (pos == searchStart) || !IsSsaIdentChar(line[pos - 1]);
+				const bool afterOk = (after >= limit) || !IsSsaIdentChar(line[after]);
+				bool isLabelRef = false;
+				if (beforeOk && afterOk) {
+					if (pos >= 6 && line.compare(pos - 6, 6, "label ") == 0)
+						isLabelRef = true;
+					if (isPhi) {
+						size_t p = pos;
+						while (p > searchStart && (line[p - 1] == ' ' || line[p - 1] == '\t')) --p;
+						if (p > searchStart && line[p - 1] == ',')
+							isLabelRef = true;
+					}
+				}
+				if (beforeOk && afterOk && !isLabelRef) {
 					line.replace(pos, from.size(), to);
 					const ptrdiff_t delta = static_cast<ptrdiff_t>(to.size()) - static_cast<ptrdiff_t>(from.size());
 					limit = static_cast<size_t>(static_cast<ptrdiff_t>(limit) + delta);
@@ -2622,71 +2660,40 @@ bool DX12ApplyDxilPsEpilogueFile(
 		fad.ftLastWriteTime.dwLowDateTime;
 	key.iniParamsReg = configuredIniParamsRegister;
 
+	const auto cacheNegative = [&](EpilogueCacheKey negKey) {
+		std::lock_guard lock(gPsEpilogueCacheMutex);
+		if (gPsEpilogueCache.size() >= kMaxPsEpilogueCacheEntries)
+			gPsEpilogueCache.clear();
+		gPsEpilogueCache[std::move(negKey)] = {};
+	};
+
+	const ParsedInlineSpecCacheKey specKey{ key.lowerPath, key.fileSize, key.lastWriteTicks };
+	std::optional<DX12ParsedPsEpilogue> cachedInlineParsed;
 	{
 		std::lock_guard lock(gPsEpilogueCacheMutex);
-		const auto it = gPsEpilogueCache.find(key);
-		if (it != gPsEpilogueCache.end()) {
-			outPatchedDxil = it->second;
-			if (outPatchedDxil.empty()) {
-				diagnostics = "cached_epilogue_skip";
-				return false;
-			}
-			return true;
-		}
-	}
-
-	std::ifstream ifs(epiloguePath, std::ios::binary);
-	if (!ifs) {
-		diagnostics = "unable to open ps_epilogue file";
-		return false;
-	}
-	std::string fileText((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-
-	DX12ParsedPsEpilogue parsed;
-	if (!DX12ParseDxilPsEpilogue(fileText, parsed, diagnostics)) {
-		std::lock_guard lock(gPsEpilogueCacheMutex);
-		gPsEpilogueCache[std::move(key)] = {};
-		return false;
-	}
-
-	if (!parsed.inlineStages.empty()) {
-		const std::filesystem::path baseDir = std::filesystem::path(epiloguePath).parent_path();
-		uint64_t blobsHash = 14695981039346656037ull;
-		const auto mixU64 = [&](uint64_t v) {
-			blobsHash ^= v;
-			blobsHash *= 1099511628211ull;
-		};
-		for (auto &stage : parsed.inlineStages) {
-			std::wstring wideRel;
-			if (!stage.blobRelPath.empty()) {
-				const int need = MultiByteToWideChar(CP_UTF8, 0, stage.blobRelPath.data(),
-					static_cast<int>(stage.blobRelPath.size()), nullptr, 0);
-				if (need > 0) {
-					wideRel.resize(static_cast<size_t>(need));
-					MultiByteToWideChar(CP_UTF8, 0, stage.blobRelPath.data(),
-						static_cast<int>(stage.blobRelPath.size()), wideRel.data(), need);
+		if (const auto specIt = gParsedInlineSpecCache.find(specKey); specIt != gParsedInlineSpecCache.end()) {
+			bool allStampsFresh = !specIt->second.stageStamps.empty();
+			for (const auto &st : specIt->second.stageStamps) {
+				WIN32_FILE_ATTRIBUTE_DATA sfad{};
+				if (!GetFileAttributesExW(st.fullPath.c_str(), GetFileExInfoStandard, &sfad)) {
+					allStampsFresh = false;
+					break;
+				}
+				const uint64_t sz = (static_cast<uint64_t>(sfad.nFileSizeHigh) << 32) | sfad.nFileSizeLow;
+				const uint64_t mtime = (static_cast<uint64_t>(sfad.ftLastWriteTime.dwHighDateTime) << 32) |
+					sfad.ftLastWriteTime.dwLowDateTime;
+				if (sz != st.fileSize || mtime != st.lastWriteTicks) {
+					allStampsFresh = false;
+					break;
 				}
 			}
-			const std::filesystem::path blobPath = baseDir / wideRel;
-			std::ifstream bfs(blobPath, std::ios::binary);
-			if (!bfs) {
-				diagnostics = "unable to open PB_DXIL_INLINE_V2 stage blob: " + stage.blobRelPath;
-				return false;
+			if (allStampsFresh) {
+				key.inlineBlobsHash = specIt->second.blobsHash;
+				cachedInlineParsed = specIt->second.parsed;
+			} else {
+				gParsedInlineSpecCache.erase(specIt);
 			}
-			stage.dxilBytes.assign(
-				(std::istreambuf_iterator<char>(bfs)),
-				std::istreambuf_iterator<char>());
-			if (stage.dxilBytes.empty()) {
-				diagnostics = "empty PB_DXIL_INLINE_V2 stage blob: " + stage.blobRelPath;
-				return false;
-			}
-			mixU64(static_cast<uint64_t>(stage.kind));
-			mixU64(stage.optional ? 1ull : 0ull);
-			mixU64(static_cast<uint64_t>(stage.dxilBytes.size()));
-			mixU64(Fnv1a64(stage.dxilBytes));
 		}
-		key.inlineBlobsHash = blobsHash;
-		std::lock_guard lock(gPsEpilogueCacheMutex);
 		const auto it = gPsEpilogueCache.find(key);
 		if (it != gPsEpilogueCache.end()) {
 			outPatchedDxil = it->second;
@@ -2695,13 +2702,96 @@ bool DX12ApplyDxilPsEpilogueFile(
 				return false;
 			}
 			return true;
+		}
+	}
+
+	DX12ParsedPsEpilogue parsed;
+	if (cachedInlineParsed.has_value()) {
+		parsed = std::move(*cachedInlineParsed);
+	} else {
+		std::ifstream ifs(epiloguePath, std::ios::binary);
+		if (!ifs) {
+			diagnostics = "unable to open ps_epilogue file";
+			return false;
+		}
+		std::string fileText((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+
+		if (!DX12ParseDxilPsEpilogue(fileText, parsed, diagnostics)) {
+			cacheNegative(std::move(key));
+			return false;
+		}
+
+		if (!parsed.inlineStages.empty()) {
+			const std::filesystem::path baseDir = std::filesystem::path(epiloguePath).parent_path();
+			uint64_t blobsHash = 14695981039346656037ull;
+			const auto mixU64 = [&](uint64_t v) {
+				blobsHash ^= v;
+				blobsHash *= 1099511628211ull;
+			};
+			std::vector<CachedInlineStageFileStamp> stageStamps;
+			stageStamps.reserve(parsed.inlineStages.size());
+			for (auto &stage : parsed.inlineStages) {
+				std::wstring wideRel;
+				if (!stage.blobRelPath.empty()) {
+					const int need = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, stage.blobRelPath.data(),
+						static_cast<int>(stage.blobRelPath.size()), nullptr, 0);
+					if (need <= 0) {
+						diagnostics = "invalid UTF-8 stage blob path in PB_DXIL_INLINE_V2: " + stage.blobRelPath;
+						return false;
+					}
+					wideRel.resize(static_cast<size_t>(need));
+					MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, stage.blobRelPath.data(),
+						static_cast<int>(stage.blobRelPath.size()), wideRel.data(), need);
+				}
+				const std::filesystem::path blobPath = baseDir / wideRel;
+				const std::wstring blobPathW = blobPath.wstring();
+				WIN32_FILE_ATTRIBUTE_DATA bfad{};
+				if (!GetFileAttributesExW(blobPathW.c_str(), GetFileExInfoStandard, &bfad)) {
+					diagnostics = "unable to open PB_DXIL_INLINE_V2 stage blob: " + stage.blobRelPath;
+					return false;
+				}
+				std::ifstream bfs(blobPath, std::ios::binary);
+				if (!bfs) {
+					diagnostics = "unable to open PB_DXIL_INLINE_V2 stage blob: " + stage.blobRelPath;
+					return false;
+				}
+				stage.dxilBytes.assign(
+					(std::istreambuf_iterator<char>(bfs)),
+					std::istreambuf_iterator<char>());
+				if (stage.dxilBytes.empty()) {
+					diagnostics = "empty PB_DXIL_INLINE_V2 stage blob: " + stage.blobRelPath;
+					return false;
+				}
+				stageStamps.push_back({
+					blobPathW,
+					(static_cast<uint64_t>(bfad.nFileSizeHigh) << 32) | bfad.nFileSizeLow,
+					(static_cast<uint64_t>(bfad.ftLastWriteTime.dwHighDateTime) << 32) | bfad.ftLastWriteTime.dwLowDateTime
+				});
+				mixU64(static_cast<uint64_t>(stage.kind));
+				mixU64(stage.optional ? 1ull : 0ull);
+				mixU64(static_cast<uint64_t>(stage.dxilBytes.size()));
+				mixU64(Fnv1a64(stage.dxilBytes));
+			}
+			key.inlineBlobsHash = blobsHash;
+			std::lock_guard lock(gPsEpilogueCacheMutex);
+			if (gParsedInlineSpecCache.size() >= kMaxParsedInlineSpecCacheEntries)
+				gParsedInlineSpecCache.clear();
+			gParsedInlineSpecCache[specKey] = CachedParsedInlineSpec{ parsed, std::move(stageStamps), blobsHash };
+			const auto it = gPsEpilogueCache.find(key);
+			if (it != gPsEpilogueCache.end()) {
+				outPatchedDxil = it->second;
+				if (outPatchedDxil.empty()) {
+					diagnostics = "cached_epilogue_skip";
+					return false;
+				}
+				return true;
+			}
 		}
 	}
 
 	const auto blob = DX12ApplyDxilPsEpilogueFromSpec(originalPsDxil, parsed, key.iniParamsReg, diagnostics);
 	if (!blob || !blob->GetBufferSize()) {
-		std::lock_guard lock(gPsEpilogueCacheMutex);
-		gPsEpilogueCache[std::move(key)] = {};
+		cacheNegative(std::move(key));
 		return false;
 	}
 
@@ -2721,4 +2811,5 @@ void DX12ClearDxilPsEpilogueCache()
 {
 	std::lock_guard lock(gPsEpilogueCacheMutex);
 	gPsEpilogueCache.clear();
+	gParsedInlineSpecCache.clear();
 }

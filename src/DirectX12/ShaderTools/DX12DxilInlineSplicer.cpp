@@ -814,6 +814,43 @@ void ReplaceSsaUseOnLine(std::string &line, std::string_view from, std::string_v
 	}
 }
 
+void ReplacePhiIncomingValueForPred(
+	std::string &line, std::string_view predLabel, std::string_view fromVal, std::string_view toVal)
+{
+	if (predLabel.empty() || fromVal.empty() || fromVal == toVal)
+		return;
+	const size_t semi = line.find(';');
+	size_t limit = (semi == std::string::npos) ? line.size() : semi;
+	const std::string predTok = "%" + std::string(predLabel);
+	size_t pos = 0;
+	while (pos < limit) {
+		const size_t lb = line.find('[', pos);
+		if (lb == std::string::npos || lb >= limit)
+			break;
+		const size_t rb = line.find(']', lb + 1);
+		if (rb == std::string::npos || rb >= limit)
+			break;
+		const size_t comma = line.find(',', lb + 1);
+		if (comma != std::string::npos && comma < rb) {
+			const std::string_view predPart = Trim(std::string_view(line).substr(comma + 1, rb - comma - 1));
+			if (predPart == predTok) {
+				size_t vs = lb + 1;
+				while (vs < comma && (line[vs] == ' ' || line[vs] == '\t')) ++vs;
+				size_t ve = comma;
+				while (ve > vs && (line[ve - 1] == ' ' || line[ve - 1] == '\t')) --ve;
+				if (std::string_view(line).substr(vs, ve - vs) == fromVal) {
+					line.replace(vs, ve - vs, toVal);
+					const ptrdiff_t delta = static_cast<ptrdiff_t>(toVal.size()) - static_cast<ptrdiff_t>(ve - vs);
+					limit = static_cast<size_t>(static_cast<ptrdiff_t>(limit) + delta);
+					pos = static_cast<size_t>(static_cast<ptrdiff_t>(rb) + delta) + 1;
+					continue;
+				}
+			}
+		}
+		pos = rb + 1;
+	}
+}
+
 void RewritePhiPredecessorLabel(std::string &line, std::string_view oldLabel, std::string_view newLabel)
 {
 	if (oldLabel == newLabel || oldLabel.empty())
@@ -929,6 +966,11 @@ std::string RewriteHelperInstructionTokens(
 // Parsed helper stage module
 // ============================================================================
 
+struct HelperAuxSrvRange {
+	uint32_t lowerBound = 0;
+	uint32_t rangeSize = 1;
+};
+
 struct HelperBlock {
 	std::string origLabel;
 	std::vector<std::string> lines;
@@ -939,7 +981,7 @@ struct HelperStageModule {
 	std::vector<std::string> typeDecls;
 	std::vector<std::string> funcDecls;
 	std::vector<HelperBlock> blocks;
-	std::unordered_map<uint32_t, uint32_t> srvRangeToAuxSlot; // rangeId -> K (tK, space120)
+	std::unordered_map<uint32_t, HelperAuxSrvRange> srvRangeToAuxRange; // rangeId -> [lowerBound, lowerBound+rangeSize) in space120
 	std::unordered_set<uint32_t> iniParamsCbvRanges;          // rangeId for b0, space120
 	std::unordered_set<uint32_t> sampler0Ranges;              // rangeId for s0, space0
 	std::unordered_map<uint32_t, uint32_t> inSigToTexcoordIdx;
@@ -947,6 +989,54 @@ struct HelperStageModule {
 	bool usesIniParams = false;
 	bool usesSampler0 = false;
 	uint32_t maxAuxSlotUsedPlus1 = 0u;
+};
+
+struct HelperStoreSite {
+	size_t blkIdx = 0;
+	size_t lineIdx = 0;
+	uint32_t targetIdx = 0;
+	uint32_t col = 0;
+	std::string valTok;
+};
+
+struct HostLoadInputInfo {
+	size_t lineIdx = 0;
+	size_t blockId = 0;
+	uint32_t sigId = 0;
+	uint32_t col = 0;
+};
+
+struct HostCbExtractInfo {
+	std::string cbLoadSsa;
+	std::string cbHandle;
+	uint32_t cbRow = 0;
+	uint32_t comp = 0;
+	size_t cbHandleLineIdx = 0;
+};
+
+struct HostTexSampleInfo {
+	bool found = false;
+	size_t sampleLineIdx = 0;
+	size_t sampleBlockId = 0;
+	std::string sampleSsa;
+	std::string srvHandle;
+	std::array<std::string, 4> rgbaTokens{};
+	std::array<size_t, 4> rgbaLineIdx{ SIZE_MAX, SIZE_MAX, SIZE_MAX, SIZE_MAX };
+};
+
+struct HostStoreInfo {
+	size_t lineIdx = 0;
+	size_t blockId = 0;
+	uint32_t sigId = 0;
+	uint32_t col = 0;
+	std::string valueToken;
+};
+
+struct HostOutlineExitBlock {
+	size_t blockId = 0;
+	size_t firstStoreLineIdx = SIZE_MAX;
+	std::array<const HostStoreInfo *, 3> t0Rgb{ nullptr, nullptr, nullptr };
+	const HostStoreInfo *t1W = nullptr;
 };
 
 bool ParseHelperStageModule(std::span<const uint8_t> dxilBytes, HelperStageModule &out, std::string &diagnostics)
@@ -962,12 +1052,13 @@ bool ParseHelperStageModule(std::span<const uint8_t> dxilBytes, HelperStageModul
 
 	for (const auto &s : out.md.srvs) {
 		if (s.space == kPbAuxSrvSpace) {
-			if (s.lowerBound >= kPbMaxAuxSrvCount) {
+			const uint32_t sz = (s.rangeSize == 0u || s.rangeSize == UINT32_MAX) ? 1u : s.rangeSize;
+			if (s.lowerBound >= kPbMaxAuxSrvCount || sz > kPbMaxAuxSrvCount - s.lowerBound) {
 				diagnostics = "helper stage references aux SRV beyond kPbMaxAuxSrvCount";
 				return false;
 			}
-			out.srvRangeToAuxSlot[s.rangeId] = s.lowerBound;
-			out.maxAuxSlotUsedPlus1 = (std::max)(out.maxAuxSlotUsedPlus1, s.lowerBound + 1u);
+			out.srvRangeToAuxRange[s.rangeId] = { s.lowerBound, sz };
+			out.maxAuxSlotUsedPlus1 = (std::max)(out.maxAuxSlotUsedPlus1, s.lowerBound + sz);
 		}
 	}
 	for (const auto &c : out.md.cbvs) {
@@ -1059,7 +1150,11 @@ bool ParseHelperStageModule(std::span<const uint8_t> dxilBytes, HelperStageModul
 		}
 		std::string lbl;
 		if (TryParseBlockHeader(rawLine, lbl)) {
-			out.blocks.push_back(HelperBlock{ std::move(lbl), {} });
+			if (out.blocks.size() == 1 && out.blocks[0].lines.empty()) {
+				out.blocks[0].origLabel = std::move(lbl);
+			} else {
+				out.blocks.push_back(HelperBlock{ std::move(lbl), {} });
+			}
 			curBlk = &out.blocks.back();
 			continue;
 		}
@@ -1137,8 +1232,7 @@ bool BuildEmittedStageIr(
 	std::unordered_map<std::string, std::string> ssaMap;
 	std::unordered_map<std::string, std::string> rawBindToTarget;
 	std::vector<std::pair<size_t, size_t>> retSites; // (blockIdx, lineIdx)
-	struct StoreSite { size_t blkIdx; size_t lineIdx; uint32_t targetIdx; uint32_t col; std::string valTok; };
-	std::vector<StoreSite> storeSites;
+	std::vector<HelperStoreSite> storeSites;
 	std::array<std::array<uint32_t, 4>, 4> storeSiteCountByTargetCol{};
 
 	for (size_t b = 0; b < mod.blocks.size(); ++b) {
@@ -1167,12 +1261,15 @@ bool BuildEmittedStageIr(
 			uint32_t resCls = 0, rangeId = 0, resIdx = 0, resSpace = 0, resLower = 0;
 			if (TryParseCreateHandle(rhs, resCls, rangeId, resIdx)) {
 				if (resCls == 0u) {
-					const auto it = mod.srvRangeToAuxSlot.find(rangeId);
-					if (it == mod.srvRangeToAuxSlot.end() || it->second >= entryAuxHandles.size()) {
+					const auto it = mod.srvRangeToAuxRange.find(rangeId);
+					if (it == mod.srvRangeToAuxRange.end() ||
+						resIdx < it->second.lowerBound ||
+						(resIdx - it->second.lowerBound) >= it->second.rangeSize ||
+						resIdx >= entryAuxHandles.size()) {
 						diagnostics = "helper stage references unmapped aux SRV slot";
 						return false;
 					}
-					ssaMap[lhsStr] = entryAuxHandles[it->second];
+					ssaMap[lhsStr] = entryAuxHandles[resIdx];
 					continue;
 				}
 				if (resCls == 2u && mod.iniParamsCbvRanges.contains(rangeId)) {
@@ -1187,15 +1284,17 @@ bool BuildEmittedStageIr(
 					ssaMap[lhsStr] = hostS0Handle;
 					continue;
 				}
+				diagnostics = "helper stage references unsupported SM6.0 resource handle";
+				return false;
 			}
 			// Handle mapping (SM 6.6+)
 			if (TryParseCreateHandleFromBinding(rhs, resCls, resSpace, resLower, resIdx)) {
 				if (resCls == 0u && resSpace == kPbAuxSrvSpace) {
-					if (resLower >= entryAuxHandles.size()) {
+					if (resIdx < resLower || resIdx >= entryAuxHandles.size()) {
 						diagnostics = "helper stage references unmapped SM6.6 aux SRV slot";
 						return false;
 					}
-					rawBindToTarget[lhsStr] = entryAuxHandles[resLower];
+					rawBindToTarget[lhsStr] = entryAuxHandles[resIdx];
 					continue;
 				}
 				if (resCls == 2u && resSpace == kPbIniParamsRootCbvSpace && resLower == kPbIniParamsRootCbvReg) {
@@ -1210,6 +1309,8 @@ bool BuildEmittedStageIr(
 					rawBindToTarget[lhsStr] = hostS0Handle;
 					continue;
 				}
+				diagnostics = "helper stage references unsupported SM6.6 resource handle";
+				return false;
 			}
 			std::string rawSrc;
 			if (TryParseAnnotateHandle(rhs, rawSrc)) {
@@ -1218,6 +1319,8 @@ bool BuildEmittedStageIr(
 					ssaMap[lhsStr] = rbIt->second;
 					continue;
 				}
+				diagnostics = "helper stage references unmapped annotated handle";
+				return false;
 			}
 
 			// Input mapping (TEXCOORD0..7)
@@ -1245,6 +1348,11 @@ bool BuildEmittedStageIr(
 			// All other SSA defs get unique named SSA
 			ssaMap[lhsStr] = "%" + sPfx + "v_" + SanitizeIdent(lhs.substr(1));
 		}
+	}
+
+	if (retSites.empty()) {
+		diagnostics = "helper stage has no return instruction";
+		return false;
 	}
 
 	// Decide whether each (targetIdx, col) can be captured directly (single ret block & single store in it)
@@ -1286,7 +1394,7 @@ bool BuildEmittedStageIr(
 	ir.append(indent).append("br label %").append(entryLabel).push_back('\n');
 
 	// Lookup storeOutput sites by (b, l)
-	std::map<std::pair<size_t, size_t>, const StoreSite *> storeByPos;
+	std::map<std::pair<size_t, size_t>, const HelperStoreSite *> storeByPos;
 	for (const auto &st : storeSites)
 		storeByPos[{ st.blkIdx, st.lineIdx }] = &st;
 
@@ -1305,7 +1413,7 @@ bool BuildEmittedStageIr(
 			}
 
 			if (const auto stIt = storeByPos.find({ b, l }); stIt != storeByPos.end()) {
-				const StoreSite &st = *stIt->second;
+				const HelperStoreSite &st = *stIt->second;
 				std::string renamedVal = RewriteHelperInstructionTokens(st.valTok, ssaMap, labelMap, false);
 				if (useAlloca[st.targetIdx][st.col]) {
 					ir.append(indent).append("store float ").append(renamedVal)
@@ -1510,17 +1618,22 @@ bool DX12ApplyDxilInlineV2ToListing(
 				std::string newLbl;
 				const bool isLabel = TryParseBlockHeader(raw, newLbl);
 				if (isLabel) {
-					curBlk = origBlockLabel.size();
-					origBlockLabel.push_back(newLbl);
-					blockOutTargetLabels.emplace_back();
-					blockIdByLabel[newLbl] = curBlk;
+					if (fnLines.empty() && origBlockLabel.size() == 1) {
+						origBlockLabel[0] = newLbl;
+						blockIdByLabel[newLbl] = 0;
+					} else {
+						curBlk = origBlockLabel.size();
+						origBlockLabel.push_back(newLbl);
+						blockOutTargetLabels.emplace_back();
+						blockIdByLabel[newLbl] = curBlk;
+					}
 				}
 				if (tr == "}") {
 					fnCloseLineStart = cur;
 					inFn = false;
 					doneFn = true;
 				} else {
-					if (fnLines.empty() && !tr.empty() && tr.front() != ';')
+					if (!isLabel && !tr.empty() && tr.front() != ';' && fnEntryIndent == "  ")
 						fnEntryIndent = ExtractIndent(raw);
 					std::string_view l, r;
 					const bool isPhi = TryParseSsaAssign(raw, l, r) && r.starts_with("phi ");
@@ -1568,34 +1681,23 @@ bool DX12ApplyDxilInlineV2ToListing(
 	}
 
 	// 4. Collect host entry handles (SRV/CBV/Sampler), loadInput, cbufferLoadLegacy, and storeOutput groups
-	struct LoadInputInfo { size_t lineIdx; size_t blockId; uint32_t sigId; uint32_t col; };
-	struct CbExtractInfo { std::string cbLoadSsa; std::string cbHandle; uint32_t cbRow; uint32_t comp; size_t cbHandleLineIdx; };
-	struct TexSampleInfo {
-		bool found = false;
-		size_t sampleLineIdx = 0;
-		size_t sampleBlockId = 0;
-		std::string sampleSsa;
-		std::string srvHandle;
-		std::array<std::string, 4> rgbaTokens{};
-		std::array<size_t, 4> rgbaLineIdx{ SIZE_MAX, SIZE_MAX, SIZE_MAX, SIZE_MAX };
-	};
-	struct StoreInfo { size_t lineIdx; size_t blockId; uint32_t sigId; uint32_t col; std::string valueToken; };
-
 	std::unordered_map<std::string, size_t> ssaDefLine;
-	std::unordered_map<std::string, LoadInputInfo> loadInputsBySsa;
+	std::unordered_map<std::string, HostLoadInputInfo> loadInputsBySsa;
 	std::unordered_map<std::string, std::pair<std::string, uint32_t>> cbLoadBySsa;
-	std::unordered_map<std::string, CbExtractInfo> cbExtractsBySsa;
+	std::unordered_map<std::string, HostCbExtractInfo> cbExtractsBySsa;
 	std::unordered_map<std::string, uint32_t> rawBindSrvSlot;
 	std::unordered_map<uint32_t, std::string> srvHandleBySlot;
 	std::unordered_map<std::string, std::string> rawBindSampler;
 	std::string hostS0Handle;
-	std::vector<StoreInfo> allStores;
-	std::map<size_t, std::vector<StoreInfo>> storesByBlock;
+	std::vector<HostStoreInfo> allStores;
+	std::map<size_t, std::vector<HostStoreInfo>> storesByBlock;
 
 	const auto hostS0RangeId = FindSamplerRangeId(hostMd, 0u, 0u);
 	std::unordered_set<uint32_t> hostSrvSlotsPresent;
+	std::unordered_set<uint32_t> hostSpace0SrvRangeIds;
 	for (const auto &s : hostMd.srvs) {
 		if (s.space == 0u) {
+			hostSpace0SrvRangeIds.insert(s.rangeId);
 			for (uint32_t k = 0; k < (std::min)(s.rangeSize, 32u); ++k)
 				hostSrvSlotsPresent.insert(s.lowerBound + k);
 		}
@@ -1605,7 +1707,7 @@ bool DX12ApplyDxilInlineV2ToListing(
 		const auto &fl = fnLines[i];
 		ParsedStoreOutput st{};
 		if (TryParseStoreOutputF32(fl.raw, st) && st.row == 0u) {
-			StoreInfo si{ i, fl.blockId, st.sigId, st.col, st.valueToken };
+			HostStoreInfo si{ i, fl.blockId, st.sigId, st.col, st.valueToken };
 			allStores.push_back(si);
 			storesByBlock[fl.blockId].push_back(si);
 			continue;
@@ -1618,7 +1720,7 @@ bool DX12ApplyDxilInlineV2ToListing(
 
 		uint32_t rCls = 0, rId = 0, rIdx = 0, rSpc = 0, rLow = 0;
 		if (TryParseCreateHandle(rhs, rCls, rId, rIdx)) {
-			if (rCls == 0u && !srvHandleBySlot.contains(rIdx)) {
+			if (rCls == 0u && hostSpace0SrvRangeIds.contains(rId) && !srvHandleBySlot.contains(rIdx)) {
 				srvHandleBySlot[rIdx] = lhsStr;
 			} else if (rCls == 3u && fl.blockId == 0 && hostS0RangeId.has_value() &&
 				rId == *hostS0RangeId && rIdx == 0u && hostS0Handle.empty()) {
@@ -1683,8 +1785,8 @@ bool DX12ApplyDxilInlineV2ToListing(
 	}
 
 	// Resolve primary sample call for a given slot
-	const auto findTexSample = [&](uint32_t slot) -> TexSampleInfo {
-		TexSampleInfo info{};
+	const auto findTexSample = [&](uint32_t slot) -> HostTexSampleInfo {
+		HostTexSampleInfo info{};
 		const auto hIt = srvHandleBySlot.find(slot);
 		if (hIt == srvHandleBySlot.end())
 			return info;
@@ -1716,8 +1818,8 @@ bool DX12ApplyDxilInlineV2ToListing(
 		return info;
 	};
 
-	const TexSampleInfo t3Sample = findTexSample(3u);
-	const TexSampleInfo t4Sample = findTexSample(4u);
+	const HostTexSampleInfo t3Sample = findTexSample(3u);
+	const HostTexSampleInfo t4Sample = findTexSample(4u);
 	const bool hasMainToonTbnChain =
 		hostSrvSlotsPresent.contains(3u) && hostSrvSlotsPresent.contains(4u) &&
 		hostSrvSlotsPresent.contains(5u) && hostSrvSlotsPresent.contains(6u);
@@ -1858,13 +1960,29 @@ bool DX12ApplyDxilInlineV2ToListing(
 	size_t albedoSpliceBlockId = 0;
 	std::vector<size_t> dregAllUses;
 
-	const auto collectUsesAfter = [&](const std::string &tok, size_t afterLine) -> std::vector<size_t> {
+	const auto collectUsesAfter = [&](const std::string &tok, size_t defLine) -> std::vector<size_t> {
 		std::vector<size_t> u;
-		for (size_t k = afterLine + 1; k < fnLines.size(); ++k) {
+		const size_t defBlk = fnLines[defLine].blockId;
+		for (size_t k = 0; k < fnLines.size(); ++k) {
+			if (fnLines[k].blockId == defBlk && k <= defLine)
+				continue;
 			if (LineUsesSsaToken(fnLines[k].raw, tok))
 				u.push_back(k);
 		}
 		return u;
+	};
+
+	const auto ssaDominatesPoint = [&](const std::string &tok, size_t targetBlk, size_t targetLine, bool beforeTarget) -> bool {
+		if (tok.empty() || tok[0] != '%')
+			return true;
+		const auto it = ssaDefLine.find(tok);
+		if (it == ssaDefLine.end())
+			return false;
+		const size_t defLine = it->second;
+		const size_t defBlk = fnLines[defLine].blockId;
+		if (defBlk == targetBlk)
+			return beforeTarget ? (defLine < targetLine) : (defLine <= targetLine);
+		return BlockDominates(cfgSuccs, defBlk, targetBlk);
 	};
 
 	if (!isOutlineHostName && t3Sample.found &&
@@ -2137,9 +2255,12 @@ bool DX12ApplyDxilInlineV2ToListing(
 		}
 	}
 
-	// Build inline N/V synthesis snippet if needed for ToonAlbedo
+	// Build inline N/V synthesis snippet only if ToonAlbedo is actually requested & matched.
+	const bool willEmitAlbedoStage = hasToonAlbedo && std::any_of(
+		epilogue.inlineStages.begin(), epilogue.inlineStages.end(),
+		[](const DX12DxilInlineStageSpec &s) { return s.kind == DX12DxilInlineStageKind::ToonAlbedo; });
 	std::string albedoNvSetup;
-	if (hasToonAlbedo) {
+	if (willEmitAlbedoStage) {
 		const std::string &ind = fnLines[albedoSpliceLineIdx].indent;
 		if (synthesizeNFromGeom) {
 			albedoNvSetup.append(ind).append("%pb_inl_nd2 = call float @dx.op.dot3.f32(i32 55, float ")
@@ -2188,10 +2309,11 @@ bool DX12ApplyDxilInlineV2ToListing(
 		if (invA != "0x3FEEB851E0000000" || invB != mL)
 			continue;
 		const size_t blk = fnLines[i].blockId;
-		if (hasToonAlbedo && (!BlockDominates(cfgSuccs, albedoSpliceBlockId, blk) ||
+		if (willEmitAlbedoStage && (!BlockDominates(cfgSuccs, albedoSpliceBlockId, blk) ||
 			(blk == albedoSpliceBlockId && i <= albedoSpliceLineIdx)))
 			continue;
 		std::array<std::string, 3> cand{};
+		size_t firstMulLine = SIZE_MAX;
 		int found = 0;
 		const size_t scanEnd = (std::min)(fnLines.size(), i + 10);
 		for (size_t j = i + 2; j < scanEnd && found < 3; ++j) {
@@ -2201,17 +2323,29 @@ bool DX12ApplyDxilInlineV2ToListing(
 			std::string da, db;
 			if (!TryParseSsaAssign(fnLines[j].raw, dl, dr) || !TryParseBinaryFloatOp(dr, "fmul", da, db))
 				continue;
-			if (db == invL && !da.empty() && da[0] == '%')
+			if (db == invL && !da.empty() && da[0] == '%') {
+				if (firstMulLine == SIZE_MAX) firstMulLine = j;
 				cand[found++] = da;
-			else if (da == invL && !db.empty() && db[0] == '%')
+			} else if (da == invL && !db.empty() && db[0] == '%') {
+				if (firstMulLine == SIZE_MAX) firstMulLine = j;
 				cand[found++] = db;
+			}
 		}
-		if (found == 3 && cand[0] != cand[1] && cand[1] != cand[2] && cand[0] != cand[2]) {
-			hasToonPaint = true;
-			paintLineIdx = i;
-			paintBlockId = blk;
-			paintRgb = cand;
-			break;
+		if (found == 3 && cand[0] != cand[1] && cand[1] != cand[2] && cand[0] != cand[2] &&
+			firstMulLine != SIZE_MAX) {
+			const size_t candidateAnchor =
+				(ssaDominatesPoint(cand[0], blk, i, true) &&
+				 ssaDominatesPoint(cand[1], blk, i, true) &&
+				 ssaDominatesPoint(cand[2], blk, i, true)) ? i : firstMulLine;
+			if (ssaDominatesPoint(cand[0], blk, candidateAnchor, true) &&
+				ssaDominatesPoint(cand[1], blk, candidateAnchor, true) &&
+				ssaDominatesPoint(cand[2], blk, candidateAnchor, true)) {
+				hasToonPaint = true;
+				paintLineIdx = candidateAnchor;
+				paintBlockId = blk;
+				paintRgb = cand;
+				break;
+			}
 		}
 	}
 
@@ -2311,16 +2445,10 @@ bool DX12ApplyDxilInlineV2ToListing(
 
 	// Anchor F: OutlineMain (guard: outline name OR (TEXCOORD1 && !celShade && !t3..t6))
 	const bool allowOutline = isOutlineHostName || (tex1Sig.has_value() && !hasCelShade && !hasMainToonTbnChain);
-	struct OutlineExitBlock {
-		size_t blockId = 0;
-		size_t firstStoreLineIdx = SIZE_MAX;
-		std::array<const StoreInfo *, 3> t0Rgb{ nullptr, nullptr, nullptr };
-		const StoreInfo *t1W = nullptr;
-	};
-	std::vector<OutlineExitBlock> outlineExits;
+	std::vector<HostOutlineExitBlock> outlineExits;
 	if (allowOutline && target0Sig.has_value()) {
 		for (const auto &[blkId, grp] : storesByBlock) {
-			OutlineExitBlock ex{};
+			HostOutlineExitBlock ex{};
 			ex.blockId = blkId;
 			uint8_t mask0 = 0;
 			for (const auto &s : grp) {
@@ -2333,8 +2461,13 @@ bool DX12ApplyDxilInlineV2ToListing(
 					ex.firstStoreLineIdx = (std::min)(ex.firstStoreLineIdx, s.lineIdx);
 				}
 			}
-			if (mask0 == 0x7u)
+			if (mask0 == 0x7u &&
+				ssaDominatesPoint(ex.t0Rgb[0]->valueToken, blkId, ex.firstStoreLineIdx, true) &&
+				ssaDominatesPoint(ex.t0Rgb[1]->valueToken, blkId, ex.firstStoreLineIdx, true) &&
+				ssaDominatesPoint(ex.t0Rgb[2]->valueToken, blkId, ex.firstStoreLineIdx, true) &&
+				(!ex.t1W || ssaDominatesPoint(ex.t1W->valueToken, blkId, ex.firstStoreLineIdx, true))) {
 				outlineExits.push_back(ex);
+			}
 		}
 	}
 
@@ -2346,11 +2479,26 @@ bool DX12ApplyDxilInlineV2ToListing(
 	const auto makeCommonInputs = [&](size_t blkId, size_t lineIdx) {
 		StageInputBindings in{};
 		in.uv01 = uv01;
-		if (hasToonAlbedo && BlockDominates(cfgSuccs, albedoSpliceBlockId, blkId) &&
+		if (willEmitAlbedoStage && BlockDominates(cfgSuccs, albedoSpliceBlockId, blkId) &&
 			(albedoSpliceBlockId != blkId || lineIdx >= albedoSpliceLineIdx)) {
 			in.norm = { hostN[0], hostN[1], hostN[2], "0.000000e+00" };
 			in.view = { hostV[0], hostV[1], hostV[2], "0.000000e+00" };
 			in.light = { hostL[0], hostL[1], hostL[2], "0.000000e+00" };
+		} else {
+			if (hasN && !synthesizeNFromGeom && BlockDominates(cfgSuccs, nBlockId, blkId) &&
+				(nBlockId != blkId || nReadyLineIdx <= lineIdx)) {
+				in.norm = { hostN[0], hostN[1], hostN[2], "0.000000e+00" };
+			}
+			if (hasV && useExistingV && BlockDominates(cfgSuccs, vBlockId, blkId) &&
+				(vBlockId != blkId || vReadyLineIdx <= lineIdx)) {
+				in.view = { hostV[0], hostV[1], hostV[2], "0.000000e+00" };
+			}
+			if (hasRealL &&
+				ssaDominatesPoint(hostL[0], blkId, lineIdx, true) &&
+				ssaDominatesPoint(hostL[1], blkId, lineIdx, true) &&
+				ssaDominatesPoint(hostL[2], blkId, lineIdx, true)) {
+				in.light = { hostL[0], hostL[1], hostL[2], "0.000000e+00" };
+			}
 		}
 		return in;
 	};
@@ -2534,9 +2682,11 @@ bool DX12ApplyDxilInlineV2ToListing(
 
 	// Recompute IniParams/Aux requirements strictly from matched stages so we never emit unused Root CBV / Aux SRV handles.
 	outNeedsIniParams = false;
+	outAuxSrvCount = 0u;
 	for (const auto &ps : planned) {
 		if (ps.mod->usesIniParams)
 			outNeedsIniParams = true;
+		outAuxSrvCount = (std::max)(outAuxSrvCount, ps.mod->maxAuxSlotUsedPlus1);
 	}
 
 	// 7. Build entry handle declarations (%pb_ep_inih_entry, %pb_ep_auxh_<k>) matching DX12DxilPsEpilogue conventions
@@ -2621,14 +2771,24 @@ bool DX12ApplyDxilInlineV2ToListing(
 
 	for (size_t pIdx = 0; pIdx < planned.size(); ++pIdx) {
 		auto &ps = planned[pIdx];
-		// Guard: never split above a phi instruction
+		// Guard: never split above a phi instruction, or in the middle of a block's leading phi group.
 		if (ps.insertBefore && fnLines[ps.anchorLineIdx].isPhi) {
 			diagnostics = "PB_DXIL_INLINE_V2: refused to split before a phi node";
 			return false;
 		}
+		if (!ps.insertBefore && fnLines[ps.anchorLineIdx].isPhi) {
+			while (ps.anchorLineIdx + 1 < fnLines.size() &&
+				fnLines[ps.anchorLineIdx + 1].blockId == ps.anchorBlockId &&
+				fnLines[ps.anchorLineIdx + 1].isPhi) {
+				++ps.anchorLineIdx;
+			}
+		}
 		// Wire live cross-stage carry0..2 if dominated by toon_albedo
 		if (albedoMatched && ps.kind != DX12DxilInlineStageKind::ToonAlbedo &&
-			BlockDominates(cfgSuccs, albedoSpliceBlockId, ps.anchorBlockId)) {
+			BlockDominates(cfgSuccs, albedoSpliceBlockId, ps.anchorBlockId) &&
+			(albedoSpliceBlockId != ps.anchorBlockId ||
+			 ps.anchorLineIdx > albedoSpliceLineIdx ||
+			 (ps.anchorLineIdx == albedoSpliceLineIdx && !ps.insertBefore))) {
 			ps.inputs.carry = liveCarry;
 		}
 		// Forward any prior stage's SSA replacements into this stage's inputs
@@ -2671,17 +2831,26 @@ bool DX12ApplyDxilInlineV2ToListing(
 			}
 		}
 
-		// Apply downstream SSA use rewrites (after anchorLineIdx, in dominated blocks)
+		// Apply downstream SSA use rewrites (after anchorLineIdx in same block, all dominated blocks,
+		// and incoming phi values from anchorBlockId in non-dominated merge blocks).
 		const size_t rewriteStart = ps.insertBefore ? ps.anchorLineIdx : (ps.anchorLineIdx + 1);
 		for (const auto &[oldSsa, outCol] : ps.out0Rewrites) {
 			if (!emitted.out0Written[outCol])
 				continue;
 			const std::string &newTok = emitted.out0[outCol];
-			for (size_t u = rewriteStart; u < fnLines.size(); ++u) {
-				if (!BlockDominates(cfgSuccs, ps.anchorBlockId, fnLines[u].blockId))
-					continue;
-				if (LineUsesSsaToken(lineText[u], oldSsa))
-					ReplaceSsaUseOnLine(lineText[u], oldSsa, newTok);
+			for (size_t u = 0; u < fnLines.size(); ++u) {
+				const size_t uBlk = fnLines[u].blockId;
+				if (uBlk == ps.anchorBlockId) {
+					if (u < rewriteStart)
+						continue;
+					if (LineUsesSsaToken(lineText[u], oldSsa))
+						ReplaceSsaUseOnLine(lineText[u], oldSsa, newTok);
+				} else if (BlockDominates(cfgSuccs, ps.anchorBlockId, uBlk)) {
+					if (LineUsesSsaToken(lineText[u], oldSsa))
+						ReplaceSsaUseOnLine(lineText[u], oldSsa, newTok);
+				} else if (fnLines[u].isPhi && LineUsesSsaToken(lineText[u], oldSsa)) {
+					ReplacePhiIncomingValueForPred(lineText[u], origBlockLabel[ps.anchorBlockId], oldSsa, newTok);
+				}
 			}
 			activeSsaRepl[oldSsa] = newTok;
 		}
@@ -2700,10 +2869,15 @@ bool DX12ApplyDxilInlineV2ToListing(
 	// 10. Reassemble host function body in a single linear pass
 	std::string newFnBody;
 	newFnBody.reserve(fnCloseLineStart - fnOpenLineEnd + 4096);
+	size_t emitStart = 0;
+	if (!fnLines.empty() && fnLines[0].isLabelLine) {
+		newFnBody.append(lineText[0]).push_back('\n');
+		emitStart = 1;
+	}
 	newFnBody.append(allHoistedAllocas);
 	newFnBody.append(entryHandleCode);
 	newFnBody.append(entryExtraLoadsAndHandles);
-	for (size_t i = 0; i < fnLines.size(); ++i) {
+	for (size_t i = emitStart; i < fnLines.size(); ++i) {
 		if (const auto ib = insertBeforeCode.find(i); ib != insertBeforeCode.end())
 			newFnBody.append(ib->second);
 		newFnBody.append(lineText[i]).push_back('\n');

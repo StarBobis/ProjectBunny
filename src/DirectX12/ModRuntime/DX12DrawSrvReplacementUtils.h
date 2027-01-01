@@ -1953,7 +1953,7 @@ static UINT NoteDrawSrvMirrorPlanSighting(
 			originalCbvHeap, originalSamplerHeap, graphicsRootSigPtr, computeRootSigPtr,
 			tables, patches, auxSrvRootParam, auxSrvViews);
 		const UINT64 reloadGeneration = DX12ModGetReloadGenerationFast();
-		if (hadPending &&
+		if (!hasAuxSrv && hadPending &&
 				existingPending->planFingerprint == planFingerprint &&
 				existingPending->reloadGeneration == reloadGeneration &&
 				existingPending->patchHeap) {
