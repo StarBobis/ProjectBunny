@@ -472,7 +472,17 @@ public:
 			key == L"depth_clip_enable" || key == L"depth_bias" || key == L"depth_bias_clamp" ||
 			key == L"slope_scaled_depth_bias" || key == L"multisample_enable" || key == L"antialiased_line_enable" ||
 			key == L"scissor_enable" || key == L"rasterizer_state_merge" || key == L"defer" ||
-			key == L"ps_epilogue" ||
+			key == L"ps_epilogue" || key == L"ps_aux_slots" ||
+			[&]() {
+				if (!key.starts_with(L"ps_aux") || key.size() < 7 || key.size() > 8)
+					return false;
+				const wchar_t *tail = key.c_str() + 6;
+				if (tail[0] == L'0' && tail[1] != L'\0')
+					return false;
+				for (const wchar_t *p = tail; *p; ++p)
+					if (*p < L'0' || *p > L'9') return false;
+				return std::wcstoul(tail, nullptr, 10) < 16ul;
+			}() ||
 			key == L"blend_state_merge" || key == L"depth_stencil_state_merge" ||
 			key == L"sampler" || key == L"flags" || key == L"so_decl" || key == L"stream_output" ||
 			key == L"so_stride" || key == L"so_rasterized_stream" ||

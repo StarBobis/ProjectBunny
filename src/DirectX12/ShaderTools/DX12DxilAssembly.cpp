@@ -1,4 +1,5 @@
 #include "DX12DxilDisassembly.h"
+#include "DX12DxilPsEpilogue.h"
 #include "DX12ShaderModelParse.h"
 #include <algorithm>
 #include <cstring>
@@ -17,6 +18,7 @@ constexpr UINT32 kPartDebugInfo = DXC_FOURCC('I', 'L', 'D', 'B');
 constexpr uint32_t kPsvResTypeCbv = 2u;
 constexpr uint32_t kPsvResTypeSrvTyped = 3u;
 constexpr uint32_t kPsvResKindTexture1D = 1u;
+constexpr uint32_t kPsvResKindTexture2D = 2u;
 constexpr uint32_t kPsvResKindTypedBuffer = 10u;
 constexpr uint32_t kPsvResKindCBuffer = 13u;
 
@@ -212,6 +214,16 @@ bool IsSrvType(D3D_SHADER_INPUT_TYPE type)
 		type == D3D_SIT_STRUCTURED || type == D3D_SIT_BYTEADDRESS;
 }
 
+bool IsAllowedAddedAuxSrvBinding(const D3D12_SHADER_INPUT_BIND_DESC &bind)
+{
+	return bind.Type == D3D_SIT_TEXTURE &&
+		bind.Space == kPbAuxSrvSpace &&
+		bind.BindPoint < kPbMaxAuxSrvCount &&
+		bind.BindCount == 1u &&
+		bind.Dimension == D3D_SRV_DIMENSION_TEXTURE2D &&
+		bind.ReturnType == D3D_RETURN_TYPE_FLOAT;
+}
+
 bool IsAllowedAddedIniParamsBinding(const D3D12_SHADER_INPUT_BIND_DESC &bind, int configuredIniParamsRegister)
 {
 	if (configuredIniParamsRegister >= 0 &&
@@ -219,6 +231,8 @@ bool IsAllowedAddedIniParamsBinding(const D3D12_SHADER_INPUT_BIND_DESC &bind, in
 		bind.BindPoint == 0u && bind.BindCount == 1u) {
 		return true;
 	}
+	if (IsAllowedAddedAuxSrvBinding(bind))
+		return true;
 	if (bind.Space != 0 || bind.Type != D3D_SIT_TEXTURE ||
 		bind.ReturnType != D3D_RETURN_TYPE_FLOAT || bind.BindCount != 1)
 		return false;
@@ -250,7 +264,8 @@ bool CompareResourceBindings(IDxcUtils *utils, const Parts &original, const Part
 	ComPtr<ID3D12ShaderReflection> game, patch;
 	D3D12_SHADER_DESC before{}, after{};
 	if (!reflect(original, game, before) || !reflect(edited, patch, after) ||
-		after.BoundResources < before.BoundResources || after.BoundResources > before.BoundResources + 1)
+		after.BoundResources < before.BoundResources ||
+		after.BoundResources > before.BoundResources + static_cast<UINT>(kPbMaxAuxSrvCount + 1u))
 		return false;
 
 	std::vector<D3D12_SHADER_INPUT_BIND_DESC> gameBinds(before.BoundResources);
@@ -301,7 +316,15 @@ bool CompareResourceBindings(IDxcUtils *utils, const Parts &original, const Part
 		}
 		addedBindings.push_back(added);
 	}
-	if (addedBindings.size() > 1)
+	size_t addedIniCount = 0;
+	size_t addedAuxCount = 0;
+	for (const auto &ab : addedBindings) {
+		if (IsAllowedAddedAuxSrvBinding(ab))
+			++addedAuxCount;
+		else
+			++addedIniCount;
+	}
+	if (addedIniCount > 1 || addedAuxCount > kPbMaxAuxSrvCount)
 		return false;
 
 	if (!structured)
@@ -422,7 +445,8 @@ bool CheckPsv0Compatible(IDxcBlob *before, IDxcBlob *after,
 			const bool isCbv = added.Type == D3D_SIT_CBUFFER;
 			const uint32_t expectedType = isCbv ? kPsvResTypeCbv : kPsvResTypeSrvTyped;
 			const uint32_t expectedKind = isCbv ? kPsvResKindCBuffer :
-				(added.Dimension == D3D_SRV_DIMENSION_BUFFER ? kPsvResKindTypedBuffer : kPsvResKindTexture1D);
+				(added.Dimension == D3D_SRV_DIMENSION_BUFFER ? kPsvResKindTypedBuffer :
+				 added.Dimension == D3D_SRV_DIMENSION_TEXTURE2D ? kPsvResKindTexture2D : kPsvResKindTexture1D);
 			if (resType == expectedType && space == added.Space &&
 				lower == added.BindPoint && upper == added.BindPoint &&
 				(av.bindInfoSize < 24 || (resKind == expectedKind && resFlags == 0))) {

@@ -33,12 +33,50 @@ struct DX12PsEpilogueTexMaskOverride {
 	uint32_t srcComp = 3;
 };
 
+struct DX12PsEpilogueAlbedoNdvBasis {
+	bool enabled = false;
+	uint32_t texSlot = 3u;
+	float n0 = 0.08f; // grazing ndv node -> auxGrazeSlot (space120)
+	float n1 = 0.55f; // mid ndv node -> original texSlot (ps-t3 fallback)
+	float n2 = 1.00f; // facing ndv node -> auxFaceSlot (space120)
+	uint32_t auxGrazeSlot = 0u;
+	uint32_t auxFaceSlot = 1u;
+	// Optional post-albedo cel-shadow ramp softening & post-gamma paint blend (mask carried in auxGraze.a).
+	bool celSoften = false;
+	float celBase = 0.85f;
+	float celNdl = 0.14f;
+	bool paintBlend = false;
+	float paintBlendWeight = 0.0f;
+	float paintBase = 0.75f;
+	float paintNdl = 0.098039f;
+};
+
+enum class DX12DxilInlineStageKind : uint8_t {
+	ToonAlbedo = 0,
+	ToonCelShade = 1,
+	ToonPaint = 2,
+	ToonRim = 3,
+	ToonMrtO2W = 4,
+	OutlineMain = 5,
+};
+
+struct DX12DxilInlineStageSpec {
+	DX12DxilInlineStageKind kind = DX12DxilInlineStageKind::ToonAlbedo;
+	std::string blobRelPath;
+	bool optional = false;
+	std::vector<uint8_t> dxilBytes;
+};
+
 struct DX12ParsedPsEpilogue {
 	bool usesIniParamsBuffer = false;
+	uint32_t auxSrvCount = 0u;
+	uint32_t carryFloat4Count = 0u;
+	DX12PsEpilogueAlbedoNdvBasis albedoNdvBasis{};
 	DX12PsEpilogueColorSpace space = DX12PsEpilogueColorSpace::AutoUnpremultiply;
 	std::vector<uint32_t> texSampleSlots;
 	std::vector<DX12PsEpilogueTexUvStOverride> texUvStOverrides;
 	std::vector<DX12PsEpilogueTexMaskOverride> texMaskOverrides;
+	std::vector<DX12DxilInlineStageSpec> inlineStages;
 	std::vector<std::string> declares;
 	std::string outR = "${in_r}";
 	std::string outG = "${in_g}";
@@ -52,11 +90,16 @@ inline constexpr uint32_t kPbIniParamsRootCbvReg = 0u;
 inline constexpr uint32_t kPbIniParamsRootCbvSpace = 120u;
 inline constexpr uint32_t kPbIniParamsRootCbvFloat4Count = 512u;
 inline constexpr uint32_t kPbIniParamsRootCbvSizeBytes = kPbIniParamsRootCbvFloat4Count * 16u;
+inline constexpr uint32_t kPbAuxSrvSpace = 120u;
+inline constexpr uint32_t kPbMaxAuxSrvCount = 16u;
 
 bool DX12PlanDxilIniParamsRangeId(std::string_view listing, const std::vector<std::string> &declarations,
 	int configuredIniParamsRegister, uint32_t &outPrimaryId);
 bool DX12PlanDxilIniParamsRootCbvRangeId(std::string_view listing, uint32_t &outCbvRangeId);
 bool DX12InsertDxilIniParamsRootCbv(std::string &listing, int dxilMinor);
+bool DX12PlanDxilAuxSrvRangeIds(std::string_view listing, uint32_t auxSrvCount,
+	std::vector<uint32_t> &outSrvRangeIds);
+bool DX12InsertDxilAuxSrvs(std::string &listing, int dxilMinor, uint32_t auxSrvCount);
 bool DX12InsertDxilDeclarations(std::string &listing, const std::vector<std::string> &declarations,
 	int dxilMinor, bool &insertedResources);
 

@@ -485,6 +485,9 @@ public:
 		Microsoft::WRL::ComPtr<ID3D12RootSignature> callerRootSignature;
 		UINT iniParamsRootParam = UINT_MAX;
 		int iniParamsTableSlot = -1;
+		UINT auxSrvRootParam = UINT_MAX;
+		UINT auxSrvCount = 0;
+		std::vector<std::shared_ptr<const DX12TextureView>> callerAuxSrvViews;
 		bool iniParamsIsBuffer = false;
 		bool iniParamsIsRootCbv = false;
 		bool hasSamplerTableOverride = false;
@@ -494,7 +497,7 @@ public:
 		bool IsRootCbvOnlyAugmented() const noexcept
 		{
 			return callerRootSignature != nullptr &&
-				iniParamsIsRootCbv &&
+				(iniParamsRootParam == UINT_MAX || iniParamsIsRootCbv) &&
 				iniParamsTableSlot < 0 &&
 				!hasSamplerTableOverride;
 		}
@@ -641,6 +644,8 @@ public:
 		UINT64 planFingerprint = 0;
 		ID3D12DescriptorHeap *patchHeap = nullptr;
 		UINT tableCount = 0;
+		UINT auxSrvRootParam = UINT_MAX;
+		D3D12_GPU_DESCRIPTOR_HANDLE auxTableGpu = {};
 		std::array<D3D12_GPU_DESCRIPTOR_HANDLE, 16> tableGpus{};
 	};
 	class DrawSrvApplyState

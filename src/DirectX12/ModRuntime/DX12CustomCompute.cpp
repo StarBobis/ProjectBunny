@@ -1597,16 +1597,25 @@ bool PrepareParameters(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	DX12CustomComputeSession &session, const float *localIniParams, ComputeParameterBuffer *buffer)
 {
 	static_assert(Bunny::DX12CustomShaderRegisters::kIniParamsFloat4Count == 512);
+	float stackGlobalValues[Bunny::DX12CustomShaderRegisters::kIniParamsFloat4Count * 4]{};
 	std::vector<float> globalValues;
 	const float *values = localIniParams;
 	UINT slotCount = Bunny::DX12CustomShaderRegisters::ActiveIniParamsFloat4Count();
 	if (!values) {
-		std::unordered_map<std::wstring, double> globals;
-		MigotoCommandVmUtils::CopyGlobals(&globals);
-		slotCount = Bunny::DX12CustomShaderRegisters::RequiredSlotCountForGlobals(globals);
-		globalValues.assign(size_t(slotCount) * 4u, 0.f);
-		Bunny::DX12CustomShaderRegisters::WriteGlobals(globals, globalValues);
-		values = globalValues.data();
+		using Registers = Bunny::DX12CustomShaderRegisters;
+		if (slotCount <= Registers::kIniParamsFloat4Count) {
+			if (slotCount == 0)
+				slotCount = Registers::kIniParamsFloat4Count;
+			MigotoCommandVmUtils::CopyFastIniParams(stackGlobalValues, size_t(slotCount) * 4u);
+			values = stackGlobalValues;
+		} else {
+			using Store = MigotoCommandVmUtils::VariableStore;
+			std::lock_guard lock(Store::globalsMutex);
+			slotCount = Registers::RequiredSlotCountForGlobals(Store::current.values);
+			globalValues.assign(size_t(slotCount) * 4u, 0.f);
+			Registers::WriteGlobals(Store::current.values, globalValues);
+			values = globalValues.data();
+		}
 	}
 	const size_t valueBytes = size_t(slotCount) * 4u * sizeof(float);
 	if (buffer) {
@@ -10094,9 +10103,10 @@ bool DX12RunCustomCompute(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 	if (reloadGeneration != DX12ModGetReloadGenerationFast() || !buffers.CanCopy(working))
 		return false;
 
-	bool useBakeCache = spec.cacheOnIniParams && !indirect && inherited.empty() && !session.preSkin;
+	bool useBakeCache = spec.cacheOnIniParams && !indirect && inherited.empty();
 	uint64_t bakeWorkSig = 0;
 	std::vector<DX12BakeCacheResourceSlot> bakeCacheSlots;
+	float bakeStackIniParams[Bunny::DX12CustomShaderRegisters::kIniParamsFloat4Count * 4]{};
 	std::vector<float> bakeGlobalIniParams;
 	const float *bakeIniParamPtr = localIniParams;
 	size_t bakeIniParamFloatCount = size_t(Bunny::DX12CustomShaderRegisters::ActiveIniParamsFloat4Count()) * 4u;
@@ -10109,6 +10119,13 @@ bool DX12RunCustomCompute(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 				continue;
 			const auto &slot = resolved[i];
 			if (slot.recordingBuffer || slot.recordingTexture) {
+				useBakeCache = false;
+				break;
+			}
+			// Inside PreSkin, allow cache_on_iniparams only when all written outputs
+			// are persistent non-recording Texture2D UAVs (never transient skin buffers).
+			if (session.preSkin && slot.workingWrite &&
+				(!slot.resource || slot.resource->GetDesc().Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D)) {
 				useBakeCache = false;
 				break;
 			}
@@ -10136,13 +10153,22 @@ bool DX12RunCustomCompute(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 			}
 			bakeWorkSig = h;
 			if (!bakeIniParamPtr) {
-				std::unordered_map<std::wstring, double> globals;
-				MigotoCommandVmUtils::CopyGlobals(&globals);
-				const UINT slotCount = Bunny::DX12CustomShaderRegisters::RequiredSlotCountForGlobals(globals);
-				bakeGlobalIniParams.assign(size_t(slotCount) * 4u, 0.f);
-				Bunny::DX12CustomShaderRegisters::WriteGlobals(globals, bakeGlobalIniParams);
-				bakeIniParamPtr = bakeGlobalIniParams.data();
-				bakeIniParamFloatCount = bakeGlobalIniParams.size();
+				using Registers = Bunny::DX12CustomShaderRegisters;
+				const UINT activeSlots = Registers::ActiveIniParamsFloat4Count();
+				if (activeSlots <= Registers::kIniParamsFloat4Count) {
+					const UINT count = activeSlots ? activeSlots : Registers::kIniParamsFloat4Count;
+					MigotoCommandVmUtils::CopyFastIniParams(bakeStackIniParams, size_t(count) * 4u);
+					bakeIniParamPtr = bakeStackIniParams;
+					bakeIniParamFloatCount = size_t(count) * 4u;
+				} else {
+					using Store = MigotoCommandVmUtils::VariableStore;
+					std::lock_guard lock(Store::globalsMutex);
+					const UINT slotCount = Registers::RequiredSlotCountForGlobals(Store::current.values);
+					bakeGlobalIniParams.assign(size_t(slotCount) * 4u, 0.f);
+					Registers::WriteGlobals(Store::current.values, bakeGlobalIniParams);
+					bakeIniParamPtr = bakeGlobalIniParams.data();
+					bakeIniParamFloatCount = bakeGlobalIniParams.size();
+				}
 			}
 			if (DX12MatchIniParamsBakeCache(device, reloadGeneration, spec.section, bakeWorkSig,
 					spec.cacheIniParamRanges, bakeIniParamPtr, bakeIniParamFloatCount, bakeCacheSlots)) {

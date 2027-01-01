@@ -191,3 +191,52 @@ if $enable_extra_spec == 1
     ps-t7 = ref ResourceOriginalT7
 endif
 ```
+
+## Tag-Only PreSkin 身份守卫与 `match_preskin_output`
+
+无需替换骨骼蒙皮、仅需防止元数据哈希串模时，省略 `cs_preskin_command_list` 仅保留 `cs_preskin_output_resource`，即可零开销向对应 `vb0` 注入身份标签供绘制段校验：
+
+```ini
+[TextureOverridePreSkinTag]
+hash = 12345678
+cs_hash = 0123456789abcdef
+cs_preskin_output_resource = ResourceCharIdentity
+
+[TextureOverrideCharDraw]
+hash = 87654321
+match_first_index = 0
+match_index_count = 3000
+match_preskin_output = ResourceCharIdentity
+ps-t3 = ResourceCustomDiffuse
+```
+
+## `PB_DXIL_INLINE_V2` 多阶段内联嫁接与 `ps_aux_slots`
+
+通过 `scope = caller` 配合 `ps_epilogue` 和 `ps_aux_slots` 将最多 16 个实时 `ps-t<M>` 槽位动态转发至 `t0`–`t15, space120`（未绑定或 `null` 自动回退 1×1 `(0,0,0,0)`）：
+
+```ini
+[CustomShaderInlineToon]
+scope = caller
+ps_epilogue = pb_inline_main.dxilp
+ps_aux_slots = 72, 73, 76
+drawindexed = from_caller
+```
+
+## 持久 2D `RWTexture2D` 烘焙缓存（`cache_on_iniparams = auto`）
+
+对依赖 `IniParams` 的持久 `RWTexture2D` 贴图烘焙（包括 PreSkin 内非 `recording` 的持久 2D UAV），设置 `cache_on_iniparams = auto` 可在参数与输入世代未变化时跳过重复 GPU 派发：
+
+```ini
+[ResourceBaked2D]
+type = RWTexture2D
+width = 256
+height = 256
+format = R8G8B8A8_UNORM
+
+[CustomShaderBake2D]
+cs = bake_2d.hlsl
+cache_on_iniparams = auto
+cs-t0 = ResourceBaseTex
+cs-u0 = ResourceBaked2D
+dispatch = 32, 32, 1
+```

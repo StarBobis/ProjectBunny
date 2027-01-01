@@ -2325,6 +2325,13 @@ struct WeakInlineTextureViewRef
 	std::weak_ptr<const DX12TextureView> view;
 };
 
+struct WeakAuxTextureViewRef
+{
+	size_t drawIndex = 0;
+	size_t slotIndex = 0;
+	std::weak_ptr<const DX12TextureView> view;
+};
+
 struct IndependentDrawCacheEntry
 {
 	UINT64 reloadGeneration = 0;
@@ -2357,6 +2364,7 @@ struct IndependentDrawCacheEntry
 	std::vector<std::shared_ptr<DX12ModIaReplacement::DrawCall::InlineCustomDrawOp>> ownedInlineOps;
 	std::vector<WeakPatchTextureViewRef> weakPatchViews;
 	std::vector<WeakInlineTextureViewRef> weakInlineViews;
+	std::vector<WeakAuxTextureViewRef> weakAuxViews;
 	DX12ModIaReplacement templateReplacement;
 
 	void ClearTransientViewPins() noexcept
@@ -2376,6 +2384,13 @@ struct IndependentDrawCacheEntry
 				auto &slots = ownedInlineOps[ref.opIndex]->textureSlots;
 				if (ref.slotIndex < slots.size())
 					slots[ref.slotIndex].second.reset();
+			}
+		}
+		for (const auto &ref : weakAuxViews) {
+			if (ref.drawIndex < templateReplacement.draws.size()) {
+				auto &auxViews = templateReplacement.draws[ref.drawIndex].callerAuxSrvViews;
+				if (ref.slotIndex < auxViews.size())
+					auxViews[ref.slotIndex].reset();
 			}
 		}
 	}
@@ -2403,6 +2418,15 @@ struct IndependentDrawCacheEntry
 			}
 			locked->TouchLastUsedPresent(touchPresent);
 			ownedInlineOps[ref.opIndex]->textureSlots[ref.slotIndex].second = std::move(locked);
+		}
+		for (const auto &ref : weakAuxViews) {
+			auto locked = ref.view.lock();
+			if (!locked || !locked->resource) {
+				ClearTransientViewPins();
+				return false;
+			}
+			locked->TouchLastUsedPresent(touchPresent);
+			templateReplacement.draws[ref.drawIndex].callerAuxSrvViews[ref.slotIndex] = std::move(locked);
 		}
 		return true;
 	}
@@ -3379,13 +3403,21 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 					cacheable = false;
 					break;
 				}
+				for (const auto &auxView : draw.callerAuxSrvViews) {
+					if (auxView && auxView->resource && !auxView->isFileTexture && !auxView->isPersistentRwTexture) {
+						cacheable = false;
+						break;
+					}
+				}
+				if (!cacheable)
+					break;
 			}
 		}
 		auto patchesCacheable = [](const std::vector<DX12ModIaReplacement::DrawSrvTablePatch> &patches) {
 			for (const auto &patch : patches) {
 				if (patch.compute || patch.binding.rootParameterIndex >= MaxRootParameters || !patch.textureView)
 					return false;
-				if (patch.textureView->resource && !patch.textureView->isFileTexture)
+				if (patch.textureView->resource && !patch.textureView->isFileTexture && !patch.textureView->isPersistentRwTexture)
 					return false;
 			}
 			return true;
@@ -3542,7 +3574,7 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 				const bool isImmutableFileTex = !isDynamicName &&
 					DX12DrawTextureCaptureUtils::ReadNamedView(device, list, nullptr, scopedName, view) ==
 						DX12NamedTextureResult::Resolved &&
-					view && view->resource && view->isFileTexture;
+					view && view->resource && (view->isFileTexture || view->isPersistentRwTexture);
 				if (isImmutableFileTex) {
 					const bool aliasRecorded = std::any_of(entry.readGlobalAliases.begin(), entry.readGlobalAliases.end(),
 						[&](const auto &ra) { return ra.query == scopedName; });
@@ -3669,6 +3701,13 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 						}
 						draw.inlineCustomDraw = clonedOp;
 						entry.ownedInlineOps.push_back(std::move(clonedOp));
+					}
+					for (size_t si = 0; si < draw.callerAuxSrvViews.size(); ++si) {
+						auto &auxView = draw.callerAuxSrvViews[si];
+						if (auxView) {
+							entry.weakAuxViews.push_back({di, si, auxView});
+							auxView.reset();
+						}
 					}
 				}
 			}
@@ -4658,6 +4697,8 @@ bool DX12CommandListExecutor::PrepareGameShader(const Bunny::DX12CustomShaderEle
 			draw.callerRootSignature = resolved.rootSignature;
 			draw.iniParamsRootParam = resolved.iniParamsRootParam;
 			draw.iniParamsTableSlot = resolved.iniParamsTableSlot;
+			draw.auxSrvRootParam = resolved.auxSrvRootParam;
+			draw.auxSrvCount = resolved.auxSrvCount;
 			draw.iniParamsIsBuffer = resolved.iniParamsIsBuffer;
 			draw.iniParamsIsRootCbv = resolved.iniParamsIsRootCbv;
 			draw.hasSamplerTableOverride = resolved.hasSamplerTableOverride;
@@ -4665,6 +4706,10 @@ bool DX12CommandListExecutor::PrepareGameShader(const Bunny::DX12CustomShaderEle
 			draw.sampler0IsComparison = resolved.sampler0IsComparison;
 			if (resolved.iniParamsRootParam != UINT_MAX || resolved.iniParamsTableSlot >= 0)
 				draw.callerIniParams = SnapshotDx12ElementIniParams();
+			if (resolved.auxSrvRootParam != UINT_MAX && resolved.auxSrvCount > 0) {
+				const Bunny::DX12CustomShaderElementSpec *specPtr = &spec;
+				PopulateCallerAuxSrvViews(&specPtr, 1, resolved.auxSrvCount, draw.callerAuxSrvViews);
+			}
 			if (spec.blendStateMerge.has_value() && !*spec.blendStateMerge) {
 				for (unsigned i = 0; i < draw.blendFactor.size(); ++i)
 					draw.blendFactor[i] = (spec.blendFactorMask & (1u << i)) ? spec.blendFactor[i] : 0.0f;
@@ -4862,6 +4907,11 @@ DX12CallerPipelineEntry DX12ResolveCallerGraphicsPipelineFull(
 		SetCallerLayoutValues(snapshot.inputElements, layout);
 	}
 	Bunny::DX12ExtendedPipelineOverrides overrides;
+	const D3D12_BLEND_DESC origBlendState = desc.BlendState;
+	const D3D12_DEPTH_STENCIL_DESC origDepthStencilState = desc.DepthStencilState;
+	const D3D12_RASTERIZER_DESC origRasterizerState = desc.RasterizerState;
+	const UINT origSampleMask = desc.SampleMask;
+	const D3D12_PRIMITIVE_TOPOLOGY_TYPE origPrimitiveTopologyType = desc.PrimitiveTopologyType;
 	std::wstring explicitSoDecl;
 	std::array<UINT, 4> explicitSoStrides{};
 	UINT explicitSoStrideCount = 0;
@@ -4973,9 +5023,10 @@ DX12CallerPipelineEntry DX12ResolveCallerGraphicsPipelineFull(
 		} else {
 			static volatile LONG epFailLogs = 0;
 			if (InterlockedIncrement(&epFailLogs) <= 8) {
+				std::string secUtf8(psEpilogueState->section.begin(), psEpilogueState->section.end());
 				DX12_LOG_WARNING("DX12CallerPsEpilogue",
-					"status=fallback_original_ps,section=%S,file=%S,diag=%s",
-					psEpilogueState->section.c_str(), epPath.c_str(), epDiag.c_str());
+					"status=fallback_original_ps,section=%s,diag=%s",
+					secUtf8.c_str(), epDiag.c_str());
 			}
 		}
 	}
@@ -5047,15 +5098,36 @@ DX12CallerPipelineEntry DX12ResolveCallerGraphicsPipelineFull(
 		needSoRootFlag = true;
 	}
 
-	// Check if any stage references IniParams, needs ALLOW_STREAM_OUTPUT, or overrides s0 sampler.
+	// If the caller CustomShader only requested a ps_epilogue and it declined on
+	// this non-matching pass (shadow/depth/outline/GBuffer) with zero other state
+	// changes, skip reflection, root-sig augmentation, and duplicate PSO creation
+	// so the draw executes directly on the native game PSO (cached in callerPipelines).
+	const bool anyStageOverride = std::any_of(stageOverrides.begin(), stageOverrides.end(),
+		[](const auto *p) { return p != nullptr; });
+	const bool anyExtendedOverride =
+		overrides.depthBias || overrides.multisampleEnable || overrides.stencilReadMask ||
+		overrides.stencilWriteMask || overrides.resetDepthBounds ||
+		overrides.renderTargetsChanged || overrides.streamOutputChanged;
+	const bool fixedStateUnchanged =
+		std::memcmp(&origBlendState, &desc.BlendState, sizeof(origBlendState)) == 0 &&
+		std::memcmp(&origDepthStencilState, &desc.DepthStencilState, sizeof(origDepthStencilState)) == 0 &&
+		std::memcmp(&origRasterizerState, &desc.RasterizerState, sizeof(origRasterizerState)) == 0 &&
+		origSampleMask == desc.SampleMask &&
+		origPrimitiveTopologyType == desc.PrimitiveTopologyType;
+	const bool psEpilogueDeclinedNoop = stagesOk && psEpilogueState && !epilogueApplied &&
+		layout.empty() && !targetKey.Any() && !needSoRootFlag && !hasSamplerOverride &&
+		!anyStageOverride && !anyExtendedOverride && fixedStateUnchanged;
+
+	// Check if any stage references IniParams, space120 Aux SRVs, needs ALLOW_STREAM_OUTPUT, or overrides s0 sampler.
 	UINT detectedIniReg = 0;
 	bool iniIsBuffer = false;
 	bool iniIsRootCbv = false;
 	bool wantsIniParams = false;
+	UINT detectedAuxSrvs = 0;
 	bool shaderDeclaresS0 = false;
 	bool sampler0IsComparison = false;
 	HRESULT createHr = S_OK;
-	if (stagesOk) {
+	if (stagesOk && !psEpilogueDeclinedNoop) {
 		for (size_t s = 0; s < 5; ++s) {
 			if (!stageFields[s]->pShaderBytecode || !stageFields[s]->BytecodeLength)
 				continue;
@@ -5064,21 +5136,26 @@ DX12CallerPipelineEntry DX12ResolveCallerGraphicsPipelineFull(
 					configuredIniParams, &detectedIniReg, &iniIsBuffer, &iniIsRootCbv)) {
 				wantsIniParams = true;
 			}
+			const UINT stageAux = DX12ShaderDetectAuxSrvs(stageFields[s]->pShaderBytecode, stageFields[s]->BytecodeLength);
+			if (stageAux > detectedAuxSrvs)
+				detectedAuxSrvs = stageAux;
 			if (hasSamplerOverride) {
 				DX12ShaderDetectSampler0(stageFields[s]->pShaderBytecode, stageFields[s]->BytecodeLength,
 					&shaderDeclaresS0, &sampler0IsComparison);
 			}
 		}
-		if (needSoRootFlag || wantsIniParams || hasSamplerOverride) {
+		if (needSoRootFlag || wantsIniParams || hasSamplerOverride || detectedAuxSrvs > 0) {
 			DX12AugmentedRootResult augmented;
 			if (DX12AugmentRootSignature(device.Get(), desc.NodeMask, desc.pRootSignature,
 					needSoRootFlag, static_cast<int>(detectedIniReg), wantsIniParams, iniIsBuffer, false, augmented,
 					hasSamplerOverride, samplerOverrideMode, sampler0IsComparison, shaderDeclaresS0,
-					iniIsRootCbv)) {
+					iniIsRootCbv, detectedAuxSrvs)) {
 				desc.pRootSignature = augmented.rootSignature.Get();
 				resolvedEntry.rootSignature = augmented.rootSignature;
 				resolvedEntry.iniParamsRootParam = augmented.iniParamsRootParam;
 				resolvedEntry.iniParamsTableSlot = augmented.iniParamsTableSlot;
+				resolvedEntry.auxSrvRootParam = augmented.auxSrvRootParam;
+				resolvedEntry.auxSrvCount = augmented.auxSrvCount;
 				resolvedEntry.iniParamsIsBuffer = augmented.iniParamsIsBuffer;
 				resolvedEntry.iniParamsIsRootCbv = augmented.iniParamsIsRootCbv;
 				resolvedEntry.hasSamplerTableOverride = augmented.hasSamplerTableOverride;
@@ -5131,14 +5208,16 @@ DX12CallerPipelineEntry DX12ResolveCallerGraphicsPipelineFull(
 	}
 	if (!resolvedEntry.pipeline) {
 		resolvedEntry = {};
-		DX12_LOG("DX12CallerGraphics",
-			"status=pipeline_unavailable,section=%S,merged=%d,stagesOk=%d,model=%u,hr=0x%08X,numRT=%u,rt0=%u,dsv=%u,vsLen=%zu,psLen=%zu,path=%S,err=%S",
-			states.empty() ? L"target/layout" : states.back()->section.c_str(),
-			merged ? 1 : 0, stagesOk ? 1 : 0, targetMajorModel, static_cast<unsigned>(createHr),
-			desc.NumRenderTargets, static_cast<unsigned>(desc.RTVFormats[0]),
-			static_cast<unsigned>(desc.DSVFormat),
-			desc.VS.BytecodeLength, desc.PS.BytecodeLength,
-			lastStagePath.c_str(), lastStageError.c_str());
+		if (!psEpilogueDeclinedNoop) {
+			DX12_LOG("DX12CallerGraphics",
+				"status=pipeline_unavailable,section=%S,merged=%d,stagesOk=%d,model=%u,hr=0x%08X,numRT=%u,rt0=%u,dsv=%u,vsLen=%zu,psLen=%zu,path=%S,err=%S",
+				states.empty() ? L"target/layout" : states.back()->section.c_str(),
+				merged ? 1 : 0, stagesOk ? 1 : 0, targetMajorModel, static_cast<unsigned>(createHr),
+				desc.NumRenderTargets, static_cast<unsigned>(desc.RTVFormats[0]),
+				static_cast<unsigned>(desc.DSVFormat),
+				desc.VS.BytecodeLength, desc.PS.BytecodeLength,
+				lastStagePath.c_str(), lastStageError.c_str());
+		}
 	}
 
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");

@@ -53,6 +53,10 @@ bool DX12PrepareDirectDrawRunForIndices(ID3D12GraphicsCommandList *commandList,
 bool DX12DirectDrawBatchBindsPipeline(const DX12DirectDrawBatch &batch);
 void DX12BindDirectDrawBatch(ID3D12GraphicsCommandList *list, const DX12DirectDrawBatch &batch, size_t draw);
 void DX12RestoreDirectDrawBatch(ID3D12GraphicsCommandList *list, const DX12DirectDrawBatch &batch);
+bool DX12AcquireReservedSrvBlock(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	DX12SimulateContext *runtime, ID3D12DescriptorHeap *heap,
+	std::span<const std::shared_ptr<const DX12TextureView>> views,
+	D3D12_GPU_DESCRIPTOR_HANDLE &outHandle);
 #ifdef PROJECTBUNNY_DX12_AUDIT
 std::span<const D3D12_GPU_DESCRIPTOR_HANDLE> DX12AuditDirectDrawRows(
 	const DX12DirectDrawBatch &batch, size_t &reused);

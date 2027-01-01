@@ -1156,6 +1156,13 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 	const Bunny::DX12CustomShaderElementSpec *shader = nullptr;
 	std::vector<std::shared_ptr<const Bunny::PresetCommand>> *elementSignals = nullptr;
 	DX12ImmediatePresentGpuRunner gpu(swapChain, generation);
+	const auto flushRecords = [&]() {
+		if (records.empty())
+			return;
+		gpu.Flush(true);
+		DX12PresentOverlayCompose(swapChain, std::move(records), false);
+		records.clear();
+	};
 	const auto runChild = [&](const Bunny::CommandListAction &action, bool childPost, const auto &run, MigotoCommandVmUtils::State &vm) {
 		if (!Bunny::IsCpuCustomShader(action.commandList))
 			return Bunny::RunNamedCpuChild{}(action, childPost, run, vm);
@@ -1164,6 +1171,7 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 			return true;
 		const auto found = program.elements.find(name);
 		if (found != program.elements.end() && found->second.IsComputeOnly(true)) {
+			flushRecords();
 			const auto &csSpec = found->second;
 			if (csSpec.hasStage[5] && _wcsicmp(csSpec.stageFiles[5].c_str(), L"null") != 0) {
 				const auto path = Bunny::DX12CustomShaderCompile::ResolveStageFilePath(
@@ -1214,6 +1222,7 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 				return exec->RunCheckTextureOverrideAction(action, 1, post, explicitBoth);
 			}
 		} else if (action.kind == Kind::ClearUav) {
+			flushRecords();
 			if (auto *exec = gpu.EnsureExecutor(vm.call))
 				exec->ApplyUavClear(action, generation);
 		} else if (action.kind == Kind::StoreBufferFloat) {
@@ -1233,6 +1242,7 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 				exec->RestoreOriginalTextures();
 		} else if (action.kind == Kind::SetShaderResource) {
 			if (action.target.stage == Bunny::CommandListShaderStage::Compute) {
+				flushRecords();
 				if (auto *exec = gpu.EnsureExecutor(vm.call))
 					exec->ApplyDescriptorTargetAction(action);
 				return true;
@@ -1286,6 +1296,7 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 			}
 		} else if (action.kind == Kind::SetConstantBuffer) {
 			if (action.target.stage == Bunny::CommandListShaderStage::Compute) {
+				flushRecords();
 				if (auto *exec = gpu.EnsureExecutor(vm.call))
 					exec->ApplyDescriptorTargetAction(action);
 			} else {
@@ -1293,6 +1304,7 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 			}
 		} else if (action.kind == Kind::SetUnorderedAccessView) {
 			if (action.target.stage == Bunny::CommandListShaderStage::Compute) {
+				flushRecords();
 				if (auto *exec = gpu.EnsureExecutor(vm.call))
 					exec->ApplyDescriptorTargetAction(action);
 			} else {
@@ -1358,8 +1370,10 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 					DX12DrawTextureCaptureUtils::Save(action.resource, view, generation);
 					if (DX12ProfilingHud::IsEnabled())
 						DX12ProfilingHud::AddModOpResourceCopy();
-				} else if (auto *exec = gpu.EnsureExecutor(vm.call)) {
-					exec->ApplyResourceAssignment(action, program.frameLimits.get(), vm);
+				} else {
+					flushRecords();
+					if (auto *exec = gpu.EnsureExecutor(vm.call))
+						exec->ApplyResourceAssignment(action, program.frameLimits.get(), vm);
 				}
 			}
 		} else if (action.kind == Kind::DrawOverlay) {
@@ -1372,6 +1386,7 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 			DX12DeviceConfig::SwitchBbToReal();
 		} else if ((action.kind == Kind::Dispatch || action.kind == Kind::DispatchIndirect) && shader &&
 			shader->hasStage[5] && _wcsicmp(shader->stageFiles[5].c_str(), L"null") != 0) {
+			flushRecords();
 			if (auto *exec = gpu.EnsureExecutor(vm.call)) {
 				const bool ok = exec->DispatchCustomShaderAction(*shader, action, vm, generation);
 				vm.computeDispatchSucceeded = ok;

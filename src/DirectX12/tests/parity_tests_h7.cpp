@@ -12716,6 +12716,320 @@ void TestH737DxilInsertDeclarationsBindingParity(ID3D12Device *device)
 					}
 				}
 			}
+
+			// 2a-EP-AlbedoOptics: Phase 3 real-time view-dependent 3-node sqrt(|dot(N,V)|) optical basis
+			// across >2048 bindless SRV heap (16384 slots) + ps-t3 legacy mirror + space120 ps_aux0/ps_aux1,
+			// matching ZZZ Character Main PS exact ordering (t3 SampleBias -> cb3 tint -> t4 TBN N -> cb0 camPos - WorldPos V).
+			{
+				const auto opticsPath = dir / L"pb_albedo_optics_v1.dxilp";
+				WriteH7TextFile(opticsPath,
+					"; PB_DXIL_EPILOGUE_V1\n"
+					"uses_iniparams_buffer = 0\n"
+					"albedo_ndv_basis = slot=3, n0=0.08, n1=0.55, n2=1.0, aux_graze=0, aux_face=1\n");
+
+				// 1. Verify safe fallback (returns false) on a non-matching PS without t3/N/V.
+				{
+					std::vector<uint8_t> fallbackOut;
+					std::string fallbackDiag;
+					const bool fallbackOk = DX12ApplyDxilPsEpilogueFile(
+						{ static_cast<const uint8_t *>(premulPsCode.data), premulPsCode.size },
+						opticsPath.wstring(), 120, fallbackOut, fallbackDiag);
+					H7Require(!fallbackOk && fallbackOut.empty(),
+						"H7-37 Part 2a-EP-AlbedoOptics cleanly declines non-matching PS for safe Phase 1 fallback");
+				}
+
+				// 2. Build realistic ZZZ-anatomy VS + PS (t3 Diffuse + t4 NormalMap + TBN/WorldPos + cb0 camPos + cb3 tint).
+				const char *zzzCharVsHlsl =
+					"struct VsOut {\n"
+					"  float4 pos : SV_Position;\n"
+					"  float2 uv  : TEXCOORD0;\n"
+					"  float4 t0  : TEXCOORD2;\n"
+					"  float4 t1  : TEXCOORD3;\n"
+					"  float4 t2  : TEXCOORD4;\n"
+					"};\n"
+					"VsOut main(uint id : SV_VertexID) {\n"
+					"  float2 p = float2((id == 1) ? 3.0 : -1.0, (id == 2) ? 3.0 : -1.0);\n"
+					"  VsOut o;\n"
+					"  o.pos = float4(p, 0.0, 1.0);\n"
+					"  o.uv = float2(0.5, 0.5);\n"
+					"  o.t0 = float4(1.0, 0.0, 0.0, 0.0);\n"
+					"  o.t1 = float4(0.0, 1.0, 0.0, 0.0);\n"
+					"  o.t2 = float4(0.0, 0.0, 1.0, 0.0);\n"
+					"  return o;\n"
+					"}\n";
+				const char *zzzCharPsHlsl =
+					"cbuffer CbCam : register(b0) { float4 gCamPos; };\n"
+					"cbuffer CbMat : register(b3) { float4 gTint; };\n"
+					"Texture2D<float4> gDiff : register(t3);\n"
+					"Texture2D<float4> gNorm : register(t4);\n"
+					"SamplerState gSamp : register(s0);\n"
+					"struct PsIn {\n"
+					"  float4 pos : SV_Position;\n"
+					"  float2 uv  : TEXCOORD0;\n"
+					"  float4 t0  : TEXCOORD2;\n"
+					"  float4 t1  : TEXCOORD3;\n"
+					"  float4 t2  : TEXCOORD4;\n"
+					"};\n"
+					"float4 main(PsIn i) : SV_Target {\n"
+					"  float4 diff = gDiff.SampleBias(gSamp, i.uv, 0.0);\n"
+					"  float3 tinted = diff.rgb * gTint.rgb;\n"
+					"  float3 nm = gNorm.SampleBias(gSamp, i.uv, 0.0).xyz * 2.0 - 1.0;\n"
+					"  float3 N = normalize(nm.x * i.t0.xyz + nm.y * i.t1.xyz + nm.z * i.t2.xyz);\n"
+					"  float3 wp = float3(i.t0.w, i.t1.w, i.t2.w);\n"
+					"  float3 V = normalize(gCamPos.xyz - wp);\n"
+					"  float keep = saturate(dot(N, V)) * 0.0001;\n"
+					"  return float4(tinted + keep, 1.0);\n"
+					"}\n";
+
+				const auto charVsCode = compileDxil(zzzCharVsHlsl, L"vs_zzz_char.hlsl", "vs_6_0");
+
+				// Textures: Mid (ps-t3) = (0.50, 0.30, 0.20), Graze (ps_aux0) = (0.10, 0.05, 0.05), Face (ps_aux1) = (0.90, 0.70, 0.60)
+				WriteH7SolidRgbaDds(dir / L"opt_mid.dds", 128, 77, 51, 255);
+				WriteH7SolidRgbaDds(dir / L"opt_graze.dds", 26, 13, 13, 255);
+				WriteH7SolidRgbaDds(dir / L"opt_face.dds", 230, 179, 153, 255);
+
+				// Flat tangent-space normal map (0.5, 0.5, 1.0) -> world N = (0, 0, 1)
+				D3D12_RESOURCE_DESC nmDesc{};
+				nmDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+				nmDesc.Width = 1;
+				nmDesc.Height = 1;
+				nmDesc.DepthOrArraySize = 1;
+				nmDesc.MipLevels = 1;
+				nmDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+				nmDesc.SampleDesc = { 1, 0 };
+				D3D12_HEAP_PROPERTIES defHeapOpt{ D3D12_HEAP_TYPE_DEFAULT };
+				ComPtr<ID3D12Resource> flatNmTex, vanillaDiffTex;
+				H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&defHeapOpt, D3D12_HEAP_FLAG_NONE, &nmDesc,
+					D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&flatNmTex)), "H7-37 opt flatNmTex");
+				H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&defHeapOpt, D3D12_HEAP_FLAG_NONE, &nmDesc,
+					D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&vanillaDiffTex)), "H7-37 opt vanillaDiffTex");
+				ComPtr<ID3D12Resource> optTexUp;
+				D3D12_RESOURCE_DESC upOptDesc = ibDescA;
+				upOptDesc.Width = 512;
+				H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&upHeap, D3D12_HEAP_FLAG_NONE, &upOptDesc,
+					D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&optTexUp)), "H7-37 optTexUp");
+				{
+					void *p = nullptr;
+					H7CheckHr(optTexUp->Map(0, nullptr, &p), "map optTexUp");
+					std::memset(p, 0, 512);
+					const uint8_t nmPx[4] = { 128, 128, 255, 255 };
+					const uint8_t vdPx[4] = { 20, 20, 20, 255 };
+					std::memcpy(p, nmPx, 4);
+					std::memcpy(static_cast<uint8_t *>(p) + 256, vdPx, 4);
+					optTexUp->Unmap(0, nullptr);
+					ctx.Reset();
+					D3D12_TEXTURE_COPY_LOCATION d0{ flatNmTex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {} };
+					D3D12_TEXTURE_COPY_LOCATION s0{ optTexUp.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {} };
+					s0.PlacedFootprint.Offset = 0;
+					s0.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, 1, 1, 1, 256 };
+					ctx.list->CopyTextureRegion(&d0, 0, 0, 0, &s0, nullptr);
+					D3D12_TEXTURE_COPY_LOCATION d1{ vanillaDiffTex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {} };
+					D3D12_TEXTURE_COPY_LOCATION s1{ optTexUp.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {} };
+					s1.PlacedFootprint.Offset = 256;
+					s1.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, 1, 1, 1, 256 };
+					ctx.list->CopyTextureRegion(&d1, 0, 0, 0, &s1, nullptr);
+					D3D12_RESOURCE_BARRIER bs[2]{};
+					bs[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+					bs[0].Transition = { flatNmTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+						D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE };
+					bs[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+					bs[1].Transition = { vanillaDiffTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+						D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE };
+					ctx.list->ResourceBarrier(2, bs);
+					ctx.ExecuteAndWait();
+				}
+
+				// Upload CBVs: cb0 (camPos), cb3 (tint = 1,1,1,1)
+				ComPtr<ID3D12Resource> camCb, tintCb;
+				D3D12_RESOURCE_DESC cbDesc = ibDescA;
+				cbDesc.Width = 256;
+				H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&upHeap, D3D12_HEAP_FLAG_NONE, &cbDesc,
+					D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&camCb)), "H7-37 opt camCb");
+				H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&upHeap, D3D12_HEAP_FLAG_NONE, &cbDesc,
+					D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&tintCb)), "H7-37 opt tintCb");
+				{
+					void *p = nullptr;
+					H7CheckHr(tintCb->Map(0, nullptr, &p), "map tintCb");
+					const float t[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+					std::memset(p, 0, 256);
+					std::memcpy(p, t, sizeof(t));
+					tintCb->Unmap(0, nullptr);
+				}
+
+				// >2048 bindless heap (16384 slots, baseIndex = 12000) + static s0 + root CBVs b0, b3
+				static constexpr UINT kOptHeapSlots = 16384;
+				static constexpr UINT kOptBaseIdx = 12000;
+				D3D12_DESCRIPTOR_HEAP_DESC optHeapDesc{};
+				optHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+				optHeapDesc.NumDescriptors = kOptHeapSlots;
+				optHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+				ComPtr<ID3D12DescriptorHeap> optHeap;
+				H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&optHeapDesc, IID_PPV_ARGS(&optHeap)), "H7-37 optHeap");
+				const UINT optInc = ctx.wrappedDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+				D3D12_SHADER_RESOURCE_VIEW_DESC optSrvDesc{};
+				optSrvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+				optSrvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+				optSrvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+				optSrvDesc.Texture2D.MipLevels = 1;
+				D3D12_CPU_DESCRIPTOR_HANDLE optCpu = optHeap->GetCPUDescriptorHandleForHeapStart();
+				ctx.wrappedDevice->CreateShaderResourceView(vanillaDiffTex.Get(), &optSrvDesc,
+					{ optCpu.ptr + SIZE_T(kOptBaseIdx + 3) * optInc });
+				ctx.wrappedDevice->CreateShaderResourceView(flatNmTex.Get(), &optSrvDesc,
+					{ optCpu.ptr + SIZE_T(kOptBaseIdx + 4) * optInc });
+
+				D3D12_DESCRIPTOR_RANGE1 optRange{};
+				optRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+				optRange.NumDescriptors = kOptHeapSlots;
+				optRange.BaseShaderRegister = 0;
+				optRange.RegisterSpace = 0;
+				optRange.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE;
+				D3D12_ROOT_PARAMETER1 optRps[3]{};
+				optRps[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+				optRps[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+				optRps[0].DescriptorTable = { 1, &optRange };
+				optRps[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+				optRps[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+				optRps[1].Descriptor = { 0, 0, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE };
+				optRps[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+				optRps[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+				optRps[2].Descriptor = { 3, 0, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE };
+				D3D12_STATIC_SAMPLER_DESC optSamp{};
+				optSamp.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+				optSamp.AddressU = optSamp.AddressV = optSamp.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+				optSamp.ShaderRegister = 0;
+				optSamp.RegisterSpace = 0;
+				optSamp.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+				D3D12_VERSIONED_ROOT_SIGNATURE_DESC optRsDesc{};
+				optRsDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+				optRsDesc.Desc_1_1 = { 3, optRps, 1, &optSamp, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT };
+				ComPtr<ID3DBlob> optRsBlob, optRsErr;
+				H7CheckHr(D3D12SerializeVersionedRootSignature(&optRsDesc, &optRsBlob, &optRsErr), "H7-37 serialize optRs");
+				ComPtr<ID3D12RootSignature> optRoot;
+				H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, optRsBlob->GetBufferPointer(), optRsBlob->GetBufferSize(),
+					IID_PPV_ARGS(&optRoot)), "H7-37 create optRoot");
+
+				WriteH7TextFile(iniPath,
+					std::string("[ResourceOptMid]\nfilename = opt_mid.dds\n") +
+					"[ResourceOptGraze]\nfilename = opt_graze.dds\n"
+					"[ResourceOptFace]\nfilename = opt_face.dds\n"
+					"[TextureOverrideAlbedoOptics]\n"
+					"hash = " + hashBuf + "\n"
+					"match_indexed_draw = 1\n"
+					"match_first_index = 0\n"
+					"match_index_count = 3\n"
+					"handling = skip\n"
+					"ps-t3 = ResourceOptMid\n"
+					"run = CustomShaderAlbedoOptics\n"
+					"[CustomShaderAlbedoOptics]\n"
+					"scope = caller\n"
+					"ps_epilogue = pb_albedo_optics_v1.dxilp\n"
+					"ps_aux0 = ResourceOptGraze\n"
+					"ps_aux1 = ResourceOptFace\n"
+					"drawindexed = 3, 0, 0\n");
+				LoadH7Ini(iniPath, "H7-37 Part 2a-EP-AlbedoOptics load optics ini");
+
+				D3D12_FEATURE_DATA_SHADER_MODEL smOptCheck{ D3D_SHADER_MODEL_6_6 };
+				const bool optSm66 = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &smOptCheck, sizeof(smOptCheck))) &&
+					smOptCheck.HighestShaderModel >= D3D_SHADER_MODEL_6_6;
+				const std::vector<const char *> optProfiles = optSm66 ?
+					std::vector<const char *>{ "ps_6_0", "ps_6_6" } : std::vector<const char *>{ "ps_6_0" };
+
+				for (const char *profile : optProfiles) {
+					const auto charPsCode = compileDxil(zzzCharPsHlsl, L"ps_zzz_char.hlsl", profile);
+					// Direct DXIL patch & reflection verification
+					{
+						std::vector<uint8_t> patchedOpt;
+						std::string optDiag;
+						const bool patchOk = DX12ApplyDxilPsEpilogueFile(
+							{ static_cast<const uint8_t *>(charPsCode.data), charPsCode.size },
+							opticsPath.wstring(), 120, patchedOpt, optDiag);
+						if (!patchOk)
+							std::fprintf(stderr, "H7-37 AlbedoOptics (%s) patch failed: %s\n", profile, optDiag.c_str());
+						UINT detReg = 999u;
+						bool detBuf = true, detRootCbv = true;
+						H7Require(patchOk && !patchedOpt.empty() &&
+							DX12ShaderDetectAuxSrvs(patchedOpt.data(), patchedOpt.size()) == 2u &&
+							!DX12ShaderDetectIniParams(patchedOpt.data(), patchedOpt.size(), 120, &detReg, &detBuf, &detRootCbv),
+							"H7-37 Part 2a-EP-AlbedoOptics patches ZZZ-style PS with 2 space120 Aux SRVs and 0 IniParams overhead");
+					}
+
+					auto optGpd = gpd;
+					optGpd.pRootSignature = optRoot.Get();
+					optGpd.VS = { charVsCode.data, charVsCode.size };
+					optGpd.PS = { charPsCode.data, charPsCode.size };
+					ComPtr<ID3D12PipelineState> optPso;
+					H7CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&optGpd, IID_PPV_ARGS(&optPso)), "H7-37 optPso");
+
+					const auto drawAtCam = [&](float cx, float cy, float cz) -> std::array<uint8_t, 4> {
+						void *cp = nullptr;
+						H7CheckHr(camCb->Map(0, nullptr, &cp), "map camCb");
+						const float cam[4] = { cx, cy, cz, 1.0f };
+						std::memcpy(cp, cam, sizeof(cam));
+						camCb->Unmap(0, nullptr);
+
+						ctx.Reset();
+						const auto rtv = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+						const float clr[4] = { 0, 0, 0, 0 };
+						ctx.list->ClearRenderTargetView(rtv, clr, 0, nullptr);
+						ctx.list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+						const D3D12_VIEWPORT vp{ 0, 0, 4, 4, 0, 1 };
+						const D3D12_RECT sc{ 0, 0, 4, 4 };
+						ctx.list->RSSetViewports(1, &vp);
+						ctx.list->RSSetScissorRects(1, &sc);
+						ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+						ID3D12DescriptorHeap *heaps[] = { optHeap.Get() };
+						ctx.list->SetDescriptorHeaps(1, heaps);
+						ctx.list->SetGraphicsRootSignature(optRoot.Get());
+						D3D12_GPU_DESCRIPTOR_HANDLE tblGpu = optHeap->GetGPUDescriptorHandleForHeapStart();
+						tblGpu.ptr += UINT64(kOptBaseIdx) * optInc;
+						ctx.list->SetGraphicsRootDescriptorTable(0, tblGpu);
+						ctx.list->SetGraphicsRootConstantBufferView(1, camCb->GetGPUVirtualAddress());
+						ctx.list->SetGraphicsRootConstantBufferView(2, tintCb->GetGPUVirtualAddress());
+						ctx.list->SetPipelineState(optPso.Get());
+						D3D12_INDEX_BUFFER_VIEW ibv{ ibResA->GetGPUVirtualAddress(), sizeof(ibDataA), DXGI_FORMAT_R16_UINT };
+						ctx.list->IASetIndexBuffer(&ibv);
+						ctx.list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+
+						D3D12_RESOURCE_BARRIER b{};
+						b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+						b.Transition = { rt.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+							D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE };
+						ctx.list->ResourceBarrier(1, &b);
+						ComPtr<ID3D12Resource> rb = CreateH7ReadbackBuffer(device, 1024);
+						D3D12_TEXTURE_COPY_LOCATION srcLoc{ rt.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {} };
+						D3D12_TEXTURE_COPY_LOCATION dstLoc{ rb.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {} };
+						dstLoc.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, 4, 4, 1, 256 };
+						ctx.list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+						std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+						ctx.list->ResourceBarrier(1, &b);
+						ctx.ExecuteAndWait();
+						void *p = nullptr;
+						const D3D12_RANGE rng{ 0, 1024 };
+						H7CheckHr(rb->Map(0, &rng, &p), "H7-37 map opt rb");
+						std::array<uint8_t, 4> px{};
+						std::memcpy(px.data(), p, 4);
+						rb->Unmap(0, nullptr);
+						return px;
+					};
+
+					// Angle 1: Grazing (N=(0,0,1), V=(0.9968,0,0.08) -> ndv=0.08) => opt_graze (26,13,13)
+					const auto pxGraze = drawAtCam(0.9968f, 0.0f, 0.08f);
+					// Angle 2: Mid (ndv=0.55) => opt_mid (128,77,51)
+					const auto pxMid = drawAtCam(0.8352f, 0.0f, 0.55f);
+					// Angle 3: Facing (ndv=1.00) => opt_face (230,179,153)
+					const auto pxFace = drawAtCam(0.0f, 0.0f, 1.0f);
+
+					if (pxGraze[0] < 22 || pxGraze[0] > 30 || pxMid[0] < 124 || pxMid[0] > 132 || pxFace[0] < 226 || pxFace[0] > 234) {
+						std::fprintf(stderr, "H7-37 AlbedoOptics (%s) graze=(%u,%u,%u) mid=(%u,%u,%u) face=(%u,%u,%u)\n",
+							profile, pxGraze[0], pxGraze[1], pxGraze[2],
+							pxMid[0], pxMid[1], pxMid[2], pxFace[0], pxFace[1], pxFace[2]);
+					}
+					H7Require(pxGraze[0] >= 22 && pxGraze[0] <= 30 && pxGraze[1] >= 10 && pxGraze[1] <= 17 &&
+						pxMid[0] >= 124 && pxMid[0] <= 132 && pxMid[1] >= 73 && pxMid[1] <= 81 &&
+						pxFace[0] >= 226 && pxFace[0] <= 234 && pxFace[1] >= 175 && pxFace[1] <= 183,
+						"H7-37 Part 2a-EP-AlbedoOptics dynamically interpolates Graze/Mid/Face across camera angles on >2048 bindless heap");
+				}
+			}
 		}
 
 		// 2b: Buffer<float4> injected into resource-less ps_6_0
@@ -12900,6 +13214,1056 @@ void TestH737DxilInsertDeclarationsBindingParity(ID3D12Device *device)
 	DX12HotPathState::Update();
 	std::filesystem::remove_all(dir, ec);
 	std::printf("PASS parity-h7-37-dxil-insert-declarations-binding\n");
+}
+
+void RunParityH7_38_DxilInlineSeseShaderRegex(ID3D12Device *device)
+{
+	std::printf("RUN parity-h7-38-dxil-inline-sese-shaderregex\n");
+	H7Require(device != nullptr, "H7-38a requires valid D3D12 device");
+
+	const auto dir = std::filesystem::temp_directory_path() / "pb_dx12_h7_38a_aux16";
+	std::error_code ec;
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+	const auto iniPath = dir / L"d3dx.ini";
+
+	H7GpuContext ctx(device);
+
+	// 1. Unit-check DX12CustomShaderElementSpec parsing for ps_aux0..15, ps-tM, ref ps-tM, null, and ps_aux_slots.
+	{
+		Bunny::CommandListConfig cfg;
+		cfg.section = L"CustomShaderParseTest";
+		cfg.originalSection = cfg.section;
+		Bunny::CommandListAction a{};
+		a.kind = Bunny::CommandListActionKind::SetRenderState;
+		a.key = L"ps_aux0"; a.value = L"ResourceA"; cfg.actions.push_back(a);
+		a.key = L"ps_aux1"; a.value = L"ps-t72"; cfg.actions.push_back(a);
+		a.key = L"ps_aux2"; a.value = L"REF PS-T73"; cfg.actions.push_back(a);
+		a.key = L"ps_aux15"; a.value = L"ps-t127"; cfg.actions.push_back(a);
+		a.key = L"ps_aux1"; a.value = L"null"; cfg.actions.push_back(a);
+		Bunny::DX12CustomShaderElementSpec spec;
+		H7Require(Bunny::DX12CustomShaderElementParser::BuildSpec(cfg, &spec, {}),
+			"H7-38a BuildSpec accepts ps_aux0..ps_aux15 with ps-tM/ref ps-tM/null");
+		H7Require(spec.psAuxMask == static_cast<uint16_t>((1u << 0) | (1u << 2) | (1u << 15)) &&
+			spec.psAuxResources[0] == L"ResourceA" && spec.psAuxSourceSlots[0] == -1 &&
+			spec.psAuxResources[1].empty() && spec.psAuxSourceSlots[1] == -1 &&
+			spec.psAuxResources[2].empty() && spec.psAuxSourceSlots[2] == 73 &&
+			spec.psAuxSourceSlots[15] == 127,
+			"H7-38a ps_aux0..15 mask, resources, and source slots parsed accurately");
+
+		Bunny::CommandListConfig cfgList;
+		cfgList.section = L"CustomShaderSlotsListTest";
+		cfgList.originalSection = cfgList.section;
+		a.key = L"ps_aux_slots";
+		a.value = L"72, 73, ps-t76, ref ps-t77, 78 79, 80, 81, 82, 83, 84, 85";
+		cfgList.actions.push_back(a);
+		Bunny::DX12CustomShaderElementSpec specList;
+		H7Require(Bunny::DX12CustomShaderElementParser::BuildSpec(cfgList, &specList, {}),
+			"H7-38a BuildSpec accepts ps_aux_slots shorthand");
+		const int16_t expectedSlots[12] = { 72, 73, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85 };
+		H7Require(specList.psAuxMask == 0x0FFFu, "H7-38a ps_aux_slots sets bits 0..11");
+		for (size_t i = 0; i < 12; ++i) {
+			H7Require(specList.psAuxSourceSlots[i] == expectedSlots[i] && specList.psAuxResources[i].empty(),
+				"H7-38a ps_aux_slots maps each index to exact ps-t slot");
+		}
+	}
+
+	// 2. H7-38a: 12-slot space120 Aux SRV expansion + dynamic ps-tN forwarding + null 1x1 fallback SRV
+	// on a >2048 bindless SRV heap (16384 slots, baseIndex = 12000).
+	{
+		const auto compileDxil = [&](const char *hlsl, const wchar_t *name, const char *target) {
+			std::string diag;
+			auto code = Bunny::DX12CustomShaderCompile::CompileReplacementDxil(
+				std::string(hlsl), (dir / name).wstring(), target, diag);
+			if (!code)
+				std::fprintf(stderr, "H7-38a compile %ls (%s) failed: %s\n", name, target, diag.c_str());
+			H7Require(bool(code), "H7-38a DXIL compile succeeded");
+			return code;
+		};
+
+		const char *vsHlsl =
+			"struct VsOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
+			"VsOut main(uint id : SV_VertexID) {\n"
+			"  VsOut o;\n"
+			"  o.pos = float4((id == 1) ? 3.0 : -1.0, (id == 2) ? 3.0 : -1.0, 0.0, 1.0);\n"
+			"  o.uv = float2(0.5, 0.5);\n"
+			"  return o;\n"
+			"}\n";
+		const char *psHlsl =
+			"Texture2D<float4> gBase : register(t0);\n"
+			"SamplerState gSamp : register(s0);\n"
+			"struct PsIn { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
+			"float4 main(PsIn i) : SV_Target {\n"
+			"  float4 b = gBase.SampleLevel(gSamp, i.uv, 0.0);\n"
+			"  return float4(b.rgb * 0.001, 1.0);\n"
+			"}\n";
+		const auto vsCode = compileDxil(vsHlsl, L"h738a_vs.hlsl", "vs_6_0");
+
+		// Each of the 12 solid textures carries a unique bit in R, G, or B (plus A = 1.0).
+		const uint8_t colors[12][4] = {
+			{  16,   0,   0, 255 }, // aux0  <- ps-t72
+			{  32,   0,   0, 255 }, // aux1  <- ps-t73
+			{  64,   0,   0, 255 }, // aux2  <- ps-t76 (nulled in branch 2)
+			{ 128,   0,   0, 255 }, // aux3  <- ps-t77
+			{   0,  16,   0, 255 }, // aux4  <- ps-t78
+			{   0,  32,   0, 255 }, // aux5  <- ps-t79
+			{   0,  64,   0, 255 }, // aux6  <- ps-t80
+			{   0, 128,   0, 255 }, // aux7  <- ps-t81
+			{   0,   0,  16, 255 }, // aux8  <- ps-t82
+			{   0,   0,  32, 255 }, // aux9  <- ps-t83
+			{   0,   0,  64, 255 }, // aux10 <- ps-t84 (nulled in branch 2)
+			{   0,   0, 128, 255 }, // aux11 <- ps-t85
+		};
+		const int slotNums[12] = { 72, 73, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85 };
+
+		std::string ini;
+		ini += "[Constants]\nglobal $mode = 0\n";
+		for (int i = 0; i < 12; ++i) {
+			const std::string fname = "h738a_aux_" + std::to_string(i) + ".dds";
+			WriteH7SolidRgbaDds(dir / fname, colors[i][0], colors[i][1], colors[i][2], colors[i][3]);
+			ini += "[ResourceH738aAux" + std::to_string(i) + "]\nfilename = " + fname + "\n";
+		}
+
+		// Build PB_DXIL_EPILOGUE_V1 declaring 12 space120 aux SRVs and summing RGBA across all 12.
+		std::string epText =
+			"; PB_DXIL_EPILOGUE_V1\n"
+			"uses_iniparams_buffer = 0\n"
+			"aux_srv_count = 12\n"
+			"space = direct\n"
+			"declare = declare %dx.types.ResRet.f32 @dx.op.textureLoad.f32(i32, %dx.types.Handle, i32, i32, i32, i32, i32, i32, i32) nounwind readonly\n"
+			"out_r = %pb_s11_r\n"
+			"out_g = %pb_s11_g\n"
+			"out_b = %pb_s11_b\n"
+			"out_a = %pb_sa_scaled\n"
+			"[Body]\n";
+		for (int i = 0; i < 12; ++i) {
+			const std::string si = std::to_string(i);
+			epText += "%pb_l" + si + " = call %dx.types.ResRet.f32 @dx.op.textureLoad.f32(i32 66, %dx.types.Handle %pb_ep_auxh_" + si +
+				", i32 0, i32 0, i32 0, i32 undef, i32 undef, i32 undef, i32 undef)\n";
+			epText += "%pb_r" + si + " = extractvalue %dx.types.ResRet.f32 %pb_l" + si + ", 0\n";
+			epText += "%pb_g" + si + " = extractvalue %dx.types.ResRet.f32 %pb_l" + si + ", 1\n";
+			epText += "%pb_b" + si + " = extractvalue %dx.types.ResRet.f32 %pb_l" + si + ", 2\n";
+			epText += "%pb_a" + si + " = extractvalue %dx.types.ResRet.f32 %pb_l" + si + ", 3\n";
+			if (i == 0) {
+				epText += "%pb_s0_r = fadd fast float %pb_r0, 0.000000e+00\n";
+				epText += "%pb_s0_g = fadd fast float %pb_g0, 0.000000e+00\n";
+				epText += "%pb_s0_b = fadd fast float %pb_b0, 0.000000e+00\n";
+				epText += "%pb_s0_a = fadd fast float %pb_a0, 0.000000e+00\n";
+			} else {
+				const std::string sp = std::to_string(i - 1);
+				epText += "%pb_s" + si + "_r = fadd fast float %pb_s" + sp + "_r, %pb_r" + si + "\n";
+				epText += "%pb_s" + si + "_g = fadd fast float %pb_s" + sp + "_g, %pb_g" + si + "\n";
+				epText += "%pb_s" + si + "_b = fadd fast float %pb_s" + sp + "_b, %pb_b" + si + "\n";
+				epText += "%pb_s" + si + "_a = fadd fast float %pb_s" + sp + "_a, %pb_a" + si + "\n";
+			}
+		}
+		// Scale alpha sum by 1/16 (0.0625): 12 live -> 0.75 (191), 10 live + 2 null -> 0.625 (159).
+		epText += "%pb_sa_scaled = fmul fast float %pb_s11_a, 6.250000e-02\n";
+		const auto epPath = dir / L"pb_h738a_12aux.dxilp";
+		WriteH7TextFile(epPath, epText);
+
+		// Activate IA buffer tracking before creating/mapping test index buffers so DX12HashIaBufferContentView resolves CPU data.
+		WriteH7TextFile(iniPath, "[TextureOverrideWarmupIa]\nhash = 12345678\nmatch_indexed_draw = 1\n");
+		LoadH7Ini(iniPath, "H7-38a warmup IA tracking");
+
+		// Create index buffer on wrapped device and hash for TextureOverride matching.
+		const uint16_t ibData[3] = { 0, 1, 2 };
+		D3D12_HEAP_PROPERTIES upHeap{ D3D12_HEAP_TYPE_UPLOAD };
+		D3D12_RESOURCE_DESC ibDesc{};
+		ibDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+		ibDesc.Width = sizeof(ibData);
+		ibDesc.Height = 1;
+		ibDesc.DepthOrArraySize = 1;
+		ibDesc.MipLevels = 1;
+		ibDesc.SampleDesc = { 1, 0 };
+		ibDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+		ComPtr<ID3D12Resource> ibRes;
+		H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&upHeap, D3D12_HEAP_FLAG_NONE, &ibDesc,
+			D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&ibRes)), "H7-38a ibRes");
+		{
+			void *p = nullptr;
+			H7CheckHr(ibRes->Map(0, nullptr, &p), "H7-38a map ibRes");
+			std::memcpy(p, ibData, sizeof(ibData));
+			ibRes->Unmap(0, nullptr);
+		}
+		const uint32_t ibHash = DX12HashIaBufferContentView(
+			ibRes->GetGPUVirtualAddress(), sizeof(ibData), 0, DXGI_FORMAT_R16_UINT, 0);
+		H7Require(ibHash != 0, "H7-38a ibHash resolved non-zero");
+		char hashBuf[16]{};
+		std::snprintf(hashBuf, sizeof(hashBuf), "%08x", ibHash);
+
+		// Create 4x4 RGBA8 RT + RTV heap + dummy game base texture on a 16384-slot bindless SRV heap (baseIndex = 12000).
+		D3D12_HEAP_PROPERTIES defHeap{ D3D12_HEAP_TYPE_DEFAULT };
+		D3D12_RESOURCE_DESC rtDesc{};
+		rtDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+		rtDesc.Width = 4;
+		rtDesc.Height = 4;
+		rtDesc.DepthOrArraySize = 1;
+		rtDesc.MipLevels = 1;
+		rtDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		rtDesc.SampleDesc = { 1, 0 };
+		rtDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+		ComPtr<ID3D12Resource> rt, baseTex;
+		H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&defHeap, D3D12_HEAP_FLAG_NONE, &rtDesc,
+			D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&rt)), "H7-38a rt");
+		D3D12_RESOURCE_DESC baseDesc = rtDesc;
+		baseDesc.Width = 1;
+		baseDesc.Height = 1;
+		baseDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+		H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&defHeap, D3D12_HEAP_FLAG_NONE, &baseDesc,
+			D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&baseTex)), "H7-38a baseTex");
+
+		D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+		ComPtr<ID3D12DescriptorHeap> rtvHeap;
+		H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHeapDesc, IID_PPV_ARGS(&rtvHeap)), "H7-38a rtvHeap");
+		ctx.wrappedDevice->CreateRenderTargetView(rt.Get(), nullptr, rtvHeap->GetCPUDescriptorHandleForHeapStart());
+
+		static constexpr UINT kHeapSlots = 16384;
+		static constexpr UINT kBaseIdx = 12000;
+		D3D12_DESCRIPTOR_HEAP_DESC srvHeapDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kHeapSlots, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+		ComPtr<ID3D12DescriptorHeap> srvHeap;
+		H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&srvHeapDesc, IID_PPV_ARGS(&srvHeap)), "H7-38a srvHeap");
+		const UINT srvInc = ctx.wrappedDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+		D3D12_SHADER_RESOURCE_VIEW_DESC baseSrv{};
+		baseSrv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		baseSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+		baseSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+		baseSrv.Texture2D.MipLevels = 1;
+		ctx.wrappedDevice->CreateShaderResourceView(baseTex.Get(), &baseSrv,
+			{ srvHeap->GetCPUDescriptorHandleForHeapStart().ptr + SIZE_T(kBaseIdx) * srvInc });
+
+		D3D12_DESCRIPTOR_RANGE1 srvRange{};
+		srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+		srvRange.NumDescriptors = kHeapSlots;
+		srvRange.BaseShaderRegister = 0;
+		srvRange.RegisterSpace = 0;
+		srvRange.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE;
+		D3D12_ROOT_PARAMETER1 rootParam{};
+		rootParam.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+		rootParam.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+		rootParam.DescriptorTable = { 1, &srvRange };
+		D3D12_STATIC_SAMPLER_DESC samp{};
+		samp.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+		samp.AddressU = samp.AddressV = samp.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+		samp.ShaderRegister = 0;
+		samp.RegisterSpace = 0;
+		samp.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+		D3D12_VERSIONED_ROOT_SIGNATURE_DESC rsDesc{};
+		rsDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+		rsDesc.Desc_1_1 = { 1, &rootParam, 1, &samp, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT };
+		ComPtr<ID3DBlob> rsBlob, rsErr;
+		H7CheckHr(D3D12SerializeVersionedRootSignature(&rsDesc, &rsBlob, &rsErr), "H7-38a serialize root sig");
+		ComPtr<ID3D12RootSignature> rootSig;
+		H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(),
+			IID_PPV_ARGS(&rootSig)), "H7-38a create root sig");
+
+		// Configure TextureOverride with dynamic $mode branching across ps-t72..ps-t85.
+		ini += "[TextureOverrideH738a]\n";
+		ini += std::string("hash = ") + hashBuf + "\n";
+		ini += "match_indexed_draw = 1\n"
+			"match_first_index = 0\n"
+			"match_index_count = 3\n"
+			"handling = skip\n"
+			"if $mode == 0\n";
+		for (int i = 0; i < 12; ++i)
+			ini += "  ps-t" + std::to_string(slotNums[i]) + " = ResourceH738aAux" + std::to_string(i) + "\n";
+		ini += "else\n";
+		for (int i = 0; i < 12; ++i) {
+			if (slotNums[i] == 76 || slotNums[i] == 84)
+				ini += "  ps-t" + std::to_string(slotNums[i]) + " = null\n";
+			else
+				ini += "  ps-t" + std::to_string(slotNums[i]) + " = ResourceH738aAux" + std::to_string(i) + "\n";
+		}
+		ini += "endif\n"
+			"run = CustomShaderH738a\n"
+			"[CustomShaderH738a]\n"
+			"scope = caller\n"
+			"ps_epilogue = pb_h738a_12aux.dxilp\n"
+			"ps_aux_slots = 72, 73, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85\n"
+			"drawindexed = 3, 0, 0\n";
+		WriteH7TextFile(iniPath, ini);
+		LoadH7Ini(iniPath, "H7-38a load 12-slot aux forwarding ini");
+
+		D3D12_FEATURE_DATA_SHADER_MODEL smCheck{ D3D_SHADER_MODEL_6_6 };
+		const bool hasSm66 = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &smCheck, sizeof(smCheck))) &&
+			smCheck.HighestShaderModel >= D3D_SHADER_MODEL_6_6;
+		const std::vector<const char *> profiles = hasSm66 ?
+			std::vector<const char *>{ "ps_6_0", "ps_6_6" } : std::vector<const char *>{ "ps_6_0" };
+
+		for (const char *profile : profiles) {
+			const auto psCode = compileDxil(psHlsl, L"h738a_ps.hlsl", profile);
+
+			// Verify DXIL patching + 12-slot space120 reflection + cached validation.
+			{
+				std::vector<uint8_t> patched;
+				std::string diag;
+				const bool ok = DX12ApplyDxilPsEpilogueFile(
+					{ static_cast<const uint8_t *>(psCode.data), psCode.size },
+					epPath.wstring(), 120, patched, diag);
+				if (!ok)
+					std::fprintf(stderr, "H7-38a (%s) epilogue patch failed: %s\n", profile, diag.c_str());
+				UINT detReg = 999u;
+				bool detBuf = true, detRootCbv = true;
+				H7Require(ok && !patched.empty() &&
+					DX12ShaderDetectAuxSrvs(patched.data(), patched.size()) == 12u &&
+					!DX12ShaderDetectIniParams(patched.data(), patched.size(), 120, &detReg, &detBuf, &detRootCbv) &&
+					DX12ValidateCachedDxilReplacement({ static_cast<const uint8_t *>(psCode.data), psCode.size },
+						patched, 120),
+					"H7-38a patches PS with 12 space120 Aux SRVs, 0 IniParams overhead, and passes validation");
+			}
+
+			D3D12_GRAPHICS_PIPELINE_STATE_DESC gpd{};
+			gpd.pRootSignature = rootSig.Get();
+			gpd.VS = { vsCode.data, vsCode.size };
+			gpd.PS = { psCode.data, psCode.size };
+			gpd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+			gpd.SampleMask = UINT_MAX;
+			gpd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+			gpd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+			gpd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+			gpd.NumRenderTargets = 1;
+			gpd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+			gpd.SampleDesc = { 1, 0 };
+			ComPtr<ID3D12PipelineState> pso;
+			H7CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&gpd, IID_PPV_ARGS(&pso)), "H7-38a create pso");
+
+			const auto drawMode = [&](int mode) -> std::array<uint8_t, 4> {
+				MigotoCommandVmUtils::SetGlobal(L"$mode", static_cast<double>(mode));
+				ctx.Reset();
+				const auto rtv = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+				const float clr[4] = { 0, 0, 0, 0 };
+				ctx.list->ClearRenderTargetView(rtv, clr, 0, nullptr);
+				ctx.list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+				const D3D12_VIEWPORT vp{ 0, 0, 4, 4, 0, 1 };
+				const D3D12_RECT sc{ 0, 0, 4, 4 };
+				ctx.list->RSSetViewports(1, &vp);
+				ctx.list->RSSetScissorRects(1, &sc);
+				ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+				ID3D12DescriptorHeap *heaps[] = { srvHeap.Get() };
+				ctx.list->SetDescriptorHeaps(1, heaps);
+				ctx.list->SetGraphicsRootSignature(rootSig.Get());
+				D3D12_GPU_DESCRIPTOR_HANDLE tblGpu = srvHeap->GetGPUDescriptorHandleForHeapStart();
+				tblGpu.ptr += UINT64(kBaseIdx) * srvInc;
+				ctx.list->SetGraphicsRootDescriptorTable(0, tblGpu);
+				ctx.list->SetPipelineState(pso.Get());
+				D3D12_INDEX_BUFFER_VIEW ibv{ ibRes->GetGPUVirtualAddress(), sizeof(ibData), DXGI_FORMAT_R16_UINT };
+				ctx.list->IASetIndexBuffer(&ibv);
+				ctx.list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+
+				D3D12_RESOURCE_BARRIER b{};
+				b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+				b.Transition = { rt.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+					D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE };
+				ctx.list->ResourceBarrier(1, &b);
+				ComPtr<ID3D12Resource> rb = CreateH7ReadbackBuffer(device, 1024);
+				D3D12_TEXTURE_COPY_LOCATION srcLoc{ rt.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {} };
+				D3D12_TEXTURE_COPY_LOCATION dstLoc{ rb.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {} };
+				dstLoc.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, 4, 4, 1, 256 };
+				ctx.list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+				std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+				ctx.list->ResourceBarrier(1, &b);
+				ctx.ExecuteAndWait();
+				void *p = nullptr;
+				const D3D12_RANGE rng{ 0, 1024 };
+				H7CheckHr(rb->Map(0, &rng, &p), "H7-38a map rb");
+				std::array<uint8_t, 4> px{};
+				std::memcpy(px.data(), p, 4);
+				rb->Unmap(0, nullptr);
+				return px;
+			};
+
+			const auto pxFull = drawMode(0);
+			const auto pxNull = drawMode(1);
+			const auto pxBack = drawMode(0);
+			const auto nearPx = [](const std::array<uint8_t, 4> &got, int r, int g, int b, int a) {
+				return std::abs(int(got[0]) - r) <= 2 &&
+					std::abs(int(got[1]) - g) <= 2 &&
+					std::abs(int(got[2]) - b) <= 2 &&
+					std::abs(int(got[3]) - a) <= 2;
+			};
+			if (!nearPx(pxFull, 240, 240, 240, 191) || !nearPx(pxNull, 176, 240, 176, 159) ||
+				!nearPx(pxBack, 240, 240, 240, 191)) {
+				ctx.DumpDebugMessages();
+				std::fprintf(stderr,
+					"H7-38a (%s) mismatch: full=(%u,%u,%u,%u) null=(%u,%u,%u,%u) back=(%u,%u,%u,%u)\n",
+					profile,
+					pxFull[0], pxFull[1], pxFull[2], pxFull[3],
+					pxNull[0], pxNull[1], pxNull[2], pxNull[3],
+					pxBack[0], pxBack[1], pxBack[2], pxBack[3]);
+			}
+			H7Require(nearPx(pxFull, 240, 240, 240, 191),
+				"H7-38a branch 0 forwards all 12 live ps-t72..85 textures to space120 t0..t11 -> (240,240,240,191)");
+			H7Require(nearPx(pxNull, 176, 240, 176, 159),
+				"H7-38a branch 1 binds null 1x1 (0,0,0,0) fallback SRVs for ps-t76 & ps-t84 -> (176,240,176,159)");
+			H7Require(nearPx(pxBack, 240, 240, 240, 191),
+				"H7-38a switching back to branch 0 restores live ps-t76 & ps-t84 without stale cache -> (240,240,240,191)");
+		}
+	}
+
+	ctx.DumpDebugMessages();
+	H7Require(ctx.debugErrorCount == 0, "H7-38a WARP 12-slot aux SRV forwarding had 0 debug errors");
+
+	// =========================================================================
+	// 3. H7-38b: PB_DXIL_INLINE_V2 SESE Sub-CFG DXIL Inliner & 6-Anchor Resolver
+	//    (WARP GPU end-to-end ps_6_0 + ps_6_6, plus optional real retail ZZZ 3.4 check)
+	// =========================================================================
+	{
+		const auto compileDxil = [&](const char *hlsl, const wchar_t *name, const char *target) {
+			std::string diag;
+			auto code = Bunny::DX12CustomShaderCompile::CompileReplacementDxil(
+				std::string(hlsl), (dir / name).wstring(), target, diag);
+			if (!code)
+				std::fprintf(stderr, "H7-38b compile %ls (%s) failed: %s\n", name, target, diag.c_str());
+			H7Require(bool(code), "H7-38b DXIL compile succeeded");
+			return code;
+		};
+
+		// Shared fullscreen triangle VS supplying SV_Position, TEXCOORD0..2 (uv0, uv1, worldPos), TEXCOORD3 (tangent), TEXCOORD4 (normal)
+		const char *vsHlsl =
+			"struct VsOut {\n"
+			"  float4 pos : SV_Position;\n"
+			"  float2 uv0 : TEXCOORD0;\n"
+			"  float2 uv1 : TEXCOORD1;\n"
+			"  float3 wpos : TEXCOORD2;\n"
+			"  float3 tang : TEXCOORD3;\n"
+			"  float3 norm : TEXCOORD4;\n"
+			"};\n"
+			"VsOut main(uint id : SV_VertexID) {\n"
+			"  VsOut o;\n"
+			"  float2 p = float2((id == 1) ? 3.0 : -1.0, (id == 2) ? 3.0 : -1.0);\n"
+			"  o.pos = float4(p, 0.0, 1.0);\n"
+			"  o.uv0 = p * 0.5 + 0.5;\n"
+			"  o.uv1 = p * 0.5 + 0.5;\n"
+			"  o.wpos = float3(0.0, 0.0, 0.0);\n"
+			"  o.tang = float3(1.0, 0.0, 0.0);\n"
+			"  o.norm = float3(0.0, 0.0, 1.0);\n"
+			"  return o;\n"
+			"}\n";
+		const auto vsCode = compileDxil(vsHlsl, L"h738b_vs.hlsl", "vs_6_0");
+
+		// Realistic 4-MRT ZZZ @toonFragment PS containing all 5 toon anchors:
+		//  (1) t3 Diffuse + cb3 tint + decal select
+		//  (2) t4 NormalMap TBN -> perturbed N = (0.5, 0.0, 0.866)
+		//  (3) cb0 camPos - worldPos -> normalized V
+		//  (4) dot(N, L) -> shade -> +/-0.3333 ramp
+		//  (5) 0.96 * (1 - metal) paint blend
+		//  (6) SV_Target1.rgb = min(sqrt(max(0, rim)) * 0.2, 1.0)
+		//  (7) SV_Target2.w = o2w
+		const char *toonPsHlsl =
+			"Texture2D<float4> gT3 : register(t3);\n"
+			"Texture2D<float4> gT4 : register(t4);\n"
+			"Texture2D<float4> gT5 : register(t5);\n"
+			"Texture2D<float4> gT6 : register(t6);\n"
+			"SamplerState gS0 : register(s0);\n"
+			"cbuffer CbCam : register(b0) {\n"
+			"  float4 gCamPos;\n"
+			"  float4 gLightDir;\n"
+			"  float4 gParams;\n" // x=metal, y=decalEn, z=o2w, w=rimBase
+			"};\n"
+			"cbuffer CbMat : register(b3) {\n"
+			"  float4 gTint;\n"
+			"};\n"
+			"struct PsIn {\n"
+			"  float4 pos : SV_Position;\n"
+			"  float2 uv0 : TEXCOORD0;\n"
+			"  float2 uv1 : TEXCOORD1;\n"
+			"  float3 wpos : TEXCOORD2;\n"
+			"  float3 tang : TEXCOORD3;\n"
+			"  float3 norm : TEXCOORD4;\n"
+			"};\n"
+			"struct PsOut {\n"
+			"  float4 t0 : SV_Target0;\n"
+			"  float4 t1 : SV_Target1;\n"
+			"  float4 t2 : SV_Target2;\n"
+			"  float4 t3 : SV_Target3;\n"
+			"};\n"
+			"PsOut toonFragment(PsIn i) {\n"
+			"  PsOut o;\n"
+			"  float3 rawDiff = gT3.Sample(gS0, i.uv0).rgb;\n"
+			"  float3 tinted = rawDiff * gTint.rgb;\n"
+			"  float3 decRaw = gT6.Sample(gS0, i.uv0).rgb;\n"
+			"  float3 decMix = max(float3(0.0, 0.0, 0.0), tinted - 0.5 + decRaw);\n"
+			"  float3 dreg = (gParams.y > 0.5) ? decMix : tinted;\n"
+			"  float3 nTex = saturate(gT4.Sample(gS0, i.uv0).rgb) * 2.0 - 1.0;\n"
+			"  float3 bitang = float3(0.0, 1.0, 0.0);\n"
+			"  float3 N = normalize(nTex.x * i.tang + nTex.y * bitang + nTex.z * i.norm);\n"
+			"  float3 V = normalize(gCamPos.xyz - i.wpos);\n"
+			"  float3 L = normalize(gLightDir.xyz);\n"
+			"  float ndl = dot(N, L);\n"
+			"  float m5 = saturate(gT5.Sample(gS0, i.uv0).g);\n"
+			"  float shade = ndl * 0.5 + m5 * 0.25;\n"
+			"  float sHi = saturate(shade + 0.3333);\n"
+			"  float sLo = saturate(shade - 0.3333);\n"
+			"  float ramp = lerp(sLo, sHi, 0.5);\n"
+			"  float3 paint = dreg * ramp;\n"
+			"  float m96 = gParams.x * 0.96;\n"
+			"  float invM = 0.96 - m96;\n"
+			"  float3 lit = paint * invM + saturate(dot(N, V)) * 0.01;\n"
+			"  float3 rimSrc = max(float3(0.0, 0.0, 0.0), float3(gParams.w, gParams.w, gParams.w));\n"
+			"  float3 rim = sqrt(rimSrc) * 0.2;\n"
+			"  o.t0 = float4(saturate(lit), 1.0);\n"
+			"  o.t1 = float4(min(rim, 1.0), shade * 0.3333);\n"
+			"  o.t2 = float4(0.1, 0.2, 0.3, gParams.z);\n"
+			"  o.t3 = float4(N * 0.5 + 0.5, 1.0);\n"
+			"  return o;\n"
+			"}\n";
+
+		// Realistic @outlineFragment PS with TEXCOORD1, SV_Target0.rgb and SV_Target1.w
+		const char *outlinePsHlsl =
+			"Texture2D<float4> gT2 : register(t2);\n"
+			"SamplerState gS0 : register(s0);\n"
+			"struct PsIn {\n"
+			"  float4 pos : SV_Position;\n"
+			"  float2 uv0 : TEXCOORD0;\n"
+			"  float2 uv1 : TEXCOORD1;\n"
+			"};\n"
+			"struct PsOut {\n"
+			"  float4 t0 : SV_Target0;\n"
+			"  float4 t1 : SV_Target1;\n"
+			"};\n"
+			"PsOut outlineFragment(PsIn i) {\n"
+			"  PsOut o;\n"
+			"  float3 c = gT2.Sample(gS0, i.uv0).rgb;\n"
+			"  o.t0 = float4(c, 1.0);\n"
+			"  o.t1 = float4(0.0, 0.0, 0.0, 0.8);\n"
+			"  return o;\n"
+			"}\n";
+
+		// 6 helper stages implementing PB_DXIL_INLINE_V2 ABI
+		const char *stageAlbedoHlsl =
+			"cbuffer PbIniParams : register(b0, space120) { float4 pb_ini[512]; };\n"
+			"Texture2D<float4> pb_aux0 : register(t0, space120);\n"
+			"Texture2D<float4> pb_aux1 : register(t1, space120);\n"
+			"Texture2D<float4> pb_aux2 : register(t2, space120);\n"
+			"SamplerState pb_s0 : register(s0, space0);\n"
+			"struct PbStageIn {\n"
+			"  float4 uv01 : TEXCOORD0;\n"
+			"  float4 norm : TEXCOORD1;\n"
+			"  float4 view : TEXCOORD2;\n"
+			"  float4 light : TEXCOORD3;\n"
+			"  float4 val0 : TEXCOORD4;\n"
+			"};\n"
+			"struct PbStageOut {\n"
+			"  float4 out0 : SV_Target0;\n"
+			"  float4 carry0 : SV_Target1;\n"
+			"};\n"
+			"PbStageOut main(PbStageIn inp) {\n"
+			"  PbStageOut o;\n"
+			"  float du = ddx_coarse(inp.uv01.x) + ddy_coarse(inp.uv01.y);\n"
+			"  float mask = pb_aux0.SampleLevel(pb_s0, inp.uv01.xy, 0.0).r;\n"
+			"  float gain = pb_ini[0].x;\n"
+			"  float3 rgb = inp.val0.rgb;\n"
+			"  float spec = 0.0;\n"
+			"  if (mask > 0.5) {\n"
+			"    float3 N = normalize(inp.norm.xyz);\n"
+			"    float3 V = normalize(inp.view.xyz);\n"
+			"    float3 L = normalize(inp.light.xyz);\n"
+			"    float3 H = normalize(L + V);\n"
+			"    float ndh = saturate(dot(N, H));\n"
+			"    spec = pow(ndh, 8.0) * gain + du * 0.0;\n"
+			"    float3 tint1 = pb_aux1.SampleLevel(pb_s0, inp.uv01.xy, 0.0).rgb;\n"
+			"    float3 tint2 = pb_aux2.SampleLevel(pb_s0, inp.uv01.xy, 0.0).rgb;\n"
+			"    rgb = saturate(tint1 * 0.2 + tint2 * 0.05 + spec);\n"
+			"  }\n"
+			"  o.out0 = float4(rgb, 1.0);\n"
+			"  o.carry0 = float4(mask, spec, 0.0, 1.0);\n"
+			"  return o;\n"
+			"}\n";
+
+		const char *stageCelShadeHlsl =
+			"struct PbStageIn {\n"
+			"  float4 uv01 : TEXCOORD0;\n"
+			"  float4 norm : TEXCOORD1;\n"
+			"  float4 view : TEXCOORD2;\n"
+			"  float4 light : TEXCOORD3;\n"
+			"  float4 val0 : TEXCOORD4;\n"
+			"  float4 carry0 : TEXCOORD5;\n"
+			"};\n"
+			"struct PbStageOut { float4 out0 : SV_Target0; };\n"
+			"PbStageOut main(PbStageIn inp) {\n"
+			"  PbStageOut o;\n"
+			"  float s = inp.val0.x;\n"
+			"  if (inp.carry0.x > 0.5) s = lerp(s, 0.9, 0.5);\n"
+			"  o.out0 = float4(s, 0.0, 0.0, 0.0);\n"
+			"  return o;\n"
+			"}\n";
+
+		const char *stagePaintHlsl =
+			"struct PbStageIn {\n"
+			"  float4 uv01 : TEXCOORD0;\n"
+			"  float4 norm : TEXCOORD1;\n"
+			"  float4 view : TEXCOORD2;\n"
+			"  float4 light : TEXCOORD3;\n"
+			"  float4 val0 : TEXCOORD4;\n"
+			"  float4 carry0 : TEXCOORD5;\n"
+			"};\n"
+			"struct PbStageOut { float4 out0 : SV_Target0; };\n"
+			"PbStageOut main(PbStageIn inp) {\n"
+			"  PbStageOut o;\n"
+			"  float3 p = inp.val0.rgb;\n"
+			"  if (inp.carry0.x > 0.5) p = saturate(float3(0.05, 0.05, 0.05) + inp.carry0.y);\n"
+			"  o.out0 = float4(p, 0.0);\n"
+			"  return o;\n"
+			"}\n";
+
+		const char *stageRimHlsl =
+			"Texture2D<float4> pb_aux0 : register(t0, space120);\n"
+			"SamplerState pb_s0 : register(s0, space0);\n"
+			"struct PbStageIn {\n"
+			"  float4 uv01 : TEXCOORD0;\n"
+			"  float4 norm : TEXCOORD1;\n"
+			"  float4 view : TEXCOORD2;\n"
+			"  float4 light : TEXCOORD3;\n"
+			"  float4 val0 : TEXCOORD4;\n"
+			"  float4 carry0 : TEXCOORD5;\n"
+			"};\n"
+			"struct PbStageOut { float4 out0 : SV_Target0; };\n"
+			"PbStageOut main(PbStageIn inp) {\n"
+			"  PbStageOut o;\n"
+			"  float m = pb_aux0.SampleLevel(pb_s0, inp.uv01.xy, 0.0).r;\n"
+			"  float3 r = (m > 0.5) ? (inp.val0.rgb * 0.06) : inp.val0.rgb;\n"
+			"  o.out0 = float4(r, 0.0);\n"
+			"  return o;\n"
+			"}\n";
+
+		const char *stageO2wHlsl =
+			"Texture2D<float4> pb_aux0 : register(t0, space120);\n"
+			"SamplerState pb_s0 : register(s0, space0);\n"
+			"struct PbStageIn {\n"
+			"  float4 uv01 : TEXCOORD0;\n"
+			"  float4 norm : TEXCOORD1;\n"
+			"  float4 view : TEXCOORD2;\n"
+			"  float4 light : TEXCOORD3;\n"
+			"  float4 val0 : TEXCOORD4;\n"
+			"  float4 carry0 : TEXCOORD5;\n"
+			"};\n"
+			"struct PbStageOut { float4 out0 : SV_Target0; };\n"
+			"PbStageOut main(PbStageIn inp) {\n"
+			"  PbStageOut o;\n"
+			"  float m = pb_aux0.SampleLevel(pb_s0, inp.uv01.xy, 0.0).r;\n"
+			"  float w = (m > 0.5) ? 0.0 : inp.val0.x;\n"
+			"  o.out0 = float4(w, 0.0, 0.0, 0.0);\n"
+			"  return o;\n"
+			"}\n";
+
+		const char *stageOutlineHlsl =
+			"Texture2D<float4> pb_aux0 : register(t0, space120);\n"
+			"SamplerState pb_s0 : register(s0, space0);\n"
+			"struct PbStageIn {\n"
+			"  float4 uv01 : TEXCOORD0;\n"
+			"  float4 norm : TEXCOORD1;\n"
+			"  float4 view : TEXCOORD2;\n"
+			"  float4 light : TEXCOORD3;\n"
+			"  float4 val0 : TEXCOORD4;\n"
+			"};\n"
+			"struct PbStageOut { float4 out0 : SV_Target0; };\n"
+			"PbStageOut main(PbStageIn inp) {\n"
+			"  PbStageOut o;\n"
+			"  float m = pb_aux0.SampleLevel(pb_s0, inp.uv01.zw, 0.0).r;\n"
+			"  float3 rgb = (m > 0.5) ? (inp.val0.rgb * 0.25) : inp.val0.rgb;\n"
+			"  float o1w = (m > 0.5) ? 0.0 : inp.val0.w;\n"
+			"  o.out0 = float4(rgb, o1w);\n"
+			"  return o;\n"
+			"}\n";
+
+		const auto writeBin = [&](const wchar_t *name, const auto &code) {
+			std::ofstream ofs(dir / name, std::ios::binary);
+			H7Require(bool(ofs), "H7-38b write stage dxil");
+			ofs.write(reinterpret_cast<const char *>(code.data), static_cast<std::streamsize>(code.size));
+		};
+		writeBin(L"pb_inl_t_albedo.dxil", compileDxil(stageAlbedoHlsl, L"pb_inl_t_albedo.hlsl", "ps_6_0"));
+		writeBin(L"pb_inl_t_cel.dxil", compileDxil(stageCelShadeHlsl, L"pb_inl_t_cel.hlsl", "ps_6_0"));
+		writeBin(L"pb_inl_t_paint.dxil", compileDxil(stagePaintHlsl, L"pb_inl_t_paint.hlsl", "ps_6_0"));
+		writeBin(L"pb_inl_t_rim.dxil", compileDxil(stageRimHlsl, L"pb_inl_t_rim.hlsl", "ps_6_0"));
+		writeBin(L"pb_inl_t_o2w.dxil", compileDxil(stageO2wHlsl, L"pb_inl_t_o2w.hlsl", "ps_6_0"));
+		writeBin(L"pb_inl_t_outline.dxil", compileDxil(stageOutlineHlsl, L"pb_inl_t_outline.hlsl", "ps_6_0"));
+
+		const auto mainDxilpPath = dir / L"pb_inline_t_main.dxilp";
+		WriteH7TextFile(mainDxilpPath,
+			"; PB_DXIL_INLINE_V2\n"
+			"uses_iniparams_buffer = 1\n"
+			"aux_srv_count = 3\n"
+			"carry_float4_count = 1\n"
+			"stage = toon_albedo, blob=pb_inl_t_albedo.dxil\n"
+			"stage = toon_cel_shade, blob=pb_inl_t_cel.dxil, optional=1\n"
+			"stage = toon_paint, blob=pb_inl_t_paint.dxil, optional=1\n"
+			"stage = toon_rim, blob=pb_inl_t_rim.dxil, optional=1\n"
+			"stage = toon_mrt_o2w, blob=pb_inl_t_o2w.dxil, optional=1\n");
+		const auto outlineDxilpPath = dir / L"pb_inline_t_outline.dxilp";
+		WriteH7TextFile(outlineDxilpPath,
+			"; PB_DXIL_INLINE_V2\n"
+			"uses_iniparams_buffer = 1\n"
+			"aux_srv_count = 1\n"
+			"carry_float4_count = 0\n"
+			"stage = outline_main, blob=pb_inl_t_outline.dxil\n");
+
+		// Textures: mask=0 / mask=255, aux1/aux2 tints, diffuse (0.5,0.5,0.5), normalMap N=(0.5,0,0.866) -> (191,128,238)
+		WriteH7SolidRgbaDds(dir / L"h738b_mask_on.dds", 255, 255, 255, 255);
+		WriteH7SolidRgbaDds(dir / L"h738b_mask_off.dds", 0, 0, 0, 0);
+		WriteH7SolidRgbaDds(dir / L"h738b_aux1.dds", 255, 128, 64, 255);
+		WriteH7SolidRgbaDds(dir / L"h738b_aux2.dds", 128, 128, 128, 255);
+
+		// Create index buffer for TextureOverride matching (two distinct index ranges: toon=0..2, outline=3..5)
+		const uint16_t ibDataB[6] = { 0, 1, 2, 0, 1, 2 };
+		D3D12_HEAP_PROPERTIES upHeap{ D3D12_HEAP_TYPE_UPLOAD };
+		D3D12_RESOURCE_DESC ibDesc{};
+		ibDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+		ibDesc.Width = sizeof(ibDataB);
+		ibDesc.Height = 1; ibDesc.DepthOrArraySize = 1; ibDesc.MipLevels = 1;
+		ibDesc.SampleDesc = { 1, 0 }; ibDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+		ComPtr<ID3D12Resource> ibResB;
+		H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&upHeap, D3D12_HEAP_FLAG_NONE, &ibDesc,
+			D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&ibResB)), "H7-38b ibResB");
+		{ void *p = nullptr; H7CheckHr(ibResB->Map(0, nullptr, &p), "map"); std::memcpy(p, ibDataB, sizeof(ibDataB)); ibResB->Unmap(0, nullptr); }
+		const uint32_t ibHashB = DX12HashIaBufferContentView(
+			ibResB->GetGPUVirtualAddress(), sizeof(ibDataB), 0, DXGI_FORMAT_R16_UINT, 0);
+		char hashBufB[16]{};
+		std::snprintf(hashBufB, sizeof(hashBufB), "%08x", ibHashB);
+
+		// Upload CBVs (b0 Cam, b3 Mat)
+		ComPtr<ID3D12Resource> cbCam = CreateH7UploadBuffer(device, 256);
+		ComPtr<ID3D12Resource> cbMat = CreateH7UploadBuffer(device, 256);
+		{
+			const float mat[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+			void *p = nullptr; H7CheckHr(cbMat->Map(0, nullptr, &p), "map mat");
+			std::memcpy(p, mat, sizeof(mat)); cbMat->Unmap(0, nullptr);
+		}
+		const auto setCam = [&](float lx, float ly, float lz) {
+			const float camData[12] = {
+				0.0f, 0.0f, 1.0f, 1.0f, // camPos
+				lx, ly, lz, 0.0f,       // lightDir
+				0.0f, 1.0f, 0.8f, 16.0f // metal=0, decalEn=1, o2w=0.8, rimBase=16.0 -> sqrt(16)*0.2 = 0.8 (204)
+			};
+			void *p = nullptr; H7CheckHr(cbCam->Map(0, nullptr, &p), "map cam");
+			std::memcpy(p, camData, sizeof(camData)); cbCam->Unmap(0, nullptr);
+		};
+
+		// 4 MRT render targets (4x4 RGBA8)
+		D3D12_HEAP_PROPERTIES defHeap{ D3D12_HEAP_TYPE_DEFAULT };
+		D3D12_RESOURCE_DESC rtDesc{};
+		rtDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+		rtDesc.Width = 4; rtDesc.Height = 4; rtDesc.DepthOrArraySize = 1; rtDesc.MipLevels = 1;
+		rtDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		rtDesc.SampleDesc = { 1, 0 }; rtDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+		std::array<ComPtr<ID3D12Resource>, 4> mrts;
+		D3D12_DESCRIPTOR_HEAP_DESC rtvDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 4, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+		ComPtr<ID3D12DescriptorHeap> rtvHeap;
+		H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvDesc, IID_PPV_ARGS(&rtvHeap)), "H7-38b rtvHeap");
+		const UINT rtvInc = ctx.wrappedDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+		for (UINT k = 0; k < 4; ++k) {
+			H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&defHeap, D3D12_HEAP_FLAG_NONE, &rtDesc,
+				D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&mrts[k])), "H7-38b mrt");
+			ctx.wrappedDevice->CreateRenderTargetView(mrts[k].Get(), nullptr,
+				{ rtvHeap->GetCPUDescriptorHandleForHeapStart().ptr + SIZE_T(k) * rtvInc });
+		}
+
+		// Create textures t2, t3, t4, t5, t6
+		D3D12_RESOURCE_DESC texDesc = rtDesc;
+		texDesc.Width = 1; texDesc.Height = 1; texDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+		std::array<ComPtr<ID3D12Resource>, 8> hostTex;
+		const std::array<uint8_t, 4> texColors[8] = {
+			{ 0, 0, 0, 255 },       // t0
+			{ 0, 0, 0, 255 },       // t1
+			{ 200, 200, 200, 255 }, // t2 (outline color)
+			{ 128, 128, 128, 255 }, // t3 (diffuse)
+			{ 191, 128, 238, 255 }, // t4 (normalMap -> N ≈ (0.5, 0.0, 0.866))
+			{ 128, 128, 128, 255 }, // t5
+			{ 128, 128, 128, 255 }, // t6 (decal)
+			{ 0, 0, 0, 255 },       // t7
+		};
+		D3D12_DESCRIPTOR_HEAP_DESC srvDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 16, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+		ComPtr<ID3D12DescriptorHeap> srvHeap;
+		H7CheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&srvDesc, IID_PPV_ARGS(&srvHeap)), "H7-38b srvHeap");
+		const UINT srvInc = ctx.wrappedDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+		D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
+		sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+		sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+		sd.Texture2D.MipLevels = 1;
+		for (UINT k = 0; k < 8; ++k) {
+			H7CheckHr(ctx.wrappedDevice->CreateCommittedResource(&defHeap, D3D12_HEAP_FLAG_NONE, &texDesc,
+				D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&hostTex[k])), "H7-38b hostTex");
+			UploadH7Texture2DRgba8(ctx, hostTex[k].Get(), 1, 1, texColors[k], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+			ctx.wrappedDevice->CreateShaderResourceView(hostTex[k].Get(), &sd,
+				{ srvHeap->GetCPUDescriptorHandleForHeapStart().ptr + SIZE_T(k) * srvInc });
+		}
+
+		// Root signature: param0 = CBV b0, param1 = CBV b3, param2 = SRV table t0..t7, static sampler s0
+		D3D12_DESCRIPTOR_RANGE1 srvRng{ D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 8, 0, 0, D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE, 0 };
+		D3D12_ROOT_PARAMETER1 rps[3]{};
+		rps[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+		rps[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+		rps[0].Descriptor = { 0, 0, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE };
+		rps[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+		rps[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+		rps[1].Descriptor = { 3, 0, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE };
+		rps[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+		rps[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+		rps[2].DescriptorTable = { 1, &srvRng };
+		D3D12_STATIC_SAMPLER_DESC samp{};
+		samp.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+		samp.AddressU = samp.AddressV = samp.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+		samp.ShaderRegister = 0; samp.RegisterSpace = 0;
+		samp.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+		D3D12_VERSIONED_ROOT_SIGNATURE_DESC rsd{};
+		rsd.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+		rsd.Desc_1_1 = { 3, rps, 1, &samp, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT };
+		ComPtr<ID3DBlob> rsBlob, rsErr;
+		H7CheckHr(D3D12SerializeVersionedRootSignature(&rsd, &rsBlob, &rsErr), "H7-38b rs");
+		ComPtr<ID3D12RootSignature> rs;
+		H7CheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(),
+			IID_PPV_ARGS(&rs)), "H7-38b create rs");
+
+		// Mod INI with IniParams (x0=0.8), dynamic $mask switching ps-t72, and both toon + outline CustomShaders
+		std::string iniB =
+			"[Constants]\n"
+			"global $mask = 1\n"
+			"x0 = 0.8\n"
+			"[ResourceH738bMaskOn]\nfilename = h738b_mask_on.dds\n"
+			"[ResourceH738bMaskOff]\nfilename = h738b_mask_off.dds\n"
+			"[ResourceH738bAux1]\nfilename = h738b_aux1.dds\n"
+			"[ResourceH738bAux2]\nfilename = h738b_aux2.dds\n"
+			"[TextureOverrideH738bToon]\n"
+			"hash = " + std::string(hashBufB) + "\n"
+			"match_indexed_draw = 1\n"
+			"match_first_index = 0\n"
+			"match_index_count = 3\n"
+			"handling = skip\n"
+			"if $mask > 0.5\n"
+			"  ps-t72 = ResourceH738bMaskOn\n"
+			"else\n"
+			"  ps-t72 = ResourceH738bMaskOff\n"
+			"endif\n"
+			"ps-t73 = ResourceH738bAux1\n"
+			"ps-t76 = ResourceH738bAux2\n"
+			"run = CustomShaderH738bToon\n"
+			"[CustomShaderH738bToon]\n"
+			"scope = caller\n"
+			"ps_epilogue = pb_inline_t_main.dxilp\n"
+			"ps_aux_slots = 72, 73, 76\n"
+			"drawindexed = 3, 0, 0\n"
+			"[TextureOverrideH738bOutline]\n"
+			"hash = " + std::string(hashBufB) + "\n"
+			"match_indexed_draw = 1\n"
+			"match_first_index = 3\n"
+			"match_index_count = 3\n"
+			"handling = skip\n"
+			"if $mask > 0.5\n"
+			"  ps-t72 = ResourceH738bMaskOn\n"
+			"else\n"
+			"  ps-t72 = ResourceH738bMaskOff\n"
+			"endif\n"
+			"run = CustomShaderH738bOutline\n"
+			"[CustomShaderH738bOutline]\n"
+			"scope = caller\n"
+			"ps_epilogue = pb_inline_t_outline.dxilp\n"
+			"ps_aux_slots = 72\n"
+			"drawindexed = 3, 3, 0\n";
+		WriteH7TextFile(iniPath, iniB);
+		LoadH7Ini(iniPath, "H7-38b load inline v2 ini");
+
+		D3D12_FEATURE_DATA_SHADER_MODEL smCheck{ D3D_SHADER_MODEL_6_6 };
+		const bool hasSm66 = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &smCheck, sizeof(smCheck))) &&
+			smCheck.HighestShaderModel >= D3D_SHADER_MODEL_6_6;
+		const std::vector<const char *> profiles = hasSm66 ?
+			std::vector<const char *>{ "ps_6_0", "ps_6_6" } : std::vector<const char *>{ "ps_6_0" };
+
+		const auto compileNamedEntry = [&](const char *hlsl, const wchar_t *entry, const wchar_t *target) -> std::vector<uint8_t> {
+			const auto create = DX12DxilToolFactory();
+			H7Require(create != nullptr, "H7-38b DXC factory available");
+			ComPtr<IDxcUtils> utils;
+			ComPtr<IDxcCompiler3> compiler;
+			H7CheckHr(create(CLSID_DxcUtils, IID_PPV_ARGS(&utils)), "H7-38b DxcUtils");
+			H7CheckHr(create(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler)), "H7-38b DxcCompiler3");
+			DxcBuffer src{ hlsl, std::strlen(hlsl), DXC_CP_UTF8 };
+			const wchar_t *args[] = { L"-E", entry, L"-T", target, L"-O3" };
+			ComPtr<IDxcResult> res;
+			H7CheckHr(compiler->Compile(&src, args, static_cast<UINT32>(std::size(args)), nullptr, IID_PPV_ARGS(&res)),
+				"H7-38b Compile named entry");
+			HRESULT status = E_FAIL;
+			H7CheckHr(res->GetStatus(&status), "H7-38b GetStatus");
+			if (FAILED(status)) {
+				ComPtr<IDxcBlobUtf8> err;
+				if (SUCCEEDED(res->GetOutput(DXC_OUT_ERRORS, IID_PPV_ARGS(&err), nullptr)) && err)
+					std::fprintf(stderr, "H7-38b compile %ls (%ls) failed: %s\n", entry, target, err->GetStringPointer());
+				H7Require(false, "H7-38b named entry DXIL compile succeeded");
+			}
+			ComPtr<IDxcBlob> obj;
+			H7CheckHr(res->GetOutput(DXC_OUT_OBJECT, IID_PPV_ARGS(&obj), nullptr), "H7-38b GetOutput");
+			const auto *p = static_cast<const uint8_t *>(obj->GetBufferPointer());
+			return std::vector<uint8_t>(p, p + obj->GetBufferSize());
+		};
+
+		const auto readMrtPx = [&](UINT idx) -> std::array<uint8_t, 4> {
+			return ReadbackH7PixelRgba8(ctx, mrts[idx].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET);
+		};
+
+		for (const char *profile : profiles) {
+			std::string diag;
+			const wchar_t *wProf = (std::strcmp(profile, "ps_6_6") == 0) ? L"ps_6_6" : L"ps_6_0";
+			const auto toonCode = compileNamedEntry(toonPsHlsl, L"toonFragment", wProf);
+			const auto outCode = compileNamedEntry(outlinePsHlsl, L"outlineFragment", wProf);
+
+			// Validate both patched shaders with full retail IDxcValidator
+			{
+				std::vector<uint8_t> pToon, pOut;
+				const bool okT = DX12ApplyDxilPsEpilogueFile(toonCode, mainDxilpPath.wstring(), 120, pToon, diag);
+				if (!okT)
+					std::fprintf(stderr, "H7-38b (%s) toon inline patch failed: %s\n", profile, diag.c_str());
+				H7Require(okT && DX12ValidateCachedDxilReplacement(toonCode, pToon, 120),
+					"H7-38b toonFragment PB_DXIL_INLINE_V2 passes retail IDxcValidator");
+
+				const bool okO = DX12ApplyDxilPsEpilogueFile(outCode, outlineDxilpPath.wstring(), 120, pOut, diag);
+				if (!okO)
+					std::fprintf(stderr, "H7-38b (%s) outline inline patch failed: %s\n", profile, diag.c_str());
+				H7Require(okO && DX12ValidateCachedDxilReplacement(outCode, pOut, 120),
+					"H7-38b outlineFragment PB_DXIL_INLINE_V2 passes retail IDxcValidator");
+
+				// Cross-guard: outline stage must decline toonFragment, toon stage must decline outlineFragment
+				std::vector<uint8_t> declineA, declineB;
+				std::string dDiag;
+				H7Require(!DX12ApplyDxilPsEpilogueFile(toonCode, outlineDxilpPath.wstring(), 120, declineA, dDiag),
+					"H7-38b outline_main cleanly declines toonFragment");
+				H7Require(!DX12ApplyDxilPsEpilogueFile(outCode, mainDxilpPath.wstring(), 120, declineB, dDiag),
+					"H7-38b toon_albedo cleanly declines outlineFragment");
+			}
+
+			const auto makePso = [&](const std::vector<uint8_t> &ps) {
+				D3D12_GRAPHICS_PIPELINE_STATE_DESC gpd{};
+				gpd.pRootSignature = rs.Get();
+				gpd.VS = { vsCode.data, vsCode.size };
+				gpd.PS = { ps.data(), ps.size() };
+				gpd.SampleMask = UINT_MAX;
+				gpd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+				gpd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+				gpd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+				gpd.NumRenderTargets = 4;
+				for (UINT k = 0; k < 4; ++k) {
+					gpd.BlendState.RenderTarget[k].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+					gpd.RTVFormats[k] = DXGI_FORMAT_R8G8B8A8_UNORM;
+				}
+				gpd.SampleDesc = { 1, 0 };
+				ComPtr<ID3D12PipelineState> pso;
+				H7CheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&gpd, IID_PPV_ARGS(&pso)), "H7-38b create pso");
+				return pso;
+			};
+			const auto psoToon = makePso(toonCode);
+			const auto psoOutline = makePso(outCode);
+
+			const auto drawPass = [&](ID3D12PipelineState *pso, UINT startIdx, int maskVal, float lx, float ly, float lz) {
+				MigotoCommandVmUtils::SetGlobal(L"$mask", static_cast<double>(maskVal));
+				setCam(lx, ly, lz);
+				ctx.Reset();
+				const float clr[4] = { 0, 0, 0, 0 };
+				D3D12_CPU_DESCRIPTOR_HANDLE rtvs[4]{};
+				for (UINT k = 0; k < 4; ++k) {
+					rtvs[k] = { rtvHeap->GetCPUDescriptorHandleForHeapStart().ptr + SIZE_T(k) * rtvInc };
+					ctx.list->ClearRenderTargetView(rtvs[k], clr, 0, nullptr);
+				}
+				ctx.list->OMSetRenderTargets(4, rtvs, FALSE, nullptr);
+				const D3D12_VIEWPORT vp{ 0, 0, 4, 4, 0, 1 };
+				const D3D12_RECT sc{ 0, 0, 4, 4 };
+				ctx.list->RSSetViewports(1, &vp);
+				ctx.list->RSSetScissorRects(1, &sc);
+				ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+				ID3D12DescriptorHeap *heaps[] = { srvHeap.Get() };
+				ctx.list->SetDescriptorHeaps(1, heaps);
+				ctx.list->SetGraphicsRootSignature(rs.Get());
+				ctx.list->SetGraphicsRootConstantBufferView(0, cbCam->GetGPUVirtualAddress());
+				ctx.list->SetGraphicsRootConstantBufferView(1, cbMat->GetGPUVirtualAddress());
+				ctx.list->SetGraphicsRootDescriptorTable(2, srvHeap->GetGPUDescriptorHandleForHeapStart());
+				ctx.list->SetPipelineState(pso);
+				D3D12_INDEX_BUFFER_VIEW ibv{ ibResB->GetGPUVirtualAddress(), sizeof(ibDataB), DXGI_FORMAT_R16_UINT };
+				ctx.list->IASetIndexBuffer(&ibv);
+				ctx.list->DrawIndexedInstanced(3, 1, startIdx, 0, 0);
+				ctx.ExecuteAndWait();
+			};
+
+			// Sun-angle anisotropy test: L_left vs L_right on angled N=(0.5, 0, 0.866)
+			drawPass(psoToon.Get(), 0, 1, -0.6f, 0.2f, 0.7746f);
+			const auto t0Left = readMrtPx(0);
+			const auto t1Masked = readMrtPx(1);
+			const auto t2Masked = readMrtPx(2);
+
+			drawPass(psoToon.Get(), 0, 1, 0.6f, 0.2f, 0.7746f);
+			const auto t0Right = readMrtPx(0);
+
+			drawPass(psoToon.Get(), 0, 0, 0.6f, 0.2f, 0.7746f);
+			const auto t1Unmasked = readMrtPx(1);
+			const auto t2Unmasked = readMrtPx(2);
+
+			std::printf("  H7-38b (%s) toon: L_left=(%u,%u,%u) L_right=(%u,%u,%u) rimM=(%u) rimU=(%u) o2wM=(%u) o2wU=(%u)\n",
+				profile, t0Left[0], t0Left[1], t0Left[2], t0Right[0], t0Right[1], t0Right[2],
+				t1Masked[0], t1Unmasked[0], t2Masked[3], t2Unmasked[3]);
+
+			H7Require(int(t0Right[0]) > int(t0Left[0]) + 40,
+				"H7-38b sun-angle anisotropy shifts SV_Target0 strongly with real 3D light L");
+			H7Require(t1Unmasked[0] >= 190 && t1Masked[0] <= 20,
+				"H7-38b SV_Target1 rim suppressed to ~6% on masked texels and preserved on unmasked");
+			H7Require(t2Masked[3] == 0 && t2Unmasked[3] >= 190,
+				"H7-38b SV_Target2.w zeroed on masked texels and preserved on unmasked");
+
+			// Outline PS test
+			drawPass(psoOutline.Get(), 3, 1, 0.0f, 0.0f, 1.0f);
+			const auto o0Masked = readMrtPx(0);
+			const auto o1Masked = readMrtPx(1);
+			drawPass(psoOutline.Get(), 3, 0, 0.0f, 0.0f, 1.0f);
+			const auto o0Unmasked = readMrtPx(0);
+			const auto o1Unmasked = readMrtPx(1);
+
+			std::printf("  H7-38b (%s) outline: t0M=(%u,%u,%u) t0U=(%u,%u,%u) o1wM=(%u) o1wU=(%u)\n",
+				profile, o0Masked[0], o0Masked[1], o0Masked[2], o0Unmasked[0], o0Unmasked[1], o0Unmasked[2],
+				o1Masked[3], o1Unmasked[3]);
+
+			H7Require(o0Masked[0] < o0Unmasked[0] / 2 && o1Masked[3] == 0 && o1Unmasked[3] >= 190,
+				"H7-38b outline_main darkens SV_Target0.rgb and zeroes SV_Target1.w on masked v1.xy");
+		}
+
+		// Optional real retail ZZZ 3.4 + V4 EldredaOL & fc6cd2 validation (skipped cleanly on CI without local files)
+		{
+			const std::filesystem::path retailToon =
+				L"D:\\Program Files\\miHoYo Launcher\\games\\ZenlessZoneZero Game\\DX12ModManager\\quarantine\\f9-shader-dumps\\20261225-213236\\1fac259c32de9969-ps.bin";
+			const std::filesystem::path retailOutline =
+				L"D:\\Program Files\\miHoYo Launcher\\games\\ZenlessZoneZero Game\\DX12ModManager\\quarantine\\f9-shader-dumps\\20261225-213236\\65dcac527d553f9d-ps.bin";
+			const std::filesystem::path scratchBase =
+				L"C:\\Users\\lhwyw\\.gemini\\antigravity\\brain\\1fcb859d-812e-429b-88b9-21c90e8b5f3f\\scratch\\phase2_verify";
+			if (std::filesystem::exists(retailToon) && std::filesystem::exists(retailOutline) &&
+				std::filesystem::exists(scratchBase)) {
+				const auto loadBin = [](const std::filesystem::path &p) {
+					std::ifstream ifs(p, std::ios::binary);
+					return std::vector<uint8_t>((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+				};
+				const auto toonBytes = loadBin(retailToon);
+				const auto outlineBytes = loadBin(retailOutline);
+				struct RetailCase { const char *label; const std::vector<uint8_t> *ps; std::filesystem::path dxilp; };
+				const RetailCase cases[] = {
+					{ "1fac259c + EldredaOL main (5 stages, 3 aux, 2 carry)", &toonBytes, scratchBase / L"eldreda_ol\\shaders\\pb_inline_main_0.dxilp" },
+					{ "1fac259c + fc6cd2 main (3 stages, 10 aux)", &toonBytes, scratchBase / L"fc6cd2\\shaders\\pb_inline_main_0.dxilp" },
+					{ "65dcac52 + EldredaOL outline (1 aux)", &outlineBytes, scratchBase / L"eldreda_ol\\shaders\\pb_inline_outline_0.dxilp" },
+					{ "65dcac52 + fc6cd2 outline (6 aux)", &outlineBytes, scratchBase / L"fc6cd2\\shaders\\pb_inline_outline_0.dxilp" },
+				};
+				for (const auto &rc : cases) {
+					if (!std::filesystem::exists(rc.dxilp))
+						continue;
+					std::vector<uint8_t> patched;
+					std::string diag;
+					const bool ok = DX12ApplyDxilPsEpilogueFile(*rc.ps, rc.dxilp.wstring(), 120, patched, diag);
+					const bool valid = ok && DX12ValidateCachedDxilReplacement(*rc.ps, patched, 120);
+					std::printf("  H7-38b retail [%s]: apply=%d validate=%d size=%zu diag=%s\n",
+						rc.label, ok ? 1 : 0, valid ? 1 : 0, patched.size(), diag.c_str());
+					H7Require(ok && valid, "H7-38b retail ZZZ 3.4 DXIL + V4 inline patch passed retail IDxcValidator");
+				}
+			}
+		}
+	}
+
+	ctx.DumpDebugMessages();
+	H7Require(ctx.debugErrorCount == 0, "H7-38b WARP PB_DXIL_INLINE_V2 had 0 debug errors");
+
+	ReloadEmptyH7Ini(dir);
+	DX12HotPathState::Update();
+	std::filesystem::remove_all(dir, ec);
+	std::printf("PASS parity-h7-38-dxil-inline-sese-shaderregex\n");
 }
 
 void TestH738ShaderOverrideRegexExportsIniParamsPathsParity(ID3D12Device *device)
@@ -16546,6 +17910,10 @@ bool RunDx12ParityH7AuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-37-dxil-insert-declarations-binding") == 0) {
 		TestH737DxilInsertDeclarationsBindingParity(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--h7-38-dxil-inline-sese-shaderregex") == 0) {
+		RunParityH7_38_DxilInlineSeseShaderRegex(device);
 		return true;
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--h7-38-shaderoverride-regex-exports-iniparams-paths") == 0) {

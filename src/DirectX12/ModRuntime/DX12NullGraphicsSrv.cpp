@@ -1,41 +1,89 @@
 #include "DX12ModRuntimeInternal.h"
 #include "DX12CustomShaderCompile.h"
 #include "DX12InheritedComputeViews.h"
+#include <array>
+#include <mutex>
+#include <unordered_map>
 
 namespace {
 using View = std::shared_ptr<const DX12TextureView>;
 std::vector<View> nullViews; // Protected by gModLock; cleared with loaded resources.
 
-struct ReflectedSlot {
-	ID3D12PipelineState *pipeline = nullptr;
-	UINT64 retirement = 0;
-	Bunny::CommandListShaderStage stage{};
-	UINT slot = 0;
+struct StageSlotEntry {
+	UINT bindPoint = 0;
+	UINT bindCount = 0;
 	DX12ComputeViewLayout layout;
 };
 
-DX12ComputeViewLayout ReadSlotLayout(ID3D12PipelineState *pipeline, const Bunny::CommandListTarget &target)
+struct ReflectedStageBindings {
+	std::vector<StageSlotEntry> entries;
+};
+
+struct StageCacheKey {
+	ID3D12PipelineState *pipeline = nullptr;
+	Bunny::CommandListShaderStage stage{};
+	bool operator==(const StageCacheKey &) const = default;
+};
+
+struct StageCacheKeyHash {
+	size_t operator()(const StageCacheKey &k) const noexcept
+	{
+		const uintptr_t p = reinterpret_cast<uintptr_t>(k.pipeline);
+		return static_cast<size_t>((p >> 4) ^ (p >> 11) ^ (static_cast<uintptr_t>(k.stage) * 2654435761u));
+	}
+};
+
+struct TlsReflectedStageSlot {
+	ID3D12PipelineState *pipeline = nullptr;
+	UINT64 retirement = 0;
+	Bunny::CommandListShaderStage stage{};
+	std::shared_ptr<const ReflectedStageBindings> bindings;
+};
+
+std::mutex gStageBindingsMutex;
+UINT64 gStageBindingsRetirement = 0;
+std::unordered_map<StageCacheKey, std::shared_ptr<const ReflectedStageBindings>, StageCacheKeyHash> gStageBindingsCache;
+
+std::shared_ptr<const ReflectedStageBindings> ReadStageBindings(
+	ID3D12PipelineState *pipeline, Bunny::CommandListShaderStage stage)
 {
+	auto out = std::make_shared<ReflectedStageBindings>();
 	std::vector<unsigned char> bytes;
 	AcquireSRWLockShared(&gModLock);
 	const auto found = gPsoRecords.find(pipeline);
 	if (found != gPsoRecords.end() && found->second.kind == DX12PsoKind::Graphics)
-		bytes = target.stage == Bunny::CommandListShaderStage::Pixel ? found->second.psBytecode : found->second.vsBytecode;
+		bytes = stage == Bunny::CommandListShaderStage::Pixel ? found->second.psBytecode : found->second.vsBytecode;
 	ReleaseSRWLockShared(&gModLock);
 	Microsoft::WRL::ComPtr<ID3D12ShaderReflection> reflection;
 	D3D12_SHADER_DESC shader{};
 	if (bytes.empty() || FAILED(Bunny::DX12CustomShaderCompile::Reflect(bytes.data(), bytes.size(), &reflection)) ||
 		FAILED(reflection->GetDesc(&shader)))
-		return {};
+		return out;
+	out->entries.reserve(shader.BoundResources);
 	for (UINT i = 0; i < shader.BoundResources; ++i) {
 		D3D12_SHADER_INPUT_BIND_DESC input{};
-		if (FAILED(reflection->GetResourceBindingDesc(i, &input)) || input.Space || target.slot < input.BindPoint ||
-			(input.BindCount && target.slot - input.BindPoint >= input.BindCount))
+		if (FAILED(reflection->GetResourceBindingDesc(i, &input)) || input.Space)
 			continue;
 		const bool structured = input.Type == D3D_SIT_STRUCTURED;
 		const bool raw = input.Type == D3D_SIT_BYTEADDRESS;
-		if (structured || raw || input.Type == D3D_SIT_TEXTURE)
-			return DX12ComputeViewLayout::FromReflection(input, structured, raw);
+		if (structured || raw || input.Type == D3D_SIT_TEXTURE) {
+			out->entries.push_back(StageSlotEntry{
+				input.BindPoint,
+				input.BindCount,
+				DX12ComputeViewLayout::FromReflection(input, structured, raw)
+			});
+		}
+	}
+	return out;
+}
+
+DX12ComputeViewLayout LookupSlotLayout(const ReflectedStageBindings *bindings, UINT slot)
+{
+	if (!bindings)
+		return {};
+	for (const auto &e : bindings->entries) {
+		if (slot >= e.bindPoint && (!e.bindCount || slot - e.bindPoint < e.bindCount))
+			return e.layout;
 	}
 	return {};
 }
@@ -62,11 +110,38 @@ DX12ComputeViewLayout SlotLayout(ID3D12GraphicsCommandList *list, const Bunny::C
 	const auto *state = DX12CommandListRuntime::GetStatePtrFast(list);
 	if (!state || !state->pipelineState)
 		return {};
-	static thread_local ReflectedSlot last;
+	ID3D12PipelineState *const pso = state->pipelineState;
 	const auto retirement = DX12PipelineRetirementVersion();
-	if (last.pipeline != state->pipelineState || last.retirement != retirement || last.stage != target.stage || last.slot != target.slot)
-		last = {state->pipelineState, retirement, target.stage, target.slot, ReadSlotLayout(state->pipelineState, target)};
-	return last.layout;
+	static constexpr size_t kTlsStageSlots = 64;
+	static thread_local std::array<TlsReflectedStageSlot, kTlsStageSlots> tlsStageCache{};
+	const size_t idx = StageCacheKeyHash{}(StageCacheKey{pso, target.stage}) & (kTlsStageSlots - 1);
+	auto &tlsEntry = tlsStageCache[idx];
+	if (tlsEntry.pipeline == pso && tlsEntry.retirement == retirement && tlsEntry.stage == target.stage && tlsEntry.bindings)
+		return LookupSlotLayout(tlsEntry.bindings.get(), target.slot);
+	std::shared_ptr<const ReflectedStageBindings> bindings;
+	{
+		std::lock_guard lock(gStageBindingsMutex);
+		if (gStageBindingsRetirement != retirement) {
+			gStageBindingsCache.clear();
+			gStageBindingsRetirement = retirement;
+		}
+		if (const auto it = gStageBindingsCache.find(StageCacheKey{pso, target.stage}); it != gStageBindingsCache.end())
+			bindings = it->second;
+	}
+	if (!bindings) {
+		bindings = ReadStageBindings(pso, target.stage);
+		std::lock_guard lock(gStageBindingsMutex);
+		if (gStageBindingsRetirement != retirement) {
+			gStageBindingsCache.clear();
+			gStageBindingsRetirement = retirement;
+		}
+		gStageBindingsCache.emplace(StageCacheKey{pso, target.stage}, bindings);
+	}
+	tlsEntry.pipeline = pso;
+	tlsEntry.retirement = retirement;
+	tlsEntry.stage = target.stage;
+	tlsEntry.bindings = bindings;
+	return LookupSlotLayout(bindings.get(), target.slot);
 }
 
 View FindView(ID3D12Device *device, const DX12ComputeViewLayout &layout)

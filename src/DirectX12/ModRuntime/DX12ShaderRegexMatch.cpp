@@ -1443,6 +1443,256 @@ bool DX12InsertDxilIniParamsRootCbv(std::string &listing, int dxilMinor)
 	return !addedTypes.empty() || !addedFuncs.empty() || !appendedMeta.empty();
 }
 
+bool DX12PlanDxilAuxSrvRangeIds(std::string_view listing, uint32_t auxSrvCount,
+	std::vector<uint32_t> &outSrvRangeIds)
+{
+	outSrvRangeIds.clear();
+	if (auxSrvCount == 0u || auxSrvCount > kPbMaxAuxSrvCount)
+		return false;
+	std::vector<DxilSrvMetadataEntry> existingSrvs;
+	ScanDxilSrvEntries(listing, existingSrvs);
+	uint32_t nextRangeId = 0;
+	for (const auto &e : existingSrvs) {
+		if (e.rangeId >= nextRangeId)
+			nextRangeId = e.rangeId + 1u;
+	}
+	outSrvRangeIds.resize(auxSrvCount);
+	for (uint32_t k = 0; k < auxSrvCount; ++k) {
+		bool found = false;
+		for (const auto &e : existingSrvs) {
+			if (e.space == kPbAuxSrvSpace && e.lowerBound == k && e.rangeSize == 1u) {
+				outSrvRangeIds[k] = e.rangeId;
+				found = true;
+				break;
+			}
+		}
+		if (!found)
+			outSrvRangeIds[k] = nextRangeId++;
+	}
+	return true;
+}
+
+bool DX12InsertDxilAuxSrvs(std::string &listing, int dxilMinor, uint32_t auxSrvCount)
+{
+	if (auxSrvCount == 0u || auxSrvCount > kPbMaxAuxSrvCount)
+		return false;
+
+	std::unordered_set<std::string> definedTypes;
+	std::unordered_set<std::string> declaredFuncs;
+	std::string_view scan = listing;
+	size_t typeInsertion = 0;
+	bool inPreamble = true;
+	while (!scan.empty()) {
+		const auto line = NextDxilCodeLine(scan);
+		if (Bunny::ShaderRegexEdits::IsDxilNamedType(line)) {
+			const auto eq = line.find('=');
+			if (eq != line.npos) {
+				auto typeName = line.substr(0, eq);
+				while (!typeName.empty() && (typeName.back() == ' ' || typeName.back() == '\t'))
+					typeName.remove_suffix(1);
+				definedTypes.emplace(typeName);
+			}
+		} else if (line.starts_with("declare ") || line.starts_with("declare\t")) {
+			const auto at = line.find('@');
+			const auto lp = at == line.npos ? line.npos : line.find('(', at);
+			if (at != line.npos && lp != line.npos)
+				declaredFuncs.emplace(line.substr(at, lp - at));
+		}
+		if (inPreamble) {
+			inPreamble = line.starts_with("target ") || line.starts_with("source_filename ") ||
+				Bunny::ShaderRegexEdits::IsDxilNamedType(line);
+			if (inPreamble)
+				typeInsertion = listing.size() - scan.size();
+		}
+	}
+
+	std::string addedTypes;
+	const auto ensureType = [&](std::string_view name, std::string_view fullDecl) {
+		if (definedTypes.insert(std::string(name)).second)
+			addedTypes.append(fullDecl).push_back('\n');
+	};
+	ensureType("%dx.types.Handle", "%dx.types.Handle = type { i8* }");
+	ensureType("%dx.types.ResRet.f32", "%dx.types.ResRet.f32 = type { float, float, float, float, i32 }");
+	ensureType("%\"class.Texture2D<vector<float, 4> >\"",
+		"%\"class.Texture2D<vector<float, 4> >\" = type { <4 x float>, %\"class.Texture2D<vector<float, 4> >::mips_type\" }");
+	ensureType("%\"class.Texture2D<vector<float, 4> >::mips_type\"",
+		"%\"class.Texture2D<vector<float, 4> >::mips_type\" = type { i32 }");
+	if (dxilMinor >= 6) {
+		ensureType("%dx.types.ResBind", "%dx.types.ResBind = type { i32, i32, i32, i8 }");
+		ensureType("%dx.types.ResourceProperties", "%dx.types.ResourceProperties = type { i32, i32 }");
+	}
+
+	std::string addedFuncs;
+	const auto ensureFunc = [&](std::string_view symbol, std::string_view fullDecl) {
+		if (declaredFuncs.insert(std::string(symbol)).second)
+			addedFuncs.append(fullDecl).push_back('\n');
+	};
+	if (dxilMinor >= 6) {
+		ensureFunc("@dx.op.createHandleFromBinding",
+			"declare %dx.types.Handle @dx.op.createHandleFromBinding(i32, %dx.types.ResBind, i32, i1) nounwind readnone");
+		ensureFunc("@dx.op.annotateHandle",
+			"declare %dx.types.Handle @dx.op.annotateHandle(i32, %dx.types.Handle, %dx.types.ResourceProperties) nounwind readnone");
+	} else {
+		ensureFunc("@dx.op.createHandle",
+			"declare %dx.types.Handle @dx.op.createHandle(i32, i8, i32, i32, i1) nounwind readonly");
+	}
+
+	if (!addedTypes.empty())
+		listing.insert(typeInsertion, addedTypes);
+
+	std::unordered_map<std::string_view, std::string_view> nodes;
+	uint32_t nextMetaId = 0;
+	ScanDxilMetadataNodes(listing, nodes, nextMetaId);
+	std::vector<DxilSrvMetadataEntry> existingSrvs;
+	ScanDxilSrvEntries(listing, existingSrvs);
+
+	uint32_t nextRangeId = 0;
+	for (const auto &e : existingSrvs) {
+		if (e.rangeId >= nextRangeId)
+			nextRangeId = e.rangeId + 1u;
+	}
+
+	std::vector<std::string> newEntryRefs;
+	std::string appendedMeta;
+	uint32_t elemTypeMetaId = UINT32_MAX;
+	for (uint32_t k = 0; k < auxSrvCount; ++k) {
+		const bool already = std::ranges::any_of(existingSrvs, [k](const DxilSrvMetadataEntry &e) {
+			return e.space == kPbAuxSrvSpace && e.lowerBound == k && e.rangeSize == 1u;
+		});
+		if (already)
+			continue;
+		if (elemTypeMetaId == UINT32_MAX) {
+			elemTypeMetaId = nextMetaId++;
+			appendedMeta.append("!").append(std::to_string(elemTypeMetaId))
+				.append(" = !{i32 0, i32 9}\n");
+		}
+		const uint32_t rangeId = nextRangeId++;
+		const uint32_t entryId = nextMetaId++;
+		const std::string entryRef = "!" + std::to_string(entryId);
+		appendedMeta.append(entryRef).append(" = !{i32 ")
+			.append(std::to_string(rangeId))
+			.append(", %\"class.Texture2D<vector<float, 4> >\"* undef, !\"PbAuxSrv")
+			.append(std::to_string(k)).append("\", i32 ")
+			.append(std::to_string(kPbAuxSrvSpace)).append(", i32 ")
+			.append(std::to_string(k)).append(", i32 1, i32 2, i32 0, !")
+			.append(std::to_string(elemTypeMetaId)).append("}\n");
+		newEntryRefs.push_back(entryRef);
+	}
+
+	if (!newEntryRefs.empty()) {
+		std::string joinedRefs;
+		for (size_t i = 0; i < newEntryRefs.size(); ++i) {
+			if (i > 0)
+				joinedRefs.append(", ");
+			joinedRefs.append(newEntryRefs[i]);
+		}
+
+		const auto rootIt = nodes.find("!dx.resources");
+		if (rootIt == nodes.end()) {
+			const uint32_t resRootId = nextMetaId++;
+			const uint32_t srvListId = nextMetaId++;
+			std::string epRefs;
+			if (const auto epIt = nodes.find("!dx.entryPoints"); epIt != nodes.end())
+				epRefs = std::string(epIt->second);
+			std::string_view epView = epRefs;
+			while (!epView.empty()) {
+				const auto epNodeId = TakeDxilMetadataOperand(epView);
+				size_t ls = 0, le = 0;
+				if (!FindMetadataDefLine(listing, epNodeId, ls, le))
+					continue;
+				std::string line = listing.substr(ls, le - ls);
+				const bool hasCr = !line.empty() && line.back() == '\r';
+				if (hasCr)
+					line.pop_back();
+				const auto open = line.find("!{");
+				const auto close = line.rfind('}');
+				if (open == std::string::npos || close == std::string::npos || close <= open + 2)
+					continue;
+				std::string_view body(line.data() + open + 2, close - open - 2);
+				std::vector<std::string> ops;
+				while (!body.empty())
+					ops.emplace_back(TakeDxilMetadataOperand(body));
+				if (ops.size() >= 4 && ops[3] == "null") {
+					ops[3] = "!" + std::to_string(resRootId);
+					std::string rebuilt = line.substr(0, open + 2);
+					for (size_t k = 0; k < ops.size(); ++k) {
+						if (k > 0)
+							rebuilt.append(", ");
+						rebuilt.append(ops[k]);
+					}
+					rebuilt.push_back('}');
+					if (hasCr)
+						rebuilt.push_back('\r');
+					listing.replace(ls, le - ls, rebuilt);
+				}
+			}
+			std::string newRootMeta;
+			newRootMeta.append("!dx.resources = !{!").append(std::to_string(resRootId)).append("}\n");
+			newRootMeta.append("!").append(std::to_string(resRootId))
+				.append(" = !{!").append(std::to_string(srvListId)).append(", null, null, null}\n");
+			newRootMeta.append("!").append(std::to_string(srvListId))
+				.append(" = !{").append(joinedRefs).append("}\n");
+			appendedMeta.insert(0, newRootMeta);
+		} else {
+			std::string rootRefStr(rootIt->second);
+			std::string_view rootRefView = rootRefStr;
+			const std::string resTupleId(TakeDxilMetadataOperand(rootRefView));
+			std::vector<std::string> resOpsVec;
+			if (const auto resTupleIt = nodes.find(resTupleId); resTupleIt != nodes.end()) {
+				std::string_view resOps = resTupleIt->second;
+				while (!resOps.empty())
+					resOpsVec.emplace_back(TakeDxilMetadataOperand(resOps));
+			}
+			if (resOpsVec.size() >= 4 && resOpsVec[0] == "null") {
+				const uint32_t srvListId = nextMetaId++;
+				resOpsVec[0] = "!" + std::to_string(srvListId);
+				size_t ls = 0, le = 0;
+				if (FindMetadataDefLine(listing, resTupleId, ls, le)) {
+					std::string line = listing.substr(ls, le - ls);
+					const bool hasCr = !line.empty() && line.back() == '\r';
+					if (hasCr)
+						line.pop_back();
+					const auto open = line.find("!{");
+					if (open != std::string::npos) {
+						std::string rebuilt = line.substr(0, open + 2);
+						for (size_t k = 0; k < resOpsVec.size(); ++k) {
+							if (k > 0)
+								rebuilt.append(", ");
+							rebuilt.append(resOpsVec[k]);
+						}
+						rebuilt.push_back('}');
+						if (hasCr)
+							rebuilt.push_back('\r');
+						listing.replace(ls, le - ls, rebuilt);
+					}
+				}
+				std::string newListLine = "!" + std::to_string(srvListId) + " = !{" + joinedRefs + "}\n";
+				appendedMeta.insert(0, newListLine);
+			} else if (resOpsVec.size() >= 4 && !resOpsVec[0].empty()) {
+				size_t ls = 0, le = 0;
+				if (FindMetadataDefLine(listing, resOpsVec[0], ls, le)) {
+					std::string line = listing.substr(ls, le - ls);
+					const auto open = line.find("!{");
+					const auto close = line.rfind('}');
+					if (open != std::string::npos && close != std::string::npos && close >= open + 2) {
+						std::string_view inside(line.data() + open + 2, close - open - 2);
+						const bool emptyInside = inside.find_first_not_of(" \t") == std::string_view::npos;
+						line.insert(close, emptyInside ? joinedRefs : (", " + joinedRefs));
+						listing.replace(ls, le - ls, line);
+					}
+				}
+			}
+		}
+	}
+
+	if (!addedFuncs.empty() || !appendedMeta.empty()) {
+		if (!listing.empty() && listing.back() != '\n')
+			listing.push_back('\n');
+		listing.append(addedFuncs).append(appendedMeta);
+	}
+	return !addedTypes.empty() || !addedFuncs.empty() || !appendedMeta.empty();
+}
+
 bool DX12InsertDxilDeclarations(std::string &listing, const std::vector<std::string> &declarations,
 	int dxilMinor, bool &insertedResources)
 {

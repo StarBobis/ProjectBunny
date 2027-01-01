@@ -1521,7 +1521,17 @@ static bool IsRenderStateKey(const std::wstring &value)
 		value == L"depth_bias" || value == L"depth_bias_clamp" || value == L"slope_scaled_depth_bias" ||
 		value == L"multisample_enable" || value == L"antialiased_line_enable" ||
 		value == L"scissor_enable" || value == L"rasterizer_state_merge" || value == L"defer" ||
-		value == L"ps_epilogue" ||
+		value == L"ps_epilogue" || value == L"ps_aux_slots" ||
+		[&]() {
+			if (!value.starts_with(L"ps_aux") || value.size() < 7 || value.size() > 8)
+				return false;
+			const wchar_t *tail = value.c_str() + 6;
+			if (tail[0] == L'0' && tail[1] != L'\0')
+				return false;
+			for (const wchar_t *p = tail; *p; ++p)
+				if (*p < L'0' || *p > L'9') return false;
+			return std::wcstoul(tail, nullptr, 10) < 16ul;
+		}() ||
 		value.starts_with(L"blend_factor[") ||
 		isIndexedRtKey(L"blend") || isIndexedRtKey(L"alpha") || isIndexedRtKey(L"mask") ||
 		value.starts_with(L"write_mask[") || value.starts_with(L"root_const[");

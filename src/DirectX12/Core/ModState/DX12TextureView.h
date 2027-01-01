@@ -15,6 +15,7 @@ struct DX12TextureView {
 	// References keep the exact upload alive across reassignment of the source name.
 	Microsoft::WRL::ComPtr<ID3D12Resource> fileUpload;
 	bool isFileTexture = false;
+	bool isPersistentRwTexture = false;
 	bool isCopyDescTexture = false;
 	D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
 	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
